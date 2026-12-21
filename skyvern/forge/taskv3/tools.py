@@ -18458,7 +18458,7 @@ def build_browser_tools(
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
         # Resolved like any call, so a popup the last click opened is the page read, but not once every tab is gone:
         # resolving then would reopen and navigate one during a finish.
-        if last_page and _page_is_closed(last_page[0]) and not _open_tabs(last_page[0]):
+        if last_page and _page_is_closed(last_page[0]) and not await _open_tabs(last_page[0]):
             return ""
         return await _unreported_on(await page_provider(), seq, before_this_call, answered_on)
 

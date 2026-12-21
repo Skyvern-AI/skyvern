@@ -132,6 +132,7 @@ class NormalizedInboundEmail:
     return_path: str | None = None
     original_recipient: str | None = None
     original_sender: str | None = None
+    reply_to: str | None = None
     delivered_recipients: list[str] = field(default_factory=list)
     verdicts: dict[str, str] | None = None
     received_at: datetime | None = None
@@ -225,6 +226,11 @@ def _addresses(*values: str | None) -> list[str]:
 def _first_address(*values: str | None) -> str | None:
     addresses = _addresses(*values)
     return addresses[0] if addresses else None
+
+
+def _group_addresses(*values: str) -> list[str]:
+    """Read the group from ``X-BeenThere``; Google Groups appends ``; h="..."`` to the address."""
+    return _addresses(*(value.split(";", 1)[0] for value in values))
 
 
 def _decode_email_text(payload: bytes, charset: str) -> str:
@@ -357,6 +363,7 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         for name in ("Delivered-To", "X-Original-To", "X-Forwarded-To", "Resent-To")
     ]
     original_headers = [recipient for group in original_header_groups for recipient in group]
+    original_headers.extend(_group_addresses(*_message_header_values(message, "X-BeenThere")))
     transport_id = message.get("X-Skyvern-External-Message-ID") or message.get("X-SES-Message-ID")
     rfc_message_id = message.get("Message-ID")
     external_id = transport_id or rfc_message_id
@@ -371,6 +378,7 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         return_path=_first_address(*_message_header_values(message, "Return-Path")),
         original_recipient=_first_address(*original_headers),
         original_sender=_first_address(*_message_header_values(message, "X-Original-Sender")),
+        reply_to=_first_address(*_message_header_values(message, "Reply-To")),
         delivered_recipients=_addresses(*original_headers),
     )
 
@@ -462,6 +470,7 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
         *headers.get("x-original-to", []),
         *headers.get("x-forwarded-to", []),
         *headers.get("resent-to", []),
+        *_group_addresses(*headers.get("x-beenthere", [])),
     )
     to_recipients = _addresses(
         _field(data, "To", "to"),
@@ -508,6 +517,7 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
         ),
         original_recipient=original,
         original_sender=next(iter(_addresses(*headers.get("x-original-sender", []))), None),
+        reply_to=next(iter(_addresses(*headers.get("reply-to", []), _field(data, "ReplyTo", "reply_to"))), None),
         delivered_recipients=delivered_recipients,
         verdicts=verdicts,
     )
@@ -596,12 +606,12 @@ def _sender_allowed(sender: str, return_path: str | None, allowlist: list[str] |
 async def _original_recipient(message: NormalizedInboundEmail, address: ForwardingAddress) -> str | None:
     """Pick the mailbox the message was originally delivered to, if it survives.
 
-    Only the provider envelope recipient and MTA-stamped delivery headers
-    (``delivered_recipients``) are eligible; freely composed headers such as ``To``
-    never become an OTP identifier. For mail sent directly to the forwarding address
-    these stamps are still sender-asserted, so a candidate naming any registered
-    forwarding address is skipped: real delivery to one arrives under its own receipt,
-    and a forged stamp must not reach the credential bound to it.
+    Only the provider envelope recipient, the delivery headers and the relaying group's
+    ``X-BeenThere`` (``delivered_recipients``) are eligible; ``To`` never becomes an OTP
+    identifier. None of these is trusted: a sender mailing the forwarding address directly
+    can forge them all. A candidate naming any registered forwarding address is therefore
+    skipped: real delivery to one arrives under its own receipt, and a forged stamp must
+    not reach the credential bound to it.
     """
     candidates = [
         candidate
@@ -634,6 +644,15 @@ async def _original_sender(message: NormalizedInboundEmail, sender: str, address
 
 _EXTRACTED_IDENTIFIER_TIMEOUT_SECONDS = 20
 _EXTRACTED_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
+
+
+def _extraction_sender(
+    message: NormalizedInboundEmail, original_sender: str | None, address: ForwardingAddress
+) -> str | None:
+    """Prefer ``Reply-To``: a mailbox that auto-forwards a site's code replaces the author but keeps it."""
+    if message.reply_to and not _sender_allowed(message.reply_to, None, address.sender_allowlist):
+        return message.reply_to
+    return original_sender
 
 
 async def _extracted_identifier(
@@ -789,7 +808,9 @@ async def ingest_inbound_email(
             external_message_id=external_message_id,
             daily_inbound_cap=config.daily_inbound_cap,
         ):
-            extracted = await _extracted_identifier(address, original_sender, parser_content)
+            extracted = await _extracted_identifier(
+                address, _extraction_sender(message, original_sender, address), parser_content
+            )
         identifier = extracted or address.email_address
     identifier = sanitize_postgres_text(identifier)
     record_status, _, _ = await app.DATABASE.email_forwarding.record_inbound(

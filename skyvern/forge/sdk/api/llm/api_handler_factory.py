@@ -1614,7 +1614,11 @@ class LLMAPIHandlerFactory:
     @staticmethod
     def _get_cost_model_override(requested_model: str | None) -> tuple[str, str] | None:
         # Bedrock returns the bare Claude name, which otherwise selects direct Anthropic prices.
-        if requested_model in {"bedrock/us.anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-haiku-5-5"}:
+        if requested_model in {
+            "bedrock/us.anthropic.claude-opus-5-5",
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            "bedrock/us.anthropic.claude-opus-5-6",
+        }:
             return requested_model, "bedrock"
         return None
 
@@ -1790,6 +1794,10 @@ class LLMAPIHandlerFactory:
             "bedrock/global.anthropic.claude-sonnet-5-5",
             "anthropic/claude-haiku-5-5",
             "bedrock/us.anthropic.claude-haiku-5-5",
+            "anthropic/claude-opus-5-6",
+            "bedrock/us.anthropic.claude-opus-5-6",
+            "anthropic/claude-sonnet-5-6",
+            "bedrock/global.anthropic.claude-sonnet-5-6",
             "anthropic-claude-opus-4-8",
             "anthropic-claude-fable-5",
             "anthropic-claude-fable-5-1",
