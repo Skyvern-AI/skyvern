@@ -2,12 +2,13 @@ import hashlib
 import inspect
 import logging
 import math
+import os
 import random
 import re
 import sys
 import threading
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1638,11 +1639,14 @@ _INTERPRETER_HOOK_REENTRY = threading.local()
 def _log_interpreter_traceback(
     msg: str,
     exc_info: tuple[type[BaseException] | None, BaseException | None, TracebackType | None],
+    *,
+    raise_on_logging_error: bool = False,
     **fields: Any,
 ) -> bool:
     """Emit one structured record for a traceback the interpreter would print to stderr.
 
     Returns False when the caller must fall back to the hook it replaced.
+    Callers that need a redacted fallback can let logging failures propagate.
     """
     exc_type, exc_value, exc_traceback = exc_info
     if exc_type is None or exc_value is None:
@@ -1660,6 +1664,8 @@ def _log_interpreter_traceback(
             extra={key: value for key, value in fields.items() if value is not None},
         )
     except Exception:
+        if raise_on_logging_error:
+            raise
         return False
     finally:
         _INTERPRETER_HOOK_REENTRY.active = False
@@ -1720,17 +1726,27 @@ def _install_interpreter_traceback_hooks() -> None:
 
     previous_unraisable_hook = sys.unraisablehook
     if not getattr(previous_unraisable_hook, _INTERPRETER_TRACEBACK_HOOK_MARKER, False):
+        is_finalizing = sys.is_finalizing
+        write_stderr = os.write
 
         def unraisablehook(unraisable: Any) -> None:
-            # The default renders the object into the message; keeping it in its own field leaves
-            # `msg` low-cardinality enough to group on.
-            if not _log_interpreter_traceback(
-                "Exception ignored in interpreter callback",
-                (unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback),
-                unraisable_err_msg=unraisable.err_msg,
-                unraisable_object=_unraisable_object_repr(unraisable.object),
-            ):
-                previous_unraisable_hook(unraisable)
+            if not is_finalizing():
+                with suppress(BaseException):
+                    if not _log_interpreter_traceback(
+                        "Exception ignored in interpreter callback",
+                        (unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback),
+                        raise_on_logging_error=True,
+                        unraisable_err_msg=unraisable.err_msg,
+                        unraisable_object=_unraisable_object_repr(unraisable.object),
+                    ):
+                        previous_unraisable_hook(unraisable)
+                    return
+
+            # At exit or after a logging failure, raw exception text could bypass redaction.
+            try:
+                write_stderr(2, b"Exception ignored in interpreter callback (details withheld)\n")
+            except OSError:
+                pass
 
         setattr(unraisablehook, _INTERPRETER_TRACEBACK_HOOK_MARKER, True)
         sys.unraisablehook = unraisablehook

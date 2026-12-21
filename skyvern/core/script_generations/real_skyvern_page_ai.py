@@ -17,11 +17,13 @@ from skyvern.exceptions import NoTOTPSecretFound, SkyvernActionFailed, WorkflowR
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.files import validate_download_url
-from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
+from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, handler_llm_key
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
+    LLMAPIHandlerFactory,
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.schema_validator import validate_and_fill_extraction_result
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.cache import extraction_cache
@@ -87,6 +89,26 @@ async def _resolve_assist_llm_handler(prompt_type: str, default: LLMAPIHandler) 
     if not context or not distinct_id:
         return org_aware_default
     return await resolve_prompt_type_handler(prompt_type, distinct_id, context.organization_id, org_aware_default)
+
+
+async def _resolve_extraction_llm_handler() -> LLMAPIHandler:
+    default = get_org_aware_primary_llm_api_handler(default=app.EXTRACTION_LLM_API_HANDLER)
+    context = skyvern_context.current()
+    # A deployment's workflow launcher can set the LLM_CONFIG_BY_PROMPT_TYPE extraction model as the run's
+    # EXTRACTION_LLM_API_HANDLER. An SDK action has no launcher, so it reads that payload here under the launcher's
+    # distinct id, without the launcher's exceptions for a workflow model override or an org default LLM, which
+    # the SDK route applies to no prompt.
+    if not context or not context.is_sdk_inline_action or not context.workflow_permanent_id:
+        return default
+    handler = await resolve_prompt_type_handler(
+        "extract-information", context.workflow_permanent_id, context.organization_id, default
+    )
+    # A caller waits on an SDK action, so a flex-tier key gives way to its standard-tier twin, as it does on a
+    # manually triggered run.
+    non_flex_key = app.AGENT_FUNCTION.get_non_flex_llm_key(handler_llm_key(handler))
+    if not non_flex_key or not LLMConfigRegistry.is_registered(non_flex_key):
+        return handler
+    return LLMAPIHandlerFactory.get_llm_api_handler(non_flex_key)
 
 
 async def _get_element_id_by_selector(selector: str, page: Page) -> str | None:
@@ -1678,7 +1700,8 @@ class RealSkyvernPageAi(SkyvernPageAi):
                 organization_id=context.organization_id,
             )
 
-        result = await get_org_aware_primary_llm_api_handler(default=app.EXTRACTION_LLM_API_HANDLER)(
+        llm_api_handler = await _resolve_extraction_llm_handler()
+        result = await llm_api_handler(
             prompt=extract_information_prompt,
             step=step,
             screenshots=self.scraped_page.screenshots,

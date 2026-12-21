@@ -1,0 +1,319 @@
+---
+title: "Job recipes"
+description: "Apply to a job or read a job posting, and list the runs those calls started."
+slug: sdk-reference/job-recipes
+keywords:
+  - "job"
+  - "apply"
+  - "recipe"
+---
+
+{/* Generated from the Skyvern SDK source (signatures and docstrings). Do not edit by hand; change the SDK docstrings. */}
+
+Job recipes start a purpose-built agent run for one job posting and return its run ID (`wr_…`). Read the result with `get_run`, or pass a `webhook_url`. `apply_to_job` submits a real application.
+
+Every method here also accepts `request_options` (Python) or a final `requestOptions` argument (TypeScript) to override the timeout, retries or headers for one call; see [request options](/sdk-reference/overview#request-options).
+
+---
+
+## apply_to_job
+
+Start a workflow run that applies to a job with a résumé and optional credentials.
+
+<CodeGroup>
+```python Python
+await skyvern.apply_to_job(
+    *,
+    job_url: str,
+    custom_prompt: str,
+    resume_url: str,
+    max_steps_override: int | None = None,
+    webhook_url: str | None = ...,
+    proxy_location: ApplyToJobRequestProxyLocation | None = ...,
+    other_information: ApplyToJobRequestOtherInformation | None = ...,
+    terminate_criterion: str | None = ...,
+    error_code_mapping: dict[str, str] | None = ...,
+    username: str | None = ...,
+    password: str | None = ...,
+    persist_credentials: bool | None = ...,
+    two_fa_identifier: str | None = ...,
+    credential_id: str | None = ...,
+) -> JobRecipeRunResponse
+```
+
+```typescript TypeScript
+skyvern.applyToJob(request: ApplyToJobRequest): Promise<JobRecipeRunResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"job_url"} type={"str"} required>
+</ParamField>
+
+<ParamField path={"custom_prompt"} type={"str"} required>
+</ParamField>
+
+<ParamField path={"resume_url"} type={"str"} required>
+</ParamField>
+
+<ParamField path={"max_steps_override"} type={"int | None"}>
+Maximum steps each task in the run may take. Overrides the organization limit.
+
+Default: `None` · TypeScript: `x-max-steps-override`
+</ParamField>
+
+<ParamField path={"webhook_url"} type={"str | None"}>
+After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"proxy_location"} type={"ApplyToJobRequestProxyLocation | None"}>
+Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"other_information"} type={"ApplyToJobRequestOtherInformation | None"}>
+Extra applicant details as a JSON object or array, for example \{"location": "New York, NY", "salary_expectation": "120000"\}. Plain text is rejected.
+
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"terminate_criterion"} type={"str | None"}>
+Condition that stops Apply. Omit to use the recipe default; null or empty text disables it.
+
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"error_code_mapping"} type={"dict[str, str] | None"}>
+Error codes and descriptions. Omit for the recipe default; null or \{\} disables mapping. A supplied mapping replaces the default independently of terminate_criterion.
+
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"username"} type={"str | None"}>
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"password"} type={"str | None"}>
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"persist_credentials"} type={"bool | None"}>
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"two_fa_identifier"} type={"str | None"}>
+Sent to the API as `2fa_identifier`.
+
+Sent only when you pass it · TypeScript: `2fa_identifier`
+</ParamField>
+
+<ParamField path={"credential_id"} type={"str | None"}>
+ID of a password credential saved in your organization, such as one an earlier Apply call saved with persist_credentials. Use it in place of username, password, and persist_credentials. The job_url must be on a website saved on the credential (its tested_url or one of its extra_site_urls). Before the run types the credential's password, or a one-time code made from it, it checks that the receiving page is on one of those websites. Change a credential's saved websites in the Skyvern app's credential editor.
+
+Sent only when you pass it
+</ParamField>
+
+**Returns** `JobRecipeRunResponse` · TypeScript `Promise<JobRecipeRunResponse>`
+
+<Accordion title="JobRecipeRunResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `workflow_run_id` | `str` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.apply_to_job(
+        job_url="https://example.com/jobs/123",
+        custom_prompt="Apply for this role",
+        resume_url="https://example.com/resume.pdf",
+    )
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.applyToJob({
+    job_url: "https://example.com/jobs/123",
+    custom_prompt: "Apply for this role",
+    resume_url: "https://example.com/resume.pdf",
+});
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+## extract_job_application
+
+Start a workflow run that extracts structured details from a job posting.
+
+<CodeGroup>
+```python Python
+await skyvern.extract_job_application(
+    *,
+    job_url: str,
+    max_steps_override: int | None = None,
+    webhook_url: str | None = ...,
+    proxy_location: ExtractJobApplicationRequestProxyLocation | None = ...,
+) -> JobRecipeRunResponse
+```
+
+```typescript TypeScript
+skyvern.extractJobApplication(request: ExtractJobApplicationRequest): Promise<JobRecipeRunResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"job_url"} type={"str"} required>
+</ParamField>
+
+<ParamField path={"max_steps_override"} type={"int | None"}>
+Maximum steps each task in the run may take. Overrides the organization limit.
+
+Default: `None` · TypeScript: `x-max-steps-override`
+</ParamField>
+
+<ParamField path={"webhook_url"} type={"str | None"}>
+After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"proxy_location"} type={"ExtractJobApplicationRequestProxyLocation | None"}>
+Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+Sent only when you pass it
+</ParamField>
+
+**Returns** `JobRecipeRunResponse` · TypeScript `Promise<JobRecipeRunResponse>`
+
+<Accordion title="JobRecipeRunResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `workflow_run_id` | `str` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.extract_job_application(job_url="https://example.com/jobs/123")
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.extractJobApplication({ job_url: "https://example.com/jobs/123" });
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+## list_job_recipe_runs
+
+List workflow runs started by job recipe requests.
+
+<CodeGroup>
+```python Python
+await skyvern.list_job_recipe_runs(
+    *,
+    page: int | None = None,
+    page_size: int | None = None,
+) -> JobRecipeRunListResponse
+```
+
+```typescript TypeScript
+skyvern.listJobRecipeRuns(request?: ListJobRecipeRunsRequest): Promise<JobRecipeRunListResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"page"} type={"int | None"}>
+Page number.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"page_size"} type={"int | None"}>
+Number of runs per page.
+
+Default: `None`
+</ParamField>
+
+**Returns** `JobRecipeRunListResponse` · TypeScript `Promise<JobRecipeRunListResponse>`
+
+<Accordion title="JobRecipeRunListResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `runs` | `list[JobRecipeRunSummary]` |  |
+| `page` | `int` |  |
+| `page_size` | `int` |  |
+| `has_next` | `bool` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.list_job_recipe_runs()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.listJobRecipeRuns();
+console.log(result);
+```
+</CodeGroup>

@@ -2,7 +2,7 @@
 
 Covers the cache-bypass decision: when ``step.retry_index > 1`` the handler
 must NOT consult the in-run cache and MUST evict the matching key before
-the fresh LLM call, so the dual-write after extraction overwrites the
+the fresh LLM call, so the in-run write after extraction replaces the
 suspect prior entry rather than accumulating alongside it.
 """
 
@@ -50,9 +50,6 @@ def _stub_handler_dependencies(monkeypatch, llm_call_counter: list[int], synthet
     """Patch out the heavy handler deps and force ``compute_cache_key`` to
     return a deterministic value so the test can pre-populate the cache at
     that key and later assert eviction.
-
-    Returns the cross-run lookup / store mocks so tests can assert call
-    counts and arguments on the dual-write path.
     """
 
     async def fake_llm(**_kwargs):
@@ -79,20 +76,11 @@ def _stub_handler_dependencies(monkeypatch, llm_call_counter: list[int], synthet
         "should_shadow_extraction_cache_hit",
         AsyncMock(return_value=False),
     )
-    # Cross-run tier hooks — the lookup returns None so the test targets the
-    # in-run / retry-bypass decision, not the cross-run hit path. The store
-    # mock is handed back so tests can assert the dual-write fired on the
-    # self-heal path.
-    lookup_mock = AsyncMock(return_value=None)
-    store_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(handler.app.AGENT_FUNCTION, "lookup_cross_run_extraction_cache", lookup_mock)
-    monkeypatch.setattr(handler.app.AGENT_FUNCTION, "store_cross_run_extraction_cache", store_mock)
-    return lookup_mock, store_mock
 
 
 def test_retry_index_gt_one_evicts_in_run_entry_and_calls_llm(monkeypatch) -> None:
     """On retry #2, the handler must drop the prior cached value, re-run the LLM,
-    and dual-write both tiers so the cross-run Redis entry is overwritten."""
+    and replace it with the fresh result."""
     extraction_cache._reset_for_tests()
     workflow_run_id = "wfr_retry_self_heal"
     workflow_permanent_id = "wpid_retry_self_heal"
@@ -104,7 +92,7 @@ def test_retry_index_gt_one_evicts_in_run_entry_and_calls_llm(monkeypatch) -> No
     assert extraction_cache.lookup(workflow_run_id, cache_key).hit is True
 
     llm_calls: list[int] = []
-    lookup_mock, store_mock = _stub_handler_dependencies(monkeypatch, llm_calls, cache_key)
+    _stub_handler_dependencies(monkeypatch, llm_calls, cache_key)
 
     scraped_page = _make_scraped_page()
     task = _make_task(workflow_run_id, workflow_permanent_id=workflow_permanent_id)
@@ -119,14 +107,8 @@ def test_retry_index_gt_one_evicts_in_run_entry_and_calls_llm(monkeypatch) -> No
 
     # LLM must have been called (cache was bypassed, not consumed).
     assert llm_calls == [1], "retry bypass must force a fresh LLM call"
-    # Post-call lookup returns the freshly-stored value, not the stale one —
-    # the in-run side of the dual-write overwrote the evicted entry.
+    # The in-run store replaces the evicted entry.
     after = extraction_cache.lookup(workflow_run_id, cache_key)
     assert after.hit is True
     assert after.value == {"docs": ["fresh.pdf"]}
-    # Cross-run side of the dual-write: the Redis store hook must have been
-    # called with the fresh value so the suspect Redis entry gets overwritten
-    # at the same wpid/cache_key pair. This is the self-heal path's whole point.
-    lookup_mock.assert_not_called()  # retry bypass must not consult cross-run tier
-    store_mock.assert_awaited_once_with(workflow_permanent_id, cache_key, {"docs": ["fresh.pdf"]})
     extraction_cache._reset_for_tests()

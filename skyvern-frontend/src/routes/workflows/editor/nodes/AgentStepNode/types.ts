@@ -10,7 +10,7 @@ import { NodeBaseData, workflowBlockTitle } from "../types";
 
 export const AGENT_STEP_MAX_TURNS_LIMIT = 200;
 
-// Titles of the tools that run no workflow block; a block-backed tool takes its block's title.
+// Titles that win over a tool's block title: tools that run no block, and runner tools sharing integration_action.
 export const agentStepToolTitles: Record<string, string> = {
   page_goto: workflowBlockTitle.goto_url,
   page_click: ReadableActionTypes.click,
@@ -21,6 +21,12 @@ export const agentStepToolTitles: Record<string, string> = {
   read_skill_resource: "Read skill file",
   finish: "Finish",
   fail: "Fail",
+  google_drive__list_folder: "List Drive folder",
+  google_drive__search: "Find in Drive",
+  google_drive__download_from_drive: "Download from Drive",
+  google_drive__create_folder: "Create Drive folder",
+  google_drive__create_file: "Create Drive file",
+  google_drive__move_file: "Move Drive file",
 };
 
 export type ApprovalField = keyof AgentStepApprovedDestinations;
@@ -91,6 +97,7 @@ export type AgentStepNodeData = NodeBaseData & {
   dataSchema: string;
   maxTurns: number;
   tools: Array<string>;
+  errorCodeMapping: string;
   approvedDestinations: ApprovedDestinationsText;
   allowOpenDestinationsAfterPrivateRead: boolean;
   parameterKeys: Array<string>;
@@ -123,6 +130,7 @@ export const agentStepNodeDefaultData: AgentStepNodeData = {
     "web_search",
     "page_extract",
   ],
+  errorCodeMapping: "null",
   approvedDestinations: {},
   allowOpenDestinationsAfterPrivateRead: false,
   parameterKeys: [],

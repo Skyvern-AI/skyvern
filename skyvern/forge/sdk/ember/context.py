@@ -82,6 +82,8 @@ BLANK_BROWSER_TEST_TOOL_NAME = "test_workflow_from_blank_browser"
 CREATE_WEBHOOK_TRIGGER_TOOL_NAME = "create_webhook_trigger"
 CREATE_GOOGLE_SHEET_TOOL_NAME = "create_google_sheet"
 FRESH_BROWSER_TOOL_NAME = "start_fresh_browser"
+USE_BROWSER_SESSION_TOOL_NAME = "use_browser_session"
+LIST_RUNNING_BROWSERS_TOOL_NAME = "list_running_browsers"
 BLOCK_RUNNING_TOOLS = frozenset(
     {RUN_BLOCKS_TOOL_NAME, UPDATE_AND_RUN_BLOCKS_TOOL_NAME, EDIT_BLOCK_AND_RUN_TOOL_NAME, BLANK_BROWSER_TEST_TOOL_NAME}
 )
@@ -1430,6 +1432,7 @@ class EmberContext(AgentContext):
     target_block_label: str | None = None
     selected_block_label: str | None = None
     doc_editor_enabled: bool = False
+    preferred_desktop_machine_id: str | None = None
     turn_context_packet: TurnContextPacket | None = None
     # Renders this chat's rows older than the chat_history window, oldest first, only when first called.
     earlier_chat_history_rows: Callable[[], tuple[ChatHistoryRow, ...]] = tuple

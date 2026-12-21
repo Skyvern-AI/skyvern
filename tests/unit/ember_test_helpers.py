@@ -285,6 +285,7 @@ def stub_artifact_app(
     return retrieved_ids
 
 
+HARNESS_RUN_ID = "wr_paused"
 _RUN_SESSION_ID = "pbs_run"
 _CHAT_SESSION_ID = "pbs_chat"
 # The chat session answers with a different proxy than the run session, so a lookup that reads the
@@ -294,7 +295,7 @@ _CHAT_SESSION_PROXY_LOCATION = ProxyLocation.RESIDENTIAL_ZA
 
 def _fake_workflow_run(status: str, failure_category: list[dict[str, Any]] | None = None) -> WorkflowRun:
     return WorkflowRun(
-        workflow_run_id="wr_paused",
+        workflow_run_id=HARNESS_RUN_ID,
         workflow_id="w_source",
         workflow_permanent_id="wfp-1",
         organization_id="org-1",
@@ -649,7 +650,7 @@ async def install_run_blocks_harness(
     )
 
     workflow_run = WorkflowRun(
-        workflow_run_id="wr_paused",
+        workflow_run_id=HARNESS_RUN_ID,
         workflow_id="w_source",
         workflow_permanent_id="wfp-1",
         organization_id="org-1",
@@ -662,7 +663,7 @@ async def install_run_blocks_harness(
     )
     monkeypatch.setattr(workflow_service_module, "prepare_workflow", AsyncMock(return_value=workflow_run))
 
-    async def _get_session(session_id: str, _organization_id: str | None = None) -> PersistentBrowserSession:
+    async def _get_session(session_id: str, organization_id: str | None = None) -> PersistentBrowserSession:
         proxy_location = run_session_proxy_location if session_id == _RUN_SESSION_ID else _CHAT_SESSION_PROXY_LOCATION
         return PersistentBrowserSession(
             persistent_browser_session_id=session_id,
@@ -690,7 +691,7 @@ async def install_run_blocks_harness(
         workflow_permanent_id="wfp-1",
         debug_browser_session_id=_CHAT_SESSION_ID,
         run_browser_session_id=_RUN_SESSION_ID,
-        workflow_run_id="wr_paused",
+        workflow_run_id=HARNESS_RUN_ID,
         turn_id="turn-1",
         generation="gen-1",
         expires_at=now + timedelta(minutes=5),

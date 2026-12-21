@@ -4,8 +4,7 @@ Two flags:
 
 * ``SCRIPT_REVIEWER_VERSION`` — multivariate string: ``"v2"`` (default) or
   ``"v3"``. Distinct_id = ``workflow_permanent_id`` (per-workflow bucketing,
-  not per-run — matches the existing ``EXTRACT_INFORMATION_CACHE_REDIS``
-  pattern documented in ``.claude/rules/backend.md``). Properties carry
+  not per-run, as in ``.claude/rules/backend.md``). Properties carry
   ``organization_id`` and ``workflow_run_id`` for targeting and logging.
 
 * ``SCRIPT_REVIEWER_V3_BUDGET`` — payload flag returning the tunable

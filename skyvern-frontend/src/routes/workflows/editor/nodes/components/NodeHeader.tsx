@@ -1,4 +1,5 @@
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { noAuthoringMachine, usePageSlots } from "@/store/PageSlots";
 import {
   SaveRefusedError,
   SaveStaleError,
@@ -82,10 +83,7 @@ import { useMissingStartUrlStore } from "@/store/MissingStartUrlStore";
 import { useRequiredAttemptStore } from "../useRequiredAttemptStore";
 import { useReviewAnnotation } from "../../review/reviewAnnotation";
 import { ReviewBlockChanges, ReviewStatusChip } from "../../review/ReviewParts";
-import {
-  RUN_APPEND_PANES,
-  withPanesOpen,
-} from "@/routes/workflows/studio/panes";
+import { runAppendPanes, withPanesOpen } from "@/routes/workflows/studio/panes";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import { useStudioPanes } from "@/routes/workflows/studio/useStudioPanes";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
@@ -213,7 +211,8 @@ const getPayload = (opts: {
   blockLabels: string[];
   blockOutputs: Record<string, unknown>;
   browserSessionId: string | null;
-  debugSessionId: string;
+  desktopMachineId: string | null;
+  debugSessionId: string | null;
   codeGen: boolean | null;
   parameters: Record<string, unknown>;
   totpIdentifier: string | null;
@@ -243,7 +242,7 @@ const getPayload = (opts: {
     });
   }
 
-  if (!opts.browserSessionId) {
+  if (!opts.browserSessionId && !opts.desktopMachineId) {
     toast({
       variant: "warning",
       title: "Error",
@@ -256,7 +255,11 @@ const getPayload = (opts: {
   const payload: Payload = {
     block_labels: opts.blockLabels,
     block_outputs: opts.blockOutputs,
-    browser_session_id: opts.browserSessionId,
+    // A run on a desktop machine uses that machine's own browser.
+    browser_session_id: opts.desktopMachineId ? null : opts.browserSessionId,
+    ...(opts.desktopMachineId
+      ? { desktop_machine_id: opts.desktopMachineId }
+      : {}),
     debug_session_id: opts.debugSessionId,
     code_gen: opts.codeGen,
     extra_http_headers: extraHttpHeaders,
@@ -319,7 +322,15 @@ function NodeHeader({
   const queryClient = useQueryClient();
   const location = useLocation();
   const { resolveLivePanes, preserveNextEntry } = useStudioPanes();
-  const isDebuggable = debuggableWorkflowBlockTypes.has(type);
+  const { useAuthoringMachine = noAuthoringMachine } = usePageSlots();
+  const authoringMachine = useAuthoringMachine(
+    workflowPermanentId,
+    type === "computer_use",
+  );
+  const browserDebuggable = debuggableWorkflowBlockTypes.has(type);
+  // A computer_use block runs on a desktop machine, never in the debug browser.
+  const runMachine = type === "computer_use" ? authoringMachine : null;
+  const runMachineId = runMachine?.id ?? null;
   const {
     data: workflowRun,
     isError: statusUnavailable,
@@ -340,6 +351,11 @@ function NodeHeader({
     workflowPermanentId,
     isRateLimited,
   });
+  // A debug session hosted by a machine holds that machine, so a computer_use block runs inside the session.
+  const sessionHoldsMachine =
+    type === "computer_use" && Boolean(debugSession?.desktop_machine_id);
+  const isDebuggable =
+    browserDebuggable || runMachineId !== null || sessionHoldsMachine;
   const { data: workflow } = useWorkflowQuery({
     workflowPermanentId,
   });
@@ -528,7 +544,10 @@ function NodeHeader({
         return;
       }
 
-      if (!debugSession) {
+      const machineId =
+        demonstration || sessionHoldsMachine ? null : runMachineId;
+      // A machine run uses the machine's own browser, so it does not wait on the hosted debug session.
+      if (!debugSession && !machineId) {
         // TODO: kind of redundant; investigate if this is necessary; either
         // the logging sink should output to the console, or it should just
         // gather native console.error output.
@@ -619,8 +638,9 @@ function NodeHeader({
         blockLabels: runLabels,
         blockOutputs:
           blockOutputsStore.getOutputsWithOverrides(workflowPermanentId),
-        browserSessionId: debugSession.browser_session_id,
-        debugSessionId: debugSession.debug_session_id,
+        browserSessionId: debugSession?.browser_session_id ?? null,
+        desktopMachineId: machineId,
+        debugSessionId: debugSession?.debug_session_id ?? null,
         codeGen: opts?.codeGen ?? false,
         parameters: mergedParameters,
         totpIdentifier,
@@ -633,8 +653,8 @@ function NodeHeader({
         log.error("Run block: could not construct run payload", {
           workflowPermanentId,
           blockLabel,
-          debugSessionId: debugSession.debug_session_id,
-          browserSessionId: debugSession.browser_session_id,
+          debugSessionId: debugSession?.debug_session_id,
+          browserSessionId: debugSession?.browser_session_id,
         });
         toast({
           variant: "destructive",
@@ -647,8 +667,8 @@ function NodeHeader({
       log.info("Run block: sending run payload", {
         workflowPermanentId,
         blockLabel,
-        debugSessionId: debugSession.debug_session_id,
-        browserSessionId: debugSession.browser_session_id,
+        debugSessionId: debugSession?.debug_session_id,
+        browserSessionId: debugSession?.browser_session_id,
       });
 
       const response = await client.post<Payload, { data: { run_id: string } }>(
@@ -730,7 +750,7 @@ function NodeHeader({
         // One navigation carries the pane state (open panes never move or
         // close; the run surfaces append); other query params intentionally
         // reset for the fresh run.
-        const panes = withPanesOpen(resolveLivePanes(), RUN_APPEND_PANES);
+        const panes = withPanesOpen(resolveLivePanes(), runAppendPanes());
         // A run of several blocks has no single block to mark, so it names none.
         const search = new URLSearchParams(
           demonstrating
@@ -1078,7 +1098,7 @@ function NodeHeader({
     workflowPermanentId &&
     !headless &&
     !isReadOnlyScope &&
-    isDebuggable &&
+    browserDebuggable &&
     !isContainedNode,
   );
   // Read at click time so the target follows the current graph, unsaved edits included.
@@ -1113,7 +1133,7 @@ function NodeHeader({
   const playInert =
     workflowRunIsRunningOrQueued ||
     !workflowPermanentId ||
-    debugSession === undefined ||
+    (debugSession === undefined && runMachineId === null) ||
     Boolean(saveBlockedReason);
 
   const playHandlers = useRef({ play: handleOnPlay, stop: handleOnCancel });
@@ -1275,6 +1295,7 @@ function NodeHeader({
                   setDemonstrationTarget(null);
                   startDemonstration?.({
                     insertion: demonstrationTarget.insertion,
+                    keepBrowser: true,
                   });
                 }}
               >
@@ -1459,7 +1480,11 @@ function NodeHeader({
             isDebuggable && (
               <TooltipProvider delayDuration={300}>
                 <ControlTooltip
-                  content="Run this block"
+                  content={
+                    runMachine && !sessionHoldsMachine
+                      ? `Run this block on ${runMachine.name}`
+                      : "Run this block"
+                  }
                   reason={
                     saveBlockedReason
                       ? `Save is paused: ${saveBlockedReason}`

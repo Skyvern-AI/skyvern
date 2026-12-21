@@ -217,8 +217,8 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
           <div>
             <h3 className="text-lg font-medium">Google OAuth</h3>
             <p className="text-sm text-muted-foreground">
-              Configure the OAuth client used for Google Sheets, Gmail, and
-              Drive.
+              Configure the OAuth client used for Google Sheets, Gmail, Drive,
+              and Calendar.
             </p>
           </div>
           <a

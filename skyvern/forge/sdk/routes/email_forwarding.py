@@ -315,6 +315,7 @@ async def create_forwarding_address(
             match_mode=data.match_mode,
             credential_id=data.credential_id,
             sender_allowlist=data.sender_allowlist,
+            identifier_instruction=data.identifier_instruction,
         )
     except ForwardingAddressAlreadyExists as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -398,18 +399,25 @@ async def list_forwarded_emails(
     ):
         principal = get_request_principal()
         if not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
+            extracted_identifiers: dict[str, str] = {}
 
             def email_identifier(email: InboundEmail) -> str:
-                return normalize_identifier(
-                    email.original_recipient
-                    if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and email.original_recipient
-                    else address.email_address
-                )
+                if address.match_mode == ForwardingMatchMode.EXTRACTED and email.totp_code_id in extracted_identifiers:
+                    return normalize_identifier(extracted_identifiers[email.totp_code_id])
+                if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and email.original_recipient:
+                    return normalize_identifier(email.original_recipient)
+                if address.match_mode == ForwardingMatchMode.ORIGINAL_SENDER and email.original_sender:
+                    return normalize_identifier(email.original_sender)
+                return normalize_identifier(address.email_address)
 
             visible: list[InboundEmail] = []
             scanned = 0
             batch_size = limit + 1
             while emails:
+                if address.match_mode == ForwardingMatchMode.EXTRACTED:
+                    extracted_identifiers = await app.DATABASE.email_forwarding.get_totp_identifiers(
+                        current_org.organization_id, {email.totp_code_id for email in emails if email.totp_code_id}
+                    )
                 identifiers = {email_identifier(email) for email in emails}
                 credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
                     identifiers, current_org.organization_id

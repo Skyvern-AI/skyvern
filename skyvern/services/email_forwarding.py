@@ -23,6 +23,8 @@ import tldextract
 
 from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.prompts import prompt_engine
+from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.db.repositories.email_forwarding import CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE
 from skyvern.forge.sdk.schemas.email_forwarding import (
     EmailConfigInternal,
@@ -129,6 +131,7 @@ class NormalizedInboundEmail:
     external_message_id_requires_namespace: bool = False
     return_path: str | None = None
     original_recipient: str | None = None
+    original_sender: str | None = None
     delivered_recipients: list[str] = field(default_factory=list)
     verdicts: dict[str, str] | None = None
     received_at: datetime | None = None
@@ -367,6 +370,7 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         external_message_id_requires_namespace=external_id is not None,
         return_path=_first_address(*_message_header_values(message, "Return-Path")),
         original_recipient=_first_address(*original_headers),
+        original_sender=_first_address(*_message_header_values(message, "X-Original-Sender")),
         delivered_recipients=_addresses(*original_headers),
     )
 
@@ -503,6 +507,7 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
             _field(data, "ReturnPath", "Return-Path", "sender") or str(envelope.get("from") or "")
         ),
         original_recipient=original,
+        original_sender=next(iter(_addresses(*headers.get("x-original-sender", []))), None),
         delivered_recipients=delivered_recipients,
         verdicts=verdicts,
     )
@@ -604,6 +609,76 @@ async def _original_recipient(message: NormalizedInboundEmail, address: Forwardi
     return next((candidate for candidate in candidates if normalize_email_address(candidate) not in registered), None)
 
 
+async def _original_sender(message: NormalizedInboundEmail, sender: str, address: ForwardingAddress) -> str | None:
+    """Pick the relayed author: ``X-Original-Sender``, else ``From``.
+
+    Both are sender-asserted, so a candidate naming any registered forwarding address is
+    skipped, as in ``_original_recipient``: a forged header must not reach the credential
+    bound to another address.
+    """
+    candidates = [
+        candidate
+        for candidate in dict.fromkeys([message.original_sender, sender])
+        if candidate and candidate != address.email_address
+    ]
+    if not candidates:
+        return None
+    registered = await app.DATABASE.email_forwarding.find_registered_emails(address.organization_id, candidates)
+    return next((candidate for candidate in candidates if normalize_email_address(candidate) not in registered), None)
+
+
+_EXTRACTED_IDENTIFIER_TIMEOUT_SECONDS = 20
+_EXTRACTED_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
+
+
+async def _extracted_identifier(
+    address: ForwardingAddress, original_sender: str | None, parser_content: str
+) -> str | None:
+    """Read the identifier an ``extracted`` address's instruction asks for, or None to keep the address.
+
+    The email is sender-controlled, so the result must be a short token and must not name a
+    registered forwarding address: steered output must not reach another address's credential.
+    """
+    if not address.identifier_instruction:
+        return None
+    prompt = prompt_engine.load_prompt(
+        "extract-forwarding-identifier",
+        instruction=address.identifier_instruction,
+        sender=original_sender or "",
+        content=parser_content,
+    )
+    try:
+        resp = await asyncio.wait_for(
+            get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+                prompt=prompt, prompt_name="extract-forwarding-identifier", organization_id=address.organization_id
+            ),
+            timeout=_EXTRACTED_IDENTIFIER_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        # The provider error can quote the email, codes included, so only its type is logged.
+        LOG.warning(
+            "Forwarding identifier extraction failed; filing under the address",
+            organization_id=address.organization_id,
+            forwarding_address_id=address.forwarding_address_id,
+            error_type=type(exc).__name__,
+        )
+        return None
+    value = resp.get("identifier") if isinstance(resp, dict) and resp.get("identifier_found") else None
+    candidate = value.strip() if isinstance(value, str) else ""
+    if not _EXTRACTED_IDENTIFIER_PATTERN.fullmatch(candidate):
+        LOG.info(
+            "Forwarding identifier extraction found no usable identifier; filing under the address",
+            organization_id=address.organization_id,
+            forwarding_address_id=address.forwarding_address_id,
+        )
+        return None
+    if "@" in candidate:
+        registered = await app.DATABASE.email_forwarding.find_registered_emails(address.organization_id, [candidate])
+        if normalize_email_address(candidate) in registered:
+            return None
+    return candidate
+
+
 def _otp_parser_content(subject: str, body_text: str, links: list[dict[str, str]]) -> str:
     """Preserve complete link targets within the parser's content limit."""
     visible = f"Subject: {subject}\n{body_text}"
@@ -655,6 +730,10 @@ async def ingest_inbound_email(
     original_recipient = await _original_recipient(message, address)
     original_recipient = sanitize_postgres_text(original_recipient) if original_recipient else None
     sender = sanitize_postgres_text(message.sender)
+    original_sender = None
+    if address.match_mode in (ForwardingMatchMode.ORIGINAL_SENDER, ForwardingMatchMode.EXTRACTED):
+        original_sender = await _original_sender(message, sender, address)
+        original_sender = sanitize_postgres_text(original_sender) if original_sender else None
     return_path = sanitize_postgres_text(message.return_path) if message.return_path else None
     subject = _utf8_prefix(sanitize_postgres_text(message.subject), _MAX_SUBJECT_BYTES)
     verdicts = {}
@@ -682,7 +761,8 @@ async def ingest_inbound_email(
     identifier = address.email_address
     if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and original_recipient:
         identifier = original_recipient
-    identifier = sanitize_postgres_text(identifier)
+    elif address.match_mode == ForwardingMatchMode.ORIGINAL_SENDER and original_sender:
+        identifier = original_sender
     parser_content = _otp_parser_content(subject, body_text, links)
     writes_otp = category == InboundEmailCategory.OTP
     external_message_id = sanitize_postgres_text(message.external_message_id) if message.external_message_id else None
@@ -694,6 +774,19 @@ async def ingest_inbound_email(
         # PostgreSQL btree entries have a byte limit. Preserve distinct IDs and
         # receiver-scoped deduplication without persisting an unbounded header.
         external_message_id = f"sha256:{hashlib.sha256(external_message_id.encode()).hexdigest()}"
+    if address.match_mode == ForwardingMatchMode.EXTRACTED:
+        extracted = None
+        # Skip the paid model call for mail that record_inbound would dedupe or cap; it re-checks under lock.
+        if writes_otp and await app.DATABASE.email_forwarding.inbound_admissible(
+            organization_id=config.organization_id,
+            email_config_id=config.email_config_id,
+            forwarding_address_id=address.forwarding_address_id,
+            external_message_id=external_message_id,
+            daily_inbound_cap=config.daily_inbound_cap,
+        ):
+            extracted = await _extracted_identifier(address, original_sender, parser_content)
+        identifier = extracted or address.email_address
+    identifier = sanitize_postgres_text(identifier)
     record_status, _, _ = await app.DATABASE.email_forwarding.record_inbound(
         organization_id=config.organization_id,
         email_config_id=config.email_config_id,
@@ -702,6 +795,7 @@ async def ingest_inbound_email(
         external_message_id=external_message_id,
         from_address=sender,
         original_recipient=original_recipient,
+        original_sender=original_sender,
         subject=subject,
         body_text=body_text[:INBOX_BODY_MAX_LENGTH],
         links=links,

@@ -27,6 +27,7 @@ from skyvern.cli.mcp_tools.blocks import (
     WORKFLOW_KNOWLEDGE_TOPIC_ALIASES,
     WORKFLOW_KNOWLEDGE_TOPIC_HEADERS,
     _parse_knowledge_topics,
+    unavailable_knowledge_topics,
 )
 from skyvern.cli.mcp_tools.schedule import (
     schedule_writes_override,
@@ -97,7 +98,7 @@ from skyvern.forge.sdk.ember.secret_scrub import (
 )
 from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal
 from skyvern.forge.sdk.workflow.block_notes import CARRIED_FIELDS, remove_note_fields
-from skyvern.forge.sdk.workflow.models.agent_step_tools import tool_descriptions
+from skyvern.forge.sdk.workflow.models.agent_step_tools import CONNECTED_ACCOUNT_ARGUMENTS, tool_descriptions
 from skyvern.forge.sdk.workflow.models.block import (
     CLEAR_BROWSER_DATA_HELPER_CONTRACT,
     OPEN_PAGE_HELPER_CONTRACT,
@@ -510,13 +511,21 @@ async def _block_schema_pre_hook_result(
         schema = AgentStepBlockYAML.model_json_schema()
         # The opt-in is the author's to set, so it is left out of this schema. The workflow YAML still shows the key.
         schema["properties"].pop("allow_open_destinations_after_private_read", None)
+        tools = tool_descriptions()
         return {
             "ok": True,
             "data": {
                 "block_type": "agent_step",
                 "summary": AGENT_STEP_BLOCK_SUMMARY,
                 "schema": schema,
-                "tools_the_step_can_call": tool_descriptions(),
+                "tools_the_step_can_call": tools,
+                "connected_account_arguments": {
+                    name: list(arguments) for name, arguments in CONNECTED_ACCOUNT_ARGUMENTS.items() if name in tools
+                },
+                "about_connected_account_arguments": (
+                    "Each argument listed in connected_account_arguments takes the id of one of the run's connected "
+                    "accounts, and the step sets it when it calls that tool; no workflow parameter supplies it."
+                ),
             },
         }
     policy_entry = _ember_block_policy(normalized, ctx)
@@ -935,7 +944,7 @@ _REQUESTED_WORKFLOW_KNOWLEDGE_TOPICS: ContextVar[list[Any] | None] = ContextVar(
 
 
 def _capability_hidden_topics(capability: AuthoringCapability) -> set[str]:
-    hidden = {_TASK_UNAVAILABLE_KNOWLEDGE_TOPIC}
+    hidden = {_TASK_UNAVAILABLE_KNOWLEDGE_TOPIC, *unavailable_knowledge_topics()}
     if "agent_step" in _banned_block_types_for_capability(capability):
         hidden.add(AGENT_STEP_KNOWLEDGE_TOPIC)
     return hidden

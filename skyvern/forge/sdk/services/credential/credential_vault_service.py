@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Awaitable, Callable, TypedDict
 
 import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.exceptions import CredentialVaultShapeMismatchError
 from skyvern.forge import app
@@ -207,7 +208,7 @@ class CredentialVaultService(ABC):
     async def _reclaim_orphaned_vault_item(
         self,
         *,
-        delete: Callable[[], Awaitable[None]],
+        delete: Callable[[], Awaitable[object]],
         organization_id: str,
         item_id: str,
         vault_type: CredentialVaultType,
@@ -350,6 +351,14 @@ class CredentialVaultService(ABC):
         is_passkey_setup_pending: bool = False,
     ) -> Credential:
         if data.credential_type == CredentialType.PASSWORD:
+            principal = get_request_principal()
+            references = {("folder_id", data.folder_id)} if data.folder_id is not None else set()
+
+            async def authorize_create(session: AsyncSession) -> None:
+                await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+                    principal, "credential.create", references, session=session
+                )
+
             return await app.DATABASE.credentials.create_credential(
                 organization_id=organization_id,
                 name=data.name,
@@ -369,6 +378,8 @@ class CredentialVaultService(ABC):
                 is_passkey_setup_pending=(
                     True if is_passkey_setup_pending and data.credential.totp_type == TotpType.PASSKEY else None
                 ),
+                folder_id=data.folder_id,
+                authorize_create=authorize_create if references else None,
             )
         elif data.credential_type == CredentialType.CREDIT_CARD:
             return await app.DATABASE.credentials.create_credential(

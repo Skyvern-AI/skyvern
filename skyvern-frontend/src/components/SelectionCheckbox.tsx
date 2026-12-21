@@ -21,7 +21,7 @@ const GUTTER_HIT_AREA =
   "absolute right-full top-1/2 mr-3 flex h-8 w-6 -translate-y-1/2 items-center justify-center";
 const GUTTER_FOCUS_RING =
   "focus-visible:ring-offset-2 focus-visible:ring-offset-background";
-const SELECTION_GUTTER_TABLE_CONTAINER = "-ml-12 w-auto pl-12";
+const SELECTION_GUTTER_TABLE_CONTAINER = "w-auto md:-ml-12 md:pl-12";
 
 function SelectionCheckbox({
   index,

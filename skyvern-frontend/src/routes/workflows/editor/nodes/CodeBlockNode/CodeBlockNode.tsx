@@ -1,4 +1,5 @@
 import { Handle, NodeProps, Position } from "@xyflow/react";
+import { useMemo } from "react";
 import { useParams } from "react-router-dom";
 
 import { statusIsRunningOrQueued } from "@/routes/tasks/types";
@@ -9,6 +10,8 @@ import { useCollapseContext } from "../../collapse/CollapseContext";
 import { NodeBody } from "../../collapse/NodeBody";
 import { BuildModeOnly } from "../BuildModeOnly";
 import { CodeBlockEditor } from "./CodeBlockEditor";
+import { CodeBlockWarningsNotice } from "./CodeBlockWarningsNotice";
+import { useCodeBlockWarnings } from "./useCodeBlockWarnings";
 import { NodeHeader } from "../components/NodeHeader";
 import { getCodeBlockTitle } from "../types";
 import type { CodeBlockNode } from "./types";
@@ -19,6 +22,9 @@ function CodeBlockNode({ id, data }: NodeProps<CodeBlockNode>) {
   const { data: workflowRun } = useWorkflowRunQuery();
   const { open } = useCollapseContext();
   const blockTitle = getCodeBlockTitle({ prompt: data.prompt });
+  const warnings = useCodeBlockWarnings(
+    useMemo(() => [{ label, code: data.code }], [label, data.code]),
+  );
   const workflowRunIsRunningOrQueued =
     workflowRun && statusIsRunningOrQueued(workflowRun);
   const thisBlockIsTargetted =
@@ -60,6 +66,7 @@ function CodeBlockNode({ id, data }: NodeProps<CodeBlockNode>) {
           type="code"
           blockTitle={blockTitle}
         />
+        <CodeBlockWarningsNotice warnings={warnings} />
         <NodeBody>
           <BuildModeOnly>
             <CodeBlockEditor blockId={id} />

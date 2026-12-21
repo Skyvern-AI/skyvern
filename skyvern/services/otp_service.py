@@ -202,6 +202,17 @@ def otp_sources_checked(
                     read_fact = f"{unreadable} message{'s' if unreadable != 1 else ''} could not be read"
                 else:
                     read_fact = "no messages read"
+                spam_refused = sum(
+                    count
+                    for credential_id, count in source.spam_refused_by_credential.items()
+                    if credential_id in connected
+                )
+                if spam_refused:
+                    # Inside the inbox clause, so "no messages read" never stands alone while code mail lies in Spam.
+                    read_fact += (
+                        f", {spam_refused} Spam message{'s' if spam_refused != 1 else ''} left unread "
+                        "(sender not verified for this site)"
+                    )
                 plural = "es" if inboxes != 1 else ""
                 # Coverage shares the clause with the read fact, which on its own would hide an inbox
                 # that failed or was still in flight whenever a sibling inbox answered.
@@ -494,6 +505,9 @@ def _registrable_url_domain(url: str, *, host_fallback: bool = True) -> str | No
         return None
     extracted = _DOMAIN_EXTRACT(hostname)
     return extracted.top_domain_under_public_suffix or (hostname.casefold() if host_fallback else None)
+
+
+registrable_url_domain = _registrable_url_domain
 
 
 def _forwarded_magic_link_matches_task_site(otp_value: OTPValue, source: str | None, task_url: str | None) -> bool:

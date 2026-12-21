@@ -4,8 +4,11 @@ import type * as Skyvern from "../index.js";
 
 export type ForLoopBlockLoopBlocksItem =
     | Skyvern.ForLoopBlockLoopBlocksItem.Action
+    | Skyvern.ForLoopBlockLoopBlocksItem.AgentStep
     | Skyvern.ForLoopBlockLoopBlocksItem.Code
+    | Skyvern.ForLoopBlockLoopBlocksItem.ComputerUse
     | Skyvern.ForLoopBlockLoopBlocksItem.Conditional
+    | Skyvern.ForLoopBlockLoopBlocksItem.DataExport
     | Skyvern.ForLoopBlockLoopBlocksItem.DownloadToS3
     | Skyvern.ForLoopBlockLoopBlocksItem.EmailInbox
     | Skyvern.ForLoopBlockLoopBlocksItem.Extraction
@@ -18,19 +21,23 @@ export type ForLoopBlockLoopBlocksItem =
     | Skyvern.ForLoopBlockLoopBlocksItem.GotoUrl
     | Skyvern.ForLoopBlockLoopBlocksItem.HttpRequest
     | Skyvern.ForLoopBlockLoopBlocksItem.HumanInteraction
+    | Skyvern.ForLoopBlockLoopBlocksItem.IntegrationAction
     | Skyvern.ForLoopBlockLoopBlocksItem.Login
     | Skyvern.ForLoopBlockLoopBlocksItem.Navigation
     | Skyvern.ForLoopBlockLoopBlocksItem.PdfFill
     | Skyvern.ForLoopBlockLoopBlocksItem.PdfParser
+    | Skyvern.ForLoopBlockLoopBlocksItem.PowerbiQuery
     | Skyvern.ForLoopBlockLoopBlocksItem.PrintPage
     | Skyvern.ForLoopBlockLoopBlocksItem.SendEmail
     | Skyvern.ForLoopBlockLoopBlocksItem.SplitPdf
     | Skyvern.ForLoopBlockLoopBlocksItem.Task
     | Skyvern.ForLoopBlockLoopBlocksItem.TaskV2
+    | Skyvern.ForLoopBlockLoopBlocksItem.Terminate
     | Skyvern.ForLoopBlockLoopBlocksItem.TextPrompt
     | Skyvern.ForLoopBlockLoopBlocksItem.UploadToS3
     | Skyvern.ForLoopBlockLoopBlocksItem.Validation
     | Skyvern.ForLoopBlockLoopBlocksItem.Wait
+    | Skyvern.ForLoopBlockLoopBlocksItem.WebSearch
     | Skyvern.ForLoopBlockLoopBlocksItem.WhileLoop
     | Skyvern.ForLoopBlockLoopBlocksItem.WorkflowTrigger;
 
@@ -39,12 +46,24 @@ export namespace ForLoopBlockLoopBlocksItem {
         block_type: "action";
     }
 
+    export interface AgentStep extends Skyvern.AgentStepBlock {
+        block_type: "agent_step";
+    }
+
     export interface Code extends Skyvern.CodeBlock {
         block_type: "code";
     }
 
+    export interface ComputerUse extends Skyvern.ComputerUseBlock {
+        block_type: "computer_use";
+    }
+
     export interface Conditional extends Skyvern.ConditionalBlock {
         block_type: "conditional";
+    }
+
+    export interface DataExport extends Skyvern.DataExportBlock {
+        block_type: "data_export";
     }
 
     export interface DownloadToS3 extends Skyvern.DownloadToS3Block {
@@ -95,6 +114,10 @@ export namespace ForLoopBlockLoopBlocksItem {
         block_type: "human_interaction";
     }
 
+    export interface IntegrationAction extends Skyvern.IntegrationActionBlock {
+        block_type: "integration_action";
+    }
+
     export interface Login extends Skyvern.LoginBlock {
         block_type: "login";
     }
@@ -109,6 +132,10 @@ export namespace ForLoopBlockLoopBlocksItem {
 
     export interface PdfParser extends Skyvern.PdfParserBlock {
         block_type: "pdf_parser";
+    }
+
+    export interface PowerbiQuery extends Skyvern.PowerBiQueryBlock {
+        block_type: "powerbi_query";
     }
 
     export interface PrintPage extends Skyvern.PrintPageBlock {
@@ -131,6 +158,10 @@ export namespace ForLoopBlockLoopBlocksItem {
         block_type: "task_v2";
     }
 
+    export interface Terminate extends Skyvern.TerminateBlock {
+        block_type: "terminate";
+    }
+
     export interface TextPrompt extends Skyvern.TextPromptBlock {
         block_type: "text_prompt";
     }
@@ -145,6 +176,10 @@ export namespace ForLoopBlockLoopBlocksItem {
 
     export interface Wait extends Skyvern.WaitBlock {
         block_type: "wait";
+    }
+
+    export interface WebSearch extends Skyvern.WebSearchBlock {
+        block_type: "web_search";
     }
 
     export interface WhileLoop extends Skyvern.WhileLoopBlock {

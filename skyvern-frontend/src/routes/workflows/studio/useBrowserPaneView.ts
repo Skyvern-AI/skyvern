@@ -39,12 +39,16 @@ type BrowserPaneViewState = {
   // back to the workflow's latest run in the edit context.
   inspectingRun: boolean;
   debugBrowserSessionId: string | null;
+  // The debug browser runs on this desktop machine, which has no stream.
+  debugMachineId: string | null;
   // The inspected run executes in the live debug session, so its live view is
   // the shared singleton stream — never a second socket to the same browser.
   runInDebugSession: boolean;
   // What the Live view shows: the shared debug-session singleton, or the
   // inspected run's own per-run stream (running outside the debug session).
   liveSurface: LiveSurface;
+  // The open running browser the chat switched to; the Live view shows it in place of the debug browser.
+  runningBrowserSessionId: string | null;
   emberBrowserFocused: boolean;
   // The inspected run's own browser is known to be closed; false while it is open or not yet read.
   runBrowserClosed: boolean;
@@ -70,6 +74,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     enabled: false,
   });
   const debugBrowserSessionId = debugSession?.browser_session_id ?? null;
+  const debugMachineId = debugSession?.desktop_machine_id ?? null;
   const intent = useStudioBrowserStore((s) => s.view);
   const setViewIntent = useStudioBrowserStore((s) => s.setView);
   const pinNonce = useRunViewStore((s) => s.pinNonce);
@@ -162,6 +167,18 @@ export function useBrowserPaneView(): BrowserPaneViewState {
       : null,
   );
   const runBrowserOpen = runBrowserState === true;
+  const chatBrowserSessionId = useStudioBrowserStore(
+    (s) => s.emberRunningBrowserSessionId,
+  );
+  const runningBrowserSessionId =
+    useBrowserSessionOpen(
+      chatBrowserSessionId !== debugBrowserSessionId
+        ? chatBrowserSessionId
+        : null,
+      30_000,
+    ) === true
+      ? chatBrowserSessionId
+      : null;
   const emberBrowserSurface =
     emberFocusSessionId == null
       ? null
@@ -226,6 +243,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     running: visuals.running,
     runInDebugSession,
     hasRunId: runId != null,
+    runningBrowserSelected: runningBrowserSessionId != null,
   });
   const liveSurface = emberTestStarting ? "starting" : resolvedLiveSurface;
 
@@ -236,14 +254,19 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     runId,
     inspectingRun: explicit,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
+    runningBrowserSessionId,
     emberBrowserFocused,
     runBrowserClosed: runBrowserState === false,
     recordingAvailable,
     screenshotsAvailable,
     liveAvailable:
-      visuals.running || debugBrowserSessionId != null || emberBrowserFocused,
+      visuals.running ||
+      debugBrowserSessionId != null ||
+      emberBrowserFocused ||
+      runningBrowserSessionId != null,
   };
 }
 
@@ -251,6 +274,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
 // Null until the session is read.
 function useBrowserSessionOpen(
   browserSessionId: string | null,
+  pollMs = 5000,
 ): boolean | null {
   const credentialGetter = useCredentialGetter();
   const { data } = useQuery<BrowserSession>({
@@ -266,7 +290,7 @@ function useBrowserSessionOpen(
     refetchInterval: (query) =>
       query.state.data?.completed_at || query.state.status === "error"
         ? false
-        : 5000,
+        : pollMs,
   });
   if (
     browserSessionId == null ||

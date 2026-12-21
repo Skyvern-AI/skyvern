@@ -117,7 +117,7 @@ from skyvern.forge.sdk.services.request_principal import (
 )
 from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
-from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
 from skyvern.schemas.emails import EmailOrganizeAction, GmailSendErrorCode, GmailSendOutcome
 from skyvern.schemas.run_enums import RunEngine, RunType
@@ -188,7 +188,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
-    from skyvern.schemas.runs import WorkflowRunRequest, WorkflowRunResponse
+    from skyvern.schemas.runs import WorkflowRunRequest
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
@@ -500,6 +500,7 @@ class CodeBlockEngineFailure:
     # Decided by the executor from the runner's typed code, so it survives when redaction empties the reason.
     failure_kind: CodeBlockFailureKind | None = None
     code_failure: CodeFailure | None = None
+    page_operation_budget: PageOperationBudget | None = None
 
 
 DownloadClaimOutcome = Literal["returned_proven", "returned_unproven", "raised"]
@@ -1220,6 +1221,11 @@ class AgentFunction:
     async def google_gmail_organize_available(self) -> bool:
         return False
 
+    async def get_email_judge_llm_key(
+        self, *, organization_id: str, workflow_permanent_id: str, credential_id: str | None, checked_label: str | None
+    ) -> str | None:
+        return None
+
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
         return False
 
@@ -1343,6 +1349,8 @@ class AgentFunction:
         received_since_run_start: bool = False,
         received_after: str | None = None,
         skip_known_senders: bool = False,
+        has_skip_senders: bool = False,
+        checked_label: str | None = None,
         exclude_message_ids: list[str] | None = None,
         native_organize: bool = False,
         custody_organize: bool = False,
@@ -1383,8 +1391,12 @@ class AgentFunction:
         grants: list[str],
         native_organize: bool = False,
         custody_organize: bool = False,
+        checked_only: bool = False,
     ) -> None:
-        """Apply the block's saved organize action to emails its own connected-account listing returned."""
+        """Apply the block's saved organize action to emails its own connected-account listing returned.
+
+        With ``checked_only`` the emails get the block's checked label and no other change.
+        """
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
     async def send_gmail_for_run(
@@ -2848,6 +2860,12 @@ class AgentFunction:
     ) -> None:
         """Cloud raises 403 unless the approving caller may make the card's organization skill change now."""
 
+    async def should_retire_debug_prewarm(
+        self, *, browser_vendor: str | None, organization_id: str, workflow_permanent_id: str
+    ) -> bool:
+        """Whether the published prewarm is incompatible with the workflow's browser policy."""
+        return False
+
     async def browser_context_route_handlers_allowed(self, **_: Any) -> bool:
         return True
 
@@ -2977,15 +2995,59 @@ class AgentFunction:
         """Cloud may request desktop input stop after a run becomes terminal."""
         return
 
+    async def is_run_desktop_targeted(self, *, organization_id: str, workflow_run_id: str) -> bool:
+        return False
+
     async def start_desktop_targeted_workflow_run(
         self,
         *,
         organization_id: str,
         desktop_machine_id: str,
         workflow_run_request: WorkflowRunRequest,
-        create: Callable[[str], Awaitable[WorkflowRunResponse]],
-    ) -> WorkflowRunResponse:
+        create: Callable[[str], Awaitable[_T]],
+        started_by: str | None = None,
+    ) -> _T:
         """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def desktop_machine_for_browser_session(self, organization_id: str, browser_session_id: str) -> str | None:
+        """The machine hosting a browser session; None for a hosted or external one."""
+        return None
+
+    async def check_browser_session_fits_run(
+        self, *, organization_id: str, browser_session_id: str, misfit: str | None
+    ) -> None:
+        """Cloud refuses a run whose `misfit` step a machine-hosted browser session can't run."""
+        return None
+
+    async def start_browser_session_run(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        drives_desktop: Callable[[], Awaitable[bool]],
+        create: Callable[[], Awaitable[WorkflowRun]],
+    ) -> WorkflowRun:
+        """Cloud checks the caller may drive the desktop of a machine hosting the session before creating the run."""
+        return await create()
+
+    async def bind_browser_session_desktop(
+        self, *, organization_id: str, run_id: str, browser_session_id: str, engines: frozenset[RunEngine]
+    ) -> bool:
+        """Cloud gives a run's computer_use blocks the desktop of the machine hosting `browser_session_id`, under
+        that session's lease; False when no machine hosts it."""
+        return False
+
+    async def check_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, replacing: str | None
+    ) -> None:
+        """Cloud refuses a move onto the machine before the current browser is closed."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def create_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, timeout_minutes: int
+    ) -> PersistentBrowserSession:
+        """Cloud opens a browser session hosted by the machine's own browser, holding the machine until it closes."""
         raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
 
     async def authorize_desktop_targeted_schedule(
@@ -3008,11 +3070,18 @@ class AgentFunction:
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
 
     async def ember_test_machine(
-        self, *, organization_id: str, workflow: Workflow, requested: str | None
+        self,
+        *,
+        organization_id: str,
+        workflow: Workflow,
+        requested: str | None,
+        preferred: str | None = None,
+        labels: Collection[str] | None = None,
     ) -> EmberTestMachine | str:
-        """Cloud picks the machine an Ember test of `workflow` runs on: the active one `requested` names (by name or
-        id), else the first free Ready machine by name. A string says why none can, for the model to read."""
-        del organization_id, workflow, requested
+        """Cloud picks the machine an Ember test of `workflow` (only the `labels` blocks, when given) runs on: the
+        active one `requested` names (by name or id), else `preferred` when it is free and Ready, else the first free
+        Ready machine by name. A string says why none can, for the model to read."""
+        del organization_id, workflow, requested, preferred, labels
         return "This server has no desktop machines, so a workflow with computer_use blocks cannot be test-run here."
 
     async def create_ember_test_run_on_machine(
@@ -3097,6 +3166,9 @@ class AgentFunction:
     def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
         """What no available browser infrastructure can start a session with, when that refused the session."""
         return None
+
+    async def browser_session_has_external_downloads(self, browser_session_id: str) -> bool:
+        return False
 
     def browser_session_profile_capture_fixed(self, browser_session: PersistentBrowserSession) -> bool:
         """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""
@@ -3340,23 +3412,6 @@ class AgentFunction:
     async def should_shadow_extraction_cache_hit(self, task: Task) -> bool:
         """Cloud-overridable sample gate for extract-information shadow mode. OSS no-op."""
         return False
-
-    async def lookup_cross_run_extraction_cache(
-        self,
-        workflow_permanent_id: str | None,
-        cache_key: str,
-    ) -> Any | None:
-        """Cross-run (wpid-scoped) extraction-cache read. OSS no-op."""
-        return None
-
-    async def store_cross_run_extraction_cache(
-        self,
-        workflow_permanent_id: str | None,
-        cache_key: str,
-        value: Any,
-    ) -> None:
-        """Cross-run (wpid-scoped) extraction-cache write. OSS no-op."""
-        return None
 
     async def collect_virtualized_grid_rows(self, *, task: Task, page: Page) -> str | None:
         """Harvest the complete row set of a server-windowed virtualized data grid and
@@ -4320,11 +4375,14 @@ class AgentFunction:
                         upstream, OUTBOUND_RESPONSE_LIMIT_BYTES
                     )
                     response = aiohttp_helper.buffered_httpx_response(upstream, body)
+                    response_text = await aiohttp_helper.decode_response_text_off_loop(
+                        response.headers.get("content-type", ""), response.content
+                    )
         except TimeoutError as e:
             raise httpx.ReadTimeout(f"TOTP verification request exceeded {timeout_seconds}s") from e
         return TOTPVerificationResponse(
             status_code=response.status_code,
-            body=response.text,
+            body=response_text,
             # Original casing, as the earlier aiohttp path returned; otp_service's Content-Type gate is case-sensitive.
             headers={key.decode("latin-1"): value.decode("latin-1") for key, value in response.headers.raw},
         )

@@ -44,6 +44,8 @@ class EmberTestMachine(NamedTuple):
 
     machine_id: str
     name: str
+    # Why the preferred machine was passed over, when one was.
+    note: str | None = None
 
 
 class EmberTestMachineUnavailable(Exception):

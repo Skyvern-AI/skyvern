@@ -1,3 +1,10 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneList,
+  PhoneListMessage,
+  PhoneListSkeleton,
+} from "@/components/phone/PhoneList";
+import { VaultPhoneCard } from "./VaultPhoneCard";
 import { OnePasswordIcon } from "@/components/icons/OnePasswordIcon";
 import { isAxiosError } from "axios";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -118,6 +125,7 @@ function OnePasswordCredentialsList({ search, folderId }: Props) {
       setRefreshMessage("Couldn’t refresh 1Password credentials.");
     },
   });
+  const isPhone = useIsBelowMd();
   const normalizedSearch = search?.trim().toLowerCase() ?? "";
 
   const passwordItems = useMemo(
@@ -169,16 +177,22 @@ function OnePasswordCredentialsList({ search, folderId }: Props) {
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium">1Password</p>
           <p className="text-sm text-neutral-600 dark:text-slate-400">
-            Read-only — managed in your 1Password account
+            {isPhone
+              ? "Managed in 1Password"
+              : "Read-only — managed in your 1Password account"}
           </p>
         </div>
       </div>
       {showHeaderImport || canRefresh ? (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 max-md:w-full">
           {showHeaderImport && (
             <ImportOnePasswordDialog
               trigger={
-                <Button variant="secondary" size="sm">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="max-md:h-11 max-md:w-full max-md:text-sm"
+                >
                   Import from 1Password
                 </Button>
               }
@@ -187,6 +201,7 @@ function OnePasswordCredentialsList({ search, folderId }: Props) {
           {canRefresh && (
             <Button
               variant="outline"
+              className="max-md:h-11 max-md:w-full max-md:text-sm"
               size="sm"
               disabled={refreshMutation.isPending}
               onClick={() => {
@@ -208,10 +223,13 @@ function OnePasswordCredentialsList({ search, folderId }: Props) {
     </div>
   );
 
+  if (isPhone && isLoading && !folderId) return <PhoneListSkeleton rows={1} />;
   if (folderId || isLoading) {
     return null;
   }
 
+  if (isError && isPhone)
+    return <PhoneListMessage>Couldn’t load 1Password items.</PhoneListMessage>;
   if (isError) {
     return (
       <div className="space-y-4">
@@ -269,7 +287,11 @@ function OnePasswordCredentialsList({ search, folderId }: Props) {
             <div className="mt-3">
               <ImportOnePasswordDialog
                 trigger={
-                  <Button variant="secondary" size="sm">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="max-md:h-11 max-md:w-full max-md:text-sm"
+                  >
                     Import from 1Password
                   </Button>
                 }
@@ -296,54 +318,70 @@ function OnePasswordCredentialsList({ search, folderId }: Props) {
           {refreshMessage}
         </p>
       )}
-      <div className="space-y-5">
-        {filteredItems.map((item) => (
-          <div
-            className="flex gap-5 rounded-lg bg-slate-elevation2 p-4"
-            key={`${item.vault_id}:${item.item_id}`}
-          >
-            <div className="flex w-48 items-center gap-2">
-              <OnePasswordIcon className="size-5 shrink-0" />
-              <div className="min-w-0 space-y-1">
-                <p className="truncate" title={item.title}>
-                  {item.title}
-                </p>
-                <p className="text-sm text-neutral-600 dark:text-slate-400">
-                  {item.vault_name}
-                </p>
-              </div>
-            </div>
-            <div className="flex gap-5 border-l pl-5">
-              <div className="shrink-0 space-y-2">
-                {item.url && (
+      {isPhone ? (
+        <PhoneList>
+          {filteredItems.map((item) => (
+            <VaultPhoneCard
+              key={`${item.vault_id}:${item.item_id}`}
+              vaultName={item.vault_name}
+              vaultId={item.vault_id}
+              title={item.title}
+              icon={<OnePasswordIcon className="size-5" />}
+              url={item.url}
+              itemId={item.item_id}
+            />
+          ))}
+        </PhoneList>
+      ) : (
+        <div className="space-y-5">
+          {filteredItems.map((item) => (
+            <div
+              className="flex gap-5 rounded-lg bg-slate-elevation2 p-4"
+              key={`${item.vault_id}:${item.item_id}`}
+            >
+              <div className="flex w-48 items-center gap-2">
+                <OnePasswordIcon className="size-5 shrink-0" />
+                <div className="min-w-0 space-y-1">
+                  <p className="truncate" title={item.title}>
+                    {item.title}
+                  </p>
                   <p className="text-sm text-neutral-600 dark:text-slate-400">
-                    Website
+                    {item.vault_name}
                   </p>
-                )}
-                <p className="text-sm text-neutral-600 dark:text-slate-400">
-                  Vault ID
-                </p>
-                <p className="text-sm text-neutral-600 dark:text-slate-400">
-                  Item ID
-                </p>
+                </div>
               </div>
-              <div className="min-w-0 space-y-2">
-                {item.url && (
-                  <p className="truncate text-sm" title={item.url}>
-                    {getHostname(item.url) ?? item.url}
+              <div className="flex gap-5 border-l pl-5">
+                <div className="shrink-0 space-y-2">
+                  {item.url && (
+                    <p className="text-sm text-neutral-600 dark:text-slate-400">
+                      Website
+                    </p>
+                  )}
+                  <p className="text-sm text-neutral-600 dark:text-slate-400">
+                    Vault ID
                   </p>
-                )}
-                <p className="truncate text-sm" title={item.vault_id}>
-                  {item.vault_id}
-                </p>
-                <p className="truncate text-sm" title={item.item_id}>
-                  {item.item_id}
-                </p>
+                  <p className="text-sm text-neutral-600 dark:text-slate-400">
+                    Item ID
+                  </p>
+                </div>
+                <div className="min-w-0 space-y-2">
+                  {item.url && (
+                    <p className="truncate text-sm" title={item.url}>
+                      {getHostname(item.url) ?? item.url}
+                    </p>
+                  )}
+                  <p className="truncate text-sm" title={item.vault_id}>
+                    {item.vault_id}
+                  </p>
+                  <p className="truncate text-sm" title={item.item_id}>
+                    {item.item_id}
+                  </p>
+                </div>
               </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

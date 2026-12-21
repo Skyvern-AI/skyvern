@@ -570,12 +570,13 @@ def _resolve_legacy_download_path(candidate_path: str, *, organization_id: str |
     """Resolve a legacy file:// path inside repository downloads or registered download snapshots.
 
     Containment is checked on the realpath with commonpath, so dot segments, percent-decoded dot
-    segments, symlinks, and sibling directories such as ``downloads-evil`` cannot escape.
+    segments, symlinks, and sibling directories such as ``downloads-evil`` cannot escape. The
+    startswith tests are implied by commonpath; they are the form CodeQL's py/path-injection accepts.
     """
     allowed_dir = os.path.realpath(os.path.join(REPO_ROOT_DIR, "downloads"))
     resolved_path = os.path.realpath(candidate_path)
     try:
-        if os.path.commonpath((allowed_dir, resolved_path)) == allowed_dir:
+        if os.path.commonpath((allowed_dir, resolved_path)) == allowed_dir and resolved_path.startswith(allowed_dir):
             return resolved_path
     except ValueError:
         pass
@@ -594,6 +595,7 @@ def _resolve_legacy_download_path(candidate_path: str, *, organization_id: str |
                     os.path.commonpath((root, organization_root)) == root
                     and os.path.commonpath((root, resolved_path)) == root
                     and os.path.commonpath((organization_root, resolved_path)) == organization_root
+                    and resolved_path.startswith(organization_root)
                 ):
                     return resolved_path
             except ValueError:
@@ -1103,8 +1105,11 @@ def validate_local_file_path(candidate_path: str, run_id: str | None) -> str:
     allowed_dir = os.path.realpath(os.path.join(settings.DOWNLOAD_PATH, str(run_id)))
     resolved = os.path.realpath(candidate_path)
 
-    # The resolved path must be the allowed dir itself or a child of it
-    if resolved != allowed_dir and not resolved.startswith(allowed_dir + os.sep):
+    # The resolved path must be the allowed dir itself or a child of it. The bare prefix test is implied by that; it is
+    # the containment form CodeQL's py/path-injection query accepts.
+    if not resolved.startswith(allowed_dir) or (
+        resolved != allowed_dir and not resolved.startswith(allowed_dir + os.sep)
+    ):
         LOG.warning(
             "Path traversal attempt blocked",
             candidate_path=candidate_path,

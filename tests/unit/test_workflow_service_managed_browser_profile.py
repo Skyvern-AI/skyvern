@@ -1574,6 +1574,7 @@ async def test_execute_workflow_persists_profile_when_only_finally_block_fails(
                     failure_reason="cleanup failed",
                     output_parameter_value=None,
                     sign_in_form_visible=False,
+                    failure_category=None,
                 ),
             )
         ),

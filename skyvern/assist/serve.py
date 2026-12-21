@@ -19,7 +19,15 @@ import httpx
 import structlog
 from anthropic import APIError, AsyncAnthropic
 
-from skyvern.assist.agent import Options, Outcome, Provider, anthropic_client, assist, pick_provider
+from skyvern.assist.agent import (
+    Options,
+    Outcome,
+    Provider,
+    anthropic_client,
+    assist,
+    pick_provider,
+    skyvern_model_url,
+)
 from skyvern.assist.helper import Helper, HelperError, HelperGone
 from skyvern.assist.session import assist_home
 
@@ -37,23 +45,28 @@ OPENROUTER_WARM_URL = "https://openrouter.ai/api/v1/key"
 class Clients:
     """Model clients kept warm between runs, keyed by API key so a new key in Settings gets a new client."""
 
-    anthropic: dict[str, AsyncAnthropic]
+    anthropic: dict[tuple[str, str | None], AsyncAnthropic]
     http: httpx.AsyncClient
 
-    def for_anthropic(self, key: str) -> AsyncAnthropic:
+    def for_provider(self, provider: Provider) -> AsyncAnthropic:
+        key = (provider.api_key, provider.base_url)
         if key not in self.anthropic:
-            self.anthropic[key] = anthropic_client(key)
+            self.anthropic[key] = anthropic_client(provider.api_key, provider.base_url)
         return self.anthropic[key]
 
     async def warm(self, provider: Provider) -> None:
         """Open the TLS connection the first model request will use."""
         try:
-            if provider.name == "anthropic":
-                client = self.for_anthropic(provider.api_key).with_options(timeout=WARM_SECONDS, max_retries=0)
+            if provider.messages_api:
+                client = self.for_provider(provider).with_options(timeout=WARM_SECONDS, max_retries=0)
                 await client.models.list(limit=1)
             elif provider.name == "openrouter":
                 await self.http.get(
                     OPENROUTER_WARM_URL, headers={"Authorization": f"Bearer {provider.api_key}"}, timeout=WARM_SECONDS
+                )
+            else:
+                await self.http.get(
+                    skyvern_model_url() + "/v1/models", headers=provider.chat_auth, timeout=WARM_SECONDS
                 )
         except (APIError, httpx.HTTPError) as error:
             LOG.info("Assist warm-up request failed", provider=provider.name, error=str(error)[:200])
@@ -180,8 +193,10 @@ class Server:
                 interactive=False,
                 save_workflow=False,
                 auto_approve=os.environ.get("SKYVERN_ASSIST_AUTO_APPROVE", "") in ("1", "true", "yes"),
+                ui_tree=self.base_options.ui_tree
+                and os.environ.get("SKYVERN_ASSIST_UI_TREE", "1") not in ("0", "false", "no"),
             )
-            client = self.clients.for_anthropic(chosen.api_key) if chosen.name == "anthropic" else None
+            client = self.clients.for_provider(chosen) if chosen.messages_api else None
             outcome = await assist(
                 prompt,
                 command,
@@ -191,12 +206,12 @@ class Server:
                 stdin=None,
                 out=out,
                 client=client,
-                http=self.clients.http if chosen.name == "openrouter" else None,
+                http=None if chosen.messages_api else self.clients.http,
                 helper=helper,
             )
-            if outcome.message.startswith("The model request failed") and chosen.name == "anthropic":
+            if outcome.message.startswith("The model request failed") and chosen.messages_api:
                 # A network drop can leave dead connections in the pool; the next run starts on a fresh client.
-                stale = self.clients.anthropic.pop(chosen.api_key, None)
+                stale = self.clients.anthropic.pop((chosen.api_key, chosen.base_url), None)
                 if stale is not None:
                     await stale.close()
         except asyncio.CancelledError:

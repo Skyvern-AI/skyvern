@@ -112,6 +112,18 @@ function cardStepReturned(
   });
 }
 
+function cardStepRefusalShown(reason: string, organizationId?: string): void {
+  capture("billing.card_step.refusal_shown", {
+    reason,
+    ...(organizationId
+      ? {
+          organization_id: organizationId,
+          $groups: { organization: organizationId },
+        }
+      : {}),
+  });
+}
+
 // -- Tour events --
 
 function tourStarted(surface: Surface): void {
@@ -289,6 +301,7 @@ export const OnboardingTelemetry = {
   dropOff,
   cardStepViewed,
   cardStepReturned,
+  cardStepRefusalShown,
   tourStarted,
   tourStepViewed,
   tourCompleted,

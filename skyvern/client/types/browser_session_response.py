@@ -5,6 +5,9 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .browser_session_response_source import BrowserSessionResponseSource
+from .browser_settings import BrowserSettings
+from .browser_settings_receipt import BrowserSettingsReceipt
 from .extensions import Extensions
 from .file_info import FileInfo
 from .persistent_browser_type import PersistentBrowserType
@@ -50,6 +53,11 @@ class BrowserSessionResponse(UniversalBaseModel):
     Url for connecting to the browser
     """
 
+    browser_address_redacted: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Whether the browser address was withheld because this caller cannot connect
+    """
+
     app_url: typing.Optional[str] = pydantic.Field(default=None)
     """
     Url for the browser session page
@@ -73,6 +81,16 @@ class BrowserSessionResponse(UniversalBaseModel):
     generate_browser_profile: typing.Optional[bool] = pydantic.Field(default=None)
     """
     Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile.
+    """
+
+    browser_settings: typing.Optional[BrowserSettings] = pydantic.Field(default=None)
+    """
+    Browser settings requested when the session was created.
+    """
+
+    browser_settings_receipt: typing.Optional[BrowserSettingsReceipt] = pydantic.Field(default=None)
+    """
+    What the browser reported after launch for the requested settings. Null until it is measured, and always null when no settings were requested.
     """
 
     vnc_streaming_supported: typing.Optional[bool] = pydantic.Field(default=None)
@@ -105,6 +123,11 @@ class BrowserSessionResponse(UniversalBaseModel):
     Timestamp when the session was completed
     """
 
+    created_by: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ID of the user who created the session, or `copilot`. `copilot` means Ember.
+    """
+
     created_at: dt.datetime = pydantic.Field()
     """
     Timestamp when the session was created (the timestamp for the initial request)
@@ -118,6 +141,21 @@ class BrowserSessionResponse(UniversalBaseModel):
     deleted_at: typing.Optional[dt.datetime] = pydantic.Field(default=None)
     """
     Timestamp when the session was deleted, if applicable
+    """
+
+    warning: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Advisory message about how the request was adjusted, if it was. Set when a requested timeout above the maximum was capped at creation, when an extension was granted less than it asked for, or when an extension was accepted but not yet confirmed; null otherwise.
+    """
+
+    source: typing.Optional[BrowserSessionResponseSource] = pydantic.Field(default=None)
+    """
+    "external" for a browser the caller registered and runs itself; "managed" for one Skyvern runs.
+    """
+
+    remaining_lifetime_seconds: typing.Optional[int] = pydantic.Field(default=None)
+    """
+    Seconds left before a registered external browser's fixed deadline. Null for managed sessions and once the session has ended.
     """
 
     if IS_PYDANTIC_V2:

@@ -83,7 +83,7 @@ Give each integration its own key, so you can revoke one without breaking the ot
 3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
 4. Click **Create key**, then copy the key. It is shown once.
 
-Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a full-access key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
+Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
 
 ### Revoke a key
 
@@ -297,7 +297,7 @@ One credit is $0.001. Credits are charged for what the browser and the AI do:
 | Agent block tool call, including reads of the run's data (not counting `finish`) | 30 ($0.03) |
 | Text Prompt or PDF Fill block | 30 ($0.03) per block |
 
-A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
+A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
 
 A Code block that performs no browser actions is charged one cached action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
 
@@ -313,11 +313,13 @@ New accounts start with a 14-day free trial: 30,000 credits and Hobby plan limit
 
 One exception: if Settings → Billing says that you move to a plan on a date, we charge that plan on that date and it renews monthly. There you can switch plans, start your plan early, or cancel. Cancelling turns off that charge: you keep the trial until day 14 and are not charged. To undo the cancellation, choose Resume trial there any time before day 14.
 
-A prepaid card starts no trial. Your card is saved, and the card step says that prepaid cards can't start the free trial. Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
+When a card starts no trial, the card step shows a warning box titled **Your free trial didn't start**, with the reason and an **Update your card** link. The main button changes to **Try again with a card**, or to **Agree and try again** when Settings → Billing says that you move to a plan on a date. The box stays if you reload the page, and clears when you start another card attempt.
 
-A card whose security code check fails starts no trial either. Your card is saved, and the card step reads **Your card was saved. To start the free trial, check your card's security code and try again, or add another card.** Add the card again with the right code, add another card, or choose **Subscribe now without a trial**.
+A prepaid card starts no trial. Your card is saved, and the box reads **Prepaid cards can't start the free trial. Nothing was charged. Add a credit or debit card, or subscribe now without a trial.** Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
 
-A card whose billing postal code check fails starts no trial. Your card is saved, and the card step reads **Your card was saved, but its billing postal code couldn't be verified. To start the free trial, check the postal code your card issuer has on file and try again, or add another card.** The same options apply: add the card again with the right postal code, add another card, or choose **Subscribe now without a trial**.
+A card whose security code check fails starts no trial either. Your card is saved, and the box reads **Your bank couldn't confirm the card's security code (CVC). Nothing was charged. Add the card again with the right code, or add another card.** Add the card again with the right code, add another card, or choose **Subscribe now without a trial**.
+
+A card whose billing postal code check fails starts no trial. Your card is saved, and the box reads **Your bank couldn't confirm the card's billing postal code. Nothing was charged. Add the card again with the postal code your bank has on file, or add another card.** The same options apply: add the card again with the right postal code, add another card, or choose **Subscribe now without a trial**.
 
 ### Plans
 

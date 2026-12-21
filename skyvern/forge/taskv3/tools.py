@@ -153,7 +153,7 @@ from skyvern.forge.taskv3.loop import (
     set_request_record_on_error,
     telemetry_hash,
 )
-from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
+from skyvern.forge.taskv3.pre_submit_capture import WRITE_FIELD_STATE_JS, UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
@@ -174,8 +174,10 @@ from skyvern.webeye.browser_artifacts import HeldDownloadCopy
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
+    DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
     DownloadTally,
     begin_replay_candidate_hold,
+    download_capture_unavailable,
     download_tally_for_context,
     has_download_interceptor_for_context,
     replay_candidates_for_context,
@@ -188,6 +190,7 @@ from skyvern.webeye.frame_documents import (
     ensure_frame_document_recorder,
     save_frame_document,
 )
+from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
 from skyvern.webeye.navigation import (
     SelfGetNavigationTarget,
@@ -215,7 +218,6 @@ from skyvern.webeye.utils.flutter_semantics import (
 )
 from skyvern.webeye.utils.page import (
     OTP_INPUT_PRIVACY_JS,
-    OTP_SAFE_ELEMENT_HTML_JS,
     SECRET_VISUAL_MASK_SCRIPT,
     SkyvernFrame,
     apply_secret_visual_mask_to_locator,
@@ -674,12 +676,24 @@ _INERT_DIAGNOSIS_TOOL_NAMES = frozenset({"click", "hover", "type", "select_combo
 # page happens to duplicate, so `_rendered_target` stops paying a visibility round trip per match.
 _RENDERED_TARGET_MATCH_CAP = 12
 
+# A field whose value is never shown: a password input, a one-time-code box, or a field the page declares
+# `current-password`, which survives a show-password toggle (not `new-password`: pages put that on ordinary fields to
+# stop autofill). Needs OTP_INPUT_PRIVACY_JS in scope.
+_FIELD_SECRET_TEST_JS = (
+    "(el) => el.type === 'password' || isOtpInputValueSecret(el)"
+    " || /(^|\\s)current-password(\\s|$)/i.test(el.getAttribute('autocomplete') || '')"
+)
+_FIELD_VALUE_IS_SECRET_JS = "(el) => {" + OTP_INPUT_PRIVACY_JS + "return (" + _FIELD_SECRET_TEST_JS + ")(el);}"
+
 # One element's facts for a positional-selector note: tag, accessible name, current value or selection, and
 # whether it is one of `picks`. Returned uncut so Python masks hidden values before the display cut; a
 # password's or a one-time-code box's value is never read, as in observe and get_html.
 _POSITIONAL_ROW_JS = (
     "(el, picks) => {"
     + OTP_INPUT_PRIVACY_JS
+    + "const _fieldSecret = "
+    + _FIELD_SECRET_TEST_JS
+    + ";"
     + r"""
   let cut = false;
   const raw = (v) => {
@@ -713,7 +727,7 @@ _POSITIONAL_ROW_JS = (
   let kind = '', value = [];
   if (tag === 'select') { kind = 'selected'; value = Array.from(el.selectedOptions || []).map((o) => raw(o.text)); }
   else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) kind = el.checked ? 'checked' : 'unchecked';
-  else if (tag === 'input' && (type === 'password' || otp)) kind = el.value ? 'hidden' : 'empty';
+  else if (tag === 'input' && _fieldSecret(el)) kind = el.value ? 'hidden' : 'empty';
   else if (tag === 'input' || tag === 'textarea') { kind = el.value ? 'value' : 'empty'; value = el.value ? [raw(el.value)] : []; }
   const name = raw(nameOf());
   return { tag, name, kind, value, picked: (picks || []).includes(el), cut };
@@ -5778,6 +5792,9 @@ _LOOK_ENUM_JS = (
     r"""(() => {
 """
     + OTP_INPUT_PRIVACY_JS
+    + "const _fieldSecret = "
+    + _FIELD_SECRET_TEST_JS
+    + ";"
     + r"""
   const _roots = """
     + _SHADOW_ROOTS_JS
@@ -5830,7 +5847,7 @@ _LOOK_ENUM_JS = (
         const t = (el.getAttribute('type') || '').toLowerCase();
         // .value is a useful label for a text/submit field but is 'on'/junk for a checkbox or radio —
         // and is the SECRET for a password field, which (like observe) must never enter the legend.
-        const valuable = el.tagName === 'INPUT' && !['checkbox', 'radio', 'password'].includes(t) && !isOtpInputValueSecret(el) ? (el.value || '') : '';
+        const valuable = el.tagName === 'INPUT' && !['checkbox', 'radio'].includes(t) && !_fieldSecret(el) ? (el.value || '') : '';
         // Cap generously (not the 80-char display width): the value is masked for payload-minted
         // signed URLs Python-side, which needs the WHOLE URL to match by provenance before the label
         // is truncated for display. A tighter cap here would truncate the URL past recognition.
@@ -8005,6 +8022,10 @@ _TYPE_TARGET_PROBE_JS = (
     if (/^i?frame$/i.test(String(layer.tagName || ''))) out.occluder.frame = true;
     if (layerText.join('').trim()) { out.occluder.text = layerText; out.occluder.textCut = layerTextCut; }
     out.occluder.layerKind = layerKind;
+    if (layerKind === 'qualified') {
+      const submitter = el.closest('button, input');
+      out.nativeSubmit = !!submitter?.form && ['submit', 'image'].includes(submitter.type);
+    }
     // Which layer node this is, and the state of its controls, kept only in a realm the page cannot read or patch
     // (the same trust allowOwnLabel grants): a page that could reach the table could make one layer pass for another.
     if (LAYER_IDENTITY && layerKind === 'qualified' && arg.allowOwnLabel === true) {
@@ -8485,6 +8506,9 @@ _COLLATERAL_VALUES_JS = (
   }
   """
     + OTP_INPUT_PRIVACY_JS
+    + "const _fieldSecret = "
+    + _FIELD_SECRET_TEST_JS
+    + ";"
     + r"""
   const out = [];
   let seen = 0;
@@ -8493,8 +8517,8 @@ _COLLATERAL_VALUES_JS = (
     if (f.disabled || f.readOnly) continue;
     if (typeof f.value !== 'string') continue;
     const t = (f.getAttribute('type') || '').toLowerCase();
-    if (t === 'password' || t === 'hidden' || t === 'file' || t === 'checkbox' || t === 'radio') continue;
-    try { if (isOtpInputValueSecret(f)) continue; } catch (e) { continue; }
+    if (t === 'hidden' || t === 'file' || t === 'checkbox' || t === 'radio') continue;
+    try { if (_fieldSecret(f)) continue; } catch (e) { continue; }
     if (++seen > """
     + str(_COLLATERAL_SCAN_MAX)
     + r""") break;
@@ -8545,10 +8569,83 @@ _IS_PASSWORD_INPUT_JS = """(el) => {
 }"""
 _SECRET_FIELD_PROBE_TIMEOUT_MS = 2000
 
-# Same rule observe applies before it shows a field's value.
-_FIELD_VALUE_IS_SECRET_JS = (
-    "(el) => {" + OTP_INPUT_PRIVACY_JS + "return el.type === 'password' || isOtpInputValueSecret(el);}"
+# Getters read through the prototypes: a <form> exposes its named controls as own properties, so
+# <input name="matches"> makes form.matches that input.
+_PROTO_GETTERS_JS = r"""  const _getter = (proto, name) => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    return d && d.get ? d.get : function () { return this[name]; };
+  };
+  const _parentOf = _getter(Node.prototype, 'parentElement');
+  const _scrollLeftOf = _getter(Element.prototype, 'scrollLeft');
+  const _assignedSlotOf = _getter(Element.prototype, 'assignedSlot');
+  const _nextOf = _getter(Node.prototype, 'nextSibling');
+  const _firstChildOf = _getter(Node.prototype, 'firstChild');
+  const _nodeTypeOf = _getter(Node.prototype, 'nodeType');
+  const _contentOf = _getter(Node.prototype, 'textContent');
+  const _matches = Element.prototype.matches;
+  const _bcr = Element.prototype.getBoundingClientRect;
+"""
+
+# The first line of a get_html result whose field state could not be read: markup, then text.
+_FIELD_VALUES_UNREAD_NOTE = "[field values could not be read]"
+_SOME_FIELD_VALUES_UNREAD_NOTE = "[some field values could not be read; a dropdown may list every option]"
+
+# Markup carrying each field's live state, from an inert copy, code boxes and passwords masked. `whole` matches
+# page.content(), each <noscript> refilled from the live page since an inert copy escapes it.
+_FIELD_STATE_HTML_JS = (
+    "(element, whole) => {"
+    + OTP_INPUT_PRIVACY_JS
+    + _PROTO_GETTERS_JS
+    + r"""
+  const writeFieldState = """
+    + WRITE_FIELD_STATE_JS
+    + r""";
+  const rule = {
+    every: false,
+    secret: """
+    + _FIELD_SECRET_TEST_JS
+    + r""",
+    // A code box keeps its attributes for otpMaskHtmlCopy.
+    hide: (el, c) => { if (el.type === 'password' || !isOtpInputValueSecret(el)) c.removeAttribute('value'); },
+  };
+  const qsa = Element.prototype.querySelectorAll;
+  const outerOf = _getter(Element.prototype, 'outerHTML');
+  const innerOf = _getter(Element.prototype, 'innerHTML');
+  const source = whole ? document.documentElement : element;
+  if (!source) return '';
+  const clone = _getter(Node.prototype, 'ownerDocument').call(source).implementation.createHTMLDocument('')
+    .importNode(source, true);
+  const fields = 'input,textarea,select';
+  const live = Array.from(qsa.call(source, fields));
+  const copy = Array.from(qsa.call(clone, fields));
+  if (_matches.call(source, fields)) { live.unshift(source); copy.unshift(clone); }
+  let note = '';
+  try {
+    live.forEach((el, i) => writeFieldState(el, copy[i], rule));
+    // Root-like stand-ins, so a <form> whose named control shadows querySelectorAll still gets its code boxes masked.
+    const all = (root) => ({ nodeType: 11, querySelectorAll: (sel) => [root, ...qsa.call(root, sel)] });
+    otpMaskHtmlCopy(all(source), all(clone));
+  } catch (e) {
+    // A value the copy still spells may be a password or a code that was not reached, so no input keeps one.
+    for (const c of copy) if (c.localName === 'input') c.removeAttribute('value');
+    note = '"""
+    + _FIELD_VALUES_UNREAD_NOTE
+    + r"""\n';
+  }
+  const liveNoscripts = whole ? Array.from(qsa.call(source, 'noscript')) : [];
+  const copyNoscripts = whole ? Array.from(qsa.call(clone, 'noscript')) : [];
+  const marks = [];
+  if (liveNoscripts.length === copyNoscripts.length) {
+    const nonce = 'tv3noscript' + Math.random().toString(36).slice(2);
+    copyNoscripts.forEach((c, i) => { marks.push(nonce + i + 'x'); c.textContent = marks[i]; });
+  }
+  let html = outerOf.call(clone);
+  marks.forEach((mark, i) => { html = html.split(mark).join(innerOf.call(liveNoscripts[i])); });
+  if (!whole) return note + html;
+  return note + (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + html;
+}"""
 )
+_FIELD_STATE_HTML_JS_PAGE = "() => (" + _FIELD_STATE_HTML_JS + ")(null, true)"
 
 # A jQuery UI datepicker attached to the field declares the format and names it reads, and its own parser says whether
 # the field's value is a date in that format. Null for a field without one.
@@ -10797,6 +10894,447 @@ _CHOICE_PICK_JS = (
 _CHOICE_STATES_JS = "(_, hs) => hs.map(" + _CHOICE_STATE_OF_JS + ")"
 
 
+# A box the user cannot see. Needs _bcr in scope.
+_UNSEEN_JS = r"""(s) => {
+    const cs = window.getComputedStyle(s);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return true;
+    if (s.getAttribute('aria-hidden') === 'true') return true;
+    if (cs.display === 'contents') return false;
+    const r = _bcr.call(s);
+    return r.width < 2 || r.height < 2;
+  }"""
+# Parent across a shadow boundary. Needs _parentOf in scope.
+_COMPOSED_PARENT_JS = r"""(n) => {
+    const p = _parentOf.call(n);
+    if (p) return p;
+    const root = Node.prototype.getRootNode.call(n);
+    return root && root.nodeType === 11 ? root.host : null;
+  }"""
+
+# A component control's caption, slotted from the host's light DOM: the slots' assigned text, else the host's text when
+# the control is the only one in its root and the host holds bare text.
+_SLOTTED_TEXT_JS = r"""(el, host, peerSelOf, width) => {
+  let t = '';
+  let slots;
+  try { slots = el.querySelectorAll('slot'); } catch (e) { slots = []; }
+  for (const sl of slots) {
+    let nodes;
+    try { nodes = sl.assignedNodes({ flatten: true }); } catch (e) { continue; }
+    for (const n of nodes) t += ' ' + (n.nodeType === 1 ? (n.innerText || '') : (n.textContent || ''));
+  }
+  t = t.replace(/\s+/g, ' ').trim();
+  if (t) return t;
+  let root = null;
+  try { root = Node.prototype.getRootNode.call(el); } catch (e) { return ''; }
+  if (!root || root.nodeType !== 11) return '';
+  let peers;
+  try { peers = root.querySelectorAll(peerSelOf(el)); } catch (e) { return ''; }
+  if (peers.length !== 1 || peers[0] !== el) return '';
+  // Only a host whose light DOM is bare text is a caption; a card slotting headings and a body
+  // beside its one icon button would otherwise hand that button the whole card as its name.
+  let textOnly = true;
+  try { for (const n of host.childNodes) { if (n.nodeType !== 3) { textOnly = false; break; } } } catch (e) { return ''; }
+  if (!textOnly) return '';
+  return String(host.innerText || '').replace(/\s+/g, ' ').trim().slice(0, width);
+}"""
+
+# The test of what counts as a field (`_screen`, the phantom text-control drop). Needs _PROTO_GETTERS_JS, _normText,
+# _unseen, _composedParent, _visibleProxy and _offCanvas in scope.
+_FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
+  // off-window columns on the page, so an off-canvas center inside one must not drop the control.
+  const _hScrolledAncestor = (node) => {
+    // Through the prototype getter: <input name="parentElement"> makes form.parentElement that input, a cycle
+    // that would hang the whole page.evaluate.
+    for (let p = _parentOf.call(node); p; p = _parentOf.call(p)) {
+      // scrollLeft via the prototype getter too: a <form> with <input name="scrollLeft"> would
+      // otherwise shadow it with an always-truthy element and fake a scrolled ancestor.
+      if (_scrollLeftOf.call(p)) {
+        const ox = window.getComputedStyle(p).overflowX;
+        if (ox === 'auto' || ox === 'scroll') return true;
+      }
+    }
+    return false;
+  };
+  // v1 isElementVisible (domUtils.js) keeps a native control in an open shadow root even when CSS hides it behind
+  // a styled overlay; a closed dropdown host and a closed combobox filter stay hidden, as in v1.
+  const _shadowForcedVisible = (node) => {
+    let root = null;
+    try { root = Node.prototype.getRootNode.call(node); } catch (e) { return false; }
+    if (!(root instanceof ShadowRoot)) return false;
+    const tag = String(node.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return false;
+    if (node.disabled) return false;
+    if (tag === 'input' && String(node.type || '').toLowerCase() === 'hidden') return false;
+    const host = root.host;
+    if (host && host.getAttribute('aria-expanded') === 'false') return false;
+    if (/(^|\s)combobox(\s|$)/i.test(node.getAttribute('role') || '')) {
+      const prev = node.previousElementSibling;
+      if (prev && prev.getAttribute('aria-expanded') === 'false') return false;
+    }
+    return true;
+  };
+  // Whether a display:contents host renders anything, as v1 isElementVisible's recursion (domUtils.js) decides: a
+  // visible non-empty text node, a visible on-canvas element, or a nested wrapper that renders.
+  const _contentsRenders = (node, depth) => {
+    if (depth > 4) return false;
+    for (let c = _firstChildOf.call(node); c; c = _nextOf.call(c)) {
+      const k = _nodeTypeOf.call(c);
+      if (k === 3) {
+        // v1 isVisibleTextNode: a text node renders only if its range has a positive, on-canvas box.
+        if (_normText(_contentOf.call(c)).length === 0) continue;
+        let tr = null;
+        try { const rng = document.createRange(); rng.selectNode(c); tr = rng.getBoundingClientRect(); } catch (e) { tr = null; }
+        if (tr && tr.width > 0 && tr.height > 0 && (tr.left + tr.width) / 2 + window.scrollX >= 0) return true;
+        continue;
+      }
+      if (k !== 1) continue;
+      const cs = window.getComputedStyle(c);
+      if (cs.display === 'contents') { if (_contentsRenders(c, depth + 1)) return true; continue; }
+      // visibility !== 'visible' catches collapse too, matching v1's isElementStyleVisibilityVisible.
+      if (cs.visibility !== 'visible' || _unseen(c)) continue;
+      const cr = _bcr.call(c);
+      if ((cr.left + cr.width) / 2 + window.scrollX < 0 && !_hScrolledAncestor(c)) continue;
+      return true;
+    }
+    return false;
+  };
+  const _transparentContainer = (el, includeSelf = false) => {
+    for (let node = el; node; node = _assignedSlotOf.call(node) || _composedParent(node)) {
+      if (node !== el || includeSelf) {
+        const cs = getComputedStyle(node);
+        if (cs.display !== 'contents' && Number(cs.opacity) === 0) return true;
+      }
+      // Native top-layer boxes paint independently of their DOM containers.
+      if (_matches.call(node, ':modal,:popover-open')) break;
+    }
+    return false;
+  };
+  const _controlProxy = (el, accept = () => true) => {
+    const proxy = _visibleProxy(el);
+    if (proxy && accept(proxy)) return proxy;
+    for (const label of el.labels || []) {
+      const r = _bcr.call(label);
+      if (r.width > 0 && r.height > 0 && getComputedStyle(label).visibility === 'visible'
+          && !_transparentContainer(label, true) && !_offCanvas(label, r) && accept(label)) return label;
+    }
+    return null;
+  };
+  const _paintedControl = (el) => {
+    if (!_transparentContainer(el)) return true;
+    const tag = String(el.tagName || '').toLowerCase(), type = String(el.type || '').toLowerCase();
+    const skin = tag === 'select' || (tag === 'input' && /^(checkbox|radio|file)$/.test(type));
+    return skin && !!_controlProxy(el, proxy =>
+      getComputedStyle(proxy).visibility === 'visible' && !_transparentContainer(proxy, true)
+      && !_offCanvas(proxy, _bcr.call(proxy)));
+  };
+  // The element loop's drop decision for `el`: `why` names the hidden-counter a drop lands in, and a skinned native
+  // it keeps comes back `hidden`.
+  const _screen = (el, pointerRoot) => {
+    const r = el.getBoundingClientRect();
+    // A native control inside an open shadow root skips the two own-element gates, and a native checkbox or radio
+    // is judged by its parent, both as v1 does (domUtils.js).
+    const _elTag = String(el.tagName || '').toLowerCase();
+    const _elType = String(el.type || '').toLowerCase();
+    const ownGated = !_shadowForcedVisible(el);
+    let gateEl = el, gr = r;
+    if (_elTag === 'input' && (_elType === 'checkbox' || _elType === 'radio')) {
+      const gp = _parentOf.call(el);
+      if (gp) { gateEl = gp; gr = _bcr.call(gp); }
+    }
+    const s = { why: null, hidden: false, r, gr, gateEl, ownGated };
+    if (!_paintedControl(el)) { s.why = 'visibility'; return s; }
+    // v1's off-canvas gate (domUtils.js): a horizontal center left of the page drops the element unless a scrolled
+    // ancestor explains it, X only since an overflow ancestor makes Y unreliable.
+    if (ownGated && !pointerRoot && _offCanvas(gateEl, gr)) { s.why = 'offCanvas'; return s; }
+    // v1's isElementStyleVisibilityVisible (domUtils.js): a non-zero box whose own visibility is not 'visible' drops,
+    // so the zero-size skinned-proxy carve-out below still runs.
+    if (ownGated && !pointerRoot && gr.width !== 0 && gr.height !== 0 && window.getComputedStyle(gateEl).visibility !== 'visible') { s.why = 'visibility'; return s; }
+    if (pointerRoot && (r.width === 0 || r.height === 0)) { s.why = 'pointer'; return s; }
+    if (r.width === 0 || r.height === 0) {
+      // Design systems skin a native select, checkbox, radio or file input at zero size behind a styled proxy; only
+      // that shape with a visible proxy or label stays.
+      const tag = el.tagName;
+      const type = String(el.type || '').toLowerCase();
+      const skinnable = tag === 'SELECT' || (tag === 'INPUT' && (type === 'checkbox' || type === 'radio' || type === 'file'));
+      if (skinnable && _controlProxy(el)) {
+        s.hidden = true;
+      } else if (!_unseen(el) && _contentsRenders(el, 0)) {
+        // A display:contents host has no box of its own; it stays only when its children render, as in v1.
+      } else {
+        s.why = 'zeroRect';
+      }
+    }
+    return s;
+  };
+  const _PHANTOM_TEXT_TYPES = /^(?:text|search|email|tel|url|number|password|date|datetime-local|month|week|time)$/;
+  const _unnamedControl = (el, name) => !name && !['placeholder', 'aria-labelledby', 'title'].some((a) => (el.getAttribute(a) || '').trim());
+  // A text control the page hides from assistive tech, takes out of the tab order and leaves unnamed is one no
+  // person can reach; observe drops it.
+  const _phantomTextControl = (el, unnamed) => (el.tagName === 'TEXTAREA'
+    || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase())))
+    && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed;
+"""
+
+# One element's rendered text: innerText where no form control is below, else child by child, and a closed dropdown
+# gives only its chosen option's text. `mark(control)` returns the marker written at a control's place, or null;
+# `omit` is a control left out whole.
+_TEXT_READER_JS = (
+    r"""(top, mark, omit) => {
+"""
+    + _PROTO_GETTERS_JS
+    + r"""
+  const tagOf = _getter(Element.prototype, 'tagName');
+  const kidsOf = _getter(Node.prototype, 'childNodes');
+  const nextElementOf = _getter(Element.prototype, 'nextElementSibling');
+  const lastChildOf = _getter(Node.prototype, 'lastChild');
+  const firstElementOf = _getter(Element.prototype, 'firstElementChild');
+  const prevOf = _getter(Node.prototype, 'previousSibling');
+  const qsa = Element.prototype.querySelectorAll;
+  const shows = Element.prototype.checkVisibility;
+  const css = (el) => getComputedStyle(el);
+  const isControl = (el) => { const t = tagOf.call(el); return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT'; };
+  const closedSelect = (el) => tagOf.call(el) === 'SELECT' && !el.multiple && el.size <= 1;
+  const markOf = new Map();
+  const onPath = new Set();
+  const scoped = isControl(top);
+  const controls = Array.from(qsa.call(top, 'input,textarea,select'));
+  if (scoped) controls.push(top);
+  for (const c of controls) {
+    const m = mark ? mark(c) : null;
+    if (m) markOf.set(c, m);
+    else if (c !== omit && !closedSelect(c)) continue;
+    for (let p = _parentOf.call(c); p && !onPath.has(p); p = _parentOf.call(p)) onPath.add(p);
+  }
+  if (!scoped && !onPath.has(top)) return top.innerText;
+
+  const displayKind = (d) => ({
+    block: d === 'table-caption' || !(d.startsWith('inline') || d.startsWith('table-') || d === 'contents' || d === 'none' || d.startsWith('ruby')),
+    atomic: d.startsWith('inline-'),
+    ownLines: d !== 'inline' && d !== 'contents' && !d.startsWith('ruby'),
+  });
+
+  // Tokens mirror innerText's items (text, required line breaks, atomic inlines); space, lineStart and lineEnd
+  // carry CSS space collapsing.
+  const tokens = [];
+  const SPACE = { kind: 'space' }, LINE_START = { kind: 'lineStart' }, LINE_END = { kind: 'lineEnd' };
+  const pushSpaced = (s) => {
+    if (!s) return;
+    const lead = s[0] === ' ', trail = s.length > 1 && s[s.length - 1] === ' ';
+    if (lead) tokens.push(SPACE);
+    const core = s.slice(lead ? 1 : 0, trail ? -1 : undefined);
+    if (core) tokens.push({ kind: 'text', text: core });
+    if (trail) tokens.push(SPACE);
+  };
+  // The browser capitalizes the first letter of each word, and a word may have begun in the text node before:
+  // `before` is the last character of the inline text so far, a space after any box that is not inline.
+  const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+  let before = ' ';
+  const capitalize = (s) => {
+    let out = '';
+    for (const { segment, index } of words.segment((before + s).replace(/\u00a0/g, ' '))) {
+      if (index === 0) { out += s.slice(0, segment.length - 1); continue; }
+      const upper = s[index - 1].toUpperCase();
+      out += (upper.length === 1 ? upper : s[index - 1]) + s.slice(index, index - 1 + segment.length);
+    }
+    return out;
+  };
+  const transform = (s, tt) => tt === 'uppercase' ? s.toUpperCase() : tt === 'lowercase' ? s.toLowerCase()
+    : tt === 'capitalize' ? capitalize(s) : s;
+  const ownBreaks = (el, st) => st.visibility !== 'visible' || /^(contents|table-cell|table-row)$/.test(st.display) ? 0
+    : tagOf.call(el) === 'P' ? 2 : displayKind(st.display).block ? 1 : 0;
+  // A table cell or row that is not the last writes a tab or a line break after its content.
+  const separates = (el, st) => st.visibility === 'visible' && (st.display === 'table-cell' || st.display === 'table-row')
+    && nextSiblingWith(el, st.display);
+  // An element's own innerText trims the line breaks its first and last boxes owe; the text around it still gets
+  // them. Returns whether `node` holds text at that edge, raising `owed.count` to the breaks met before it.
+  const edgeBreaks = (node, own, fromEnd, owed) => {
+    const collapse = own.whiteSpaceCollapse || 'collapse';
+    const printed = own.visibility !== 'visible' ? null
+      : collapse === 'collapse' ? /[^\t\n\r\f ]/ : collapse === 'preserve-breaks' ? /[^\t\r\f ]/ : /[^]/;
+    for (let kid = fromEnd ? lastChildOf.call(node) : _firstChildOf.call(node); kid;
+         kid = fromEnd ? prevOf.call(kid) : _nextOf.call(kid)) {
+      const type = _nodeTypeOf.call(kid);
+      if (type === 3) { if (printed && printed.test(kid.data)) return true; continue; }
+      if (type !== 1) continue;
+      const st = css(kid);
+      if (st.display === 'none' || (st.display !== 'contents' && !shows.call(kid))) continue;
+      const tag = tagOf.call(kid);
+      if (tag === 'BR' || (tag === 'SELECT' && kid.options.length)) return true;
+      if (isControl(kid)) continue;
+      if (typeof kid.innerText !== 'string') { if ((_contentOf.call(kid) || '').trim()) return true; continue; }
+      const separator = separates(kid, st);
+      if (separator && fromEnd) return true;
+      owed.count = Math.max(owed.count, ownBreaks(kid, st));
+      if (edgeBreaks(kid, st, fromEnd, owed) || separator) return true;
+    }
+    return false;
+  };
+  const edgeBreak = (el, st, fromEnd) => {
+    const owed = { count: 0 };
+    // Only a box inside the element can owe a line break.
+    if (firstElementOf.call(el)) edgeBreaks(el, st, fromEnd, owed);
+    return owed.count ? [{ kind: 'break', count: owed.count, withinLine: true }] : [];
+  };
+  const textNode = (n) => {
+    const p = _parentOf.call(n);
+    if (!p) return;
+    const st = css(p);
+    const last = n.data.slice(-1);
+    if (st.visibility !== 'visible') { before = last || before; return; }
+    const collapse = st.whiteSpaceCollapse || 'collapse';
+    let s = n.data;
+    if (collapse === 'collapse') s = s.replace(/[\t\n\r\f ]+/g, ' ');
+    else if (collapse === 'preserve-breaks') s = s.replace(/[\t\f\r ]+/g, ' ').replace(/ ?\n ?/g, '\n');
+    s = transform(s, st.textTransform);
+    before = last || before;
+    if (collapse === 'collapse') pushSpaced(s);
+    else if (s) tokens.push({ kind: 'text', text: s });
+  };
+  // Floats and absolutely positioned boxes break lines in innerText but leave the line around them open.
+  const outOfFlow = (st) => st.float !== 'none' || st.position === 'absolute' || st.position === 'fixed';
+  const openBox = (st, count) => tokens.push(outOfFlow(st) ? { kind: 'outOfFlowOpen' } : { kind: 'break', count });
+  const closeBox = (st, count) => tokens.push(outOfFlow(st) ? { kind: 'outOfFlowClose' } : { kind: 'break', count });
+  const ATOMIC = { kind: 'atomic', text: '' };
+
+  // A closed dropdown draws only its chosen option, so its other options are never written; a list box keeps
+  // them. A control's marker, when it has one, stands where the control is drawn.
+  const control = (el) => {
+    if (el === omit || !shows.call(el)) return;
+    const st = css(el);
+    const m = markOf.get(el);
+    const isSelect = tagOf.call(el) === 'SELECT';
+    if (st.visibility !== 'visible') { tokens.push(ATOMIC); if (m) tokens.push({ kind: 'marker', text: m }); return; }
+    const kind = displayKind(st.display);
+    const oof = outOfFlow(st);
+    // innerText prints an empty select as nothing at all, not even a line break of its own.
+    const quiet = isSelect && el.options.length === 0;
+    if (oof) tokens.push({ kind: 'outOfFlowOpen', noBreak: quiet });
+    else if (kind.block) tokens.push(quiet ? LINE_END : { kind: 'break', count: 1 });
+    if (isSelect && closedSelect(el)) {
+      const drawn = m || (el.selectedOptions[0] ? el.selectedOptions[0].label : '');
+      tokens.push(drawn ? { kind: 'marker', text: drawn } : ATOMIC);
+    } else if (isSelect) {
+      tokens.push(ATOMIC);
+      // Options are block boxes inside an inline select: they break lines without ending the select's line.
+      if (el.options.length) {
+        const t = el.innerText;
+        tokens.push({ kind: 'break', count: 1, withinLine: true });
+        if (t) tokens.push({ kind: 'text', text: t });
+        tokens.push({ kind: 'break', count: 1, withinLine: true });
+      }
+      if (m) tokens.push({ kind: 'marker', text: m });
+    } else tokens.push(m ? { kind: 'marker', text: m } : ATOMIC);
+    if (oof) tokens.push({ kind: 'outOfFlowClose', noBreak: quiet });
+    else if (kind.block) tokens.push(quiet ? LINE_START : { kind: 'break', count: 1 });
+  };
+
+  const nextSiblingWith = (el, d) => {
+    for (let s = nextElementOf.call(el); s; s = nextElementOf.call(s)) if (css(s).display === d) return true;
+    return false;
+  };
+
+  const collect = (node) => {
+    const type = _nodeTypeOf.call(node);
+    if (type === 3) { textNode(node); return; }
+    if (type !== 1) return;
+    const el = node;
+    if (isControl(el)) { before = ' '; control(el); return; }
+    const st = css(el);
+    const d = st.display;
+    if (d === 'none') return;
+    if (tagOf.call(el) === 'BR') { before = ' '; if (st.visibility === 'visible') tokens.push({ kind: 'br' }); return; }
+    if (d === 'contents') { for (const c of kidsOf.call(el)) collect(c); return; }
+    if (!shows.call(el)) return;
+    if (d !== 'inline') before = ' ';
+    if (typeof el.innerText !== 'string') {
+      // An <svg> in HTML: innerText prints its text as its own lines inside an inline box.
+      const t = (_contentOf.call(el) || '').replace(/[\t\n\r\f ]+/g, ' ').trim();
+      tokens.push(ATOMIC);
+      if (t && st.visibility === 'visible') {
+        tokens.push({ kind: 'break', count: 1, withinLine: true }, { kind: 'text', text: t }, { kind: 'break', count: 1, withinLine: true });
+      }
+      tokens.push(ATOMIC);
+      return;
+    }
+    const kind = displayKind(d);
+    const breaks = ownBreaks(el, st);
+    if (breaks) openBox(st, breaks);
+    if (kind.atomic) tokens.push(ATOMIC);
+    if (kind.ownLines) tokens.push(LINE_START);
+    // An inline element's own innerText drops the line breaks of a block inside it, so it is walked instead.
+    if (onPath.has(el) || d === 'inline') { for (const c of kidsOf.call(el)) collect(c); }
+    else {
+      tokens.push(...edgeBreak(el, st, false));
+      const t = el.innerText;
+      if ((st.whiteSpaceCollapse || 'collapse') === 'collapse') pushSpaced(t);
+      else if (t) tokens.push({ kind: 'text', text: t });
+      tokens.push(...edgeBreak(el, st, true));
+    }
+    if (d !== 'inline') before = ' ';
+    if (kind.ownLines) tokens.push(LINE_END);
+    if (kind.atomic) tokens.push(ATOMIC);
+    if (separates(el, st)) tokens.push(d === 'table-cell' ? { kind: 'text', text: '\t' } : { kind: 'br' });
+    if (breaks) closeBox(st, breaks);
+  };
+
+  // A collapsible space is held until text follows it on the same line; after a float or positioned box it goes
+  // back at `slot`, where that box began. A marker owes a space before the next text, dropped at a line end.
+  let out = '', pending = false, slot = null, lastSpace = false, pad = false, lineStart = true, pendingBreaks = 0;
+  const saved = [];
+  const write = (s) => { if (pendingBreaks) { if (out) out += '\n'.repeat(pendingBreaks); pendingBreaks = 0; } out += s; };
+  const drop = () => { pending = false; slot = null; pad = false; };
+  const flush = () => {
+    if (!pending) return;
+    if (slot === null) write(' ');
+    else out = out.slice(0, slot) + ' ' + out.slice(slot);
+    drop();
+    lastSpace = true;
+  };
+  const content = (s) => {
+    flush();
+    if (pad && s && !/^\s/.test(s)) write(' ');
+    pad = false;
+    write(s);
+    lastSpace = false;
+  };
+  if (scoped) control(top);
+  else for (const c of kidsOf.call(top)) collect(c);
+  for (const token of tokens) {
+    const kind = token.kind;
+    if (kind === 'space') { if (!lineStart && !lastSpace) pending = true; }
+    else if (kind === 'lineStart') { drop(); lineStart = true; }
+    else if (kind === 'lineEnd') drop();
+    else if (kind === 'break' && token.withinLine) pendingBreaks = Math.max(pendingBreaks, token.count);
+    else if (kind === 'break') { drop(); lastSpace = false; pendingBreaks = Math.max(pendingBreaks, token.count); lineStart = true; }
+    else if (kind === 'outOfFlowOpen') {
+      saved.push([lineStart, lastSpace, pending, pending ? (slot === null ? out.length : slot) : null]);
+      drop();
+      if (!token.noBreak) pendingBreaks = Math.max(pendingBreaks, 1);
+      lineStart = true;
+    }
+    else if (kind === 'outOfFlowClose') {
+      if (!token.noBreak) pendingBreaks = Math.max(pendingBreaks, 1);
+      drop();
+      [lineStart, lastSpace, pending, slot] = saved.pop() || [false, false, false, null];
+    }
+    else if (kind === 'br') { drop(); write('\n'); lineStart = true; lastSpace = false; }
+    else if (kind === 'atomic') { flush(); if (token.text) content(token.text); lineStart = false; lastSpace = false; }
+    else if (kind === 'text') { content(token.text); lineStart = token.text.endsWith('\n'); }
+    else if (kind === 'marker') {
+      flush();
+      write('');
+      if (out && !/\s$/.test(out)) out += ' ';
+      out += token.text;
+      pad = true;
+      lastSpace = false;
+      lineStart = false;
+    }
+  }
+  return out;
+}"""
+)
+
+
 # Raw DOM perception: collect visible interactive elements with a stable selector each.
 # Elements without a natural selector get a data-tv3 marker so later actions can target them.
 _OBSERVE_JS_TEMPLATE = (
@@ -10805,6 +11343,16 @@ async (__tv3TextArgs) => {
 """
     + OTP_INPUT_PRIVACY_JS
     + r"""
+  const _fieldSecret = """
+    + _FIELD_SECRET_TEST_JS
+    + r""";
+  const _textReader = """
+    + _TEXT_READER_JS
+    + r""";
+  // Where the reader throws on an element (a page's poisoned accessor), the browser's own text stands in.
+  const _readText = (el, omit) => {
+    try { return _textReader(el, null, omit); } catch (e) { try { return el.innerText; } catch (e2) { return ''; } }
+  };
   // Field text is retained at this width and masked, then capped for display, in Python. Substituted
   // per call from the payload refs: any minted URL that starts inside a display window fits whole.
   const _RETAIN_WIDTH = __OBSERVE_RETAIN_WIDTH__;
@@ -10842,15 +11390,9 @@ async (__tv3TextArgs) => {
       return u.pathname === own.pathname ? '' : u.pathname;
     } catch (e) { return ''; }
   };
-  // Read through the prototypes: the walk below crosses the control's <form>, whose named controls
-  // shadow its own properties (<input name="matches"> makes form.matches that input).
-  const _getter = (proto, name) => {
-    const d = Object.getOwnPropertyDescriptor(proto, name);
-    return d && d.get ? d.get : function () { return this[name]; };
-  };
-  const _parentOf = _getter(Node.prototype, 'parentElement');
-  const _scrollLeftOf = _getter(Element.prototype, 'scrollLeft');
-  const _assignedSlotOf = _getter(Element.prototype, 'assignedSlot');
+"""
+    + _PROTO_GETTERS_JS
+    + r"""
   const _tagNameOf = _getter(Element.prototype, 'tagName');
   const _localNameOf = _getter(Element.prototype, 'localName');
   const _shadowRootOf = _getter(Element.prototype, 'shadowRoot');
@@ -10859,27 +11401,16 @@ async (__tv3TextArgs) => {
   const _clientHeightOf = _getter(Element.prototype, 'clientHeight');
   const _clientWidthOf = _getter(Element.prototype, 'clientWidth');
   const _prevOf = _getter(Node.prototype, 'previousSibling');
-  const _nextOf = _getter(Node.prototype, 'nextSibling');
-  const _firstChildOf = _getter(Node.prototype, 'firstChild');
-  const _nodeTypeOf = _getter(Node.prototype, 'nodeType');
-  const _contentOf = _getter(Node.prototype, 'textContent');
   const _innerTextOf = _getter(HTMLElement.prototype, 'innerText');
-  const _matches = Element.prototype.matches;
   const _qs = Element.prototype.querySelector;
   const _qsa = Element.prototype.querySelectorAll;
   const _closest = Element.prototype.closest;
-  const _bcr = Element.prototype.getBoundingClientRect;
   // A sibling the user cannot see is not the question: unrendered, transparent, aria-hidden, or a
   // box under 2px (a zero-height clip, a 1px screen-reader-only hint). A display:contents wrapper
   // has no box of its own and is judged by the innerText of its rendered children.
-  const _unseen = (s) => {
-    const cs = window.getComputedStyle(s);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return true;
-    if (s.getAttribute('aria-hidden') === 'true') return true;
-    if (cs.display === 'contents') return false;
-    const r = _bcr.call(s);
-    return r.width < 2 || r.height < 2;
-  };
+  const _unseen = """
+    + _UNSEEN_JS
+    + r""";
   // Text a user can see inside el: innerText still includes transparent, aria-hidden and
   // screen-reader-only descendants, which _unseen excludes. Bounded to 4 levels.
   const _visibleText = (el, depth) => {
@@ -11169,12 +11700,9 @@ async (__tv3TextArgs) => {
   const _CHECK_SEL = 'input[type=checkbox],[role=checkbox],[role=switch]';
   // Group finding crosses shadow boundaries: an option component may hold its native input in its own
   // shadow root, and a plain parentElement walk would make every option a group of one.
-  const _composedParent = (n) => {
-    const p = _parentOf.call(n);
-    if (p) return p;
-    const root = Node.prototype.getRootNode.call(n);
-    return root && root.nodeType === 11 ? root.host : null;
-  };
+  const _composedParent = """
+    + _COMPOSED_PARENT_JS
+    + r""";
   const _openShadowOf = (n) => { try { return _shadowRootOf.call(n); } catch (e) { return null; } };
   // Memoised per box for the call: every member of a group asks the same questions of the same boxes.
   const _memo = (fn) => {
@@ -11674,155 +12202,9 @@ async (__tv3TextArgs) => {
   const _offCanvas = """
     + _OFF_CANVAS_JS
     + r""";
-  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
-  // off-window columns on the page, so an off-canvas center inside one must not drop the control.
-  const _hScrolledAncestor = (node) => {
-    // Climb via the prototype getter, not node.parentElement: a <form> exposes named controls as own
-    // properties, so <input name="parentElement"> makes form.parentElement that input -- a
-    // form<->input 2-cycle that would loop this walk forever and hang the whole page.evaluate.
-    for (let p = _parentOf.call(node); p; p = _parentOf.call(p)) {
-      // scrollLeft via the prototype getter too: a <form> with <input name="scrollLeft"> would
-      // otherwise shadow it with an always-truthy element and fake a scrolled ancestor.
-      if (_scrollLeftOf.call(p)) {
-        const ox = window.getComputedStyle(p).overflowX;
-        if (ox === 'auto' || ox === 'scroll') return true;
-      }
-    }
-    return false;
-  };
-  // v1 isElementVisible (domUtils.js) force-marks a native form control inside an open shadow root
-  // as visible even when CSS hides it: web-component libraries hide the native input via
-  // visibility:hidden / off-canvas positioning behind a styled overlay the user actually clicks.
-  // Mirror that carve-out so the two gates in _screen do not drop such a control. A closed dropdown host
-  // (aria-expanded="false") and a closed combobox-filter sibling are the exceptions v1 still hides.
-  const _shadowForcedVisible = (node) => {
-    let root = null;
-    try { root = Node.prototype.getRootNode.call(node); } catch (e) { return false; }
-    if (!(root instanceof ShadowRoot)) return false;
-    const tag = String(node.tagName || '').toLowerCase();
-    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return false;
-    if (node.disabled) return false;
-    if (tag === 'input' && String(node.type || '').toLowerCase() === 'hidden') return false;
-    const host = root.host;
-    if (host && host.getAttribute('aria-expanded') === 'false') return false;
-    if (/(^|\s)combobox(\s|$)/i.test(node.getAttribute('role') || '')) {
-      const prev = node.previousElementSibling;
-      if (prev && prev.getAttribute('aria-expanded') === 'false') return false;
-    }
-    return true;
-  };
-  // Does a display:contents host actually render visible content? Mirrors v1 isElementVisible's
-  // display:contents recursion (domUtils.js): a rendered child is a non-empty visible text node, a
-  // visible on-canvas element, or a nested display:contents wrapper that itself renders. Depth-bounded.
-  const _contentsRenders = (node, depth) => {
-    if (depth > 4) return false;
-    for (let c = _firstChildOf.call(node); c; c = _nextOf.call(c)) {
-      const k = _nodeTypeOf.call(c);
-      if (k === 3) {
-        // v1 isVisibleTextNode: a text node renders iff its range has a positive, on-canvas box --
-        // so font-size:0 / clipped text (non-empty but zero-area) does not count.
-        if (_normText(_contentOf.call(c)).length === 0) continue;
-        let tr = null;
-        try { const rng = document.createRange(); rng.selectNode(c); tr = rng.getBoundingClientRect(); } catch (e) { tr = null; }
-        if (tr && tr.width > 0 && tr.height > 0 && (tr.left + tr.width) / 2 + window.scrollX >= 0) return true;
-        continue;
-      }
-      if (k !== 1) continue;
-      const cs = window.getComputedStyle(c);
-      if (cs.display === 'contents') { if (_contentsRenders(c, depth + 1)) return true; continue; }
-      // visibility !== 'visible' catches collapse too, matching v1's isElementStyleVisibilityVisible.
-      if (cs.visibility !== 'visible' || _unseen(c)) continue;
-      const cr = _bcr.call(c);
-      if ((cr.left + cr.width) / 2 + window.scrollX < 0 && !_hScrolledAncestor(c)) continue;
-      return true;
-    }
-    return false;
-  };
-  const _transparentContainer = (el, includeSelf = false) => {
-    for (let node = el; node; node = _assignedSlotOf.call(node) || _composedParent(node)) {
-      if (node !== el || includeSelf) {
-        const cs = getComputedStyle(node);
-        if (cs.display !== 'contents' && Number(cs.opacity) === 0) return true;
-      }
-      // Native top-layer boxes paint independently of their DOM containers.
-      if (_matches.call(node, ':modal,:popover-open')) break;
-    }
-    return false;
-  };
-  const _controlProxy = (el, accept = () => true) => {
-    const proxy = _visibleProxy(el);
-    if (proxy && accept(proxy)) return proxy;
-    for (const label of el.labels || []) {
-      const r = _bcr.call(label);
-      if (r.width > 0 && r.height > 0 && getComputedStyle(label).visibility === 'visible'
-          && !_transparentContainer(label, true) && !_offCanvas(label, r) && accept(label)) return label;
-    }
-    return null;
-  };
-  const _paintedControl = (el) => {
-    if (!_transparentContainer(el)) return true;
-    const tag = String(el.tagName || '').toLowerCase(), type = String(el.type || '').toLowerCase();
-    const skin = tag === 'select' || (tag === 'input' && /^(checkbox|radio|file)$/.test(type));
-    return skin && !!_controlProxy(el, proxy =>
-      getComputedStyle(proxy).visibility === 'visible' && !_transparentContainer(proxy, true)
-      && !_offCanvas(proxy, _bcr.call(proxy)));
-  };
-  // The element loop's own drop decision for `el`, made before it builds a record: `why` names the
-  // hidden-counter a drop lands in, and a skinned native it keeps comes back `hidden`. The pointer-root
-  // pass asks the same of the controls inside a candidate, so a wrapper stands aside exactly when the
-  // control it wraps is listed.
-  const _screen = (el, pointerRoot) => {
-    const r = el.getBoundingClientRect();
-    // A native form control inside an open shadow root is force-kept by v1 regardless of CSS/position
-    // (web-component overlay pattern), so it skips the two new own-element gates. And v1 judges a
-    // native checkbox/radio by its PARENT rather than the control itself (domUtils.js) -- the
-    // visually-hidden consent/option pattern -- so for those the gates below are applied to the parent.
-    const _elTag = String(el.tagName || '').toLowerCase();
-    const _elType = String(el.type || '').toLowerCase();
-    const ownGated = !_shadowForcedVisible(el);
-    let gateEl = el, gr = r;
-    if (_elTag === 'input' && (_elType === 'checkbox' || _elType === 'radio')) {
-      const gp = _parentOf.call(el);
-      if (gp) { gateEl = gp; gr = _bcr.call(gp); }
-    }
-    const s = { why: null, hidden: false, r, gr, gateEl, ownGated };
-    if (!_paintedControl(el)) { s.why = 'visibility'; return s; }
-    // Off-canvas gate, mirroring v1 isElementVisible (domUtils.js): an element whose horizontal
-    // center sits left of the page is off-screen and not interactable, unless a horizontally
-    // scrolled ancestor explains it. X only, never Y -- an overflow ancestor makes Y unreliable, so
-    // a below-the-fold control (positive center-x) stays listed. Scoped to non-zero-rect elements
-    // like v1 (whose center_x check is only reached for a non-zero rect), so the zero-size
-    // skinned-proxy carve-out below still runs for an off-screen-positioned skinned control.
-    if (ownGated && !pointerRoot && _offCanvas(gateEl, gr)) { s.why = 'offCanvas'; return s; }
-    // v1's isElementStyleVisibilityVisible (domUtils.js) drops a control whose own computed
-    // visibility is not 'visible'. Scoped to non-zero-rect elements so the zero-size skinned-proxy
-    // carve-out below still runs; visibility is read per-element, so a visibility:visible child of a
-    // hidden ancestor is kept. A native checkbox/radio judges the parent here instead of itself.
-    if (ownGated && !pointerRoot && gr.width !== 0 && gr.height !== 0 && window.getComputedStyle(gateEl).visibility !== 'visible') { s.why = 'visibility'; return s; }
-    if (pointerRoot && (r.width === 0 || r.height === 0)) { s.why = 'pointer'; return s; }
-    if (r.width === 0 || r.height === 0) {
-      // Design systems skin a native SELECT/checkbox/radio/file input at zero size behind a styled
-      // proxy widget. Keep only that narrow shape, and only with a visible label pointing at it —
-      // a genuinely hidden button/link/text-input is still dropped, same as before.
-      const tag = el.tagName;
-      const type = String(el.type || '').toLowerCase();
-      const skinnable = tag === 'SELECT' || (tag === 'INPUT' && (type === 'checkbox' || type === 'radio' || type === 'file'));
-      if (skinnable && _controlProxy(el)) {
-        s.hidden = true;
-      } else if (!_unseen(el) && _contentsRenders(el, 0)) {
-        // A display:contents host has a zero rect of its own but is not hidden -- its rendered
-        // children carry it, matching v1's isElementVisible. _unseen's only non-rect-gated false
-        // path is display:contents, so this reaches exactly that case; genuinely hidden zero-rect
-        // controls (display:none/visibility:hidden/opacity:0/aria-hidden) still drop below. Keep it
-        // only when it actually renders visible content, as v1's recursion does -- an empty,
-        // all-hidden, or all-off-canvas host is a phantom.
-      } else {
-        s.why = 'zeroRect';
-      }
-    }
-    return s;
-  };
-  const _screenListable = (el) => {
+"""
+    + _FIELD_SCREEN_JS
+    + r"""  const _screenListable = (el) => {
     try { return _screen(el, false).why === null; } catch (e) { return false; }
   };
   const _pointerState = """
@@ -12502,33 +12884,11 @@ async (__tv3TextArgs) => {
     lastAnchor = { sel: sel, trail: [{ scope: host, ctrl: ctrl, target: el }].concat(hostTrail) };
     return sel;
   };
-  // The caption of a component's control is usually slotted from the host's light DOM, so the
-  // control's own innerText is empty. Read the slot's assigned content first; when the control is
-  // the only one in its root, the host's composed text is that control's caption.
-  const slottedText = (el, host) => {
-    let t = '';
-    let slots;
-    try { slots = el.querySelectorAll('slot'); } catch (e) { slots = []; }
-    for (const sl of slots) {
-      let nodes;
-      try { nodes = sl.assignedNodes({ flatten: true }); } catch (e) { continue; }
-      for (const n of nodes) t += ' ' + (n.nodeType === 1 ? (n.innerText || '') : (n.textContent || ''));
-    }
-    t = t.replace(/\s+/g, ' ').trim();
-    if (t) return t;
-    let root = null;
-    try { root = Node.prototype.getRootNode.call(el); } catch (e) { return ''; }
-    if (!root || root.nodeType !== 11) return '';
-    let peers;
-    try { peers = root.querySelectorAll(el.getAttribute('role') === 'link' && !_pointerState.roots.has(el) ? q : _qBase); } catch (e) { return ''; }
-    if (peers.length !== 1 || peers[0] !== el) return '';
-    // Only a host whose light DOM is bare text is a caption; a card slotting headings and a body
-    // beside its one icon button would otherwise hand that button the whole card as its name.
-    let textOnly = true;
-    try { for (const n of host.childNodes) { if (n.nodeType !== 3) { textOnly = false; break; } } } catch (e) { return ''; }
-    if (!textOnly) return '';
-    return String(host.innerText || '').replace(/\s+/g, ' ').trim().slice(0, _RETAIN_WIDTH);
-  };
+  const _slottedTextOf = """
+    + _SLOTTED_TEXT_JS
+    + r""";
+  const _peerSel = (c) => (c.getAttribute('role') === 'link' && !_pointerState.roots.has(c) ? q : _qBase);
+  const slottedText = (el, host) => _slottedTextOf(el, host, _peerSel, _RETAIN_WIDTH);
   // Why naturalSelector could not name a control inside a component:
   //   anonymous    -- no id/name/data-testid at all
   //   duplicated   -- has one, but shadow encapsulation lets every instance reuse it, so the
@@ -12552,7 +12912,7 @@ async (__tv3TextArgs) => {
       return [
         // Sliced at the width the record retains: a change in any byte the rendered line depends on
         // (its masking reads the whole retained value) must invalidate the record.
-        el.checked === true, (el.type === 'password' || isOtpInputValueSecret(el)) ? '' : String(el.value || '').slice(0, _RETAIN_WIDTH), el.disabled === true,
+        el.checked === true, _fieldSecret(el) ? '' : String(el.value || '').slice(0, _RETAIN_WIDTH), el.disabled === true,
         el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.getAttribute('aria-pressed'), el.getAttribute('aria-expanded'),
         isOtpInputValueSecret(el) ? '' : el.getAttribute('aria-valuenow'),
         el.getAttribute('aria-label'), el.getAttribute('aria-labelledby'), el.getAttribute('title'), isOtpInputValueSecret(el) ? otpSafeInputAttribute(el, 'placeholder', el.getAttribute('placeholder')) : el.getAttribute('placeholder'),
@@ -12638,7 +12998,6 @@ async (__tv3TextArgs) => {
   const _a11yRemoved = """
     + _A11Y_REMOVED_JS
     + r""";
-  const _PHANTOM_TEXT_TYPES = /^(?:text|search|email|tel|url|number|password|date|datetime-local|month|week|time)$/;
   // Our own witness for the walk: every marker write can run page code, synchronously or through
   // the page's own MutationObservers after we yield. Anything it changed is re-validated below;
   // an unchanged page pays nothing beyond the connection check.
@@ -12657,7 +13016,7 @@ async (__tv3TextArgs) => {
   const _stateFields = (el) => {
     const out = {};
     const role = el.getAttribute('role');
-    const secret = el.type === 'password' || isOtpInputValueSecret(el);
+    const secret = _fieldSecret(el);
     if (secret) { if (el.value) out.value = '(hidden)'; }
     else if (el.tagName === 'SELECT' && el.multiple === true) {
       const picked = Array.from(el.selectedOptions || []);
@@ -12814,7 +13173,12 @@ async (__tv3TextArgs) => {
     // every field of a template, not a name, so it does not count as one below.
     let strongLabel = (el.getAttribute('aria-label') || '').trim();
     if (!strongLabel && el.labels) {
-      for (const l of el.labels) { strongLabel = _labelTextOf(l); if (strongLabel) break; }
+      for (const l of el.labels) {
+        // A dropdown inside its own label is named by the label's words, not by its options.
+        const wraps = el.tagName === 'SELECT' && Node.prototype.contains.call(l, el) && !_qsa.call(l, 'slot').length;
+        strongLabel = wraps ? (_readText(l, el) || '').trim() : _labelTextOf(l);
+        if (strongLabel) break;
+      }
     }
     if (!strongLabel) strongLabel = byId('aria-labelledby');
     const boundName = strongLabel;
@@ -12836,9 +13200,8 @@ async (__tv3TextArgs) => {
     // leaves unnamed is one no person can reach; a non-zero box does not make it a field. Left
     // exactly as it was: a DROP is not widened on a statement that leaves the control working, and
     // an aria-hidden field with a negative tabindex still fills.
-    const isTextLike = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase()));
-    const unnamed = !strongLabel && !['placeholder', 'aria-labelledby', 'title'].some((a) => (el.getAttribute(a) || '').trim());
-    if (isTextLike && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed) {
+    const unnamed = _unnamedControl(el, strongLabel);
+    if (_phantomTextControl(el, unnamed)) {
       phantomDropped++;
       continue;
     }
@@ -12893,7 +13256,7 @@ async (__tv3TextArgs) => {
         mintedOn.push(minted);
       }
     }
-    const secretValue = el.type === 'password' || isOtpInputValueSecret(el);
+    const secretValue = _fieldSecret(el);
     // The placeholder ranks below every real name (strongLabel already starts with aria-label) and
     // travels separately as a hint: a format placeholder ('dd/mm/yyyy') is what makes the value typeable.
     const placeholder = (secretValue ? otpSafeInputAttribute(el, 'placeholder', el.getAttribute('placeholder')) || '' : el.getAttribute('placeholder') || '').trim();
@@ -13418,7 +13781,7 @@ async (__tv3TextArgs) => {
       if (textFull) break;
       for (const el of root.querySelectorAll('[role~=alert],[role~=status],[aria-live=polite],[aria-live=assertive],output')) {
         if (textFull) break;
-        if (visible(el)) pushText(el.innerText);
+        if (visible(el)) pushText(_readText(el));
       }
     }
     // Rejection messages most sites render as a plain styled block with no ARIA; class/id naming is
@@ -13535,10 +13898,10 @@ async (__tv3TextArgs) => {
       // slotted from the host's light DOM, so the block's own innerText is empty and the host
       // carries them. Same fallback the heading channel below uses, and the field count comes
       // from whichever node supplied the text.
-      let t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      let t = (_readText(el) || '').replace(/\s+/g, ' ').trim();
       let src = el;
       if (!t && cand.host) {
-        t = (cand.host.innerText || '').replace(/\s+/g, ' ').trim();
+        t = (_readText(cand.host) || '').replace(/\s+/g, ' ').trim();
         src = cand.host;
       }
       if (!t) return;
@@ -13572,11 +13935,11 @@ async (__tv3TextArgs) => {
         if (!visible(h)) continue;
         // A component heading is `<h2><slot></slot></h2>`: the slotted text belongs to the host's
         // light DOM, so the heading's own innerText is empty and the host carries the words.
-        let ht = (h.innerText || '').replace(/\s+/g, ' ').trim();
-        if (!ht && host) ht = (host.innerText || '').replace(/\s+/g, ' ').trim();
+        let ht = (_readText(h) || '').replace(/\s+/g, ' ').trim();
+        if (!ht && host) ht = (_readText(host) || '').replace(/\s+/g, ' ').trim();
         // A short parent is a banner/panel whose body text carries the message; a large parent would
         // drag in unrelated content, so the heading stands alone.
-        const pt = h.parentElement ? (h.parentElement.innerText || '').replace(/\s+/g, ' ').trim() : '';
+        const pt = h.parentElement ? (_readText(h.parentElement) || '').replace(/\s+/g, ' ').trim() : '';
         pushText(pt && pt.length <= 300 ? pt : ht);
       }
     }
@@ -14009,15 +14372,18 @@ class _UploadActivityProbe:
         return self._count > 0
 
 
-# Rendered text across the document and every open shadow root. Used as a before/after pair around
-# set_input_files: a filename that was absent and is now present could only have been written by the
-# site's own file-handling code, which is the one thing a silent no-op (or ambient network noise) can
-# never produce.
+# Rendered text across the document and every open shadow root, through _TEXT_READER_JS with `opts.mark`. `opts.full`
+# reads plain innerText instead, every option of a closed dropdown included.
 _PAGE_TEXT_JS = (
-    r"""(start, sep, limit) => {
+    r"""(start, sep, limit, opts) => {
   const _shadowRoots = """
     + _SHADOW_ROOTS_JS
     + r""";
+  const _readText = """
+    + _TEXT_READER_JS
+    + r""";
+  const full = !!(opts && opts.full);
+  const mark = (opts && opts.mark) || null;
   // Called on the page (start undefined) for the whole document, or on an element handle for that
   // element's subtree: an element's own innerText is light DOM only, so its shadow roots are walked
   // exactly as the document's are.
@@ -14031,6 +14397,7 @@ _PAGE_TEXT_JS = (
   const bounded = typeof limit === 'number';
   if (bounded && from === document && document.body && document.body.textContent.length > 4 * limit) return null;
   let out = '';
+  let readerFailed = false;
   for (const root of starts.flatMap((start) => _shadowRoots(start, bounded))) {
     try {
       // Rendered text only: textContent would count hidden nodes, <script> and <style>. A shadow
@@ -14044,7 +14411,17 @@ _PAGE_TEXT_JS = (
         const el = stack.pop();
         if (!el || typeof el.innerText !== 'string') continue;
         if (el.getClientRects && el.getClientRects().length > 0) {
-          out += (sep || ' ') + el.innerText;
+          let text;
+          if (full) text = el.innerText;
+          else {
+            try { text = _readText(el, mark); } catch (e) {
+              // Only a marked read may fall back to innerText, since it reports the failure in its text.
+              if (!mark) { readerFailed = true; throw e; }
+              opts.failed = true;
+              text = el.innerText;
+            }
+          }
+          out += (sep || ' ') + text;
           if (bounded && out.length > limit) return null;
           continue;
         }
@@ -14053,10 +14430,90 @@ _PAGE_TEXT_JS = (
       }
     } catch (e) {
       // A bounded read is diffed against the next one, so text missing one root would read as new later.
-      if (bounded) throw e;
+      if (bounded || readerFailed) throw e;
     }
   }
   return out;
+}"""
+)
+
+_FULL_PAGE_TEXT_JS = "(start) => (" + _PAGE_TEXT_JS + ")(start, undefined, undefined, { full: true })"
+
+# Page text with a marker at each control observe's screen keeps, or at the control the read is scoped to. A combobox's
+# empty text input is named a search box: beside the widget's drawn value, "field: empty" reads as the widget's own.
+# Values stay unescaped so hidden values still match.
+_MARKED_PAGE_TEXT_JS = (
+    "(start) => {"
+    + OTP_INPUT_PRIVACY_JS
+    + _PROTO_GETTERS_JS
+    + r"""
+  const _normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const _unseen = """
+    + _UNSEEN_JS
+    + r""";
+  const _composedParent = """
+    + _COMPOSED_PARENT_JS
+    + r""";
+  const _visibleProxy = """
+    + _VISIBLE_PROXY_JS
+    + r""";
+  const _offCanvas = """
+    + _OFF_CANVAS_JS
+    + r""";
+  const _isAutocomplete = """
+    + _IS_AUTOCOMPLETE_JS
+    + r""";
+  const _labelText = """
+    + _LABEL_TEXT_JS
+    + r""";
+  const _fieldSecret = """
+    + _FIELD_SECRET_TEST_JS
+    + r""";
+  const _slottedText = """
+    + _SLOTTED_TEXT_JS
+    + r""";
+"""
+    + _FIELD_SCREEN_JS
+    + r"""
+  const _keptAsField = (el) => {
+    if (_screen(el, false).why !== null) return false;
+    let name = (el.getAttribute('aria-label') || '').trim();
+    for (const l of el.labels || []) { if (name) break; name = _labelText(l); }
+    if (!name) name = (el.innerText || '').trim();
+    const root = Node.prototype.getRootNode.call(el);
+    if (!name && root.nodeType === 11 && root.host) name = _slottedText(el, root.host, () => """
+    + json.dumps(_BASE_CONTROL_SEL)
+    + r""", Infinity);
+    return !_phantomTextControl(el, _unnamedControl(el, name));
+  };
+  const quote = (v) => '"' + v + '"';
+  const _fieldMarker = (el, scoped) => {
+    const type = String(el.type || '').toLowerCase();
+    if (el.tagName === 'INPUT' && /^(?:hidden|file|submit|button|reset|image)$/.test(type)) return null;
+    if (el.getClientRects().length === 0 || (!scoped && !_keptAsField(el))) return null;
+    if (el.tagName === 'INPUT' && (type === 'checkbox' || type === 'radio')) return el.checked ? '[checked]' : '[not checked]';
+    if (el.tagName === 'SELECT') {
+      const chosen = Array.from(el.selectedOptions, (o) => o.label).filter((t) => t !== '');
+      if (!chosen.length) return '[field: empty]';
+      if (el.multiple || el.size > 1) return '[field: ' + chosen.map(quote).join(', ') + ']';
+      return '[field: ' + quote(chosen[0]) + (el.value === '' ? ', no value]' : ']');
+    }
+    if (_fieldSecret(el)) return el.value ? '[field: (hidden)]' : '[field: empty]';
+    if (el.value) return '[field: ' + quote(el.value) + ']';
+    const searchBox = el.tagName === 'INPUT' && (_isAutocomplete(el) || el.closest('[role~=combobox]'));
+    return searchBox ? '[search box: empty]' : '[field: empty]';
+  };
+  const opts = {
+    mark: (el) => {
+      try { return _fieldMarker(el, el === start); } catch (e) { opts.failed = true; return null; }
+    },
+  };
+  const text = ("""
+    + _PAGE_TEXT_JS
+    + r""")(start, undefined, undefined, opts);
+  return opts.failed ? '"""
+    + _SOME_FIELD_VALUES_UNREAD_NOTE
+    + r"""\n' + text : text;
 }"""
 )
 
@@ -14073,10 +14530,11 @@ _UPLOAD_REJECTION_WORDS = re.compile(
 _FILENAME_MENTION_CHARS = 240
 
 
-async def _page_rendered_text(target: Any) -> str | None:
-    """Rendered text of a page, or of one element handle, across open shadow roots; None when unreadable."""
+async def _page_rendered_text(target: Page | Frame | ElementHandle, script: str = _PAGE_TEXT_JS) -> str | None:
+    """Rendered text of a page, or of one element handle, across open shadow roots, read by one of the page-text
+    scripts; None when unreadable."""
     try:
-        text = await target.evaluate(_PAGE_TEXT_JS)
+        text = await target.evaluate(script)
     except Exception:
         LOG.info("taskv3 page-text readback failed", exc_info=True)
         return None
@@ -17156,9 +17614,11 @@ def build_browser_tools(
             target = await page.query_selector(selector)
             if target is None:
                 return ToolResult.error(f"no element for selector {selector!r}", error_class="stale_selector")
-        text = await _page_rendered_text(target)
+        text = await _page_rendered_text(target, _MARKED_PAGE_TEXT_JS)
         if text is None:
             return ToolResult.error("the rendered text could not be read")
+        if text.startswith(_SOME_FIELD_VALUES_UNREAD_NOTE):
+            LOG.info("taskv3 field values unread", read="text", scoped=bool(selector))
         if not selector:
             # Whole-page read only. A SCOPED read is about one element in one document, and appending
             # another document's text to it would answer a different question than the one asked.
@@ -17179,7 +17639,9 @@ def build_browser_tools(
             data["notice_at"] = notice_at
         return ToolResult.ok(text, data=data)
 
-    async def _child_frame_text(page: Any, limit: int | None = None, *, labelled: bool = True) -> str | None:
+    async def _child_frame_text(
+        page: Page, limit: int | None = None, *, labelled: bool = True, script: str = _PAGE_TEXT_JS
+    ) -> str | None:
         """Each readable child frame's rendered text, labelled, appended to the page's own.
 
         Text and not markup, which is v1's answer too (`get_frame_text` concatenates innerText across
@@ -17203,10 +17665,11 @@ def build_browser_tools(
             raise RuntimeError("a child frame could not be judged")
         parts: list[str] = []
         used = 0
+        unread = 0
         for frame in frames:
             try:
                 if limit is None:
-                    text = await _page_rendered_text(frame)
+                    text = await _page_rendered_text(frame, script)
                 else:
                     text = await frame.evaluate(_BOUNDED_PAGE_TEXT_JS, max(limit - used, 0))
                     if text is None:
@@ -17218,7 +17681,10 @@ def build_browser_tools(
                     # lines "new" on the next read.
                     raise
                 text = None
-            if not isinstance(text, str) or not text.strip():
+            if not isinstance(text, str):
+                unread += 1
+                continue
+            if not text.strip():
                 continue
             if not labelled:
                 parts.append("\n" + text)
@@ -17226,20 +17692,20 @@ def build_browser_tools(
             # Named by its ordinal, never by its url or title: both are page-authored, and this text is
             # about to be handed to the model as a section heading it will read as ours.
             parts.append(f"\n\n--- frame {len(parts) + 1} of {len(frames)} ---\n{text}")
-        if labelled and (skipped or unjudged):
+        if labelled and (skipped or unjudged or unread):
             # Said out loud, because omitting it silently is how a model concludes a table "never
             # rendered" from text that was merely capped. The perception digest discloses the same fact
             # through the reach clause, and this tool is reached without an observe in between.
-            parts.append(f"\n\n--- {skipped + unjudged} more frame(s) of this page were not read ---\n")
+            parts.append(f"\n\n--- {skipped + unjudged + unread} more frame(s) of this page were not read ---\n")
         return "".join(parts)
 
-    async def _whole_page_text(page: Any) -> str | None:
+    async def _whole_page_text(page: Page) -> str | None:
         """The rendered text of the page AND its readable child frames, or None when the page itself
         could not be read. For checks whose evidence may be rendered in either document."""
-        own = await _page_rendered_text(page)
+        own = await _page_rendered_text(page, _FULL_PAGE_TEXT_JS)
         if own is None:
             return None
-        return own + (await _child_frame_text(page) or "")
+        return own + (await _child_frame_text(page, script=_FULL_PAGE_TEXT_JS) or "")
 
     # Per tab: the line counts at the last reporting read on that tab's document. A same-document url
     # change (pushState, a hash) keeps it; a new document resets it.
@@ -17892,12 +18358,15 @@ def build_browser_tools(
             if el is None:
                 return ToolResult.error(f"no element for selector {selector!r}", error_class="stale_selector")
             try:
-                html = mask_otp_values_in_html(await el.evaluate(OTP_SAFE_ELEMENT_HTML_JS))
+                markup = await el.evaluate(_FIELD_STATE_HTML_JS, False)
             except Exception:
                 # A navigation between the two reads must not turn "" into a tool error.
-                html = ""
+                markup = ""
         else:
-            html = mask_otp_values_in_html(await page.content())
+            markup = await page.evaluate(_FIELD_STATE_HTML_JS_PAGE)
+        if markup.startswith(_FIELD_VALUES_UNREAD_NOTE):
+            LOG.info("taskv3 field values unread", read="markup", scoped=bool(selector))
+        html = mask_otp_values_in_html(markup)
         # The click/type reaction gate stamps data-tv3-pre on every visible element and the reach probe
         # marks the layer it names; bookkeeping that, left in place, costs truncation budget in noise.
         html = html.replace(' data-tv3-pre="1"', "").replace(' data-tv3-cover="1"', "")
@@ -19114,10 +19583,30 @@ def build_browser_tools(
             if _reach_probe_needed(reach_verdict):
                 reach_pre = cover_pre = await _probe_evaluate(page, _TYPE_TARGET_PROBE_JS, selector, pre_click_arg)
             elif _reach_hit_class(reach_verdict) == "non_target":
-                # Kept out of reach_pre, so it changes no dispatch decision.
+                # Read the cover without opting into label or toggle handling.
                 cover_pre = await _probe_evaluate(page, _CLICK_COVER_PROBE_JS, selector, pre_click_arg)
+            elif _reach_hit_class(reach_verdict) == "unknown" and any(
+                frame.parent_frame is not None and CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")
+                for frame in _current_page().frames
+            ):
+                # The in-page selector probe cannot resolve Playwright-only selectors. Use the driver to resolve
+                # the same target when there is a possible verification frame, then make the same cover reading.
+                async with asyncio.timeout(_LAYER_CHECK_TIMEOUT_SECONDS):
+                    cover_pre = await page.locator(selector).evaluate(
+                        f"(el) => ({_CLICK_COVER_PROBE_JS})({{sel: '', el, allowOwnLabel: false}})"
+                    )
         except Exception:
             reach_pre = None
+        # A queued click can land as soon as a verification overlay disappears, even if the site already resumed
+        # the first submission. Refuse the covered submit before the driver starts its actionability wait.
+        if isinstance(cover_pre, dict) and cover_pre.get("nativeSubmit") and cover_pre.get("occluded"):
+            layer = cover_pre.get("occluder")
+            if isinstance(layer, dict) and not cover_pre.get("ownLabel"):
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(_LAYER_CHECK_TIMEOUT_SECONDS):
+                        await _annotate_challenge_frame(page, _current_page(), layer, require_on_screen=True)
+                if layer.get("challengeFrame"):
+                    return _covered_error(selector, layer, verb="clicked")
         enable_deadline = time.monotonic() + _DISABLED_CLICK_GRACE_SECONDS
 
         async def _gate_refuses() -> bool:
@@ -19704,7 +20193,9 @@ def build_browser_tools(
         await _note_frame_work("drop", realm, durable_target, result)
         return result
 
-    async def _annotate_challenge_frame(realm: Any, top_page: Any, occluder: dict[str, Any] | None) -> None:
+    async def _annotate_challenge_frame(
+        realm: Any, top_page: Any, occluder: dict[str, Any] | None, *, require_on_screen: bool = False
+    ) -> None:
         # A clipped reading names no layer, so the cover marker this scan looks for was never
         # planted and the walk below can only ever answer "no" -- at the cost of a frame_element()
         # and an is_visible() per challenge-vendor frame. Refused here rather than at the call sites
@@ -19735,6 +20226,8 @@ def build_browser_tools(
                             rendered = False
                             break
                     if rendered and await handles[-1].evaluate(_HOST_INSIDE_COVER_JS, _COVER_ANCESTOR_WALK_LIMIT):
+                        if require_on_screen and not (await challenge_frame_reading([frame])).rendered:
+                            continue
                         occluder["challengeFrame"] = parsed.hostname
                         return
                 except Exception:
@@ -22758,7 +23251,8 @@ def build_browser_tools(
                     return ToolResult.error(
                         f"the field at {selector} has {run} one-character boxes from that box on, but the text has "
                         f"{len(code)} characters once spaces and dashes are dropped. The length does not match the box count, "
-                        "so nothing was typed. Re-observe the field and type one character for each box.",
+                        "so nothing was typed. A text is written one character per box from the box it is typed into, "
+                        "so a text for the whole field goes into the first box.",
                         error_class="text_not_held",
                     )
                 blocked = await _segmented_write_blocked(page, selector)
@@ -25839,12 +26333,12 @@ def build_browser_tools(
                     )
                 facts = await _upload_target_facts(chooser.element)
                 slots = await _file_slots(chooser.element)
-                await input_dispatch.set_files(chooser, [local_path])
+                await input_dispatch.set_files(chooser, await input_files_for(_current_page(), [local_path]))
                 file_input = chooser.element
             else:
                 facts = await _upload_target_facts(file_input)
                 slots = await _file_slots(file_input)
-                await input_dispatch.set_input_files(file_input, [local_path])
+                await input_dispatch.set_input_files(file_input, await input_files_for(_current_page(), [local_path]))
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
             # in the same instant, matching v1's upload cadence (the engine that clears this step reliably).
@@ -27203,8 +27697,13 @@ def build_browser_tools(
         _spec(
             "get_html",
             "Get the raw HTML of the page, or with a selector that element's own markup: its tag and "
-            "attributes plus everything inside it (for detail beyond observe). Or "
-            'with format "text" its rendered visible text instead - what a user sees, no markup. Both '
+            "attributes plus everything inside it (for detail beyond observe); form fields carry their current "
+            "value, chosen options and checked state. Or "
+            'with format "text" its rendered visible text instead - what a user sees, no markup - with each '
+            "form field of the page's own document (not of a frame) showing its current value at its place: "
+            '[field: "..."] (followed by ", no value" when a dropdown shows an option whose value is empty), '
+            "[field: empty], [field: (hidden)], [checked] or [not checked], and [search box: empty] for the empty "
+            "text input of a combobox; a closed dropdown shows only its chosen option. Both "
             f"are capped at {HTML_MAX_CHARS} chars per call; a cut result reports the total size and the "
             "offset that continues the read, so a page larger than one call is read in parts.",
             _obj(
@@ -27280,8 +27779,9 @@ def build_browser_tools(
         ),
         _spec(
             "type",
-            "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the last look(); "
-            "clears first by default.",
+            "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the "
+            "last look(); clears first by default. One call with the whole text on the first box of a field split "
+            "into four or more one-character boxes (for example a code field) can fill every box, one character each.",
             _obj(
                 {
                     "selector": {"type": "string"},
@@ -28122,6 +28622,8 @@ class DownloadFailureWatch:
             if attempt.cancelled_by_skyvern > self._native_failures_seen[1]:
                 self.facts.add("Browser download cancelled at the configured download timeout.", repeat=True)
             self._native_failures_seen = (attempt.interrupted, attempt.cancelled_by_skyvern)
+        if download_capture_unavailable(self._context):
+            self.facts.add(DOWNLOAD_CAPTURE_UNAVAILABLE_REASON, repeat=False)
         tally = download_tally_for_context(self._context)
         if tally is None:
             return

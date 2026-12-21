@@ -18,7 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 from skyvern.config import settings
-from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CredentialUseRefused
+from skyvern.exceptions import (
+    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+    BrowserDownloadCaptureFailed,
+    BrowserSessionClosed,
+    CredentialUseRefused,
+)
 from skyvern.forge import app as forge_app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -178,6 +183,7 @@ from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from tests.unit.ember_test_helpers import (
     HANDBACK_WORKFLOW_YAML,
     HARNESS_RUN_CREATED_AT,
+    HARNESS_RUN_ID,
     SEARCH_THEN_SELECT_WORKFLOW_YAML,
     count_record_and_send,
     failed_second_factor_run,
@@ -657,7 +663,7 @@ async def _pre_code_acquisition_write(monkeypatch: pytest.MonkeyPatch, raised: E
     result = await block.execute_safe(workflow_run_id=_PRE_CODE_RUN_ID)
     assert result.success is False
     assert writes, "the block must persist its failed row"
-    return writes[-1]
+    return {**writes[-1], "failure_category": result.failure_category}
 
 
 def _row_from_write(write: dict[str, Any], *, parent_workflow_run_block_id: str | None = None) -> dict[str, Any]:
@@ -689,6 +695,8 @@ def _row_from_write(write: dict[str, Any], *, parent_workflow_run_block_id: str 
         "loop_child",
         "declared_spoof",
         "hydrate",
+        "capture_failed",
+        "capture_failed_hydrate",
         "syntax_control",
         "success_control",
     ],
@@ -701,8 +709,11 @@ async def test_pre_code_browser_acquisition_reaches_the_test_result_and_display(
         "none_return": None,
         "access_refused": CredentialUseRefused(_ACQUISITION_SENTINEL),
         "os_permission_error": PermissionError(13, _ACQUISITION_SENTINEL),
+        "capture_failed": BrowserDownloadCaptureFailed(_ACQUISITION_SENTINEL),
+        "capture_failed_hydrate": BrowserDownloadCaptureFailed(_ACQUISITION_SENTINEL),
     }.get(case, _AcquisitionRefused(_ACQUISITION_SENTINEL))
-    if case == "hydrate":
+    state = "browser_capture_failed" if case.startswith("capture_failed") else "browser_not_obtained"
+    if case in {"hydrate", "capture_failed_hydrate"}:
         write = await _pre_code_acquisition_write(monkeypatch, raised)
         persisted = run_result_block_row(
             "collect_rows", "failed", failure_reason=write["failure_reason"], error_codes=write["error_codes"]
@@ -718,7 +729,7 @@ async def test_pre_code_browser_acquisition_reaches_the_test_result_and_display(
 
         assert hydrated is not None
         assert hydrated["failure"]["connect_failure"] == BuildTestConnectFailure(
-            state="browser_not_obtained", workflow_run_id="wr-1", workflow_run_block_id=write["workflow_run_block_id"]
+            state=state, workflow_run_id="wr-1", workflow_run_block_id=write["workflow_run_block_id"]
         ).model_dump(mode="json", exclude_none=True)
         assert "failed_operation" not in hydrated["failure"]
         assert _ACQUISITION_SENTINEL not in json.dumps(hydrated)
@@ -830,8 +841,11 @@ async def test_pre_code_browser_acquisition_reaches_the_test_result_and_display(
         assert outcome is None or outcome.verdict != "repairable_failure"
         assert pending_repair_after_commit is None
         return
+    if case == "capture_failed":
+        assert rows[-1]["failure_reason"] == block_module.CODE_BLOCK_BROWSER_CAPTURE_FAILED_FAILURE_REASON
+        assert write["failure_category"][0]["category"] == "BROWSER_ERROR"
     expected = BuildTestConnectFailure(
-        state="browser_access_refused" if case == "access_refused" else "browser_not_obtained",
+        state="browser_access_refused" if case == "access_refused" else state,
         workflow_run_id=_PRE_CODE_RUN_ID,
         workflow_run_block_id=write["workflow_run_block_id"],
     )
@@ -1600,7 +1614,14 @@ def test_record_none_clears_stale_latest_outcome() -> None:
     assert ctx.latest_recorded_build_test_outcome is None
 
 
-def test_record_authoritative_persisted_run_latches_run_backed_evidence() -> None:
+@pytest.mark.parametrize(
+    ("structural_failure_identity", "latched_run_id"),
+    [("runtime:failed", "wr_recorded"), ("", None)],
+    ids=["authoritative", "non_authoritative"],
+)
+def test_only_an_authoritative_persisted_run_latches_run_backed_evidence(
+    structural_failure_identity: str, latched_run_id: str | None
+) -> None:
     ctx = SimpleNamespace(
         latest_recorded_build_test_outcome=None,
         recorded_build_test_outcome_history=[],
@@ -1614,7 +1635,7 @@ def test_record_authoritative_persisted_run_latches_run_backed_evidence() -> Non
             verdict="repairable_failure",
             reason_code="runtime_block_failure",
             workflow_run_id="wr_recorded",
-            structural_failure_identity="runtime:failed",
+            structural_failure_identity=structural_failure_identity,
         ),
     )
     record_build_test_outcome(
@@ -1628,29 +1649,7 @@ def test_record_authoritative_persisted_run_latches_run_backed_evidence() -> Non
         ),
     )
 
-    assert ctx.recorded_persisted_block_run_workflow_run_id == "wr_recorded"
-    assert ctx.recorded_persisted_block_run_workflow_run_id == "wr_recorded"
-
-
-def test_non_authoritative_persisted_run_does_not_latch_run_backed_evidence() -> None:
-    ctx = SimpleNamespace(
-        latest_recorded_build_test_outcome=None,
-        recorded_build_test_outcome_history=[],
-        recorded_persisted_block_run_workflow_run_id=None,
-    )
-    record_build_test_outcome(
-        ctx,
-        RecordedBuildTestOutcome(
-            phase="persisted_block_run",
-            attempted_tool="update_and_run_blocks",
-            verdict="repairable_failure",
-            reason_code="runtime_block_failure",
-            workflow_run_id="wr_hollow",
-        ),
-    )
-
-    assert ctx.recorded_persisted_block_run_workflow_run_id is None
-    assert ctx.recorded_persisted_block_run_workflow_run_id is None
+    assert ctx.recorded_persisted_block_run_workflow_run_id == latched_run_id
 
 
 def test_authored_structure_signature_is_stable_and_excludes_raw_code_or_prose() -> None:
@@ -6841,6 +6840,125 @@ async def test_a_foreign_occupier_stops_the_dispatch_before_any_workflow_run_is_
     assert result["data"]["build_test_connect_failure"]["state"] == "occupied"
     assert result["data"]["build_test_connect_failure"]["occupier_run_id"] == "wr_foreign"
     assert result["data"]["executed_block_labels"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("holder", "holder_status", "holder_chat", "releases", "closed"),
+    [
+        (HARNESS_RUN_ID, WorkflowRunStatus.completed, "wcc_mine", False, False),
+        (HARNESS_RUN_ID, WorkflowRunStatus.completed, "wcc_mine", True, False),
+        ("wr_own_live", WorkflowRunStatus.running, "wcc_mine", False, False),
+        ("wr_foreign", WorkflowRunStatus.running, "wcc_someone_else", False, False),
+        (None, None, None, False, False),
+        (HARNESS_RUN_ID, WorkflowRunStatus.completed, "wcc_mine", False, True),
+    ],
+    ids=["terminal_holder", "release_in_progress", "own_live_holder", "foreign_live", "released", "closed"],
+)
+async def test_frontier_resume_runs_only_in_a_released_browser_and_keeps_the_completed_test(
+    monkeypatch: pytest.MonkeyPatch,
+    holder: str | None,
+    holder_status: WorkflowRunStatus | None,
+    holder_chat: str | None,
+    releases: bool,
+    closed: bool,
+) -> None:
+    """A suffix test resumed into a browser whose lease was never released must not start a run in it."""
+    search_end_url = "https://fixture.test/results/widget"
+    harness = await install_run_blocks_harness(
+        monkeypatch,
+        workflow_yaml=SEARCH_THEN_SELECT_WORKFLOW_YAML,
+        polled_status="completed",
+        terminal_blocks=[terminal_extraction_block("completed", label="run_search", final_url=search_end_url)],
+    )
+    ctx = make_ember_ctx(browser_session_id="pbs_chat", workflow_copilot_chat_id="wcc_mine")
+    ctx.staged_workflow = harness["workflow"]
+    ctx.last_workflow = harness["workflow"]
+    ctx.frontier_resume_session_id = "pbs_run"
+    first = await _run_blocks_and_collect_debug({"block_labels": ["run_search"], "parameters": {}}, ctx)
+    await run_execution_module._verify_and_record_run_blocks_result(ctx, first, 0.0)
+    assert first["ok"] is True, first
+    assert (ctx.verified_prefix_block_end_session_id, ctx.verified_prefix_terminal_label) == ("pbs_run", "run_search")
+
+    now = datetime.now(UTC)
+    session = PersistentBrowserSession(
+        persistent_browser_session_id="pbs_run",
+        organization_id="org-1",
+        runnable_id=holder,
+        runnable_type="workflow_run" if holder else None,
+        status="running",
+        created_at=now,
+        modified_at=now,
+        completed_at=now if closed else None,
+        browser_profile_loaded=True,
+    )
+    session_reads = 0
+
+    async def _get_session(*_args: Any, **_kwargs: Any) -> PersistentBrowserSession:
+        nonlocal session_reads
+        session_reads += 1
+        if releases and session_reads > 1:
+            return session.model_copy(update={"runnable_id": None, "runnable_type": None})
+        return session
+
+    monkeypatch.setattr(forge_app.PERSISTENT_SESSIONS_MANAGER, "get_session", _get_session)
+    monkeypatch.setattr(runtime, "_SUPERSEDE_RELEASE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(runtime, "_SUPERSEDE_RELEASE_POLL_INTERVAL_SECONDS", 0.01)
+    if closed:
+        monkeypatch.setattr(
+            workflow_service_module, "prepare_workflow", AsyncMock(side_effect=BrowserSessionClosed("pbs_run"))
+        )
+    if holder_status is WorkflowRunStatus.running:
+        forge_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
+            return_value=SimpleNamespace(
+                workflow_run_id=holder,
+                copilot_session_id=holder_chat,
+                status=holder_status,
+                parent_workflow_run_id=None,
+            )
+        )
+    cancelled_run_ids: list[str] = []
+
+    async def _cancel(workflow_run_id: str, **_kwargs: Any) -> None:
+        cancelled_run_ids.append(workflow_run_id)
+
+    forge_app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled_if_not_final = _cancel
+    forge_app.DATABASE.observer.get_workflow_run_blocks = AsyncMock(
+        return_value=[terminal_extraction_block("completed", label="select_first_result", final_url=search_end_url)]
+    )
+    monkeypatch.setattr(tools_module, "_authority_tool_error", lambda *_args: None)
+    monkeypatch.setattr(tools_module, "_frontier_runtime_page_url", AsyncMock(return_value=search_end_url))
+    kept_outcome = (ctx.last_test_ok, ctx.last_run_outcome)
+
+    second = json.loads(
+        await tools_module.run_blocks_tool.on_invoke_tool(
+            SimpleNamespace(context=ctx, tool_name="run_blocks_and_collect_debug"),
+            json.dumps({"block_labels": ["run_search", "select_first_result"], "parameters": {}}),
+        )
+    )
+
+    data = second["data"]
+    assert cancelled_run_ids == []
+    if closed:
+        assert data["build_test_connect_failure"]["state"] == "already_closed", second
+        assert data.get("workflow_run_id") is None
+        assert data["executed_block_labels"] == []
+        return
+    if holder is None or releases:
+        assert second["ok"] is True, second
+        assert data["browser_session_id"] == "pbs_run"
+        assert data["executed_block_labels"] == ["select_first_result"]
+        return
+    assert second["ok"] is False, second
+    assert data["build_test_connect_failure"]["state"] == "occupied"
+    assert data["build_test_connect_failure"]["occupier_run_id"] == holder
+    assert data["build_test_connect_failure"]["retry_action"] == "test_end_to_end"
+    assert data.get("workflow_run_id") is None
+    assert data["executed_block_labels"] == []
+    assert data["run_dispatched"] is False
+    assert (ctx.last_test_ok, ctx.last_run_outcome) == kept_outcome
+    assert ctx.last_run_outcome is not None and ctx.last_run_outcome.workflow_run_id == HARNESS_RUN_ID
+    assert ctx.verified_prefix_block_end_session_id is None
 
 
 def _two_block_search_failure_result() -> dict[str, Any]:

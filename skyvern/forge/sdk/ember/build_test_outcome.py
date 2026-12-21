@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 from skyvern.exceptions import (
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
     CODE_BLOCK_BROWSER_STAGE_ERROR_CODES,
 )
@@ -119,6 +120,7 @@ TerminalCause = Literal[
     "cdp_connect_failed",
     "browser_not_obtained",
     "browser_access_refused",
+    "browser_capture_failed",
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
@@ -2220,6 +2222,7 @@ _LOOP_BLOCK_TYPE_NAMES = frozenset({BlockType.FOR_LOOP.name, BlockType.WHILE_LOO
 _BROWSER_STAGE_STATES: dict[str, BuildTestConnectFailureState] = {
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE: "browser_not_obtained",
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE: "browser_access_refused",
+    CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE: "browser_capture_failed",
 }
 
 

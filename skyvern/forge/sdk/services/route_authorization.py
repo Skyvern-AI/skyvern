@@ -21,6 +21,7 @@ EMBER_UPDATE_ACTION = "workflow_copilot.update"
 EMBER_SUGGEST_ACTION = "workflow_copilot.suggest"
 
 ROUTE_ACTIONS: Mapping[str, str] = {
+    "skyvern.forge.api_app.get_openapi_document": "api_schema.read",
     "skyvern.forge.sdk.routes.agent_protocol.apply_run_tags": "workflow_run.update",
     "skyvern.forge.sdk.routes.agent_protocol.apply_workflow_tags": "workflow.update",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_run_tags": "workflow_run.read",

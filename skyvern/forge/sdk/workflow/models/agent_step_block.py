@@ -62,6 +62,7 @@ class AgentStepBlock(Block):
     data_schema: dict[str, Any]
     max_turns: int = 25
     tools: list[str] | None = None
+    error_code_mapping: dict[str, str] | None = None
     approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
         default=None, json_schema_extra={"x-internal": True}
     )
@@ -125,6 +126,13 @@ class AgentStepBlock(Block):
             if self.workflow_system_prompt is not None:
                 self.workflow_system_prompt = run_context.mask_platform_smtp_for_agent(self.workflow_system_prompt)
                 run_context.record_block_workflow_system_prompt(self.label, self.workflow_system_prompt)
+            workflow_definition = run_context.workflow.workflow_definition if run_context.workflow else None
+            error_code_mapping = self._render_error_code_mapping(
+                self.error_code_mapping,
+                workflow_definition.error_code_mapping if workflow_definition else None,
+                run_context,
+                for_generated_code=False,
+            )
         except Exception as e:
             return await self._template_format_failure_result(
                 e,
@@ -146,4 +154,5 @@ class AgentStepBlock(Block):
             organization_id,
             browser_session_id,
             block_row,
+            error_code_mapping,
         )

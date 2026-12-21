@@ -102,10 +102,12 @@ PAIRING_TTL_SECONDS = 120.0
 CONTROL_PING_INTERVAL_SECONDS = 20.0
 CONTROL_INBOUND_TIMEOUT_SECONDS = 45.0
 EXTENSION_RESET_TIMEOUT_SECONDS = 5.0
+HANDBACK_TIMEOUT_SECONDS = 10.0
 BROKER_DRAINING_SEND_TIMEOUT_SECONDS = 2.0
 MAX_PENDING_TAB_EVENT_TABS = 64
 MAX_PENDING_TAB_EVENTS_PER_TAB = 16
 TAB_REQUEST_EXACT_TIMEOUT_TOLERANCE_SECONDS = 0.25
+_HANDBACK_MIN_EXTENSION_VERSION = (0, 2, 10)
 _LEASED_OPS = frozenset(
     {"debugger.attach", "debugger.send", "debugger.detach", "dom.evaluate", "dom.fill", "tabs.activate", "tabs.remove"}
 )
@@ -228,10 +230,20 @@ class _ClientConnection:
 class _TabLease:
     tab_id: int
     client_id: str
-    origin: str  # "shared" (user-scoped tab adopted by an agent) or "created" (broker-created)
+    origin: str  # "created" on request, "opened" from a controlled tab, "shared" by opt-in, or "claimed" directly
     granted_at: float = field(default_factory=time.time)
     draining: bool = False
     scope_removed: bool = False
+    handback: bool = False
+    close_requested: bool = False
+
+    def check_request_allowed(self, client_id: str) -> None:
+        if self.handback and self.client_id == client_id:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {self.tab_id} is being handed back")
+        if self.draining:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {self.tab_id} is being released")
+        if self.client_id != client_id:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {self.tab_id} is leased to another agent")
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1078,6 +1090,7 @@ class BrowserExtensionBrokerServer:
         if connection.operator and op not in {
             "broker.status",
             "broker.stop",
+            "lease.handback",
             "pairing.begin",
             "pairing.status",
             "pairing.cancel",
@@ -1089,6 +1102,8 @@ class BrowserExtensionBrokerServer:
         if relay is None:
             raise BrowserExtensionBrokerError("BROKER_STOPPING", "Browser-extension broker is stopping")
 
+        if op == "lease.handback" and not connection.operator:
+            raise BrowserExtensionBrokerError("OP_NOT_ALLOWED", "Only an operator connection may hand back a tab")
         if op in _WORKSTATION_GRANT_OPS and not connection.operator:
             # Same-UID CLI authority is intentional: only the operator may
             # manage the per-user workstation grant envelope.
@@ -1167,24 +1182,12 @@ class BrowserExtensionBrokerServer:
                 "APPROVAL_REQUIRED",
                 "Approve this agent's browser session in the Skyvern Agent confirmation tab",
             )
-        if (
-            op in {"extension.request", "lease.acquire_default", "lease.list"}
-            and relay.connected
-            and relay.extension_protocol_version != PROTOCOL_VERSION
-        ):
-            raise BrowserExtensionBrokerError(
-                "EXTENSION_UPGRADE_REQUIRED",
-                "Reload the current Skyvern Agent extension before using this agent",
-            )
+        if op in {"extension.request", "lease.acquire_default", "lease.list"}:
+            self._check_extension_protocol(relay)
         if op == "lease.list":
             if args:
                 raise BrowserExtensionBrokerError("INVALID_REQUEST", "Lease list does not accept arguments")
-            if self._extension_reset_quarantined:
-                raise BrowserExtensionBrokerError(
-                    self._extension_reset_error or "EXTENSION_RESET_IN_PROGRESS",
-                    "Extension state reset has not completed",
-                    retry_after=0.1 if self._extension_reset_error in {None, "EXTENSION_RESET_IN_PROGRESS"} else None,
-                )
+            self._check_extension_reset()
             listed = await relay.request("tabs.list", {}, timeout=5.0)
             tabs = listed.get("tabs")
             if not isinstance(tabs, list):
@@ -1201,6 +1204,13 @@ class BrowserExtensionBrokerServer:
                     if isinstance(tab, dict) and type(tab.get("tabId")) is int and tab["tabId"] in owned_tab_ids
                 ]
             }
+        if op == "lease.handback":
+            if set(args) != {"tabId"}:
+                raise BrowserExtensionBrokerError("INVALID_REQUEST", "Lease handback requires only a tabId")
+            handback_id = _normalize_tab_id(args["tabId"])
+            if handback_id is None:
+                raise BrowserExtensionBrokerError("INVALID_FRAME", "Lease handback tab id is invalid")
+            return {"handedBack": await self._handback_tab(relay, handback_id)}
         if op == "lease.release":
             if set(args) != {"tabId"}:
                 raise BrowserExtensionBrokerError("INVALID_REQUEST", "Lease release requires only a tabId")
@@ -1216,12 +1226,7 @@ class BrowserExtensionBrokerServer:
             self._schedule_lease_drain(lease)
             return {"released": True}
         if op == "extension.request":
-            if self._extension_reset_quarantined:
-                raise BrowserExtensionBrokerError(
-                    self._extension_reset_error or "EXTENSION_RESET_IN_PROGRESS",
-                    "Extension state reset has not completed",
-                    retry_after=0.1 if self._extension_reset_error in {None, "EXTENSION_RESET_IN_PROGRESS"} else None,
-                )
+            self._check_extension_reset()
             extension_op = args.get("op")
             extension_args = args.get("args")
             timeout = args.get("timeout", 30.0)
@@ -1284,6 +1289,11 @@ class BrowserExtensionBrokerServer:
                         request_started_at=request_started_at,
                     )
                     tab_reserved = True
+                    if extension_op == "tabs.remove" or (
+                        extension_op == "debugger.send"
+                        and extension_args.get("method") in ("Page.close", "Target.closeTarget")
+                    ):
+                        self._leases[tab_id].close_requested = True
                     if on_admitted is not None:
                         on_admitted()
                 else:
@@ -1332,12 +1342,7 @@ class BrowserExtensionBrokerServer:
         if op == "lease.acquire_default":
             if set(args) - {"adopt_shared"} or type(args.get("adopt_shared", False)) is not bool:
                 raise BrowserExtensionBrokerError("INVALID_REQUEST", "Expected only an optional adopt_shared boolean")
-            if self._extension_reset_quarantined:
-                raise BrowserExtensionBrokerError(
-                    self._extension_reset_error or "EXTENSION_RESET_IN_PROGRESS",
-                    "Extension state reset has not completed",
-                    retry_after=0.1 if self._extension_reset_error in {None, "EXTENSION_RESET_IN_PROGRESS"} else None,
-                )
+            self._check_extension_reset()
             return {"tab": await self._acquire_default_lease(connection, adopt_shared=args.get("adopt_shared", False))}
         if op == "broker.stop":
             return {"stopping": True}
@@ -1637,7 +1642,7 @@ class BrowserExtensionBrokerServer:
                 opener_id = params.get("openerTabId")
                 opener = self._leases.get(opener_id) if type(opener_id) is int else None
                 if opener is not None:
-                    popup_lease = await self._grant_lease(tab_id, opener.client_id, origin="created")
+                    popup_lease = await self._grant_lease(tab_id, opener.client_id, origin="opened")
                     if opener.draining:
                         popup_lease.draining = True
                         self._schedule_lease_drain(popup_lease)
@@ -1665,6 +1670,7 @@ class BrowserExtensionBrokerServer:
             return
         if event == "scope.tabRemoved":
             lease.draining = True
+            lease.scope_removed = True
             await self._persist_leases()
             # Scope loss revokes control; it does not authorize closing the tab.
             # Keep the old-request fence even if the operator shares it again.
@@ -1861,8 +1867,7 @@ class BrowserExtensionBrokerServer:
         cleanup_succeeded = False
         await_scope_removal = False
         if not self._stopping and relay is not None and relay.connected and not self._extension_reset_quarantined:
-            # Broker-created tabs close; user-shared tabs detach, which revokes their scope
-            # (phase-1 consent semantics) without touching any other client's tabs.
+            # Detaching also removes the tab from extension scope.
             op = "tabs.remove" if lease.origin == "created" else "debugger.detach"
             try:
                 result = await relay.request(op, {"tabId": lease.tab_id}, 10.0)
@@ -1889,6 +1894,112 @@ class BrowserExtensionBrokerServer:
                 )
         if cleanup_succeeded and not await_scope_removal and self._leases.get(lease.tab_id) is lease:
             await self._free_lease(lease.tab_id)
+
+    @staticmethod
+    def _check_extension_protocol(relay: Relay) -> None:
+        if relay.connected and relay.extension_protocol_version != PROTOCOL_VERSION:
+            raise BrowserExtensionBrokerError(
+                "EXTENSION_UPGRADE_REQUIRED",
+                "Reload the current Skyvern Agent extension before using this agent",
+            )
+
+    def _check_extension_reset(self) -> None:
+        if self._extension_reset_quarantined:
+            raise BrowserExtensionBrokerError(
+                self._extension_reset_error or "EXTENSION_RESET_IN_PROGRESS",
+                "Extension state reset has not completed",
+                retry_after=0.1 if self._extension_reset_error in {None, "EXTENSION_RESET_IN_PROGRESS"} else None,
+            )
+
+    def _check_handback_ready(self, relay: Relay) -> None:
+        if self._stopping or self._relay is not relay:
+            raise BrowserExtensionBrokerError("BROKER_STOPPING", "Browser-extension broker is stopping")
+        if not relay.connected:
+            raise BrowserExtensionNotConnectedError("Skyvern browser extension is not connected")
+        self._check_extension_protocol(relay)
+        self._check_extension_reset()
+        parts = (self._extension_version or "").split(".")
+        try:
+            version = tuple(map(int, parts)) if all(part.isdecimal() for part in parts) else ()
+        except ValueError:
+            version = ()
+        if version < _HANDBACK_MIN_EXTENSION_VERSION:
+            raise BrowserExtensionBrokerError(
+                "EXTENSION_UPGRADE_REQUIRED",
+                "Reload the current Skyvern Agent extension before handing a tab back",
+            )
+
+    async def _handback_tab(self, relay: Relay, tab_id: int) -> bool:
+        self._check_handback_ready(relay)
+        lease = self._leases.get(tab_id)
+        if lease is None:
+            return False
+        if lease.draining:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} is being released")
+        if lease.close_requested:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} has a pending close request")
+
+        try:
+            async with asyncio.timeout(HANDBACK_TIMEOUT_SECONDS):
+                while self._tab_request_counts.get(tab_id, 0):
+                    await self._wait_tab_idle(tab_id)
+        except TimeoutError as exc:
+            raise BrowserExtensionBrokerError("COMMAND_TIMEOUT", f"Tab {tab_id} is still busy") from exc
+
+        self._check_handback_ready(relay)
+        if self._leases.get(tab_id) is not lease or lease.draining:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} lease changed during handback")
+        if lease.close_requested:
+            raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} has a pending close request")
+        if not self._reserve_tab_request(tab_id):
+            raise BrowserExtensionBrokerError("RESOURCE_LIMIT", f"Tab {tab_id} has too many requests")
+        lease.handback = True
+
+        registered = False
+
+        def on_registered() -> None:
+            nonlocal registered
+            registered = True
+
+        def release_handback() -> None:
+            if not lease.draining:
+                lease.handback = False
+            self._release_tab_request(tab_id)
+
+        def detach_done(task: asyncio.Task[dict[str, Any]]) -> None:
+            self._forwarded_tasks.discard(task)
+            if not registered:
+                release_handback()
+            if not task.cancelled():
+                task.exception()
+
+        forwarded = asyncio.create_task(
+            relay.request(
+                "debugger.detach",
+                {"tabId": tab_id},
+                HANDBACK_TIMEOUT_SECONDS,
+                retain_until_terminal=True,
+                on_registered=on_registered,
+                on_terminal=release_handback,
+            )
+        )
+        self._forwarded_tasks.add(forwarded)
+        forwarded.add_done_callback(detach_done)
+        try:
+            await asyncio.wait_for(asyncio.shield(forwarded), HANDBACK_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise BrowserExtensionBrokerError("COMMAND_TIMEOUT", f"Tab {tab_id} detach timed out") from exc
+        except ExtensionRequestError as exc:
+            if exc.code in {"TAB_NOT_SCOPED", "TAB_NOT_FOUND"}:
+                return False
+            raise
+
+        drain = self._lease_drain_tasks.get(tab_id)
+        if drain is not None:
+            await asyncio.wait({drain}, timeout=HANDBACK_TIMEOUT_SECONDS)
+        if self._leases.get(tab_id) is lease:
+            raise BrowserExtensionBrokerError("COMMAND_TIMEOUT", f"Tab {tab_id} lease is still active")
+        return True
 
     async def _wait_tab_idle(self, tab_id: int) -> None:
         if self._tab_request_counts.get(tab_id, 0) == 0:
@@ -1928,17 +2039,15 @@ class BrowserExtensionBrokerServer:
     async def _claim_tab_lease(self, connection: _ClientConnection, tab_id: int) -> None:
         """Serialize first-come claims of unleased scoped tabs; reject cross-client touches."""
         lease = self._leases.get(tab_id)
-        if lease is not None and not lease.draining and lease.client_id == connection.client_id:
+        if lease is not None and lease.client_id == connection.client_id and (lease.handback or not lease.draining):
+            lease.check_request_allowed(connection.client_id)
             return
         relay = self._relay
         async with self._create_lock:
             lease = self._leases.get(tab_id)
             if lease is not None:
-                if lease.draining:
-                    raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} is being released")
-                if lease.client_id == connection.client_id:
-                    return
-                raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} is leased to another agent")
+                lease.check_request_allowed(connection.client_id)
+                return
             if self._legacy_create_fence_active():
                 raise BrowserExtensionBrokerError(
                     "LEASE_HELD",
@@ -1954,8 +2063,11 @@ class BrowserExtensionBrokerServer:
                         break
             if snapshot is None:
                 raise BrowserExtensionBrokerError("LEASE_REQUIRED", f"Tab {tab_id} is not in the controlled scope")
-            await self._grant_lease(tab_id, connection.client_id, origin="claimed")
+            lease = await self._grant_lease(tab_id, connection.client_id, origin="claimed")
             await self._forward_to_owner(connection.client_id, "scope.tabAdded", snapshot)
+            if self._leases.get(tab_id) is not lease:
+                raise BrowserExtensionBrokerError("LEASE_REQUIRED", f"Tab {tab_id} is no longer leased")
+            lease.check_request_allowed(connection.client_id)
 
     async def _transactional_create(
         self,
@@ -2586,10 +2698,7 @@ class BrowserExtensionBrokerServer:
             lease = self._leases.get(tab_id)
             if lease is None:
                 raise BrowserExtensionBrokerError("LEASE_REQUIRED", f"Tab {tab_id} is no longer leased")
-            if lease.draining:
-                raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} is being released")
-            if lease.client_id != connection.client_id:
-                raise BrowserExtensionBrokerError("LEASE_HELD", f"Tab {tab_id} is leased to another agent")
+            lease.check_request_allowed(connection.client_id)
             remaining = request_deadline - self.time_source()
             if remaining < 0.05:
                 raise BrowserExtensionBrokerError("COMMAND_TIMEOUT", "Request expired while queued")

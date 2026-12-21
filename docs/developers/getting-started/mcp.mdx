@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's hosted MCP server gives your AI client 130 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client 129 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -46,6 +46,8 @@ The sections below show the same setups.
 Use this for Claude Code, Cursor, Codex CLI, Grok Build, ChatGPT and Claude custom connectors. There is no API key in the config. The client opens your browser, you sign in to Skyvern, and the client stores the token.
 
 When an Admin or a Member signs in, the token the client stores is a key bound to that person, not the organization API key. It acts as that person and can't read or rotate the organization's key. A Billing Admin can't sign in to the MCP server.
+
+Skyvern asks you to approve every connection. The page names the app and its client ID, the organization the connection acts in, the access it grants and where it sends you back to. The app's name is the one the app chose, which Skyvern has not verified, so approve only a connection you started yourself. If your account has more than one organization, pick one under **Organization** first. Click **Approve** to finish, or **Deny** to send the client back with `access_denied`.
 
 <Tabs>
 <Tab title="Claude Code">
@@ -300,7 +302,7 @@ Your assistant picks tools from your request. "Go to Hacker News and get the top
 | Agents | `skyvern_workflow_create`, `skyvern_workflow_run`, `skyvern_workflow_status` | Build, run and monitor agents |
 | Schedules and code | `skyvern_schedule_create`, `skyvern_script_get_code` | Schedule agents and inspect cached code |
 | Ember | `skyvern_ember_send`, `skyvern_ember_check`, `skyvern_ember_list`, `skyvern_ember_stop`, `skyvern_ember_answer`, `skyvern_ember_decide` | Ask Ember (the chat that builds agents in Studio) to build, test or fix an agent, then watch, steer or stop its turn, and pass on the user's answers and decisions |
-| Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then acknowledge, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
+| Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then mute, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
 | Feedback | `skyvern_feedback` | Report a Skyvern problem or missing capability to the team that runs the server |
 
 Other tools cover tabs, iframes, file upload, network and console inspection, browser profiles, folders and stored browser state.

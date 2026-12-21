@@ -769,13 +769,23 @@ With `ENABLE_ENCRYPTION=true`, Skyvern encrypts stored secrets such as organizat
 | Variable | Default | What it does |
 |---|---|---|
 | `ENABLE_ENCRYPTION` | `false` | Turn on AES encryption of stored secrets |
-| `ENCRYPTOR_AES_SECRET_KEY` | `fillmein` | AES key. Generate with `openssl rand -base64 32`. The server refuses to start with encryption on and this empty or still `fillmein`. |
+| `ENCRYPTOR_AES_SECRET_KEY` | `fillmein` | AES key. Generate with `openssl rand -base64 32`. The server refuses to start with encryption on and this empty or still `fillmein`. Skyvern also computes its Bitwarden device identifier from this key, with or without `ENABLE_ENCRYPTION`. |
 | `ENCRYPTOR_AES_SALT` | derived from the key | AES salt |
 | `ENCRYPTOR_AES_IV` | derived from the key | AES initialization vector |
 
 <Warning>
 Never change `ENCRYPTOR_AES_SECRET_KEY`, `ENCRYPTOR_AES_SALT` or `ENCRYPTOR_AES_IV` after secrets are stored. Skyvern can't decrypt anything stored under the old values.
 </Warning>
+
+Saved browser profiles, saved browser-session state and a run's recorded network traffic are files, not stored secrets, so `ENABLE_ENCRYPTION` doesn't cover them. They have their own settings and their own keys.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SKYVERN_ENCRYPT_BROWSER_PROFILES` | `false` | Encrypts saved browser profiles and saved browser-session state with AES-GCM before writing them, on every [storage](#storage) backend. The server refuses to start with this on and no valid key. |
+| `SKYVERN_ENCRYPT_HAR_FILES` | `false` | Compresses the recorded network traffic (the `har.har` file in a run's task archive) with zstd and encrypts it with AES-GCM before writing it. The server refuses to start with this on and no valid key, or with [`ARTIFACT_CONTENT_HMAC_KEYRING`](#storage) unset. Leave this on once recordings have been written with it: with it off, a task archive downloaded from `s3` storage still has its recording encrypted. |
+| `SKYVERN_ARTIFACT_ENCRYPTION_KEYS` | empty | JSON list of base64-encoded 32-byte keys, such as `SKYVERN_ARTIFACT_ENCRYPTION_KEYS=["<base64 key>"]`. Generate one with `openssl rand -base64 32`. The first key encrypts; reading an encrypted file needs the key it was written with, so keep every key still in use. These keys are separate from `ENCRYPTOR_AES_SECRET_KEY`. |
+
+Deploy the keys to every server before you turn encryption on. A profile that is already encrypted stays encrypted when you turn `SKYVERN_ENCRYPT_BROWSER_PROFILES` back off, so a server without the keys can't read it.
 
 ## Other server settings
 
@@ -786,12 +796,18 @@ Never change `ENCRYPTOR_AES_SECRET_KEY`, `ENCRYPTOR_AES_SALT` or `ENCRYPTOR_AES_
 | `TOTP_LIFESPAN_MINUTES` | `10` | How long a 2FA code sent to Skyvern stays usable. Older codes are ignored. |
 | `RUN_HEARTBEAT_TIMEOUT_MINUTES` | `30` | Minutes without a heartbeat from the server process that executes a run. After this time, a server marks the run `failed` and sends its failure webhook, or starts a retry under the workflow's retry policy. This can be the same server after a restart, or another server on the same database. This check applies when the API server executes runs itself (the default). |
 | `ENABLE_URL_VALIDATION` | `false` | `true` makes Skyvern refuse URLs that point at loopback, private-network or cloud-metadata addresses. Off by default. See [URL validation](#url-validation). |
+| `BLOCK_AWS_STS_HOSTS` | `false` | `true` refuses AWS STS endpoints (`sts.amazonaws.com` and its regional, FIPS and dual-stack forms) as the destination or `Host` header of HTTP request blocks, webhooks, 2FA callbacks and file downloads, whether or not `ENABLE_URL_VALIDATION` is on. `ALLOWED_HOSTS` does not override it. |
 | `ENABLE_SECRET_ARTIFACT_REDACTION` | `true` | Replaces secret values in what Skyvern stores and sends: a standalone task's artifacts and browser logs, and, for a workflow with **Mask Secrets** on, its run's artifacts, browser logs and the text sent to the model. `false` turns this off for every run. |
-| `SKYVERN_TELEMETRY` | `true` | Sends usage events to Skyvern's product analytics: which API endpoints are called, the URL each task starts on, run statuses, setup steps, setup errors with their message and stack trace, and MCP and CLI tool calls. A tool-call event carries the tool name, whether the call succeeded and the error type; MCP calls add the duration, response size, and request and session IDs. Events are keyed by `ANALYTICS_ID` (default `anonymous`; `skyvern init` sets it to the email you give it, or a random ID), or by your organization ID for MCP calls. Setup and tool-call events also carry your OS, CPU architecture, platform, Python version, Skyvern version and `ENV` value, and MCP events the MCP client's name and version. `false` turns them all off. |
+| `ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS` | `true` | Scrubs known secret values of 8 or more characters from the stored text artifacts of runs whose agent has **Mask Secrets** off (page HTML, element trees, LLM prompts and responses, logs and network logs), and from the run text those runs store in the database (failure reasons, task errors, action reasoning, block outputs and prompts, and an agent's thoughts). `false` turns that tier off. Runs with **Mask Secrets** on are unaffected. Has no effect while `ENABLE_SECRET_ARTIFACT_REDACTION` is `false`. |
+| `ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB` | `true` | Replaces credential-shaped strings in the stored text artifacts of every run, also ones the run never registered as secrets: JWTs, vendor-prefixed API keys, private keys, `Authorization` and `Cookie` header values, and values assigned to credential keys such as `password` or `api_key`. `false` turns that tier off. The model's input is not changed. Has no effect while `ENABLE_SECRET_ARTIFACT_REDACTION` is `false`. |
+| `MAX_API_REQUEST_BODY_SIZE` | `33554432` (32 MiB) | Largest request body most API routes accept, including file uploads. A larger body gets `413`. To accept larger files, raise [`MAX_UPLOAD_FILE_SIZE`](#storage) too, and keep this value above it. |
+| `SKYVERN_TELEMETRY` | `true` | Sends usage events to Skyvern's product analytics: which API endpoints are called, the URL each task starts on, run statuses, setup steps, setup errors with their message and stack trace, and MCP and CLI tool calls. A tool-call event carries the tool name, whether the call succeeded and the error type; MCP calls add the duration, response size, and request and session IDs. Events are keyed by `ANALYTICS_ID` (default `anonymous`; `skyvern init` sets it to the email you give it, or a random ID), or by your organization ID for MCP calls. Every event carries the Skyvern version and `oss` as the distribution. Setup and tool-call events also carry your OS, CPU architecture, platform, Python version and `ENV` value, and MCP events the MCP client's name and version. `false` turns them all off. |
 | `DATABASE_STRING` | A SQLite file, `~/.skyvern/data.db` | Database connection string. `.env.example` sets a local Postgres URL, and `docker-compose.yml` sets the URL of its `postgres` service. |
 | `PORT` | `8000` | Port the API server listens on |
 | `ALLOWED_ORIGINS` | `["*"]` | Origins allowed to call the API from a browser (CORS), as a JSON list |
-| `SECRET_KEY` | `PLACEHOLDER` | Signs the API keys the server issues. Set a long random string before you create API keys: keys signed with an earlier value stop working when it changes. |
+| `SECRET_KEY` | `PLACEHOLDER` | Signs the API keys the server issues. Set a long random string before you create API keys: keys signed with an earlier value stop working when it changes. The server refuses to start with it empty, `secret_placeholder`, or another spelling of `PLACEHOLDER` such as `placeholder`; only the exact default `PLACEHOLDER` still starts, for local use. It also refuses a value shaped like PEM, SSH or JWK key material. |
+| `API_DOCS_ENABLED` | `true` | Serves the API reference at `/docs` and `/redoc`, and the OpenAPI schema at `/openapi.json` without an API key. `false` removes `/docs` and `/redoc`, and `/openapi.json` then needs an API key. |
+| `RUNTIME_CONFIG_AUTH_REQUIRED` | `false` | `true` makes `GET /v1/config/runtime` need an API key. It is off by default because the Skyvern UI reads this endpoint before anyone signs in. |
 | `SKYVERN_APP_URL` | `http://localhost:8080` | Address of the Skyvern UI, used in the links Skyvern returns and sends, such as a task's `app_url` and the browser-session link in a [Human Interaction](/reference/blocks#human-interaction) email |
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `25` | Mail server for the emails a [Human Interaction](/reference/blocks#human-interaction) block sends |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | `username` / `password` | Login for that mail server |
@@ -827,7 +843,7 @@ Whoever can start a task chooses the URLs Skyvern fetches. With validation off, 
 | `VIDEO_PATH`, `HAR_PATH`, `LOG_PATH` | `./video`, `./har`, `./log` | All. Recordings are written here, then uploaded to the backend. |
 | `PRESIGNED_URL_EXPIRATION` | `86400` (24 hours) | `s3`. Lifetime of the signed links in run responses, such as links to downloaded files. Screenshot and recording links last at most 1 hour. On `azureblob` and `gcs`, links last 24 hours (1 hour for screenshots and recordings) and this variable is not used. With `ARTIFACT_CONTENT_HMAC_KEYRING` set, run responses carry links from your server instead, so this variable does not apply to them. |
 | `ARTIFACT_CONTENT_HMAC_KEYRING` | unset | All. JSON keys your server signs its own artifact links with, such as `{"current_kid":"v1","keys":{"v1":{"secret":"<secret>"}}}`. Generate the secret with `openssl rand -base64 32`. With this set, links in run responses point to your server instead of the storage backend, so set `SKYVERN_BASE_URL` to the address your clients use to reach it. The links work without an API key and last 12 hours by default, or 1 hour for screenshots and recordings. |
-| `MAX_UPLOAD_FILE_SIZE` | `31457280` (30 MB) | All |
+| `MAX_UPLOAD_FILE_SIZE` | `31457280` (30 MB) | All. If you raise this, keep [`MAX_API_REQUEST_BODY_SIZE`](#other-server-settings) above it, or larger uploads to the API get `413`. |
 
 Each cloud backend uses four buckets (containers on Azure). The defaults are `skyvern-artifacts`, `skyvern-screenshots`, `skyvern-browser-sessions` and `skyvern-uploads`.
 
@@ -896,6 +912,15 @@ aws s3api put-bucket-lifecycle-configuration \
 ```
 
 Turn on server-side encryption and access logging on the buckets as your policies require. On "Access Denied", check the policy, that the buckets exist, and that `AWS_REGION` matches the bucket region.
+
+To write new objects under a KMS key of your own instead of the bucket default, set both of these.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `AWS_S3_SSE_KMS_KEY_ID` | unset | Writes new objects in the artifacts, browser-sessions and uploads buckets with SSE-KMS under this key, with an S3 Bucket Key. The screenshots bucket and any client configured with its own credentials, profile or endpoint keep the bucket default. Give the server's IAM role permission to use the key, or reads and writes fail. |
+| `AWS_S3_PRESIGN_SIGV4` | `false` | Signs S3 requests with Signature Version 4, so signed links are SigV4 instead of SigV2. Required with `AWS_S3_SSE_KMS_KEY_ID`: the server refuses to start with a key set and this off, because a SigV2 signed link to an SSE-KMS object is refused. SigV4 links last at most 7 days, so the server also refuses to start with this on and `PRESIGNED_URL_EXPIRATION` above `604800`. |
+
+Objects already written under the key stay encrypted with it when you unset `AWS_S3_SSE_KMS_KEY_ID`, so keep the key, its permissions and `AWS_S3_PRESIGN_SIGV4` in place afterwards.
 
 ### Azure Blob Storage
 

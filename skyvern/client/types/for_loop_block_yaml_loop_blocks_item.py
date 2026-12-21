@@ -13,18 +13,24 @@ from .branch_condition_yaml import BranchConditionYaml
 from .branch_criteria_yaml import BranchCriteriaYaml
 from .code_block_step_yaml import CodeBlockStepYaml
 from .code_block_yaml_data_schema import CodeBlockYamlDataSchema
+from .email_body_format import EmailBodyFormat
 from .email_organize_action import EmailOrganizeAction
 from .email_inbox_block_yaml_email_client import EmailInboxBlockYamlEmailClient
+from .email_transport import EmailTransport
 from .extraction_block_yaml_data_schema import ExtractionBlockYamlDataSchema
+from .file_download_target import FileDownloadTarget
 from .file_storage_type import FileStorageType
 from .file_type import FileType
 from .for_loop_block_yaml_data_schema import ForLoopBlockYamlDataSchema
 from .google_sheets_write_block_yaml_write_mode import GoogleSheetsWriteBlockYamlWriteMode
 from .pdf_fill_block_yaml_payload import PdfFillBlockYamlPayload
 from .pdf_format import PdfFormat
+from .power_bi_query_block_yaml_credential_source import PowerBiQueryBlockYamlCredentialSource
 from .print_page_capture_format import PrintPageCaptureFormat
 from .run_engine import RunEngine
+from .send_email_block_yaml_credential_source import SendEmailBlockYamlCredentialSource
 from .task_block_yaml_data_schema import TaskBlockYamlDataSchema
+from .web_search_block_yaml_provider import WebSearchBlockYamlProvider
 
 
 class ForLoopBlockYamlLoopBlocksItem_Task(UniversalBaseModel):
@@ -38,6 +44,7 @@ class ForLoopBlockYamlLoopBlocksItem_Task(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
     data_schema: typing.Optional[TaskBlockYamlDataSchema] = None
@@ -123,10 +130,14 @@ class ForLoopBlockYamlLoopBlocksItem_Code(UniversalBaseModel):
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
     code: str
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
     prompt: typing.Optional[str] = None
     steps: typing.Optional[typing.List[CodeBlockStepYaml]] = None
     data_schema: typing.Optional[CodeBlockYamlDataSchema] = None
+    user_owned_goal: typing.Optional[bool] = None
+    goal_needs_regeneration: typing.Optional[bool] = None
+    code_edited_by_hand: typing.Optional[bool] = None
     totp_verification_url: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
@@ -215,6 +226,7 @@ class ForLoopBlockYamlLoopBlocksItem_FileUpload(UniversalBaseModel):
     aws_access_key_id: typing.Optional[str] = None
     aws_secret_access_key: typing.Optional[str] = None
     region_name: typing.Optional[str] = None
+    endpoint_url: typing.Optional[str] = None
     azure_storage_account_name: typing.Optional[str] = None
     azure_storage_account_key: typing.Optional[str] = None
     azure_tenant_id: typing.Optional[str] = None
@@ -262,11 +274,22 @@ class ForLoopBlockYamlLoopBlocksItem_SendEmail(UniversalBaseModel):
     custom_smtp_port: typing.Optional[int] = None
     custom_smtp_username: typing.Optional[str] = None
     custom_smtp_password: typing.Optional[str] = None
-    sender: str
+    sender: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host from its own fixed address and ignores this field. Not used by connected email transports.
+    """
     recipients: typing.List[str]
     subject: str
     body: str
+    body_format: typing.Optional[EmailBodyFormat] = None
     file_attachments: typing.Optional[typing.List[str]] = None
+    transport: typing.Optional[EmailTransport] = None
+    credential_id: typing.Optional[str] = None
+    credential_source: typing.Optional[SendEmailBlockYamlCredentialSource] = None
+    connection_id: typing.Optional[str] = None
+    reply_to_message_id: typing.Optional[str] = None
+    cc: typing.Optional[typing.List[str]] = None
+    bcc: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -289,6 +312,8 @@ class ForLoopBlockYamlLoopBlocksItem_FileUrlParser(UniversalBaseModel):
     file_url: str
     file_type: typing.Optional[FileType] = None
     json_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    worksheet: typing.Optional[str] = None
+    force_ocr: typing.Optional[bool] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -308,9 +333,12 @@ class ForLoopBlockYamlLoopBlocksItem_Validation(UniversalBaseModel):
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
     terminate_criterion: typing.Optional[str] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+    max_steps_per_run: typing.Optional[int] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
     disable_cache: typing.Optional[bool] = None
     without_page_information: typing.Optional[bool] = None
@@ -336,11 +364,13 @@ class ForLoopBlockYamlLoopBlocksItem_Action(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     navigation_goal: typing.Optional[str] = None
     selector: typing.Optional[str] = None
     ai_fallback: typing.Optional[AiFallbackMode] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
+    max_steps_per_run: typing.Optional[int] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
     complete_on_download: typing.Optional[bool] = None
     download_suffix: typing.Optional[str] = None
@@ -370,6 +400,7 @@ class ForLoopBlockYamlLoopBlocksItem_Navigation(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
     max_steps_per_run: typing.Optional[int] = None
@@ -380,6 +411,7 @@ class ForLoopBlockYamlLoopBlocksItem_Navigation(UniversalBaseModel):
     totp_identifier: typing.Optional[str] = None
     disable_cache: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     complete_verification: typing.Optional[bool] = None
     include_action_history_in_verification: typing.Optional[bool] = None
@@ -406,11 +438,16 @@ class ForLoopBlockYamlLoopBlocksItem_Extraction(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     data_schema: typing.Optional[ExtractionBlockYamlDataSchema] = None
     max_retries: typing.Optional[int] = None
     max_steps_per_run: typing.Optional[int] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
     disable_cache: typing.Optional[bool] = None
+    export_enabled: typing.Optional[bool] = None
+    export_data_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    export_file_name: typing.Optional[str] = None
+    export_records: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -433,6 +470,7 @@ class ForLoopBlockYamlLoopBlocksItem_Login(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     navigation_goal: typing.Optional[str] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
@@ -444,6 +482,7 @@ class ForLoopBlockYamlLoopBlocksItem_Login(UniversalBaseModel):
     complete_criterion: typing.Optional[str] = None
     terminate_criterion: typing.Optional[str] = None
     complete_verification: typing.Optional[bool] = None
+    include_action_history_in_verification: typing.Optional[bool] = None
     skip_saved_profile: typing.Optional[bool] = None
 
     if IS_PYDANTIC_V2:
@@ -492,6 +531,7 @@ class ForLoopBlockYamlLoopBlocksItem_HumanInteraction(UniversalBaseModel):
     recipients: typing.List[str]
     subject: typing.Optional[str] = None
     body: typing.Optional[str] = None
+    body_format: typing.Optional[EmailBodyFormat] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -511,10 +551,37 @@ class ForLoopBlockYamlLoopBlocksItem_FileDownload(UniversalBaseModel):
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    download_target: typing.Optional[FileDownloadTarget] = None
+    s3bucket: typing_extensions.Annotated[typing.Optional[str], FieldMetadata(alias="s3_bucket")] = None
+    aws_access_key_id: typing.Optional[str] = None
+    aws_secret_access_key: typing.Optional[str] = None
+    region_name: typing.Optional[str] = None
+    endpoint_url: typing.Optional[str] = None
+    azure_storage_account_name: typing.Optional[str] = None
+    azure_storage_account_key: typing.Optional[str] = None
+    azure_tenant_id: typing.Optional[str] = None
+    azure_client_id: typing.Optional[str] = None
+    azure_client_secret: typing.Optional[str] = None
+    azure_blob_container_name: typing.Optional[str] = None
+    google_credential_id: typing.Optional[str] = None
+    google_drive_folder_id: typing.Optional[str] = None
+    sftp_host: typing.Optional[str] = None
+    sftp_port: typing.Optional[int] = None
+    sftp_username: typing.Optional[str] = None
+    sftp_password: typing.Optional[str] = None
+    sftp_private_key: typing.Optional[str] = None
+    sftp_private_key_passphrase: typing.Optional[str] = None
+    sftp_remote_path: typing.Optional[str] = None
+    sftp_host_key: typing.Optional[str] = None
+    sftp_source_path: typing.Optional[str] = None
+    path: typing.Optional[str] = None
+    prompt: typing.Optional[str] = None
+    continue_on_empty: typing.Optional[bool] = None
     navigation_goal: str
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
     max_steps_per_run: typing.Optional[int] = None
@@ -524,6 +591,75 @@ class ForLoopBlockYamlLoopBlocksItem_FileDownload(UniversalBaseModel):
     totp_identifier: typing.Optional[str] = None
     disable_cache: typing.Optional[bool] = None
     download_timeout: typing.Optional[float] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockYamlLoopBlocksItem_DataExport(UniversalBaseModel):
+    block_type: typing.Literal["data_export"] = "data_export"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    data: str
+    data_schema: typing.Dict[str, typing.Optional[typing.Any]]
+    file_name: typing.Optional[str] = None
+    parameter_keys: typing.Optional[typing.List[str]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockYamlLoopBlocksItem_Terminate(UniversalBaseModel):
+    block_type: typing.Literal["terminate"] = "terminate"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    reason: str
+    error_code: typing.Optional[str] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockYamlLoopBlocksItem_AgentStep(UniversalBaseModel):
+    block_type: typing.Literal["agent_step"] = "agent_step"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    prompt: str
+    data_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    max_turns: typing.Optional[int] = None
+    parameter_keys: typing.Optional[typing.List[str]] = None
+    tools: typing.Optional[typing.List[str]] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -623,6 +759,34 @@ class ForLoopBlockYamlLoopBlocksItem_HttpRequest(UniversalBaseModel):
     max_retries: typing.Optional[int] = None
     retry_delay_seconds: typing.Optional[int] = None
     retry_non_idempotent: typing.Optional[bool] = None
+    parameter_keys: typing.Optional[typing.List[str]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockYamlLoopBlocksItem_WebSearch(UniversalBaseModel):
+    block_type: typing.Literal["web_search"] = "web_search"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    query: str
+    provider: typing.Optional[WebSearchBlockYamlProvider] = None
+    num_results: typing.Optional[int] = None
+    no_results_error_code: typing.Optional[str] = None
+    no_match_error_code: typing.Optional[str] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+    prompt: typing.Optional[str] = None
+    json_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
@@ -794,6 +958,7 @@ class ForLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    message_id: typing.Optional[str] = None
     trigger_email: typing.Optional[bool] = None
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
@@ -802,6 +967,7 @@ class ForLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     newer_than_days: typing.Optional[int] = None
     max_results: typing.Optional[int] = None
     include_body: typing.Optional[bool] = None
+    download_attachments: typing.Optional[bool] = None
     organize_action: typing.Optional[EmailOrganizeAction] = None
     organize_label: typing.Optional[str] = None
     unread_only: typing.Optional[bool] = None
@@ -810,6 +976,8 @@ class ForLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     received_after: typing.Optional[str] = None
     max_wait_seconds: typing.Optional[int] = None
     skip_known_senders: typing.Optional[bool] = None
+    skip_senders: typing.Optional[typing.List[str]] = None
+    checked_label: typing.Optional[str] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
@@ -850,6 +1018,81 @@ class ForLoopBlockYamlLoopBlocksItem_GoogleSheetsWrite(UniversalBaseModel):
             extra = pydantic.Extra.allow
 
 
+class ForLoopBlockYamlLoopBlocksItem_PowerbiQuery(UniversalBaseModel):
+    block_type: typing.Literal["powerbi_query"] = "powerbi_query"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    connection_id: str
+    credential_source: typing.Optional[PowerBiQueryBlockYamlCredentialSource] = None
+    dataset_id: str
+    query: str
+    max_rows: typing.Optional[int] = None
+    parameter_keys: typing.Optional[typing.List[str]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockYamlLoopBlocksItem_IntegrationAction(UniversalBaseModel):
+    block_type: typing.Literal["integration_action"] = "integration_action"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    integration_id: str
+    action_id: str
+    connection_id: typing.Optional[str] = None
+    inputs: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    parameter_keys: typing.Optional[typing.List[str]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockYamlLoopBlocksItem_ComputerUse(UniversalBaseModel):
+    block_type: typing.Literal["computer_use"] = "computer_use"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    navigation_goal: str
+    engine: typing.Optional[RunEngine] = None
+    max_retries: typing.Optional[int] = None
+    max_steps_per_run: typing.Optional[int] = None
+    parameter_keys: typing.Optional[typing.List[str]] = None
+    complete_criterion: typing.Optional[str] = None
+    terminate_criterion: typing.Optional[str] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
 ForLoopBlockYamlLoopBlocksItem = typing.Union[
     ForLoopBlockYamlLoopBlocksItem_Task,
     ForLoopBlockYamlLoopBlocksItem_ForLoop,
@@ -869,10 +1112,14 @@ ForLoopBlockYamlLoopBlocksItem = typing.Union[
     ForLoopBlockYamlLoopBlocksItem_Wait,
     ForLoopBlockYamlLoopBlocksItem_HumanInteraction,
     ForLoopBlockYamlLoopBlocksItem_FileDownload,
+    ForLoopBlockYamlLoopBlocksItem_DataExport,
+    ForLoopBlockYamlLoopBlocksItem_Terminate,
+    ForLoopBlockYamlLoopBlocksItem_AgentStep,
     ForLoopBlockYamlLoopBlocksItem_GotoUrl,
     ForLoopBlockYamlLoopBlocksItem_PdfParser,
     ForLoopBlockYamlLoopBlocksItem_TaskV2,
     ForLoopBlockYamlLoopBlocksItem_HttpRequest,
+    ForLoopBlockYamlLoopBlocksItem_WebSearch,
     ForLoopBlockYamlLoopBlocksItem_Conditional,
     ForLoopBlockYamlLoopBlocksItem_PrintPage,
     ForLoopBlockYamlLoopBlocksItem_PdfFill,
@@ -881,6 +1128,9 @@ ForLoopBlockYamlLoopBlocksItem = typing.Union[
     ForLoopBlockYamlLoopBlocksItem_GoogleSheetsRead,
     ForLoopBlockYamlLoopBlocksItem_EmailInbox,
     ForLoopBlockYamlLoopBlocksItem_GoogleSheetsWrite,
+    ForLoopBlockYamlLoopBlocksItem_PowerbiQuery,
+    ForLoopBlockYamlLoopBlocksItem_IntegrationAction,
+    ForLoopBlockYamlLoopBlocksItem_ComputerUse,
 ]
 from .while_loop_block_yaml_loop_blocks_item import WhileLoopBlockYamlLoopBlocksItem  # noqa: E402, F401, I001
 

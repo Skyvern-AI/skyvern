@@ -463,7 +463,7 @@ Execute custom Python code. The block's inputs are available as global variables
 | **Steps** | list | A plain-language outline of the code, rebuilt from the code on save. In **Code**, click a step to highlight its lines. |
 | **Inputs** | select | In **Code**. Inputs available as globals in the code |
 | **Code Input** | code editor | In **Code**. Python code to execute |
-| **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A code that isn't listed fails the block like any other exception. |
+| **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A listed code ends the block as terminated, and the run too unless the block continues on failure, with the code as the failure reason. A code that isn't listed fails the block like any other exception. |
 | **2FA Verification URL** | text | Endpoint Skyvern asks for a code, ahead of email and SMS sources, when the code calls `await login_credential.otp()` and the credential has no authenticator secret. A poll whose request to it fails skips the email and SMS sources for that poll. Each call waits up to 120 seconds. The request carries no `task_id`. Code in the block may be able to read this address. |
 
 After you edit the Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
@@ -489,6 +489,17 @@ Password credential input parameters expose plaintext fields such as
 `login_credential.username` and `login_credential.password`. These values are
 readable by Python code inside the runner; they are not opaque handles. Use them
 only where needed, such as passing them directly to browser operations.
+
+Code in the block has full access to the run's browser. It can read the cookies
+and stored site data of every site the run is signed in to, and it can send
+requests to any address, for example through `page.evaluate`. Skyvern does not
+block this. When a block's code accesses cookies or stored site data, or sends
+network requests, the editor shows a **Sensitive code** notice on the block. Ember
+shows the same notice on a proposal before you accept it, the
+`skyvern_code_block_lint` MCP tool returns it as a warning, and the response to
+creating or updating an agent lists it under `code_block_warnings`. The notice
+never stops a save or a run. It reads the code's text, so code can be written to
+avoid it: review code you did not write before you save or run it.
 
 For one-time codes, use `await login_credential.otp()`, the supported pattern
 across both execution paths. Do not rely on `.totp` or the top-level `otp(...)`
@@ -521,10 +532,11 @@ The Agent block is available to selected organizations. Contact support to enabl
 | **Prompt** | text | What the model should find out or do. Use `{{ input_name }}` to reference an input value |
 | **Data Schema** | JSON | The answer the block returns, as a JSON object schema. Defaults to one required string field, `answer`. Later blocks read the answer as `{{ <label>_output.output }}`, and a Conditional can branch on it |
 | **Inputs** | select | Inputs and earlier block outputs this block uses. Login can sign in only with a credential listed here. The model can read every input and earlier output in the run either way, with secret values masked |
-| **Max Turns** | number | Turns the model may take, from 1 to 200. Defaults to 25. When the turns run out, the model gets one more turn in which it can only return its answer or end the block as failed; the block fails if that turn does neither |
+| **Max Turns** | number | Turns the model may take, from 1 to 200. Defaults to 25. When the turns run out, the model gets one more turn in which it can only return its answer or end the block as failed (terminated, if it names one of the Error Messages codes); the block fails if that turn does neither |
 | **Tools** | multi-select | The tools the model may call |
+| **Error Messages** | JSON | Error codes and the condition each one reports. Block entries override workflow entries with the same code. When the model ends the block with one of these codes, the block ends terminated with the failure reason `<code>: <reason>`, and the run too unless the block continues on failure |
 
-The model can always read this run's data (`read_run_data`), return its answer (`finish`), or end the block as failed with a reason (`fail`). Without a Tools list it has no other tools. A new Agent block starts with these checked: **Browser Task**, **Code**, **Download**, **File Download**, **Login**, **Web Search**, **Go to URL**, **Click**, **Input Text** and **Extract Data**. The Tools checklist in the editor lists every optional tool, and checking one offers it to the model, except Login, which also needs a credential in Inputs. A tool that reads a connected account, such as **Email Inbox**, is also withheld unless the run may use a connected account that might have the permission it needs, so the model cannot call one that would only fail. The block's instructions name each tool it withheld.
+The model can always read this run's data (`read_run_data`), return its answer (`finish`), or end the block as failed with a reason (`fail`). With Error Messages, `fail` can also name one of their codes. Without a Tools list it has no other tools. A new Agent block starts with these checked: **Browser Task**, **Code**, **Download**, **File Download**, **Login**, **Web Search**, **Go to URL**, **Click**, **Input Text** and **Extract Data**. The Tools checklist in the editor lists every optional tool, and checking one offers it to the model, except Login, which also needs a credential in Inputs. A tool that reads a connected account, such as **Email Inbox**, is also withheld unless the run may use a connected account that might have the permission it needs, so the model cannot call one that would only fail. The block's instructions name each tool it withheld.
 
 A tool named after a block, such as **Browser Task** or **HTTP Request**, runs that block as an ordinary block and is billed as usual. **Go to URL**, **Click**, **Input Text** and **Extract Data** act on the run's current page. **Browser Task**, **File Download** and **Login** each start a separate browser agent that uses your organization's default step limit.
 
@@ -843,7 +855,7 @@ Fields under **Optional Filters:**
 
 Folder, Match prompt, Sender, Subject, Skip emails with this label and Received after support [parameter references](/cloud/studio#inputs). **Unread only** through **Wait up to (seconds)** don't apply to a **Message ID** read or to the email that started the run, and need an account connected with **Connect**.
 
-On a schedule, a Gmail organize step can skip what the last run handled: set **Skip emails with this label** to the label it adds, or turn on **Unread only** with **Mark email read**. A Gmail account without **Organize email**, and Outlook, skip only mail a person or a mail rule read, labelled or categorised.
+To skip emails a previous run handled, turn on **Unread only** with **Mark email read**. Or set the skip filter to the Gmail label or Outlook category the step adds.
 
 The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`.
 
@@ -899,6 +911,8 @@ Number and switch fields take a fixed value, not a parameter reference.
 
 Every action needs an account connected with **Connect** on the Google Drive row.
 
+The six actions in the tables above are also [Agent block](#agent) tools, named **List Drive folder**, **Create Drive folder**, **Move Drive file**, **Create Drive file**, **Find in Drive** and **Download from Drive** in that block's **Tools** list. Check one and the model can call it while the block runs, on a connected Google account the run may use.
+
 ### Gmail
 
 | Action | What it runs |
@@ -915,15 +929,29 @@ Every action needs an account connected with **Connect** on the Google Drive row
 | **Message to reply to** | text | Shown when the block replies to a message other than the trigger's email, such as one set in YAML. The Gmail message ID to reply to. |
 | **Organize Label** | text | **Label email** and **Move email** only. The name of a Gmail label that already exists. |
 | **Leave people you know alone** | switch | Skip an email that comes from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address (default: off). With it on, Gmail checks the newest 100 emails and still returns at most **Max Results** of them, so the step reaches a stranger's email below the people you know. For a Gmail account connected with **Connect**. |
+| `skip_senders` | list | Set it in YAML or through the API; the editor has no control for it, but keeps a list the block already has. Skip an email sent from one of these addresses or domains, such as `ana@example.com` or `example.com`; a domain covers its subdomains. With a list set, an email with no readable sender address is skipped too. Up to 1000 entries, each an address or a domain, read again on every listing (default: empty). As with **Leave people you know alone**, Gmail then checks the newest 100 emails and still returns at most **Max Results** of them. Only on a **Label email**, **Archive email**, **Move email** or **Mark email read** step for a Gmail account connected with **Connect**; any other step with a list fails to save. |
+| `checked_label` | text | Set it in YAML or through the API; the editor has no control for it, but keeps a value the block already has. The name of an existing Gmail label that marks every email the step has judged, so each email is judged once across runs (default: empty). The step reads the emails without that label, **Max Results** at a time, until none is left or it has read 500 of them. An email left alone, including one skipped by **Leave people you know alone** or `skip_senders`, gets the label too; an email the model gave no verdict for gets no label, so the next run judges it again. Needs **Match prompt** and a time bound (**Received after** or **Newer Than Days**), and goes only on a **Label email**, **Archive email**, **Move email** or **Mark email read** step for a Gmail account connected with **Connect**. It can't be combined with **Use the email that started this agent**, **Only emails received after this run started**, **Skip emails with this label**, **Wait up to (seconds)** or **Download Attachments**, and the label must be typed literally, with no parameter reference, and can't be a Gmail system label or the step's own **Organize Label** or **Folder**. |
 
 The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject**, **Skip emails with this label**, **Received after** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` With **Use the email that started this agent** on, a run that no Gmail trigger on the step's account started fails the block and changes nothing. Their output adds `organized_count` and `organize_action` to the Email Inbox output.
+
+With `checked_label`, the output list `emails` holds one entry for each email the step labels. Each entry has the message `id`, whether it `matched`, a `reason` and a `rule`. The `reason` is a few words or `null` if a rule decided or the model gave no reason. The `rule` is a code or `null` if the model decided. Entries never include the sender, subject or text.
+
+`candidate_count` counts every email the run read, `matched_count` equals `organized_count`, and `judged_count`, `left_alone_count` and `undecided_count` are added. If the label is gone from Gmail, the block fails with `A Gmail label is gone: "<label>" or the label that this step adds. Make it again in Gmail. Nothing was changed.` If the model answers for none of a batch, the block fails and those emails stay where they are. A [Gmail trigger](/cloud/studio#triggers) on such an agent only wakes it, starting one run per check in which new email arrived and filling no `email` input, as long as the trigger has no filters, no **Include email body** and no input mapping, and no step in the agent uses **Use the email that started this agent**.
 
 ### Outlook
 
 | Action | What it runs |
 |--------|--------------|
 | **Read inbox** | [Email Inbox](#email-inbox) |
+| **Categorize email** | Add the named **Category** to each match and keep its existing categories. |
+| **Archive email** | Move each match to Archive. |
+| **Move email** | Move each match to an existing **Destination folder**. Choose a different folder from the source. |
+| **Mark email read** | Mark each match as read. |
 | **Send email** | The fields below |
+
+To change messages, [enable email organization](/cloud/integrations#outlook) on your account. The four organize actions use the Email Inbox filters and add `organize_action` and `organized_count` to the output. Enter the category or folder name as literal text.
+
+**Move email** can't target Deleted Items, Junk Email, Drafts, Sent Items or Outbox. A destination that starts with one of them, such as `Deleted Items/Old`, fails to save. A destination that sits inside one of them is refused when the block runs, with `Deleted Items, Junk Email, Drafts, Sent Items and Outbox cannot be move targets. Nothing was changed.`
 
 | Field | Type | Description |
 |-------|------|-------------|

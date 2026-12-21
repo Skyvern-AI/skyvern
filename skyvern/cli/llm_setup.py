@@ -197,6 +197,9 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
                 [
                     "GEMINI_3.1_PRO",
                     "GEMINI_3.6_FLASH",
+                    "GEMINI_4_HYDROGEN",
+                    "GEMINI_4_NEON",
+                    "GEMINI_4_CARBON",
                     "GEMINI_3.5_FLASH",
                     "GEMINI_3.0_FLASH",
                     "GEMINI_3.5_FLASH_LITE",

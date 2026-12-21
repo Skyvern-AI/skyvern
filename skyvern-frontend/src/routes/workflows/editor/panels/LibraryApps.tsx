@@ -17,6 +17,8 @@ import {
   isMicrosoftOAuthCredentialActive,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
+import { useIntegrationAccounts } from "@/hooks/useIntegrationAccounts";
+import { isConnectionProvider } from "@/hooks/useOAuthConnections";
 
 import {
   builtInBlockFor,
@@ -62,13 +64,20 @@ function LibraryApps({
   onAdd,
   emailProviderBlocks = false,
 }: Props) {
-  const hasActions = (provider: string) =>
-    catalog.some(
-      (entry) => entry.oauthProvider === provider && entry.actions?.length,
-    );
-  const google = useGoogleOAuthCredentials({ enabled: hasActions("google") });
+  const hasActions = (
+    matches: (entry: IntegrationCatalogEntryWithActions) => boolean,
+  ) => catalog.some((entry) => matches(entry) && entry.actions?.length);
+  const google = useGoogleOAuthCredentials({
+    enabled: hasActions((entry) => entry.oauthProvider === "google"),
+  });
   const microsoft = useMicrosoftOAuthCredentials({
-    enabled: hasActions("microsoft"),
+    enabled: hasActions((entry) => entry.oauthProvider === "microsoft"),
+  });
+  const accounts = useIntegrationAccounts({
+    enabled: hasActions(
+      (entry) =>
+        entry.status === "live" && isConnectionProvider(entry.oauthProvider),
+    ),
   });
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
   // Triggers are not blocks: a trigger row opens the agent's add-trigger menu, which only Cloud provides for a changeable agent.
@@ -92,6 +101,13 @@ function LibraryApps({
           isMicrosoftOAuthCredentialActive(credential) &&
           hasMicrosoftOAuthCredentialScopes(credential, scopes),
       );
+    }
+    if (isConnectionProvider(entry.oauthProvider)) {
+      if (!accounts.isSuccess) return undefined;
+      const state = accounts.data.find(
+        (status) => status.id === entry.id,
+      )?.state;
+      return state === "unknown" ? undefined : state === "connected";
     }
     return false;
   });

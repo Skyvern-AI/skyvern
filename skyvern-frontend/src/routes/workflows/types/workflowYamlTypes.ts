@@ -384,6 +384,7 @@ export type AgentStepBlockYAML = BlockYAMLBase & {
   max_turns: number;
   model?: WorkflowModel | null;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
   approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
   allow_open_destinations_after_private_read?: boolean;
   parameter_keys?: Array<string> | null;
@@ -653,6 +654,8 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   received_after?: string | null;
   max_wait_seconds?: number | null;
   skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
+  checked_label?: string | null;
   parameter_keys?: Array<string> | null;
 };
 

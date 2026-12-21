@@ -1,5 +1,7 @@
 import { Pencil1Icon } from "@radix-ui/react-icons";
 import { FolderIcon } from "@/components/icons/FolderIcon";
+import { PhoneFolderChip } from "@/components/phone/PhoneFolderChip";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import { cn } from "@/util/utils";
 import type { Folder } from "../types/folderTypes";
 import { DeleteFolderButton } from "./DeleteFolderButton";
@@ -16,14 +18,50 @@ interface FolderCardProps {
   folder: Folder;
   isSelected: boolean;
   onClick: () => void;
+  className?: string;
 }
 
-function FolderCard({ folder, isSelected, onClick }: FolderCardProps) {
+function FolderCard({
+  folder,
+  isSelected,
+  onClick,
+  className,
+}: FolderCardProps) {
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
+  const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const isPhone = useIsBelowMd();
+
+  if (isPhone) {
+    return (
+      <>
+        <PhoneFolderChip
+          title={folder.title}
+          count={folder.workflow_count}
+          selected={isSelected}
+          onClick={onClick}
+          onEdit={() => setIsEditDialogOpen(true)}
+          onDelete={() => setIsDeleteDialogOpen(true)}
+        />
+        <EditFolderDialog
+          open={isEditDialogOpen}
+          onOpenChange={setIsEditDialogOpen}
+          folder={folder}
+        />
+        <DeleteFolderButton
+          folderId={folder.folder_id}
+          folderTitle={folder.title}
+          dialog={{
+            open: isDeleteDialogOpen,
+            onOpenChange: setIsDeleteDialogOpen,
+          }}
+        />
+      </>
+    );
+  }
 
   return (
     <>
-      <div className="group relative">
+      <div className={cn("group relative", className)}>
         <button
           onClick={onClick}
           aria-pressed={isSelected}

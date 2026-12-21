@@ -3,7 +3,6 @@ import { usePostHog } from "posthog-js/react";
 
 import type {
   GoogleOAuthCredential,
-  GoogleOAuthScopeProfile,
   MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -44,15 +43,6 @@ import {
   type GoogleConnectionAttempt,
   googleConnectionOutcome,
 } from "./googleConnectionOutcome";
-
-const GOOGLE_SCOPE_PROFILES: readonly GoogleOAuthScopeProfile[] = [
-  "google_sheets",
-  "gmail",
-  "google_drive",
-  "gmail_send",
-  "gmail_read_send",
-  "gmail_organize",
-];
 
 const POPUP_POLL_MS = 500;
 
@@ -118,55 +108,55 @@ function responseStatus(error: unknown): number | undefined {
   return (error as { response?: { status?: number } } | null)?.response?.status;
 }
 
-function googleScopeProfile(
-  value: string | null,
-): GoogleOAuthScopeProfile | undefined {
-  return GOOGLE_SCOPE_PROFILES.find((profile) => profile === value);
-}
-
-// The Integrations page connects Outlook read-only, so a card for a sending step signs in from the chat. A read-only
-// account gets sending added in place, as on the Integrations page, rather than a second connection to its mailbox.
-function OutlookSendConnect({
+function OutlookWriteConnect({
   label,
-  readOnly,
+  upgrades,
+  scopeProfile,
+  permission,
   canAuthorize,
   signIn: { connect, waiting },
   onStart,
 }: {
   label: string;
-  readOnly: MicrosoftOAuthCredential[];
+  upgrades: MicrosoftOAuthCredential[];
+  scopeProfile: string;
+  permission: string;
   canAuthorize: boolean;
   signIn: ReturnType<typeof useMicrosoftConnectInPlace>;
   onStart: () => void;
 }) {
+  const upgradeLabel = `Enable ${permission}`;
   const start = (credentialId?: string) => {
     onStart();
-    void connect(credentialId, "outlook_mail_send");
+    void connect(credentialId, scopeProfile);
   };
   const title = canAuthorize
     ? undefined
     : "Organization admin access is required.";
   return (
     <>
-      {readOnly.map((credential) => (
+      {upgrades.map((credential) => (
         <div
           key={credential.id}
           className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground"
         >
           <span className="min-w-0 truncate">
-            Read only:{" "}
+            {scopeProfile === "outlook_mail_send" &&
+            !hasMicrosoftOAuthCredentialScopes(credential, ["Mail.ReadWrite"])
+              ? "Read only: "
+              : null}
             <bdi>{stripBidiIsolates(credential.credential_name)}</bdi>
             {credential.email_address ? ` (${credential.email_address})` : ""}
           </span>
           <button
             type="button"
             className="shrink-0 underline underline-offset-2 hover:text-foreground disabled:opacity-60"
-            aria-label={`Enable sending for ${credential.credential_name}${credential.email_address ? ` (${credential.email_address})` : ""}`}
+            aria-label={`${upgradeLabel} for ${credential.credential_name}${credential.email_address ? ` (${credential.email_address})` : ""}`}
             disabled={!canAuthorize || waiting}
             title={title}
             onClick={() => start(credential.id)}
           >
-            Enable sending
+            {upgradeLabel}
           </button>
         </div>
       ))}
@@ -200,14 +190,14 @@ type ConnectionCardProps = {
   onSelectionShown?: (choice: ConnectedAccountChoice) => void;
 };
 
-type OutlookSendSignIn = ReturnType<typeof useMicrosoftConnectInPlace> & {
+type OutlookWriteSignIn = ReturnType<typeof useMicrosoftConnectInPlace> & {
   noIdentity: ReadonlySet<string>;
   pickRef: { current: (connectionId: string) => void };
 };
 
 // The sign-in listener sits above ConnectionCardBody because the new account can reach the card's list, turning it to
 // Connected and removing the Connect button, before the listener has verified the account and sent it as the pick.
-function OutlookSendCard(props: ConnectionCardProps) {
+function OutlookWriteCard(props: ConnectionCardProps) {
   const pickRef = useRef<(connectionId: string) => void>(() => {});
   const [noIdentity, setNoIdentity] = useState<ReadonlySet<string>>(new Set());
   const signIn = useMicrosoftConnectInPlace(
@@ -223,7 +213,7 @@ function OutlookSendCard(props: ConnectionCardProps) {
   return (
     <ConnectionCardBody
       {...props}
-      outlookSendSignIn={{ ...signIn, noIdentity, pickRef }}
+      outlookWriteSignIn={{ ...signIn, noIdentity, pickRef }}
     />
   );
 }
@@ -231,8 +221,12 @@ function OutlookSendCard(props: ConnectionCardProps) {
 export function ConnectionCard(props: ConnectionCardProps) {
   const { connectedGmailFlow: GmailFlow, connectedGoogleDriveFlow: DriveFlow } =
     usePageSlots();
-  if (props.card.scopeProfile === "outlook_mail_send") {
-    return <OutlookSendCard {...props} />;
+  if (
+    props.card.scopeProfile === "outlook_mail_send" ||
+    props.card.scopeProfile === "outlook_mail_organize" ||
+    props.card.scopeProfile === "outlook_mail_send_organize"
+  ) {
+    return <OutlookWriteCard {...props} />;
   }
   // A reconnect keeps its native credential; only a new Gmail connection reads the Connected Gmail flow.
   // Cards saved before credentialBackends existed keep their prior Drive choices.
@@ -277,12 +271,12 @@ function ConnectionCardBody({
   connectedGmail,
   connectedDrive,
   nativeOnlyDriveStatus,
-  outlookSendSignIn,
+  outlookWriteSignIn,
 }: ConnectionCardProps & {
   connectedGmail?: ConnectedGmailFlow;
   connectedDrive?: ConnectedGmailFlow;
   nativeOnlyDriveStatus?: ConnectedGmailFlow["status"];
-  outlookSendSignIn?: OutlookSendSignIn;
+  outlookWriteSignIn?: OutlookWriteSignIn;
 }) {
   // A step that runs only on Connected Gmail always takes that flow, even one that cannot connect: native sign-in would
   // add an account the step cannot use.
@@ -296,11 +290,19 @@ function ConnectionCardBody({
     enabled: isGoogle,
     refetchOnMount: "always",
   });
-  const outlookSend = card.scopeProfile === "outlook_mail_send";
+  const outlookBoth = card.scopeProfile === "outlook_mail_send_organize";
+  const outlookOrganize =
+    card.scopeProfile === "outlook_mail_organize" || outlookBoth;
+  const outlookPermission = outlookBoth
+    ? "sending and email organization"
+    : outlookOrganize
+      ? "email organization"
+      : "sending";
   const microsoft = useMicrosoftOAuthCredentials({
     enabled: !isGoogle,
     includeEmail: true,
-    outlookSendOnly: outlookSend,
+    outlookSendOnly: card.scopeProfile === "outlook_mail_send",
+    outlookOrganizeOnly: outlookOrganize,
   });
   const canGoogleAuthorize = useHasCapability("google_oauth.authorize");
   const canMicrosoftAuthorize = useHasCapability("microsoft_oauth.authorize");
@@ -336,7 +338,7 @@ function ConnectionCardBody({
   // most once per card.
   const pickedIdRef = useRef<string | null>(null);
   const ownPickRef = useRef<(connectionId: string) => void>(() => {});
-  const pickRef = outlookSendSignIn?.pickRef ?? ownPickRef;
+  const pickRef = outlookWriteSignIn?.pickRef ?? ownPickRef;
   pickRef.current = (connectionId: string) => {
     if (disabled || !onSelect || pickedIdRef.current === connectionId) return;
     pickedIdRef.current = connectionId;
@@ -453,10 +455,10 @@ function ConnectionCardBody({
           state: "active",
           email_address: credential.email_address ?? null,
         }));
-  const readOnlyOutlook = outlookSendSignIn
+  const outlookUpgrades = outlookWriteSignIn
     ? microsoft.credentials.filter(
         (credential) =>
-          !outlookSendSignIn.noIdentity.has(credential.id) &&
+          !outlookWriteSignIn.noIdentity.has(credential.id) &&
           isMicrosoftOAuthCredentialActive(credential) &&
           hasMicrosoftOAuthCredentialScopes(
             credential,
@@ -536,7 +538,7 @@ function ConnectionCardBody({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
         ...(targetConnectionId ? { credential_id: targetConnectionId } : {}),
-        scope_profile: googleScopeProfile(card.scopeProfile),
+        scope_profile: card.scopeProfile ?? undefined,
         ...(setAccount ? { set_account: true } : {}),
       });
       attemptRef.current = response.credential_id
@@ -697,8 +699,8 @@ function ConnectionCardBody({
             ? "Account connection unavailable."
             : choices.length > 0
               ? `Choose an account below, or connect another one for ${card.integrationName}.`
-              : readOnlyOutlook.length > 0
-                ? `Enable sending on an account below, or connect another one for ${card.integrationName}.`
+              : outlookUpgrades.length > 0
+                ? `Enable ${outlookPermission} on an account below, or connect another one for ${card.integrationName}.`
                 : targetConnectionId
                   ? `Reconnect this account so it can use ${card.integrationName}.`
                   : `Connect an account to use ${card.integrationName}.`}
@@ -775,12 +777,14 @@ function ConnectionCardBody({
                     ? `${actionLabel} again`
                     : actionLabel}
           </button>
-        ) : outlookSendSignIn ? (
-          <OutlookSendConnect
+        ) : outlookWriteSignIn && card.scopeProfile ? (
+          <OutlookWriteConnect
             label={actionLabel}
-            readOnly={readOnlyOutlook}
+            upgrades={outlookUpgrades}
+            scopeProfile={card.scopeProfile}
+            permission={outlookPermission}
             canAuthorize={canAuthorize}
-            signIn={outlookSendSignIn}
+            signIn={outlookWriteSignIn}
             onStart={captureConnectStarted}
           />
         ) : (

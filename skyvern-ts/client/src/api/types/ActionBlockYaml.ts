@@ -14,11 +14,15 @@ export interface ActionBlockYaml {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    /** Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise. */
+    engine_pinned?: boolean;
     navigation_goal?: string;
     selector?: string;
     ai_fallback?: Skyvern.AiFallbackMode;
     error_code_mapping?: Record<string, string | undefined>;
     max_retries?: number;
+    /** Action-step budget for one run, not an exact stop. On the skyvern-3.0 (Task V3) engine, except on action and validation blocks, the effective budget is never below 24: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. */
+    max_steps_per_run?: number;
     parameter_keys?: string[];
     complete_on_download?: boolean;
     download_suffix?: string;

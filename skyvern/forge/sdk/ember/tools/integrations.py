@@ -34,6 +34,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     integrations_for_org,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection, org_connections_by_id
+from skyvern.forge.sdk.integrations.google import client as google_client
 from skyvern.forge.sdk.schemas.ember import EmberCreatedSpreadsheet
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, google_sheets_service, microsoft_oauth_service
@@ -199,40 +200,35 @@ async def _request_connection(
             "ok": True,
             "data": {"status": "not_offered", "integration_status": entry.status, "kind": entry.kind, **unavailable},
         }
-    native_gmail_organize = (
-        entry.id == "gmail"
-        and action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
-        and "native" in action_backends
-    )
-    # Outlook's own profile is read-only, so a send step's card asks for send access itself. Send access also covers
-    # reading, so a later Outlook call in this turn keeps it rather than replacing the card with a read-only one.
-    outlook_send = entry.id == "outlook" and (
-        action_id == "send_email"
-        or any(
-            c["integrationId"] == entry.id
-            and c["scopeProfile"] == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND
-            for c in ctx.connection_cards
+    organize = action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+    native_gmail_organize = entry.id == "gmail" and organize and "native" in action_backends
+    scope_profile = entry.oauth_scope_profile
+    required_scopes = list(entry.required_scopes or [])
+    if native_gmail_organize:
+        scope_profile = google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
+        required_scopes = [google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE]
+    elif entry.id == "outlook":
+        previous: list[str] = next(
+            (c["requiredScopes"] for c in ctx.connection_cards if c["integrationId"] == entry.id), []
         )
-    )
-    required_scopes = (
-        [google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE]
-        if native_gmail_organize
-        else [*(entry.required_scopes or []), "Mail.Send"]
-        if outlook_send
-        else list(entry.required_scopes or [])
-    )
+        send = action_id == "send_email" or "Mail.Send" in previous
+        organize = organize or "Mail.ReadWrite" in previous
+        if send and organize:
+            scope_profile = microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE
+        elif organize:
+            scope_profile = microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE
+        elif send:
+            scope_profile = microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND
+        if send:
+            required_scopes.append("Mail.Send")
+        if organize:
+            required_scopes.append("Mail.ReadWrite")
     card: ConnectionCardPayload = {
         "integrationId": entry.id,
         "integrationName": entry.name,
         # Narrowed to google or microsoft by the live-entry check above.
         "provider": cast(OAuthProvider, entry.oauth_provider),
-        "scopeProfile": (
-            google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
-            if native_gmail_organize
-            else microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND
-            if outlook_send
-            else entry.oauth_scope_profile
-        ),
+        "scopeProfile": scope_profile,
         "requiredScopes": required_scopes
         if native_gmail_organize
         else list(entry.capability_scopes or required_scopes),
@@ -243,8 +239,14 @@ async def _request_connection(
         card["connectedGmailOnly"] = True
     ctx.connection_cards = [*(c for c in ctx.connection_cards if c["integrationId"] != entry.id), card]
     accounts = _offered_accounts(entry, action_backends)
-    # The send card's list comes from the same owner lookup: only this user's accounts, and an ownerless one as error.
-    if outlook_send and accounts is not None and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+    if (
+        entry.id == "outlook"
+        and accounts is not None
+        and (
+            "Mail.ReadWrite" in required_scopes
+            or ("Mail.Send" in required_scopes and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED)
+        )
+    ):
         owners = await app.AGENT_FUNCTION.outlook_send_visible_owners(ctx.organization_id, user_id)
         if owners is not None:
             accounts = [
@@ -364,7 +366,7 @@ async def _open_sheet_through_connection(
     except GoogleSheetsAPIError as error:
         reason = _sheet_error_reason(error, access_token)
         # A 404 stays per connection: a sheet one account cannot find may still open through another.
-        if error.status == 404 or (error.status == 403 and error.code != google_sheets_service._RECONNECT_SCOPE_CODE):
+        if error.status == 404 or (error.status == 403 and error.code != google_client.RECONNECT_REQUIRED_CODE):
             return _SheetOpenAttempt("no_access", reason=reason)
         return _SheetOpenAttempt("error", reason=reason)
     return _SheetOpenAttempt("opened", access_token=access_token, metadata=metadata)

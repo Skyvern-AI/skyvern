@@ -9411,6 +9411,20 @@
             ],
             "title": "Tools"
           },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -9579,6 +9593,21 @@
             ],
             "title": "Tools",
             "description": "The tools the step may call. A block it runs through run_block is named by its block type, such as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. finish, fail and read_run_data are always offered, and login only when parameter_keys lists a credential parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. Without a list the step has no other tools."
+          },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping",
+            "description": "Maps each error code to the condition it reports, merged over the workflow's error_code_mapping. fail then takes an optional error_code from these codes, and a fail that names one ends the block terminated, and the run too unless the block continues on failure, with the failure reason \"<code>: <reason>\"; a fail without a code ends it failed"
           }
         },
         "type": "object",
@@ -12342,7 +12371,8 @@
                 "type": "null"
               }
             ],
-            "title": "Error Code Mapping"
+            "title": "Error Code Mapping",
+            "description": "Maps each error code to the condition it reports. Raising ErrorCode(\"<code>\", \"<reason>\") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed"
           },
           "parameter_keys": {
             "anyOf": [
@@ -13519,6 +13549,18 @@
             ],
             "title": "Tested Url",
             "description": "Login page URL used during the credential test"
+          },
+          "folder_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id",
+            "description": "Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400."
           }
         },
         "type": "object",
@@ -15239,6 +15281,25 @@
             "title": "Skip Known Senders",
             "default": false
           },
+          "skip_senders": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skip Senders",
+            "default": []
+          },
+          "checked_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Label"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -15401,6 +15462,16 @@
             ],
             "title": "Credential Id",
             "x-skyvern-connected-account": true,
+            "x-skyvern-connected-account-acts": {
+              "credential_source": "native",
+              "email_client": "outlook",
+              "organize_action": [
+                "label",
+                "archive",
+                "move",
+                "mark_read"
+              ]
+            },
             "x-skyvern-connected-account-when": {
               "credential_source": "native"
             }
@@ -15503,7 +15574,7 @@
                 "type": "null"
               }
             ],
-            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Gmail account with permission to organize email."
+            "description": "Add a Gmail label or Outlook category, archive, move or mark each matched email read. The account must allow Skyvern to organize email."
           },
           "organize_label": {
             "anyOf": [
@@ -15516,12 +15587,12 @@
               }
             ],
             "title": "Organize Label",
-            "description": "Existing Gmail label name for organize_action label or move. Must be literal text."
+            "description": "For Gmail, enter an existing label. For Outlook, enter a category for label or a folder for move. Use literal text."
           },
           "unread_only": {
             "type": "boolean",
             "title": "Unread Only",
-            "description": "Read only unread emails. On a schedule, a Gmail organize step that marks email read skips what the last run handled; only Gmail accounts allowed to organize email can do that, so other Gmail accounts, and Outlook, skip only mail a person or a mail rule read.",
+            "description": "Read only unread emails. With Mark email read, the next run skips emails this run handled.",
             "default": false
           },
           "skip_label": {
@@ -15534,7 +15605,7 @@
               }
             ],
             "title": "Skip Label",
-            "description": "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so add a time bound for a folder with a backlog. On a schedule, a Gmail organize step that adds this label skips what the last run handled, where the account is allowed to organize email; elsewhere only mail a person or a mail rule labelled is skipped."
+            "description": "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so add a time bound for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled."
           },
           "received_since_run_start": {
             "type": "boolean",
@@ -15572,6 +15643,29 @@
             "title": "Skip Known Senders",
             "description": "Never change an email from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail account connected on the Integrations page.",
             "default": false
+          },
+          "skip_senders": {
+            "items": {
+              "type": "string",
+              "maxLength": 320
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Skip Senders",
+            "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page."
+          },
+          "checked_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Label",
+            "description": "Existing Gmail label that marks every email this step has judged, so that each email is judged once. The step reads emails without this label, max_results at a time, up to 500 per run. It returns counts and one entry in emails for each email it labels. Each entry has id, matched, reason and rule. The reason is a few words or null if a rule decided or the model gave no reason. The rule is a code or null if the model decided. Entries never include the sender, subject or text. Needs received_after or newer_than_days, so that it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the Integrations page."
           },
           "parameter_keys": {
             "anyOf": [
@@ -19363,7 +19457,8 @@
                 "type": "null"
               }
             ],
-            "title": "Sheet Name"
+            "title": "Sheet Name",
+            "description": "The tab's name. Set sheet_name, range, or both; the block fails when neither is set."
           },
           "range": {
             "anyOf": [
@@ -19374,7 +19469,8 @@
                 "type": "null"
               }
             ],
-            "title": "Range"
+            "title": "Range",
+            "description": "An A1 range such as A1:C10. Set sheet_name, range, or both; the block fails when neither is set."
           },
           "credential_id": {
             "anyOf": [
@@ -19677,7 +19773,8 @@
                 "type": "null"
               }
             ],
-            "title": "Sheet Name"
+            "title": "Sheet Name",
+            "description": "The tab's name. Set sheet_name, range, or both; the block fails when neither is set."
           },
           "range": {
             "anyOf": [
@@ -19688,7 +19785,8 @@
                 "type": "null"
               }
             ],
-            "title": "Range"
+            "title": "Range",
+            "description": "An A1 range such as A1:C10. Set sheet_name, range, or both; the block fails when neither is set."
           },
           "credential_id": {
             "anyOf": [

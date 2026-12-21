@@ -36,13 +36,28 @@ from anthropic.tools.computer import (
 from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock
 
 from skyvern.assist.helper import Helper, HelperError, HelperGone
-from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, run_openrouter_loop
+from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, OPENROUTER_URL, run_openrouter_loop
 from skyvern.assist.replay import Recorder, ReplayExhausted
 from skyvern.assist.session import Session, save_workflow
 from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, SkyvernAccount, account_tools, shown_value
+from skyvern.assist.ui_tree import (
+    DROPPED_TREE,
+    NO_TREE,
+    UI_ACTION_TOOLS,
+    UI_TREE_PROMPT,
+    UiDesk,
+    find_agent_desktop,
+    is_tree_text,
+    open_ui_desk,
+)
 from skyvern.constants import SCROLL_AMOUNT_MULTIPLIER
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
+# The hosted model's "let the server pick" id; GET {SKYVERN_BASE_URL}/v1/assist/model/v1/models lists the others.
+SKYVERN_OPTIMIZED = "skyvern-optimized"
+SKYVERN_DEFAULT_BASE_URL = "https://api.skyvern.com"
+# The SDK appends /v1/messages, so requests land on the server's /v1/assist/model/v1/messages.
+SKYVERN_MODEL_PATH = "/v1/assist/model"
 MAX_TOKENS = 8192
 DEFAULT_MAX_STEPS = 100
 # Screenshots fit in 1024x768. On a 16:10 Mac that is 1024x640: about a third of the image tokens of 1728x1080, and
@@ -712,13 +727,15 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         self.held(input.text)
         if abs(input.scroll_amount) > MAX_SCROLL_AMOUNT:
             raise ToolError(f"Scroll at most {MAX_SCROLL_AMOUNT} clicks at a time.")
+        # A scroll goes to the window under the pointer, so one without a position lands wherever the last action
+        # was, often a toolbar or side menu that does not scroll.
+        if input.coordinate is None:
+            raise ToolError("Give the coordinate of the area to scroll, such as the middle of the list or page.")
         delta = SCROLL_AMOUNT_MULTIPLIER * input.scroll_amount * (-1 if input.scroll_direction in ("left", "up") else 1)
         across, down = (delta, 0) if input.scroll_direction in ("left", "right") else (0, delta)
-        action: dict[str, Any] = {"kind": "scroll", "scroll_x": across, "scroll_y": down}
-        if input.coordinate is not None:
-            x, y = self.point(input.coordinate)
-            action.update(x=x, y=y)
-            self.pointer = (x, y)
+        x, y = self.point(input.coordinate)
+        self.pointer = (x, y)
+        action: dict[str, Any] = {"kind": "scroll", "scroll_x": across, "scroll_y": down, "x": x, "y": y}
         await self.send(f"scroll {input.scroll_direction} {input.scroll_amount}", action)
 
     async def type(self, context: BetaToolsetCallContext, input: Any) -> None:
@@ -750,7 +767,9 @@ def recorded_reply(reply: dict[str, Any]) -> dict[str, Any]:
     content = []
     for block in reply.get("content") or []:
         tool_input = block.get("input") if block.get("type") == "tool_use" else None
-        typing = block.get("name") == "type" or (isinstance(tool_input, dict) and tool_input.get("action") == "type")
+        typing = block.get("name") in ("type", "ui_type", "ui_set_value") or (
+            isinstance(tool_input, dict) and tool_input.get("action") == "type"
+        )
         if typing and isinstance(tool_input, dict) and "text" in tool_input:
             block = {**block, "input": {**tool_input, "text": f"<{len(str(tool_input['text']))} characters>"}}
         elif block.get("name") == START_RUN_TOOL and isinstance(tool_input, dict):
@@ -787,16 +806,22 @@ class Outcome:
     latency_summary: str
 
 
-def last_input_call(message: Any) -> str | None:
-    """The id of the turn's last call that sends input, so its result carries the screen after the turn."""
-    last: str | None = None
+def last_input_call(message: Any) -> tuple[str, bool] | None:
+    """The id of the turn's last call that sends input, so its result carries the screen after the turn, and whether
+    it was a ui_ action, whose result carries the UI tree instead of a screenshot."""
+    last: tuple[str, bool] | None = None
     for block in message.content:
-        if not isinstance(block, BetaToolUseBlock) or block.toolset_name is None:
+        if not isinstance(block, BetaToolUseBlock):
             continue
-        if block.name == "screenshot":
+        if block.toolset_name is None:
+            if block.name == "ui_snapshot":
+                last = None
+            elif block.name in UI_ACTION_TOOLS:
+                last = (block.id, True)
+        elif block.name == "screenshot":
             last = None
         elif block.name not in NON_INPUT_MEMBERS:
-            last = block.id
+            last = (block.id, False)
     return last
 
 
@@ -813,31 +838,82 @@ def error_text(error: ToolError) -> str:
 
 @dataclass
 class Provider:
-    """Where the model runs: Anthropic's API (the default) or OpenRouter."""
+    """Where the model runs: Anthropic's API (the default), OpenRouter, or Skyvern's hosted model."""
 
     name: str
     api_key: str
     model: str
+    # Set for Skyvern's hosted models, which bill to the Skyvern account instead of the provider key.
+    base_url: str | None = None
+
+    @property
+    def messages_api(self) -> bool:
+        """Anthropic, and Skyvern's Claude models; Skyvern's other models and OpenRouter speak chat completions."""
+        if self.name == "skyvern":
+            return self.model in ("", SKYVERN_OPTIMIZED) or self.model.startswith("claude-")
+        return self.name == "anthropic"
+
+    @property
+    def chat_url(self) -> str:
+        if self.name == "skyvern":
+            return skyvern_chat_url()
+        return OPENROUTER_URL
+
+    @property
+    def chat_auth(self) -> dict[str, str]:
+        if self.name == "skyvern":
+            return {"x-api-key": self.api_key}
+        return {"Authorization": f"Bearer {self.api_key}"}
 
 
-def anthropic_client(api_key: str) -> AsyncAnthropic:
+def anthropic_client(api_key: str, base_url: str | None = None) -> AsyncAnthropic:
     limits = httpx2.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=KEEPALIVE_SECONDS)
-    return AsyncAnthropic(api_key=api_key, http_client=DefaultAsyncHttpxClient(limits=limits))
+    return AsyncAnthropic(api_key=api_key, base_url=base_url, http_client=DefaultAsyncHttpxClient(limits=limits))
+
+
+def skyvern_model_url() -> str:
+    return (os.environ.get("SKYVERN_BASE_URL") or SKYVERN_DEFAULT_BASE_URL).rstrip("/") + SKYVERN_MODEL_PATH
+
+
+def skyvern_chat_url() -> str:
+    return skyvern_model_url() + "/chat/completions"
 
 
 def pick_provider(provider: str | None, model: str | None) -> Provider | str:
-    """The provider from the flag, else from whichever key is set (Anthropic first); or why none can run."""
+    """The provider from the flag, else from whichever key is set (Anthropic, then OpenRouter, then Skyvern); or why
+    none can run. A model key wins over SKYVERN_API_KEY, which is also set just for the account tools."""
+    skyvern_key = os.environ.get("SKYVERN_API_KEY")
     anthropic_key, openrouter_key = os.environ.get("ANTHROPIC_API_KEY"), os.environ.get("OPENROUTER_API_KEY")
-    name = provider or ("anthropic" if anthropic_key or not openrouter_key else "openrouter")
+    if provider:
+        name = provider
+    elif anthropic_key or (not openrouter_key and not skyvern_key):
+        name = "anthropic"
+    else:
+        name = "openrouter" if openrouter_key else "skyvern"
+    if name == "skyvern":
+        if not skyvern_key:
+            return "Sign in to Skyvern, or set SKYVERN_API_KEY to your Skyvern API key."
+        return Provider("skyvern", skyvern_key, model or SKYVERN_OPTIMIZED, skyvern_model_url())
     if name == "anthropic":
         if not anthropic_key:
-            return "Set ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
+            return "Set SKYVERN_API_KEY or ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
         return Provider("anthropic", anthropic_key, model or DEFAULT_MODEL)
     if name == "openrouter":
         if not openrouter_key:
             return "Set OPENROUTER_API_KEY to your OpenRouter API key."
         return Provider("openrouter", openrouter_key, model or DEFAULT_OPENROUTER_MODEL)
-    return f"Unknown provider {name!r}: use anthropic or openrouter."
+    return f"Unknown provider {name!r}: use skyvern, anthropic or openrouter."
+
+
+def api_error_text(error: APIStatusError | APIConnectionError) -> str:
+    """The server's own message when it sent one in the Messages API error shape (the hosted model's billing and
+    rate limit refusals do), else the SDK's text."""
+    body = error.body if isinstance(error, APIStatusError) else None
+    detail = body.get("error") if isinstance(body, dict) else None
+    message = detail.get("message") if isinstance(detail, dict) else None
+    if isinstance(message, str) and message and isinstance(error, APIStatusError):
+        return f"{message} ({error.status_code})"
+    return str(error)
 
 
 def voice_error(code: str) -> str:
@@ -866,12 +942,16 @@ class Options:
     dry_run: bool = False
     # True saves the run as a workflow, False never does, None asks in the terminal after a finished run.
     save_workflow: bool | None = False
-    session_log: bool = True
+    session_log: bool = False
     # Whether a person can answer in this terminal. None means stdin is a TTY. Without one (e.g. launched from the
     # menu bar app) the terminal is never asked: confirms need the panel and the run is not saved unless asked to.
     interactive: bool | None = None
     # Answer every confirm_action with allowed, without asking the panel or the terminal.
     auto_approve: bool = False
+    # Read and operate apps through the accessibility tree with agent-desktop when it is installed and allowed.
+    ui_tree: bool = True
+    # The agent-desktop binary; None looks in SKYVERN_ASSIST_AGENT_DESKTOP, then PATH.
+    agent_desktop: str | None = None
 
 
 async def run_assist(
@@ -923,17 +1003,35 @@ async def run_assist(
     control.status("Looking at the screen")
     if not await control.wait_running():
         return Outcome("stopped", f"Stopped: {control.stopped}.", "")
-    while True:
+    opening = (
+        asyncio.ensure_future(open_ui_desk(find_agent_desktop(options.agent_desktop), desk, REFUSALS, out))
+        if options.ui_tree
+        else None
+    )
+    try:
+        while True:
+            try:
+                first = await desk.call(BetaToolsetCallContext(), "screenshot", {})
+                break
+            except ToolError as failed:
+                if control.paused == SCREEN_ASLEEP and await control.wait_running():
+                    continue
+                return Outcome("error", control.stopped or f"The first screenshot failed: {error_text(failed)}", "")
+        ui = await opening if opening is not None else None
+    finally:
+        if opening is not None and not opening.done():
+            opening.cancel()
+    if ui is not None:
+        first = [*([{"type": "text", "text": first}] if isinstance(first, str) else list(first))]
         try:
-            first = await desk.call(BetaToolsetCallContext(), "screenshot", {})
-            break
+            first.append({"type": "text", "text": await ui.snapshot()})
         except ToolError as failed:
-            if control.paused == SCREEN_ASLEEP and await control.wait_running():
-                continue
-            return Outcome("error", control.stopped or f"The first screenshot failed: {error_text(failed)}", "")
+            first.append({"type": "text", "text": f"{NO_TREE}of the front window was read: {error_text(failed)}"})
     if control.session is not None:
-        control.session.write("first_frame")
+        control.session.write("first_frame", ui_tree=ui is not None)
     system = SYSTEM_PROMPT.format(os_name=os_name)
+    if ui is not None:
+        system += "\n\n" + UI_TREE_PROMPT
     if control.auto_approve:
         system += "\n\n" + AUTO_APPROVE_PROMPT
     owned_http = http is None
@@ -953,9 +1051,11 @@ async def run_assist(
             desk.handed_over = True
 
         extra_tools = account_tools(account, confirm_run, lambda name: note_tool(control, name), started_here)
+    if ui is not None:
+        extra_tools = [*ui.tools(), *extra_tools]
     try:
         return await run_model_loop(
-            request, first, desk, control, timing, provider, options, system, extra_tools, out, client, http
+            request, first, desk, control, timing, provider, options, system, extra_tools, out, client, http, ui
         )
     finally:
         if owned_http:
@@ -981,17 +1081,21 @@ async def run_model_loop(
     out: Callable[[str], None],
     client: AsyncAnthropic | None,
     http: httpx.AsyncClient,
+    ui: UiDesk | None = None,
 ) -> Outcome:
     def say(text: str) -> None:
         out(f"💬 {text}")
         if control.session is not None:
             control.session.model_said(text)
 
-    if provider.name == "openrouter":
+    if not provider.messages_api:
         result = await control.until_stopped(
             run_openrouter_loop(
                 api_key=provider.api_key,
                 model=provider.model,
+                url=provider.chat_url,
+                auth=provider.chat_auth,
+                label="Skyvern" if provider.name == "skyvern" else "OpenRouter",
                 system=system,
                 request=request,
                 first=first,
@@ -1007,15 +1111,16 @@ async def run_model_loop(
                 dry_run=options.dry_run,
                 http=http,
                 extra_tools=extra_tools,
+                tree_after=ui.tree_after_action if ui is not None else None,
             )
         )
         if result is None or control.stopped:
             return Outcome("stopped", f"Stopped: {control.stopped}.", timing.summary())
         status, message = result
         return Outcome(status, message, timing.summary())
-    client = client or anthropic_client(provider.api_key)
+    client = client or anthropic_client(provider.api_key, provider.base_url)
     return await run_anthropic_loop(
-        request, first, desk, control, timing, client, provider.model, system, options, say, out, extra_tools
+        request, first, desk, control, timing, client, provider.model, system, options, say, out, extra_tools, ui
     )
 
 
@@ -1032,7 +1137,10 @@ class Screenshots:
         self.holders: list[dict[str, Any]] = []
 
     def add(self, holder: dict[str, Any]) -> None:
-        if any(is_image(part) for part in holder.get("content") or [] if not isinstance(holder.get("content"), str)):
+        if isinstance(holder.get("content"), str):
+            # A function tool's text result (ui_snapshot) arrives as a bare string; as a block it can be dropped.
+            holder["content"] = [{"type": "text", "text": holder["content"]}]
+        if any(is_view(part) for part in holder.get("content") or []):
             self.holders.append(holder)
 
     def drop_old(self) -> int:
@@ -1040,14 +1148,27 @@ class Screenshots:
             return 0
         old, self.holders = self.holders[:-SCREENSHOTS_KEPT], self.holders[-SCREENSHOTS_KEPT:]
         for holder in old:
-            holder["content"] = [
-                {"type": "text", "text": DROPPED_SCREENSHOT} if is_image(part) else part for part in holder["content"]
-            ]
+            holder["content"] = [dropped(part) if is_view(part) else part for part in holder["content"]]
         return len(old)
 
 
 def is_image(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") == "image"
+
+
+def is_tree(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "text" and is_tree_text(str(part.get("text") or ""))
+
+
+def is_view(part: Any) -> bool:
+    """A screenshot or a UI tree: both are dropped once old, since the newest one is all the model acts on."""
+    return is_image(part) or is_tree(part)
+
+
+def dropped(part: dict[str, Any]) -> dict[str, Any]:
+    if is_image(part):
+        return {"type": "text", "text": DROPPED_SCREENSHOT}
+    return {"type": "text", "text": DROPPED_TREE}
 
 
 def frame_width(hello: dict[str, Any]) -> int:
@@ -1060,17 +1181,22 @@ def frame_width(hello: dict[str, Any]) -> int:
     return min(FRAME_BOX[0], FRAME_BOX[1] * width // height)
 
 
-async def add_frame_after_turn(message: Any, response: Any, desk: AssistDesk) -> None:
-    """Put the screen after the turn into the result of the turn's last input, saving the model a screenshot call."""
+async def add_frame_after_turn(message: Any, response: Any, desk: AssistDesk, ui: UiDesk | None = None) -> None:
+    """Put the screen after the turn into the result of the turn's last input, saving the model a screenshot call:
+    the UI tree after a ui_ action, a screenshot after the mouse or keyboard."""
     last = last_input_call(message)
     if last is None:
         return
+    last_id, via_tree = last
     for result in response.get("content") or []:
-        if not isinstance(result, dict) or result.get("tool_use_id") != last or result.get("is_error"):
+        if not isinstance(result, dict) or result.get("tool_use_id") != last_id or result.get("is_error"):
             continue
         content = result.get("content") or []
         before = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
         if any(isinstance(part, dict) and part.get("type") == "image" for part in before):
+            return
+        if via_tree and ui is not None:
+            result["content"] = [*before, *await ui.tree_after_action()]
             return
         frame = await desk.frame_after_action()
         if desk.control.paused == SCREEN_ASLEEP and await desk.control.wait_running():
@@ -1092,6 +1218,7 @@ async def run_anthropic_loop(
     say: Callable[[str], None],
     out: Callable[[str], None],
     extra_tools: list[Any] | None = None,
+    ui: UiDesk | None = None,
 ) -> Outcome:
     first_blocks = [{"type": "text", "text": first}] if isinstance(first, str) else list(first)
     conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": request}, *first_blocks]}]
@@ -1167,7 +1294,7 @@ async def run_anthropic_loop(
             if control.stopped or not await control.wait_running():
                 break
             if response is not None:
-                await add_frame_after_turn(message, response, desk)
+                await add_frame_after_turn(message, response, desk, ui)
                 for result in response.get("content") or []:
                     if isinstance(result, dict) and result.get("type") == "tool_result":
                         screenshots.add(result)
@@ -1190,10 +1317,11 @@ async def run_anthropic_loop(
     except (APIStatusError, APIConnectionError) as error:
         if recorder is not None:
             status = error.status_code if isinstance(error, APIStatusError) else None
-            recorder.add({"error": {"status": status, "message": str(error)[:500]}} if status else {"timeout": True})
+            failure: dict[str, Any] = {"error": {"status": status, "message": str(error)[:500]}}
+            recorder.add(failure if status else {"timeout": True})
         if isinstance(error.__cause__, ReplayExhausted):
             return Outcome("error", "The replay ran out of recorded replies.", timing.summary())
-        return Outcome("error", f"The model request failed: {error}", timing.summary())
+        return Outcome("error", f"The model request failed: {api_error_text(error)}", timing.summary())
     finally:
         timing.end_turn()
         await runner.close()

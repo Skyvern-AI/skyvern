@@ -3,6 +3,7 @@ import { useCallback } from "react";
 import { ClockIcon } from "@radix-ui/react-icons";
 import { usePostHog } from "posthog-js/react";
 
+import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
 import { StreamStatusPanel } from "@/routes/streaming/StreamDiagnostics";
 import type { StreamState } from "@/routes/streaming/streamState";
 import { usePageSlots } from "@/store/PageSlots";
@@ -34,13 +35,21 @@ export function BrowserTab() {
     visuals,
     runId,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
+    runningBrowserSessionId,
   } = useBrowserPaneView();
   const startFailure = useBrowserStartFailure();
   const postHog = usePostHog();
-  const { firstRunWaitCard: FirstRunWaitCard } = usePageSlots();
+  const {
+    firstRunWaitCard: FirstRunWaitCard,
+    machineBrowserPanel: MachineBrowserPanel,
+  } = usePageSlots();
   const setRunStreamState = useStudioBrowserStore((s) => s.setRunStreamState);
+  const setRunningBrowserStreamState = useStudioBrowserStore(
+    (s) => s.setEmberRunningBrowserStreamState,
+  );
 
   const {
     workflowRun,
@@ -74,6 +83,15 @@ export function BrowserTab() {
       }
     },
     [runId, setRunStreamState],
+  );
+
+  const onRunningBrowserStreamStateChange = useCallback(
+    (state: StreamState) => {
+      if (runningBrowserSessionId) {
+        setRunningBrowserStreamState(state, runningBrowserSessionId);
+      }
+    },
+    [runningBrowserSessionId, setRunningBrowserStreamState],
   );
 
   // A running run outside the debug session streams through its own per-run
@@ -115,6 +133,13 @@ export function BrowserTab() {
               onStreamStateChange={onRunStreamStateChange}
             />
           )
+        ) : liveSurface === "selected" && runningBrowserSessionId ? (
+          <BrowserSessionStream
+            key={runningBrowserSessionId}
+            browserSessionId={runningBrowserSessionId}
+            onStreamStateChange={onRunningBrowserStreamStateChange}
+            centered
+          />
         ) : startFailure ? (
           <StreamStatusPanel
             diagnostic={{
@@ -123,6 +148,14 @@ export function BrowserTab() {
           >
             <BrowserStartFailureActions failure={startFailure} />
           </StreamStatusPanel>
+        ) : debugBrowserSessionId && debugMachineId ? (
+          MachineBrowserPanel ? (
+            <MachineBrowserPanel machineId={debugMachineId} />
+          ) : (
+            <StreamStatusPanel
+              diagnostic={{ title: "The browser is open on your machine." }}
+            />
+          )
         ) : debugBrowserSessionId ? (
           <>
             <div

@@ -42,6 +42,7 @@ from skyvern.forge.sdk.ember.run_outcome import RunOutcomeReasonCode, RunOutcome
 from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     EmberCancelSource,
     EmberRequestBrowserAllocations,
+    EmberRunningBrowserSelection,
     PersistedEmberComposerMode,
     TurnOutcome,
 )
@@ -602,6 +603,12 @@ class EmberChatRequest(BaseModel):
         description="The client may opt out of Doc note-aware Ember behavior; the server controls enablement.",
         json_schema_extra={"x-internal": True},
     )
+    preferred_desktop_machine_id: str | None = Field(
+        None,
+        max_length=255,
+        description="The desktop machine the client runs on; test runs that need a machine use it first.",
+        json_schema_extra={"x-internal": True},
+    )
     editor_settings_digest: str | None = Field(
         None,
         max_length=128,
@@ -820,9 +827,27 @@ class EmberCredentialResponseRequest(BaseModel):
     )
 
 
+class EmberDemonstrationDesktopStep(BaseModel):
+    """One action the person took on their computer outside the recorded browser, named from Accessibility."""
+
+    ts: float
+    action: Literal[
+        "click", "double_click", "right_click", "type", "key", "secret", "scroll", "drag", "navigate", "gap"
+    ]
+    app: str = Field(max_length=200)
+    bundle_id: str | None = Field(default=None, max_length=200)
+    window: str | None = Field(default=None, max_length=300)
+    role: str | None = Field(default=None, max_length=100)
+    target: str | None = Field(default=None, max_length=300)
+    value: str | None = Field(default=None, max_length=2000)
+    key: str | None = Field(default=None, max_length=64)
+    # The page a step in the person's own web browser happened on.
+    url: str | None = Field(default=None, max_length=2048)
+
+
 class EmberDemonstrationControlRequest(BaseModel):
     demonstration_id: str = Field(max_length=64)
-    action: Literal["navigate", "fill_credential", "upload_file", "note", "stop", "cancel"]
+    action: Literal["navigate", "fill_credential", "upload_file", "note", "desktop", "stop", "cancel"]
     url: str | None = Field(default=None, max_length=2048)
     text: str | None = Field(default=None, max_length=2000)
     selector: str | None = Field(default=None, max_length=2000)
@@ -830,6 +855,7 @@ class EmberDemonstrationControlRequest(BaseModel):
     field: Literal["password", "totp"] | None = None
     # A stop the user did not ask for, e.g. a browser restart, so replay reports the recording as interrupted.
     stop_reason: Literal["browser_gone"] | None = None
+    steps: list[EmberDemonstrationDesktopStep] | None = Field(default=None, max_length=100)
 
 
 class EmberDemonstrationControlResult(BaseModel):
@@ -1207,6 +1233,10 @@ class EmberToolResultUpdate(BaseModel):
     debug_session_id: str | None = Field(
         None,
         description="The debug session a start_fresh_browser result moved the Studio browser to; None otherwise.",
+    )
+    running_browser: EmberRunningBrowserSelection | None = Field(
+        None,
+        description="The browser a successful use_browser_session result switched this chat to; None otherwise.",
     )
     executed_source_reference: str | None = Field(
         None,

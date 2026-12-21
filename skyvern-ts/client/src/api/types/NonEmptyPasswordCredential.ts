@@ -16,4 +16,6 @@ export interface NonEmptyPasswordCredential {
     totp_type?: Skyvern.TotpType;
     /** Identifier (email or phone number) used to fetch TOTP codes */
     totp_identifier?: string;
+    /** Optional additional password credential metadata fields */
+    metadata?: Record<string, string>;
 }

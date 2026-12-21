@@ -36,10 +36,11 @@ class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):
         default=None,
         description="Existing Microsoft OAuth credential to reconnect in place.",
     )
-    scope_profile: Literal["outlook_mail", "outlook_mail_send", "powerbi_dataset_read"] | None = Field(
+    scope_profile: str | None = Field(
         default=None,
-        description="Allowed Microsoft OAuth scope profile to request. Defaults to outlook_mail.",
-        examples=["outlook_mail", "outlook_mail_send", "powerbi_dataset_read"],
+        description="Microsoft OAuth scope profile to request: a key of the scope profiles in "
+        "microsoft_oauth_service. Defaults to outlook_mail; an unknown name is refused with 400.",
+        examples=["outlook_mail", "outlook_mail_send", "outlook_mail_organize", "powerbi_dataset_read"],
     )
     app_origin: str | None = Field(
         default=None,

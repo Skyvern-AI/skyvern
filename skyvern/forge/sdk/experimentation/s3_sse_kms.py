@@ -4,7 +4,7 @@ import structlog
 
 from skyvern.config import settings
 from skyvern.forge import app
-from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider, NoOpExperimentationProvider
+from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider
 
 LOG = structlog.get_logger()
 
@@ -14,9 +14,8 @@ _FAILURE_LOG_INTERVAL_SECONDS = 600
 _last_failure_logged_at: float | None = None
 
 
-def sse_kms_kill_switch_unavailable(provider: BaseExperimentationProvider) -> bool:
-    # Without PostHog (self-hosted) there is no kill switch to consult, so the key setting decides.
-    return isinstance(provider, NoOpExperimentationProvider)
+def sse_kms_kill_switch_unavailable(provider: BaseExperimentationProvider | None) -> bool:
+    return provider is not None and not provider.is_configured_for(S3_SSE_KMS_WRITES_FLAG)
 
 
 async def s3_sse_kms_writes_enabled(provider: BaseExperimentationProvider | None = None) -> bool:

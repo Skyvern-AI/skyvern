@@ -23,6 +23,7 @@ import {
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useIntegrationAppNames } from "@/hooks/useIntegrationCatalogQuery";
 import {
+  isConnectionProvider,
   isOAuthConnectionActive,
   oauthConnectionLabel,
   useOAuthConnections,
@@ -75,22 +76,19 @@ export type PickerAccount = {
 };
 
 const CONNECT_OPTION = "__connect__";
-const GMAIL_ORGANIZE_ACTIONS = new Set([
-  "gmail.label_email",
-  "gmail.archive_email",
-  "gmail.move_email",
-  "gmail.mark_email_read",
-]);
+const ORGANIZE_ACTIONS = [
+  "label_email",
+  "archive_email",
+  "move_email",
+  "mark_email_read",
+];
+const GMAIL_ORGANIZE_ACTIONS = new Set(
+  ORGANIZE_ACTIONS.map((id) => `gmail.${id}`),
+);
+const OUTLOOK_ORGANIZE_ACTIONS = new Set(
+  ORGANIZE_ACTIONS.map((id) => `outlook.${id}`),
+);
 const RECONNECT_PREFIX = "__reconnect__:";
-
-// Google and Microsoft accounts have their own credential stores; every other provider uses the shared connections.
-function isConnectionProvider(
-  provider: string | undefined,
-): provider is string {
-  return (
-    provider !== undefined && provider !== "google" && provider !== "microsoft"
-  );
-}
 
 // Google/Microsoft fit comes from the server's account_fit; shared-route providers have one fixed scope set.
 function useOAuthAccounts(
@@ -112,6 +110,7 @@ function useOAuthAccounts(
     enabled: provider === "microsoft",
     includeEmail: true,
     outlookSendOnly: updatesEnabled && actionKey === "outlook.send_email",
+    outlookOrganizeOnly: OUTLOOK_ORGANIZE_ACTIONS.has(actionKey),
   });
   const connections = useOAuthConnections(
     provider,
@@ -278,7 +277,8 @@ function OAuthAccountPicker({
 }) {
   const requiredAria = useRequiredFieldAria();
   const updatesEnabled =
-    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true ||
+    OUTLOOK_ORGANIZE_ACTIONS.has(actionKey);
   const canAuthorize = useHasCapability("google_oauth.authorize");
   const canAuthorizeMicrosoft = useHasCapability("microsoft_oauth.authorize");
   const activeOrgId = useActiveOrgId();
@@ -414,7 +414,9 @@ function OAuthAccountPicker({
         credentialId,
         actionKey === "outlook.send_email"
           ? "outlook_mail_send"
-          : "outlook_mail",
+          : OUTLOOK_ORGANIZE_ACTIONS.has(actionKey)
+            ? "outlook_mail_organize"
+            : "outlook_mail",
       );
       return;
     }

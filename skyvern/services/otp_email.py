@@ -61,6 +61,9 @@ class EmailOTPSourceContext:
     # Candidates the parser rejected. They are deliberately left out of seen_message_keys so a later
     # tick retries them, so this is keyed by message to keep a retried one from counting twice.
     unreadable_message_keys: set[tuple[str, str]] = field(default_factory=set)
+    # Spam messages that failed the sender check in each credential's latest search, a lower bound when that
+    # search fails or times out. They are never read.
+    spam_refused_by_credential: dict[str, int] = field(default_factory=dict)
     seen_message_keys: set[tuple[str, str]] = field(default_factory=set)
     seen_message_key_order: deque[tuple[str, str]] = field(default_factory=deque)
     # Eviction is recorded rather than inferred from the set size: the cap spans every credential,
@@ -201,6 +204,7 @@ class GmailOTPSource:
         )
         if not credentials or not credentials.token:
             raise EmailOTPSearchError("no usable Gmail credentials", source=self.name)
+        counts = google_gmail_service.GmailOTPSearchCounts()
         try:
             candidates = await google_gmail_service.search_recent_otp_messages(
                 access_token=credentials.token,
@@ -210,6 +214,7 @@ class GmailOTPSource:
                 client=client,
                 excluded_message_ids=excluded_message_ids,
                 spam_sender_site=context.spam_sender_site,
+                counts=counts,
             )
         except google_gmail_service.GmailAPIError as exc:
             raise EmailOTPSearchError(
@@ -218,6 +223,7 @@ class GmailOTPSource:
                 status=exc.status,
                 code=exc.code,
             ) from exc
+        context.spam_refused_by_credential[credential_id] = counts.spam_listed - counts.sender_check_passed
         withhold_counts: dict[str, int] = context.provider_state.setdefault(credential_id, {}).setdefault(
             _HYDRATION_FAILURE_COUNTS_STATE_KEY, {}
         )

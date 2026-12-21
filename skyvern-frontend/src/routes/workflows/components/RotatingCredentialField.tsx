@@ -52,9 +52,9 @@ function RotatingCredentialField({
 
   return (
     <FormItem>
-      <div className="flex gap-16">
+      <div className="flex flex-col gap-3 md:flex-row md:gap-16">
         <FormLabel className="!text-foreground">
-          <div className="w-72">
+          <div className="w-full md:w-72">
             <div className="flex items-center gap-2 text-lg">
               {title}
               <span className="text-sm text-muted-foreground">

@@ -31,7 +31,8 @@ export function StudioBrowserStream({
   const markActivity = useStudioBrowserStore((s) => s.markActivity);
   const clearActivity = useStudioBrowserStore((s) => s.clearActivity);
   const reset = useStudioBrowserStore((s) => s.reset);
-  const { view, liveSurface, debugBrowserSessionId } = useBrowserPaneView();
+  const { view, liveSurface, debugBrowserSessionId, debugMachineId } =
+    useBrowserPaneView();
   const browserSessionId = debugBrowserSessionId;
   const executingBlockRun = useExecutingBlockRun();
   // Co-drive: take-control stays available while a block run executes; the pill
@@ -69,7 +70,7 @@ export function StudioBrowserStream({
     markActivity();
   }, [clearActivity, markActivity, browserPaneOpen]);
 
-  if (!browserSessionId) {
+  if (!browserSessionId || debugMachineId) {
     return null;
   }
 

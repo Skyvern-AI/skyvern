@@ -6,12 +6,21 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import structlog
 
-from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.schemas.emails import (
+    GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+    OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS,
+    OUTLOOK_ORGANIZE_FORBIDDEN_REASON,
+    OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS,
+    EmailOrganizeAction,
+    GmailSendErrorCode,
+    GmailSendOutcome,
+)
+from skyvern.services.email.addressed import AddressedMail, AddressedMessage, addressed_body_text, mail_client
 from skyvern.services.email.gmail import GmailSendResult
 from skyvern.services.email.response_limits import (
     EMAIL_MAX_RESPONSE_BYTES,
@@ -40,7 +49,7 @@ _RECONNECT_ERROR_CODES = {
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 5.0
-_WELL_KNOWN_FOLDERS = {"inbox", "drafts", "sentitems", "deleteditems", "junkemail", "archive", "clutter", "outbox"}
+_WELL_KNOWN_FOLDERS = OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS | {"inbox", "archive", "clutter"}
 _MAX_OTP_SEARCH_PAGES = 4
 _MAX_OTP_SEARCH_FETCHED = 100
 _OTP_EXCLUDED_FOLDER_IDS_STATE_KEY = "otp_excluded_folder_ids"
@@ -77,6 +86,7 @@ class OutlookAPIError(RuntimeError):
         self.status = status
         self.code = code
         self.message = message
+        self.organized_count = 0
 
 
 async def send_raw_message(
@@ -414,6 +424,149 @@ async def _resolve_folder_id(client: httpx.AsyncClient, access_token: str, folde
     raise OutlookAPIError(status=404, code="folder_not_found", message=f"Outlook folder not found: {folder}")
 
 
+async def _well_known_move_folder_id(client: httpx.AsyncClient, access_token: str, name: str) -> str | None:
+    try:
+        payload = await _get_json(
+            client, f"{GRAPH_API_BASE}/me/mailFolders/{name}", access_token=access_token, params={"$select": "id"}
+        )
+    except OutlookAPIError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    folder_id = payload.get("id")
+    if not isinstance(folder_id, str) or not folder_id:
+        raise OutlookAPIError(status=502, code="organize_failed", message="Could not verify the destination folder.")
+    return folder_id
+
+
+async def _verified_move_target_id(client: httpx.AsyncClient, access_token: str, target: str, destination: str) -> str:
+    root_id, *forbidden_ids = await asyncio.gather(
+        _well_known_move_folder_id(client, access_token, "msgfolderroot"),
+        *(_well_known_move_folder_id(client, access_token, name) for name in OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS),
+    )
+    forbidden_name = target.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS
+    folder_id = destination
+    target_id = destination
+    for depth in range(_MAX_FOLDER_SEARCH_DEPTH + 1):
+        if forbidden_name or folder_id in forbidden_ids:
+            raise OutlookAPIError(
+                status=400,
+                code="organize_failed",
+                message=f"{OUTLOOK_ORGANIZE_FORBIDDEN_REASON} Nothing was changed.",
+            )
+        folder = await _get_json(
+            client,
+            f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}",
+            access_token=access_token,
+            params={"$select": "id,parentFolderId"},
+        )
+        resolved_id = folder.get("id")
+        if not isinstance(resolved_id, str) or not resolved_id:
+            break
+        if depth == 0:
+            target_id = resolved_id
+        parent_id = folder.get("parentFolderId")
+        if parent_id in (None, "", root_id, "root", "msgfolderroot"):
+            return target_id
+        if not isinstance(parent_id, str):
+            break
+        folder_id = parent_id
+    raise OutlookAPIError(status=400, code="organize_failed", message="Could not verify the destination folder.")
+
+
+async def _change_message(
+    client: httpx.AsyncClient, access_token: str, message_id: str, body: dict[str, object]
+) -> str | None:
+    url = f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}"
+    move = "destinationId" in body
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            response = await client.request(
+                "POST" if move else "PATCH",
+                f"{url}/move" if move else url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                json=body,
+            )
+        except httpx.HTTPError:
+            response = None
+        if response is None or response.is_server_error:
+            raise OutlookAPIError(
+                status=503 if response is None else response.status_code,
+                code=GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+                message="Outlook did not confirm the change to this email.",
+            )
+        if response.status_code != 429 or attempt == _MAX_ATTEMPTS:
+            break
+        await asyncio.sleep(_compute_backoff(attempt, response.headers.get("Retry-After")))
+
+    if not response.is_success:
+        raise OutlookAPIError(
+            status=response.status_code,
+            code="organize_failed",
+            message=f"Outlook could not change this email (HTTP {response.status_code}).",
+        )
+    if not move:
+        return message_id
+    try:
+        moved = response.json()
+    except (ValueError, RecursionError):
+        return None
+    moved_id = moved.get("id") if isinstance(moved, dict) else None
+    return moved_id if isinstance(moved_id, str) else None
+
+
+async def organize_messages(
+    *, access_token: str, messages: list[EmailMessage], action: EmailOrganizeAction, label: str | None, folder: str
+) -> list[str]:
+    target = (label or "").strip()
+    message_ids: list[str] = []
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        destination = "archive"
+        if action == EmailOrganizeAction.MOVE:
+            try:
+                destination = await _resolve_folder_id(client, access_token, target)
+            except OutlookAPIError as exc:
+                if exc.code == "folder_not_found":
+                    exc.code = "organize_failed"
+                raise
+            target_id = await _verified_move_target_id(client, access_token, target, destination)
+            source = folder.strip().casefold() or "inbox"
+            if target.casefold() == source or any(message.parent_folder_id == target_id for message in messages):
+                raise OutlookAPIError(
+                    status=400,
+                    code="organize_failed",
+                    message="Choose a destination folder different from the source folder.",
+                )
+        for index, message in enumerate(messages):
+            body: dict[str, object]
+            if action == EmailOrganizeAction.LABEL:
+                categories = message.categories.copy()
+                if not any(category.casefold() == target.casefold() for category in categories):
+                    categories.append(target)
+                body = {"categories": categories}
+            elif action == EmailOrganizeAction.MARK_READ:
+                body = {"isRead": True}
+            else:
+                body = {"destinationId": destination}
+            try:
+                message_id = await _change_message(client, access_token, message.id, body)
+            except OutlookAPIError as exc:
+                exc.organized_count = index
+                if index:
+                    exc.code = GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
+                raise
+            if not message_id:
+                error = OutlookAPIError(
+                    status=502,
+                    code=GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+                    message="Outlook moved the email but did not return its new ID.",
+                )
+                error.organized_count = index + 1
+                raise error
+            message_ids.append(message_id)
+    return message_ids
+
+
 def _email_address(value: dict[str, Any] | None) -> tuple[str, str | None]:
     if not isinstance(value, dict):
         return "", None
@@ -524,6 +677,8 @@ async def _load_well_known_folder_id(
     client: httpx.AsyncClient,
     access_token: str,
     folder: str,
+    *,
+    log_otp_failures: bool = True,
 ) -> tuple[str | None, bool]:
     try:
         payload = await _get_json(
@@ -535,23 +690,27 @@ async def _load_well_known_folder_id(
     except (OutlookAPIError, ValueError) as exc:
         if isinstance(exc, OutlookAPIError) and exc.code == "reconnect_required":
             raise
-        LOG.warning(
-            "Failed to resolve excluded Outlook folder for OTP search",
-            folder=folder,
-            status=exc.status if isinstance(exc, OutlookAPIError) else None,
-            code=exc.code if isinstance(exc, OutlookAPIError) else None,
-        )
+        if log_otp_failures:
+            LOG.warning(
+                "Failed to resolve excluded Outlook folder for OTP search",
+                folder=folder,
+                status=exc.status if isinstance(exc, OutlookAPIError) else None,
+                code=exc.code if isinstance(exc, OutlookAPIError) else None,
+            )
         return None, False
     folder_id = payload.get("id")
     resolved_folder_id = folder_id if isinstance(folder_id, str) and folder_id else None
     return resolved_folder_id, resolved_folder_id is not None
 
 
-async def _load_excluded_folder_ids(client: httpx.AsyncClient, access_token: str) -> tuple[set[str], bool]:
+async def _load_excluded_folder_ids(
+    client: httpx.AsyncClient, access_token: str, *, log_otp_failures: bool = True
+) -> tuple[set[str], bool]:
     folder_results = await asyncio.gather(
-        _load_well_known_folder_id(client, access_token, "junkemail"),
-        _load_well_known_folder_id(client, access_token, "deleteditems"),
-        _load_well_known_folder_id(client, access_token, "sentitems"),
+        *(
+            _load_well_known_folder_id(client, access_token, folder, log_otp_failures=log_otp_failures)
+            for folder in ("junkemail", "deleteditems", "sentitems")
+        )
     )
     return (
         {folder_id for folder_id, _ in folder_results if folder_id},
@@ -610,7 +769,7 @@ def _otp_candidate(
     *,
     message_id: str,
     received_datetime: datetime,
-    allow_activation_keywords: bool = False,
+    plus_address: str | None = None,
 ) -> tuple[OutlookMessageCandidate, set[str]] | None:
     raw_subject = message.get("subject")
     subject = raw_subject if isinstance(raw_subject, str) else ""
@@ -620,9 +779,12 @@ def _otp_candidate(
     body = raw_body.get("content") if isinstance(raw_body, dict) else ""
     body_content = body if isinstance(body, str) else ""
     searchable_content = f"{subject}\n{preview}\n{body_content}"
+    recipients = _message_recipient_addresses(message)
+    # Mail sent to the run's plus address can be in any language, so it needs none of the words.
     if not (
-        _OTP_KEYWORD_PATTERN.search(searchable_content)
-        or (allow_activation_keywords and _PLUS_ADDRESS_OTP_KEYWORD_PATTERN.search(searchable_content))
+        (plus_address is not None and plus_address in recipients)
+        or _OTP_KEYWORD_PATTERN.search(searchable_content)
+        or (plus_address is not None and _PLUS_ADDRESS_OTP_KEYWORD_PATTERN.search(searchable_content))
     ):
         return None
     content = "\n".join(
@@ -642,7 +804,7 @@ def _otp_candidate(
             content=content,
             received_datetime=received_datetime,
         ),
-        _message_recipient_addresses(message),
+        recipients,
     )
 
 
@@ -695,7 +857,7 @@ async def search_recent_otp_messages(
     identifier = totp_identifier.strip()
     if not _SAFE_EMAIL_IDENTIFIER.fullmatch(identifier):
         return []
-    allow_activation_keywords = "+" in identifier.split("@", 1)[0]
+    is_plus_address = "+" in identifier.split("@", 1)[0]
     cutoff = _as_utc(created_after) if created_after else datetime.now(UTC) - timedelta(hours=24)
     excluded_ids = set(excluded_message_ids or ())
     max_results_clamped = max(1, min(max_results, 20))
@@ -788,7 +950,7 @@ async def search_recent_otp_messages(
                     item,
                     message_id=message_id,
                     received_datetime=received_datetime,
-                    allow_activation_keywords=allow_activation_keywords,
+                    plus_address=normalized_identifier if is_plus_address else None,
                 )
                 if candidate_match is None:
                     continue
@@ -922,6 +1084,8 @@ def _message_from_graph(
         has_attachments=bool(message.get("hasAttachments")),
         attachments=attachments,
         is_read=bool(message.get("isRead", True)),
+        categories=[c for c in message.get("categories") or [] if isinstance(c, str)],
+        parent_folder_id=message.get("parentFolderId"),
         web_link=message.get("webLink") if isinstance(message.get("webLink"), str) else None,
     )
 
@@ -997,6 +1161,7 @@ async def list_folder_messages(
             "isRead",
             "webLink",
             "categories",
+            "parentFolderId",
         ]
         if include_body:
             select_fields.append("body")
@@ -1099,3 +1264,144 @@ async def list_folder_messages(
         async with httpx.AsyncClient(timeout=20.0) as owned_client:
             return await _read(owned_client)
     return await _read(client)
+
+
+_ADDRESSED_FIELDS = "id,parentFolderId,isDraft,receivedDateTime,toRecipients,ccRecipients"
+_LIST_UNSUBSCRIBE_PROPERTY = "String 0x1045"
+_GRAPH_SEARCH_LIMIT = 1000
+
+
+def _addressed_next_page(link: str, search: str) -> bool:
+    parsed = urlparse(link)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    return (
+        link.partition("?")[0] == f"{GRAPH_API_BASE}/me/messages"
+        and params.get("$search") == [search]
+        and params.get("$select") == [_ADDRESSED_FIELDS]
+        and params.keys() <= {"$search", "$select", "$top", "$skip", "$skiptoken"}
+    )
+
+
+async def _read_addressed_message(
+    client: httpx.AsyncClient, access_token: str, message_id: str, received: datetime
+) -> AddressedMessage:
+    message = await _get_json(
+        client,
+        f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}",
+        access_token=access_token,
+        params={
+            "$select": "subject,body",
+            "$expand": f"singleValueExtendedProperties($filter=id eq '{_LIST_UNSUBSCRIBE_PROPERTY}')",
+        },
+        prefer=('IdType="ImmutableId"', 'outlook.body-content-type="html"'),
+    )
+    body = message["body"]
+    text = body["content"]
+    if body["contentType"].casefold() == "html":
+        text = addressed_body_text(text, "text/html")
+    return AddressedMessage(
+        received_at=received,
+        subject=message.get("subject") or "",
+        text=text,
+        has_list_unsubscribe=any(
+            prop.get("id", "").casefold() == _LIST_UNSUBSCRIBE_PROPERTY.casefold()
+            for prop in message.get("singleValueExtendedProperties", [])
+        ),
+    )
+
+
+async def list_messages_to_address(
+    *,
+    access_token: str,
+    address: str,
+    start: datetime,
+    end: datetime | None = None,
+    limit: int = 100,
+    client: httpx.AsyncClient | None = None,
+) -> AddressedMail:
+    address = address.strip(" \t\r\n")
+    start = _as_utc(start)
+    end = _as_utc(end) if end else None
+    if (
+        not _SAFE_EMAIL_IDENTIFIER.fullmatch(address)
+        or "*" in address
+        or "?" in address
+        or limit < 1
+        or (end and end <= start)
+    ):
+        return AddressedMail(incomplete=True)
+    address = address.lower()
+    search = f"recipients:{address} AND received>={start.date()}"
+    if end:
+        search += f" AND received<={end.date()}"
+    search = f'"{search}"'
+    result = AddressedMail()
+
+    async def search_pages(http: httpx.AsyncClient) -> None:
+        excluded, resolved = await _load_excluded_folder_ids(http, access_token, log_otp_failures=False)
+        if not resolved:
+            result.incomplete = True
+            return
+        url = f"{GRAPH_API_BASE}/me/messages"
+        params: dict[str, Any] | None = {"$search": search, "$select": _ADDRESSED_FIELDS, "$top": min(100, limit)}
+        pages: set[str] = set()
+        seen: set[str] = set()
+        scanned = 0
+        while True:
+            page = await _get_json(
+                http, url, access_token=access_token, params=params, prefer=('IdType="ImmutableId"',)
+            )
+            for item in page["value"]:
+                if scanned >= limit:
+                    result.incomplete = True
+                    return
+                scanned += 1
+                folder_id = item.get("parentFolderId")
+                message_id = item.get("id")
+                received = _graph_datetime(item.get("receivedDateTime"))
+                if (
+                    not isinstance(message_id, str)
+                    or not message_id
+                    or not isinstance(folder_id, str)
+                    or not folder_id
+                    or not isinstance(item.get("isDraft"), bool)
+                    or received is None
+                ):
+                    result.incomplete = True
+                    continue
+                if item["isDraft"] or folder_id in excluded or message_id in seen:
+                    continue
+                if received < start or (end and received >= end):
+                    continue
+                seen.add(message_id)
+                recipients = {
+                    _email_address(recipient)[0].strip(" \t\r\n")
+                    for field in ("toRecipients", "ccRecipients")
+                    for recipient in item.get(field, [])
+                }
+                if "" in recipients:
+                    result.incomplete = True
+                if not any(recipient.isascii() and recipient.lower() == address for recipient in recipients):
+                    continue
+                with result.capture_failure():
+                    result.add(await _read_addressed_message(http, access_token, message_id, received))
+                    if result.over_budget:
+                        return
+            link = page.get("@odata.nextLink")
+            if scanned >= _GRAPH_SEARCH_LIMIT:
+                result.incomplete = True
+                return
+            if not link:
+                return
+            if scanned >= limit or link in pages or len(pages) >= limit or not _addressed_next_page(link, search):
+                result.incomplete = True
+                return
+            pages.add(link)
+            url, params = link, None
+
+    with result.capture_failure():
+        async with mail_client(client) as http:
+            await search_pages(http)
+    result.messages.sort(key=lambda message: message.received_at, reverse=True)
+    LOG.info("Searched Outlook for addressed messages", messages=len(result.messages))
+    return result

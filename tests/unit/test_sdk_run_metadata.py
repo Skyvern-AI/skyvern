@@ -650,6 +650,7 @@ async def test_run_workflow_sends_run_metadata_and_explicit_otp_marker_uses_guar
             status_code=200,
             json={
                 "run_id": "wr_123",
+                "run_type": "task_v1",
                 "status": "queued",
                 "created_at": datetime.now(UTC).isoformat(),
                 "modified_at": datetime.now(UTC).isoformat(),

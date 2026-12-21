@@ -28,6 +28,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
     InboundEmail,
     InboundEmailCategory,
     inbound_email_from_row,
+    validate_match_mode_settings,
 )
 from skyvern.forge.sdk.schemas.totp_codes import RawTOTPCode, raw_totp_code_from_row
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
@@ -255,10 +256,12 @@ class EmailForwardingRepository(BaseRepository):
         match_mode: str,
         credential_id: str | None,
         sender_allowlist: list[str] | None,
+        identifier_instruction: str | None = None,
     ) -> ForwardingAddress:
         email_address = normalize_email_address(email_address)
-        if credential_id and match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT:
-            raise ValueError("credential_id cannot be used with match_mode=original_recipient")
+        if credential_id and match_mode != ForwardingMatchMode.DEDICATED:
+            raise ValueError(f"credential_id cannot be used with match_mode={match_mode}")
+        validate_match_mode_settings(match_mode, sender_allowlist, identifier_instruction)
         async with self.Session() as session:
             locked_config_id = await session.scalar(
                 select(OrganizationEmailConfigModel.email_config_id)
@@ -308,6 +311,9 @@ class EmailForwardingRepository(BaseRepository):
                     [sanitize_postgres_text(entry) for entry in sender_allowlist]
                     if sender_allowlist is not None
                     else None
+                ),
+                identifier_instruction=(
+                    sanitize_postgres_text(identifier_instruction) if identifier_instruction is not None else None
                 ),
                 status=ForwardingAddressStatus.PENDING,
             )
@@ -537,6 +543,7 @@ class EmailForwardingRepository(BaseRepository):
                     if old.sender_allowlist is not None
                     else None
                 ),
+                identifier_instruction=old.identifier_instruction,
                 status=ForwardingAddressStatus.PENDING,
             )
             if credential:
@@ -606,6 +613,88 @@ class EmailForwardingRepository(BaseRepository):
             )
             return set(rows)
 
+    @db_operation("inbound_email_admissible")
+    async def inbound_admissible(
+        self,
+        *,
+        organization_id: str,
+        email_config_id: str,
+        forwarding_address_id: str,
+        external_message_id: str | None,
+        daily_inbound_cap: int,
+    ) -> bool:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+        async with self.Session() as session:
+            active_address = await session.scalar(
+                select(OrganizationForwardingAddressModel.forwarding_address_id)
+                .join(
+                    OrganizationEmailConfigModel,
+                    OrganizationEmailConfigModel.email_config_id == OrganizationForwardingAddressModel.email_config_id,
+                )
+                .where(
+                    OrganizationForwardingAddressModel.forwarding_address_id == forwarding_address_id,
+                    OrganizationForwardingAddressModel.organization_id == organization_id,
+                    OrganizationForwardingAddressModel.email_config_id == email_config_id,
+                    OrganizationForwardingAddressModel.deleted_at.is_(None),
+                    OrganizationForwardingAddressModel.status.in_(
+                        (ForwardingAddressStatus.PENDING, ForwardingAddressStatus.ACTIVE)
+                    ),
+                    OrganizationEmailConfigModel.deleted_at.is_(None),
+                )
+            )
+            if active_address is None:
+                return False
+            if external_message_id is not None:
+                for model in (OrganizationInboundEmailModel, TOTPCodeModel):
+                    duplicate = await session.scalar(
+                        select(func.count()).where(
+                            model.organization_id == organization_id,
+                            model.external_message_id == external_message_id,
+                        )
+                    )
+                    if duplicate:
+                        return False
+            accepted_categories = (InboundEmailCategory.OTP, InboundEmailCategory.PROVIDER_CONFIRMATION)
+            address_count = await session.scalar(
+                select(func.count(OrganizationInboundEmailModel.inbound_email_id)).where(
+                    OrganizationInboundEmailModel.forwarding_address_id == forwarding_address_id,
+                    OrganizationInboundEmailModel.created_at >= cutoff,
+                    OrganizationInboundEmailModel.category.in_(accepted_categories),
+                )
+            )
+            address_count = int(address_count or 0)
+            if address_count >= daily_inbound_cap:
+                return False
+            if address_count < min(daily_inbound_cap, ADDRESS_INBOUND_FLOOR):
+                return True
+            config_count = await session.scalar(
+                select(func.count(OrganizationInboundEmailModel.inbound_email_id))
+                .join(
+                    OrganizationForwardingAddressModel,
+                    OrganizationForwardingAddressModel.forwarding_address_id
+                    == OrganizationInboundEmailModel.forwarding_address_id,
+                )
+                .where(
+                    OrganizationForwardingAddressModel.email_config_id == email_config_id,
+                    OrganizationInboundEmailModel.created_at >= cutoff,
+                    OrganizationInboundEmailModel.category.in_(accepted_categories),
+                )
+            )
+            return int(config_count or 0) < daily_inbound_cap * CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE
+
+    @db_operation("get_inbound_totp_identifiers")
+    async def get_totp_identifiers(self, organization_id: str, totp_code_ids: set[str]) -> dict[str, str]:
+        if not totp_code_ids:
+            return {}
+        async with self.Session() as session:
+            rows = await session.execute(
+                select(TOTPCodeModel.totp_code_id, TOTPCodeModel.totp_identifier).where(
+                    TOTPCodeModel.organization_id == organization_id,
+                    TOTPCodeModel.totp_code_id.in_(totp_code_ids),
+                )
+            )
+            return {code_id: identifier for code_id, identifier in rows if identifier}
+
     @db_operation("record_inbound_email")
     async def record_inbound(
         self,
@@ -625,6 +714,7 @@ class EmailForwardingRepository(BaseRepository):
         totp_identifier: str | None = None,
         parser_content: str | None = None,
         received_at: datetime | None = None,
+        original_sender: str | None = None,
     ) -> tuple[str, InboundEmail | None, RawTOTPCode | None]:
         async with self.Session() as session:
             try:
@@ -753,6 +843,7 @@ class EmailForwardingRepository(BaseRepository):
                     external_message_id=external_message_id,
                     from_address=from_address,
                     original_recipient=original_recipient,
+                    original_sender=original_sender,
                     **await stored_inbound_email_fields(subject, body_text, links),
                     category=category,
                     verdicts=verdicts,

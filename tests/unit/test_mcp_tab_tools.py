@@ -105,6 +105,7 @@ async def test_tab_list_returns_all_tabs(monkeypatch: pytest.MonkeyPatch) -> Non
     assert tabs[1]["url"] == "https://b.com"
     assert tabs[1]["is_active"] is False
     assert "debugger_attached" not in tabs[0]
+    assert "browser_tab_id" not in tabs[0]
     assert result["data"]["count"] == 2
 
 
@@ -271,12 +272,14 @@ async def test_tab_list_reports_debugger_attachment_only_in_extension_mode(monke
 
     runtime = MagicMock()
     runtime.page_debugger_attached = AsyncMock(side_effect=[True, False])
+    runtime.browser_tab_id = {page_a: 17, page_b: None}.get
     monkeypatch.setattr(mcp_tabs.BrowserExtensionRuntime, "instance", MagicMock(return_value=runtime))
 
     result = await mcp_tabs.skyvern_tab_list()
 
     assert result["ok"] is True
     assert [tab["debugger_attached"] for tab in result["data"]["tabs"]] == [True, False]
+    assert [tab["browser_tab_id"] for tab in result["data"]["tabs"]] == [17, None]
     assert runtime.page_debugger_attached.await_args_list[0].args == (page_a,)
     assert runtime.page_debugger_attached.await_args_list[1].args == (page_b,)
 
@@ -405,6 +408,7 @@ async def test_tab_new_creates_tab(monkeypatch: pytest.MonkeyPatch) -> None:
     result = await mcp_tabs.skyvern_tab_new()
 
     assert result["ok"] is True
+    assert "browser_tab_id" not in result["data"]
     assert result["data"]["is_active"] is True
     assert state._active_page is new_page
     assert state.selection_lost is False

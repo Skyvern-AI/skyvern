@@ -13,6 +13,7 @@ import {
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
   withPaneOpen,
+  inDesktopApp,
   type StudioPaneId,
 } from "./panes";
 import { useStudioRunId } from "./useStudioRunId";
@@ -112,7 +113,8 @@ export function searchWithoutRun(search: string): string {
  * user's behalf rather than at their request, so Back never re-focuses it.
  * `systemFocus` keeps the layout in whatever class it already had,
  * so following the run never remaps the user's pane arrangement; it only adds
- * the Browser pane, so an Ember test run started from Edit is visible.
+ * the Browser pane, so an Ember test run started from Edit is visible. The
+ * desktop app skips that: its work centers on the Mac, so the pane opens only on request.
  */
 export function useSwitchStudioRun(options?: {
   replace?: boolean;
@@ -142,7 +144,7 @@ export function useSwitchStudioRun(options?: {
       });
       if (systemFocus) {
         updatePanes((panes, slots, stageWidth) => {
-          if (panes.includes("browser")) return panes;
+          if (panes.includes("browser") || inDesktopApp()) return panes;
           const opened = withPaneOpen(panes, "browser", slots);
           if (stageWidth <= 0 || panesFitWidth(opened, stageWidth)) {
             return opened;

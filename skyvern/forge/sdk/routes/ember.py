@@ -37,7 +37,7 @@ from skyvern import analytics
 from skyvern.config import settings
 from skyvern.constants import EMBER_RUN_CREATOR
 from skyvern.exceptions import HttpException as VaultHttpException
-from skyvern.exceptions import SkyvernHTTPException, WorkflowPinnedByRunGroup
+from skyvern.exceptions import InvalidWorkflowReferenceId, SkyvernHTTPException, WorkflowPinnedByRunGroup
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent, EmberCancelSignals, record_request_audit_event
 from skyvern.forge.sdk.agents.skills import ember_skill_session
@@ -161,6 +161,7 @@ from skyvern.forge.sdk.ember.recoverable_failure import (
 from skyvern.forge.sdk.ember.repair_origin_run import RepairOriginRefusal, resolve_repair_origin_binding
 from skyvern.forge.sdk.ember.request_policy import raw_secret_safety_log_fields, screen_raw_secret_safety
 from skyvern.forge.sdk.ember.review_gate import parse_execution_receipts, serialize_execution_receipts
+from skyvern.forge.sdk.ember.running_browser import selected_running_browser_id
 from skyvern.forge.sdk.ember.runtime import close_browser_session_quietly
 from skyvern.forge.sdk.ember.steer import STEER_DOORBELL_TTL, ember_steer_key
 from skyvern.forge.sdk.ember.tools.account_groups import recover_account_group_links, single_run_submit_enabled
@@ -276,6 +277,7 @@ from skyvern.forge.sdk.schemas.ember import (
 )
 from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     EmberRequestBrowserAllocations,
+    EmberRunningBrowserSelection,
     PersistedEmberComposerMode,
     ResponseKind,
     TurnOutcome,
@@ -359,6 +361,10 @@ _AUTO_ACCEPT_DEFERRED_FOR_RUN_GROUP = (
 _AUTO_ACCEPT_DEFERRED_FOR_FOLDER_ACCESS = (
     "I didn't save this automatically: it names a browser session, profile or workflow in a folder you can't run. "
     "Remove that reference, or ask someone with access to accept it."
+)
+_AUTO_ACCEPT_DEFERRED_FOR_UNKNOWN_REFERENCE = (
+    "I didn't save this automatically: {reason} Choose a workflow or browser profile from this organization, "
+    "then accept the change."
 )
 
 
@@ -1755,6 +1761,7 @@ def _interrupted_turn_outcome(
     prior_turn_outcome: TurnOutcome | None,
     effective_mode: PersistedEmberComposerMode | None = None,
     code_available: bool | None = None,
+    running_browser: EmberRunningBrowserSelection | None = None,
 ) -> TurnOutcome:
     return TurnOutcome(
         response_kind=ResponseKind.RECOVER,
@@ -1767,6 +1774,7 @@ def _interrupted_turn_outcome(
         copilot_effective_mode=effective_mode,
         copilot_code_available=code_available or False,
         interrupted_row_final=True,
+        running_browser=running_browser,
     )
 
 
@@ -1783,6 +1791,7 @@ async def _persist_interrupted_turn(
     code_available: bool | None = None,
     request_cancel_token: str | None = None,
     executed_block_fingerprints: dict[str, set[str]] | None = None,
+    running_browser: EmberRunningBrowserSelection | None = None,
 ) -> None:
     """Write the assistant row for a turn that stopped before it finished.
 
@@ -1821,6 +1830,7 @@ async def _persist_interrupted_turn(
             prior_turn_outcome=_latest_assistant_turn_outcome(chat_messages),
             effective_mode=effective_mode,
             code_available=code_available,
+            running_browser=running_browser,
         ),
         narrative_payload=narrative_payload,
         request_cancel_token=request_cancel_token,
@@ -1914,6 +1924,7 @@ async def _persist_cancel_turn(
             copilot_effective_mode=effective_mode,
             copilot_code_available=code_available or False,
             tool_calls=tool_calls,
+            running_browser=ctx_sink[0].running_browser_record if ctx_sink else None,
         )
         response_turn_id = turn_id
         narrative_summary = user_response
@@ -2017,6 +2028,7 @@ async def _persist_cancel_turn(
             prior_turn_outcome=turn_outcome,
             effective_mode=effective_mode,
             code_available=code_available,
+            running_browser=ctx_sink[0].running_browser_record if ctx_sink else None,
         )
         # Hydration prefers narrativeSummary, so a cancel-rendered summary left in place
         # would outlive the reply it was rendered for.
@@ -2233,6 +2245,18 @@ async def _finalise_normal_turn(
             otel_trace.get_current_span().set_attribute("ember.auto_accept_deferred_reason", "workflow_folder_access")
             agent_result.proposal_disposition = "review_tested"
             agent_result.user_response = f"{user_response}\n\n{_AUTO_ACCEPT_DEFERRED_FOR_FOLDER_ACCESS}"
+            user_response = agent_result.user_response
+        except InvalidWorkflowReferenceId as exc:
+            # Rejected before any write, like the folder check above.
+            LOG.info(
+                "ember auto-accept deferred by an unknown reference id",
+                auto_accept_deferred_reason="unknown_reference_id",
+            )
+            otel_trace.get_current_span().set_attribute("ember.auto_accept_deferred_reason", "unknown_reference_id")
+            agent_result.proposal_disposition = "review_tested"
+            agent_result.user_response = (
+                f"{user_response}\n\n{_AUTO_ACCEPT_DEFERRED_FOR_UNKNOWN_REFERENCE.format(reason=exc.message)}"
+            )
             user_response = agent_result.user_response
         except Exception:
             # Undo any mid-turn degraded write so a failed commit fails the turn
@@ -2490,8 +2514,9 @@ async def _restore_workflow_definition(original_workflow: Workflow | None, organ
     await app.WORKFLOW_SERVICE.update_workflow_definition(
         workflow_id=original_workflow.workflow_id,
         organization_id=organization_id,
-        # A rollback restores a state that saved; a file deleted since must not block it.
+        # A rollback restores a state that saved; a file or reference deleted since must not block it.
         validate_block_image_files=False,
+        validate_reference_ids=False,
         title=restored_title,
         description=original_workflow.description,
         workflow_definition=restored_definition,
@@ -3551,6 +3576,7 @@ async def run_ember_turn(
                 eval_entrypoint_url=eval_entrypoint_url,
                 auto_accept=chat.auto_accept,
                 private_workflow_settings=private_workflow_settings,
+                running_browser_session_id=selected_running_browser_id(chat_messages),
                 ctx_sink=turn_ctx_sink,
             )
 
@@ -3829,6 +3855,7 @@ async def run_ember_turn(
                             code_available=current_code_available,
                             request_cancel_token=chat_request.cancel_token,
                             executed_block_fingerprints=_turn_receipts(agent_result, turn_ctx_sink),
+                            running_browser=turn_ctx_sink[0].running_browser_record if turn_ctx_sink else None,
                         )
                     )
             raise
@@ -5731,6 +5758,17 @@ async def ember_demonstration_control(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="credential_id, selector, and field are required when action is 'fill_credential'",
         )
+    if control_request.action == "desktop":
+        if not control_request.steps:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="steps are required when action is 'desktop'"
+            )
+        ember_config = await app.AGENT_FUNCTION.get_ember_config_for_request(
+            organization.organization_id,
+            code_block_mode=None,
+        )
+        if not (ember_config or EmberConfig()).authoring_capability.desktop_machines:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Recording the computer is not enabled")
     demonstration = await load_demonstration_record(
         cache, organization.organization_id, control_request.demonstration_id
     )

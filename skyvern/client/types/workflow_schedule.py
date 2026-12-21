@@ -24,6 +24,11 @@ class WorkflowSchedule(UniversalBaseModel):
     temporal_schedule_id: typing.Optional[str] = None
     name: typing.Optional[str] = None
     description: typing.Optional[str] = None
+    created_by: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Who the schedule runs as; null for schedules created before owners were recorded.
+    """
+
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

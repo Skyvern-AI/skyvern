@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from skyvern.exceptions import require_server_extra_modules
 
 require_server_extra_modules("skyvern.forge.api_app", ("fastapi", "starlette", "starlette_context"))
-from fastapi import FastAPI, Response, status
+from fastapi import Depends, FastAPI, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,7 +53,7 @@ from skyvern.forge.sdk.routes.microsoft_oauth import microsoft_oauth_router
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router, legacy_v2_router
 from skyvern.forge.sdk.routes.sms_inbound import sms_inbound_router
 from skyvern.forge.sdk.routes.twilio_integration import twilio_integration_router
-from skyvern.forge.sdk.services import oauth_redirect_uri
+from skyvern.forge.sdk.services import oauth_redirect_uri, org_auth_service
 from skyvern.forge.sdk.services.local_org_auth_token_service import (
     ensure_local_api_key,
     ensure_local_org,
@@ -314,6 +314,10 @@ def custom_openapi(app: FastAPI) -> dict:
     strip_internal_schema_properties(openapi_schema)
     app.openapi_schema = openapi_schema
     return app.openapi_schema
+
+
+async def get_openapi_document(request: Request) -> JSONResponse:
+    return JSONResponse(request.app.openapi())
 
 
 def register_agent_route_aliases(fastapi_app: FastAPI) -> None:
@@ -586,6 +590,7 @@ def create_api_app() -> FastAPI:
         lifespan=lifespan,
         docs_url="/docs" if settings.API_DOCS_ENABLED else None,
         redoc_url="/redoc" if settings.API_DOCS_ENABLED else None,
+        openapi_url="/openapi.json" if settings.API_DOCS_ENABLED else None,
     )
 
     add_credentialed_cors_middleware(fastapi_app)
@@ -673,6 +678,14 @@ def create_api_app() -> FastAPI:
     register_agent_route_aliases(fastapi_app)
 
     fastapi_app.openapi = lambda: custom_openapi(fastapi_app)
+    if not settings.API_DOCS_ENABLED:
+        fastapi_app.add_api_route(
+            "/openapi.json",
+            get_openapi_document,
+            methods=["GET"],
+            include_in_schema=False,
+            dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY, Depends(org_auth_service.get_current_org)],
+        )
 
     fastapi_app.add_middleware(
         RawContextMiddleware,

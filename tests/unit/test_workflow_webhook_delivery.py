@@ -303,30 +303,35 @@ async def test_failed_webhook_logs_no_payload_copy(
 @pytest.mark.asyncio
 async def test_non2xx_webhook_log_exposes_canonical_status_code_and_error_reason(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    sqlite_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    svc, _build_response, update_run = webhook_service
-    body = "synthetic-endpoint-secret"
-    deliver = AsyncMock(return_value=_response(503, body))
+    svc, _build_response, _update_run = webhook_service
+    sessions, runs = _use_real_run_repositories(monkeypatch, sqlite_engine)
+    await _seed_run(sessions, "wr_failure")
+    run = await runs.get_workflow_run("wr_failure")
+    assert run is not None
+    body = "synthetic-endpoint-secret-é"
+    response = httpx.Response(503, headers={"Content-Type": "text/plain; charset=utf-7"}, content=body.encode("utf-8"))
+    deliver = AsyncMock(return_value=response)
     monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
     monkeypatch.setattr(webhook_delivery_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
 
     with capture_logs() as logs:
-        await svc.execute_workflow_webhook(_workflow_run())
+        await svc.execute_workflow_webhook(run)
 
     failures = [event for event in logs if event["event"] == "Webhook failed"]
     retries = [event for event in logs if event["event"] == "Retrying webhook delivery after transient failure"]
     assert len(failures) == 1
     assert failures[0]["resp_code"] == 503
-    assert failures[0]["resp_text_length"] == len(body)
+    assert failures[0]["resp_body_bytes"] == len(response.content)
     assert body not in str(failures[0])
     assert failures[0]["status_code"] == 503
-    assert update_run.await_args.kwargs["webhook_failure_reason"] == (
-        f"Webhook failed with status code 503, error message: {body}"
-    )
-    assert update_run.await_args.kwargs["webhook_failure_reason"] == webhook_delivery_module.format_http_failure_reason(
-        503, body
-    )
+    async with sessions() as session:
+        row = await session.get(WorkflowRunModel, "wr_failure")
+        assert row is not None
+        assert row.webhook_failure_reason == f"Webhook failed with status code 503, error message: {body}"
+        assert row.webhook_failure_reason == webhook_delivery_module.format_http_failure_reason(503, body)
     assert failures[0]["error_reason"] == "Webhook failed with status code 503"
     assert failures[0]["error_reason"] == webhook_delivery_module.format_http_log_reason(503)
     assert body not in failures[0]["error_reason"]
@@ -3268,12 +3273,17 @@ async def test_concurrent_finalizers_send_a_no_policy_run_final_webhook_once(
     await _seed_run(sessions, "wr_once")
     first_send_in_flight = asyncio.Event()
     finish_first_send = asyncio.Event()
+    monkeypatch.setattr(
+        service_module.aiohttp_helper, "decode_response_text_off_loop", AsyncMock(side_effect=asyncio.CancelledError)
+    )
 
     async def endpoint(**_kwargs: Any) -> httpx.Response:
         if not first_send_in_flight.is_set():
             first_send_in_flight.set()
             await finish_first_send.wait()
-        return _response(200, "ok")
+        return httpx.Response(
+            200, headers={"Content-Type": "text/plain; charset=utf-7"}, content=b"x" * (64 * 1024 + 1)
+        )
 
     deliver = AsyncMock(side_effect=endpoint)
     monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
@@ -3305,6 +3315,7 @@ async def test_concurrent_finalizers_send_a_no_policy_run_final_webhook_once(
         row = await session.get(WorkflowRunModel, "wr_once")
         assert row is not None
         assert row.webhook_delivery_status == DELIVERED
+        assert row.webhook_failure_reason == ""
 
     # A later finalizer, such as a cancel on the already-final run, finds the recorded outcome and skips too.
     await svc.execute_workflow_webhook(run, finalizer="api_cancel")

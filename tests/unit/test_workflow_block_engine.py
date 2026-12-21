@@ -38,8 +38,11 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     code_mode_displaced,
     effective_default_engine,
     resolve_workflow_block_engine_arm,
+    run_honors_chosen_engine,
+    unset_engine_routes_as_v1,
     workflow_block_engine_override,
 )
+from skyvern.forge.sdk.experimentation.yaml_provider import YamlExperimentationProvider
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
 from skyvern.forge.sdk.workflow.models.block import (
@@ -1365,37 +1368,68 @@ def test_an_unset_engine_is_left_out_of_the_stored_definition_so_an_older_image_
 
 
 @pytest.mark.parametrize(
-    ("cutoff", "born_at", "expected"),
+    ("cutoff", "born_at", "expected", "flags_yaml"),
     [
-        (None, _AFTER, None),
-        (CHOSEN_ENGINE_CUTOFF, _BEFORE, None),
-        (CHOSEN_ENGINE_CUTOFF, _AFTER, RunEngine.skyvern_v3),
+        (None, _AFTER, None, ""),
+        (CHOSEN_ENGINE_CUTOFF, _BEFORE, None, ""),
+        (CHOSEN_ENGINE_CUTOFF, _AFTER, RunEngine.skyvern_v3, ""),
+        (None, _AFTER, None, None),
+        (CHOSEN_ENGINE_CUTOFF, _AFTER, RunEngine.skyvern_v3, None),
+        (None, _AFTER, None, "flags: {}"),
+        (CHOSEN_ENGINE_CUTOFF, _AFTER, RunEngine.skyvern_v3, "flags: {}"),
+        (None, _AFTER, None, "flags: {UNRELATED_EXAMPLE: {default: true}}"),
+        (CHOSEN_ENGINE_CUTOFF, _AFTER, RunEngine.skyvern_v3, "flags: {UNRELATED_EXAMPLE: {default: true}}"),
     ],
 )
 @pytest.mark.asyncio
 async def test_default_engine_follows_the_chosen_engine_cutoff_with_or_without_a_provider(
     scoped_context: SkyvernContext,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     cutoff: datetime | None,
     born_at: datetime,
     expected: RunEngine | None,
+    flags_yaml: str | None,
 ) -> None:
     monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", cutoff)
-    with patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app:
-        mock_app.DATABASE.workflows.get_workflow_permanent_id_created_at = AsyncMock(return_value=born_at)
-        for provider in (FakeExperimentationProvider(), NoOpExperimentationProvider()):
-            mock_app.EXPERIMENTATION_PROVIDER = provider
-            assert await effective_default_engine("wpid_1", "org_1") == expected
-    # A deployment with no flag provider sets the cutoff to make v3 its default, so a run there must route an
-    # unset block the way the editor says it will.
+
+    async def unexpected_flag_lookup(flag: str, *_args: object, **_kwargs: object) -> None:
+        pytest.fail(f"Evaluated an unconfigured workflow engine flag: {flag}")
+
+    provider: BaseExperimentationProvider | None
+    if flags_yaml is None:
+        provider = None
+    elif not flags_yaml:
+        provider = NoOpExperimentationProvider()
+    else:
+        path = tmp_path / "flags.yaml"
+        path.write_text(flags_yaml)
+        provider = YamlExperimentationProvider(path)
+    if provider is not None:
+        monkeypatch.setattr(provider, "resolve_feature_flag_strict", unexpected_flag_lookup)
+        monkeypatch.setattr(provider, "get_value_cached", unexpected_flag_lookup)
+
     block = _make_block(TaskBlock, label="unset")
-    await resolve_arm(
-        scoped_context,
-        NoOpExperimentationProvider(),
-        workflow_run_id="wr_no_provider",
-        ineligibility_reason=v3_ab_ineligibility_reason([block]),
-        first_version_created_at=born_at,
-    )
+    with patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app:
+        stub_workflow_block_engine_app(mock_app)
+        mock_app.DATABASE.workflows.get_workflow_permanent_id_created_at = AsyncMock(return_value=born_at)
+        mock_app.EXPERIMENTATION_PROVIDER = FakeExperimentationProvider()
+        assert await effective_default_engine("wpid_1", "org_1") == expected
+        mock_app.EXPERIMENTATION_PROVIDER = provider
+        assert await effective_default_engine("wpid_1", "org_1") == expected
+        assert await unset_engine_routes_as_v1("wpid_1", "org_1") is (expected is None)
+        await resolve_workflow_block_engine_arm(
+            scoped_context,
+            workflow_run_id="wr_no_provider",
+            organization_id="org_1",
+            workflow_permanent_id="wpid_1",
+            workflow_status=WorkflowStatus.published,
+            trigger_type=WorkflowRunTriggerType.api,
+            ineligibility_reason=v3_ab_ineligibility_reason([block]),
+            takes_default_engine=True,
+        )
+    assert scoped_context.workflow_block_engine_override == expected
+    assert run_honors_chosen_engine("wr_no_provider") is (expected is not None)
     assert block.resolve_engine("wr_no_provider") == (expected or RunEngine.skyvern_v1)
 
 

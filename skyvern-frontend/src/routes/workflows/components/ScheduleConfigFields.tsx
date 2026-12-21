@@ -427,7 +427,9 @@ function ScheduleConfigFields({
               }
               disabled={disabled}
             >
-              <SelectTrigger className={cn("w-20", controlClass)}>
+              <SelectTrigger
+                className={cn("w-20 max-md:w-auto max-md:flex-1", controlClass)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -446,7 +448,9 @@ function ScheduleConfigFields({
               }
               disabled={disabled}
             >
-              <SelectTrigger className={cn("w-20", controlClass)}>
+              <SelectTrigger
+                className={cn("w-20 max-md:w-auto max-md:flex-1", controlClass)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -467,7 +471,9 @@ function ScheduleConfigFields({
               }
               disabled={disabled}
             >
-              <SelectTrigger className={cn("w-20", controlClass)}>
+              <SelectTrigger
+                className={cn("w-20 max-md:w-auto max-md:flex-1", controlClass)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

@@ -279,7 +279,7 @@ export const WorkflowBlockTypes = {
   IntegrationAction: "integration_action",
 } as const;
 
-// A computer_use block needs a desktop machine, which the debugger's browser session is not.
+// A computer_use block runs on a desktop machine, not in the debugger's browser session (see NodeHeader).
 export const debuggableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set(
   Object.values(WorkflowBlockTypes).filter((type) => type !== "computer_use"),
 );
@@ -695,6 +695,7 @@ export type AgentStepBlock = WorkflowBlockBase & {
   data_schema: Record<string, unknown>;
   max_turns: number;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
   approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
   allow_open_destinations_after_private_read?: boolean;
   parameters: Array<WorkflowParameter>;
@@ -835,6 +836,8 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   received_after?: string | null;
   max_wait_seconds?: number | null;
   skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
+  checked_label?: string | null;
   parameters: Array<WorkflowParameter>;
 };
 

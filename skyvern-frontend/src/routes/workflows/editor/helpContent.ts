@@ -139,9 +139,9 @@ export const helpTooltips = {
     downloadAttachments:
       "Download non-inline attachments from matched emails for downstream blocks.",
     unreadOnly:
-      "Read only unread emails. On a schedule, a Gmail mark-read step skips what the last run handled. Only Gmail accounts allowed to organize email can do that; other Gmail accounts, and Outlook, skip only mail a person or a mail rule read.",
+      "Read only unread emails. With Mark email read, the next run skips emails this run handled.",
     skipLabel:
-      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times Max Results (at most 250), so add a received-after time for a folder with a backlog. On a schedule, a Gmail label step that adds this label skips what the last run handled, where the account is allowed to organize email.",
+      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times Max Results (at most 250), so add a received-after time for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled.",
     receivedSinceRunStart:
       "Read only emails that arrived after this run started, such as a confirmation sent by an earlier step.",
     receivedAfter:
@@ -255,6 +255,8 @@ export const helpTooltips = {
       "Where each tool may send data after this step has read private data, such as an inbox or a sheet. Separate entries with commas. Each tool needs its own.",
     allowOpenDestinations:
       "Lets this step send data anywhere after it has read private data. Turn it on only if you trust everything the step reads.",
+    errorCodeMapping:
+      "Describe when each error code applies. The agent can end the block with one of these codes, which ends it terminated with that code.",
   },
   wait: {
     ...baseHelpTooltipContent,

@@ -74,6 +74,8 @@ skyvern stop docker           # Stop the Docker Compose services
 
 `run code` takes its options before the script path. After the path, they are rejected.
 
+`run mcp` with `--transport streamable-http` or `sse` listens on `127.0.0.1:8000` at `/mcp`, the same port as the API server. When both run on one machine, give the MCP server another `--port`. `--host` and `--path` change the address and the endpoint path, and `--scope` limits the tools it offers: `all` (the default), `operate`, `build`, `browser` or `lean`.
+
 `stop all`, `stop server` and `stop ui` don't check that a process on those ports is Skyvern's, so they also end any other program listening there.
 
 ### Browser automation
@@ -178,8 +180,6 @@ The `--use-local-profile` flag clones cookies and saved passwords from your Chro
 
 <Warning>
 Always pass `--api-key` when using `--tunnel`. Without it, anyone with the ngrok URL has full browser control. When you start a run with this browser, pass the same value as `x-api-key` in `cdp_connect_headers`, or the run can't connect.
-
-The CLI refuses to start a tunnel without a non-empty API key.
 </Warning>
 
 See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for a run example, all options, manual tunnel setup, and security details.
@@ -187,7 +187,7 @@ See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for a run example
 ### Agents
 
 ```bash
-skyvern workflow list                              # List all workflows
+skyvern workflow list                              # List workflows, 10 at a time (--page, --page-size up to 100, --search)
 skyvern workflow get --id wpid_xxx                 # Get workflow details
 skyvern workflow create --definition @workflow.json  # Create from a JSON/YAML file (or inline string)
 skyvern workflow update --id wpid_xxx --definition @updated.json
@@ -279,6 +279,8 @@ skyvern mcp profile list              # List saved switch sources
 skyvern mcp profile save work-prod --api-key YOUR_KEY --base-url https://api.skyvern.com
 ```
 
+`skyvern setup` registers Skyvern Cloud's MCP endpoint (`https://api.skyvern.com/mcp/`) with your API key (`--api-key`, or the one in your environment). For your own server, pass `--local` to register a local stdio server, which needs `SKYVERN_BASE_URL` and `SKYVERN_API_KEY` set, or `--url` to point at another endpoint. `--dry-run` shows the change without writing it.
+
 For the local self-hosted path, `skyvern quickstart` or `skyvern init` can also configure Claude Code during the interactive MCP step. In a project directory that flow writes `.mcp.json`, installs the bundled skills (including `/qa`) into `.claude/skills/`, and keeps the MCP connection fully local for localhost testing.
 
 `skyvern mcp switch` updates existing Skyvern entries in Claude Code, Claude Desktop, Cursor, Windsurf, Codex, Hermes, OpenClaw, and OpenCode configs. It lets you choose a source from env, saved profiles, existing configs already on disk, or manual entry; creates backups before writing; and preserves the config's current transport shape. If a tool has no Skyvern entry yet, run `skyvern setup` first.
@@ -296,9 +298,11 @@ skyvern doctor                   # Check the installation (--fix tries to repair
 skyvern doctor streaming         # Check that local browser streaming works (--base-url, --browser-session-id, --timeout)
 ```
 
+`skyvern quickstart --install-type` takes `cloud`, `local` or `server` to choose the setup path. `--non-interactive` runs the self-hosted server path with no prompts: it installs missing server dependencies, skips the LLM and MCP steps, uses headless Chromium, and does not start the services.
+
 `skyvern login` opens the Skyvern CLI sign-in page in your browser. After you sign in, the page names your organization and the local address the key goes to (`http://127.0.0.1:<port>/callback`), and sends the API key to the CLI only when you click **Authorize**. **Cancel** sends nothing. The command stops waiting after `--timeout` seconds (300 by default).
 
-On Skyvern Cloud, **Authorize** creates a new API key for this computer instead of sending the organization's default key. The key is named `CLI sign-in` with the date and your email, expires in 90 days, and can be revoked on its own in **Settings → API keys**.
+On Skyvern Cloud, **Authorize** creates a new API key for this computer instead of sending the organization's default key. The key is named `CLI sign-in` with the date and your email, expires in 90 days, and can be revoked on its own in **Settings → API keys**. It carries only what the CLI, its MCP server and the SDK call, so `skyvern schedule create`, `update`, `enable` and `disable` are refused with `403` and `Scoped API keys cannot create or update schedules.` Use the app or the organization's default key for those; `schedule list`, `get` and `delete` keep working.
 
 For a local server, `skyvern init` uses PostgreSQL if it is already running, or offers to start a container in Docker (`--no-postgres` skips the offer, and `--database-string` points it at your own database). It then runs the database migrations. Start Skyvern afterwards with `skyvern run server`.
 
@@ -391,7 +395,7 @@ OpenClaw's MCP config provides the callable Skyvern tools; the workspace skill i
 
 ## JSON output
 
-The `browser`, `workflow`, `schedule`, `config`, `credential`, `credentials`, `block`, `tasks`, `status` and `stop` commands, and `doctor streaming`, take `--json` for structured output you can pipe to `jq`. The `skill`, `setup`, `mcp`, `run`, `init`, `quickstart` and `docs` commands, and plain `doctor`, do not. The output is an envelope (`ok`, `action`, `data`, `error`, …), and the command's result is under `data`. `browser qa` is the exception once its task runs: it prints its fields (`status`, `output`, `failure_reason`, …) at the top level, with no envelope. If the command fails before the task runs, for example when the session can't be created, it prints the usual envelope with `error` and exits 1.
+The `browser`, `workflow`, `schedule`, `config`, `credential`, `credentials`, `block`, `tasks` and `status` commands, and `stop all`, `stop server` and `stop ui`, take `--json` for structured output you can pipe to `jq`. The `browser extension-*` commands, `stop docker`, the `skill`, `setup`, `mcp`, `run`, `init`, `quickstart` and `docs` commands, and plain `doctor` do not. `capabilities` prints JSON unless you pass `--no-json`. The output is an envelope (`ok`, `action`, `data`, `error`, …), and the command's result is under `data`. Two commands print without the envelope. `doctor streaming --json` prints its one check (`name`, `status`, `detail`, `hint`). `browser qa`, once its task runs, prints its fields (`status`, `output`, `failure_reason`, …) at the top level. If `browser qa` fails before the task runs, for example when the session can't be created, it prints the usual envelope with `error` and exits 1.
 
 ```bash
 # Extract the session ID from a new session

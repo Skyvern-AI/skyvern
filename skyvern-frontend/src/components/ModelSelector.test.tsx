@@ -127,14 +127,16 @@ describe("ModelSelector in a read-only comparison scope", () => {
           "azure/gpt-5.2": "GPT 5.2",
           "claude-opus-4-5-20251101": "Anthropic Claude 4.5 Opus",
           "mercury-2": "Inception Mercury 2",
-          "azure/gpt-6-sol": "GPT-6 Sol",
+          "azure/gpt-6-sol": "GPT 6 Sol",
+          "azure/gpt-6.2-sol": "GPT 6.2 Sol",
         },
       },
     });
 
     renderSelector(false, null);
 
-    expect(await screen.findByText("GPT-6 Sol")).toBeTruthy();
+    expect(await screen.findByText("GPT 6.2 Sol")).toBeTruthy();
+    expect(screen.queryByText("GPT 6 Sol (deprecated)")).toBeNull();
     expect(screen.queryByText("GPT 5.2 (deprecated)")).toBeNull();
     expect(
       screen.queryByText("Anthropic Claude 4.5 Opus (deprecated)"),
@@ -173,7 +175,7 @@ describe("ModelSelector in a read-only comparison scope", () => {
     expect(screen.getByText("Xiaomi MiMo V2.5")).toBeTruthy();
   });
 
-  test("surfaces the new Gemini 3.5 Flash Lite and 3.6 Flash models", async () => {
+  test("surfaces Gemini 3.5 Flash Lite and hides the replaced Gemini 3.6 Flash", async () => {
     getMock.mockResolvedValueOnce({
       data: {
         models: {
@@ -186,6 +188,6 @@ describe("ModelSelector in a read-only comparison scope", () => {
     renderSelector(false, null);
 
     expect(await screen.findByText("Gemini 3.5 Flash Lite")).toBeTruthy();
-    expect(screen.getByText("Gemini 3.6 Flash")).toBeTruthy();
+    expect(screen.queryByText("Gemini 3.6 Flash (deprecated)")).toBeNull();
   });
 });

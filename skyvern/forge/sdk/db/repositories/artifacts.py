@@ -159,6 +159,7 @@ class ArtifactsRepository(BaseRepository):
         file_size: int | None = None,
         browser_session_id: str | None = None,
         configured_name_sha256: str | None = None,
+        created_at: datetime.datetime | None = None,
     ) -> Artifact:
         async with self.Session() as session:
             new_artifact = ArtifactModel(
@@ -179,6 +180,8 @@ class ArtifactsRepository(BaseRepository):
                 browser_session_id=browser_session_id,
                 configured_name_sha256=configured_name_sha256,
             )
+            if created_at is not None:
+                new_artifact.created_at = created_at
             session.add(new_artifact)
             # The flush fills every column default, so the row needs no re-read; convert it before commit expires it.
             await session.flush()

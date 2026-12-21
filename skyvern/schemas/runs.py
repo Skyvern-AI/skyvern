@@ -667,12 +667,6 @@ class BlockRunRequest(WorkflowRunRequest):
         description="ID of the debug session to use for this block run",
     )
 
-    @model_validator(mode="after")
-    def _reject_desktop_machine(self) -> BlockRunRequest:
-        if self.desktop_machine_id is not None:
-            raise ValueError("desktop_machine_id is not supported for block runs.")
-        return self
-
 
 def should_suppress_memory_write(start_fresh_browser: bool | None) -> bool:
     # Governs own-memory / healthy-run write-back only. Credential banking is unaffected

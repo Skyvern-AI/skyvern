@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -92,8 +93,23 @@ class EmailOrganizeAction(StrEnum):
 
 # Actions that name a target label; the rest must not.
 ORGANIZE_ACTIONS_WITH_LABEL = frozenset({EmailOrganizeAction.LABEL, EmailOrganizeAction.MOVE})
+
+
+def normal_sender(entry: str) -> str:
+    """The one form in which a kept sender is checked, stored, and compared."""
+    return entry.strip().lower().removeprefix("@")
+
+
+# Lowercase, and only what a sender can hold: a comma, a bracket, "mailto:" or a star would never match any email.
+EMAIL_SENDER_OR_DOMAIN = re.compile(
+    r"(?:[\w.!#$%&'+/=?^`|~-]+@)?(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?"
+)
+GMAIL_SYSTEM_LABELS = frozenset({"INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "IMPORTANT", "UNREAD"})
 GMAIL_IMMUTABLE_LABELS = frozenset({"SENT", "DRAFT"})
 GMAIL_ORGANIZE_FORBIDDEN_TARGETS = GMAIL_IMMUTABLE_LABELS | {"SPAM", "TRASH"}
+OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS = frozenset({"deleteditems", "junkemail", "drafts", "sentitems", "outbox"})
+OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS = OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS | {"deleted items", "junk email", "sent items"}
+OUTLOOK_ORGANIZE_FORBIDDEN_REASON = "Deleted Items, Junk Email, Drafts, Sent Items and Outbox cannot be move targets."
 ORGANIZE_MESSAGE_ID_REASON = (
     "Label, archive, move and mark-read steps cannot take a message ID: a typed ID or one from run data could change "
     "any email in the mailbox. To change the email that started the run, turn on Use the email that started this "
@@ -113,9 +129,23 @@ SKIP_KNOWN_SENDERS_REASON = (
     "Leave people you know alone works on a step that organizes email in a Gmail account connected on the Integrations "
     "page."
 )
+CHECKED_LABEL_REASON = (
+    "checked_label needs a prompt, a time bound (received_after or newer_than_days), and a step that organizes email in "
+    "a Gmail account connected on the Integrations page. It does not go with trigger_email, received_since_run_start, "
+    "skip_label, max_wait_seconds or download_attachments."
+)
+CHECKED_LABEL_NAME_REASON = (
+    "checked_label must be the literal name of a Gmail label that a person made, and not the label or folder that this "
+    "step uses already."
+)
 RECEIVED_AFTER_UNPARSEABLE_REASON = (
     "Received after is not a date and time. Use ISO 8601, such as 2026-12-07T09:00:00-08:00."
 )
+
+
+def is_gmail_system_label(label: str) -> bool:
+    normalized = label.upper()
+    return normalized in GMAIL_SYSTEM_LABELS or normalized.startswith("CATEGORY_")
 
 
 def sets_inbox_filter(values: Mapping[str, object]) -> bool:
@@ -200,6 +230,11 @@ class EmailMessage(BaseModel):
     # Provider error code when attachments were requested but could not all be listed.
     attachment_list_error: str | None = Field(default=None, exclude=True)
     is_read: bool = True
+    categories: list[str] = Field(default_factory=list, exclude=True)
+    parent_folder_id: str | None = Field(default=None, exclude=True)
     web_link: str | None = None
     # Opaque proof, issued with a connected-account listing, that an organize call targets a listed email.
     organize_grant: str | None = Field(default=None, exclude=True, repr=False)
+    # The same for a call that only adds the step's checked label. An email that must stay has this grant alone.
+    check_grant: str | None = Field(default=None, exclude=True, repr=False)
+    keep_rule: str | None = Field(default=None, exclude=True)

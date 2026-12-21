@@ -930,6 +930,106 @@ Signing in and people:
 - A connected account needs no parameter. When a tool the step calls reads a connected account, the step picks one of the run's connected accounts that it can use.
 - The agent_step block schema lists every field. A tool name the step does not support is rejected with the list of valid tool names.
 
+** WEB SEARCH BLOCK (web_search) **
+
+Purpose: Search Google or Exa over an API and return result links, titles and snippets, optionally processed with a prompt. It does not open a browser or read the result pages; pass a result link to goto_url, navigation or extraction to read it.
+
+Structure:
+block_type: web_search
+label: <unique_label>
+query: <search text>                  # Required: supports parameter references; add site:example.com to search within one site
+provider: auto                        # Optional: auto (default; Google, then Exa if Google fails before returning results), google or exa
+num_results: 10                       # Optional: 1-100, default 10; the provider may return fewer
+prompt: <text>                        # Optional: summarize, rank or extract from the results; the answer is stored in prompt_output
+json_schema: {}                       # Optional: shape of prompt_output; works with or without a prompt
+error_code_mapping: {}                # Optional: error code -> the condition it reports, checked against the outcome
+parameter_keys: []                    # Optional: workflow parameters used in query or prompt
+
+Use Cases:
+- Find the page that holds a fact before opening it with goto_url
+- Look up a company's site, address or phone number from its name
+- Rank or summarize search results with a prompt, without a browser
+
+Output: results (title, link, snippet, display_link, position), total_count, provider, query and prompt_output. Reference them as {{ <label>_output.results }}. A search with zero results still completes the block.
+
+** TERMINATE BLOCK (terminate) **
+
+Purpose: End the run as terminated with a reason you write. Put one on a conditional branch to stop a run before the part that spends steps.
+
+Structure:
+block_type: terminate
+label: <unique_label>
+reason: <text>                        # Required: why the run stops here; becomes the run's failure_reason; supports parameter references
+error_code: <CODE>                    # Optional: added to the run's errors so a retry rule, the run list filter or a webhook can tell this stop apart; at most 128 characters of ASCII letters, digits, underscores, periods, colons and hyphens; supports parameter references
+
+Use Cases:
+- Stop a run early when a pre-flight check fails
+- End a conditional branch that has no valid next step
+- Give a stop an error code that a retry rule can match
+
+Notes:
+- Neither field can reference a credential or a secret.
+- continue_on_failure does not apply: the run always ends at this block.
+
+** DATA EXPORT BLOCK (data_export) **
+
+Purpose: Write schema-defined records to a Parquet file. The file becomes one of the run's downloaded files.
+
+Structure:
+block_type: data_export
+label: <unique_label>
+data: <template>                      # Required: renders to a JSON array of objects, e.g. {{ extract_records_output.extracted_information }}
+data_schema: {}                       # Required: JSON Schema of the records, an array whose items.properties name the columns
+file_name: <name>                     # Optional: defaults to the label; .parquet is added; inside a loop each iteration's file name ends in its number
+parameter_keys: []                    # Optional: workflow parameters used in data
+
+Use Cases:
+- Hand a table of extracted records to a data pipeline as a file
+- Export one file per loop iteration
+
+Notes:
+- data must render to a JSON array; anything else fails the block.
+- The output holds file_name, row_count, columns, downloaded_files and downloaded_file_urls.
+
+** INTEGRATION ACTION BLOCK (integration_action) **
+
+Purpose: Run one action from the integration catalog, such as reading rows from a Google Sheet, as a connected account. Name the integration and the action; the connected account supplies the access.
+
+Structure:
+block_type: integration_action
+label: <unique_label>
+integration_id: <catalog id>          # Required: the catalog entry, e.g. google_sheets
+action_id: <action id>                # Required: the action within that entry, e.g. read_rows
+connection_id: <account id>           # The connected account the action runs as; supports parameter references
+inputs: {}                            # The action's inputs, keyed by the catalog action's input names; string values support parameter references
+parameter_keys: []                    # Optional: workflow parameters used in inputs
+
+Use Cases:
+- Read or write rows in a connected Google Sheet
+- Read an inbox or send a message through a connected mail account
+- Use a connected service without automating its web page
+
+Notes:
+- The catalog lists each action's inputs and outputs. An action that needs a connected account fails the block without one.
+- google_sheets_read and google_sheets_write cover the Google Sheets actions; prefer them when one fits.
+
+** POWER BI QUERY BLOCK (powerbi_query) **
+
+Purpose: Run one read-only DAX query against a Power BI dataset that a connected Power BI account can read. The output is a list of row objects. A workflow cannot save this block until the Power BI integration is live.
+
+Structure:
+block_type: powerbi_query
+label: <unique_label>
+connection_id: <account id>           # Required: a literal connected account ID, not a template
+dataset_id: <dataset id>              # Required: literal text, or one parameter reference such as {{ dataset_id }}
+query: <DAX>                          # Required: one read-only DAX query as literal text, e.g. EVALUATE 'Sales'
+max_rows: 1000                        # Optional: 1-100000, default 1000; a result with more rows fails the query instead of returning part of it
+parameter_keys: []                    # Optional: list the parameter that dataset_id references
+
+Use Cases:
+- Pull a report table from a Power BI dataset into a workflow
+- Check a metric in a dataset before a later block acts on it
+
 ** PARAMETER TEMPLATING **
 
 All string fields in blocks support Jinja2 templating to reference parameters and block outputs.
@@ -1030,12 +1130,13 @@ data_schema:
 ** ERROR HANDLING AND RETRIES **
 
 Error Code Mapping:
-Map internal errors to custom error codes for easier handling:
+Map each custom error code to the condition it reports:
 
 error_code_mapping:
-  "ElementNotFound": "ELEMENT_MISSING"
-  "TimeoutError": "PAGE_TIMEOUT"
-  "NavigationFailed": "NAV_ERROR"
+  "no_results": "The search returned no matching records"
+  "license_expired": "The license status shows Expired"
+
+In a code block, `raise ErrorCode("no_results", "<reason>")` with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason. An unlisted code or any other exception ends it failed.
 
 Retry Configuration:
 max_retries: 3  # Block will retry up to 3 times on failure

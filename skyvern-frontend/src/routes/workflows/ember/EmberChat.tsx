@@ -58,8 +58,12 @@ import {
   adoptDebugSession,
   adoptHandedOffBrowser,
 } from "@/routes/workflows/hooks/useDebugSessionQuery";
+import { moveDebugBrowser } from "@/routes/workflows/studio/useSwitchDebugBrowser";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import {
   ActionsApiResponse,
+  type DebugSessionApiResponse,
   ActionTypes,
   type CredentialApiResponse,
   getReadableActionType,
@@ -175,6 +179,7 @@ import {
   EMBER_API_PREFIX,
   emberChatIdOf,
   emberChatMessageIdOf,
+  type EmberRunningBrowserSelection,
 } from "./emberTypes";
 import { EMBER_EVENTS } from "./emberEvents";
 import { EmberHistory } from "./EmberHistory";
@@ -284,12 +289,20 @@ import {
   proposalUsesConnectedGmail,
 } from "./cards/ReviewGateCard";
 import { TURN_ROW_INSET } from "./cards/cardLayout";
+import {
+  codeBlockSources,
+  useCodeBlockWarnings,
+} from "../editor/nodes/CodeBlockNode/useCodeBlockWarnings";
 import { CardFooter, CardHeader, EmberCard } from "./cards/cardChrome";
 import { type AttentionTrayPresentation } from "./cards/AttentionTray";
 import { TestRunOutputCard } from "./cards/TestRunOutputCard";
 import { ConnectionCard } from "./cards/ConnectionCard";
 import { TriggerCreatedCard } from "./cards/TriggerCreatedCard";
-import { type EmberSkillPicker, usePageSlots } from "@/store/PageSlots";
+import {
+  type EmberSkillPicker,
+  noAuthoringMachine,
+  usePageSlots,
+} from "@/store/PageSlots";
 import {
   CredentialAskMarker,
   CredentialCard,
@@ -374,6 +387,11 @@ import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useEmberCreatedTriggersStore } from "@/store/EmberCreatedTriggersStore";
 import { safeHttpUrl } from "@/util/httpUrl";
 import { useDemonstrationRecorder } from "./useDemonstrationRecorder";
+import {
+  DemonstrationModeDialog,
+  type DemonstrationMode,
+} from "./DemonstrationModeDialog";
+import { canRecordMac } from "./macRecording";
 import {
   DemonstrationFileMarker,
   DemonstrationFileTray,
@@ -1828,6 +1846,19 @@ function DemonstrationOfferCard({
   );
 }
 
+function applyRunningBrowserSelection(
+  selection: EmberRunningBrowserSelection | null | undefined,
+) {
+  if (!selection) return;
+  useStudioBrowserStore
+    .getState()
+    .setEmberRunningBrowserSessionId(
+      selection.state === "selected"
+        ? (selection.browser_session_id ?? null)
+        : null,
+    );
+}
+
 export function EmberChat({
   organizationId,
   captureProductEvent,
@@ -1867,7 +1898,12 @@ export function EmberChat({
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
     emberSkillSavedCard: SkillSavedCard,
     useEmberSkillPicker: useSkillPicker = noSkillPicker,
+    useAuthoringMachine = noAuthoringMachine,
   } = usePageSlots();
+  const authoringMachine = useAuthoringMachine(workflowPermanentId);
+  const preferredMachineId = authoringMachine?.id ?? null;
+  const thisMacId = authoringMachine?.thisMac ? authoringMachine.id : null;
+  const desktopMachinesEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {
@@ -1947,6 +1983,13 @@ export function EmberChat({
   const proposalUsesGmail = useMemo(
     () => proposalUsesConnectedGmail(proposedWorkflow),
     [proposedWorkflow],
+  );
+  const proposalCodeWarnings = useCodeBlockWarnings(
+    useMemo(
+      () =>
+        codeBlockSources(proposedWorkflow?.workflow_definition?.blocks ?? []),
+      [proposedWorkflow],
+    ),
   );
   const [pendingProposalMetadata, setPendingProposalMetadataState] =
     useState<EmberProposalMetadata | null>(null);
@@ -3094,6 +3137,7 @@ export function EmberChat({
       location.state,
     ],
   );
+  useEffect(() => () => applyRunningBrowserSelection({ state: "cleared" }), []);
   const focusEmberBrowser = useCallback(
     (browserSessionId: string | null | undefined) => {
       if (!docked) return;
@@ -3951,6 +3995,7 @@ export function EmberChat({
     resetRecoveryPresentation();
     setMessages([]);
     discardQueuedPrompt();
+    applyRunningBrowserSelection({ state: "cleared" });
     setEmberChatId(null);
     emberChatIdRef.current = null;
     setProposedWorkflow(null);
@@ -4003,6 +4048,12 @@ export function EmberChat({
       setRecoveredPauseFrames(data.pending_credential_requests ?? []);
       setQuestionInteractions(data.question_interactions ?? []);
       setQuestionCancelToken(data.pending_question_cancel_token ?? null);
+      applyRunningBrowserSelection(
+        [...data.chat_history]
+          .reverse()
+          .find((message) => message.turn_outcome?.running_browser)
+          ?.turn_outcome?.running_browser ?? { state: "cleared" },
+      );
       const historyMessages: ChatMessage[] = data.chat_history.map(
         (message, index) => ({
           id: `${index}-${Date.now()}`,
@@ -9939,6 +9990,7 @@ export function EmberChat({
             mode: "build",
             doc_editor_enabled: docEditorEnabled,
             editor_settings_digest: editorSettingsDigest,
+            preferred_desktop_machine_id: preferredMachineId,
             cancel_token: cancelToken,
             idempotency_key: options.idempotencyKey ?? null,
             target_block_label: targetBlockLabel,
@@ -10025,6 +10077,7 @@ export function EmberChat({
                 return false;
               case "tool_result":
                 applyStoredNarrativeEvent(payload);
+                applyRunningBrowserSelection(payload.running_browser);
                 if (payload.debug_session_id) {
                   adoptDebugSession(queryClient, workflowPermanentId);
                 }
@@ -10411,6 +10464,7 @@ export function EmberChat({
       onRecordTask,
       authoringUnavailableReason,
       docEditorEnabled,
+      preferredMachineId,
       reserveEmberTurn,
       isEmberTurnCurrent,
       isEmberOwnerCurrent,
@@ -10557,6 +10611,159 @@ export function EmberChat({
     ],
   );
   latestStartDemonstration.current = handleStartDemonstration;
+  // In the desktop app a demonstration first asks Browser (Skyvern Chrome on this Mac) or Computer (any app).
+  const [movingDemonstrationBrowser, setMovingDemonstrationBrowser] =
+    useState(false);
+  const [demonstrationModeChoice, setDemonstrationModeChoice] = useState<{
+    options: StartDemonstrationOptions;
+    failed: boolean;
+  } | null>(null);
+  // A start waiting for the editor's browser to move; it fires once that browser is the live one.
+  const [startOnBrowser, setStartOnBrowser] = useState<{
+    options: StartDemonstrationOptions;
+    browserSessionId: string;
+  } | null>(null);
+  const recordMacOnStartRef = useRef(false);
+  const requestStartDemonstration = useCallback(
+    (options: StartDemonstrationOptions = {}) => {
+      recordMacOnStartRef.current = false;
+      if (!desktopMachinesEnabled || !canRecordMac()) {
+        handleStartDemonstration(options);
+        return;
+      }
+      setDemonstrationModeChoice({ options, failed: false });
+    },
+    [desktopMachinesEnabled, handleStartDemonstration],
+  );
+  const chooseDemonstrationMode = (mode: DemonstrationMode | "cloud") => {
+    if (
+      !demonstrationModeChoice ||
+      movingDemonstrationBrowser ||
+      startOnBrowser
+    )
+      return;
+    const { options } = demonstrationModeChoice;
+    const debugMachineId =
+      queryClient.getQueryData<DebugSessionApiResponse>([
+        "debugSession",
+        workflowPermanentId,
+      ])?.desktop_machine_id ?? null;
+    const moveTo =
+      mode === "cloud"
+        ? null
+        : mode === "browser" &&
+            thisMacId &&
+            !options.keepBrowser &&
+            debugMachineId !== thisMacId
+          ? thisMacId
+          : undefined;
+    if (moveTo === undefined) {
+      recordMacOnStartRef.current = mode === "computer";
+      setDemonstrationModeChoice(null);
+      handleStartDemonstration(options);
+      return;
+    }
+    if (!workflowPermanentId) return;
+    const debugSessionKey = ["debugSession", workflowPermanentId];
+    setMovingDemonstrationBrowser(true);
+    (async () => {
+      if (moveTo === null) {
+        await queryClient.refetchQueries({
+          queryKey: debugSessionKey,
+          exact: true,
+        });
+        const current =
+          queryClient.getQueryData<DebugSessionApiResponse>(debugSessionKey);
+        // A refused move leaves the cloud browser open: start on it instead of replacing it.
+        if (
+          current &&
+          !current.desktop_machine_id &&
+          current.browser_session_id === liveBrowserSessionId
+        ) {
+          return current;
+        }
+      }
+      return moveDebugBrowser(
+        credentialGetter,
+        queryClient,
+        workflowPermanentId,
+        moveTo,
+      );
+    })()
+      .then((session) => {
+        setStartOnBrowser({
+          options,
+          browserSessionId: session.browser_session_id,
+        });
+      })
+      .catch(() => setDemonstrationModeChoice({ options, failed: true }))
+      .finally(() => setMovingDemonstrationBrowser(false));
+  };
+  const cancelDemonstrationMode = () => {
+    if (movingDemonstrationBrowser) return;
+    setStartOnBrowser(null);
+    setDemonstrationModeChoice(null);
+    noteDemonstrationStartFailed();
+  };
+  useEffect(() => {
+    if (
+      !startOnBrowser ||
+      liveBrowserSessionId !== startOnBrowser.browserSessionId
+    )
+      return;
+    setStartOnBrowser(null);
+    setDemonstrationModeChoice(null);
+    latestStartDemonstration.current(startOnBrowser.options);
+  }, [liveBrowserSessionId, startOnBrowser]);
+  useEffect(() => {
+    if (!startOnBrowser || !workflowPermanentId) return;
+    const debugSessionKey = ["debugSession", workflowPermanentId];
+    const dropIfSuperseded = () => {
+      const current =
+        queryClient.getQueryData<DebugSessionApiResponse>(debugSessionKey);
+      if (
+        current &&
+        current.browser_session_id !== startOnBrowser.browserSessionId
+      ) {
+        setStartOnBrowser(null);
+        setDemonstrationModeChoice(null);
+        noteDemonstrationStartFailed();
+      }
+    };
+    dropIfSuperseded();
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.query.queryHash === hashKey(debugSessionKey)) {
+        dropIfSuperseded();
+      }
+    });
+  }, [startOnBrowser, workflowPermanentId]);
+  useEffect(() => {
+    if (!startOnBrowser || !browserStartFailure) return;
+    setStartOnBrowser(null);
+    setDemonstrationModeChoice({
+      options: startOnBrowser.options,
+      failed: true,
+    });
+  }, [browserStartFailure, startOnBrowser]);
+  const {
+    phase: demonstrationPhase,
+    macAvailable: demonstrationMacAvailable,
+    setRecordMac: setDemonstrationRecordsMac,
+  } = demonstrationRecorder;
+  useEffect(() => {
+    if (
+      recordMacOnStartRef.current &&
+      demonstrationPhase === "recording" &&
+      demonstrationMacAvailable
+    ) {
+      recordMacOnStartRef.current = false;
+      setDemonstrationRecordsMac(true);
+    }
+  }, [
+    demonstrationMacAvailable,
+    demonstrationPhase,
+    setDemonstrationRecordsMac,
+  ]);
   const setStartDemonstration = useRecordingLauncherStore(
     (state) => state.setStartDemonstration,
   );
@@ -10570,13 +10777,15 @@ export function EmberChat({
         !queuedPrompt &&
         !isDemonstrating &&
         !demonstrationUnavailable &&
-        !runOwnsBrowser
-        ? handleStartDemonstration
+        !runOwnsBrowser &&
+        !startOnBrowser
+        ? requestStartDemonstration
         : null,
     );
     return () => setStartDemonstration(null);
   }, [
-    handleStartDemonstration,
+    requestStartDemonstration,
+    startOnBrowser,
     hasPendingQuestion,
     isLoading,
     isLoadingHistory,
@@ -12733,6 +12942,7 @@ export function EmberChat({
                           <ReviewGateCard
                             docEditorEnabled={docEditorEnabled}
                             usesConnectedGmail={proposalUsesGmail}
+                            codeWarnings={proposalCodeWarnings}
                             turn={message.narrative}
                             pending={index === gateIndex && gateHasSubject}
                             verdict={
@@ -12859,6 +13069,7 @@ export function EmberChat({
                             <ReviewGateCard
                               docEditorEnabled={docEditorEnabled}
                               usesConnectedGmail={proposalUsesGmail}
+                              codeWarnings={proposalCodeWarnings}
                               pending={isGateOwnerOrLast}
                               verdict={
                                 isGateOwnerOrLast
@@ -12968,6 +13179,7 @@ export function EmberChat({
                 <ReviewGateCard
                   docEditorEnabled={docEditorEnabled}
                   usesConnectedGmail={proposalUsesGmail}
+                  codeWarnings={proposalCodeWarnings}
                   pending={!detachedReceiptShown}
                   verdict={
                     detachedReceiptShown
@@ -13539,7 +13751,9 @@ export function EmberChat({
                 )}
                 <span>
                   {demonstrationRecorder.phase === "recording"
-                    ? "Demonstrating"
+                    ? demonstrationRecorder.recordsMac
+                      ? "Recording Mac"
+                      : "Demonstrating"
                     : demonstrationRecorder.browserRestarted
                       ? "Demonstration interrupted"
                       : "Demonstration paused"}
@@ -13551,6 +13765,23 @@ export function EmberChat({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-3">
+                {demonstrationRecorder.phase === "recording" &&
+                demonstrationRecorder.macAvailable ? (
+                  <button
+                    type="button"
+                    disabled={demonstrationRecorder.busy}
+                    onClick={() =>
+                      demonstrationRecorder.setRecordMac(
+                        !demonstrationRecorder.macWanted,
+                      )
+                    }
+                    className="font-medium text-muted-foreground transition hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {demonstrationRecorder.macWanted
+                      ? "Stop Mac"
+                      : "Record this Mac"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   disabled={demonstrationRecorder.busy}
@@ -14037,8 +14268,36 @@ export function EmberChat({
     </div>
   );
 
+  // Outside the chat, which a docked chat may not render.
+  const modeDialog = (
+    <DemonstrationModeDialog
+      open={demonstrationModeChoice !== null}
+      browserOnThisMac={
+        thisMacId !== null &&
+        (!demonstrationModeChoice?.options.keepBrowser ||
+          queryClient.getQueryData<DebugSessionApiResponse>([
+            "debugSession",
+            workflowPermanentId,
+          ])?.desktop_machine_id === thisMacId)
+      }
+      browserFailed={demonstrationModeChoice?.failed ?? false}
+      busy={movingDemonstrationBrowser || startOnBrowser !== null}
+      onChoose={chooseDemonstrationMode}
+      onCancel={cancelDemonstrationMode}
+    />
+  );
   if (docked) {
-    return portalTarget ? createPortal(content, portalTarget) : null;
+    return (
+      <>
+        {portalTarget ? createPortal(content, portalTarget) : null}
+        {modeDialog}
+      </>
+    );
   }
-  return content;
+  return (
+    <>
+      {content}
+      {modeDialog}
+    </>
+  );
 }

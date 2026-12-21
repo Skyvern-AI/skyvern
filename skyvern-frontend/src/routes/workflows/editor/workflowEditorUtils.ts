@@ -1170,6 +1170,11 @@ function convertToNode(
           dataSchema: JSON.stringify(block.data_schema, null, 2),
           maxTurns: block.max_turns,
           tools: block.tools ?? [],
+          errorCodeMapping: JSON.stringify(
+            block.error_code_mapping ?? null,
+            null,
+            2,
+          ),
           approvedDestinations: approvedDestinationsToText(
             block.approved_destinations,
           ),
@@ -1616,6 +1621,8 @@ function convertToNode(
           receivedAfter: block.received_after ?? "",
           maxWaitSeconds: block.max_wait_seconds ?? null,
           skipKnownSenders: block.skip_known_senders ?? false,
+          skipSenders: block.skip_senders ?? [],
+          checkedLabel: block.checked_label ?? null,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -4058,6 +4065,9 @@ function getWorkflowBlock(
         data_schema: JSONSafeOrString(node.data.dataSchema),
         max_turns: node.data.maxTurns,
         tools: node.data.tools,
+        error_code_mapping: JSONParseSafe(
+          node.data.errorCodeMapping ?? "null",
+        ) as Record<string, string> | null,
         ...(approvedDestinations && {
           approved_destinations: approvedDestinations,
         }),
@@ -4419,7 +4429,9 @@ function getWorkflowBlock(
     }
     case "emailInbox": {
       const keepOrganize =
-        node.data.organizeAction == null || node.data.emailClient === "gmail";
+        node.data.organizeAction == null ||
+        node.data.emailClient === "gmail" ||
+        node.data.credentialSource !== "nango";
       return {
         ...base,
         block_type: "email_inbox",
@@ -4471,6 +4483,13 @@ function getWorkflowBlock(
           node.data.credentialSource !== "nango" && {
             skip_known_senders: true,
           }),
+        // The editor shows neither field, so an edit that rules one out is refused on save instead of dropping it.
+        ...(node.data.skipSenders.length > 0 && {
+          skip_senders: node.data.skipSenders,
+        }),
+        ...(node.data.checkedLabel && {
+          checked_label: node.data.checkedLabel,
+        }),
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -5925,6 +5944,7 @@ function convertBlocksToBlockYAML(
           max_turns: block.max_turns,
           model: blockModelOverride(block.model),
           tools: block.tools ?? null,
+          error_code_mapping: block.error_code_mapping ?? null,
           ...(block.approved_destinations && {
             approved_destinations: block.approved_destinations,
           }),
@@ -6313,6 +6333,10 @@ function convertBlocksToBlockYAML(
             max_wait_seconds: block.max_wait_seconds,
           }),
           ...(block.skip_known_senders && { skip_known_senders: true }),
+          ...(block.skip_senders?.length && {
+            skip_senders: block.skip_senders,
+          }),
+          ...(block.checked_label && { checked_label: block.checked_label }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;
@@ -6910,6 +6934,12 @@ function getWorkflowErrors(
     if (node.data.prompt.trim().length === 0) {
       errors.push(`${node.data.label}: Prompt is required.`);
     }
+    errors.push(
+      ...validateErrorCodeMapping(
+        node.data.label,
+        node.data.errorCodeMapping ?? "null",
+      ),
+    );
     if (node.data.tools.length === 0) {
       errors.push(`${node.data.label}: Choose at least one tool.`);
     }
