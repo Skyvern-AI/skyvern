@@ -1,6 +1,6 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock
 
 from skyvern.config import settings
 from skyvern.forge import set_force_app_instance
@@ -257,6 +257,10 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.DATABASE.tasks.update_task = AsyncMock()
     fake_app_module.DATABASE.observer.update_task_v2 = AsyncMock()
     fake_app_module.DATABASE.organizations.get_organization = AsyncMock()
+    # An auto-mocked row is truthy, so every webhook delivery would read it as saved headers.
+    fake_app_module.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(
+        side_effect=lambda organization_id, token_type: None if token_type == "webhook_headers" else DEFAULT
+    )
     fake_app_module.DATABASE.workflows.get_workflow = AsyncMock()
     fake_app_module.DATABASE.observer.create_workflow_run_block = AsyncMock()
     fake_app_module.DATABASE.workflow_runs.update_workflow_run = AsyncMock()

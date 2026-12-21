@@ -13,6 +13,7 @@ import socket
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -206,9 +207,12 @@ async def test_replay_target_url_blocks_hostname_resolving_to_private_ip(resolve
 @pytest.fixture
 def capture_connect_target(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     """Intercept the request where httpx would open the socket, recording the connect target."""
+    requests: list[httpx.Request] = []
     captured: dict[str, object] = {}
 
     async def _capture(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        captured["requests"] = requests
         captured["connect_host"] = request.url.host
         captured["sni_hostname"] = request.extensions.get("sni_hostname")
         captured["host_header"] = request.headers.get("host")
@@ -318,12 +322,21 @@ async def _post_totp(url: str) -> object:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [True, False])
 async def test_run_webhook_delivery_connects_to_validated_ip_after_dns_rebind(
+    listed: bool,
     rebinding_dns: None,
     oss_outbound_seams: None,
     capture_connect_target: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    origin = "https://rebinding.example.test" if listed else "https://other.example.test"
+    token = json.dumps({"origins": [origin], "headers": {"X-Hook": "test-value"}})
+    monkeypatch.setattr(
+        webhook_delivery.app.DATABASE.organizations,
+        "get_valid_org_auth_token",
+        AsyncMock(return_value=SimpleNamespace(token=token)),
+    )
     limit = 8
     stream = _OverflowThenPoison(limit)
     capture_connect_target["response"] = httpx.Response(200, stream=stream)
@@ -332,7 +345,10 @@ async def test_run_webhook_delivery_connects_to_validated_ip_after_dns_rebind(
     response = await _deliver_run_webhook(REBINDING_HOST_URL)
 
     assert response.status_code == 200
-    assert response.content == b"a" * limit
+    assert response.content == (webhook_delivery.HIDDEN_RECEIVER_BODY.encode() if listed else b"a" * limit)
+    requests = capture_connect_target["requests"]
+    assert isinstance(requests, list)
+    assert requests[0].headers.get("X-Hook") == ("test-value" if listed else None)
     assert stream.closed
     assert capture_connect_target["connect_host"] == PUBLIC_IP
     assert capture_connect_target["sni_hostname"] == "rebinding.example.test"
