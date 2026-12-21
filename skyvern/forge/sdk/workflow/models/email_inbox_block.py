@@ -982,12 +982,22 @@ class EmailInboxBlock(Block):
 
         semaphore = asyncio.Semaphore(_CONCURRENT_MATCHES)
         decisions: list[dict[str, str | bool | None]] = []
+        llm_key = await app.AGENT_FUNCTION.get_email_judge_llm_key(
+            organization_id=effective_org_id,
+            workflow_permanent_id=workflow_run_context.workflow_permanent_id,
+            credential_id=self.credential_id,
+            checked_label=self.checked_label,
+        )
 
         async def judge(candidate: email.EmailMessage) -> email.EmailMatchResult | None:
             async with semaphore:
                 try:
                     return await email.judge_email(
-                        criteria=criteria, email=candidate, organization_id=effective_org_id, with_reason=True
+                        criteria=criteria,
+                        email=candidate,
+                        organization_id=effective_org_id,
+                        with_reason=True,
+                        llm_key=llm_key,
                     )
                 except (BaseLLMError, SkyvernContextWindowExceededError):
                     return None

@@ -1221,6 +1221,11 @@ class AgentFunction:
     async def google_gmail_organize_available(self) -> bool:
         return False
 
+    async def get_email_judge_llm_key(
+        self, *, organization_id: str, workflow_permanent_id: str, credential_id: str | None, checked_label: str | None
+    ) -> str | None:
+        return None
+
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
         return False
 
