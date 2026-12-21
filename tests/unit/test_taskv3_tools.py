@@ -50986,9 +50986,14 @@ async def test_an_action_on_a_working_tab_reopened_after_loss_reports_what_it_sh
                 pages.append(reopened)
             return pages[-1]
 
-        tools = build_browser_tools(provider)
+        unseen = UnseenPageText()
+        tools = build_browser_tools(provider, unseen_text=unseen)
         await _tool(tools, "observe").handler({})
         await page.close()
+        # A finish's read of unseen text resolves no page once every tab is gone: that would load the address again.
+        assert unseen.unreported is not None
+        assert await unseen.unreported() == ""
+        assert pages == [page]
         result = await _tool(tools, "click").handler({"selector": "#go"})
         assert result.status == "ok", result.content
         assert _delta_lines(result) == ["Row loaded"], result.content

@@ -477,6 +477,18 @@ async def test_original_recipient_and_confirmation_diversion(
     assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
     forged_rows = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
     assert any("112233" in row.content for row in forged_rows)
+    group_mail = email_forwarding.parse_raw_email(
+        b"To: accounts@group.example\r\n"
+        b"From: alerts@service.example\r\n"
+        b'X-BeenThere: accounts@group.example; h="ATskLdft/86B39uRjipG9NYjf2E9Vr3CUU=="\r\n'
+        b"Subject: Security code\r\n"
+        b"Message-ID: <group@service.example>\r\n\r\n"
+        b"Use security code 223344 to finish signing in.\r\n"
+    )
+    group_mail.recipients = [address.email_address]
+    assert await email_forwarding.ingest_inbound_email(config, group_mail) == "otp"
+    group_rows = await agent_db.otp.get_raw_otp_codes("o_test", "accounts@group.example")
+    assert len(group_rows) == 1 and "223344" in group_rows[0].content
     relayed = await agent_db.email_forwarding.create_address(
         "o_test",
         config.email_config_id,
@@ -535,26 +547,27 @@ async def test_original_recipient_and_confirmation_diversion(
         ]
     )
 
-    llm_prompts: list[object] = []
+    llm_prompts: list[str] = []
 
     async def fake_llm(**kwargs: object) -> dict[str, object]:
-        llm_prompts.append(kwargs.get("prompt_name"))
+        llm_prompts.append(kwargs["prompt"])
         answer = next(llm_answers)
         if isinstance(answer, Exception):
             raise answer
         return answer
 
     monkeypatch.setattr(email_forwarding, "get_org_aware_secondary_llm_api_handler", lambda default: fake_llm)
-    for message_id, code in (
-        (b"extracted", b"121212"),
-        (b"extracted-bad", b"343434"),
-        (b"extracted-registered", b"565656"),
-        (b"extracted-raises", b"787878"),
+    for message_id, code, reply_to in (
+        (b"extracted", b"121212", b"Shop <noreply@shop.example>"),
+        (b"extracted-bad", b"343434", b"Group@relay.example"),
+        (b"extracted-registered", b"565656", b""),
+        (b"extracted-raises", b"787878", b""),
     ):
         extracted_mail = email_forwarding.parse_raw_email(
             b"To: extract@inbound.example\r\n"
             b"From: group@relay.example\r\n"
             b"X-Original-Sender: noreply@mail.site.example\r\n"
+            b"Reply-To: " + reply_to + b"\r\n"
             b"Subject: Security code\r\n"
             b"Message-ID: <" + message_id + b"@relay.example>\r\n\r\n"
             b"Use security code " + code + b" to finish signing in.\r\n"
@@ -563,6 +576,8 @@ async def test_original_recipient_and_confirmation_diversion(
         assert await email_forwarding.ingest_inbound_email(config, extracted_mail) == "otp"
     assert await email_forwarding.ingest_inbound_email(config, extracted_mail) == "deduped"
     assert len(llm_prompts) == 4
+    assert "noreply@shop.example" in llm_prompts[0] and "noreply@mail.site.example" not in llm_prompts[0]
+    assert all("noreply@mail.site.example" in prompt for prompt in llm_prompts[1:])
     site_rows = await agent_db.otp.get_raw_otp_codes("o_test", "site")
     assert len(site_rows) == 1 and "121212" in site_rows[0].content
     fallback_rows = await agent_db.otp.get_raw_otp_codes("o_test", extracted.email_address)
