@@ -8,7 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
-from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
+from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory, get_org_aware_secondary_llm_api_handler
+from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
+from skyvern.forge.sdk.core import skyvern_context
 from skyvern.services.email import gmail, outlook
 from skyvern.services.email.types import EmailMessage
 
@@ -114,7 +116,7 @@ async def download_attachment(
 
 
 async def judge_email(
-    *, criteria: str, email: EmailMessage, organization_id: str, with_reason: bool = False
+    *, criteria: str, email: EmailMessage, organization_id: str, with_reason: bool = False, llm_key: str | None = None
 ) -> EmailMatchResult | None:
     body = email.body_text or email.body_html or ""
     prompt = prompt_engine.load_prompt(
@@ -126,7 +128,11 @@ async def judge_email(
         snippet=email.snippet,
         body=body[:MATCH_BODY_LIMIT],
     )
-    resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+    handler = get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
+    context = skyvern_context.current()
+    if llm_key and not (context and context.org_default_secondary_llm_key) and LLMConfigRegistry.is_registered(llm_key):
+        handler = LLMAPIHandlerFactory.get_override_llm_api_handler(llm_key, default=handler)
+    resp = await handler(
         prompt=prompt,
         prompt_name="match-email",
         organization_id=organization_id,
