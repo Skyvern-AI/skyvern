@@ -21584,6 +21584,8 @@ class WorkflowService:
         expected_version: int | None = None,
         *,
         return_write_result: Literal[True],
+        preserved_credential_references: set[tuple[str, str, str]] | None = None,
+        check_preserved_credential_use: bool = True,
     ) -> tuple[Workflow, tuple[str, ...]]: ...
 
     @overload
@@ -21603,6 +21605,8 @@ class WorkflowService:
         expected_version: int | None = None,
         *,
         return_write_result: Literal[False] = False,
+        preserved_credential_references: set[tuple[str, str, str]] | None = None,
+        check_preserved_credential_use: bool = True,
     ) -> Workflow: ...
 
     async def create_workflow_from_request(
@@ -21621,6 +21625,8 @@ class WorkflowService:
         expected_version: int | None = None,
         *,
         return_write_result: bool = False,
+        preserved_credential_references: set[tuple[str, str, str]] | None = None,
+        check_preserved_credential_use: bool = True,
     ) -> Workflow | tuple[Workflow, tuple[str, ...]]:
         organization_id = organization.organization_id
         await self._validate_aws_secret_parameters(request.workflow_definition.parameters, organization_id)
@@ -21692,9 +21698,12 @@ class WorkflowService:
                     previous_browser_profile_id=existing_latest_workflow.browser_profile_id,
                 )
 
-        preserved_credential_references = await self._preserve_redacted_credential_references(
-            request.workflow_definition, existing_latest_workflow
-        )
+        if preserved_credential_references is None:
+            # Ids hidden from the person saving are put back. A caller that passes its kept references has no such
+            # reader, and an id it left out is one it removed.
+            preserved_credential_references = await self._preserve_redacted_credential_references(
+                request.workflow_definition, existing_latest_workflow
+            )
         if existing_latest_workflow is not None:
             # A REST update compares its submitted definition with the stored version, so a matching label and
             # block type identifies an unchanged step for legacy clients that omit inert fields. Explicit null or
@@ -21801,6 +21810,7 @@ class WorkflowService:
                     prior_definition=(
                         existing_latest_workflow.workflow_definition if existing_latest_workflow else None
                     ),
+                    check_preserved_credential_use=check_preserved_credential_use,
                 )
 
             self._schedule_workflow_saved_hook_best_effort(
