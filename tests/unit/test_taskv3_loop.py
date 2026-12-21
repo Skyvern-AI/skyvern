@@ -51,7 +51,6 @@ from skyvern.forge.taskv3.answer_basis_audit import ANSWER_BASIS_MAX_HOLDS, Reco
 from skyvern.forge.taskv3.auth_tools import _MAX_GIVEUP_DEFERRALS, VerificationFailure, VerificationState
 from skyvern.forge.taskv3.engine import MAX_TOKENS_CEILING, MAX_TOKENS_PER_ACTION_STEP, taskv3_runaway_backstops
 from skyvern.forge.taskv3.goal_check import GoalVerdict, NonCompletedStatus, ToolTrail, UnlistedReask, run_goal_check
-from skyvern.forge.taskv3.handoff_redaction import ELIDED_URL_PATH, caller_known_published_urls
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission, SubmissionOutcome
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
@@ -76,8 +75,6 @@ from skyvern.forge.taskv3.loop import (
     FAILURE_EVIDENCE_MIN_TURNS,
     FINAL_TURN_GRANTED_EVENT,
     FINAL_TURN_RELEASED_EVENT,
-    NAV_DEAD_END_GUARD,
-    NAVIGATION_DEAD_END_STATUSES,
     NO_TOOL_CALL_NUDGE,
     PAGE_REFRESH_EXHAUSTED_GUARD,
     PAGE_STATE_STALL_GUARD,
@@ -104,7 +101,6 @@ from skyvern.forge.taskv3.loop import (
     TOOL_CALL_STARTED_EVENT,
     TOOL_CALL_TIMED_OUT_EVENT,
     UNCHARGED_REFUSAL_GRACE,
-    VERDICT_URL_MAX_CHARS,
     VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
     ActivityRecency,
     DownloadFailureFacts,
@@ -834,15 +830,9 @@ async def test_terminal_finish_with_failed_status() -> None:
     assert outcome.reason == "blocked by captcha"
 
 
-def _navigate_tool(dead_end_status: int | None = None, *, landed_url: str | None = None) -> ToolSpec:
+def _navigate_tool() -> ToolSpec:
     async def handler(args: dict[str, Any]) -> ToolResult:
-        data: dict[str, Any] = {"page_state_changed": True}
-        if dead_end_status is not None:
-            data["navigation_dead_end"] = dead_end_status
-            # The real tool reports the URL it LANDED on next to the status, which after a redirect is
-            # not the one it was asked for; the loop names that page in its verdict.
-            data["navigation_dead_end_url"] = landed_url or args.get("url")
-        return ToolResult.ok("navigated", data=data)
+        return ToolResult.ok("navigated", data={"page_state_changed": True})
 
     return ToolSpec(
         name="navigate",
@@ -856,12 +846,11 @@ def _navigate_tool(dead_end_status: int | None = None, *, landed_url: str | None
 @pytest.mark.parametrize(
     "next_action", [None, "stale_ref", "stale_selector", "dispatched", "verification_rejected", "same_url_reload"]
 )
-async def test_navigate_without_dead_end_does_not_terminate(
+async def test_an_ordinary_navigate_leaves_the_verdict_to_the_model(
     next_action: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Anti-over-route: an ordinary navigation (no dead-end signal) must NOT be reclassified — the run
-    # proceeds and finishes on the model's own verdict.
-    tools = [_navigate_tool(dead_end_status=None), make_finish_tool()]
+    # An ordinary navigation is not reclassified: the run proceeds and finishes on the model's own verdict.
+    tools = [_navigate_tool(), make_finish_tool()]
     script = [
         [("navigate", {"url": "https://jobs.example.test/acme/123"})],
         [("finish", {"status": "completed", "reason": "applied"})],
@@ -908,24 +897,21 @@ async def test_navigate_without_dead_end_does_not_terminate(
     assert outcome.target_site_failure_status == (503 if next_action in ("stale_ref", "stale_selector") else None)
 
 
-_DEAD = "https://jobs.example.test/acme/closed"
-_DEAD_TOO = "https://jobs.example.test/acme/gone"
-_DEAD_THREE = "https://jobs.example.test/acme/removed"
+_START = "https://jobs.example.test/acme/closed?ref=abc123"
 _LIVE = "https://jobs.example.test/acme/open"
 
 
-def _url_navigate_tool(dead: frozenset[str] = frozenset({_DEAD, _DEAD_TOO, _DEAD_THREE})) -> ToolSpec:
-    # Like the real tool: ok either way, the dead end in its data, and the move inside its action outcome.
+def _status_navigate_tool(statuses: dict[str, int]) -> ToolSpec:
+    """Like the real tool: ok whatever the status, which it reports as a fact in its result text."""
+
     async def handler(args: dict[str, Any]) -> ToolResult:
         url = args["url"]
-        data: dict[str, Any] = {"page_state_changed": True, ACTION_OUTCOME_DATA_KEY: {"page_transitioned": True}}
-        if url in dead:
-            status = 410 if url == _DEAD_TOO else 404
-            return ToolResult.ok(
-                f"navigated to {url} (HTTP {status})",
-                data={**data, "navigation_dead_end": status, "navigation_dead_end_url": url},
-            )
-        return ToolResult.ok(f"navigated to {url}", data=data)
+        status = statuses.get(url, 200)
+        outcome = {"url": url, "http_status": status, "page_transitioned": True}
+        return ToolResult.ok(
+            f"navigated to {url} (HTTP {status})",
+            data={"page_state_changed": True, ACTION_OUTCOME_DATA_KEY: outcome},
+        )
 
     return ToolSpec(
         name="navigate",
@@ -935,158 +921,38 @@ def _url_navigate_tool(dead: frozenset[str] = frozenset({_DEAD, _DEAD_TOO, _DEAD
     )
 
 
-def _page_text_tool() -> ToolSpec:
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("page text")
-
-    return ToolSpec(name="observe", description="observe", parameters={}, handler=handler, compactable=True)
-
-
-async def _run_dead_end(
-    script: list[list[tuple[str, dict[str, Any]]]], *, activity: ActivityRecency | None = None, **kwargs: Any
-) -> tuple[LoopOutcome, list[ToolResult]]:
-    activity = activity or ActivityRecency()
-    finish = make_finish_tool(activity=activity)
-    finishes: list[ToolResult] = []
-
-    async def recording_finish(args: dict[str, Any]) -> ToolResult:
-        finishes.append(result := await finish.handler(args))
-        return result
-
-    tools = [_url_navigate_tool(), _page_text_tool(), dataclasses.replace(finish, handler=recording_finish)]
-    outcome, _ = await _run(script, tools, activity=activity, **kwargs)
-    return outcome, finishes
-
-
+@pytest.mark.parametrize("status", [404, 410])
 @pytest.mark.asyncio
-async def test_every_in_loop_dead_end_goes_back_to_the_model() -> None:
+async def test_an_in_loop_navigate_to_an_http_error_page_goes_back_to_the_model(status: int) -> None:
+    tools = [_status_navigate_tool({_START: status}), make_finish_tool()]
     script = [
-        [("navigate", {"url": _DEAD})],
-        [("navigate", {"url": _DEAD_TOO}), ("observe", {})],
-        [("navigate", {"url": _DEAD_THREE})],
+        [("navigate", {"url": _START})],
         [("navigate", {"url": _LIVE})],
-        [("finish", {"status": "completed", "reason": "posting is open"})],
+        [("finish", {"status": "completed", "reason": "applied on the open posting"})],
     ]
-    activity = ActivityRecency()
-    with capture_logs() as logs:
-        outcome, _ = await _run_dead_end(script, activity=activity)
+    outcome, caller = await _run(script, tools)
 
-    assert (outcome.status, outcome.reason) == ("completed", "posting is open")
-    lines = [entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end"]
-    assert [(line["http_status"], line["returned_to_model"], line["provenance"]) for line in lines] == [
-        (404, True, "undecided"),
-        (410, True, "undecided"),
-        (404, True, "undecided"),
-    ]
-    assert activity.dead_ends_returned == 3
+    assert (outcome.status, outcome.guard) == ("completed", None)
+    assert caller.calls == 3
+    navigations = [m["content"] for m in outcome.messages if m.get("name") == "navigate"]
+    assert navigations[0] == f"navigated to {_START} (HTTP {status})"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["completed", "failed", "terminated"])
-async def test_any_verdict_is_accepted_on_a_returned_dead_end(status: str) -> None:
-    # A goal can be met by confirming a link is dead; the model, which sees the goal and the page, decides.
-    script = [[("navigate", {"url": _DEAD})], [("finish", {"status": status, "reason": "the posting is gone"})]]
-    outcome, finishes = await _run_dead_end(script)
+async def test_an_http_error_page_on_the_granted_final_turn_ends_on_the_budget() -> None:
+    tools = [_status_navigate_tool({_START: 404}), make_finish_tool()]
+    script = [[("navigate", {"url": _LIVE})], [("navigate", {"url": _LIVE})], [("navigate", {"url": _START})]]
+    outcome, caller = await _run(script, tools, max_turns=2)
 
-    assert [result.status for result in finishes] == ["ok"]
-    assert (outcome.status, outcome.reason) == (status, "the posting is gone")
-
-
-@pytest.mark.asyncio
-async def test_batched_dead_end_then_live_navigate_recovers() -> None:
-    script = [
-        [("navigate", {"url": _DEAD}), ("navigate", {"url": _LIVE})],
-        [("navigate", {"url": _DEAD_TOO}), ("observe", {})],
-        [("navigate", {"url": _LIVE})],
-        [("finish", {"status": "completed", "reason": "applied to the live one"})],
-    ]
-    with capture_logs() as logs:
-        outcome, _ = await _run_dead_end(script)
-
-    assert (outcome.status, outcome.reason) == ("completed", "applied to the live one")
-    # Only the second batch's dead end reaches the settle site.
-    assert len([entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end"]) == 1
+    assert (outcome.status, outcome.guard) == ("budget_exhausted", None)
+    assert caller.calls == 3
 
 
-@pytest.mark.asyncio
-async def test_a_failed_call_after_a_task_url_dead_end_keeps_the_models_verdict() -> None:
-    async def stale_click(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.error("stale ref", data={"page_state_changed": True})
-
-    click = ToolSpec(name="click", description="click", parameters={}, handler=stale_click, billable=True)
-    script = [
-        [("navigate", {"url": _DEAD}), ("click", {"ref": 3})],
-        [("finish", {"status": "failed", "reason": "gone"})],
-    ]
-    activity = ActivityRecency()
-    tools = [_url_navigate_tool(), click, make_finish_tool(activity=activity)]
-    outcome, _ = await _run(
-        script, tools, activity=activity, task_target_urls=caller_known_published_urls(_DEAD, keep_query=True)
-    )
-
-    assert (outcome.status, outcome.guard) == ("failed", None)
-
-
-@pytest.mark.asyncio
-async def test_a_dead_end_on_the_granted_final_turn_still_ends_the_run() -> None:
-    activity = ActivityRecency(final_turn_active=True)
-    script = [[("navigate", {"url": _DEAD})], [("finish", {"status": "completed", "reason": "never"})]]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, [_url_navigate_tool(), make_finish_tool(activity=activity)], activity=activity)
-
-    assert (outcome.status, outcome.guard) == ("terminated", NAV_DEAD_END_GUARD)
-    (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
-    assert line["returned_to_model"] is False
-    assert activity.dead_ends_returned == 0
-
-
-@pytest.mark.asyncio
-async def test_a_dead_end_on_the_tasks_own_url_is_the_models_evidence() -> None:
-    # The goal can be to confirm the link it supplies is dead; the model judges that from the status.
-    script = [
-        [("navigate", {"url": _DEAD})],
-        [("finish", {"status": "completed", "reason": "the supplied link is dead"})],
-    ]
-    with capture_logs() as logs:
-        outcome, finishes = await _run_dead_end(
-            script, task_target_urls=caller_known_published_urls(_DEAD, keep_query=True)
-        )
-
-    assert (outcome.status, outcome.reason) == ("completed", "the supplied link is dead")
-    assert [result.status for result in finishes] == ["ok"]
-    (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
-    assert (line["provenance"], line["returned_to_model"]) == ("task_supplied", True)
-
-    # The pre-loop initial navigation is not in-loop: it still ends the run.
-    initial, _ = await _run_dead_end(script[1:], initial_navigation_status=404, initial_navigation_url=_DEAD)
-    assert (initial.status, initial.guard) == ("terminated", NAV_DEAD_END_GUARD)
-
-
-@pytest.mark.parametrize("status", sorted(NAVIGATION_DEAD_END_STATUSES))
-@pytest.mark.asyncio
-async def test_initial_navigation_dead_end_terminates_before_loop(status: int) -> None:
-    # The dominant dead-posting case: the task's STARTING url is dead. It is navigated during browser
-    # setup (before this loop), so the model never calls the `navigate` tool — it just observes the dead
-    # page and finishes (defaulting to failed). The loop must classify the pre-loop status and end
-    # `terminated` WITHOUT ever calling the model.
-    outcome, caller = await _run(
-        [[("finish", {"status": "completed", "reason": "should never run"})]],
-        [make_finish_tool()],
-        initial_navigation_status=status,
-    )
-
-    assert outcome.status == "terminated"
-    assert outcome.guard == NAV_DEAD_END_GUARD
-    assert caller.calls == 0  # short-circuited before the first LLM call — deterministic, not model-driven
-    assert outcome.turns == 0
-
-
-@pytest.mark.parametrize("status", [None, 200, 302, 401, 403, 429, 500, 503, 504])
+@pytest.mark.parametrize("status", [None, 200, 302, 401, 403, 404, 410, 429, 500, 503, 504])
 @pytest.mark.parametrize("verdict", ["completed", "failed"])
 @pytest.mark.asyncio
-async def test_initial_navigation_non_dead_end_runs_normally(status: int | None, verdict: str) -> None:
-    # Anti-over-route: a reachable/soft/recoverable starting status must NOT short-circuit — the run
-    # proceeds and finishes on the model's own verdict.
+async def test_a_starting_status_never_ends_the_run_before_the_model(status: int | None, verdict: str) -> None:
+    # No starting status short-circuits: the run proceeds and finishes on the model's own verdict.
     reason = "applied" if verdict == "completed" else "The requested operation was attempted."
     outcome, caller = await _run(
         [[("finish", {"status": verdict, "reason": reason})]],
@@ -1099,95 +965,6 @@ async def test_initial_navigation_non_dead_end_runs_normally(status: int | None,
     assert outcome.target_site_failure_status == (
         status if verdict == "failed" and status is not None and 500 <= status < 600 else None
     )
-    assert caller.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_initial_navigation_dead_end_yields_canceled_when_cancelling() -> None:
-    # A run canceled during setup must persist as `canceled` (and stay unbilled), not be pre-empted
-    # into `terminated` by the pre-loop dead-end fast path — cancellation is checked first, exactly as
-    # the first loop turn would.
-    async def _cancel() -> bool:
-        return True
-
-    outcome, caller = await _run(
-        [[("finish", {"status": "completed", "reason": "x"})]],
-        [make_finish_tool()],
-        initial_navigation_status=404,
-        should_cancel=_cancel,
-    )
-
-    assert outcome.status == "canceled"
-    assert caller.calls == 0
-
-
-_PORTAL = "https://jobs.example.test/portal.action"
-
-
-@pytest.mark.parametrize(
-    ("targets", "requested", "landed", "revisit", "expected"),
-    [
-        ({_PORTAL + "?page=apply&id=42"}, _PORTAL + "?page=apply&id=42", None, False, (True, False)),
-        # A redirect: the task named the URL asked for, not the one the 404 came back on.
-        ({_PORTAL + "?page=apply&id=42"}, _PORTAL + "?page=apply&id=42", _PORTAL + "?gone=1", False, (True, False)),
-        (set(), _PORTAL, None, True, (False, True)),
-        # Both hold: the logged provenance prefers the task's own URL, the flags stay independent.
-        ({_PORTAL}, _PORTAL, None, True, (True, True)),
-        # Same page, different query: on query-routed sites that is a different page, not the task's.
-        ({_PORTAL + "?page=intro&id=42"}, _PORTAL + "?page=apply&id=42", None, False, (False, False)),
-    ],
-)
-@pytest.mark.asyncio
-async def test_navigate_dead_end_logs_its_provenance_without_a_url(
-    targets: set[str], requested: str, landed: str | None, revisit: bool, expected: tuple[bool, bool]
-) -> None:
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        data = {
-            "page_state_changed": True,
-            "navigation_dead_end": 404,
-            "navigation_dead_end_url": landed or args["url"],
-        }
-        return ToolResult.ok("navigated", data={**data, "nav_revisit": True} if revisit else data)
-
-    tools = [ToolSpec(name="navigate", description="n", parameters={}, handler=handler), make_finish_tool()]
-    script = [[("navigate", {"url": requested})], [("finish", {"status": "completed", "reason": "read the status"})]]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, tools, task_target_urls=caller_known_published_urls(*targets, keep_query=True))
-
-    assert (outcome.status, outcome.reason) == ("completed", "read the status")
-    (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
-    assert line["returned_to_model"] is True
-    assert (line["task_supplied"], line["previously_visited"]) == expected
-    assert line["provenance"] == (
-        "task_supplied" if expected[0] else "previously_visited" if expected[1] else "undecided"
-    )
-    assert not any("http" in str(value) for value in line.values())
-
-
-@pytest.mark.parametrize(
-    ("requested", "landed"),
-    [
-        ("http://jobs.example.test/acme/42", "https://jobs.example.test/acme/42"),
-        ("https://jobs.example.test/acme/42", "https://jobs.example.test/acme/expired"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_initial_navigation_dead_end_after_a_redirect_is_logged_task_supplied(
-    requested: str, landed: str
-) -> None:
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            [[("finish", {"status": "completed", "reason": "never"})]],
-            [make_finish_tool()],
-            initial_navigation_status=404,
-            initial_navigation_url=landed,
-            initial_navigation_requested_url=requested,
-            task_target_urls=caller_known_published_urls(requested, keep_query=True),
-        )
-
-    assert (outcome.status, outcome.guard) == ("terminated", NAV_DEAD_END_GUARD)
-    (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop initial navigation dead end")
-    assert (line["task_supplied"], line["previously_visited"], line["provenance"]) == (True, False, "task_supplied")
 
 
 @pytest.mark.asyncio
@@ -3712,14 +3489,13 @@ async def test_toggle_probe_not_consulted_without_a_batch_failure() -> None:
     [
         ("page_transitioned", True, "completed"),
         ("page_state_changed", True, "completed"),
-        ("navigation_dead_end", 404, "completed"),
     ],
 )
 async def test_page_changing_tool_error_still_stops_batch(
     data_flag: str, error_value: Any, expected_status: str
 ) -> None:
-    # An error result that itself signals the page moved (page_transitioned, page_state_changed, or
-    # navigation_dead_end in .data) must still stop the rest of the batch even though the call
+    # An error result that itself signals the page moved (page_transitioned or page_state_changed
+    # in .data) must still stop the rest of the batch even though the call
     # "failed" -- the page moved out from under any planned follow-up regardless of the reported status.
     click_calls: list[tuple[str, dict[str, Any]]] = []
     nav_click_calls: list[tuple[str, dict[str, Any]]] = []
@@ -7607,10 +7383,6 @@ def _recordable_navigate(sink: list[tuple[str, dict[str, Any]]], *, outcome: dic
         data: dict[str, Any] = {"page_state_changed": True}
         if outcome is not None:
             data[ACTION_OUTCOME_DATA_KEY] = outcome
-            if outcome.get("navigation_dead_end") is not None:
-                # As the real handler does: the top-level flag is what the loop's dead-end verdict
-                # reads, the outcome's copy is what the persisted row carries.
-                data["navigation_dead_end"] = outcome["navigation_dead_end"]
         return ToolResult.ok("navigated", data=data)
 
     return ToolSpec(
@@ -7655,7 +7427,7 @@ async def test_a_navigation_that_answered_an_http_error_is_recorded_as_a_failed_
         rounds.append(actions)
 
     navs: list[tuple[str, dict[str, Any]]] = []
-    nav_outcome = {"requested_url": _NAV_URL, "url": _NAV_URL, "http_status": 404, "navigation_dead_end": 404}
+    nav_outcome = {"requested_url": _NAV_URL, "url": _NAV_URL, "http_status": 404}
     script = [[("navigate", {"url": _NAV_URL})], [("finish", {"status": "failed", "reason": "the page is gone"})]]
     outcome, _ = await _run(
         script, [_recordable_navigate(navs, outcome=nav_outcome), make_finish_tool()], on_action_round=_on_round
@@ -13135,40 +12907,6 @@ async def test_refresh_voided_call_is_not_charged_to_the_tool_call_budget() -> N
 
 
 @pytest.mark.asyncio
-async def test_refresh_re_baselines_a_dead_end_seen_earlier_in_the_batch() -> None:
-    # A navigate that landed on a dead page (kept pending so a later navigate can clear it) and a
-    # reload a handler requested later in the same batch: the reloaded document is the new baseline.
-    async def reload_page() -> None:
-        return None
-
-    nav_calls: list[tuple[str, dict[str, Any]]] = []
-
-    async def navigate_handler(args: dict[str, Any]) -> ToolResult:
-        nav_calls.append(("navigate", args))
-        return ToolResult.ok("landed", data={"navigation_dead_end": 404})
-
-    navigate = ToolSpec(
-        name="navigate", description="navigate", parameters={"type": "object"}, handler=navigate_handler, billable=True
-    )
-    click_calls: list[tuple[str, dict[str, Any]]] = []
-    tools = [navigate, _refresh_signaling_click(click_calls), make_finish_tool()]
-    script: list[list[tuple[str, dict[str, Any]]]] = [
-        [("navigate", {"url": "https://example.test/gone"}), ("click", {"selector": "#retry"})],
-        [("finish", {"status": "completed", "reason": "done"})],
-    ]
-
-    ctx = SkyvernContext(task_id="tsk_refresh_dead_end")
-    skyvern_context.set(ctx)
-    try:
-        outcome, _ = await _run(script, tools, reload_page=reload_page)
-    finally:
-        skyvern_context.reset()
-
-    assert outcome.status == "completed"
-    assert len(nav_calls) == 1 and len(click_calls) == 1
-
-
-@pytest.mark.asyncio
 async def test_refresh_discards_a_stall_nudge_queued_before_the_reload() -> None:
     # A "the page is not changing" note about the pre-reload document must not ride along with the
     # note asking the model to re-observe the reloaded one.
@@ -16116,7 +15854,6 @@ async def test_a_login_identifier_is_bound_when_the_run_cannot_name_its_identifi
 _INTERNAL_VERDICT_TOKENS = (
     PERCEPTION_STALL_GUARD,
     ACTION_LOOP_GUARD,
-    NAV_DEAD_END_GUARD,
     PAGE_REFRESH_EXHAUSTED_GUARD,
     PAGE_STATE_STALL_GUARD,
     "data-tv3",
@@ -16127,7 +15864,6 @@ _INTERNAL_VERDICT_TOKENS = (
     "press_key",
     "solve_captcha",
 )
-_ELIDED_TEST_URL = "https://mail.example.test" + ELIDED_URL_PATH
 
 
 def _assert_customer_facing_verdict(
@@ -16216,158 +15952,6 @@ async def test_action_loop_verdict_names_no_control_when_the_call_reported_none(
     outcome, _ = await _run(_resubmit_script(12), tools, max_turns=200, max_tool_calls=500)
 
     _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, hides=("#submit",))
-
-
-def _dead_end_run(landed: str, *, status: int = 404, **kwargs: Any) -> Any:
-    """One `navigate` on the granted final turn that lands dead on ``landed``, run through the loop to its verdict."""
-    activity = ActivityRecency(final_turn_active=True)
-    tools = [_navigate_tool(dead_end_status=status, landed_url=landed), make_finish_tool(activity=activity)]
-    script = [
-        [("navigate", {"url": "https://mail.example.test/r"})],
-        [("finish", {"status": "completed", "reason": "should never run"})],
-    ]
-    return _run(script, tools, activity=activity, **kwargs)
-
-
-def _verdict_place(reason: str) -> str | None:
-    """The one URL a dead-end verdict names, read back out of the sentence exactly as published."""
-    match = re.search(r"\((https?://[^)\s]+)\)", reason)
-    return match.group(1) if match else None
-
-
-@pytest.mark.asyncio
-async def test_navigate_dead_end_verdict_names_the_dead_page_and_its_status() -> None:
-    # A URL literal in the caller's own goal text is a URL the caller already has, so the page it
-    # names is published whole.
-    dead = "https://jobs.example.test/acme/closed"
-    outcome, _ = await _dead_end_run(
-        dead, caller_known_urls=caller_known_published_urls(None, f"Apply for the role at {dead}.")
-    )
-
-    _assert_customer_facing_verdict(outcome, guard=NAV_DEAD_END_GUARD, names=dead)
-    # The status stays: it is the fact that says the page is gone rather than merely wrong, and
-    # `classify_from_failure_reason` derives NAVIGATION_FAILURE from it.
-    assert "404" in outcome.reason
-
-
-@pytest.mark.asyncio
-async def test_navigate_dead_end_verdict_drops_a_caller_url_too_long_to_print() -> None:
-    # Cutting a URL down would name a page that does not exist, so one too long to print is dropped
-    # whole — the verdict names no place rather than a truncated one.
-    # Deliberately not token-shaped ("z" is not hex, and one case with no digits is not a signing
-    # blob), so it is the print cap that drops this URL and not the segment scrub shortening it first.
-    long_url = "https://files.example.test/download/" + "z" * VERDICT_URL_MAX_CHARS
-    outcome, _ = await _dead_end_run(long_url, status=410, caller_known_urls=caller_known_published_urls(long_url))
-
-    _assert_customer_facing_verdict(outcome, guard=NAV_DEAD_END_GUARD, hides=("zzzz",))
-    assert _verdict_place(outcome.reason) is None
-    assert "410" in outcome.reason
-
-
-# Every alphabet, separator and grouping a landed path can be built from. The point is that NONE of
-# them is consulted: the property below holds across the whole space because provenance, not shape,
-# decides what a verdict publishes.
-_PATH_ALPHABETS = (
-    "abcdefghijklmnopqrstuvwxyz",
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "0123456789",
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-    "abcdef0123456789",
-)
-_PATH_SEPARATORS = ("", "-", "_", ".", "~")
-
-
-def _random_path(rng: random.Random, *, max_chars: int) -> str:
-    """Re-rolled until it fits the print cap, so the property measures the invariant rather than the
-    length rule that has its own arm above."""
-    while True:
-        segments = []
-        for _ in range(rng.randint(1, 4)):
-            alphabet = rng.choice(_PATH_ALPHABETS)
-            groups = ["".join(rng.choices(alphabet, k=rng.randint(5, 12))) for _ in range(rng.randint(1, 6))]
-            segments.append(rng.choice(_PATH_SEPARATORS).join(groups))
-        path = "/" + "/".join(segments)
-        if len(path) <= max_chars:
-            return path
-
-
-@pytest.mark.asyncio
-async def test_dead_end_verdict_publishes_a_path_only_for_a_url_the_caller_gave_us() -> None:
-    # The invariant, over the class rather than a table of examples: whatever the landed path is made
-    # of, the verdict names the host, and names the path only when the landed URL is one the caller
-    # supplied — their starting URL, or a URL literal in their own goal text. No shape rule decides
-    # it, which is why there is no (N+1)th token shape for the next review to find.
-    rng = random.Random(16271)
-    host = "https://mail.example.test"
-    for index in range(200):
-        path = _random_path(rng, max_chars=VERDICT_URL_MAX_CHARS - len(host))
-        landed = host + path
-
-        unknown, _ = await _dead_end_run(landed)
-        assert _verdict_place(unknown.reason) == host + ELIDED_URL_PATH, path
-        assert path not in unknown.reason, path
-
-        # Alternating source: the caller's starting URL on one sample, a URL literal in the caller's
-        # own goal prose on the next — both are things the caller already has.
-        sources = (landed, None) if index % 2 else (None, f"Start at {landed} and apply.")
-        known, _ = await _dead_end_run(landed, caller_known_urls=caller_known_published_urls(*sources))
-        place = _verdict_place(known.reason)
-        assert place is not None and place.startswith(host) and not place.endswith(ELIDED_URL_PATH), path
-        # Per segment the whole space collapses to two outcomes and no third: the caller's own text
-        # back, or scrubbed. Nothing the caller did not supply is ever printed.
-        assert all(
-            published in (original, "***")
-            for published, original in zip(place[len(host) :].split("/"), path.split("/"), strict=True)
-        ), path
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("configured", "landed", "published"),
-    [
-        ("https://jobs.example.test", "https://jobs.example.test/", "https://jobs.example.test/"),
-        ("https://jobs.example.test/acme/", "https://jobs.example.test/acme", "https://jobs.example.test/acme"),
-        ("https://jobs.example.test:443/acme", "https://jobs.example.test/acme", "https://jobs.example.test/acme"),
-        ("http://jobs.example.test/acme", "http://jobs.example.test:80/acme", "http://jobs.example.test/acme"),
-    ],
-    ids=["bare_host_vs_root", "trailing_slash", "default_https_port", "default_http_port"],
-)
-async def test_dead_end_verdict_matches_the_callers_url_across_equivalent_spellings(
-    configured: str, landed: str, published: str
-) -> None:
-    # The caller-known test is a string comparison, so both sides have to reduce to one spelling of the
-    # page. Without that the commonest task URL of all -- a bare host, whose path is empty, against the
-    # `/` the browser reports landing on -- elides the very URL the caller typed.
-    outcome, _ = await _dead_end_run(landed, caller_known_urls=caller_known_published_urls(configured))
-
-    assert _verdict_place(outcome.reason) == published
-
-
-@pytest.mark.asyncio
-async def test_dead_end_verdict_scrubs_a_signing_token_out_of_the_callers_own_url() -> None:
-    # Provenance decides whether a path is published at all; shape still decides what inside it is
-    # printable. A caller who pasted a magic link into their own goal did not thereby ask us to print
-    # its token back on the webhook.
-    magic = "https://mail.example.test/verify/" + "9f2c" * 10 + "/continue"
-    outcome, _ = await _dead_end_run(magic, caller_known_urls=caller_known_published_urls(magic))
-
-    assert _verdict_place(outcome.reason) == "https://mail.example.test/verify/***/continue"
-
-
-@pytest.mark.asyncio
-async def test_initial_navigation_dead_end_verdict_names_the_starting_page() -> None:
-    start = "https://jobs.example.test/acme/expired"
-    outcome, caller = await _run(
-        [[("finish", {"status": "completed", "reason": "should never run"})]],
-        [make_finish_tool()],
-        initial_navigation_status=404,
-        initial_navigation_url=start,
-        caller_known_urls=caller_known_published_urls(start),
-    )
-
-    _assert_customer_facing_verdict(outcome, guard=NAV_DEAD_END_GUARD, names=start)
-    assert "404" in outcome.reason
-    assert caller.calls == 0
 
 
 @pytest.mark.asyncio
@@ -16461,22 +16045,6 @@ async def test_action_loop_verdict_falls_back_to_the_kind_floor_when_the_secret_
     )
 
     _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, names="a button", hides=("swordfish",))
-
-
-@pytest.mark.asyncio
-async def test_navigate_dead_end_verdict_names_the_place_without_its_credentials() -> None:
-    # A 404 can land on a magic link or a signed download, and this sentence is persisted and
-    # API-visible. Userinfo, query and fragment are dropped even from a URL the caller supplied
-    # themselves: that is where the credential lives, and what the caller gave us is a place.
-    landed = "https://reset:pw@files.example.test/reset/step-two?token=abc123def456#frag"
-    outcome, _ = await _dead_end_run(landed, status=410, caller_known_urls=caller_known_published_urls(landed))
-
-    _assert_customer_facing_verdict(
-        outcome,
-        guard=NAV_DEAD_END_GUARD,
-        names="https://files.example.test/reset/step-two",
-        hides=("reset:pw@", "token=", "abc123def456", "#frag"),
-    )
 
 
 def _click_tool_spec() -> ToolSpec:

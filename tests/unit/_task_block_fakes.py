@@ -87,6 +87,7 @@ def mock_block_execute_deps(
     browser_state.must_get_working_page = AsyncMock(return_value=working_page)
     browser_state.take_fullpage_screenshot = AsyncMock(return_value=None)
     browser_state.navigate_to_url = AsyncMock()
+    browser_state.last_navigation_error = None
 
     browser_manager = MagicMock()
     browser_manager.get_or_create_for_workflow_run = AsyncMock(return_value=browser_state)
@@ -112,7 +113,16 @@ def mock_block_execute_deps(
     database.observer = observer_db
 
     # workflow_run_id is on the real Task; the block failure handler keys its secret lookup on it.
-    task = SimpleNamespace(task_id="tsk_test", status=TaskStatus.failed, workflow_run_id="wr_test")
+    task = SimpleNamespace(
+        task_id="tsk_test",
+        status=TaskStatus.failed,
+        workflow_run_id="wr_test",
+        organization_id="o_test",
+        navigation_goal="Do the task",
+        data_extraction_goal=None,
+        complete_criterion=None,
+        terminate_criterion=None,
+    )
     step = SimpleNamespace(step_id="stp_test")
 
     agent = MagicMock()

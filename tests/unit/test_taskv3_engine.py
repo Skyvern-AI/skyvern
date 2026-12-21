@@ -23,6 +23,7 @@ import yarl
 from structlog.testing import capture_logs
 
 from skyvern.config import settings
+from skyvern.exceptions import FailedToNavigateToUrl, MissingBrowserStatePage
 from skyvern.forge import app
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
@@ -54,12 +55,11 @@ from skyvern.forge.taskv3.goal_check import (
     TERMINATE_PREMISE_PROMPT_NAME,
     UNLISTED_REASK_PROMPT_NAME,
 )
-from skyvern.forge.taskv3.goal_composition import CodeTypedValue
-from skyvern.forge.taskv3.handoff_redaction import caller_known_published_urls
+from skyvern.forge.taskv3.goal_composition import CodeTypedValue, StartingPage
 from skyvern.forge.taskv3.llm_call_params import reasoning_effort_with_summary
 from skyvern.forge.taskv3.loop import (
+    BROWSER_LOST_GUARD,
     CODE_TOOL_NAME,
-    NAV_DEAD_END_GUARD,
     PERCEPTION_RETAIN_CHARS_HIGH,
     LoopOutcome,
     SemanticCommitStats,
@@ -1167,6 +1167,52 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
     assert outcome.extracted_output == {"uploaded": [signed_url], "note": f"used {signed_url}"}
 
 
+_SIGNED_START = (
+    "https://files.example.test/postings/closed.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=2700"
+    "&X-Amz-Signature=00112233445566778899aabbccddeeff99887766554433221100ffeeddccbbaa"
+)
+
+
+@pytest.mark.parametrize(
+    ("starting_page", "fact"),
+    [
+        (StartingPage(status=404), "The starting page answered HTTP 404."),
+        (
+            StartingPage(
+                error=FailedToNavigateToUrl(
+                    url=_SIGNED_START, error_message=f"net::ERR_CONNECTION_REFUSED at {_SIGNED_START} as hunter2"
+                )
+            ),
+            "The starting page did not load: net::ERR_CONNECTION_REFUSED at {token} as [withheld: sign-in link]",
+        ),
+    ],
+    ids=["http_status", "load_error"],
+)
+@pytest.mark.asyncio
+async def test_a_failed_start_reaches_the_model_beside_its_start_url_through_the_masking_boundary(
+    starting_page: StartingPage, fact: str
+) -> None:
+    token = OpaqueUrlRefs(masked=None, refs={}).derive(_SIGNED_START)
+    ctx = SkyvernContext(task_id="tsk_start")
+    ctx.register_secret_value("hunter2", hide_from_model=True)
+    skyvern_context.set(ctx)
+    try:
+        outcome = await run_task_v3_agent_loop(
+            page_provider=_fixed_page_provider(_FakePage()),
+            llm_caller=_ScriptedCaller([[("finish", {"status": "completed", "reason": "found it elsewhere"})]]),
+            goal="Read the posting.",
+            parameters=None,
+            starting_url=_SIGNED_START,
+            starting_page=starting_page,
+        )
+    finally:
+        skyvern_context.reset()
+
+    user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
+    assert f"You start on: {token}\n{fact.format(token=token)}" in user_prompt
+    assert "X-Amz-Signature" not in user_prompt and "hunter2" not in user_prompt
+
+
 @pytest.mark.asyncio
 async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_a_resolvable_token(
     monkeypatch: pytest.MonkeyPatch,
@@ -1780,17 +1826,16 @@ async def test_terminal_log_carries_the_guard_class_that_ended_the_run() -> None
     # The class a guard verdict used to prefix onto the customer-facing reason lives here now, one row
     # per run (SKY-16271): a dashboard counting how often a policy ends a run reads this field, so it
     # has to survive the trip out of the loop.
+    async def _lost_page() -> Any:
+        raise MissingBrowserStatePage(task_id="tsk_lost")
+
+    script = [[("click", {"selector": "#go"})], [("finish", {"status": "completed", "reason": "never runs"})]]
     with capture_logs() as logs:
-        outcome = await run_task_v3_agent_loop(
-            page_provider=_fixed_page_provider(_FakePage()),
-            llm_caller=_ScriptedCaller([[("finish", {"status": "completed", "reason": "never runs"})]]),
-            goal="x",
-            initial_navigation_status=404,
-        )
+        outcome = await run_task_v3_agent_loop(page_provider=_lost_page, llm_caller=_ScriptedCaller(script), goal="x")
     terminal = [e for e in logs if e.get("event") == "taskv3 engine loop finished"]
-    assert outcome.status == "terminated"
-    assert terminal[0]["status"] == "terminated"
-    assert terminal[0]["guard"] == NAV_DEAD_END_GUARD
+    assert outcome.status == "failed"
+    assert terminal[0]["status"] == "failed"
+    assert terminal[0]["guard"] == BROWSER_LOST_GUARD
     assert terminal[0]["llm_key"] == "SCRIPTED_TEST_KEY"
 
     # A model-authored verdict carries no guard, so the field partitions cleanly.
@@ -2101,6 +2146,9 @@ async def test_the_kill_switch_leaves_a_declared_yes_without_an_audit(
 
 @pytest.mark.asyncio
 async def test_a_run_that_never_gets_a_turn_reads_not_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _canceled() -> bool:
+        return True
+
     monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_context_texts", lambda p: ("TIER", "AGE", "SIX"))
     ctx = SkyvernContext()
     ctx.run_arms = {APPLICATION_CONTEXT_FLAG: ("wr_1", "treatment")}
@@ -2112,11 +2160,11 @@ async def test_a_run_that_never_gets_a_turn_reads_not_asked(monkeypatch: pytest.
                 llm_caller=_ScriptedCaller(_FINISH_ONLY),
                 goal="Apply.",
                 parameters={"resume": "text"},
-                initial_navigation_status=404,
+                should_cancel=_canceled,
             )
     finally:
         skyvern_context.reset()
-    assert outcome.status == "terminated"
+    assert outcome.status == "canceled"
     terminal = next(e for e in logs if e.get("event") == "taskv3 engine loop finished")
     assert terminal["application_context"] == "not_asked"
 
@@ -3710,46 +3758,6 @@ async def test_the_typed_value_budget_leaves_room_for_the_later_application_cont
         + PERCEPTION_RETAIN_CHARS_HIGH // 4
     )
     assert sent <= limit
-
-
-@pytest.mark.parametrize("via_click", [False, True])
-@pytest.mark.asyncio
-async def test_engine_logs_a_dead_end_provenance_through_the_real_navigate_tool(
-    monkeypatch: pytest.MonkeyPatch, via_click: bool
-) -> None:
-    # The real navigate tool behind the engine: a task URL redirected to a missing page is the task's own
-    # target; a page a click reached earlier, navigated back to and found missing, is a revisit.
-    import skyvern.utils.url_validators as urlv
-
-    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-    task_url = "https://jobs.example.test/acme/42"
-    page = _FakePage()
-
-    async def _goto(url: str, timeout: int | None = None, wait_until: str | None = None) -> Any:
-        dead = url == task_url
-        page.url = "https://jobs.example.test/acme/expired" if dead and not via_click else url
-        return SimpleNamespace(status=404 if dead else 200, url=page.url)
-
-    async def _click(selector: str, timeout: int | None = None) -> None:
-        page.url = task_url
-
-    page.goto = _goto  # type: ignore[method-assign]
-    page.click = _click  # type: ignore[method-assign]
-    script = [[("navigate", {"url": task_url})], [("finish", {"status": "completed", "reason": "saw the 404"})]]
-    if via_click:
-        script[:0] = [[("click", {"selector": "#go"})], [("navigate", {"url": "https://example.test/other"})]]
-    with capture_logs() as logs:
-        outcome = await run_task_v3_agent_loop(
-            page_provider=_fixed_page_provider(page),
-            llm_caller=_ScriptedCaller(script),
-            goal="Apply.",
-            task_target_urls=frozenset() if via_click else caller_known_published_urls(task_url, keep_query=True),
-        )
-
-    assert (outcome.status, outcome.reason) == ("completed", "saw the 404")
-    (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
-    assert line["provenance"] == ("previously_visited" if via_click else "task_supplied")
-    assert line["returned_to_model"] is True
 
 
 _JUSTIFY_CRITERIA = ("", "the record is not listed")
