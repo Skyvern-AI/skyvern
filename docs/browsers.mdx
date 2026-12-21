@@ -27,7 +27,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
 <Tabs>
   <Tab title="In the app">
-    Click **Browsers → Sessions** in the sidebar. The table lists every session in your organization with its **ID** (`pbs_...`), whether it is **Open** and **Occupied** by a run, who created it, when it started, its **Timeout** and its **CDP URL**.
+    Click **Browsers → Sessions** in the sidebar. The table lists the sessions started in your organization in the last 7 days that you have access to, open ones first. Each row shows the session's **ID** (`pbs_...`), whether it is **Open** and **Occupied** by a run, who created it, when it **Started**, its **Timeout** and its **CDP URL**.
 
     <img src="/images/cloud/browsers-page-overview.png" alt="Browsers page with the Create button and the sessions table" />
 
@@ -138,7 +138,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
     | `timeout` | Minutes, 5 to 240. Default 60. Larger values are capped at 240. |
     | `proxy_location` | A country, such as `RESIDENTIAL` (US). See [Proxies and geo-targeting](/developers/production#proxies-and-geo-targeting) for the list. |
     | `browser_type` | `chrome`, `msedge` or `stealth-chromium`. If you omit it, Skyvern picks a managed default that may not be Chrome. |
-    | `extensions` | `ad-blocker`, `captcha-solver` (Cloud only) |
+    | `extensions` | `ad-blocker`, `captcha-solver` (Skyvern Cloud only; the app marks it **Enterprise**) |
     | `browser_profile_id` | Start from a saved [profile](#browser-profiles) |
     | `generate_browser_profile` | Save this session's state when it closes, so you can turn it into a profile |
 
@@ -156,7 +156,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     If you pin a session id in a recurring job, treat all three codes as terminal for that session id: create a new session or omit `browser_session_id`, rather than retrying the same id on the next tick.
 
-    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. A call that asks for more than is left gets the rest, with a `warning` in the response. Read the new `timeout` from the response; a retried call adds again. A `202` means the extension was requested but not yet confirmed: the body still shows the old `timeout` and a `warning`, so read `timeout` back with a GET instead of retrying. The call returns `409` if the session has ended, has under two minutes left, or is already at its maximum lifetime. A session that starts from a saved browser profile can have a lower maximum than 6 hours: the infrastructure it starts on caps its timeout and its extensions together, and the `409` message gives that cap in minutes.
+    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. A call that asks for more than is left gets the rest, with a `warning` in the response. Read the new `timeout` from the response; a retried call adds again. A `202` means the extension was requested but not yet confirmed: the body still shows the old `timeout` and a `warning`, so read `timeout` back with a GET instead of retrying. The call returns `409` if the session has ended or is closing, has under two minutes left, or is already at its maximum lifetime. It also returns `409` for a session whose lifetime was fixed when it started, such as one on infrastructure that can't extend it. A session that starts from a saved browser profile can have a lower maximum than 6 hours: the infrastructure it starts on caps its timeout and its extensions together, and the `409` message gives that cap in minutes.
 
     <CodeGroup>
     ```python Python
@@ -241,8 +241,8 @@ and belongs to the organization that owns the session.
 
 [Create a browser session](/api-reference/browser-sessions/create-a-session) with
 `enable_external_downloads: true`. This option requires Skyvern Cloud to route the
-standalone session to Anchor. The session is dedicated to the external client and
-cannot be adopted by a Skyvern run.
+standalone session to Anchor; if it can't, the create returns `422`. The session is
+dedicated to the external client and cannot be adopted by a Skyvern run.
 
 Connect to the returned browser address using Playwright, with your API key in the
 `x-api-key` header ([Connect your own CDP client](#connect-your-own-cdp-client)). Subscribe to
@@ -316,7 +316,7 @@ async def save_download(page, selector, session_id, destination):
 
 The API key must have permission to connect to the session. Use your own local
 destination name. Only one download action should be pending per page when using
-this example. Close the session after finishing both downloads.
+this example. Close the session once your downloads finish.
 
 ## Browser profiles
 
@@ -324,7 +324,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
 
 <Tabs>
   <Tab title="In the app">
-    Click **Browsers → Profiles**. The **Browser Profiles** page lists profiles with their **Source Browser** and creation date. Filter with **All**, **User profiles** or **Auto-managed**, or search by name.
+    Click **Browsers → Profiles**. The **Browser Profiles** page lists each profile's **Name**, **Description**, **Source browser** and **Created** date. Filter with **All**, **User profiles** or **Auto-managed**, or search by name.
 
     <img src="/images/cloud/browser-profiles-page.png" alt="Browser Profiles page with the search box, type filter and Create a Browser Profile button" />
 
@@ -464,15 +464,17 @@ curl -X POST "https://api.skyvern.com/v1/run/tasks" \
 Without `--api-key`, anyone with the tunnel URL controls your browser and every account signed in to it. `--api-key` can also be set with `SKYVERN_BROWSER_SERVE_API_KEY`.
 </Warning>
 
-Useful options: `--port` (default `9222`), `--chrome-profile-name` (copy from a profile other than `Default`, such as `Profile 1`), `--profile-dir` (use a separate Chrome data directory instead), `--headless`, `--chrome-path`, and `--json` (print connection details; can't be combined with `--tunnel`). The full list is in the [CLI reference](/reference/cli).
+`--use-local-profile` copies the logins from your Chrome's `Default` profile. Two options only work with it: `--chrome-profile-name` copies from another profile, such as `Profile 1`, and `--full-profile-copy` copies the whole Chrome data directory instead of only the sign-in files (Chrome must be closed).
+
+Other options: `--port` (default `9222`), `--profile-dir` (use a separate Chrome data directory instead), `--download-dir` (where the browser saves downloads; default `~/.skyvern/downloads/<browser id>`), `--headless`, `--chrome-path`, and `--json` (print connection details; can't be combined with `--tunnel`).
 
 ### Share tabs with a local MCP server
 
 The **Skyvern Agent** extension lets a local MCP server drive tabs in your everyday Chrome. It needs Chrome 138 or later and an MCP server running locally over stdio. Hosted MCP can't use it yet.
 
 1. Run `skyvern browser extension-install` and follow its steps: in `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the printed folder.
-2. Start the MCP server with `skyvern run mcp --browser-extension`, or set `BROWSER_TYPE=extension-connect` in its environment.
-3. Run `skyvern browser extension-pair`. The pairing page it opens hands off to the extension on its own; click **Approve pairing** in the **Skyvern Agent** tab that opens.
+2. Start the MCP server with `skyvern run mcp --browser-extension`, or set `BROWSER_TYPE=extension-connect` in its environment. `--browser-extension` doesn't override a `BROWSER_TYPE` that is already set to something else, so unset it first.
+3. Run `skyvern browser extension-pair`. The pairing page it opens hands off to the extension on its own; click **Approve pairing** in the **Pair Skyvern Agent** tab that opens.
 4. Drag the tabs you want to share into the **Skyvern Controlled** tab group, or use **Add to Skyvern Controlled** in the extension popup.
 
 Skyvern only sees tabs in that group. Drag a tab out to revoke access at once. In broker mode (the default on macOS and Linux), a new session opens its own tab in that group. To use a free tab you shared instead, ask your agent to pass `use_shared_tab=true` to `skyvern_browser_session_create` when creating the session. If none is free, a new tab opens; legacy relay mode ignores this option. Shared tabs show "Skyvern is controlling this tab". The extension can't evaluate JavaScript, handle downloads or file pickers, or work in incognito windows. Check the setup with `skyvern browser extension-status`. MCP client setup is on [MCP and coding agents](/developers/getting-started/mcp).
@@ -492,8 +494,8 @@ The extension connects to `ws://127.0.0.1:19777/extension/v1` on your machine. W
 | Problem | Fix |
 |---|---|
 | Extension not connected | Run `skyvern browser extension-status`. Confirm the MCP server runs in extension mode, pair again, and add at least one tab to **Skyvern Controlled**. |
-| Pairing stuck | `skyvern browser extension-pair --cancel-pending` |
-| Port already in use | `skyvern browser extension-broker-status` shows the owner. `skyvern browser extension-broker-stop` stops the broker and frees the port. Or pick another port with `SKYVERN_BROWSER_EXTENSION_PORT` and the popup, then restart the MCP server. |
+| Pairing stuck | In broker mode, run `skyvern browser extension-pair --cancel-pending` and confirm the prompt to cancel the pending pairing and start a new one. |
+| Port already in use | The broker's startup error says whether another Skyvern session or a non-Skyvern process holds the port. `skyvern browser extension-broker-stop` stops the broker and frees the port. Or pick another port with `SKYVERN_BROWSER_EXTENSION_PORT` and the popup, then restart the MCP server. |
 | `extension-token` refused | It only works with the legacy relay. In broker mode, use `extension-pair`. |
 | Broker refuses to start | Unset `SKYVERN_BROWSER_EXTENSION_TOKEN`; it is only allowed with the legacy relay. |
 | A tab dropped out after DevTools opened or you clicked **Cancel** on Chrome's debugger bar | Close DevTools and add the tab to **Skyvern Controlled** again. Skyvern never reattaches on its own. |
