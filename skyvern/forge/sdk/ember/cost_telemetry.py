@@ -27,7 +27,8 @@ class EmberCostLedger:
             or not isinstance(cost, (int, float))
             or not math.isfinite(cost)
             or cost < 0
-            or event.cost_source not in {"provider_reported", "litellm_estimate", "llm_prices_estimate"}
+            or event.cost_source
+            not in {"provider_reported", "litellm_estimate", "llm_prices_estimate", "genai_prices_estimate"}
         ):
             return
         next_cost = self.known_cost_usd + cost
