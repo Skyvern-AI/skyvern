@@ -215,7 +215,15 @@ def _attach_cost_attr(
     telemetry: ModelCallTelemetry,
     model: str | None,
 ) -> None:
-    if model is None or telemetry.input_tokens is None or telemetry.output_tokens is None:
+    if model is None:
+        return
+    if telemetry.cost_source(model) != "litellm_estimate":
+        # A model-only lookup can silently substitute the standard price.
+        cost = _model_call_cost(telemetry, model)
+        if cost is not None:
+            attrs["operation.cost"] = cost
+        return
+    if telemetry.input_tokens is None or telemetry.output_tokens is None:
         return
     try:
         from genai_prices import Usage, calc_price
