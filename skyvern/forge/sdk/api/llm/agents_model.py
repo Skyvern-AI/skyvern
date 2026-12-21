@@ -150,17 +150,104 @@ class ModelCallTelemetry:
     # The provider's encrypted reasoning for this call, which the SDK's chat conversion drops from its output.
     returned_reasoning: list[ResponseReasoningItem] = field(default_factory=list)
     call_record: PendingModelCall | None = None
+    cost_source: CostSource | None = field(default=None, init=False)
 
-    def cost_source(self, model: str) -> CostSource:
-        """Choose the same price source for the Ember ledger and generation span."""
+    def _genai_cost(self, provider_id: str, model_id: str) -> float | None:
+        """Only accept the provider's own standard price for this exact model."""
+        if self.service_tier not in {None, "default", "standard"} or self.cache_write_tokens:
+            return None
+        try:
+            from genai_prices import Usage as GenAIUsage
+            from genai_prices import calc_price
+
+            usage = GenAIUsage(
+                input_tokens=self.input_tokens,
+                output_tokens=self.output_tokens,
+                cache_read_tokens=self.cache_read_tokens,
+            )
+            result = calc_price(usage, model_ref=model_id, provider_id=provider_id)
+            # A provider_id alone still allows genai-prices to borrow a model
+            # from a different provider. Exclude fuzzy matches and partial bills.
+            if (
+                result.provider.id != provider_id
+                or result.model.id != model_id
+                or not any(row is result.model for row in result.provider.models)
+                or (self.input_tokens and result.model_price.input_mtok is None)
+                or (self.output_tokens and result.model_price.output_mtok is None)
+            ):
+                return None
+            total = float(result.total_price)
+        except (ImportError, LookupError, ValueError, TypeError, AttributeError, ArithmeticError):
+            return None
+        return total if math.isfinite(total) and total >= 0 else None
+
+    def primary_cost(self, model: str) -> tuple[float | None, CostSource | None]:
+        """A missing source allows fallback. A known but unpriceable tier must stay unknown."""
         if self.reported_cost is not None:
-            return "provider_reported"
-        if self.service_tier in {"flex", "priority"}:
-            # Never apply direct Gemini rates to Vertex or a third-party gateway.
-            host = normalize_gen_ai_provider(self.served_provider, "" if self.served_provider else model)
-            if host == "gcp.gemini":
-                return "llm_prices_estimate"
-        return "litellm_estimate"
+            return self.reported_cost, "provider_reported"
+        if self.input_tokens is None or self.output_tokens is None:
+            return None, None
+
+        from llm_prices import Provider
+        from llm_prices import Usage as PriceUsage
+
+        cached = self.cache_read_tokens or 0
+        writes = self.cache_write_tokens or 0
+        if min(cached, writes, self.output_tokens) < 0 or cached + writes > self.input_tokens:
+            return None, "llm_prices_estimate"
+
+        prefix, separator, bare = model.partition("/")
+        # Never infer the seller from a model family. The same model can be
+        # billed by OpenRouter, Bedrock, or the original API at different rates.
+        host = self.served_provider or (prefix if separator else "")
+        host = {"gcp.gemini": "gemini", "gcp.gen_ai": "google", "aws.bedrock": "bedrock"}.get(host, host)
+        provider = Provider.parse(host)
+        if provider is None:
+            if self.served_provider:
+                model_id = bare if separator and prefix == host else model
+                return self._genai_cost(host, model_id), "genai_prices_estimate"
+            return None, None
+        tier = self.service_tier
+        if tier is None and provider in {Provider.OPENAI, Provider.GOOGLE, Provider.AZURE, Provider.VERTEX}:
+            return None, "llm_prices_estimate"
+        model_id = bare if separator and Provider.parse(prefix) == provider else model
+        if provider == Provider.GOOGLE:
+            model_id = model_id.removeprefix("models/")
+        if provider == Provider.BEDROCK and model_id.startswith("claude-") and self.served_model:
+            model_id = self.served_model.removeprefix("bedrock/")
+        # Provider.lookup can substitute the model maker's list price. Only use
+        # the served provider's own listed rows, including documented aliases.
+        rate = next(
+            (
+                p
+                for p in provider.rows()
+                if p.status == "listed" and (p.model in {model, model_id} or model_id in p.aliases)
+            ),
+            None,
+        )
+        # Aggregate cache writes lack the TTL breakdown needed for catalog pricing.
+        if rate is not None and not writes:
+            usage = PriceUsage(input=self.input_tokens - cached, cache_read=cached, output=self.output_tokens)
+            estimate = rate.cost_usage(usage, tier="standard" if tier == "default" else tier)
+            if estimate is not None:
+                return estimate.total, "llm_prices_estimate"
+        if tier not in {None, "default", "standard"} and (provider != Provider.OPENAI or rate is not None):
+            return None, "llm_prices_estimate"
+        provider_id = {"bedrock": "aws", "xai": "x-ai"}.get(provider.value, provider.value)
+        fallback = self._genai_cost(provider_id, model_id)
+        if fallback is not None:
+            return fallback, "genai_prices_estimate"
+        # A bare gateway response cannot safely use a model maker's fallback rate.
+        if provider in {
+            Provider.OPENROUTER,
+            Provider.AZURE,
+            Provider.VERTEX,
+            Provider.GROQ,
+            Provider.TOGETHER,
+            Provider.FIREWORKS,
+        } and (not separator or Provider.parse(prefix) != provider):
+            return None, "llm_prices_estimate"
+        return None, None
 
     def capture(self, usage: Any | None) -> None:
         if usage is None:
@@ -248,29 +335,12 @@ def model_attempt_telemetry_scope() -> Iterator[ModelAttemptTelemetry]:
 
 
 def _model_call_cost(telemetry: ModelCallTelemetry, model: str) -> float | None:
-    if telemetry.reported_cost is not None:
-        return telemetry.reported_cost
+    cost, source = telemetry.primary_cost(model)
+    telemetry.cost_source = source or "litellm_estimate"
+    if source is not None:
+        return cost
     if telemetry.input_tokens is None or telemetry.output_tokens is None:
         return None
-    if telemetry.cost_source(model) == "llm_prices_estimate":
-        # LiteLLM lacks Gemini Flex rates and a standard price would hide the tier.
-        # Only accept the exact served model and a published rate for that tier.
-        from llm_prices import Usage as PriceUsage
-        from llm_prices import all_prices
-
-        cached = telemetry.cache_read_tokens or 0
-        if not 0 <= cached <= telemetry.input_tokens or telemetry.output_tokens < 0 or telemetry.cache_write_tokens:
-            return None
-        model_id = model.removeprefix("gemini/").removeprefix("models/")
-        rate = next(
-            (p for p in all_prices() if p.provider == "google" and p.model == model_id and p.status == "listed"),
-            None,
-        )
-        if rate is None:
-            return None
-        usage = PriceUsage(input=telemetry.input_tokens - cached, cache_read=cached, output=telemetry.output_tokens)
-        estimate = rate.cost_usage(usage, tier=telemetry.service_tier)
-        return estimate.total if estimate is not None else None
     pricing_model = _DATED_MODEL_SUFFIX.sub("", model)
     provider = normalize_gen_ai_provider(telemetry.served_provider, pricing_model)
     pricing_provider: dict[str, Any] = {}
@@ -348,6 +418,7 @@ def _log_model_call_usage(
         if telemetry.served_provider
         else _otel_provider_name(billing_model, base_url)
     )
+    cost = _model_call_cost(telemetry, billing_model)
     _emit_model_usage(
         ModelUsageEvent(
             request_model=model,
@@ -357,8 +428,8 @@ def _log_model_call_usage(
             output_tokens=telemetry.output_tokens,
             cache_read_tokens=telemetry.cache_read_tokens,
             cache_creation_tokens=telemetry.cache_write_tokens,
-            cost=_model_call_cost(telemetry, billing_model),
-            cost_source=telemetry.cost_source(billing_model),
+            cost=cost,
+            cost_source=telemetry.cost_source,
             model_call_index=telemetry.model_call_index,
             cache_mode=telemetry.cache_mode,
             cache_breakpoint_count=telemetry.cache_breakpoint_count,
