@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from skyvern.browser_extension.cdp_adapter import ExtensionCdpAdapter
+from skyvern.browser_extension.errors import ExtensionRequestError
 from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.cli.core import ember_sessions, session_manager
 from skyvern.cli.core.browser_ops import NavigateResult
@@ -17,6 +19,7 @@ from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_manager import SessionState
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
 from skyvern.webeye import action_deadline
+from tests.unit._mcp_browser_fakes import EventTabPage, RecordingTabRelay
 
 
 def _make_mock_page(url: str = "https://example.com", title: str = "Example", *, closed: bool = False) -> MagicMock:
@@ -747,54 +750,267 @@ async def test_tab_switch_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
 # skyvern_tab_close
 # ═══════════════════════════════════════════════════
 
+_CLOSE_ORDERS = ("early", "late", "kept", "during_write_late_detach", "during_write", "denied")
+
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kept", [False, True])
-async def test_tab_close_extension_reports_kept_tab(monkeypatch: pytest.MonkeyPatch, kept: bool) -> None:
-    target = _make_mock_page()
-    browser = _make_mock_browser(target)
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        *_CLOSE_ORDERS,
+        "missing_unshared",
+        "missing_detached",
+        "missing_disconnect",
+        "missing_closed",
+        "response_first",
+        "close_first",
+        "reshare_pending",
+        "reshare_answered",
+        "reshare_timeout",
+        "switch",
+        "concurrent_close",
+        "concurrent_close_failed",
+        "concurrent_kept",
+        "closed_then_failed",
+        "DEBUGGER_DETACHED",
+        "TAB_NOT_SCOPED",
+        "TAB_NOT_FOUND",
+        "deadline",
+        "failed",
+    ],
+)
+@pytest.mark.parametrize("broker", [True, False], ids=["broker", "legacy"])
+async def test_tab_close_extension_reports_kept_tab(
+    monkeypatch: pytest.MonkeyPatch, scenario: str, broker: bool
+) -> None:
+    """A detach response or page closure alone cannot confirm that the user keeps the tab."""
+    relay = RecordingTabRelay()
+    runtime = await relay.install(monkeypatch, broker=broker)
+    target, sibling = EventTabPage(17), EventTabPage(42)
+    hand_back = scenario not in _CLOSE_ORDERS and not scenario.startswith("missing_")
+    browser = _make_mock_browser()
+    pages = browser._browser_context.pages
+    pages.extend([target, sibling] if hand_back else [target])
+    target.once("close", pages.remove)
+    runtime._page_target_ids[target] = "tab-17"
+    runtime._page_target_ids[sibling] = "tab-42"
     ctx = BrowserContext(mode="extension")
-    _patch_get_page(monkeypatch, target, ctx)
     state = _make_session_state(browser)
     state.context = ctx
-    state._active_page = target
+    state._active_page = sibling if scenario == "response_first" else target
     state._working_frame = MagicMock()
-    state._hooked_page_ids.add(id(target))
+    if not hand_back:
+        state._hooked_page_ids.add(id(target))
     _patch_session(monkeypatch, state)
+    monkeypatch.setattr(session_manager, "get_current_session", lambda: state)
+    monkeypatch.setattr(mcp_tabs, "resolve_browser", AsyncMock(return_value=(browser, ctx)))
+    monkeypatch.setattr(mcp_tabs, "get_page", AsyncMock(return_value=(SimpleNamespace(page=target), ctx)))
+    if scenario in ("deadline", "during_write", "denied"):
+        monkeypatch.setattr(mcp_tabs, "DEFAULT_ACTION_TIMEOUT_MS", 20)
+        monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", 0)
 
-    def close_reply(op: str, args: dict) -> dict:
-        if kept:
-            return {"kept": True}
-        target.is_closed.return_value = True
-        browser._browser_context.pages.remove(target)
-        return {}
+    async def receive_cdp(payload: dict) -> None:
+        if payload["method"] == "Target.detachedFromTarget" and payload["params"]["targetId"] == "tab-17":
+            target.emit_close()
 
-    relay = SimpleNamespace(connected=True, request=AsyncMock(side_effect=close_reply))
-    adapter = MagicMock()
-    adapter.scoped_tab_id_for_target.return_value = 17
-    runtime = BrowserExtensionRuntime(relay, adapter)
-    runtime._page_target_ids[target] = "target-17"
-    monkeypatch.setattr(BrowserExtensionRuntime, "instance", lambda: runtime)
+    if scenario in _CLOSE_ORDERS or scenario == "missing_closed":
+        monkeypatch.setattr(runtime._adapter, "_client_ws", SimpleNamespace(closed=False, send_json=receive_cdp))
 
-    result = await mcp_tabs.skyvern_tab_close()
+    async with asyncio.timeout(2):
+        if scenario.startswith("reshare_"):
+            previous = EventTabPage(17)
+            runtime._page_target_ids[previous] = "tab-17"
+            close = asyncio.create_task(runtime.close_page_tab(previous))
+            await relay.sent.wait()
+            if scenario == "reshare_pending":
+                first_response = relay.response
+                relay.response = asyncio.get_running_loop().create_future()
+                relay.sent.clear()
+                second_close = asyncio.create_task(runtime.close_page_tab(previous))
+                await relay.sent.wait()
+            elif scenario == "reshare_answered":
+                relay.response.set_result({"kept": True})
+                assert await close == {"kept": True}
+                await relay.on_event("scope.tabAdded", {"tabId": 17})
+            assert await runtime.hand_back_page_tab(previous) == "close_requested"
+            await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "unshared"})
+            previous.emit_close()
+            await relay.on_event("scope.tabAdded", {"tabId": 17, "origin": "shared"})
+            if scenario == "reshare_pending":
+                assert await runtime.hand_back_page_tab(target) == "close_requested"
+                relay.response.set_result({"kept": True})
+                assert await second_close == {"kept": True}
+                assert await runtime.hand_back_page_tab(target) == "close_requested"
+                first_response.set_result({"kept": True})
+                assert await close == {"kept": True}
+            elif scenario == "reshare_timeout":
+                relay.response.set_exception(ExtensionRequestError("INTERNAL", "request timed out"))
+                with pytest.raises(ExtensionRequestError):
+                    await close
+                await relay.on_disconnect()
+                await relay.hello("0.2.10")
+                assert await runtime.hand_back_page_tab(target) == "close_requested"
+                return
+            relay.sent.clear()
+            relay.requests.clear()
+            relay.response = asyncio.get_running_loop().create_future()
 
-    relay.request.assert_awaited_once_with("tabs.remove", {"tabId": 17})
-    adapter.scoped_tab_id_for_target.assert_called_once_with("target-17")
-    target.close.assert_not_awaited()
-    assert state._active_page is None
-    assert state._working_frame is None
-    assert id(target) not in state._hooked_page_ids
-    if kept:
+        tab_id = str(id(target)) if scenario == "response_first" else None
+        task = asyncio.create_task(mcp_tabs.skyvern_tab_close(tab_id=tab_id, hand_back=hand_back))
+        await relay.sent.wait()
+        op = "debugger.detach" if hand_back else "tabs.remove"
+        expected_requests: list[tuple[str, dict[str, object]]] = [(op, {"tabId": 17})]
+        concurrent_close = scenario in ("concurrent_close", "concurrent_close_failed", "concurrent_kept")
+        if scenario == "switch":
+            assert (await mcp_tabs.skyvern_tab_switch(tab_id=str(id(sibling))))["ok"]
+            state._working_frame = MagicMock()
+            session_manager.replace_session_ref_map({"e1": {"selector": "#sibling"}})
+        elif scenario == "concurrent_kept":
+            expected_requests.append(("tabs.remove", {"tabId": 17}))
+            detach_response = relay.response
+            relay.response = asyncio.get_running_loop().create_future()
+            relay.response.set_result({"kept": True})
+            assert await runtime.close_page_tab(target) == {"kept": True}
+            relay.response = detach_response
+        elif concurrent_close:
+            adapter = runtime._adapter
+            assert isinstance(adapter, ExtensionCdpAdapter)
+            args = {"tabId": 17, "method": "Page.close", "params": {}}
+            expected_requests.append(("debugger.send", args))
+            detach_response = relay.response
+            relay.response = asyncio.get_running_loop().create_future()
+            relay.response.set_result({})
+            await adapter._send_debugger_command(args, generation=None)
+            relay.response = detach_response
+        # The extension sends both events before its reply. Playwright can deliver the close on either side of it.
+        detach_then_close = concurrent_close or scenario in (
+            "close_first",
+            "closed_then_failed",
+            "switch",
+            "reshare_pending",
+            "reshare_answered",
+        )
+        if detach_then_close or scenario in ("response_first", "deadline"):
+            await relay.emit_detach(17)
+        elif scenario == "DEBUGGER_DETACHED":
+            await relay.on_event("debugger.detached", {"tabId": 17, "reason": "quarantined"})
+        if detach_then_close or scenario == "DEBUGGER_DETACHED":
+            target.emit_close()
+            await asyncio.sleep(0)
+            assert not task.done()
+        if scenario in _CLOSE_ORDERS:
+            if scenario == "kept":
+                await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "unshared"})
+                await relay.on_event("debugger.detached", {"tabId": 17, "reason": "controllability_lost"})
+                relay.response.set_result({"kept": True})
+            elif scenario == "late":
+                await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "closed"})
+                relay.response.set_result({})
+            else:
+                message = (
+                    "The requested tab was not found." if scenario == "denied" else "The controlled tab was closed."
+                )
+                relay.response.set_exception(ExtensionRequestError("TAB_NOT_FOUND", message))
+            await relay.response_received.wait()
+            if scenario == "early":
+                await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "closed"})
+            if scenario in ("early", "late", "during_write_late_detach"):
+                await relay.on_event("debugger.detached", {"tabId": 17, "reason": "target_closed"})
+        elif scenario.startswith("missing_"):
+            if scenario == "missing_closed":
+                await relay.on_event("debugger.detached", {"tabId": 17, "reason": "controllability_lost"})
+                assert target.is_closed()
+                await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "closed"})
+            relay.response.set_exception(ExtensionRequestError("TAB_NOT_FOUND", "request failed"))
+            await relay.response_received.wait()
+            if scenario == "missing_unshared":
+                await relay.on_event("debugger.detached", {"tabId": 17, "reason": "controllability_lost"})
+                await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "unshared"})
+                target.emit_close()
+            elif scenario == "missing_detached":
+                await relay.emit_detach(17)
+                target.emit_close()
+            elif scenario == "missing_disconnect":
+                await relay.on_disconnect()
+                target.emit_close()
+                await relay.hello("0.2.10")
+                await relay.on_event("scope.tabRemoved", {"tabId": 17, "reason": "closed"})
+        elif scenario.isupper() or scenario in ("failed", "closed_then_failed", "concurrent_close_failed"):
+            code = scenario if scenario.isupper() else "INTERNAL"
+            relay.response.set_exception(ExtensionRequestError(code, "request failed"))
+        else:
+            relay.response.set_result({})
+        if scenario == "response_first":
+            await asyncio.sleep(0)
+            assert not task.done()
+            target.emit_close()
+        result = await task
+        if scenario == "concurrent_close":
+            await relay.on_event("scope.tabAdded", {"tabId": 17, "origin": "shared"})
+            reshared = EventTabPage(17)
+            runtime._page_target_ids[reshared] = "tab-17"
+            assert await runtime.hand_back_page_tab(reshared) == "close_requested"
+
+    assert relay.requests == expected_requests
+    assert not target.direct_closes
+    if scenario in (
+        "missing_unshared",
+        "missing_detached",
+        "missing_disconnect",
+        "during_write_late_detach",
+        "during_write",
+        "denied",
+    ):
+        assert result["ok"] is False
+        if scenario in ("during_write", "denied"):
+            assert result["error"]["code"] == "TIMEOUT"
+        else:
+            assert result["error"]["code"] == "ACTION_FAILED"
+            assert "TAB_NOT_FOUND" in result["error"]["message"]
+        assert "closed_tab_id" not in (result.get("data") or {})
+        return
+    if scenario == "switch":
+        assert session_manager.get_session_ref("e1") == {"selector": "#sibling"}
+    if scenario in ("response_first", "switch"):
+        assert state._active_page is sibling and state._working_frame is not None
+    elif target.is_closed() or scenario == "kept":
+        assert state._active_page is None and state._working_frame is None
+    else:
+        assert state._active_page is target
+    if target.is_closed() or scenario == "kept":
+        assert id(target) not in state._hooked_page_ids
+        assert id(target) not in state._hooked_handlers_map
+
+    if scenario in ("early", "late", "missing_closed"):
+        assert result["ok"] is True
+        assert result["data"] == {"closed_tab_id": str(id(target)), "remaining_tabs": 0}
+    elif scenario in ("response_first", "close_first", "switch", "reshare_pending", "reshare_answered"):
+        assert result["ok"] is True, result.get("error")
+        assert result["data"] == {"handed_back_tab_id": str(id(target)), "browser_tab_id": 17, "remaining_tabs": 1}
+        listed = await mcp_tabs.skyvern_tab_list()
+        assert listed["data"]["active_tab_id"] == str(id(sibling))
+        assert [tab["browser_tab_id"] for tab in listed["data"]["tabs"]] == [42]
+        switched = await mcp_tabs.skyvern_tab_switch(tab_id=str(id(sibling)))
+        assert switched["ok"] and switched["data"]["title"] == sibling.url
+    else:
         assert result["ok"] is False
         assert result["error"]["code"] == "ACTION_FAILED"
-        assert result["error"]["message"] == (
-            f"Tab {id(target)} was not closed: the page asked to keep unsaved changes. "
-            "It stays open and is back with the user."
-        )
         assert "closed_tab_id" not in (result.get("data") or {})
-    else:
-        assert result["ok"] is True
-        assert result["data"]["closed_tab_id"] == str(id(target))
+        if scenario == "kept":
+            assert result["error"]["message"] == (
+                f"Tab {id(target)} was not closed: the page asked to keep unsaved changes. "
+                "It stays open and is back with the user."
+            )
+        elif concurrent_close:
+            assert result["error"]["message"] == (
+                "This session already asked to close this tab, so it cannot be handed back."
+            )
+        elif scenario in ("closed_then_failed", "DEBUGGER_DETACHED"):
+            assert "lost control" in result["error"]["message"]
+        elif scenario.startswith("TAB_"):
+            assert "no longer under this session's control" in result["error"]["message"]
+        else:
+            assert "skyvern_tab_list" in result["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -1064,13 +1280,90 @@ class TestTabStatePersistenceGuards:
         assert result["error"]["code"] == "ACTION_FAILED"
 
     @pytest.mark.asyncio
-    async def test_tab_close_rejects_per_request_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        session_manager.set_stateless_http_mode(True)
-        _patch_get_page(monkeypatch, _make_mock_page(), BrowserContext(mode="cloud_session", session_id="pbs_req"))
-        session_manager.set_current_session(SessionState(browser=MagicMock()))
-        result = await mcp_tabs.skyvern_tab_close()
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "close",
+            "stateless",
+            "local",
+            "no_runtime",
+            "empty",
+            "missing",
+            "0.2.9",
+            "0.2.10-beta",
+            "disconnect",
+            "tool",
+            "Page.close",
+            "Target.closeTarget",
+        ],
+    )
+    async def test_tab_close_rejects_per_request_state(self, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+        """An ineligible hand-back must never create, close or detach a tab."""
+        if scenario == "close":
+            session_manager.set_stateless_http_mode(True)
+            _patch_get_page(monkeypatch, _make_mock_page(), BrowserContext(mode="cloud_session", session_id="pbs_req"))
+            session_manager.set_current_session(SessionState(browser=MagicMock()))
+            result = await mcp_tabs.skyvern_tab_close()
+            assert result["ok"] is False
+            assert result["error"]["code"] == "ACTION_FAILED"
+            return
+
+        relay = RecordingTabRelay()
+        runtime = await relay.install(monkeypatch, broker=scenario not in ("missing", "disconnect"))
+        target = EventTabPage(17)
+        runtime._page_target_ids[target] = "tab-17"
+        browser = _make_mock_browser()
+        if scenario != "empty":
+            browser._browser_context.pages.append(target)
+        state = _make_session_state(browser)
+        state.context = BrowserContext(mode="local" if scenario == "local" else "extension")
+        state.tab_state_persists = scenario != "stateless"
+        _patch_session(monkeypatch, state)
+        monkeypatch.setattr(mcp_tabs, "ensure_browser_hooks", lambda browser: None)
+        if scenario in ("tool", "Page.close", "Target.closeTarget"):
+            relay.response.set_exception(ExtensionRequestError("INTERNAL", "close failed"))
+            if scenario == "tool":
+                monkeypatch.setattr(mcp_tabs, "resolve_browser", AsyncMock(return_value=(browser, state.context)))
+                failed = await mcp_tabs.skyvern_tab_close(index=0)
+                assert not failed["ok"] and failed["error"]["code"] == "ACTION_FAILED"
+                assert relay.requests == [("tabs.remove", {"tabId": 17})]
+            else:
+                adapter = runtime._adapter
+                assert isinstance(adapter, ExtensionCdpAdapter)
+                args = {"tabId": 17, "method": scenario, "params": {}}
+                with pytest.raises(ExtensionRequestError):
+                    await adapter._send_debugger_command(args, generation=None)
+                assert relay.requests == [("debugger.send", args)]
+            relay.requests.clear()
+            expected = "already asked to close"
+        elif scenario in ("local", "no_runtime"):
+            if scenario == "no_runtime":
+                monkeypatch.setattr(BrowserExtensionRuntime, "_instance", None)
+            expected = "only in extension mode"
+        elif scenario == "empty":
+            expected = "no tab to hand back"
+        elif scenario == "stateless":
+            expected = "stateless"
+        else:
+            if scenario == "disconnect":
+                await relay.on_disconnect()
+            else:
+                await relay.hello(None if scenario == "missing" else scenario)
+            expected = "older than 0.2.10"
+
+        def unexpected_resolution(**kwargs: object) -> None:
+            pytest.fail("hand-back tried to resolve a browser or create a page")
+
+        monkeypatch.setattr(mcp_tabs, "get_page", unexpected_resolution)
+        monkeypatch.setattr(mcp_tabs, "resolve_browser", unexpected_resolution)
+        browser._browser_context.new_page = unexpected_resolution
+        async with asyncio.timeout(2):
+            result = await mcp_tabs.skyvern_tab_close(hand_back=True)
         assert result["ok"] is False
-        assert result["error"]["code"] == "ACTION_FAILED"
+        assert expected in result["error"]["message"]
+        if scenario in ("local", "no_runtime", "missing", "0.2.9", "0.2.10-beta", "disconnect"):
+            assert result["error"]["message"].endswith("This call did not close it.")
+        assert relay.requests == [] and not target.direct_closes
 
     @pytest.mark.asyncio
     async def test_tab_wait_for_new_rejects_per_request_state(self, monkeypatch: pytest.MonkeyPatch) -> None:

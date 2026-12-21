@@ -512,17 +512,19 @@ async def test_target_close_does_not_retry_the_dead_page(stage: str) -> None:
     assert session.detach.await_count == (stage in {"geometry", "capture", "detach"})
 
 
-def _recorded_bounds(spent: list[float]) -> ScopedAsyncio:
-    # wait_for, timeout and wait bounds above the rescue's stage bounds and every timeout_at never expire, and
-    # sleeps return at once; each bound that expires and each nonzero sleep is appended to spent.
+def _within_the_stage_bounds(delay: float | None) -> float | None:
     ceiling = max(
         page_module.CDP_RESCUE_SESSION_TIMEOUT_SECONDS,
         page_module.CDP_RESCUE_CAPTURE_TIMEOUT_SECONDS,
         page_module.CDP_RESCUE_DETACH_TIMEOUT_SECONDS,
     )
+    return delay if delay is not None and delay <= ceiling else None
 
-    def within(delay: float | None) -> float | None:
-        return delay if delay is not None and delay <= ceiling else None
+
+def _recorded_bounds(spent: list[float]) -> ScopedAsyncio:
+    # wait_for, timeout and wait bounds above the rescue's stage bounds and every timeout_at never expire, and
+    # sleeps return at once; each bound that expires and each nonzero sleep is appended to spent.
+    within = _within_the_stage_bounds
 
     async def wait_for(awaitable: Awaitable[object], timeout: float | None) -> object:
         bound = within(timeout)
@@ -574,20 +576,59 @@ def _recorded_bounds(spent: list[float]) -> ScopedAsyncio:
 
 
 def _on_a_virtual_clock(monkeypatch: pytest.MonkeyPatch, spent: list[float]) -> ScopedAsyncio:
-    # The page module's loop clock advances only by what is appended to spent (each Playwright attempt's timeout, each
-    # page-module sleep and each bound that expires), and its timeout_at deadlines expire on that clock, so no check
-    # depends on runner speed.
+    # The page module's loop clock starts at an epoch, so a delay passed as a loop time stands out, and advances only by
+    # what is appended to spent (each Playwright attempt's timeout, each page-module sleep and each bound that expires);
+    # its timeout and timeout_at deadlines expire on that clock. A stub that sleeps for real still races the real timer
+    # behind each bound.
     bounds = _recorded_bounds(spent)
-    bounds.get_running_loop = lambda: SimpleNamespace(time=lambda: sum(spent))
+    epoch = 10_000.0
+
+    def now() -> float:
+        return epoch + sum(spent)
+
+    bounds.get_running_loop = lambda: SimpleNamespace(time=now)
 
     @contextlib.asynccontextmanager
     async def expires_on_the_virtual_clock(when: float | None) -> AsyncIterator[None]:
         try:
             yield
         finally:
-            if when is not None and sum(spent) >= when:
+            if when is not None and now() >= when:
                 raise TimeoutError
 
+    class StageTimeoutOnTheVirtualClock:
+        # when() and reschedule() read the virtual clock, and an expiry moves that clock to the deadline it reached.
+        def __init__(self, delay: float | None) -> None:
+            bound = _within_the_stage_bounds(delay)
+            self._when = None if bound is None else now() + bound
+            self._timeout = asyncio.timeout(None)
+
+        async def __aenter__(self) -> StageTimeoutOnTheVirtualClock:
+            await self._timeout.__aenter__()
+            self.reschedule(self._when)
+            return self
+
+        async def __aexit__(
+            self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+        ) -> bool | None:
+            try:
+                return await self._timeout.__aexit__(exc_type, exc, tb)
+            finally:
+                if self._when is not None and self._timeout.expired():
+                    spent.append(max(0.0, self._when - now()))
+
+        def when(self) -> float | None:
+            return self._when
+
+        def reschedule(self, when: float | None) -> None:
+            self._when = when
+            bound = None if when is None else _within_the_stage_bounds(when - now())
+            self._timeout.reschedule(None if bound is None else asyncio.get_running_loop().time() + bound)
+
+        def expired(self) -> bool:
+            return self._timeout.expired()
+
+    bounds.timeout = StageTimeoutOnTheVirtualClock
     bounds.timeout_at = expires_on_the_virtual_clock
     monkeypatch.setattr(page_module, "asyncio", bounds)
     return bounds
@@ -824,7 +865,7 @@ async def test_health_silent_capture_starts_on_raw_cdp_and_ends_inside_the_deadl
 
 async def _health_silent_capture_that_never_answers(
     page: MagicMock, timeout_ms: int
-) -> tuple[float, SkyvernContext, set[asyncio.Task[object]]]:
+) -> tuple[SkyvernContext, set[asyncio.Task[object]]]:
     session = page.context.new_cdp_session.return_value
     answers = session.send.side_effect
 
@@ -836,7 +877,6 @@ async def _health_silent_capture_that_never_answers(
     session.send.side_effect = never_answers
     existing_tasks = asyncio.all_tasks()
     with skyvern_context.scoped(SkyvernContext()) as context:
-        started = time.monotonic()
         with pytest.raises(FailedToTakeScreenshot):
             # A hang guard only.
             await asyncio.wait_for(
@@ -850,8 +890,7 @@ async def _health_silent_capture_that_never_answers(
                 ),
                 timeout=30,
             )
-        elapsed = time.monotonic() - started
-    return elapsed, context, asyncio.all_tasks() - existing_tasks
+    return context, asyncio.all_tasks() - existing_tasks
 
 
 @pytest.mark.asyncio
@@ -860,11 +899,13 @@ async def test_health_silent_capture_keeps_the_capture_stage_cap_on_a_long_deadl
 ) -> None:
     _production_rescue_timeouts(monkeypatch)
     monkeypatch.setattr(page_module, "CDP_RESCUE_CAPTURE_TIMEOUT_SECONDS", 0.5)
+    spent: list[float] = []
+    _on_a_virtual_clock(monkeypatch, spent)
     page = _page()
 
-    elapsed, context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=20000)
+    context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=20000)
 
-    assert 0.5 <= elapsed < 1.5
+    assert spent == pytest.approx([0.5])
     assert not leftover
     assert context.browser_health.consecutive_timeouts == 0
     page.context.new_cdp_session.return_value.detach.assert_awaited_once()
@@ -875,9 +916,10 @@ async def test_health_silent_capture_keeps_the_capture_stage_cap_on_a_long_deadl
 async def test_health_silent_capture_wedged_after_geometry_ends_inside_the_deadline_without_strikes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The bounds are real asyncio deadlines, so only wall-clock elapsed time shows they hold. Unit CI has no Chromium,
-    # so this is the wedge check that runs there.
+    # Unit CI has no Chromium, so this is the wedge check that runs there.
     _production_rescue_timeouts(monkeypatch)
+    spent: list[float] = []
+    _on_a_virtual_clock(monkeypatch, spent)
     page = _page()
     session = page.context.new_cdp_session.return_value
 
@@ -886,9 +928,10 @@ async def test_health_silent_capture_wedged_after_geometry_ends_inside_the_deadl
 
     session.detach.side_effect = detach_waits_for_the_wedged_capture
 
-    elapsed, context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=1000)
+    context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=1000)
 
-    assert elapsed < 1.0
+    # Of the 1 s deadline, the rescheduled capture gets 0.8 s and the wedged detach the 0.1 s left before the margin.
+    assert spent == pytest.approx([0.8, 0.1])
     assert not leftover
     assert context.browser_health.consecutive_timeouts == 0
     assert context.browser_health.stuck_operations == set()
