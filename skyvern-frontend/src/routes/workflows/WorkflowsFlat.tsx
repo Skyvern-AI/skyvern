@@ -46,7 +46,7 @@ import {
 } from "@/util/runWithConcurrency";
 import { bulkResultToast } from "@/util/bulkResultToast";
 import { getUniqueSlugForFolder } from "@/util/folderSlug";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import {
   BookmarkFilledIcon,
   ChevronDownIcon,
@@ -165,7 +165,7 @@ function WorkflowsFlat() {
     open: boolean;
     targets: string[];
   }>({ open: false, targets: [] });
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const itemsPerPage = searchParams.get("page_size")
     ? Number(searchParams.get("page_size"))
     : 10;

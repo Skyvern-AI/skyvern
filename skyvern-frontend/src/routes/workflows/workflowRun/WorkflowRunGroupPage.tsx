@@ -22,7 +22,7 @@ import {
 } from "@/store/ActiveOrgContext";
 import { downloadBlob } from "@/util/downloadBlob";
 import { runWithConcurrency } from "@/util/runWithConcurrency";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import {
   OUTCOME_CLASS,
   OUTCOME_LABEL,
@@ -132,7 +132,7 @@ function WorkflowRunGroupPage() {
   const query = useGroup(groupId ?? null);
   const group = query.data;
   const [searchParams, setSearchParams] = useSearchParams();
-  const requestedPage = Number.parseInt(searchParams.get("page") ?? "1", 10);
+  const requestedPage = parsePageParam(searchParams.get("page"));
   const credentialGetter = useCredentialGetter();
   const scope = getActiveOrgQueryKeyScope(useActiveOrgId());
   const [confirmStop, setConfirmStop] = useState(false);
@@ -143,9 +143,7 @@ function WorkflowRunGroupPage() {
 
   const items = group?.items ?? [];
   const pageCount = Math.max(Math.ceil(items.length / PAGE_SIZE), 1);
-  const page = Number.isNaN(requestedPage)
-    ? 0
-    : Math.min(Math.max(requestedPage - 1, 0), pageCount - 1);
+  const page = Math.min(requestedPage - 1, pageCount - 1);
   const visible = items.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const runs = useQueries({
     queries: visible.map((item) => ({
