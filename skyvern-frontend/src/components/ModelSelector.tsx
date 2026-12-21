@@ -39,6 +39,9 @@ const enterpriseModelNames = new Set<string>([
   "claude-opus-4-8",
   "claude-opus-5",
   "claude-opus-5-5",
+  "claude-opus-5-6",
+  "claude-opus-5-6-medium",
+  "claude-opus-5-6-high",
 ]);
 
 function ModelSelector({
