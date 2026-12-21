@@ -1,5 +1,6 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { parseServerDate } from "./timeFormat";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -9,9 +10,8 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Server stamps without an offset are UTC.
 export function parseServerStamp(stamp: string): number {
-  return Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(stamp) ? stamp : `${stamp}Z`);
+  return parseServerDate(stamp)?.getTime() ?? NaN;
 }
 
 // Stopwatch style: "2:05", and "1:02:05" once it passes an hour.
@@ -59,19 +59,7 @@ export function toDate(
   time: string,
   defaultDate: Date | null = new Date(0),
 ): Date | null {
-  time = time.replace(/\.(\d{3})\d*/, ".$1");
-
-  if (!time.endsWith("Z")) {
-    time += "Z";
-  }
-
-  const date = new Date(time);
-
-  if (isNaN(date.getTime())) {
-    return defaultDate;
-  }
-
-  return date;
+  return parseServerDate(time) ?? defaultDate;
 }
 
 /** Returns a date in the format 'July 14th at 4:52pm' */
