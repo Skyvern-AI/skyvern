@@ -216,6 +216,8 @@ function WorkflowSettingsEditor({
   );
 }
 
+const noFollowers = () => 0;
+
 function WorkflowSettingsEditorBody({
   blockId,
   data,
@@ -226,7 +228,12 @@ function WorkflowSettingsEditorBody({
   forceLocked: boolean;
 }) {
   const workflowPermanentId = useWorkflowPermanentId();
-  const { workflowCuratorSettings: CuratorSettings } = usePageSlots();
+  const {
+    workflowCuratorSettings: CuratorSettings,
+    workflowFollowers: Followers,
+    useWorkflowFollowerCount = noFollowers,
+  } = usePageSlots();
+  const followerCount = useWorkflowFollowerCount(workflowPermanentId ?? "");
   const nodes = useNodes<AppNode>();
   const readOnly = useWorkflowScopeReadOnly();
   const storeLocked = useWorkflowYamlEditorStore(selectEditorMutationLocked);
@@ -719,13 +726,30 @@ function WorkflowSettingsEditorBody({
         </SettingsGroup>
         <SettingsGroup
           id="webhook"
-          title="Webhook"
-          summary={summaries.webhook}
+          title={Followers ? "When it ends" : "Webhook"}
+          summary={
+            followerCount
+              ? [
+                  {
+                    text: `${followerCount} agent${followerCount === 1 ? "" : "s"}`,
+                    changed: true,
+                  },
+                  ...summaries.webhook,
+                ]
+              : summaries.webhook
+          }
           locked={mutationLocked}
         >
+          {Followers && workflowPermanentId ? (
+            <Followers workflowPermanentId={workflowPermanentId} />
+          ) : null}
           <div className="space-y-2">
             <div className="flex gap-2">
-              <Label>Webhook Callback URL</Label>
+              <Label>
+                {Followers
+                  ? "Send the result to a URL"
+                  : "Webhook Callback URL"}
+              </Label>
               <HelpTooltip content="The URL of a webhook endpoint to send the agent results" />
             </div>
             <Input

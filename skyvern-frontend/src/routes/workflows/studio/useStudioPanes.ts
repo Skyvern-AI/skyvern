@@ -99,7 +99,11 @@ export function useOpenTriggers() {
     inDoc,
     open: (triggerId: string | null) => {
       const requestFocus = () =>
-        useTriggerFocusStore.setState({ triggerId, request: Date.now() });
+        useTriggerFocusStore.setState({
+          triggerId,
+          workflowPermanentId: null,
+          request: Date.now(),
+        });
       if (!inDoc) {
         requestFocus();
         openPane("triggers");
