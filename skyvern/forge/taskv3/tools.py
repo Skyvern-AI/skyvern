@@ -8022,6 +8022,10 @@ _TYPE_TARGET_PROBE_JS = (
     if (/^i?frame$/i.test(String(layer.tagName || ''))) out.occluder.frame = true;
     if (layerText.join('').trim()) { out.occluder.text = layerText; out.occluder.textCut = layerTextCut; }
     out.occluder.layerKind = layerKind;
+    if (layerKind === 'qualified') {
+      const submitter = el.closest('button, input');
+      out.nativeSubmit = !!submitter?.form && ['submit', 'image'].includes(submitter.type);
+    }
     // Which layer node this is, and the state of its controls, kept only in a realm the page cannot read or patch
     // (the same trust allowOwnLabel grants): a page that could reach the table could make one layer pass for another.
     if (LAYER_IDENTITY && layerKind === 'qualified' && arg.allowOwnLabel === true) {
@@ -19579,10 +19583,30 @@ def build_browser_tools(
             if _reach_probe_needed(reach_verdict):
                 reach_pre = cover_pre = await _probe_evaluate(page, _TYPE_TARGET_PROBE_JS, selector, pre_click_arg)
             elif _reach_hit_class(reach_verdict) == "non_target":
-                # Kept out of reach_pre, so it changes no dispatch decision.
+                # Read the cover without opting into label or toggle handling.
                 cover_pre = await _probe_evaluate(page, _CLICK_COVER_PROBE_JS, selector, pre_click_arg)
+            elif _reach_hit_class(reach_verdict) == "unknown" and any(
+                frame.parent_frame is not None and CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")
+                for frame in _current_page().frames
+            ):
+                # The in-page selector probe cannot resolve Playwright-only selectors. Use the driver to resolve
+                # the same target when there is a possible verification frame, then make the same cover reading.
+                async with asyncio.timeout(_LAYER_CHECK_TIMEOUT_SECONDS):
+                    cover_pre = await page.locator(selector).evaluate(
+                        f"(el) => ({_CLICK_COVER_PROBE_JS})({{sel: '', el, allowOwnLabel: false}})"
+                    )
         except Exception:
             reach_pre = None
+        # A queued click can land as soon as a verification overlay disappears, even if the site already resumed
+        # the first submission. Refuse the covered submit before the driver starts its actionability wait.
+        if isinstance(cover_pre, dict) and cover_pre.get("nativeSubmit") and cover_pre.get("occluded"):
+            layer = cover_pre.get("occluder")
+            if isinstance(layer, dict) and not cover_pre.get("ownLabel"):
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(_LAYER_CHECK_TIMEOUT_SECONDS):
+                        await _annotate_challenge_frame(page, _current_page(), layer, require_on_screen=True)
+                if layer.get("challengeFrame"):
+                    return _covered_error(selector, layer, verb="clicked")
         enable_deadline = time.monotonic() + _DISABLED_CLICK_GRACE_SECONDS
 
         async def _gate_refuses() -> bool:
@@ -20169,7 +20193,9 @@ def build_browser_tools(
         await _note_frame_work("drop", realm, durable_target, result)
         return result
 
-    async def _annotate_challenge_frame(realm: Any, top_page: Any, occluder: dict[str, Any] | None) -> None:
+    async def _annotate_challenge_frame(
+        realm: Any, top_page: Any, occluder: dict[str, Any] | None, *, require_on_screen: bool = False
+    ) -> None:
         # A clipped reading names no layer, so the cover marker this scan looks for was never
         # planted and the walk below can only ever answer "no" -- at the cost of a frame_element()
         # and an is_visible() per challenge-vendor frame. Refused here rather than at the call sites
@@ -20200,6 +20226,8 @@ def build_browser_tools(
                             rendered = False
                             break
                     if rendered and await handles[-1].evaluate(_HOST_INSIDE_COVER_JS, _COVER_ANCESTOR_WALK_LIMIT):
+                        if require_on_screen and not (await challenge_frame_reading([frame])).rendered:
+                            continue
                         occluder["challengeFrame"] = parsed.hostname
                         return
                 except Exception:
