@@ -83,6 +83,7 @@ from .types.task_run_response import TaskRunResponse
 from .types.totp_code import TotpCode
 from .types.update_browser_profile_request_proxy_location import UpdateBrowserProfileRequestProxyLocation
 from .types.upload_file_response import UploadFileResponse
+from .types.webhook_headers_response import WebhookHeadersResponse
 from .types.workflow import Workflow
 from .types.workflow_create_yaml_request import WorkflowCreateYamlRequest
 from .types.workflow_run import WorkflowRun
@@ -2593,6 +2594,129 @@ class RawSkyvern:
                     ),
                 )
                 return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[WebhookHeadersResponse]:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[WebhookHeadersResponse]
+            The organization's webhook origins and masked headers.
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[WebhookHeadersResponse]:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            One to ten HTTP or HTTPS origins when headers are set.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[WebhookHeadersResponse]
+            The updated origins and masked headers.
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="PUT",
+            json={
+                "origins": origins,
+                "headers": headers,
+            },
+            headers={
+                "content-type": "application/json",
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -9334,6 +9458,129 @@ class AsyncRawSkyvern:
                     ),
                 )
                 return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[WebhookHeadersResponse]:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[WebhookHeadersResponse]
+            The organization's webhook origins and masked headers.
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[WebhookHeadersResponse]:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            One to ten HTTP or HTTPS origins when headers are set.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[WebhookHeadersResponse]
+            The updated origins and masked headers.
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="PUT",
+            json={
+                "origins": origins,
+                "headers": headers,
+            },
+            headers={
+                "content-type": "application/json",
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),

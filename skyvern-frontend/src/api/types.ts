@@ -255,6 +255,16 @@ export type ApiKeyApiResponse = {
   valid: boolean;
 };
 
+export type WebhookHeadersResponse = {
+  origins: string[];
+  headers: Record<string, "***">;
+};
+
+export type UpdateWebhookHeadersRequest = {
+  origins: string[];
+  headers: Record<string, string>;
+};
+
 export type OnePasswordTokenSource = "organization" | "instance_default";
 
 export type OnePasswordTokenStatus = {

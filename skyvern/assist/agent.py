@@ -12,12 +12,13 @@ import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import IO, Any
 
 import httpx
 import httpx2
+import structlog
 from anthropic import (
     APIConnectionError,
     APIStatusError,
@@ -42,15 +43,21 @@ from skyvern.assist.session import Session, save_workflow
 from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, SkyvernAccount, account_tools, shown_value
 from skyvern.assist.ui_tree import (
     DROPPED_TREE,
+    HANDS_SECONDS,
     NO_TREE,
     UI_ACTION_TOOLS,
     UI_TREE_PROMPT,
+    AgentDesktop,
+    AgentDesktopError,
     UiDesk,
     find_agent_desktop,
+    hands_combo,
     is_tree_text,
     open_ui_desk,
 )
 from skyvern.constants import SCROLL_AMOUNT_MULTIPLIER
+
+LOG = structlog.get_logger()
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 # The hosted model's "let the server pick" id; GET {SKYVERN_BASE_URL}/v1/assist/model/v1/models lists the others.
@@ -73,6 +80,9 @@ THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 # requests set drop_block and the API drops those blocks instead of refusing the request.
 SCREENSHOTS_HELD = 8
 SCREENSHOTS_KEPT = 3
+# How often an agent-desktop action checks whether the person took over.
+TAKEOVER_POLL_SECONDS = 0.05
+POINTS_PER_WHEEL_LINE = 10
 DROPPED_SCREENSHOT = "[An older screenshot was removed to keep the request small.]"
 ADAPTIVE_DROP_BLOCK = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
 MAX_WAIT_SECONDS = 30
@@ -564,12 +574,20 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         self.frame_id: str | None = None
         self.frame_size = (0, 0)
         self.pointer: tuple[int, int] | None = None
+        # While the helper holds the left button, input must reach apps as a drag, which only the helper sends. A
+        # takeover lets the button go, so this holds the pause count at the press.
+        self.button_down_at: int | None = None
         self.frame_pauses = 0
         # Set once the model asks confirm_action in a turn: input planned in the same turn didn't see the answer.
         self.after_confirm = False
         # Set once a Skyvern run starts on this computer: that run owns the mouse and keyboard from then on.
         self.handed_over = False
         self.lock_watch: asyncio.Task[None] | None = None
+        # agent-desktop, once it can act: with the real pointer it drives the mouse and keyboard; otherwise clicks and
+        # plain keys go to their window without the pointer.
+        self.hands: AgentDesktop | None = None
+        # Set from the helper's hello: the agent drives the person's own pointer, which the helper outlines.
+        self.real_pointer = False
 
     async def frame_after_action(self) -> list[Any]:
         try:
@@ -625,7 +643,7 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         if keys:
             raise ToolError(f"Holding {keys!r} during a mouse action is not supported.")
 
-    async def send(self, label: str, action: dict[str, Any]) -> None:
+    def check(self) -> None:
         if self.frame_id is None:
             raise ToolError("There is no current screenshot, so nothing was sent. Take a screenshot.")
         if self.after_confirm:
@@ -634,11 +652,21 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
             raise ToolError(REFUSALS["handed_over"])
         if self.frame_pauses != self.control.pauses or self.control.paused:
             raise ToolError(REFUSALS["paused"])
+
+    async def send(self, label: str, action: dict[str, Any]) -> None:
+        self.check()
         self.control.status(label)
         started = time.monotonic()
+        await self.input_request("input", action)
+        self.timing.action(label, time.monotonic() - started, action)
+
+    async def input_request(self, op: str, action: dict[str, Any]) -> dict[str, Any] | None:
         try:
-            await self.helper.request("input", frame_id=self.frame_id, action=action)
+            return await self.helper.request(op, frame_id=self.frame_id, action=action)
         except HelperError as error:
+            if op == "target" and error.code in ("unknown_op", "no_panel", "no_geometry"):
+                # An older helper, or one without its panel: the action goes the usual way.
+                return None
             if error.code == "paused":
                 # The person's click or key cancelled this action: wait until they are still, then carry on.
                 self.control.yield_to_person()
@@ -650,15 +678,99 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         except HelperGone as gone:
             self.control.stop(str(gone))
             raise ToolError("The helper is gone, so nothing was sent.") from None
-        self.timing.action(label, time.monotonic() - started, action)
+
+    async def by_hands(
+        self,
+        label: str,
+        action: dict[str, Any],
+        args_for: Callable[[dict[str, Any]], list[str] | None],
+        target: dict[str, Any] | None = None,
+    ) -> bool:
+        """Send an action through agent-desktop. False means it wasn't sent and the helper should send it the usual
+        way. target is what the helper checks and locates, when it differs from the helper's own action."""
+        # While the helper holds the left button, anything else must come from the helper too, so apps see a drag.
+        if self.hands is None or self.button_down_at == self.control.pauses:
+            return False
+        self.check()
+        reply = await self.input_request("target", target or action)
+        if reply is None:
+            return False
+        cut_short = False
+        try:
+            args = args_for(reply)
+            if args is None:
+                return False
+            # The person may have taken over while the helper answered, and agent-desktop doesn't know about pauses.
+            self.check()
+            self.control.status(label)
+            started = time.monotonic()
+            try:
+                run = self.hands.run(*args, seconds=HANDS_SECONDS)
+                cut_short = True
+                await self.until_taken_over(run)
+                cut_short = False
+            except AgentDesktopError as error:
+                if error.retry == "safe":
+                    cut_short = False
+                    LOG.info("agent-desktop did not send it; the helper will", code=error.code, action=action["kind"])
+                    return False
+                raise ToolError(
+                    f"{error} It is not known whether this happened: take a screenshot before you go on."
+                ) from None
+            self.timing.action(label, time.monotonic() - started, {**action, "via": "agent-desktop"})
+            return True
+        finally:
+            # Ends the helper's window in which untagged input counts as the agent's, and starts the settle wait. An
+            # action that a takeover, Stop, a timeout or an error cut short may have left a button or key down, which the
+            # helper lets go.
+            with contextlib.suppress(HelperError, HelperGone):
+                await self.helper.request("sent", release=cut_short)
+
+    async def until_taken_over(self, run: Coroutine[Any, Any, dict[str, Any]]) -> None:
+        """Run an agent-desktop call, stopping it when the person takes over, as the helper cancels its own input."""
+        pauses = self.control.pauses
+        task = asyncio.ensure_future(run)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=TAKEOVER_POLL_SECONDS)
+                if done:
+                    task.result()
+                    return
+                if self.control.pauses != pauses or self.control.paused or self.control.stopped:
+                    break
+        finally:
+            # Also reached when Stop cancels this coroutine, which must not leave agent-desktop running.
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, AgentDesktopError):
+                    await task
+        who = "Stop was pressed" if self.control.stopped else "The person took control"
+        raise ToolError(
+            f"{who} during this action, so it was stopped and may be half done, and any held button or key was let "
+            "go. Take a new screenshot before you go on."
+        )
+
+    def real_hands(self) -> bool:
+        return self.hands is not None and self.real_pointer
 
     async def click(self, coordinate: list[int] | None, keys: str | None, button: str, repeat: int) -> None:
         self.held(keys)
         x, y = self.point(coordinate)
         name = {1: "click", 2: "double-click", 3: "triple-click"}[repeat]
-        await self.send(
-            f"{button} {name} ({x}, {y})", {"kind": "click", "x": x, "y": y, "button": button, "repeat": repeat}
-        )
+        label = f"{button} {name} ({x}, {y})"
+        action = {"kind": "click", "x": x, "y": y, "button": button, "repeat": repeat}
+
+        def real_click(reply: dict[str, Any]) -> list[str] | None:
+            window, at = reply.get("window"), screen_point(reply.get("screen"))
+            # Skyvern's own windows answer only the person, and the helper never presses the panel's buttons.
+            if at is None or (isinstance(window, dict) and UiDesk.is_own_app(window.get("app"))):
+                return None
+            return ["--headed", "mouse-click", f"--xy={at}", f"--button={button}", f"--count={repeat}"]
+
+        # With the agent cursor, clicks stay on the helper: its border window covers every point during a run, so
+        # agent-desktop refuses a click by window id.
+        if not self.real_hands() or not await self.by_hands(label, action, real_click):
+            await self.send(label, action)
         self.pointer = (x, y)
 
     async def screenshot(self, context: BetaToolsetCallContext, input: BaseModel) -> BetaScreenshotResult:
@@ -702,14 +814,29 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
 
     async def mouse_move(self, context: BetaToolsetCallContext, input: Any) -> None:
         x, y = self.point(input.coordinate)
-        await self.send(f"move ({x}, {y})", {"kind": "move", "x": x, "y": y})
+        label, action = f"move ({x}, {y})", {"kind": "move", "x": x, "y": y}
+
+        def real_move(reply: dict[str, Any]) -> list[str] | None:
+            at = screen_point(reply.get("screen"))
+            return None if at is None else ["--headed", "mouse-move", f"--xy={at}"]
+
+        if not self.real_hands() or not await self.by_hands(label, action, real_move):
+            await self.send(label, action)
         self.pointer = (x, y)
 
+    def at_pointer(self, action: dict[str, Any]) -> dict[str, Any]:
+        # A click sent through agent-desktop does not move the helper's idea of the agent pointer, so say where it is.
+        if self.pointer is not None:
+            action["x"], action["y"] = self.pointer
+        return action
+
     async def left_mouse_down(self, context: BetaToolsetCallContext, input: Any) -> None:
-        await self.send("mouse down", {"kind": "left_mouse", "direction": "down"})
+        await self.send("mouse down", self.at_pointer({"kind": "left_mouse", "direction": "down"}))
+        self.button_down_at = self.control.pauses
 
     async def left_mouse_up(self, context: BetaToolsetCallContext, input: Any) -> None:
-        await self.send("mouse up", {"kind": "left_mouse", "direction": "up"})
+        await self.send("mouse up", self.at_pointer({"kind": "left_mouse", "direction": "up"}))
+        self.button_down_at = None
 
     async def left_click_drag(self, context: BetaToolsetCallContext, input: Any) -> None:
         self.held(input.text)
@@ -720,7 +847,17 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
             for i in range(1, DRAG_STEPS + 1)
         ]
         action = {"kind": "drag", "start_x": start[0], "start_y": start[1], "path": path}
-        await self.send(f"drag {start} -> {end}", action)
+        label = f"drag {start} -> {end}"
+
+        def real_drag(reply: dict[str, Any]) -> list[str] | None:
+            source, to = screen_point(reply.get("start")), screen_point(reply.get("screen"))
+            if source is None or to is None:
+                return None
+            return ["--headed", "drag", f"--from-xy={source}", f"--to-xy={to}"]
+
+        located = {"kind": "drag", "start_x": start[0], "start_y": start[1], "x": end[0], "y": end[1]}
+        if not self.real_hands() or not await self.by_hands(label, action, real_drag, located):
+            await self.send(label, action)
         self.pointer = end
 
     async def scroll(self, context: BetaToolsetCallContext, input: Any) -> None:
@@ -736,7 +873,22 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         x, y = self.point(input.coordinate)
         self.pointer = (x, y)
         action: dict[str, Any] = {"kind": "scroll", "scroll_x": across, "scroll_y": down, "x": x, "y": y}
-        await self.send(f"scroll {input.scroll_direction} {input.scroll_amount}", action)
+        label = f"scroll {input.scroll_direction} {input.scroll_amount}"
+        # agent-desktop counts wheel lines, positive up and right; AppKit scrolls about 10 points a line, so this
+        # matches the helper's pixel scroll.
+        lines = round(SCROLL_AMOUNT_MULTIPLIER * input.scroll_amount / POINTS_PER_WHEEL_LINE)
+        lines *= 1 if input.scroll_direction in ("up", "right") else -1
+        dx, dy = (lines, 0) if input.scroll_direction in ("left", "right") else (0, lines)
+
+        def real_scroll(reply: dict[str, Any]) -> list[str] | None:
+            screen = reply.get("screen")
+            if screen_point(screen) is None or not isinstance(screen, dict):
+                return None
+            at = f"--x={float(screen['x']):.1f}", f"--y={float(screen['y']):.1f}"
+            return ["--headed", "mouse-wheel", *at, f"--dy={dy}", f"--dx={dx}"]
+
+        if not self.real_hands() or not await self.by_hands(label, action, real_scroll):
+            await self.send(label, action)
 
     async def type(self, context: BetaToolsetCallContext, input: Any) -> None:
         if len(input.text) > MAX_TYPED_CHARACTERS:
@@ -749,7 +901,18 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         if not 1 <= repeat <= MAX_KEY_REPEAT:
             raise ToolError(f"Repeat a key 1 to {MAX_KEY_REPEAT} times at a time.")
         times = f" x{repeat}" if repeat > 1 else ""
-        await self.send(f"key {input.text}{times}", {"kind": "key", "keys": input.text.split("+"), "repeat": repeat})
+        label, action = f"key {input.text}{times}", {"kind": "key", "keys": input.text.split("+"), "repeat": repeat}
+        combo = hands_combo(input.text, shortcuts=self.real_pointer) if repeat == 1 else None
+
+        def front_press(reply: dict[str, Any]) -> list[str] | None:
+            app = str(reply.get("front_app") or "")
+            if combo is None or not app or UiDesk.is_own_app(app):
+                return None
+            headed = ["--headed"] if self.real_pointer else []
+            return [*headed, "press", f"--app={app}", "--", combo]
+
+        if combo is None or not await self.by_hands(label, action, front_press):
+            await self.send(label, action)
 
     async def hold_key(self, context: BetaToolsetCallContext, input: Any) -> None:
         if not 0 <= input.duration <= MAX_WAIT_SECONDS:
@@ -761,6 +924,13 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         if not 0 <= input.duration <= MAX_WAIT_SECONDS:
             raise ToolError(f"Wait at most {MAX_WAIT_SECONDS} seconds at a time.")
         await self.send(f"wait {input.duration}s", {"kind": "wait", "seconds": input.duration})
+
+
+def screen_point(point: Any) -> str | None:
+    """A helper's global screen point as agent-desktop's x,y, or None when the helper gave none."""
+    if not isinstance(point, dict) or not all(isinstance(point.get(axis), int | float) for axis in ("x", "y")):
+        return None
+    return f"{float(point['x']):.1f},{float(point['y']):.1f}"
 
 
 def recorded_reply(reply: dict[str, Any]) -> dict[str, Any]:
@@ -1000,6 +1170,7 @@ async def run_assist(
     if control.auto_approve:
         out("Auto-approve is on: confirmations are skipped.")
     desk = AssistDesk(helper, control, timing, options.max_width or frame_width(hello))
+    desk.real_pointer = hello.get("pointer") == "real"
     control.status("Looking at the screen")
     if not await control.wait_running():
         return Outcome("stopped", f"Stopped: {control.stopped}.", "")

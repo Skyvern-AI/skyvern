@@ -286,6 +286,8 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.ui_session.create_ui_session_token": "ui_session.create",
     "skyvern.forge.sdk.routes.webhooks.preview_webhook_replay": "webhook.read",
     "skyvern.forge.sdk.routes.webhooks.trigger_webhook_replay": "webhook.trigger",
+    "skyvern.forge.sdk.routes.webhooks.get_webhook_headers": "organization.settings.read",
+    "skyvern.forge.sdk.routes.webhooks.update_webhook_headers": "organization.settings.update",
     "skyvern.forge.sdk.routes.ember.list_ember_chats": EMBER_READ_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_apply_proposed_workflow": "workflow.update",
     "skyvern.forge.sdk.routes.ember.ember_cancel": EMBER_MANAGE_ACTION,

@@ -59,6 +59,7 @@ from skyvern.schemas.workflows import WorkflowRetryPolicy
 from skyvern.services import run_service
 from skyvern.services import webhook_delivery as webhook_delivery_module
 from skyvern.services import webhook_service as replay_service
+from skyvern.services.webhook_headers import UnreadableWebhookHeaders, WebhookHeadersLoadError
 from tests.unit.force_stub_app import released_session_stub
 from tests.unit.forge_log_capture import capture_runtime_logs
 from tests.unit.scoped_asyncio import ScopedAsyncio
@@ -2260,6 +2261,8 @@ async def test_exhausted_webhook_attributes_real_connection_failures(
             _connect_error_caused_by(OSError(errno.EMFILE, "Too many open files")),
             WebhookDeliveryStatus.exhausted_platform,
         ),
+        (WebhookHeadersLoadError(), WebhookDeliveryStatus.exhausted_platform),
+        (UnreadableWebhookHeaders(), WebhookDeliveryStatus.exhausted_platform),
         (httpx.ProxyError("NAT egress proxy request failed"), WebhookDeliveryStatus.exhausted_platform),
         (
             httpx.HTTPStatusError(
@@ -2277,6 +2280,8 @@ async def test_exhausted_webhook_attributes_real_connection_failures(
         "read-timeout",
         "customer-certificate-invalid",
         "local-file-descriptors-exhausted",
+        "headers-load-failed",
+        "headers-unreadable",
         "egress-proxy-unreachable",
         "egress-proxy-5xx",
     ],
@@ -3030,6 +3035,12 @@ async def test_replay_projection_write_failure_preserves_http_result(monkeypatch
 
 @pytest.mark.asyncio
 async def test_webhook_preview_and_override_replay_redact_browser_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = json.dumps({"origins": ["https://example.test"], "headers": {"X-Hook": "test-header-value"}})
+    monkeypatch.setattr(
+        replay_service.app.DATABASE.organizations,
+        "get_valid_org_auth_token",
+        AsyncMock(return_value=SimpleNamespace(token=token)),
+    )
     organization_id = "org_webhook_redaction"
     workflow_run_id = "wr_webhook_redaction"
     session_id = "pbs_webhook_redaction"
@@ -3103,6 +3114,9 @@ async def test_webhook_preview_and_override_replay_redact_browser_address(monkey
         principal=principal,
     )
 
+    for result in (preview, replay):
+        assert result.headers["X-Hook"] == "***"
+        assert "test-header-value" not in result.model_dump_json()
     assert json.loads(preview.payload)["browser_address"] is None
     assert json.loads(replay.payload)["browser_address"] is None
     assert "secret" not in preview.payload

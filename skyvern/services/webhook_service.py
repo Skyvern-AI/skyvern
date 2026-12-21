@@ -46,9 +46,18 @@ from skyvern.schemas.runs import (
 from skyvern.schemas.webhooks import RunWebhookPreviewResponse, RunWebhookReplayResponse
 from skyvern.services import run_service, task_v2_service
 from skyvern.services.webhook_delivery import log_workflow_webhook_delivery_finalized
+from skyvern.services.webhook_headers import (
+    UnreadableWebhookHeaders,
+    WebhookHeadersConfig,
+    get_organization_webhook_headers,
+    headers_for_url,
+    merge_webhook_headers,
+)
+from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import redact_url_for_display, validate_fetch_url_with_resolved_ips
 
 LOG = structlog.get_logger()
+UNREADABLE_HEADERS_DETAIL = "The saved webhook headers cannot be read. Save them again."
 
 
 @dataclass
@@ -57,6 +66,13 @@ class _WebhookPayload:
     run_type: str
     payload: dict
     default_webhook_url: str | None
+
+
+async def get_webhook_headers_for_api(organization_id: str) -> WebhookHeadersConfig:
+    try:
+        return await get_organization_webhook_headers(organization_id)
+    except UnreadableWebhookHeaders:
+        raise SkyvernHTTPException(UNREADABLE_HEADERS_DETAIL, status_code=status.HTTP_409_CONFLICT) from None
 
 
 async def build_run_preview(
@@ -68,12 +84,16 @@ async def build_run_preview(
         payload = await _build_webhook_payload(organization_id=organization_id, run_id=run_id, principal=principal)
     api_key = await _get_api_key(organization_id=organization_id)
     signed_data = generate_skyvern_webhook_signature(payload=payload.payload, api_key=api_key)
+    custom_headers = {}
+    if payload.default_webhook_url:
+        config = await get_webhook_headers_for_api(organization_id)
+        custom_headers = headers_for_url(config, payload.default_webhook_url)
     return RunWebhookPreviewResponse(
         run_id=payload.run_id,
         run_type=payload.run_type,
         default_webhook_url=payload.default_webhook_url,
         payload=signed_data.signed_payload,
-        headers=signed_data.headers,
+        headers=merge_webhook_headers(signed_data.headers, mask_header_values(custom_headers) or {}),
     )
 
 
@@ -123,10 +143,12 @@ async def replay_run_webhook(
 
     validated_url, resolved_ips = await _validate_target_url(url_to_use)
 
+    config = await get_webhook_headers_for_api(organization_id)
+    custom_headers = headers_for_url(config, validated_url)
     status_code, latency_ms, error = await _deliver_webhook(
         url=validated_url,
         payload=signed_data.signed_payload,
-        headers=signed_data.headers,
+        headers=merge_webhook_headers(signed_data.headers, custom_headers),
         organization_id=organization_id,
         run_id=run_id,
         resolved_ips=resolved_ips,
@@ -170,7 +192,7 @@ async def replay_run_webhook(
         default_webhook_url=payload.default_webhook_url,
         target_webhook_url=validated_url,
         payload=signed_data.signed_payload,
-        headers=signed_data.headers,
+        headers=merge_webhook_headers(signed_data.headers, mask_header_values(custom_headers) or {}),
         status_code=status_code,
         latency_ms=latency_ms,
         error=error,

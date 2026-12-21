@@ -1,6 +1,21 @@
 from pydantic import BaseModel, Field
 
 
+class WebhookHeadersResponse(BaseModel):
+    origins: list[str] = Field(description="Normalized origins that receive the headers.")
+    headers: dict[str, str] = Field(description="Webhook header names with each value masked as ***.")
+
+
+class UpdateWebhookHeadersRequest(BaseModel):
+    origins: list[str] = Field(
+        default_factory=list, description="One to ten HTTP or HTTPS origins when headers are set."
+    )
+    headers: dict[str, str] = Field(
+        description="Up to ten headers. Use *** to keep a saved value with the same name. Send {} to clear all headers.",
+        repr=False,
+    )
+
+
 class RunWebhookPreviewResponse(BaseModel):
     run_id: str = Field(..., description="Identifier of the run whose payload is being replayed")
     run_type: str = Field(..., description="Run type associated with the payload")

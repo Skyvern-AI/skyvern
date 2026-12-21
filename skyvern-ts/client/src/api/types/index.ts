@@ -252,6 +252,7 @@ export * from "./WaitBlockYaml.js";
 export * from "./WebSearchBlock.js";
 export * from "./WebSearchBlockParametersItem.js";
 export * from "./WebSearchBlockYaml.js";
+export * from "./WebhookHeadersResponse.js";
 export * from "./WhileLoopBlock.js";
 export * from "./WhileLoopBlockCondition.js";
 export * from "./WhileLoopBlockLoopBlocksItem.js";

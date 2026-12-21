@@ -38,6 +38,9 @@ vi.mock("@/components/CustomLLMConfigForm", () => ({
 vi.mock("@/components/OrgLLMDefaultsCard", () => ({
   OrgLLMDefaultsCard: () => null,
 }));
+vi.mock("@/components/WebhookHeadersCard", () => ({
+  WebhookHeadersCard: () => null,
+}));
 vi.mock("@/components/GoogleOAuthClientConfigForm", () => ({
   GoogleOAuthClientConfigForm: () => null,
 }));

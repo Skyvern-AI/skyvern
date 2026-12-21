@@ -714,3 +714,110 @@ const result = await skyvern.retryRunWebhook("tsk_v2_123");
 console.log(result);
 ```
 </CodeGroup>
+
+---
+
+### get_webhook_headers
+
+List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+<Note>The TypeScript SDK has `getWebhookHeaders` from the first release after 1.0.59.</Note>
+
+<CodeGroup>
+```python Python
+await skyvern.get_webhook_headers() -> WebhookHeadersResponse
+```
+</CodeGroup>
+
+**Returns** `WebhookHeadersResponse` — The organization's webhook origins and masked headers.
+
+<Accordion title="WebhookHeadersResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `origins` | `list[str]` | Normalized origins that receive the headers. |
+| `headers` | `dict[str, str]` | Webhook header names with each value masked as ***. |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.get_webhook_headers()
+    print(result)
+
+
+asyncio.run(main())
+```
+</CodeGroup>
+
+---
+
+### update_webhook_headers
+
+Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+<Note>The TypeScript SDK has `updateWebhookHeaders` from the first release after 1.0.59.</Note>
+
+<CodeGroup>
+```python Python
+await skyvern.update_webhook_headers(
+    *,
+    headers: dict[str, str],
+    origins: Sequence[str] | None = ...,
+) -> WebhookHeadersResponse
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"headers"} type={"dict[str, str]"} required>
+Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+</ParamField>
+
+<ParamField path={"origins"} type={"Sequence[str] | None"}>
+One to ten HTTP or HTTPS origins when headers are set.
+
+Sent only when you pass it
+</ParamField>
+
+**Returns** `WebhookHeadersResponse` — The updated origins and masked headers.
+
+<Accordion title="WebhookHeadersResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `origins` | `list[str]` | Normalized origins that receive the headers. |
+| `headers` | `dict[str, str]` | Webhook header names with each value masked as ***. |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.update_webhook_headers(
+        headers={"Authorization": "Bearer <your-gateway-token>"},
+        origins=["https://gateway.example.com"],
+    )
+    print(result)
+
+
+asyncio.run(main())
+```
+</CodeGroup>

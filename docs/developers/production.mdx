@@ -128,6 +128,93 @@ Skyvern hides saved header values. `extra_http_headers` and `cdp_connect_headers
 
 <WebhookSignatureVerification />
 
+### Send your own headers
+
+Your API gateway can authenticate each webhook request before your code runs. Skyvern adds your organization's saved headers to every run webhook it sends to the origins you list. Verify the signature as usual.
+
+On Skyvern Cloud, open **Settings → General → Webhook Headers**. If you host Skyvern yourself, open **Settings → Webhook Headers**. The card lists origins as **Allowed Addresses**.
+
+You can also use the API, or an SDK version after 1.0.59. This example saves a bearer token for `https://gateway.example.com`.
+
+<CodeGroup>
+```python Python
+await client.update_webhook_headers(
+    origins=["https://gateway.example.com"],
+    headers={"Authorization": "Bearer <your-gateway-token>"},
+)
+```
+
+```typescript TypeScript
+await client.updateWebhookHeaders({
+  origins: ["https://gateway.example.com"],
+  headers: { Authorization: "Bearer <your-gateway-token>" },
+});
+```
+
+```bash cURL
+curl -X PUT "https://api.skyvern.com/v1/webhooks/headers" \
+  -H "x-api-key: $SKYVERN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "origins": ["https://gateway.example.com"],
+    "headers": {"Authorization": "Bearer <your-gateway-token>"}
+  }'
+```
+</CodeGroup>
+
+Read the configuration to check the origins and header names.
+
+<CodeGroup>
+```python Python
+config = await client.get_webhook_headers()
+```
+
+```typescript TypeScript
+const config = await client.getWebhookHeaders();
+```
+
+```bash cURL
+curl -X GET "https://api.skyvern.com/v1/webhooks/headers" \
+  -H "x-api-key: $SKYVERN_API_KEY"
+```
+</CodeGroup>
+
+The API never returns saved values. It shows `***` for each one.
+
+```json
+{
+  "origins": ["https://gateway.example.com"],
+  "headers": {"Authorization": "***"}
+}
+```
+
+If a request with your headers fails, `webhook_failure_reason` shows the status code but hides your receiver's response, which could repeat a header value. Check your receiver's logs for details.
+
+If Skyvern cannot read the saved headers, run webhooks fail and `GET /v1/webhooks/headers` returns `409`. This can happen if you change the encryption key on a self-hosted installation. Save the headers again in Settings to restore delivery.
+
+**Origins.** An origin includes the scheme (`http` or `https`), the host, and the port if it differs from the default. Leave out credentials, paths, queries, and fragments. A run can specify any webhook URL, so Skyvern sends your headers only when the URL's origin matches one you listed. In this example, `https://gateway.example.com/events` gets the headers, but `https://gateway.example.com:8443/events` does not.
+
+**Rotate or remove headers.** Each update replaces the entire configuration.
+
+- To rotate a token, send its new value.
+- To keep a saved value, send `***` with the exact same header name, including capitalization.
+- To add an origin, send every header value again.
+- To remove all headers and origins, send `{"headers": {}}`.
+
+**Limits**
+
+- You can save up to 10 headers and 10 origins. Include at least one origin when you set headers.
+- The origins, header names, and values must fit in 1,800 bytes, including JSON formatting.
+- Use one or more printable ASCII characters per value. Leave out leading and trailing spaces.
+- Use unique HTTP header names. Skyvern ignores case when it checks for duplicates and reserved names.
+- Skyvern reserves all names that start with `x-skyvern-`, plus `content-type`, `content-length`, `accept-encoding`, `connection`, `host`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `proxy-connection`, `te`, `trailer`, `transfer-encoding`, and `upgrade`.
+
+Skyvern sends your headers on task and agent run webhooks, including [retries and replays](#retries-and-replay), when the destination matches a listed origin. Skyvern omits them when it requests a one-time code from your URL.
+
+To save headers, you need permission to update organization settings. If you use an API key, use one with full access.
+
+If your webhook URL contains a username and password, its `Authorization` header replaces yours.
+
 ### Respond fast
 
 - Return a `2xx` within 30 seconds. Slower responses count as a failed attempt even if you process the payload. Queue the work and reply right away.

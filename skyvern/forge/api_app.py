@@ -722,7 +722,12 @@ def create_api_app() -> FastAPI:
             # Both validation messages and unknown field names can contain reported contact details.
             return JSONResponse(status_code=422, content={"detail": "invalid_onboarding_data"})
         sensitive_prefixes = ("/v1/credentials", "/api/v1/credentials", "/v1/browser_sessions/external")
-        sensitive_paths = ("/v1/agent_feedback", "/v1/workflow/copilot/chat-post", "/v1/ember/chat-post")
+        sensitive_paths = (
+            "/v1/agent_feedback",
+            "/v1/webhooks/headers",
+            "/v1/workflow/copilot/chat-post",
+            "/v1/ember/chat-post",
+        )
         if path not in sensitive_paths and not any(
             path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes
         ):
