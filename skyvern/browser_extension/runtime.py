@@ -12,7 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
-from weakref import WeakKeyDictionary, WeakSet
+from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 import structlog
 
@@ -21,6 +21,7 @@ from skyvern.browser_extension.broker_client import BrokerClient
 from skyvern.browser_extension.cdp_adapter import TabReconnectEvent
 from skyvern.browser_extension.errors import BrowserExtensionError, ExtensionRequestError
 from skyvern.browser_extension.event_order import EventHold
+from skyvern.browser_extension.protocol import is_tab_close_request, supports_handback
 from skyvern.browser_extension.relay import ExtensionRelayServer
 from skyvern.browser_extension.target_registry import VirtualTargetRegistry
 from skyvern.browser_extension.workstation_grant import workstation_grant_path
@@ -88,8 +89,91 @@ class _Relay(Protocol):
     async def release_tab(self, tab_id: int) -> None: ...
 
 
+@dataclass
+class _TabClose:
+    pending: int = 0
+    removed: bool = False
+    needs_closed_event: bool = False
+
+
+class _TabRequests:
+    def __init__(self, relay: _Relay) -> None:
+        self._relay = relay
+        self._closes: dict[int, _TabClose] = {}
+        self._handbacks: WeakValueDictionary[int, asyncio.Event] = WeakValueDictionary()
+        self._removals: WeakValueDictionary[int, asyncio.Future[bool]] = WeakValueDictionary()
+
+    @property
+    def connected(self) -> bool:
+        return self._relay.connected
+
+    @property
+    def scoped_tabs(self) -> list[dict]:
+        return self._relay.scoped_tabs
+
+    @scoped_tabs.setter
+    def scoped_tabs(self, tabs: list[dict]) -> None:
+        self._relay.scoped_tabs = tabs
+
+    async def ensure_root_lease(self) -> dict | None:
+        return await self._relay.ensure_root_lease()
+
+    async def release_tab(self, tab_id: int) -> None:
+        await self._relay.release_tab(tab_id)
+
+    def watch_close(self, tab_id: int) -> asyncio.Event | None:
+        if tab_id in self._closes:
+            return None
+        # Detach can remove the tab from scope before the hand-back reads its own close signal.
+        return self._handbacks.setdefault(tab_id, asyncio.Event())
+
+    def watch_removal(self, tab_id: int) -> asyncio.Future[bool]:
+        return self._removals.setdefault(tab_id, asyncio.get_running_loop().create_future())
+
+    def fail_removal_watches(self) -> None:
+        for removal in self._removals.values():
+            removal.set_result(False)
+        self._removals.clear()
+
+    def scope_removed(self, tab_id: int, *, closed: bool) -> None:
+        if (removal := self._removals.pop(tab_id, None)) is not None:
+            removal.set_result(closed)
+        if (record := self._closes.get(tab_id)) is not None:
+            record.removed = True
+            if closed:
+                record.needs_closed_event = False
+            self._forget_settled_close(tab_id, record)
+
+    def _forget_settled_close(self, tab_id: int, record: _TabClose) -> None:
+        if record.removed and not record.pending and not record.needs_closed_event:
+            del self._closes[tab_id]
+
+    async def request(self, op: str, args: dict, timeout: float = 30.0, *, hold: EventHold | None = None) -> dict:
+        if not is_tab_close_request(op, args):
+            return await self._relay.request(op, args, timeout=timeout, hold=hold)
+        tab_id = args["tabId"]
+        if (signal := self._handbacks.pop(tab_id, None)) is not None:
+            signal.set()
+        record = self._closes.setdefault(tab_id, _TabClose())
+        record.removed = False
+        record.pending += 1
+        # A debugger reply confirms dispatch, but only tabs.remove observes a cancelled close dialog.
+        if op == "debugger.send":
+            record.needs_closed_event = True
+        try:
+            result = await self._relay.request(op, args, timeout=timeout, hold=hold)
+        except ExtensionRequestError as exc:
+            if exc.code == "TAB_NOT_FOUND":
+                record.pending -= 1
+                self._forget_settled_close(tab_id, record)
+            raise
+        record.pending -= 1
+        self._forget_settled_close(tab_id, record)
+        return result
+
+
 _relay_factory: type[ExtensionRelayServer] = ExtensionRelayServer
-_adapter_factory: Callable[[VirtualTargetRegistry, _Relay], _Adapter] | None = None
+_adapter_factory: Callable[[VirtualTargetRegistry, _TabRequests], _Adapter] | None = None
 
 
 def _open_browser_process(command: list[str], *, windows: bool) -> bool:
@@ -111,9 +195,11 @@ class BrowserExtensionRuntime:
     _instance: BrowserExtensionRuntime | None = None
     _lock = asyncio.Lock()
 
-    def __init__(self, relay: _Relay, adapter: _Adapter) -> None:
+    def __init__(self, relay: _Relay, adapter: _Adapter | None = None) -> None:
         self._relay = relay
-        self._adapter = adapter
+        self._requests = _TabRequests(relay)
+        self._adapter = adapter if adapter is not None else _create_adapter(VirtualTargetRegistry(), self._requests)
+        self._extension_version: str | None = None
         self._stopped = False
         self._page_target_ids: WeakKeyDictionary[Any, str] = WeakKeyDictionary()
         self._last_page_target_ids: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
@@ -121,7 +207,7 @@ class BrowserExtensionRuntime:
         self._reconnect_replacement_pages: WeakSet[Page] = WeakSet()
         self._page_target_binding_tasks: WeakKeyDictionary[Any, asyncio.Task[str | None]] = WeakKeyDictionary()
         self._page_close_hooks: WeakSet[Any] = WeakSet()
-        adapter.set_tab_reconnect_listener(self._on_tab_reconnect)
+        self._adapter.set_tab_reconnect_listener(self._on_tab_reconnect)
 
     @classmethod
     async def get_or_start(cls, port: int | None = None) -> BrowserExtensionRuntime:
@@ -136,44 +222,37 @@ class BrowserExtensionRuntime:
                     code="UNSUPPORTED_PLATFORM",
                     platform=sys.platform,
                 )
+
+            async def handle_event(event: str, params: dict) -> None:
+                if event == "extension.hello":
+                    version = params.get("extensionVersion")
+                    runtime._extension_version = version if isinstance(version, str) else None
+                elif event == "scope.tabRemoved" and type(tab_id := params.get("tabId")) is int:
+                    runtime._requests.scope_removed(tab_id, closed=params.get("reason") == "closed")
+                await runtime._adapter.handle_extension_event(event, params)
+
+            async def on_disconnect() -> None:
+                runtime._extension_version = None
+                runtime._requests.fail_removal_watches()
+                await runtime._adapter.on_extension_disconnect()
+
             if broker_mode_enabled():
-                registry = VirtualTargetRegistry()
-                broker_adapter_holder: list[_Adapter] = []
-
-                async def handle_broker_event(event: str, params: dict) -> None:
-                    await broker_adapter_holder[0].handle_extension_event(event, params)
-
-                async def on_broker_disconnect() -> None:
-                    await broker_adapter_holder[0].on_extension_disconnect()
-
-                broker = BrokerClient(resolved_port, handle_broker_event, on_broker_disconnect)
-                broker_adapter = _create_adapter(registry, broker)
-                broker_adapter_holder.append(broker_adapter)
-                runtime = cls(broker, broker_adapter)
+                broker = BrokerClient(resolved_port, handle_event, on_disconnect)
+                runtime = cls(broker)
                 try:
-                    await broker_adapter.start()
+                    await runtime._adapter.start()
                     await broker.start()
                 except BaseException:
-                    await _cleanup_failed_start(broker, broker_adapter)
+                    await _cleanup_failed_start(broker, runtime._adapter)
                     raise
 
                 cls._instance = runtime
                 return runtime
 
             token = load_or_create_pairing_token()
-            registry = VirtualTargetRegistry()
-            adapter_holder: list[_Adapter] = []
-
-            async def handle_event(event: str, params: dict) -> None:
-                await adapter_holder[0].handle_extension_event(event, params)
-
-            async def on_disconnect() -> None:
-                await adapter_holder[0].on_extension_disconnect()
-
             relay = _relay_factory(token, resolved_port, handle_event, on_disconnect, order_debugger_events=True)
-            adapter = _create_adapter(registry, relay)
-            adapter_holder.append(adapter)
-            runtime = cls(relay, adapter)
+            runtime = cls(relay)
+            adapter = runtime._adapter
 
             try:
                 await adapter.start()
@@ -444,24 +523,59 @@ class BrowserExtensionRuntime:
         tab_id = self._adapter.scoped_tab_id_for_target(target_id) if target_id is not None else None
         if tab_id is None or self._page_is_closed(page):
             raise BrowserExtensionError("The selected page is no longer in the controlled scope")
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def on_close(*_: object) -> None:
+            if not closed.done():
+                closed.set_result(None)
+
+        page.on("close", on_close)
+        try:
+            removal = self._requests.watch_removal(tab_id)
+            try:
+                result = await self._requests.request("tabs.remove", {"tabId": tab_id})
+            except ExtensionRequestError as exc:
+                if exc.code != "TAB_NOT_FOUND":
+                    raise
+                # A rejected removal also answers TAB_NOT_FOUND: only the scope removal reason proves the close.
+                await asyncio.wait((removal, closed), return_when=asyncio.FIRST_COMPLETED)
+                if not removal.done() or not removal.result():
+                    raise
+                result = {}
+            if result.get("kept") is not True and not self._page_is_closed(page):
+                await closed
+            return result
+        finally:
+            page.remove_listener("close", on_close)
+
+    async def hand_back_page_tab(self, page: Page) -> int | Literal["upgrade_required", "close_requested"]:
+        if not supports_handback(self._extension_version):
+            return "upgrade_required"
+        await self._target_id_for_page(page)
+        tab_id = self.browser_tab_id(page)
+        if tab_id is None or self._page_is_closed(page) or not self._runtime_is_connected():
+            raise BrowserExtensionError("The selected page is no longer in the controlled scope")
+        if not supports_handback(self._extension_version):
+            return "upgrade_required"
+        close_requested = self._requests.watch_close(tab_id)
+        if close_requested is None:
+            return "close_requested"
         closed = asyncio.Event()
 
         def on_close(*_: object) -> None:
             closed.set()
 
-        page.once("close", on_close)
+        page.on("close", on_close)
         try:
-            try:
-                result = await self._relay.request("tabs.remove", {"tabId": tab_id})
-            except ExtensionRequestError as exc:
-                if exc.code != "TAB_NOT_FOUND":
-                    raise
-                result = {}
-            if result.get("kept") is not True and not self._page_is_closed(page):
-                await closed.wait()
-            return result
+            await self._requests.request("debugger.detach", {"tabId": tab_id})
+            await closed.wait()
+        except (BrowserExtensionError, TimeoutError):
+            if close_requested.is_set():
+                return "close_requested"
+            raise
         finally:
             page.remove_listener("close", on_close)
+        return "close_requested" if close_requested.is_set() else tab_id
 
     async def fill_input(self, page: Any, selector: str, text: str, *, timeout: float = 5.0) -> dict[str, Any]:
         """Send fixed input data to the selected page; never evaluate caller source."""
@@ -609,7 +723,7 @@ class BrowserExtensionRuntime:
         return _resolve_port(None)
 
 
-def _create_adapter(registry: VirtualTargetRegistry, relay: _Relay) -> _Adapter:
+def _create_adapter(registry: VirtualTargetRegistry, relay: _TabRequests) -> _Adapter:
     if _adapter_factory is not None:
         return _adapter_factory(registry, relay)
     from skyvern.browser_extension.cdp_adapter import ExtensionCdpAdapter

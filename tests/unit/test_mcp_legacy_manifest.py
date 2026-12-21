@@ -112,7 +112,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_set_session_storage": "1cdfee7cdab1cae10099634f8888b834d73e2d37e251eb78079337c3d91d092d",
     "skyvern_state_load": "0a0e90bab93ce9c33d61cd1e5f9965bf34a516a03936f6ff3e99b8d28fe15dbe",
     "skyvern_state_save": "59ec8d8dddef8e351e3cd786ae4fb5d205dee4c45187ec7fe8d48d3a60429a2f",
-    "skyvern_tab_close": "273b18bbace4c75ea1c23ba7056ba0770224a27f6e81aa72c09a925b6a8a0873",
+    # Re-frozen for the optional extension-only hand_back parameter.
+    "skyvern_tab_close": "1e1e02b67f22c0060db1f762785699db047287e5d88566538e123c026e9e07d8",
     # Re-frozen for SKY-22840: the description names the extension-only `browser_tab_id`. Description text only.
     "skyvern_tab_list": "ba0caa64ce08c27a937e519270edd9f974c6caec6e1fb6a39b6b34249b6929ca",
     "skyvern_tab_new": "677fc2136550cc9ee2a4328cee890a3ef0439c41c7febc275af195bfd21c0a33",
