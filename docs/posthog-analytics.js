@@ -385,7 +385,7 @@
         var normalized = path === "/" ? path : path.replace(/\/$/, "");
         if (
           PUBLIC_PATHS.has(normalized) ||
-          /^\/(?:blog\/(?!preview\/?$)|integrations\/|healthcare\/|finance\/|insurance\/|hr-tech\/)[a-z0-9]+(?:-[a-z0-9]+)*\/?$/.test(
+          /^\/(?:blog\/(?!preview\/?$)|integrations\/|healthcare\/|finance\/|insurance\/|hr-tech\/|compare\/)[a-z0-9]+(?:-[a-z0-9]+)*\/?$/.test(
             path,
           )
         ) {
