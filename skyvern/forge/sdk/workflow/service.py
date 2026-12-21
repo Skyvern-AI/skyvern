@@ -5835,24 +5835,6 @@ class WorkflowService:
                     status_code=HTTPStatus.BAD_REQUEST,
                 )
 
-            # Force ai_fallback=True for adaptive caching (code_version >= 2) runs.
-            # Adaptive caching requires AI fallback to self-heal when cached scripts break.
-            # Without this, a caller sending ai_fallback=false would silently disable recovery.
-            effective_code_version = (
-                workflow.code_version
-                if workflow.code_version is not None
-                else (2 if workflow.adaptive_caching else None)
-            )
-            if (effective_code_version or 0) >= 2 and (workflow_request.run_with == "code"):
-                if workflow_request.ai_fallback is False:
-                    LOG.info(
-                        "Overriding ai_fallback to True for adaptive caching run",
-                        workflow_permanent_id=workflow_permanent_id,
-                        request_run_with=workflow_request.run_with,
-                        workflow_code_version=workflow.code_version,
-                    )
-                    workflow_request.ai_fallback = True
-
             # Inherit from ambient context so descendant runs (TriggerWorkflowBlock children)
             # carry the parent's chat id forward without per-call plumbing. Resolved here so
             # the same value reaches both the DB row and the new SkyvernContext below.

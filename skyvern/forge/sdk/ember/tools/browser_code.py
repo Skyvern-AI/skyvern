@@ -92,6 +92,13 @@ MAX_VALUE_CHARS = 32_000
 SESSION_LIFETIME_SECONDS = float(TOTAL_TIMEOUT_SECONDS + HARD_BACKSTOP_ALLOWANCE_SECONDS)
 
 
+NAVIGATION_DENIED_FACT = (
+    "The browser that refused runs in Skyvern's cloud and reaches only public internet addresses. Skyvern also has a "
+    "self-hosted deployment, which an organization's administrator runs inside its own network; a browser there can "
+    "reach that network's internal addresses. It is set up outside this chat."
+)
+
+
 _TAINTED_PAGE_SENTENCE = (
     "After a test run that used a saved credential or a secret parameter in this browser, these are refused here "
     "for the rest of the turn: "
@@ -361,6 +368,8 @@ def _cell_payload(cell: BrowserCodeCellResult) -> dict[str, Any]:
     payload["operations"] = [_operation_fact(operation) for operation in cell.operations]
     if cell.operations_omitted:
         payload["operations_omitted"] = cell.operations_omitted
+    if cell.navigation_denied:
+        payload["navigation_denied"] = NAVIGATION_DENIED_FACT
     if not cell.session_alive:
         payload["session_ended"] = "the interpreter stopped; values and functions from earlier calls are gone"
     return payload
@@ -374,7 +383,11 @@ def _take_interruption_note(host: BrowserCodeHost) -> dict[str, Any]:
         payload = _cell_payload(unreturned)
         notes["previous_call_completed"] = {
             "state": "the previous run_browser_code call finished; its result was not returned",
-            **{key: payload[key] for key in ("ok", "error_code", "current_url", "operations") if key in payload},
+            **{
+                key: payload[key]
+                for key in ("ok", "error_code", "current_url", "operations", "navigation_denied")
+                if key in payload
+            },
         }
     if not host.interrupted:
         return notes

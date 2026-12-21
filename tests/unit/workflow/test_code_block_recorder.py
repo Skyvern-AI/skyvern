@@ -49,12 +49,14 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     SIGN_IN_FORM_SCRIPT,
     DocumentFailureReceipt,
+    NavigationObservation,
     PlaywrightInputDefaults,
     RecordingKeyboard,
     RecordingLocator,
     RecordingPage,
     _Recorder,
     json_safe_recorder_output,
+    navigation_observation_from_exception,
     user_code_line_from_exception,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import (
@@ -415,12 +417,6 @@ async def test_page_evaluate_records_execute_js_action() -> None:
     assert recorded[0].status == ActionStatus.completed
 
 
-def test_extract_is_absent_from_the_code_block_vocabulary() -> None:
-    """Nothing may author or preview a page.extract call in a code block."""
-    assert "extract" not in _HIGH_LEVEL_ACTION_MAP
-    assert "extract" not in _METHOD_ACTION_TYPES
-
-
 @pytest.mark.asyncio
 async def test_other_high_level_skyvern_page_calls_are_recorded() -> None:
     """High-level SkyvernPage methods without a prompt still record their action type."""
@@ -452,6 +448,7 @@ def test_recorder_maps_cover_every_action_wrapped_skyvern_page_method() -> None:
 
     for name, action_type in live.items():
         if name in excluded:
+            assert name not in recorder and name not in _METHOD_ACTION_TYPES
             continue
         assert recorder.get(name) == action_type, (
             f"SkyvernPage.{name} is @action_wrap({action_type}) but RecordingPage maps it to "
@@ -3231,6 +3228,15 @@ class DocumentEventPage(FakePage):
     def remove_listener(self, event: str, handler: Callable[[Any], None]) -> None:
         self.listeners[event].remove(handler)
 
+    def emit(self, event: str, payload: Any = None) -> None:
+        for handler in list(self.listeners.get(event, [])):
+            handler(payload)
+
+    def commit(self, url: str, frame: FakeFrame | None = None) -> None:
+        frame = self.main_frame if frame is None else frame
+        frame.url = url
+        self.emit("framenavigated", frame)
+
     def navigate(
         self,
         url: str,
@@ -3806,6 +3812,270 @@ async def test_a_failed_navigation_reports_its_own_code_and_no_document_receipt(
     assert recording.failure_document_receipt(error) is None
 
 
+class _RawCdpFrame(FakeFrame):
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self.frame_id = "main"
+
+
+_HOME = "https://app.fixture.test/home"
+_OLD = "https://app.fixture.test/old"
+_SECOND = "https://app.fixture.test/second"
+_GotoStep = Callable[[DocumentEventPage, DocumentEventPage, RecordingPage], Awaitable[bool]]
+
+
+async def _timeout_after_200(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_HOME, status=200)
+    page.commit(f"{_HOME}#top")
+    page.emit("domcontentloaded")
+    return False
+
+
+async def _stale_attempt(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_HOME)
+    page.commit(_OLD)
+    page.emit("domcontentloaded")
+    page.emit("load")
+    return False
+
+
+async def _other_tab(page: DocumentEventPage, other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    other.navigate(_HOME, status=200)
+    other.commit(_HOME)
+    other.emit("load")
+    page.navigate(_HOME)
+    return False
+
+
+async def _iframe(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_HOME, status=200)
+    child = FakeFrame("about:blank")
+    page.navigate(_HOME, frame=child, status=201)
+    page.commit(_HOME, frame=child)
+    return False
+
+
+async def _redirect_hop(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    hop = page.navigate(_HOME, status=302)
+    page.commit(_HOME)
+    page.navigate("https://app.fixture.test/login", redirected_from=hop)
+    page.emit("domcontentloaded")
+    return False
+
+
+async def _download(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_HOME, status=200, failure="net::ERR_ABORTED")
+    return False
+
+
+async def _download_after_commit(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_HOME, status=200)
+    page.commit(_HOME)
+    page.navigate("https://app.fixture.test/export", status=200, failure="net::ERR_ABORTED")
+    return False
+
+
+async def _losing_navigation_before_commit(
+    page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage
+) -> bool:
+    page.navigate(_HOME, status=200)
+    page.navigate("https://app.fixture.test/export", failure="net::ERR_ABORTED")
+    page.commit(_HOME)
+    page.emit("domcontentloaded")
+    return False
+
+
+async def _push_state_before_response(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    request = page.navigate(_HOME)
+    page.commit(f"{_HOME}#top")
+    page.emit("response", SimpleNamespace(request=request, status=200))
+    return False
+
+
+async def _goto_second(page: DocumentEventPage, recording: RecordingPage) -> None:
+    async def second(*args: Any, **kwargs: Any) -> None:
+        page.navigate(_SECOND, status=200)
+        page.commit(_SECOND)
+        page.emit("load")
+
+    page.goto = second  # type: ignore[attr-defined]
+    await recording.goto(_SECOND)
+
+
+async def _overlapping_gotos(page: DocumentEventPage, _other: DocumentEventPage, recording: RecordingPage) -> bool:
+    first = page.navigate(_HOME)
+    await _goto_second(page, recording)
+    first.failure = "net::ERR_ABORTED"
+    page.emit("requestfailed", first)
+    return False
+
+
+async def _overlapping_same_document_goto(
+    page: DocumentEventPage, _other: DocumentEventPage, recording: RecordingPage
+) -> bool:
+    await _goto_second(page, recording)
+    return False
+
+
+async def _old_document_request_first(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_SECOND, status=200)
+    page.navigate(_HOME, status=200)
+    page.commit(_HOME)
+    return False
+
+
+async def _late_milestones_from_committed_document(
+    page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage
+) -> bool:
+    page.navigate(_HOME, status=200)
+    page.emit("domcontentloaded")
+    page.emit("load")
+    return False
+
+
+async def _raw_cdp(page: DocumentEventPage, _other: DocumentEventPage, _rec: RecordingPage) -> bool:
+    page.navigate(_HOME, status=200)
+    page.commit(_HOME)
+    page.emit("domcontentloaded")
+    page.emit("load")
+    return False
+
+
+def _observed_shape(observation: NavigationObservation | None) -> dict[str, object] | None:
+    if observation is None:
+        return None
+    shape: dict[str, object] = asdict(observation)
+    assert isinstance(shape.pop("elapsed_ms"), int)
+    for name in ("commit_ms", "domcontentloaded_ms", "load_ms"):
+        value = shape[name]
+        assert value is None or (isinstance(value, int) and value >= 0)
+        shape[name] = "ms" if isinstance(value, int) else None
+    return shape
+
+
+def _unreported(attempt_id: int | None, **reported: object) -> dict[str, object]:
+    return {
+        "attempt_id": attempt_id,
+        "requested_wait_until": None,
+        "response_status": None,
+        "commit_ms": None,
+        "domcontentloaded_ms": None,
+        "load_ms": None,
+        "superseded": False,
+        **reported,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "before", "raw_cdp", "goto_kwargs", "expected"),
+    [
+        pytest.param(
+            _timeout_after_200,
+            None,
+            False,
+            {"wait_until": "load"},
+            _unreported(1, requested_wait_until="load", response_status=200, commit_ms="ms", domcontentloaded_ms="ms"),
+            id="timeout_after_200",
+        ),
+        pytest.param(
+            _timeout_after_200,
+            None,
+            False,
+            {"wait_until": []},
+            _unreported(1, response_status=200, commit_ms="ms", domcontentloaded_ms="ms"),
+            id="unhashable_wait_until",
+        ),
+        pytest.param(_stale_attempt, _OLD, False, {}, _unreported(2), id="stale_attempt"),
+        pytest.param(
+            _late_milestones_from_committed_document,
+            _OLD,
+            False,
+            {},
+            _unreported(2, response_status=200),
+            id="late_milestones_from_committed_document",
+        ),
+        pytest.param(
+            _old_document_request_first,
+            None,
+            False,
+            {},
+            _unreported(2, response_status=200, commit_ms="ms"),
+            id="old_document_request_first",
+        ),
+        pytest.param(_other_tab, None, False, {}, _unreported(2), id="other_tab"),
+        pytest.param(_iframe, None, False, {}, _unreported(1, response_status=200), id="iframe"),
+        pytest.param(_redirect_hop, None, False, {}, _unreported(1), id="redirect_hop"),
+        pytest.param(_download, None, False, {}, _unreported(1), id="download_abort"),
+        pytest.param(
+            _download_after_commit,
+            None,
+            False,
+            {},
+            _unreported(1, response_status=200, commit_ms="ms"),
+            id="download_after_commit",
+        ),
+        pytest.param(
+            _losing_navigation_before_commit,
+            None,
+            False,
+            {},
+            _unreported(1, response_status=200, commit_ms="ms", domcontentloaded_ms="ms"),
+            id="losing_navigation_before_commit",
+        ),
+        pytest.param(
+            _push_state_before_response,
+            None,
+            False,
+            {},
+            _unreported(1, response_status=200),
+            id="push_state_before_response",
+        ),
+        pytest.param(_overlapping_gotos, None, False, {}, _unreported(1, superseded=True), id="overlapping_gotos"),
+        pytest.param(
+            _overlapping_same_document_goto,
+            _HOME,
+            False,
+            {},
+            _unreported(None, superseded=None),
+            id="overlapping_same_document_goto",
+        ),
+        pytest.param(
+            _raw_cdp, None, True, {"wait_until": "bogus"}, _unreported(1, response_status=200), id="raw_cdp_page"
+        ),
+    ],
+)
+async def test_a_failed_goto_observes_only_its_own_documents_milestones(
+    step: _GotoStep,
+    before: str | None,
+    raw_cdp: bool,
+    goto_kwargs: dict[str, Any],
+    expected: dict[str, object],
+) -> None:
+    """A failed goto's observation never takes a status or milestone another navigation, tab or frame reported."""
+    page = DocumentEventPage()
+    if raw_cdp:
+        page.main_frame = _RawCdpFrame("about:blank")
+    other = DocumentEventPage()
+    recording = RecordingPage(page)
+    recording._wrap_page(other)
+    if before is not None:
+        page.navigate(before, status=200)
+        page.commit(before)
+    error = PlaywrightTimeoutError("Page.goto: Timeout 3000ms exceeded.")
+
+    async def goto(*args: Any, **kwargs: Any) -> None:
+        if not await step(page, other, recording):
+            raise error
+
+    page.goto = goto  # type: ignore[attr-defined]
+    with pytest.raises(PlaywrightTimeoutError):
+        await recording.goto(f"{_HOME}#top", **goto_kwargs)
+
+    assert _observed_shape(navigation_observation_from_exception(error)) == expected
+    assert recording.failure_document_receipt(error) is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["locator_wait_for", "locator_click", "expect_navigation", "expect_response_value"])
 async def test_a_call_cancelled_behind_a_failed_document_binds_the_receipt_on_every_path(shape: str) -> None:
@@ -4158,20 +4428,19 @@ def _probe_code_block() -> CodeBlock:
 
 
 @pytest.mark.asyncio
-async def test_locator_probe_error_is_fail_open() -> None:
-    locator = _FakeCountLocator(exc=RuntimeError("boom"))
-    assert await _probe_code_block()._probe_failed_locator_count(locator) == (None, "error")
-
-
-@pytest.mark.asyncio
-async def test_locator_probe_timeout_is_fail_open() -> None:
+@pytest.mark.parametrize(
+    ("locator_kwargs", "expected_status"),
+    [({"exc": RuntimeError("boom")}, "error"), ({"hang": True}, "timeout")],
+    ids=["error", "timeout"],
+)
+async def test_locator_probe_is_fail_open(locator_kwargs: dict[str, Any], expected_status: str) -> None:
     from skyvern.forge.sdk.workflow.models.block import CODE_BLOCK_LOCATOR_PROBE_TIMEOUT_SECONDS
 
     assert CODE_BLOCK_LOCATOR_PROBE_TIMEOUT_SECONDS <= 0.2
-    locator = _FakeCountLocator(hang=True)
-    # Use the real bounded probe; it must return a timeout status rather than hang the caller.
+    locator = _FakeCountLocator(**locator_kwargs)
+    # Use the real bounded probe; it must return a status rather than raise or hang the caller.
     count, status = await asyncio.wait_for(_probe_code_block()._probe_failed_locator_count(locator), timeout=2.0)
-    assert (count, status) == (None, "timeout")
+    assert (count, status) == (None, expected_status)
 
 
 @pytest.mark.asyncio
