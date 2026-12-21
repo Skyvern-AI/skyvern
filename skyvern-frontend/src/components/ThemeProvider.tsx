@@ -16,7 +16,11 @@ export function ThemeProvider({
   const [pickedTheme, setPickedTheme] = useState(
     () => localStorage.getItem(THEME_STORAGE_KEY) as Theme | null,
   );
-  const [pageTheme, setPageTheme] = useState<Theme | null>(null);
+  const [pageTheme, setPageTheme] = useState<Theme | null>(
+    // The page's own script can set a theme before the first frame.
+    () =>
+      (document.documentElement.dataset.pageTheme as Theme | undefined) ?? null,
+  );
   const theme = pickedTheme ?? pageTheme ?? defaultTheme;
 
   useLayoutEffect(() => {

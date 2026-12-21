@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import libcst as cst
 import structlog
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from jinja2.sandbox import SandboxedEnvironment
 from opentelemetry import metrics
 
@@ -36,7 +36,6 @@ from skyvern.exceptions import (
     IllegitCompleteScriptTermination,
     InProcessScriptExecutionDenied,
     MissingBrowserState,
-    ScriptNotFound,
     ScriptTerminationException,
     StepTerminationError,
     TaskNotFound,
@@ -65,7 +64,6 @@ from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_a
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.db.enums import TaskType, is_recipe_billing_workflow_run_trigger_type
-from skyvern.forge.sdk.db.id import WORKFLOW_PERMANENT_ID_PREFIX
 from skyvern.forge.sdk.executor.run_liveness import (
     block_outcome_authority,
     run_lease_lost,
@@ -134,7 +132,6 @@ from skyvern.forge.sdk.workflow.page_derived_templates import loop_source_is_pag
 from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.scripts import (
-    CreateScriptResponse,
     FileEncoding,
     FileNode,
     Script,
@@ -460,66 +457,6 @@ async def build_file_tree(
     return file_tree
 
 
-async def _workflow_in_org(workflow_id: str, organization_id: str) -> bool:
-    if workflow_id.startswith(f"{WORKFLOW_PERMANENT_ID_PREFIX}_"):
-        workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(workflow_id, organization_id)
-    else:
-        workflow = await app.DATABASE.workflows.get_workflow(workflow_id, organization_id)
-    return workflow is not None
-
-
-async def create_script(
-    organization_id: str,
-    workflow_id: str | None = None,
-    run_id: str | None = None,
-    files: list[ScriptFileCreate] | None = None,
-) -> CreateScriptResponse:
-    LOG.info(
-        "Creating script",
-        organization_id=organization_id,
-        file_count=len(files) if files else 0,
-    )
-
-    try:
-        if run_id and not await app.DATABASE.tasks.get_run(run_id=run_id, organization_id=organization_id):
-            raise HTTPException(status_code=404, detail=f"Run_id {run_id} not found")
-        if workflow_id and not await _workflow_in_org(workflow_id, organization_id):
-            raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found")
-
-        file_bytes_by_path = validate_uploaded_script_files(files or [])
-        script = await app.DATABASE.scripts.create_script(
-            organization_id=organization_id,
-            run_id=run_id,
-        )
-
-        file_tree: dict[str, FileNode] = {}
-        file_count = 0
-        if files:
-            file_tree = await build_file_tree(
-                files,
-                organization_id=organization_id,
-                script_id=script.script_id,
-                script_version=script.version,
-                script_revision_id=script.script_revision_id,
-                file_bytes_by_path=file_bytes_by_path,
-            )
-            file_count = len(files)
-
-        return CreateScriptResponse(
-            script_id=script.script_id,
-            version=script.version,
-            run_id=script.run_id,
-            file_count=file_count,
-            created_at=script.created_at,
-            file_tree=file_tree,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        LOG.error("Failed to create script", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to create script")
-
-
 async def load_scripts(
     script: Script,
     script_files: list[ScriptFile],
@@ -574,72 +511,6 @@ def _validate_stored_script_sources(main_script_path: str) -> None:
     for script_path in main_path.parent.rglob("*"):
         if script_path.is_file() and script_path.suffix.lower() == ".py":
             is_safe_script_code(script_path.read_text(encoding="utf-8"))
-
-
-async def execute_script(
-    script_id: str,
-    organization_id: str,
-    parameters: dict[str, Any] | None = None,
-    workflow_run_id: str | None = None,
-    browser_session_id: str | None = None,
-    background_tasks: BackgroundTasks | None = None,
-) -> None:
-    # step 1: get the script revision
-    script = await app.DATABASE.scripts.get_script(
-        script_id=script_id,
-        organization_id=organization_id,
-    )
-    if not script:
-        raise ScriptNotFound(script_id=script_id)
-
-    # step 2: get the script files
-    script_files = await app.DATABASE.scripts.get_script_files(
-        script_revision_id=script.script_revision_id, organization_id=organization_id
-    )
-
-    # step 3: copy the script files to the local directory
-    written_paths = await load_scripts(script, script_files)
-
-    # step 4: execute the script
-    if workflow_run_id and not parameters:
-        parameter_tuples = await app.DATABASE.workflow_runs.get_workflow_run_parameters(workflow_run_id=workflow_run_id)
-        parameters = {wf_param.key: run_param.value for wf_param, run_param in parameter_tuples}
-        LOG.info(
-            "Script run Parameters is using workflow run parameters",
-            parameter_keys=sorted(parameters),
-            parameter_count=len(parameters),
-        )
-
-    script_path = os.path.join(settings.TEMP_PATH, script.script_id, script.script_revision_id, "main.py")
-    if script_path not in written_paths:
-        LOG.error("Script main.py not found", script_path=script_path, script_id=script_id)
-        raise Exception(f"Script main.py not found at {script_path}")
-
-    if background_tasks:
-        # Execute asynchronously in background
-        background_tasks.add_task(
-            run_script,
-            script_path,
-            parameters=parameters,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            browser_session_id=browser_session_id,
-            script_id=script_id,
-            script_revision_id=script.script_revision_id,
-        )
-    else:
-        # Execute synchronously
-        await run_script(
-            script_path,
-            parameters=parameters,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            browser_session_id=browser_session_id,
-            script_id=script_id,
-            script_revision_id=script.script_revision_id,
-        )
-
-    LOG.info("Script executed successfully", script_id=script_id)
 
 
 async def _take_workflow_run_block_screenshot(
@@ -753,7 +624,7 @@ async def _create_workflow_block_run_and_task(
         # so `engine IS NULL` alone cannot distinguish them from an agent block whose engine was
         # never written. Stamping the initial (no-fallback-yet) state at creation makes
         # `script_run` the execution-mode marker; the fallback paths overwrite it with True.
-        # Mirrors the run-level `ai_fallback_triggered=False` initialization in `execute_script`.
+        # Mirrors the run-level `ai_fallback_triggered=False` initialization in `_mark_script_run_loaded`.
         ai_fallback_triggered=False,
     )
 

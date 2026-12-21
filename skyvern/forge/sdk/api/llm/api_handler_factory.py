@@ -409,11 +409,13 @@ VISION_FALLBACK_PROMPT_NAMES = {
     *VISION_REQUIRED_PROMPT_NAMES,
 }
 # Prompts that carry a document's content: OCR of a page image, parsed file text, a PDF to split or fill,
-# and the text prompt block that workflows hand parsed file text to.
+# the text prompt block that workflows hand parsed file text to, and an email that a prompt reads.
 DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
     {
+        "extract-forwarding-identifier",
         "extract-information-from-file-text",
         "extract-text-from-image",
+        "match-email",
         "pdf-fill-field-mapping",
         "pdf-fill-flat-placement",
         "split-pdf",
@@ -423,19 +425,24 @@ DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
 UNEXPECTED_LLM_ERROR_MESSAGE = "LLM request failed unexpectedly"
 
 
-def _log_unexpected_llm_error(error: Exception, prompt_name: str | None, /, **fields: Any) -> None:
+def _log_llm_error(message: str, error: Exception, prompt_name: str | None, /, **fields: Any) -> None:
     if prompt_name not in DOCUMENT_CONTENT_PROMPT_NAMES:
-        LOG.exception(UNEXPECTED_LLM_ERROR_MESSAGE, **fields)
+        LOG.exception(message, **fields)
         return
     # A provider rejection can quote the document it was sent, so neither its message nor its traceback is logged.
     status_code = getattr(error, "status_code", None)
     LOG.error(
-        UNEXPECTED_LLM_ERROR_MESSAGE,
+        message,
         **fields,
         **exception_log_fields(error),
         status_code=status_code if isinstance(status_code, int) else None,
         error_message_fingerprint=diagnostic_fingerprint(str(error)),
     )
+
+
+def _recorded_dispatch_error(error: Exception, arguments: dict[str, Any]) -> BaseException:
+    # Only the span gets the stand-in: the caller sorts the provider's own error by its type.
+    return WithheldProviderError(error) if arguments.get("prompt_name") in DOCUMENT_CONTENT_PROMPT_NAMES else error
 
 
 _AsyncHandler = TypeVar("_AsyncHandler", bound=Callable[..., Awaitable[Any]])
@@ -448,7 +455,7 @@ def _withholds_document_provider_text(handler: _AsyncHandler) -> _AsyncHandler:
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return await handler(*args, **kwargs)
-        except LLMProviderError as error:
+        except (LLMProviderError, SkyvernContextWindowExceededError) as error:
             if signature.bind_partial(*args, **kwargs).arguments.get("prompt_name") in DOCUMENT_CONTENT_PROMPT_NAMES:
                 withhold_provider_text(error)
             raise
@@ -2394,6 +2401,7 @@ class LLMAPIHandlerFactory:
                     and getattr(context, "use_prompt_caching", False)
                     and main_model_group
                     and "gemini" in main_model_group.lower()
+                    and "gemini-4-" not in main_model_group.lower()
                     and primary_model_dict is not None
                 )
 
@@ -2652,8 +2660,10 @@ class LLMAPIHandlerFactory:
                 except litellm.exceptions.ContextWindowExceededError as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "context_exceeded")
-                    LOG.exception(
+                    _log_llm_error(
                         "Context window exceeded",
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=main_model_group,
                         prompt_name=prompt_name,
@@ -2684,8 +2694,10 @@ class LLMAPIHandlerFactory:
                 except ValueError as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    LOG.exception(
+                    _log_llm_error(
                         "LLM token limit exceeded",
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=main_model_group,
                         prompt_name=prompt_name,
@@ -2737,7 +2749,8 @@ class LLMAPIHandlerFactory:
                 except Exception as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    _log_unexpected_llm_error(
+                    _log_llm_error(
+                        UNEXPECTED_LLM_ERROR_MESSAGE,
                         e,
                         prompt_name,
                         llm_key=llm_key,
@@ -3265,6 +3278,7 @@ class LLMAPIHandlerFactory:
                     and prompt_name == EXTRACT_ACTION_PROMPT_NAME
                     and getattr(context, "use_prompt_caching", False)
                     and "gemini" in model_name.lower()
+                    and "gemini-4-" not in model_name.lower()
                 ):
                     active_parameters["cached_content"] = cache_resource_name
                     vertex_cache_attached = True
@@ -3362,8 +3376,10 @@ class LLMAPIHandlerFactory:
                 except litellm.exceptions.ContextWindowExceededError as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "context_exceeded")
-                    LOG.exception(
+                    _log_llm_error(
                         "Context window exceeded",
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=model_name,
                         prompt_name=prompt_name,
@@ -3433,7 +3449,8 @@ class LLMAPIHandlerFactory:
                 except Exception as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    _log_unexpected_llm_error(
+                    _log_llm_error(
+                        UNEXPECTED_LLM_ERROR_MESSAGE,
                         e,
                         prompt_name,
                         llm_key=llm_key,
@@ -3902,6 +3919,23 @@ def get_org_aware_primary_llm_api_handler(default: LLMAPIHandler | None = None) 
     )
 
 
+DOCUMENT_READER_MODEL_NAME = "claude-haiku-5-5"
+
+
+def get_org_aware_document_reader_llm_api_handler(default: LLMAPIHandler) -> LLMAPIHandler:
+    """Claude Haiku 5.5 when its route is registered, unless an org default or the run's own model applies."""
+    context = skyvern_context.current()
+    if context is not None and (
+        context.org_default_llm_key or context.org_default_secondary_llm_key or context.run_llm_override_applied
+    ):
+        return default
+    mapping = SettingsManager.get_settings().get_model_name_to_llm_key()
+    llm_key = mapping.get(DOCUMENT_READER_MODEL_NAME, {}).get("llm_key")
+    if not llm_key or not LLMConfigRegistry.is_registered(llm_key):
+        return default
+    return LLMAPIHandlerFactory.get_llm_api_handler(llm_key)
+
+
 # Pruning half the image window at once keeps the cached prefix intact for that many steps between misses.
 ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH = MAX_IMAGE_BLOCKS // 2
 
@@ -4306,8 +4340,10 @@ class LLMCaller:
             # _enrich_llm_span — no response object exists so there's nothing to report.
             except litellm.exceptions.ContextWindowExceededError as e:
                 _llm_span.set_attribute("status", "context_exceeded")
-                LOG.exception(
+                _log_llm_error(
                     "Context window exceeded",
+                    e,
+                    prompt_name,
                     llm_key=self.llm_key,
                     model=self.llm_config.model_name,
                 )
@@ -4385,7 +4421,7 @@ class LLMCaller:
                 raise
             except Exception as e:
                 _llm_span.set_attribute("status", "error")
-                _log_unexpected_llm_error(e, prompt_name, llm_key=self.llm_key)
+                _log_llm_error(UNEXPECTED_LLM_ERROR_MESSAGE, e, prompt_name, llm_key=self.llm_key)
                 if not caller_owns_exhaustion_receipt:
                     self.emit_retry_chain_exhausted(e, prompt_name)
                 raise LLMProviderError(self.llm_key, cause=e) from e
@@ -4734,7 +4770,7 @@ class LLMCaller:
         )
         return stats
 
-    @traced(name="skyvern.llm.dispatch")
+    @traced(name="skyvern.llm.dispatch", recorded_error=_recorded_dispatch_error)
     async def _dispatch_llm_call(
         self,
         messages: list[dict[str, Any]],

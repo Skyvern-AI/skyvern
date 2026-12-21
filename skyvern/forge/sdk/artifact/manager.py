@@ -595,6 +595,7 @@ class ArtifactManager:
         workflow_run_id: str | None = None,
         checksum: str | None = None,
         file_size: int | None = None,
+        created_at: datetime | None = None,
     ) -> str:
         """Register a per-run clip as a RECORDING Artifact scoped to ``run_id`` (``browser_session_id``
         unset). Idempotency is the caller's responsibility.
@@ -609,6 +610,7 @@ class ArtifactManager:
             workflow_run_id=workflow_run_id,
             checksum=checksum,
             file_size=file_size,
+            created_at=created_at,
         )
         LOG.debug("Registered run-scoped recording artifact", artifact_id=artifact_id, run_id=run_id, uri=uri)
         return artifact_id

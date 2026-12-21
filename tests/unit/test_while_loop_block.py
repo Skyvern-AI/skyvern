@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from skyvern.forge.failure_classifier import with_sign_in_form_visible
 from skyvern.forge.sdk.workflow.exceptions import (
     WorkflowDefinitionHasDuplicateBlockLabels,
 )
@@ -27,6 +28,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     get_all_blocks,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import (
     BlockResult,
@@ -217,12 +220,28 @@ class TestWhileLoopNestedLabelValidation:
 # ---------------------------------------------------------------------------
 
 
+_NO_RESULTS_CATEGORY = [{"category": "no_results", "confidence_float": 1.0, "reasoning": "nothing found"}]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loop_type", [ForLoopBlock, WhileLoopBlock])
-async def test_a_loop_stopped_by_a_child_on_a_sign_in_form_carries_that_fact(loop_type: type[Block]) -> None:
+@pytest.mark.parametrize(
+    ("child_output", "carried"),
+    [
+        ({"declared_error_code": "no_results", "failure_category": _NO_RESULTS_CATEGORY}, _NO_RESULTS_CATEGORY),
+        ({"failure_category": _NO_RESULTS_CATEGORY}, None),
+    ],
+)
+async def test_a_loop_stopped_by_a_child_carries_its_sign_in_form_and_declared_code(
+    loop_type: type[Block], child_output: dict[str, Any], carried: list[dict] | None
+) -> None:
     inner = TaskBlock(label="inner_task", output_parameter=_make_output_param("inner_task"))
     failed_child = BlockResult(
-        success=False, output_parameter=inner.output_parameter, status=BlockStatus.failed, sign_in_form_visible=True
+        success=False,
+        output_parameter=inner.output_parameter,
+        output_parameter_value=child_output,
+        status=BlockStatus.terminated,
+        sign_in_form_visible=True,
     )
     executed = LoopBlockExecutedResult(outputs_with_loop_values=[[]], block_outputs=[failed_child], last_block=inner)
     if loop_type is ForLoopBlock:
@@ -251,7 +270,16 @@ async def test_a_loop_stopped_by_a_child_on_a_sign_in_form_carries_that_fact(loo
         result = await loop.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_loop")
 
     assert result.success is False
+    assert result.status == BlockStatus.terminated
     assert result.sign_in_form_visible is True
+    assert result.failure_category == carried
+    run_status, _, run_category = WorkflowService._resolve_block_terminal_outcome(block=loop, block_result=result)
+    assert run_status == WorkflowRunStatus.terminated
+    run_categories = [entry["category"] for entry in run_category or []]
+    if carried:
+        assert run_category == with_sign_in_form_visible(carried)
+    else:
+        assert "no_results" not in run_categories
 
 
 class TestExecuteTopOfLoopSemantics:

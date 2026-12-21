@@ -95,11 +95,31 @@ def _serialize_credential(cred: Any) -> dict[str, Any]:
         "credential_type": str(cred.credential_type),
     }
 
+    # Read defensively: the typed SDK model may not declare these yet.
+    for field in (
+        "vault_type",
+        "browser_profile_id",
+        "auto_profile_disabled",
+        "pin_saved_session_ip",
+        "run_sequentially",
+    ):
+        value = getattr(cred, field, None)
+        if value is not None:
+            data[field] = str(value) if field == "vault_type" else value
+    upstream_missing_at = getattr(cred, "upstream_missing_at", None)
+    if upstream_missing_at is not None:
+        data["upstream_missing_at"] = (
+            upstream_missing_at.isoformat() if hasattr(upstream_missing_at, "isoformat") else str(upstream_missing_at)
+        )
+
     # Serialize the credential metadata (no secrets)
     c = cred.credential
     if hasattr(c, "username"):
         data["username"] = c.username
         data["totp_type"] = str(c.totp_type) if hasattr(c, "totp_type") and c.totp_type else None
+        has_totp = getattr(c, "has_totp", None)
+        if has_totp is not None:
+            data["has_totp"] = has_totp
     elif hasattr(c, "last_four"):
         data["card_last_four"] = c.last_four
         data["card_brand"] = c.brand

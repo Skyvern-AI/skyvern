@@ -130,8 +130,11 @@
               "sdk-reference/browser-profiles",
               "sdk-reference/credentials",
               "sdk-reference/files",
+              "sdk-reference/sms-numbers",
               "sdk-reference/artifacts",
-              "sdk-reference/helpers"
+              "sdk-reference/helpers",
+              "sdk-reference/job-recipes",
+              "sdk-reference/audit-exports"
             ]
           }
         ]

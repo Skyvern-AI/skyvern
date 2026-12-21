@@ -230,6 +230,7 @@ import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
 import { duplicateBlockBelow } from "./workflowDuplicate";
 import { getDocNotesByNodeId } from "./doc/buildDocTree";
 import { WorkflowNoteReadersProvider } from "./WorkflowNoteReadersProvider";
+import { isComputerUseNode } from "./nodes/ComputerUseNode/types";
 
 const EMPTY_NOTE_READERS: ReadonlyMap<string, Array<string>> = new Map();
 
@@ -1431,17 +1432,25 @@ function FlowRenderer({
   }, [embedded, readOnly, scheduleUserDirtyRefresh]);
 
   const hasBlockNode = nodes.some(isWorkflowBlockNode);
+  const hasComputerUseNode = nodes.some(isComputerUseNode);
   useEffect(() => {
     if (readOnly) {
       return;
     }
-    useWorkflowHasChangesStore.setState({ editorHasBlocks: hasBlockNode });
-  }, [hasBlockNode, readOnly]);
+    useWorkflowHasChangesStore.setState({
+      editorHasBlocks: hasBlockNode,
+      editorHasComputerUseBlock: hasComputerUseNode,
+    });
+  }, [hasBlockNode, hasComputerUseNode, readOnly]);
   useEffect(() => {
     if (readOnly) {
       return;
     }
-    return () => useWorkflowHasChangesStore.setState({ editorHasBlocks: null });
+    return () =>
+      useWorkflowHasChangesStore.setState({
+        editorHasBlocks: null,
+        editorHasComputerUseBlock: null,
+      });
   }, [readOnly]);
 
   async function handleSave(): Promise<boolean> {

@@ -22,6 +22,9 @@ class BrowserProfile(UniversalBaseModel):
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None
+    last_verified_login_at: typing.Optional[dt.datetime] = None
+    linked_credential_id: typing.Optional[str] = None
+    linked_credential_name: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

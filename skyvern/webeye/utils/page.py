@@ -478,7 +478,6 @@ JS_FUNCTION_DEFS = load_js_script()
 OTP_INPUT_PRIVACY_JS = JS_FUNCTION_DEFS.split("// BEGIN OTP INPUT PRIVACY\n", 1)[1].split(
     "// END OTP INPUT PRIVACY", 1
 )[0]
-OTP_SAFE_ELEMENT_HTML_JS = "(element) => {" + OTP_INPUT_PRIVACY_JS + "return otpSafeHtml(element);}"
 
 
 class _DomUtilsExpression(str):
@@ -614,12 +613,15 @@ _STANDARD_HTML_TAGS: frozenset[str] = frozenset(
 _LOADING_POLL_COUNT_CAP = 1000
 _LOADING_DESCRIPTOR_CHANGE_CAP = 10
 _LOADING_MATCH_COUNT_CAP = 25
+_LOADING_TRACK_TICK_MS = 100
+_LOADING_TRACK_STALE_MS = 500
 
 # Detects visible loading indicators and ships back a bounded, sanitized descriptor built inside the
-# page (never raw class/id/text/attribute strings), or null when nothing visible matches. Truthiness
-# preserves the original bare-bool loading semantics exactly: null -> not loading, descriptor -> loading.
+# page (never raw class/id/text/attribute strings), or null when nothing visible counts as loading (false when
+# that is only because matches were skipped). Truthiness preserves the original bare-bool loading semantics
+# exactly: null or false -> not loading, descriptor -> loading.
 LOADING_INDICATOR_PROBE_JS = f"""
-() => {{
+(budgetMs) => {{
     const selectors = [
         '[class*="spinner"]',
         '[class*="loading"]',
@@ -691,14 +693,52 @@ LOADING_INDICATOR_PROBE_JS = f"""
         }}
     }};
 
+    // A match that has stayed up for a whole wait budget stops counting as loading until it goes away. A page timer
+    // drops tracked matches that stop counting, and if it has not ticked recently every match starts over.
+    let tracked = null;
+    let now = 0;
+    try {{
+        if (budgetMs) {{
+            now = performance.now();
+            if (!(window.__skyvern_loading_tracked instanceof Map)) {{
+                window.__skyvern_loading_tracked = new Map();
+            }}
+            const held = window.__skyvern_loading_tracked;
+            if (held instanceof Map) {{
+                if (!held.timer || now - held.ticked > {_LOADING_TRACK_STALE_MS}) {{
+                    clearInterval(held.timer);
+                    held.timer = null;
+                    held.clear();
+                }}
+                tracked = held;
+            }}
+        }}
+    }} catch (e) {{
+        tracked = null;
+    }}
+
     let first = null;
     let count = 0;
+    let skipped = false;
     for (let sel = 0; sel < selectors.length; sel++) {{
         try {{
             const elements = document.querySelectorAll(selectors[sel]);
             for (const el of elements) {{
                 if (!isVisible(el)) continue;
                 if (sel === 0 && isInertAnchorSpinner(el)) continue;
+                if (tracked) {{
+                    try {{
+                        const since = tracked.get(el);
+                        if (since === undefined) {{
+                            if (tracked.size < {_LOADING_MATCH_COUNT_CAP}) tracked.set(el, now);
+                        }} else if (now - since >= budgetMs) {{
+                            skipped = true;
+                            continue;
+                        }}
+                    }} catch (e) {{
+                        tracked = null;
+                    }}
+                }}
                 count++;
                 if (first === null) {{
                     try {{
@@ -734,8 +774,37 @@ LOADING_INDICATOR_PROBE_JS = f"""
         if (count >= {_LOADING_MATCH_COUNT_CAP}) break;
     }}
 
+    try {{
+        if (tracked && tracked.size > 0 && !tracked.timer) {{
+            const otherSelectors = selectors.slice(1).join(',');
+            const stillCounts = (el) =>
+                el.isConnected &&
+                isVisible(el) &&
+                (el.matches(otherSelectors) || (el.matches(selectors[0]) && !isInertAnchorSpinner(el)));
+            tracked.ticked = now;
+            tracked.timer = setInterval(() => {{
+                try {{
+                    const tick = performance.now();
+                    if (tick - tracked.ticked > {_LOADING_TRACK_STALE_MS}) tracked.clear();
+                    for (const el of tracked.keys()) {{
+                        if (!stillCounts(el)) tracked.delete(el);
+                    }}
+                    tracked.ticked = tick;
+                }} catch (e) {{
+                    tracked.clear();
+                }}
+                if (tracked.size === 0) {{
+                    clearInterval(tracked.timer);
+                    tracked.timer = null;
+                }}
+            }}, {_LOADING_TRACK_TICK_MS});
+        }}
+    }} catch (e) {{
+        // With no timer running, the next check starts every match over.
+    }}
+
     if (first === null) {{
-        return null;
+        return skipped ? false : null;
     }}
     first.n = Math.min(count, {_LOADING_MATCH_COUNT_CAP});
     return first;
@@ -752,6 +821,7 @@ class LoadingIndicatorObservation:
     """
 
     detected: bool = False
+    skipped: bool = False
     poll_count: int = 0
     first: Any | None = None
     last: Any | None = None
@@ -798,6 +868,7 @@ def _loading_indicator_span_fields(observation: LoadingIndicatorObservation) -> 
     contributes nothing beyond the fixed, bounded, low-cardinality attribute set."""
     fields: dict[str, Any] = {
         "loading_indicator.detected": bool(observation.detected),
+        "loading_indicator.skipped": bool(observation.skipped),
         "loading_indicator.poll_count": min(max(observation.poll_count, 0), _LOADING_POLL_COUNT_CAP),
     }
     if not observation.detected:
@@ -3772,11 +3843,14 @@ class SkyvernFrame:
                     frame=self.frame,
                     engine_selection=self.engine_selection,
                     expression=LOADING_INDICATOR_PROBE_JS,
+                    arg=timeout_ms,
                     timeout_ms=timeout_ms,
                 )
                 if observation is not None:
                     observation.poll_count += 1
                 if not loading_indicator:
+                    if observation is not None and loading_indicator is False:
+                        observation.skipped = True
                     LOG.debug("No loading indicators detected")
                     return
                 if observation is not None:

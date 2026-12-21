@@ -25,6 +25,7 @@ from skyvern.forge.sdk.api.files import (
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
+    get_org_aware_document_reader_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -105,13 +106,15 @@ class SplitPdfBlock(Block):
         self._apply_workflow_system_prompt(workflow_run_context)
 
     async def _resolve_default_llm_handler(self, workflow_run_id: str, organization_id: str | None) -> LLMAPIHandler:
-        prompt_config_handler = await get_llm_handler_for_prompt_type("text-prompt", workflow_run_id, organization_id)
-        if prompt_config_handler:
-            return prompt_config_handler
+        # A flag without a "split-pdf" entry keeps the planner on the "text-prompt" entry.
+        for prompt_type in ("split-pdf", "text-prompt"):
+            prompt_config_handler = await get_llm_handler_for_prompt_type(prompt_type, workflow_run_id, organization_id)
+            if prompt_config_handler:
+                return prompt_config_handler
 
         secondary_handler = get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
         if secondary_handler:
-            return secondary_handler
+            return get_org_aware_document_reader_llm_api_handler(default=secondary_handler)
 
         LOG.warning(
             "Secondary LLM handler not configured; falling back to primary handler for SplitPdfBlock",

@@ -29,7 +29,7 @@ import { ControlTooltip } from "./ControlTooltip";
 import { PastRunsList } from "./PastRunsList";
 import { StudioPaneAttentionDot } from "./StudioPaneAttentionDot";
 import { studioPanelId, studioTabId } from "./constants";
-import { STUDIO_PANE_META, railLabel } from "./paneMeta";
+import { paneLabel, paneMeta, railLabel } from "./paneMeta";
 import { WORKFLOW_AUTHORING_PANES, type StudioPaneId } from "./panes";
 import { useStudioNarrow } from "./useStudioNarrow";
 import { useStudioPaneIds, useStudioPanes } from "./useStudioPanes";
@@ -98,6 +98,8 @@ export function StudioPaneToggles() {
     (s) => s.hasUnseenActivity,
   );
   const clearBrowserActivity = useStudioBrowserStore((s) => s.clearActivity);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const browserName = paneLabel("browser", computer);
   const emberAttention = useEmberHeaderStore((s) => s.attention);
 
   const { runId, runStatus } = useStudioRunSignals();
@@ -202,10 +204,10 @@ export function StudioPaneToggles() {
       onKeyDown={onKeyDown}
     >
       {paneIds.map((id) => {
-        const { icon: Icon } = STUDIO_PANE_META[id];
+        const { icon: Icon } = paneMeta(id, computer);
         // The top-bar run control names the inspected run; it falls back to
         // "Past Runs" when there is no URL-addressed run.
-        const label = railLabel(id, runId);
+        const label = railLabel(id, runId, computer);
         const open = panes.includes(id);
         const blockedByDeletion = paneBlockedByDeletion(id);
         const isRunControl = id === "overview";
@@ -217,7 +219,7 @@ export function StudioPaneToggles() {
         const awaiting = id === "ember" ? emberAttention : null;
         const showRunStatusDot = isRunControl && Boolean(runStatus);
         const ariaLabel = showActivityDot
-          ? "Browser, new activity"
+          ? `${browserName}, new activity`
           : awaiting
             ? `Ember, ${EMBER_ATTENTION_LABEL[awaiting]}`
             : isRunControl && runStatus
@@ -230,7 +232,7 @@ export function StudioPaneToggles() {
             {showActivityDot ? (
               <StudioPaneAttentionDot
                 tone="activity"
-                title="New browser activity"
+                title={`New ${browserName.toLowerCase()} activity`}
               />
             ) : awaiting ? (
               <StudioPaneAttentionDot
@@ -447,7 +449,9 @@ export function StudioPaneToggles() {
         aria-atomic="true"
         className="sr-only"
       >
-        {hasUnseenBrowserActivity ? "New browser activity" : ""}
+        {hasUnseenBrowserActivity
+          ? `New ${browserName.toLowerCase()} activity`
+          : ""}
       </span>
     </nav>
   );

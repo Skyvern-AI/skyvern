@@ -36,6 +36,26 @@ class SessionInfo:
     available: bool = False
 
 
+_SESSION_DETAIL_FIELDS = (
+    "browser_type",
+    "browser_profile_id",
+    "browser_settings_receipt",
+    "warning",
+    "remaining_lifetime_seconds",
+)
+
+
+def session_detail_fields(session: Any) -> dict[str, Any]:
+    """The browser-session response fields that are set. Read defensively: the typed SDK model may not declare them."""
+    details: dict[str, Any] = {}
+    for name in _SESSION_DETAIL_FIELDS:
+        value = getattr(session, name, None)
+        if value is None:
+            continue
+        details[name] = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+    return details
+
+
 def coerce_proxy_location(proxy_location: ProxyLocationInput | str | None) -> ProxyLocationInput:
     if proxy_location is None or isinstance(proxy_location, (GeoTarget, ProxyLocation)):
         return proxy_location

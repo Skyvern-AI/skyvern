@@ -45,7 +45,7 @@ function DemonstrateFromBlockStatus() {
     if (!pending || step !== "start" || !startDemonstration || cancelling)
       return;
     setPending(null);
-    startDemonstration({ insertion: pending.insertion });
+    startDemonstration({ insertion: pending.insertion, keepBrowser: true });
   }, [cancelling, pending, setPending, startDemonstration, step]);
 
   if (!pending) return null;
@@ -108,7 +108,10 @@ function DemonstrateFromBlockStatus() {
               disabled={!startDemonstration}
               onClick={() => {
                 setPending(null);
-                startDemonstration?.({ insertion: pending.insertion });
+                startDemonstration?.({
+                  insertion: pending.insertion,
+                  keepBrowser: true,
+                });
               }}
             >
               Record from here

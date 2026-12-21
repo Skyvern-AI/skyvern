@@ -135,7 +135,8 @@ async def skyvern_tab_list(
 
     Returns an array of tabs, each with tab_id (session-scoped identifier for switching),
     index (position), url, title, and is_active flag. Extension sessions also include
-    debugger_attached, the locally known debugger attachment state.
+    debugger_attached, the locally known debugger attachment state, and browser_tab_id, Chrome's
+    own tab number (null if unknown). Pass tab_id, not browser_tab_id, to other tools.
     """
     try:
         browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
@@ -182,6 +183,7 @@ async def skyvern_tab_list(
             tab["debugger_attached"] = (
                 await extension_runtime.page_debugger_attached(p) if extension_runtime is not None else False
             )
+            tab["browser_tab_id"] = extension_runtime.browser_tab_id(p) if extension_runtime is not None else None
         tabs.append(tab)
 
     return make_result(
@@ -339,6 +341,9 @@ async def skyvern_tab_new(
             title=navigate_result.title,
             is_active=True,
         ).model_dump()
+    if ctx.mode == "extension":
+        runtime = BrowserExtensionRuntime.instance()
+        tab["browser_tab_id"] = runtime.browser_tab_id(new_page) if runtime is not None else None
 
     warnings = []
     if navigate_result is not None and navigate_result.load_state != "domcontentloaded":

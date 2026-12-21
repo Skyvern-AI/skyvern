@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import socket
+import sys
 import zlib
 from collections.abc import Callable, Mapping
 from http.cookies import SimpleCookie
@@ -36,6 +37,42 @@ LOG = structlog.get_logger()
 DEFAULT_REQUEST_TIMEOUT = 30
 DEFAULT_GUARDED_HTTP_RESPONSE_LIMIT_BYTES = 100 * 1024 * 1024
 _SAFE_CROSS_ORIGIN_REDIRECT_HEADERS = frozenset({"accept", "accept-language", "user-agent"})
+_DECODE_THREAD_THRESHOLD = 64 * 1024
+_DECODE_CHUNK_SIZE = 16 * 1024
+_RESPONSE_CHARSETS = frozenset(
+    {
+        "utf-8",
+        "utf-8-sig",
+        "ascii",
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32",
+        "utf-32-le",
+        "utf-32-be",
+        "cp866",
+        *(f"iso8859-{n}" for n in range(1, 17) if n != 12),
+        "koi8-r",
+        "koi8-u",
+        "mac-roman",
+        "mac-cyrillic",
+        "cp874",
+        "tis-620",
+        *(f"cp{n}" for n in range(1250, 1259)),
+        "gbk",
+        "gb2312",
+        "gb18030",
+        "big5",
+        "big5hkscs",
+        "cp950",
+        "euc_jp",
+        "iso2022_jp",
+        "shift_jis",
+        "cp932",
+        "euc_kr",
+        "cp949",
+    }
+)
 
 
 def _url_origin(url: str) -> tuple[str, str, int | None]:
@@ -300,25 +337,56 @@ def declared_charset(content_type: str) -> str | None:
     if not charset:
         return None
     try:
-        return codecs.lookup(charset).name
-    except LookupError:
+        name = codecs.lookup(charset).name
+    except (LookupError, ValueError):
         return None
+    return name if name in _RESPONSE_CHARSETS else None
+
+
+def _decode_response_text(body: bytes, charset: str, errors: str = "strict") -> str:
+    if len(body) <= _DECODE_THREAD_THRESHOLD:
+        return body.decode(charset, errors=errors)
+
+    # Without a BOM, bytes.decode uses native byte order but the incremental decoders require an explicit order.
+    if charset == "utf-16" and not body.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        charset = "utf-16-le" if sys.byteorder == "little" else "utf-16-be"
+    elif charset == "utf-32" and not body.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        charset = "utf-32-le" if sys.byteorder == "little" else "utf-32-be"
+
+    # bytes.decode holds the GIL for the entire call, so decode large bodies in chunks to let the event loop run.
+    size = _DECODE_CHUNK_SIZE
+    chunks = (body[i : i + size] for i in range(0, len(body), size))
+    try:
+        return "".join(codecs.iterdecode(chunks, charset, errors=errors))
+    except UnicodeError:
+        # Some incremental decoders reject input that bytes.decode accepts.
+        return body.decode(charset, errors=errors)
+
+
+def decode_response_text(content_type: str, body: bytes) -> str:
+    return _decode_response_text(body, declared_charset(content_type) or "utf-8", errors="replace")
+
+
+async def decode_response_text_off_loop(content_type: str, body: bytes) -> str:
+    if len(body) > _DECODE_THREAD_THRESHOLD:
+        return await asyncio.to_thread(decode_response_text, content_type, body)
+    return decode_response_text(content_type, body)
 
 
 def decode_bounded_response_body(content_type: str, body: bytes) -> Any:
-    charset = declared_charset(content_type)
     mimetype = parse_mimetype(content_type)
     if mimetype.type == "application" and (mimetype.subtype == "json" or mimetype.suffix == "json"):
+        charset = declared_charset(content_type)
         try:
             # Decode before stripping: byte-level strip corrupts UTF-16/32. Without a charset, json.loads
             # detects the encoding and a BOM from the bytes; with one, utf-8-sig drops a UTF-8 BOM.
-            document = body.decode("utf-8-sig" if charset == "utf-8" else charset) if charset else body
+            document = _decode_response_text(body, "utf-8-sig" if charset == "utf-8" else charset) if charset else body
             if not document.strip():
                 return None
             return json.loads(document)
         except (ValueError, RecursionError):
             pass
-    return body.decode(charset or "utf-8", errors="replace")
+    return decode_response_text(content_type, body)
 
 
 async def aiohttp_request(
@@ -475,11 +543,7 @@ async def aiohttp_request(
                     return json.loads(response.body)
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     pass
-            charset = parse_mimetype(content_type).parameters.get("charset", "utf-8")
-            try:
-                return response.body.decode(charset, errors="replace")
-            except LookupError:
-                return response.body.decode("utf-8", errors="replace")
+            return decode_response_text(content_type, response.body)
 
         for _ in range(MAX_SAFE_REDIRECTS + 1):
             if use_controlled_egress:
@@ -503,7 +567,11 @@ async def aiohttp_request(
                         relay_response.set_cookies,
                     ):
                         continue
-                    return relay_response.status_code, relay_response.headers, decode_relay_response(relay_response)
+                    if len(relay_response.body) > _DECODE_THREAD_THRESHOLD:
+                        body = await asyncio.to_thread(decode_relay_response, relay_response)
+                    else:
+                        body = decode_relay_response(relay_response)
+                    return relay_response.status_code, relay_response.headers, body
 
             request_kwargs = await build_request_kwargs()
             request_kwargs["url"] = current_url
@@ -517,11 +585,12 @@ async def aiohttp_request(
                     return response.status, response_headers, None
 
                 limited_body = await read_response_body_limited(response, response_limit_bytes, current_url)
-                return (
-                    response.status,
-                    response_headers,
-                    decode_bounded_response_body(response.headers.get("Content-Type", ""), limited_body),
-                )
+                content_type = response.headers.get("Content-Type", "")
+                if len(limited_body) > _DECODE_THREAD_THRESHOLD:
+                    body = await asyncio.to_thread(decode_bounded_response_body, content_type, limited_body)
+                else:
+                    body = decode_bounded_response_body(content_type, limited_body)
+                return response.status, response_headers, body
         raise HttpException(400, current_url, "Too many redirects while making HTTP request")
 
 

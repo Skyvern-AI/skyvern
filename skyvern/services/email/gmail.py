@@ -3,16 +3,17 @@ import binascii
 import json
 import re
 import uuid
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome, is_gmail_system_label
 from skyvern.services.email.gmail_client import (
     GMAIL_API_BASE,
     GmailAPIError,
@@ -61,17 +62,11 @@ _REJECTED_STATUS_ERROR_CODES = {
     413: GmailSendErrorCode.ATTACHMENT_TOO_LARGE,
     429: GmailSendErrorCode.RATE_LIMITED,
 }
-_SYSTEM_LABELS = {"INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "IMPORTANT", "UNREAD"}
-
-
-def _is_system_label(label: str) -> bool:
-    normalized = label.upper()
-    return normalized in _SYSTEM_LABELS or normalized.startswith("CATEGORY_")
 
 
 async def _resolve_label_id(client: httpx.AsyncClient, access_token: str, label: str) -> str:
     normalized = label.strip() or "INBOX"
-    if _is_system_label(normalized):
+    if is_gmail_system_label(normalized):
         return normalized.upper()
     payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
     for item in payload.get("labels") or []:
@@ -181,7 +176,7 @@ def _headers(payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _first_header(payload: dict[str, Any], name: str) -> str:
+def first_header(payload: dict[str, Any], name: str) -> str:
     """Google adds its own headers above the ones that the sender wrote, so only the first one can be trusted."""
     return next(
         (h.get("value") or "" for h in payload.get("headers") or [] if (h.get("name") or "").lower() == name), ""
@@ -190,8 +185,42 @@ def _first_header(payload: dict[str, Any], name: str) -> str:
 
 def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
     domain = from_email.rpartition("@")[2]
-    mailbox_domain = _first_header(payload, "delivered-to").strip().lower().rpartition("@")[2]
+    mailbox_domain = first_header(payload, "delivered-to").strip().lower().rpartition("@")[2]
     return bool(domain) and domain == mailbox_domain and domain not in {"gmail.com", "googlemail.com"}
+
+
+def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
+    """Return each sender authentication verdict and its fields from the trusted mail server."""
+    results = first_header(payload, "authentication-results")
+    checks: list[list[str]] = [[]]
+    depth = 0
+    tokens = r'\\.|(?:[\w-]+\.[\w-]+\s*=\s*)?(?:"(?:\\.|[^"\\])*"|[^\s();"\\]+)|[();"]'
+    for token in re.findall(tokens, results):
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                return []
+        elif depth or token.startswith("\\"):
+            continue
+        elif token == ";":
+            checks.append([])
+        elif token == '"':
+            return []
+        elif not token.startswith('"'):
+            name, separator, value = token.partition("=")
+            name, value = name.rstrip().lower(), value.lstrip()
+            if value.startswith('"'):
+                value = re.sub(r"\\(.)", r"\1", value[1:-1])
+            # The signature prefix is case-sensitive.
+            checks[-1].append(name + separator + (value if name == "header.b" else value.lower()))
+    if depth:
+        return []
+    server = " ".join(checks[0])
+    if server.strip().lower() != "mx.google.com":
+        return []
+    return [fields for fields in checks[1:] if fields]
 
 
 def _is_from_colleague(payload: dict[str, Any], headers: dict[str, str], from_email: str) -> bool:
@@ -201,12 +230,9 @@ def _is_from_colleague(payload: dict[str, Any], headers: dict[str, str], from_em
     """
     if not _is_own_domain(payload, from_email) or "list-id" in headers:
         return False
-    results = _first_header(payload, "authentication-results").lower()
-    # Quoted text and comments can repeat what the sender wrote.
-    server, *checks = re.sub(r'"[^"]*"|\([^()]*\)', "", results).split(";")
     domain = from_email.rpartition("@")[2]
-    return server.strip() == "mx.google.com" and any(
-        fields[:1] == ["dmarc=pass"] and f"header.from={domain}" in fields for fields in map(str.split, checks)
+    return any(
+        fields[:1] == ["dmarc=pass"] and f"header.from={domain}" in fields for fields in authentication_results(payload)
     )
 
 
@@ -232,8 +258,8 @@ def _date_header_to_iso(value: str | None) -> str | None:
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
 
 
 def _message_from_gmail(
@@ -283,27 +309,43 @@ def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
 
 
-async def has_sent_to(client: httpx.AsyncClient, access_token: str, address: str) -> bool:
-    quoted = _quote_gmail_value(address)
-    if quoted is None:
-        return False
-    payload = await get_json(
-        client,
-        f"{GMAIL_API_BASE}/users/me/messages",
-        access_token=access_token,
-        params={"q": f"in:sent to:{quoted}", "maxResults": 1},
-    )
-    return bool(payload.get("messages"))
+def is_listed_sender(message: EmailMessage, senders: Collection[str]) -> bool:
+    """Whether a list of lowercase addresses and domains names who sent an email. A domain covers its subdomains."""
+    for address in filter(None, (message.group_sender_email, message.from_email)):
+        address = address.strip().lower()
+        domain = address.rpartition("@")[2]
+        if any(sender in (address, domain) or domain.endswith(f".{sender}") for sender in senders):
+            return True
+    return False
 
 
-async def thread_has_sent_message(client: httpx.AsyncClient, access_token: str, thread_id: str) -> bool:
-    payload = await get_json(
-        client,
-        f"{GMAIL_API_BASE}/users/me/threads/{quote(thread_id, safe='')}",
-        access_token=access_token,
-        params={"format": "minimal", "fields": "messages(labelIds)"},
+class KnownSender(StrEnum):
+    colleague = "colleague"
+    no_address = "no_address"
+    written_to = "written_to"
+    written_in_thread = "written_in_thread"
+
+
+async def known_sender(read: Callable[..., Awaitable[dict[str, Any]]], message: EmailMessage) -> KnownSender | None:
+    """How the mailbox owner knows who sent an email, or None for a stranger.
+
+    ``read`` gets a path below ``users/me`` and its ``params``.
+    """
+    if message.is_from_colleague:
+        return KnownSender.colleague
+    sender = _quote_gmail_value(message.group_sender_email or message.from_email)
+    if sender is None:
+        return KnownSender.no_address
+    if (await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})).get("messages"):
+        return KnownSender.written_to
+    if not message.thread_id:
+        return None
+    thread = await read(
+        f"threads/{quote(message.thread_id, safe='')}", params={"format": "minimal", "fields": "messages(labelIds)"}
     )
-    return any("SENT" in (message.get("labelIds") or []) for message in payload.get("messages") or [])
+    if any("SENT" in (item.get("labelIds") or []) for item in thread.get("messages") or []):
+        return KnownSender.written_in_thread
+    return None
 
 
 async def list_folder_messages(
@@ -320,6 +362,7 @@ async def list_folder_messages(
     include_body: bool = True,
     include_attachments: bool = False,
     exclude_ids: Collection[str] = (),
+    exclude_label_ids: Collection[str] = (),
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
     async def _list(client_: httpx.AsyncClient) -> list[EmailMessage]:
@@ -327,7 +370,14 @@ async def list_folder_messages(
         skipped_label_id = await skip_label_id(client_, access_token, skip_label) if skip_label else None
         max_results_clamped = _clamp_max_results(max_results)
         # ponytail: a client-side filter judges only the newest 100 listed; the help text asks for a time bound.
-        filters_client_side = skipped_label_id is not None or received_after is not None or bool(exclude_ids)
+        check_metadata = skipped_label_id is not None or received_after is not None or bool(exclude_label_ids)
+        filters_client_side = check_metadata or bool(exclude_ids)
+
+        def passes(raw: dict[str, Any]) -> bool:
+            return raw_message_passes(raw, skip_label_id=skipped_label_id, received_after=received_after) and not any(
+                label_id in (raw.get("labelIds") or []) for label_id in exclude_label_ids
+            )
+
         params: dict[str, Any] = {
             "labelIds": label_id,
             "maxResults": 100 if filters_client_side else max_results_clamped,
@@ -362,19 +412,19 @@ async def list_folder_messages(
             except GmailAPIError as exc:
                 if exc.code != "message_too_large":
                     raise
-                if skipped_label_id is not None or received_after is not None:
+                if check_metadata:
                     metadata = await get_json(
                         client_,
                         f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
                         access_token=access_token,
                         params={"format": "metadata"},
                     )
-                    if not raw_message_passes(metadata, skip_label_id=skipped_label_id, received_after=received_after):
+                    if not passes(metadata):
                         continue
                 # Same marker the connected-account read uses, so the block lists it as skipped.
                 messages.append(EmailMessage(id=message_id, attachment_list_error="message_too_large"))
                 continue
-            if not raw_message_passes(message, skip_label_id=skipped_label_id, received_after=received_after):
+            if not passes(message):
                 continue
             normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
             if normalized:

@@ -385,6 +385,7 @@ async def run_task_v3_agent_loop(
     settle_reload_signal: Callable[[bool], Awaitable[bool | None]] | None = None,
     submission_evidence: Callable[[], Awaitable[str | None]] | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
+    open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
     restore_page_url: Callable[[Any, str], Awaitable[None]] | None = None,
     download_attempts: Callable[[], int | None] | None = None,
     captcha_no_target_calls: Callable[[], int] | None = None,
@@ -568,6 +569,7 @@ async def run_task_v3_agent_loop(
             uses_cell_downloads=uses_cell_downloads,
             recover_page=_recover if recover_page is not None else None,
             url_display=display,
+            open_tabs=open_tabs,
         )
     )
     last_submission_evidence: str | None = None

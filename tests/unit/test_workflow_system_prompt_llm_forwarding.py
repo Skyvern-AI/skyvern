@@ -106,17 +106,6 @@ def test_extract_information_forwards_system_prompt(monkeypatch) -> None:
         "should_shadow_extraction_cache_hit",
         AsyncMock(return_value=False),
     )
-    monkeypatch.setattr(
-        handler.app.AGENT_FUNCTION,
-        "lookup_cross_run_extraction_cache",
-        AsyncMock(return_value=None),
-    )
-    monkeypatch.setattr(
-        handler.app.AGENT_FUNCTION,
-        "store_cross_run_extraction_cache",
-        AsyncMock(return_value=None),
-    )
-
     task = _make_task(system_prompt="Respond only in uppercase.")
     step = MagicMock(step_id="stp_sp", retry_index=0)
     scraped_page = _make_scraped_page()

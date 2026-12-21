@@ -31,12 +31,16 @@ class CodeBlock(UniversalBaseModel):
     next_loop_on_failure: typing.Optional[bool] = None
     code: str
     parameters: typing.Optional[typing.List[CodeBlockParametersItem]] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     prompt: typing.Optional[str] = None
     steps: typing.Optional[typing.List[CodeBlockStep]] = None
     data_schema: typing.Optional[CodeBlockDataSchema] = pydantic.Field(default=None)
     """
     JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing
     """
+    user_owned_goal: typing.Optional[bool] = None
+    goal_needs_regeneration: typing.Optional[bool] = None
+    code_edited_by_hand: typing.Optional[bool] = None
     totp_verification_url: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:

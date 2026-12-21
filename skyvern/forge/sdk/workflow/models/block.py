@@ -124,6 +124,7 @@ from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
     RUN_FINALIZED_ELSEWHERE_REASON,
     AzureConfigurationError,
@@ -131,6 +132,7 @@ from skyvern.exceptions import (
     BlockedNavigationDestination,
     BlockTerminationError,
     BranchEvaluationContextTooLargeError,
+    BrowserDownloadCaptureFailed,
     ChildStartRefusedAfterLeaseLoss,
     CodeBlockRunnerSelectionError,
     ConditionalBranchEvaluationError,
@@ -169,7 +171,12 @@ from skyvern.file_parser.parser import (
 )
 from skyvern.file_parser.transport import MAX_PARSER_INPUT_BYTES, MAX_PARSER_OUTPUT_BYTES
 from skyvern.forge import app
-from skyvern.forge.failure_classifier import CLASSIFIER_LABEL_REASON_CODES, FailureCategory, is_v3_stop_entry
+from skyvern.forge.failure_classifier import (
+    CLASSIFIER_LABEL_REASON_CODES,
+    FailureCategory,
+    failure_category_for_exception_name,
+    is_v3_stop_entry,
+)
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api import email
 from skyvern.forge.sdk.api.files import (
@@ -195,6 +202,7 @@ from skyvern.forge.sdk.api.files import (
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, handler_llm_key
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
+    get_org_aware_document_reader_llm_api_handler,
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
@@ -295,6 +303,11 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     run_directory_entry_identities,
     unbound_attach_authorized_file,
 )
+from skyvern.forge.sdk.workflow.code_block_first_navigation import (
+    FirstNavigationGate,
+    names_before_goto,
+    opens_with_navigation,
+)
 from skyvern.forge.sdk.workflow.code_block_safety import BLOCKED_ATTRS as CODE_BLOCK_BLOCKED_ATTRS
 from skyvern.forge.sdk.workflow.code_block_safety import (
     SANDBOX_MODULES_GLOBAL,
@@ -368,6 +381,7 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     RecordingPage,
     is_element_handle,
     json_safe_recorder_output,
+    navigation_observation_from_exception,
     page_shows_sign_in_form,
     user_code_line_from_exception,
 )
@@ -555,7 +569,7 @@ from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 from skyvern.webeye.utils.page import ScreenshotMode, SkyvernFrame
 
 if TYPE_CHECKING:
-    from skyvern.forge.agent_functions import CodeBlockEngineFailure, DownloadClaimOutcome
+    from skyvern.forge.agent_functions import CodeBlockEngineFailure, CodeBlockPageOpener, DownloadClaimOutcome
     from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.webeye.browser_engine import BrowserEngineSelection
@@ -1304,6 +1318,12 @@ class CodeFailure(TypedDict):
     source_line: NotRequired[str]
 
 
+class PageOperationBudget(TypedDict):
+    limit: int | None
+    consumed: int
+    line: int | None
+
+
 CODE_FAILURE_SOURCE_LINE_MAX_CHARS = 300
 
 
@@ -1350,7 +1370,7 @@ def build_user_defined_error_output(error_code: str, reasoning: str) -> dict[str
     entry with confidence 1.0, matching UserDefinedError's own serialized shape."""
     error = UserDefinedError(error_code=error_code, reasoning=reasoning, confidence_float=1.0)
     return {
-        "status": BlockStatus.failed.value,
+        "status": BlockStatus.terminated.value,
         "failure_reason": reasoning,
         "errors": [error.model_dump(mode="json")],
         "failure_category": user_defined_failure_category(error),
@@ -1797,12 +1817,17 @@ class Block(BaseModel, abc.ABC):
         organization_id: str | None = None,
         browser_session_id: str | None = None,
         download_run_id_override: str | None = None,
+        url: str | None = None,
+        navigate: bool = True,
     ) -> BrowserState | None:
         """Acquire or create browser state for block execution.
 
         Persistent-session consumers delegate attachment and recovery to the browser manager so it
         can retain the runnable lease through normal run cleanup. Other consumers keep using the
         workflow-run browser cache and creation path.
+
+        `url` only reaches a cold, session-less creation; with `navigate=False` it selects the
+        browser and the caller makes the first navigation itself.
 
         Returns BrowserState if successful, None if creation failed. A known disconnected
         state that cannot be rebuilt raises MissingBrowserState so the caller keeps its cause.
@@ -1899,10 +1924,12 @@ class Block(BaseModel, abc.ABC):
             try:
                 browser_state = await app.BROWSER_MANAGER.get_or_create_for_workflow_run(
                     workflow_run=workflow_run,
-                    url=None,
+                    url=url,
                     browser_session_id=browser_session_id,
                     browser_profile_id=workflow_run.browser_profile_id,
+                    navigate=navigate,
                 )
+                # url stays None: the manager already used it, and passing it here could navigate a second time.
                 await browser_state.check_and_fix_state(
                     url=None,
                     proxy_location=workflow_run.proxy_location,
@@ -2263,6 +2290,7 @@ class Block(BaseModel, abc.ABC):
                 exclude=SENSITIVE_DESTINATION_FIELDS
                 | SENSITIVE_SEND_EMAIL_FIELDS
                 | {
+                    "skip_senders",
                     "workflow_run_block_id",
                     "organization_id",
                     "task_id",
@@ -3947,6 +3975,17 @@ class LoopBlockExecutedResult(BaseModel):
     def last_block_failed_on_sign_in_form(self) -> bool:
         return bool(self.block_outputs) and self.block_outputs[-1].sign_in_form_visible
 
+    def last_block_failure_category(self) -> list[dict[str, Any]] | None:
+        if not self.block_outputs:
+            return None
+        last = self.block_outputs[-1]
+        if last.failure_category is not None:
+            return last.failure_category
+        output = last.output_parameter_value
+        if isinstance(output, dict) and _declared_error_code_of(last):
+            return output.get("failure_category")
+        return None
+
     def is_completed(self) -> bool:
         if len(self.block_outputs) == 0:
             return False
@@ -5194,9 +5233,13 @@ class ForLoopBlock(Block):
             organization_id=organization_id,
             can_continue_after_failure=loop_executed_result.can_continue_after_failure(),
         )
-        if not success and loop_executed_result.last_block_failed_on_sign_in_form():
-            return replace(loop_result, sign_in_form_visible=True)
-        return loop_result
+        if success:
+            return loop_result
+        return replace(
+            loop_result,
+            sign_in_form_visible=loop_executed_result.last_block_failed_on_sign_in_form(),
+            failure_category=loop_executed_result.last_block_failure_category(),
+        )
 
 
 class WhileLoopBlock(Block):
@@ -5888,9 +5931,13 @@ class WhileLoopBlock(Block):
             organization_id=organization_id,
             can_continue_after_failure=loop_executed_result.can_continue_after_failure(),
         )
-        if not success and loop_executed_result.last_block_failed_on_sign_in_form():
-            return replace(loop_result, sign_in_form_visible=True)
-        return loop_result
+        if success:
+            return loop_result
+        return replace(
+            loop_result,
+            sign_in_form_visible=loop_executed_result.last_block_failed_on_sign_in_form(),
+            failure_category=loop_executed_result.last_block_failure_category(),
+        )
 
 
 class Credential(SimpleNamespace):
@@ -5947,12 +5994,45 @@ CODE_BLOCK_BROWSER_NOT_ACQUIRED_FAILURE_REASON = "The browser could not be obtai
 CODE_BLOCK_BROWSER_ACCESS_REFUSED_FAILURE_REASON = (
     "This run is not allowed to use the browser's saved credentials or profile, so the code block did not run."
 )
+CODE_BLOCK_BROWSER_NOT_ACQUIRED_AFTER_START_FAILURE_REASON = (
+    "The browser could not be obtained, so the code block stopped before its first page navigation."
+)
+CODE_BLOCK_BROWSER_ACCESS_REFUSED_AFTER_START_FAILURE_REASON = (
+    "This run is not allowed to use the browser's saved credentials or profile, so the code block stopped before "
+    "its first page navigation."
+)
+CODE_BLOCK_BROWSER_CAPTURE_FAILED_FAILURE_REASON = (
+    "The browser's download capture failed, so the code block did not run."
+)
+CODE_BLOCK_BROWSER_CAPTURE_FAILED_AFTER_START_FAILURE_REASON = (
+    "The browser's download capture failed, so the code block stopped before its first page navigation."
+)
 CODE_BLOCK_TAB_OPEN_FAILURE_REASON = "Code block could not open a tab in the browser session; the session's browser may be held by another Playwright client"
 # Attach at-failure evidence only while the row is still this attempt's unsuccessful outcome.
 # A heal or a later attempt leaves it running/completed, and that result must not be overwritten.
 _UNSUCCESSFUL_TERMINAL_BLOCK_STATUSES = frozenset(
     {BlockStatus.failed, BlockStatus.terminated, BlockStatus.canceled, BlockStatus.timed_out}
 )
+
+
+def _ai_fallback_skip_note(reason: HealSkipReason) -> str:
+    if reason == HealSkipReason.unclassifiable:
+        explanation = "It starts only when a browser action fails, and this failure was not recognized as one."
+    elif reason in (HealSkipReason.insecure_code, HealSkipReason.credential_off_site):
+        explanation = "A safety rule refused the code."
+    elif reason == HealSkipReason.proxy_transport:
+        explanation = "The network route to the site failed, and the fallback would use the same route."
+    elif reason == HealSkipReason.no_goal:
+        explanation = "This block has no goal for the AI to follow."
+    else:
+        explanation = "This failure is not one that AI fallback handles."
+    return f"AI fallback: not started. {explanation}"
+
+
+def _with_fallback_note(reason: str, note: str | None) -> str:
+    if not note:
+        return reason
+    return f"{reason}\n{note}" if reason else note
 
 
 class _StagedFrame(NamedTuple):
@@ -7973,6 +8053,22 @@ _LATE_SAFE_GLOBALS = frozenset(
 
 CODE_BLOCK_DIALOG_POLICY_HELPER_NAME = "set_dialog_policy"
 
+# Injected names that act on the run's browser, its page or the block's downloaded files.
+_CODE_BLOCK_BROWSER_GLOBALS = frozenset(
+    {
+        "page",
+        "open_page",
+        "attach_authorized_file",
+        "click_and_claim_download",
+        "read_document_text",
+        "solve_captcha",
+        "clear_browser_data",
+        "publish_file",
+        "read_run_file",
+        CODE_BLOCK_DIALOG_POLICY_HELPER_NAME,
+    }
+)
+
 
 def _code_block_dialog_context(page: Page | RecordingPage) -> BrowserContext:
     raw_page = page._underlying_page if isinstance(page, RecordingPage) else page
@@ -8146,7 +8242,7 @@ class CodeBlock(Block):
     def generate_async_user_function(
         self,
         code: str,
-        page: Page | RecordingPage,
+        page: Page | RecordingPage | FirstNavigationGate,
         parameters: dict[str, Any] | None = None,
         *,
         workflow_run_id: str | None = None,
@@ -8213,46 +8309,83 @@ class CodeBlock(Block):
             )
 
         safe_vars["otp"] = otp
-        safe_vars["click_and_claim_download"] = _bind_code_block_download_claim(
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            download_binding=download_binding,
-            download_evidence=download_evidence,
-            outcome_recorder=download_claim_outcome_recorder,
-            claimed_documents=claimed_documents,
-            download_run_id=download_run_id,
-        )
-        if claimed_documents is not None:
-            safe_vars["read_document_text"] = claimed_documents.read
-        safe_vars["attach_authorized_file"] = bind_inline_attach_authorized_file(
-            page,
-            authorized_file_materializations or {},
-            parameters,
-            download_root=settings.DOWNLOAD_PATH,
-            workflow_run_id=workflow_run_id or "",
-            organization_id=organization_id,
-            max_bytes=settings.MAX_UPLOAD_FILE_SIZE,
-            download_run_id=download_run_id,
-            download_log=download_log,
-            locate=page._pinned_locator() if isinstance(page, RecordingPage) else None,
-            registered_downloads=registered_downloads,
-            file_chooser=pin_file_chooser(_raw_code_block_page(page)),
-            inherited_files=inherited_files,
-            # Taken before execute_user_function_with_timeout starts its clock, so it errs early.
-            deadline=(
-                monotonic() + settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS
-                if settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS > 0
-                else None
-            ),
-        )
-        safe_vars["open_page"] = _bind_code_block_open_page(
-            page, opened_pages if opened_pages is not None else [], browser_state
-        )
+        page_bound_credentials: list[tuple[str, Credential]] = []
+
+        def bind_page_helpers(
+            page: Page | RecordingPage,
+            *,
+            download_binding: DownloadBinding | None = None,
+            download_evidence: DownloadEvidenceProbe | None = None,
+            download_claim_outcome_recorder: DownloadClaimOutcomeRecorder | None = None,
+            authorized_file_materializations: Mapping[str, AuthorizedFileMaterialization] | None = None,
+            download_log: BlockDownloadLog | None = None,
+            registered_downloads: RegisteredDownloadSource | None = None,
+            claimed_documents: ClaimedDocuments | None = None,
+            inherited_files: frozenset[tuple[str, int, int, int]] | None = None,
+            opened_pages: list[Page | RecordingPage] | None = None,
+            browser_state: BrowserState | None = None,
+            execution_budget_seconds: float | None = None,
+        ) -> None:
+            safe_vars["click_and_claim_download"] = _bind_code_block_download_claim(
+                organization_id=organization_id,
+                workflow_run_id=workflow_run_id,
+                download_binding=download_binding,
+                download_evidence=download_evidence,
+                outcome_recorder=download_claim_outcome_recorder,
+                claimed_documents=claimed_documents,
+                download_run_id=download_run_id,
+            )
+            if claimed_documents is not None:
+                safe_vars["read_document_text"] = claimed_documents.read
+            safe_vars["attach_authorized_file"] = bind_inline_attach_authorized_file(
+                page,
+                authorized_file_materializations or {},
+                parameters,
+                download_root=settings.DOWNLOAD_PATH,
+                workflow_run_id=workflow_run_id or "",
+                organization_id=organization_id,
+                max_bytes=settings.MAX_UPLOAD_FILE_SIZE,
+                download_run_id=download_run_id,
+                download_log=download_log,
+                locate=page._pinned_locator() if isinstance(page, RecordingPage) else None,
+                registered_downloads=registered_downloads,
+                file_chooser=pin_file_chooser(_raw_code_block_page(page)),
+                inherited_files=inherited_files,
+                # Taken before the code's clock starts or resumes, so it errs early. Code that ran before its first
+                # navigation has only the rest of its timeout left.
+                deadline=(
+                    monotonic()
+                    + (
+                        settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS
+                        if execution_budget_seconds is None
+                        else execution_budget_seconds
+                    )
+                    if settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS > 0
+                    else None
+                ),
+            )
+            safe_vars["open_page"] = _bind_code_block_open_page(
+                page, opened_pages if opened_pages is not None else [], browser_state
+            )
+            safe_vars["page"] = page
+            safe_vars[CODE_BLOCK_DIALOG_POLICY_HELPER_NAME] = _bind_code_block_set_dialog_policy(
+                page,
+                page._credential_release_guard if isinstance(page, RecordingPage) else None,
+            )
+            for key, credential in page_bound_credentials:
+                # Rebind against the page this block actually runs on. The bind above happens
+                # before the page exists, and only object identity is unforgeable: authored code
+                # can define a class carrying any capability a structural check looks for, and
+                # would then receive the sign-in link through its own goto().
+                credential.magic_link = _bind_code_block_magic_link(
+                    key,
+                    organization_id,
+                    workflow_run_id,
+                    expected_page=page,
+                    totp_verification_url=self.totp_verification_url,
+                )
+
         safe_vars["page"] = page
-        safe_vars[CODE_BLOCK_DIALOG_POLICY_HELPER_NAME] = _bind_code_block_set_dialog_policy(
-            page,
-            page._credential_release_guard if isinstance(page, RecordingPage) else None,
-        )
         # Python NFKC-normalizes identifiers at parse time, so the guard runs on the name the
         # wrapper argument really binds under.
         if any(
@@ -8272,17 +8405,7 @@ class CodeBlock(Block):
                 is_safe_var = name in safe_vars
                 is_late_safe_global = name in _LATE_SAFE_GLOBALS
                 if (not is_safe_var or is_late_safe_global) and isinstance(value, Credential):
-                    # Rebind against the page this block actually runs on. The bind above happens
-                    # before the page exists, and only object identity is unforgeable: authored code
-                    # can define a class carrying any capability a structural check looks for, and
-                    # would then receive the sign-in link through its own goto().
-                    value.magic_link = _bind_code_block_magic_link(
-                        key,
-                        organization_id,
-                        workflow_run_id,
-                        expected_page=page,
-                        totp_verification_url=self.totp_verification_url,
-                    )
+                    page_bound_credentials.append((key, value))
                 if not is_safe_var:
                     safe_vars[key] = value
                 # These were valid parameter names before they became safe globals. Keep
@@ -8292,6 +8415,22 @@ class CodeBlock(Block):
                     name.isidentifier() and not keyword.iskeyword(name) and not name.startswith("__")
                 ):
                     parameter_defaults[name] = value
+        if isinstance(page, FirstNavigationGate):
+            page._bind_with(bind_page_helpers)
+        else:
+            bind_page_helpers(
+                page,
+                download_binding=download_binding,
+                download_evidence=download_evidence,
+                download_claim_outcome_recorder=download_claim_outcome_recorder,
+                authorized_file_materializations=authorized_file_materializations,
+                download_log=download_log,
+                registered_downloads=registered_downloads,
+                claimed_documents=claimed_documents,
+                inherited_files=inherited_files,
+                opened_pages=opened_pages,
+                browser_state=browser_state,
+            )
         default_args = ", ".join(f"{key}=__param_defaults[{key!r}]" for key in parameter_defaults)
         full_code = f"""
 async def wrapper({default_args}):
@@ -10447,7 +10586,7 @@ async def wrapper({default_args}):
         *,
         exception: Exception | None,
         failing_line: int | None,
-        build_failure_result: Callable[[], Awaitable[BlockResult]],
+        build_failure_result: Callable[..., Awaitable[BlockResult]],
         classification: HealClassification,
         recorder: CodeBlockActionRecording,
         workflow_run_context: WorkflowRunContext,
@@ -10469,6 +10608,7 @@ async def wrapper({default_args}):
         code_failure_reason: str | None,
         failure_kind: CodeBlockFailureKind | None = None,
         code_error_codes: list[str] | None = None,
+        is_first_resolution: bool = True,
     ) -> BlockResult:
         resolved_redaction_parameters = redaction_parameters or {}
         staged_frame: _StagedFrame | None = None
@@ -10488,11 +10628,7 @@ async def wrapper({default_args}):
             # failure after a successful heal is a new failure and stays unclassified.
             return replace(result, codeblock_failure_kind=failure_kind) if failure_kind is not None else result
 
-        if (
-            organization_id
-            and not classification.healable
-            and classification.skip_reason in (HealSkipReason.user_defined_error, HealSkipReason.proxy_transport)
-        ):
+        async def record_skip(organization_id: str, reason: HealSkipReason) -> None:
             await self._write_heal_episode_safe(
                 organization_id=organization_id,
                 workflow_permanent_id=workflow_run_context.workflow_permanent_id,
@@ -10502,7 +10638,7 @@ async def wrapper({default_args}):
                 block_label=self.label,
                 engine="harness",
                 status="skipped",
-                skip_reason=classification.skip_reason,
+                skip_reason=reason,
                 parameter_binding_keys=self._heal_parameter_binding_keys(workflow_run_context),
                 exception_class=scrub_failure_value("Exception", fallback=""),
                 failing_line=failing_line,
@@ -10512,6 +10648,13 @@ async def wrapper({default_args}):
                 action_count=None,
                 output_obligation=OutputObligation.none,
             )
+
+        if (
+            organization_id
+            and not classification.healable
+            and classification.skip_reason in (HealSkipReason.user_defined_error, HealSkipReason.proxy_transport)
+        ):
+            await record_skip(organization_id, classification.skip_reason)
 
         def withdrawn_capture_ids() -> frozenset[str]:
             return frozenset(capture_publisher.published_artifact_ids) if capture_publisher is not None else frozenset()
@@ -10542,7 +10685,7 @@ async def wrapper({default_args}):
             )
             return replace(result, output_parameter_value=rewritten.output_parameter_value)
 
-        async def _finalize_heal_result(result: BlockResult | None) -> BlockResult:
+        async def _finalize_heal_result(result: BlockResult | None, note: str | None = None) -> BlockResult:
             # A healed block can still come out failed here: a download that landed with nothing
             # registered fails the binding check exactly as it would on the normal success exit.
             if result is not None:
@@ -10699,12 +10842,23 @@ async def wrapper({default_args}):
             await recorder.finalize(success=False)
 
             async def persist_unhealed_failure() -> BlockResult:
-                result = await build_failure_result()
-                return await with_withdrawn_captures(
-                    with_failure_kind(
-                        with_sign_in_fact(_redact_codeblock_result(result, resolved_redaction_parameters))
+                scrubbed_note = scrub_failure_value(note, fallback=note) if note else None
+                result = await build_failure_result(scrubbed_note) if scrubbed_note else await build_failure_result()
+                # Match the builder's secret mask before scrubbing the base, which can fail closed.
+                # A prebuilt runner result can omit the note.
+                if scrubbed_note:
+                    scrubbed_note = _redact_run_secrets(scrubbed_note)
+                    base, _, last_line = (result.failure_reason or "").rpartition("\n")
+                    if last_line == scrubbed_note:
+                        result = replace(result, failure_reason=base)
+                    else:
+                        scrubbed_note = None
+                result = _redact_codeblock_result(result, resolved_redaction_parameters)
+                if scrubbed_note:
+                    result = replace(
+                        result, failure_reason=_with_fallback_note(result.failure_reason or "", scrubbed_note)
                     )
-                )
+                return await with_withdrawn_captures(with_failure_kind(with_sign_in_fact(result)))
 
             return await self._publish_failure_result_with_evidence(
                 build_failure_result=persist_unhealed_failure,
@@ -10726,7 +10880,24 @@ async def wrapper({default_args}):
         ):
             return await _finalize_heal_result(None)
         if not classification.healable:
-            return await _finalize_heal_result(None)
+            reason = classification.skip_reason or HealSkipReason.unclassifiable
+            note = None
+            try:
+                if (
+                    is_first_resolution
+                    and reason != HealSkipReason.user_defined_error
+                    and organization_id
+                    and await self._ai_fallback_enabled(workflow_run_context)
+                    and await self._is_authoring_run(workflow_run_id, organization_id) is False
+                ):
+                    if reason != HealSkipReason.proxy_transport:
+                        await record_skip(organization_id, reason)
+                    note = _ai_fallback_skip_note(reason)
+            except asyncio.CancelledError:
+                with contextlib.suppress(BaseException):
+                    await _finalize_heal_result(None)
+                raise
+            return await _finalize_heal_result(None, note)
         if not await self._ai_fallback_enabled(workflow_run_context):
             return await _finalize_heal_result(None)
         if not organization_id:
@@ -10886,7 +11057,7 @@ async def wrapper({default_args}):
                 action_count=None,
                 output_obligation=OutputObligation.none,
             )
-            return await _finalize_heal_result(None)
+            return await _finalize_heal_result(None, _ai_fallback_skip_note(HealSkipReason.no_goal))
 
         # A capture can stand in only for a screenshot file this block's own code publishes, and only on the block's own
         # run: a child run downloads into its parent.
@@ -11024,95 +11195,58 @@ async def wrapper({default_args}):
             organization_id or workflow_run_context.organization_id, resolved_download_id
         )
         download_dir_before = local_download_dir_file_identities(resolved_download_id)
-        browser_failure = (CODE_BLOCK_BROWSER_NOT_ACQUIRED_FAILURE_REASON, CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE)
-        try:
-            browser_state = await self.get_or_create_browser_state(
+        # A cold run gets its browser after runner selection, so its code can say where: the secure runner's at its
+        # first page operation, inline code's at its first goto. Nothing before selection uses the browser.
+        browser_deferred = not browser_session_id and app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id) is None
+        browser_state: BrowserState
+        page: Page
+        recorder: CodeBlockActionRecording
+        recording_page: RecordingPage
+        recording_started = False
+        gate: FirstNavigationGate | None = None
+        if browser_deferred:
+            # Observes nothing and is replaced when the browser exists, before the code can start a download.
+            download_log = BlockDownloadLog(None)
+        else:
+            acquired = await self._acquire_code_block_page(
                 workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
                 browser_session_id=browser_session_id,
-                download_run_id_override=resolved_download_id,
+                resolved_download_id=resolved_download_id,
             )
-        except (MissingBrowserState, MissingBrowserStatePage):
-            raise
-        except Exception as exc:
-            # Returned, not raised: execute() would rewrite the raise into a machinery failure that reads as the
-            # code's own. The exception text can carry attach credentials, so only its class and frames are logged.
-            summary = _summarize_machinery_exception(exc)
-            LOG.error(
-                "Code block could not obtain a browser",
+            if not isinstance(acquired, tuple):
+                return acquired
+            browser_state, page, download_log = acquired
+
+        async def acquire_deferred_browser(url: str | None = None, *, code_started: bool = False) -> BlockResult | None:
+            """Acquires the deferred browser, returning a failure as the block's result. A failure before runner
+            selection acquires first, so a browser that cannot be had still decides the result as it did up front."""
+            nonlocal browser_deferred, browser_state, page, download_log
+            browser_deferred = False
+            acquired = await self._acquire_code_block_page(
                 workflow_run_id=workflow_run_id,
                 workflow_run_block_id=workflow_run_block_id,
-                block_label=self.label,
-                exception_class=summary.operator_class,
-                stack=summary.stack,
-            )
-            await self._invalidate_stale_output_on_failure(workflow_run_id, None, include_missing_value_guard=True)
-            browser_state = None
-            if isinstance(exc, CredentialUseRefused):
-                browser_failure = (
-                    CODE_BLOCK_BROWSER_ACCESS_REFUSED_FAILURE_REASON,
-                    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
-                )
-        if not browser_state:
-            failure_reason, error_code = browser_failure
-            return await self.build_block_result(
-                success=False,
-                failure_reason=failure_reason,
-                output_parameter_value=None,
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
-                error_codes=[error_code],
+                browser_session_id=browser_session_id,
+                resolved_download_id=resolved_download_id,
+                url=url,
+                code_started=code_started,
             )
-
-        page = await browser_state.get_working_page()
-        if page is None:
-            # A session can arrive holding a context with no tab, leaving nothing to adopt.
-            # Opening one can still raise when the CDP path does not deliver this client the
-            # target announcement for the tab it creates. The cloud CDP proxy backfills late
-            # autoAttach clients, diverts createTarget, and fans out unsolicited targets, so
-            # a failure means the announcement was still missed; see the cdp-proxy runbook's
-            # multi-client autoAttach section.
-            try:
-                page = await browser_state.get_or_create_page()
-            except Exception:
-                LOG.warning(
-                    "Failed to open a page to run the code block",
-                    workflow_run_id=workflow_run_id,
-                    workflow_run_block_id=workflow_run_block_id,
-                    organization_id=organization_id,
-                    browser_session_id=browser_session_id,
-                    block_label=self.label,
-                )
-                return await self.build_block_result(
-                    success=False,
-                    failure_reason=CODE_BLOCK_TAB_OPEN_FAILURE_REASON,
-                    output_parameter_value=None,
-                    status=BlockStatus.failed,
-                    workflow_run_block_id=workflow_run_block_id,
-                    organization_id=organization_id,
-                )
-
-        # As soon as the page is final: every setup await below is long enough for a page-initiated download
-        # to start and register, and a download the log never saw cannot be ruled out as the owner of a row a
-        # later claim finds. Each exit between here and the block's own teardown closes it. A page whose
-        # context cannot be read observes nothing, which the log already treats as refusing every claim.
-        download_log = BlockDownloadLog(getattr(page, "context", None))
+            download_log.close()
+            if not isinstance(acquired, tuple):
+                return acquired
+            browser_state, page, download_log = acquired
+            return None
 
         # Setup can raise before the block's own try takes over closing the log, and a page in a
         # persistent session outlives the block, so a leaked listener would keep recording on it.
         try:
-            await self._ensure_run_recording_artifact(
-                browser_state=browser_state,
-                workflow_run_id=workflow_run_id,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-                browser_session_id=browser_session_id,
-            )
-
             try:
                 authored_code = self.render_code_with_reference(workflow_run_context)
             except Exception as e:
+                if browser_deferred and (acquisition_failure := await acquire_deferred_browser()) is not None:
+                    return acquisition_failure
                 download_log.close()
                 return await self._template_format_failure_result(
                     e,
@@ -11130,6 +11264,7 @@ async def wrapper({default_args}):
             parameter_values = {}
             authorized_file_materializations: dict[str, AuthorizedFileMaterialization] = {}
             credential_parameter_keys: set[str] = set()
+            secret_value_names: set[str] = set()
             credential_release_guard = CredentialReleaseGuard(workflow_run_id=workflow_run_id, block_label=self.label)
             ember_lineage = await self._ember_lineage(workflow_run_context)
             copilot_authored = ember_lineage is True
@@ -11170,6 +11305,8 @@ async def wrapper({default_args}):
                         and "cells" in value
                     ):
                         sheets_read_parameter_keys.append(parameter.key)
+                    if is_secret_input_parameter(parameter):
+                        secret_value_names.add(parameter.key)
                     if is_secret_input_parameter(parameter) and isinstance(value, str):
                         value = workflow_run_context.secrets.get(value, value)
                     parameter_values[parameter.key] = value
@@ -11203,6 +11340,7 @@ async def wrapper({default_args}):
                         real_secret_value = secret_value if secret_value is not None else credential_place_holder
                         parameter_values[credential_field] = real_secret_value
                         real_secret_values[credential_field] = real_secret_value
+                    secret_value_names.update(real_secret_values)
                     credential_namespace = Credential(**real_secret_values)
                     credential_namespace.otp = _bind_code_block_otp(
                         parameter.key,
@@ -11260,6 +11398,8 @@ async def wrapper({default_args}):
                     authored_code=authored_code,
                 )
             except CodeBlockRunnerSelectionError as selection_error:
+                if browser_deferred and (acquisition_failure := await acquire_deferred_browser()) is not None:
+                    return acquisition_failure
                 download_log.close()
                 return await self.build_block_result(
                     success=False,
@@ -11301,50 +11441,143 @@ async def wrapper({default_args}):
                 block_label=self.label,
             )
 
-            # Every code block gets a container task v1 + step so its recorded calls render through
-            # the standard action/artifact timeline and are billable; on prompt-bearing blocks the
-            # task also seats a later agent takeover on failure.
-            strategy_aware_typing = copilot_authored
-            playwright_input_defaults = playwright_input_defaults_for_page(page) if strategy_aware_typing else None
-            recorder = CodeBlockActionRecording(
-                code_block=self,
-                page=page,
-                workflow_run_id=workflow_run_id,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-                workflow_run_context=workflow_run_context,
-                redaction_parameters=serialized_parameter_values,
-                credential_release_guard=credential_release_guard if credential_release_guard.is_armed else None,
-                strategy_aware_typing=strategy_aware_typing,
-                playwright_input_defaults=playwright_input_defaults,
-                engine_selection=browser_state.engine_selection,
-            )
-            if credential_release_guard.is_armed:
-                credential_release_guard.log_armed()
-            try:
-                await recorder.create_task_and_step()
-            except BaseException:
-                recorder.recording_page._detach_document_observers()
-                raise
-            recording_page = recorder.recording_page
+            def routable_target(target: str | None) -> str | None:
+                # Browser creation and routing see the target before any page-level guard does, so a target that
+                # carries a registered or armed secret is not handed to them; the code still navigates there itself.
+                if target is not None and (
+                    workflow_run_context.mask_secrets_in_data(target) != target
+                    or credential_release_guard.matches_anywhere(target)
+                ):
+                    return None
+                return target
+
+            # Python binds identifiers under their NFKC spelling, so the names are compared in that form.
+            secret_names = {
+                unicodedata.normalize("NFKC", name) for name in credential_parameter_keys | secret_value_names
+            }
+            if browser_deferred and not use_codeblock_runner:
+                # The inline code runs up to its first goto, whose URL then starts the browser; code that reads a
+                # page first gets a browser with no URL, as before.
+                if opens_with_navigation(self.code, _CODE_BLOCK_BROWSER_GLOBALS | secret_names):
+                    gate = FirstNavigationGate()
+                    try:
+                        gate_function = self.generate_async_user_function(
+                            self.code,
+                            gate,
+                            parameter_values,
+                            workflow_run_id=workflow_run_id,
+                            organization_id=organization_id,
+                            workflow_run_block_id=workflow_run_block_id,
+                            download_run_id=resolved_download_id,
+                            browser_session_id=browser_session_id,
+                            credential_parameter_keys=credential_parameter_keys,
+                        )
+                    except Exception:
+                        # The ordinary path below raises the same refusal where it is reported.
+                        gate = None
+                    else:
+                        gate.start(gate_function, settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS)
+                target = await gate.first_target() if gate is not None else None
+                acquisition_failure = await acquire_deferred_browser(
+                    routable_target(target), code_started=gate is not None
+                )
+                if acquisition_failure is not None:
+                    if gate is not None:
+                        await gate.aclose()
+                    return acquisition_failure
+
+            async def start_recording() -> tuple[CodeBlockActionRecording, RecordingPage]:
+                nonlocal recorder, recording_page, recording_started
+                # Every code block gets a container task v1 + step so its recorded calls render through
+                # the standard action/artifact timeline and are billable; on prompt-bearing blocks the
+                # task also seats a later agent takeover on failure.
+                strategy_aware_typing = copilot_authored
+                playwright_input_defaults = playwright_input_defaults_for_page(page) if strategy_aware_typing else None
+                recorder = CodeBlockActionRecording(
+                    code_block=self,
+                    page=page,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                    workflow_run_context=workflow_run_context,
+                    redaction_parameters=serialized_parameter_values,
+                    credential_release_guard=credential_release_guard if credential_release_guard.is_armed else None,
+                    strategy_aware_typing=strategy_aware_typing,
+                    playwright_input_defaults=playwright_input_defaults,
+                    engine_selection=browser_state.engine_selection,
+                )
+                if credential_release_guard.is_armed:
+                    credential_release_guard.log_armed()
+                try:
+                    await recorder.create_task_and_step()
+                except BaseException:
+                    recorder.recording_page._detach_document_observers()
+                    raise
+                recording_page = recorder.recording_page
+                recording_started = True
+                return recorder, recording_page
+
+            async def link_recording() -> DownloadEvidenceProbe:
+                await recorder.link_block()
+                return self._bind_download_evidence_probe(
+                    engine="secure_runner" if use_codeblock_runner else "inline",
+                    organization_id=organization_id,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    session_bound=session_download_lane_active(browser_state),
+                    resolved_download_id=resolved_download_id,
+                )
+
+            async def open_secure_page(
+                url: str | None,
+            ) -> (
+                tuple[RecordingPage, DownloadBinding | None, DownloadEvidenceProbe | None, BlockDownloadLog]
+                | BlockResult
+            ):
+                # As inline, a URL the code may have built from a secret is not routed, whichever goto reaches it.
+                if names_before_goto(self.code, secret_names):
+                    url = None
+                acquisition_failure = await acquire_deferred_browser(routable_target(url), code_started=True)
+                if acquisition_failure is not None:
+                    return acquisition_failure
+                await start_recording()
+                evidence = await link_recording()
+                return recording_page, download_binding_of(browser_state), evidence, download_log
+
+            async def open_unrequested_page() -> BlockResult | None:
+                # The override ended without asking for the page, so its code never ran: the page is opened as it
+                # was before the run, and a browser that cannot be had still decides the result.
+                if (acquisition_failure := await acquire_deferred_browser()) is not None:
+                    return acquisition_failure
+                await start_recording()
+                await link_recording()
+                return None
+
+            open_root_page: CodeBlockPageOpener | None = open_secure_page if browser_deferred else None
+            if open_root_page is None:
+                # The same objects start_recording bound: ruff 0.14.1 reads a name this scope only annotates
+                # as undefined (F821), though start_recording binds it through nonlocal.
+                recorder, recording_page = await start_recording()
             # Bound before the try so the shared except arms can read it even when the secure path raises
             # before the inline claim is wired; a claim that never ran leaves it unarmed (outcome None).
             inline_download_claim_outcome = DownloadClaimOutcomeRecorder()
             opened_pages: list[Page | RecordingPage] = []
 
-        except BaseException:
+        except BaseException as setup_error:
+            if (
+                browser_deferred
+                and isinstance(setup_error, Exception)
+                and (acquisition_failure := await acquire_deferred_browser()) is not None
+            ):
+                return acquisition_failure
             download_log.close()
+            if gate is not None:
+                await gate.aclose()
             raise
+        secure_resolution_started = False
         try:
-            await recorder.link_block()
-            download_evidence = self._bind_download_evidence_probe(
-                engine="secure_runner" if use_codeblock_runner else "inline",
-                organization_id=organization_id,
-                workflow_run_id=workflow_run_id,
-                workflow_run_block_id=workflow_run_block_id,
-                session_bound=session_download_lane_active(browser_state),
-                resolved_download_id=resolved_download_id,
-            )
+            if open_root_page is None:
+                download_evidence = await link_recording()
             if use_codeblock_runner:
                 secure_code_block_result = await app.AGENT_FUNCTION.execute_code_block_override(
                     block=self,
@@ -11356,12 +11589,13 @@ async def wrapper({default_args}):
                     parameter_values=parameter_values,
                     credential_parameter_keys=credential_parameter_keys,
                     authorized_file_materializations=authorized_file_materializations,
-                    recording_page=recording_page,
+                    recording_page=None if open_root_page else recording_page,
                     download_run_id=resolved_download_id,
-                    download_binding=download_binding_of(browser_state),
-                    download_evidence=download_evidence,
+                    download_binding=None if open_root_page else download_binding_of(browser_state),
+                    download_evidence=None if open_root_page else download_evidence,
                     download_log=download_log,
                     authored_code=authored_code,
+                    open_root_page=open_root_page,
                 )
                 LOG.info(
                     "Secure CodeBlock override returned",
@@ -11370,6 +11604,12 @@ async def wrapper({default_args}):
                     workflow_run_block_id=workflow_run_block_id,
                     block_label=self.label,
                 )
+                if browser_deferred and (acquisition_failure := await open_unrequested_page()) is not None:
+                    return acquisition_failure
+                if not recording_started:
+                    # The run's page could not be opened when its code asked for it; the result says why.
+                    assert secure_code_block_result is not None and secure_code_block_result.block_result is not None
+                    return secure_code_block_result.block_result
                 if secure_code_block_result is not None:
 
                     def scrub_secure_failure_fact(raw_value: str | None) -> str | None:
@@ -11479,7 +11719,7 @@ async def wrapper({default_args}):
                         secure_failure_reason = scrub_failure_reason(runner_reason, fallback=runner_reason) or ""
                         secure_error_code = scrub_failure_reason(secure_failure.error_code, fallback="")
 
-                        async def build_secure_failure_result() -> BlockResult:
+                        async def build_secure_failure_result(note: str | None = None) -> BlockResult:
                             engine_block_result = secure_code_block_result.block_result
                             if engine_block_result is not None:
                                 engine_block_result = scrub_failed_block_result(engine_block_result)
@@ -11515,10 +11755,14 @@ async def wrapper({default_args}):
                                 failure_output["associated_navigation"] = associated_navigation_output(
                                     secure_failure.document_failure, workflow_run_context, serialized_parameter_values
                                 )
+                            if secure_failure.navigation_observation is not None:
+                                failure_output["navigation_observation"] = asdict(secure_failure.navigation_observation)
                             if secure_failure.denied_exception_class is not None:
                                 failure_output["runner_exception_class"] = secure_failure.denied_exception_class
                             if secure_failure.code_failure is not None:
                                 failure_output["code_failure"] = secure_failure.code_failure
+                            if secure_failure.page_operation_budget is not None:
+                                failure_output["page_operation_budget"] = secure_failure.page_operation_budget
                             await self.record_output_parameter_value(
                                 workflow_run_context, workflow_run_id, failure_output
                             )
@@ -11529,7 +11773,7 @@ async def wrapper({default_args}):
                             )
                             return await self.build_block_result(
                                 success=False,
-                                failure_reason=secure_failure_reason,
+                                failure_reason=_with_fallback_note(secure_failure_reason, note),
                                 output_parameter_value=failure_output,
                                 status=BlockStatus.failed,
                                 workflow_run_block_id=workflow_run_block_id,
@@ -11549,6 +11793,7 @@ async def wrapper({default_args}):
                             secure_sign_in_form_visible = False
                         else:
                             secure_sign_in_form_visible = await page_shows_sign_in_form(page)
+                        secure_resolution_started = True
                         return await self._resolve_failure_with_heal(
                             authored_code=authored_code,
                             code_failure_reason=secure_failure_reason,
@@ -11768,35 +12013,54 @@ async def wrapper({default_args}):
                     inherited_files=inherited_files,
                     download_log=download_log,
                 )
-                user_function = self.generate_async_user_function(
-                    self.code,
-                    recording_page,
-                    parameter_values,
-                    workflow_run_id=workflow_run_id,
-                    organization_id=organization_id,
-                    workflow_run_block_id=workflow_run_block_id,
-                    download_run_id=resolved_download_id,
-                    download_binding=download_binding_of(browser_state),
-                    download_evidence=download_evidence,
-                    download_claim_outcome_recorder=inline_download_claim_outcome,
-                    authorized_file_materializations=authorized_file_materializations,
-                    download_log=download_log,
-                    registered_downloads=registered_downloads,
-                    claimed_documents=claimed_documents,
-                    inherited_files=inherited_files,
-                    opened_pages=opened_pages,
-                    browser_state=browser_state,
-                    browser_session_id=browser_session_id,
-                    credential_parameter_keys=credential_parameter_keys,
-                )
+                run_user_code: Callable[[], Awaitable[dict[str, Any]]]
+                if gate is None:
+                    user_function = self.generate_async_user_function(
+                        self.code,
+                        recording_page,
+                        parameter_values,
+                        workflow_run_id=workflow_run_id,
+                        organization_id=organization_id,
+                        workflow_run_block_id=workflow_run_block_id,
+                        download_run_id=resolved_download_id,
+                        download_binding=download_binding_of(browser_state),
+                        download_evidence=download_evidence,
+                        download_claim_outcome_recorder=inline_download_claim_outcome,
+                        authorized_file_materializations=authorized_file_materializations,
+                        download_log=download_log,
+                        registered_downloads=registered_downloads,
+                        claimed_documents=claimed_documents,
+                        inherited_files=inherited_files,
+                        opened_pages=opened_pages,
+                        browser_state=browser_state,
+                        browser_session_id=browser_session_id,
+                        credential_parameter_keys=credential_parameter_keys,
+                    )
+                    run_user_code = partial(
+                        self.execute_user_function_with_timeout,
+                        user_function,
+                        settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS,
+                    )
+                else:
+                    gate.open(
+                        recording_page,
+                        download_binding=download_binding_of(browser_state),
+                        download_evidence=download_evidence,
+                        download_claim_outcome_recorder=inline_download_claim_outcome,
+                        authorized_file_materializations=authorized_file_materializations,
+                        download_log=download_log,
+                        registered_downloads=registered_downloads,
+                        claimed_documents=claimed_documents,
+                        inherited_files=inherited_files,
+                        opened_pages=opened_pages,
+                        browser_state=browser_state,
+                    )
+                    run_user_code = gate.result
             except BaseException:
                 download_log.close()
                 raise
             try:
-                result = await self.execute_user_function_with_timeout(
-                    user_function,
-                    settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS,
-                )
+                result = await run_user_code()
             finally:
                 download_log.close()
                 # Before download settlement and before any at-failure evidence capture: both are
@@ -11858,6 +12122,12 @@ async def wrapper({default_args}):
                 attempt_started_at=attempt_started_at,
             )
         except asyncio.TimeoutError as e:
+            if browser_deferred and (acquisition_failure := await open_unrequested_page()) is not None:
+                return acquisition_failure
+            if not recording_started:
+                raise
+            if gate is not None:
+                await gate.aclose()
             await recorder.persist(recorder.recorded_actions())
             await recorder.finalize(success=False)
             timeout_failure_reason = (
@@ -11894,6 +12164,13 @@ async def wrapper({default_args}):
             )
             return replace(timeout_result, sign_in_form_visible=True) if timeout_on_sign_in_form else timeout_result
         except Exception as e:
+            if browser_deferred and (acquisition_failure := await open_unrequested_page()) is not None:
+                return acquisition_failure
+            if not recording_started:
+                raise
+            # Settled first, so no code this block started outlives the failure capture and any heal below.
+            if gate is not None:
+                await gate.aclose()
             # Exact type, not isinstance: the IllegitCompleteScriptTermination subclass means the
             # complete-verifier rejected the block, which is a failure to heal, not an intentional stop.
             if type(e) is ScriptTerminationException:
@@ -11951,7 +12228,7 @@ async def wrapper({default_args}):
                         success=False,
                         failure_reason=declared_reasoning,
                         output_parameter_value=download_aware_failure_output or failure_output,
-                        status=BlockStatus.failed,
+                        status=BlockStatus.terminated,
                         workflow_run_block_id=workflow_run_block_id,
                         organization_id=organization_id,
                         error_codes=[declared_error_code],
@@ -11963,6 +12240,7 @@ async def wrapper({default_args}):
                     exception=e,
                     failing_line=failing_line,
                     build_failure_result=build_declared_failure_result,
+                    is_first_resolution=not secure_resolution_started,
                     classification=HealClassification(healable=False, skip_reason=HealSkipReason.user_defined_error),
                     recorder=recorder,
                     workflow_run_context=workflow_run_context,
@@ -12108,6 +12386,7 @@ async def wrapper({default_args}):
                 if inline_document_failure is not None
                 else None
             )
+            inline_navigation_observation = navigation_observation_from_exception(e)
             legacy_healable = self._is_healable_page_failure(
                 e,
                 recording_page,
@@ -12136,7 +12415,7 @@ async def wrapper({default_args}):
                 ["user_code_error"] if code_failure is not None and not isinstance(e, PlaywrightError) else None
             )
 
-            async def build_legacy_failure_result() -> BlockResult:
+            async def build_legacy_failure_result(note: str | None = None) -> BlockResult:
                 failure_output = None
                 if inline_failure_page_state or inline_associated_navigation:
                     failure_output = build_block_failure_output(failure_reason, [])
@@ -12167,16 +12446,17 @@ async def wrapper({default_args}):
                     organization_id=organization_id,
                 )
                 block_row_output = download_aware_failure_output or failure_output
-                if code_failure is not None:
-                    # Only the block row carries it, for the run view and the run's errors list: what later
+                if code_failure is not None or inline_navigation_observation is not None:
+                    # Only the block row carries these, for the run view and the run's errors list: what later
                     # blocks and loop outputs read stays the recorded value above.
-                    block_row_output = {
-                        **(block_row_output or build_block_failure_output(failure_reason, [])),
-                        "code_failure": code_failure,
-                    }
+                    block_row_output = dict(block_row_output or build_block_failure_output(failure_reason, []))
+                    if inline_navigation_observation is not None:
+                        block_row_output["navigation_observation"] = asdict(inline_navigation_observation)
+                    if code_failure is not None:
+                        block_row_output["code_failure"] = code_failure
                 return await self.build_block_result(
                     success=False,
-                    failure_reason=failure_reason,
+                    failure_reason=_with_fallback_note(failure_reason, note),
                     output_parameter_value=block_row_output,
                     status=BlockStatus.failed,
                     workflow_run_block_id=workflow_run_block_id,
@@ -12194,6 +12474,7 @@ async def wrapper({default_args}):
                 exception=e,
                 failing_line=failing_line,
                 build_failure_result=build_legacy_failure_result,
+                is_first_resolution=not secure_resolution_started,
                 classification=legacy_classification,
                 failed_nav_error_code=inline_nav_code,
                 sign_in_form_visible=await page_shows_sign_in_form(failing_tab or page),
@@ -12266,19 +12547,141 @@ async def wrapper({default_args}):
             )
         finally:
             download_log.close()
-            # After the failure capture above: an owned page that raised is still open to answer for
-            # its own URL and title, and only then is it closed.
-            await dispose_opened_code_block_pages(
-                opened_pages,
+            if gate is not None:
+                await gate.aclose()
+            if recording_started:
+                # After the failure capture above: an owned page that raised is still open to answer for
+                # its own URL and title, and only then is it closed.
+                await dispose_opened_code_block_pages(
+                    opened_pages,
+                    browser_state=browser_state,
+                    root_page=page,
+                    engine="inline",
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+                # Safety net for paths the except arms miss (CancelledError, link_block failure).
+                await recorder.finalize(success=False)
+
+    async def _acquire_code_block_page(
+        self,
+        *,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        organization_id: str | None,
+        browser_session_id: str | None,
+        resolved_download_id: str | None,
+        url: str | None = None,
+        code_started: bool = False,
+    ) -> tuple[BrowserState, Page, BlockDownloadLog] | BlockResult:
+        browser_failure = (
+            CODE_BLOCK_BROWSER_NOT_ACQUIRED_AFTER_START_FAILURE_REASON
+            if code_started
+            else CODE_BLOCK_BROWSER_NOT_ACQUIRED_FAILURE_REASON,
+            CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+        )
+        failure_category: list[dict[str, Any]] | None = None
+        # The code navigates there itself, so the URL only picks the browser and nothing loads twice.
+        navigation_target: dict[str, Any] = {"url": url, "navigate": False} if url else {}
+        try:
+            browser_state = await self.get_or_create_browser_state(
+                workflow_run_id=workflow_run_id,
+                organization_id=organization_id,
+                browser_session_id=browser_session_id,
+                download_run_id_override=resolved_download_id,
+                **navigation_target,
+            )
+        except (MissingBrowserState, MissingBrowserStatePage):
+            raise
+        except Exception as exc:
+            # Returned, not raised: execute() would rewrite the raise into a machinery failure that reads as the
+            # code's own. The exception text can carry attach credentials, so only its class and frames are logged.
+            summary = _summarize_machinery_exception(exc)
+            LOG.error(
+                "Code block could not obtain a browser",
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                block_label=self.label,
+                exception_class=summary.operator_class,
+                stack=summary.stack,
+            )
+            await self._invalidate_stale_output_on_failure(workflow_run_id, None, include_missing_value_guard=True)
+            browser_state = None
+            if isinstance(exc, CredentialUseRefused):
+                browser_failure = (
+                    CODE_BLOCK_BROWSER_ACCESS_REFUSED_AFTER_START_FAILURE_REASON
+                    if code_started
+                    else CODE_BLOCK_BROWSER_ACCESS_REFUSED_FAILURE_REASON,
+                    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+                )
+            elif isinstance(exc, BrowserDownloadCaptureFailed):
+                browser_failure = (
+                    CODE_BLOCK_BROWSER_CAPTURE_FAILED_AFTER_START_FAILURE_REASON
+                    if code_started
+                    else CODE_BLOCK_BROWSER_CAPTURE_FAILED_FAILURE_REASON,
+                    CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
+                )
+                # Typed, because the text model reads this fixed reason as a website error.
+                failure_category = failure_category_for_exception_name(type(exc).__name__)
+        if not browser_state:
+            failure_reason, error_code = browser_failure
+            result = await self.build_block_result(
+                success=False,
+                failure_reason=failure_reason,
+                output_parameter_value=None,
+                status=BlockStatus.failed,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+                error_codes=[error_code],
+            )
+            return replace(result, failure_category=failure_category)
+
+        page = await browser_state.get_working_page()
+        if page is None:
+            # A session can arrive holding a context with no tab, leaving nothing to adopt.
+            # Opening one can still raise when the CDP path does not deliver this client the
+            # target announcement for the tab it creates. The cloud CDP proxy backfills late
+            # autoAttach clients, diverts createTarget, and fans out unsolicited targets, so
+            # a failure means the announcement was still missed; see the cdp-proxy runbook's
+            # multi-client autoAttach section.
+            try:
+                page = await browser_state.get_or_create_page()
+            except Exception:
+                LOG.warning(
+                    "Failed to open a page to run the code block",
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                    browser_session_id=browser_session_id,
+                    block_label=self.label,
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=CODE_BLOCK_TAB_OPEN_FAILURE_REASON,
+                    output_parameter_value=None,
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+
+        # As soon as the page is final: every setup await below is long enough for a page-initiated download
+        # to start and register, and a download the log never saw cannot be ruled out as the owner of a row a
+        # later claim finds. Each exit between here and the block's own teardown closes it. A page whose
+        # context cannot be read observes nothing, which the log already treats as refusing every claim.
+        download_log = BlockDownloadLog(getattr(page, "context", None))
+        try:
+            await self._ensure_run_recording_artifact(
                 browser_state=browser_state,
-                root_page=page,
-                engine="inline",
                 workflow_run_id=workflow_run_id,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
+                browser_session_id=browser_session_id,
             )
-            # Safety net for paths the except arms miss (CancelledError, link_block failure).
-            await recorder.finalize(success=False)
+        except BaseException:
+            download_log.close()
+            raise
+        return browser_state, page, download_log
 
 
 SCHEMA_VALIDATION_MAX_ATTEMPTS = 2
@@ -14128,10 +14531,7 @@ class FileDestinationBlock(Block):
             user_instructions=prompt,
             candidate_file_names=candidate_file_names,
         )
-        llm_key = self.override_llm_key_for_organization(organization_id)
-        llm_api_handler = LLMAPIHandlerFactory.get_override_llm_api_handler(
-            llm_key, default=get_org_aware_primary_llm_api_handler()
-        )
+        llm_api_handler = get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
 
         workflow_run_block = None
         try:
@@ -16897,14 +17297,18 @@ class FileParserBlock(Block):
         """Resolve the default handler for a file-parser prompt type.
 
         Honors the LLM_CONFIG_BY_PROMPT_TYPE PostHog flag (keyed by prompt type) so the
-        OCR and extraction models can be set without a deploy; falls back to the primary
-        handler. A block-level override_llm_key still takes precedence at the call site.
+        OCR and extraction models can be set without a deploy; falls back to the document reader
+        for PDFs and images, else the primary handler. A block-level override_llm_key still takes
+        precedence at the call site.
         """
         if distinct_id:
             posthog_handler = await get_llm_handler_for_prompt_type(prompt_type, distinct_id, organization_id)
             if posthog_handler:
                 return posthog_handler
-        return get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        primary_handler = get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        if self.file_type in (FileType.PDF, FileType.IMAGE):
+            return get_org_aware_document_reader_llm_api_handler(default=primary_handler)
+        return primary_handler
 
     async def _ocr_pdf_pages(
         self,
@@ -18089,7 +18493,9 @@ class PDFParserBlock(Block):
         )
 
         llm_response: dict[str, Any] | list | str | None = None
-        llm_api_handler = get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        llm_api_handler = get_org_aware_document_reader_llm_api_handler(
+            default=get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        )
         llm_key = handler_llm_key(llm_api_handler)
         prompt_for_attempt = llm_prompt
         for attempt in range(self.schema_validation_max_attempts):

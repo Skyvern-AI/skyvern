@@ -15,11 +15,17 @@ export interface ExtractionBlockYaml {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    /** Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise. */
+    engine_pinned?: boolean;
     data_schema?: ExtractionBlockYaml.DataSchema;
     max_retries?: number;
     max_steps_per_run?: number;
     parameter_keys?: string[];
     disable_cache?: boolean;
+    export_enabled?: boolean;
+    export_data_schema?: Record<string, unknown>;
+    export_file_name?: string;
+    export_records?: string;
 }
 
 export namespace ExtractionBlockYaml {

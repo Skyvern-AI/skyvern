@@ -248,7 +248,7 @@ Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. E
 |---|---|---|
 | `completed` | Finished. Check `output`. | No need |
 | `failed` | Something broke: browser, network, or the run used all its steps (`failure_reason` starts with "Reached the maximum steps"). | Often helps |
-| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule. | No. Change the input first. |
+| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule, and so does a code block that raises an `ErrorCode` listed in its Error Messages. | No. Change the input first. |
 | `timed_out` | The run passed its time limit. | After simplifying the goal |
 | `canceled` | Stopped by you or a teammate. | Only if you meant it to run |
 

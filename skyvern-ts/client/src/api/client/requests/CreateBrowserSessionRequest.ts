@@ -58,6 +58,12 @@ export interface CreateBrowserSessionRequest {
     browser_profile_id?: string;
     /** When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag. */
     generate_browser_profile?: boolean;
+    /** Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location. */
+    browser_settings?: Skyvern.BrowserSettings;
+    /** Whether a person will watch this session's browser live. Defaults to false, which suits unattended automation; the Skyvern app sets it because a session opened in the UI is watched. It requests a capability, not a particular browser, and cannot be used to select where the session runs. */
+    needs_live_view?: boolean;
+    /** The bot protection the target site uses, such as a captcha, when known. Together with url, it can determine where the session runs. */
+    bot_protection?: Skyvern.BotProtection;
     /** Enable explicit file retrieval for a standalone Anchor session. */
     enable_external_downloads?: boolean;
 }

@@ -10,6 +10,9 @@ export interface WorkflowCreateYamlRequest {
     totp_verification_url?: string;
     totp_identifier?: string;
     persist_browser_session?: boolean;
+    reuse_browser_session?: boolean;
+    /** Mask secret values across this workflow's runs. A new workflow defaults to true; on PUT updates, omission keeps the stored value. With this off, stored text artifacts (page HTML, element trees, LLM prompts and responses, logs and network logs) are still scrubbed of known secret values of 8 or more characters. With it on, shorter secret values are scrubbed too, secrets are hidden while they are typed (screenshots, recordings, live view), and they are redacted from LLM-bound text and failure reasons. */
+    mask_secrets?: boolean;
     pin_saved_session_ip?: boolean;
     browser_profile_id?: string;
     browser_profile_key?: string;
@@ -22,6 +25,8 @@ export interface WorkflowCreateYamlRequest {
     cdp_connect_headers?: Record<string, string | undefined>;
     status?: Skyvern.WorkflowStatus;
     run_with?: string;
+    /** Browser engine for runs of this workflow, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). A workflow-run setting overrides this. Null means the system default. */
+    browser_type?: string;
     ai_fallback?: boolean;
     cache_key?: string;
     adaptive_caching?: boolean;

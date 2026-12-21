@@ -5,6 +5,7 @@ keywords:
   - integrations
   - Google Sheets
   - Google Drive
+  - Google Calendar
   - Gmail
   - Outlook
   - Asana
@@ -29,13 +30,14 @@ Every integration with a **Connect**, **Configure** or **Set up →** button is 
 |---|---|---|---|
 | Google Sheets | Workspace | Read and write sheets in your agents | **Connect** |
 | Google Drive | Workspace | Upload workflow files and downloaded files to Drive folders | **Connect** |
+| Google Calendar | Workspace | Find, read and create events, and add guests to an event | **Connect** |
 | Asana | Workspace | Find, read, create, update and comment on tasks, and attach run files | **Connect** |
 | Power BI | Workspace | Run read-only DAX queries against Power BI datasets. New connections are unavailable. | **Request →** |
 | Gmail | Communication | Read emails, including verification codes, send emails, and label, archive, move or mark emails read from your agents | **Connect** |
-| Outlook | Communication | Find verification codes and emails in your inbox | **Connect** |
+| Outlook | Communication | Find verification codes, read and send email, add categories, archive, move or mark email read | **Connect** |
 | Twilio | Communication | Deliver SMS 2FA codes from your Twilio numbers to runs | **Request access** |
 | Skyvern SMS Number | Communication | Get a dedicated phone number for SMS 2FA codes | **Configure**, or **Request access** where your organization doesn't have it |
-| Email forwarding | Communication | Receive verification emails without connecting a mailbox, on plans that include it | **Manage forwarding** |
+| [Email forwarding](/credentials#forward-email-to-skyvern) | Communication | Receive verification emails without connecting a mailbox, on plans that include it | **Manage forwarding** |
 | 1Password | Credentials | Use logins from your 1Password vaults | **Configure** |
 | Bitwarden | Credentials | Use logins from your Bitwarden vault | **Configure** |
 | Azure Key Vault | Credentials | Read secrets from Azure Key Vault | **Configure** |
@@ -46,12 +48,12 @@ Every integration with a **Connect**, **Configure** or **Set up →** button is 
 Don't see what you need? Click **Request →** on the **Request another integration** row. The **Request an integration** dialog completes app names as you type: press Tab to accept the suggestion, or type any name, then click **Submit request**. Apps Skyvern has not built yet, such as Google Docs and Notion, are suggestions in this dialog rather than rows on the page.
 
 <Note>
-Every Admin and Member can connect a Google or Microsoft account or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted, and by default only the **Admin** role has them. Without the grant, the Google Sheets, Google Drive, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** A Member can still pick an account they can see in an agent's blocks.
+Every Admin and Member can connect a Google or Microsoft account or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted, and by default only the **Admin** role has them. Without the grant, the Google Sheets, Google Drive, Google Calendar, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** A Member can still pick an account they can see in an agent's blocks.
 </Note>
 
 ## Google and Microsoft accounts
 
-Google Sheets, Google Drive, Gmail and Outlook connect through Google or Microsoft sign-in.
+Google Sheets, Google Drive, Gmail, Google Calendar and Outlook connect through Google or Microsoft sign-in.
 
 <Steps>
   <Step title="Click Connect">
@@ -79,7 +81,7 @@ If the agent was saved by someone else, open it and save it yourself. An Ember t
 
 Accounts of the earlier **Connected Gmail** and **Connected Google Drive** types no longer work, and the Integrations page no longer lists them. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent. A Gmail block that still names an old account reads **Saved Gmail account is unavailable. Pick another account.** For each Gmail trigger that reads the old account, note its settings, delete it, and add it again with the new account and those settings. You can't change the account of an existing trigger. The new trigger checks only mail that arrives after it is turned on.
 
-Ember offers these connections in the Studio chat too. When an agent needs Google Sheets, Gmail, Google Drive or Outlook, it shows a card with a **Connect** button that opens Google's or Microsoft's consent window, then lets you pick the account on the card. Each integration gets its own card. The Gmail card asks for read-only mail access, or for permission to organize mail when a step labels, archives, moves or marks emails read. A card for a step that sends Outlook email asks for send access. It lists each of your read-only Outlook accounts with an **Enable sending** link that adds send access to that same account. With role-based access control on, a role without the grant sees **Admin required** on the card's button. [Your first agent with Ember](/cloud/quickstart) shows where the card appears.
+Ember offers these connections in the Studio chat too. When an agent needs Google Sheets, Gmail, Google Drive or Outlook, it shows a card with a **Connect** button that opens Google's or Microsoft's consent window, then lets you pick the account on the card. Each integration gets its own card. The Gmail card asks for read-only mail access, or for permission to organize mail when a step labels, archives, moves or marks emails read. For Outlook, the card offers **Enable sending** or **Enable email organization** when the step needs that permission. You can add it to an account you already connected. With role-based access control on, a role without the grant sees **Admin required** on the card's button. [Your first agent with Ember](/cloud/quickstart) shows where the card appears.
 
 Ask Ember in the chat for a new Google Sheet and it creates one. It asks you to pick a connected Google account, creates an empty spreadsheet in that account's My Drive, and puts the sheet's URL in each **Google Sheets Write** block it builds, one block per tab. Ask again for the same title and account in the same chat and it reuses the sheet it already made. With role-based access control on, creating needs the `google_sheet.create` grant; without it nothing is created and Ember tells you the permission is missing. Give Ember the URL of an existing sheet instead and it writes to that sheet and creates nothing. The **Google Sheets Write** block itself never creates a spreadsheet.
 
@@ -89,8 +91,9 @@ What each connection asks for, and where you use it:
 |---|---|---|
 | Google Sheets | Read and write spreadsheets, read Drive file metadata | **Google Sheets Read** and **Google Sheets Write** blocks. To start a run from a new row, see [the Sheet guide](#start-a-run-when-a-row-is-added-to-a-google-sheet). |
 | Google Drive | Full Drive access | **Cloud Storage** and **File Download** blocks with **Save files to** set to **Google Drive**; **File Download** for Drive links; the [Google Drive actions](/reference/blocks#google-drive) in the block library's **Apps** group, which list a folder, find a file or folder, create a folder or file, move a file and download Drive files into the run |
+| Google Calendar | Read and write calendar events, read the account's calendar list | The [Google Calendar](#google-calendar) actions in the block library's **Apps** group |
 | Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. **Organize email**: label, archive, move and mark mail read. | The [Gmail block](/reference/blocks#gmail), the **Email Inbox** block, the [Gmail trigger](/cloud/studio#triggers) and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send from** set to the account (send); the Gmail **Label email**, **Archive email**, **Move email** and **Mark email read** actions in the block library's **Apps** group (organize) |
-| Outlook | Read mail (`Mail.Read`). **Enable sending** adds send mail (`Mail.Send`). | **Email Inbox** block, and email-based 2FA on [credentials](/credentials) (read); the [Outlook block](/reference/blocks#outlook)'s **Send email** action in the block library's **Apps** group (send) |
+| Outlook | Read mail (`Mail.Read`). **Enable sending** adds `Mail.Send`. **Enable email organization** adds `Mail.ReadWrite`. | [Outlook actions](/reference/blocks#outlook), **Email Inbox** and email-based 2FA on [credentials](/credentials) |
 
 Block settings are in the [blocks reference](/reference/blocks).
 
@@ -100,9 +103,92 @@ To let agents label, archive, move or mark email read, click **Enable email orga
 
 The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text: no parameter references in the account, folder, sender or subject, and no message ID. A label you label or move email to must already exist in Gmail. Field details are in the [blocks reference](/reference/blocks#gmail).
 
+### Email spam filter
+
+The email spam filter archives spam in a Gmail inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app, or on the **Recipes** page.
+
+**Turn it on**
+
+<Steps>
+  <Step>
+    Click **Connect Gmail** and approve the permissions on Google's screen. If a Gmail account is already connected, pick it under **Gmail account** and click **Show me the spam**. Only an admin of your organization can connect Gmail.
+  </Step>
+  <Step>
+    Skyvern reads your last 50 emails. This takes about 20 seconds. The page then shows your inbox with the spam in orange.
+  </Step>
+  <Step>
+    To change what counts as spam, edit **Your instructions** and click **Check again**.
+  </Step>
+  <Step>
+    To also leave newsletters you never open, turn on **Also unsubscribe me from newsletters** above **Start archiving**.
+  </Step>
+  <Step>
+    **Send me a daily summary at** is ticked, at 8:00 AM in your browser's time zone. Pick another hour, or untick it to get no summary.
+  </Step>
+  <Step>
+    Click **Start archiving**. Skyvern archives the spam on the page and all new spam from now on.
+  </Step>
+</Steps>
+
+**Unsubscribe from newsletters**
+
+Turn on **Also unsubscribe me from newsletters** and Skyvern lists up to 25 newsletters you have not opened in the last 30 days, the ones with the most emails first. Each row shows how many of its emails are unread. Untick a newsletter to keep it. Skyvern unsubscribes from the ticked ones using the newsletter's own one-click unsubscribe, an email to the unsubscribe address in the message, or a browser run on the newsletter's unsubscribe page, in that order. It never unsubscribes from a cold pitch or a discussion group: those are archived only.
+
+The running filter's page carries the same switch, named **Unsubscribe me from newsletters**, and lists each newsletter with its state: **In progress**, **Unsubscribed**, **Did not work** or **Still sends emails**. The last two offer **Try again**. While the switch is on, Skyvern unsubscribes from a new newsletter after it archives two of its emails.
+
+**Daily summary**
+
+While **Send me a daily summary at** is ticked, Skyvern puts one summary into your inbox each day at the hour you pick, as an unread email whose subject is the number of emails archived. It covers the emails archived in the last two days that no earlier summary listed, up to 50 of them, newest first, each with its sender, its subject and a **Not spam** link that returns that email to your inbox. **See everything that was archived** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. A day with nothing archived brings no summary.
+
+The running filter's page carries the same line, so you can change the hour or turn the summary off there. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
+
+**What it does in Gmail**
+
+- It creates two labels: **Skyvern Spam** and **Skyvern checked**.
+- With the daily summary on, it also creates **Skyvern daily email**, which marks each summary it inserts, and **Skyvern in daily email**, which marks the archived emails a summary already listed.
+- It archives each spam email under **Skyvern Spam**. The email leaves your inbox and stays in your mailbox.
+- It puts **Skyvern checked** on every email that it has looked at.
+- It never deletes an email, and never moves one to Trash or to Gmail's Spam folder.
+
+**What Skyvern reads and keeps**
+
+Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern's language model providers may process this content only to check which emails match your instructions. Skyvern does not use Gmail data to develop, improve or train AI models.
+
+Archived emails stay in Gmail. The running filter uses Gmail labels to record which emails it checked and which it archived.
+
+**Google permissions**
+
+When you click **Connect Gmail**, Skyvern asks for three permissions.
+
+- `gmail.modify` allows reading, organizing and sending email. The filter reads messages, creates and applies labels, archives spam and returns messages to your inbox. When you ask it to unsubscribe from a newsletter, it sends one email with an empty body to that newsletter's unsubscribe address.
+- `openid` lets Skyvern verify which Google account you connect.
+- `email` lets Skyvern get the account's verified email address for the account picker.
+
+**Correct it**
+
+- An email that is not spam: in the list, click **Move to inbox** on the archived email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this.
+- Spam that the filter missed: in the list, click **Archive** on the kept email. Skyvern archives that one email. For other emails in your inbox, click **Archive missed emails**, then click **Archive** on the email.
+- Other rules: edit **Your instructions**. The filter uses the new text for new email.
+
+Senders you kept with **Move to inbox** are listed under **Senders that stay in your inbox**, beside **Your instructions**. Click **Remove** next to one and the filter judges that sender's new emails again. Emails already back in your inbox stay there.
+
+**Pause it**
+
+Click **Pause**. The page shows "The spam filter is paused", and new spam stays in your inbox. Click **Start again** to turn the filter back on.
+
+The filter also stops checking new email when you [disconnect the Gmail account](#manage-a-connected-account).
+
+**If the filter stops**
+
+The page says **Skyvern has no access to your Gmail** when Google no longer lets Skyvern read the mailbox. Click **Reconnect Gmail**.
+
+How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
+
 ### Outlook
 
-A connected Outlook account can read mail. To let agents send from it, click **Enable sending** on the account row and approve sending with Microsoft. The same account gains send access, with no second row.
+An Outlook account starts with read access. On the account row, click **Enable email organization** to let agents add categories, archive, move or mark email read. Click **Enable sending** to let agents send mail. Approve each permission with Microsoft. The account keeps its other permissions and its existing workflows.
+
+A run can organize mail only in an account connected by the person the run [acts for](#who-a-run-acts-for). API-key runs and Ember test runs cannot organize Outlook mail.
 
 An Outlook block sends only from an account connected by the person the run [acts for](#who-a-run-acts-for), so its **Send email** picker lists only accounts you connected. A run that can't send stops before sending, with one of these messages:
 
@@ -121,7 +207,7 @@ Open an integration's row under **Connected** to see its accounts. The badge on 
 - **Share with organization** (a Google account): the **...** menu shows it only to an organization admin, and only on a personal account that admin connected. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. Those runs may read, send and organize the account's mail and change its Drive and Sheets files. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account a member connected. To share a team mailbox, an admin connects it and shares it.
 - **Make personal** (a Google account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. Only an admin who connected the account can share it again, so a member who makes their account personal can't undo it.
 - **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. **Send email** stays disabled for an account with no address on record; hovering it shows **Reconnect this account before enabling sending.** Reconnect the account first.
-- **Turn on organizing** (Gmail): click **Enable email organization**. See [Gmail](#gmail).
+- To organize mail in [Gmail](#gmail) or [Outlook](#outlook), click **Enable email organization**.
 - **Turn on sending** (Outlook): click **Enable sending**. See [Outlook](#outlook).
 - **Reconnect** (Google and Microsoft accounts connected with the steps above): if the row shows **Needs reconnect**, the authorization expired or, for a Google account, you didn't approve every permission. Click **Reconnect** and sign in with the same account. Skyvern updates the same connection, so agents that use the account work again without edits. Sign in with a different account, or leave a permission unapproved, and the previous connection is left unchanged. For a Google account, Skyvern also asks for any permission the connection is missing. A Google connection with no account on record asks **Set Google account?** first, and records the account you then sign in with as the one agents use. A Microsoft connection with no account on record can't be reconnected. Connect the account again and pick it in your agents' blocks. Earlier **Connected Gmail** and **Connected Google Drive** accounts are no longer listed and can't be reconnected. Replace them as described in [Google and Microsoft accounts](#google-and-microsoft-accounts).
 
@@ -132,7 +218,7 @@ When you pick an account in a block, the picker marks one that can't do the bloc
 | Hint | What to do |
 |---|---|
 | **Needs reconnect** | Reconnect the account on Integrations. |
-| **Missing permission for this action. Reconnect it on Integrations.** | Reconnect and approve every permission, or for Outlook sending, click **Enable sending**. |
+| **Missing permission for this action. Reconnect it on Integrations.** | Reconnect and approve the requested permissions. For Outlook, choose **Enable sending** or **Enable email organization** for the action you need. |
 | **Reconnect this Gmail account and allow email organization on Integrations.** | Click **Enable email organization** on the account. |
 | **Can only see files you choose** | The Drive account was granted access only to files picked in Google's file picker. |
 | **Permissions unknown** | Skyvern never recorded the account's permissions. Reconnect it to record them. |
@@ -143,11 +229,20 @@ With role-based access control on, these controls follow the same grants. Withou
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
 
+### Google Calendar
+
+A Google Calendar account offers four agent steps. Each takes a **Calendar**: pick one of the account's calendars from the list, or type `primary` for the account's own calendar or a calendar ID.
+
+- **Find events**: events whose title, description, location or guests contain your **Search text**, between **Ends after** (now if empty) and **Starts before**, soonest first.
+- **Get event**: one event and its guests, by its ID or its Google Calendar link.
+- **Create event**: an event with a title and a start. A date alone makes an all-day event. **Notify guests** is off by default.
+- **Add guests**: adds the addresses you give to an event and keeps its other guests. By default Google emails each new guest an invitation.
+
 ## Asana
 
 The Asana row appears for organizations Skyvern has turned it on for, and for any organization that still has an Asana account connected. Other organizations see no Asana row.
 
-Click **Connect** on the Asana row, name the connection, and approve Skyvern in Asana's consent window. Asana may ask you to pick the workspaces Skyvern can reach. If your Asana admin blocks third-party apps, Asana says so and nothing is connected; ask the admin to allow Skyvern.
+Click **Connect** on the Asana row to open the Asana app page, then click **Connect** there, name the connection, and approve Skyvern in Asana's consent window. An organization that keeps the row only because it still has an Asana account connected sees **Connect** disabled on that page, with **Asana is not available to your organization.** under it. Asana may ask you to pick the workspaces Skyvern can reach. If your Asana admin blocks third-party apps, Asana says so and nothing is connected; ask the admin to allow Skyvern.
 
 A connected Asana account acts as the person who connected it. Until it is shared, only runs that [act for](#who-a-run-acts-for) that person can use it: a block in any other run stops and says to ask the account's owner, or an admin, to share it with the organization. The person who connected it, or an admin, can click **Share with organization** on the account in the Asana app page, **Make personal** to take it back, and **Disconnect** to remove it. Nobody else sees those buttons. For agents a team relies on, connect a dedicated Asana user (for example "Skyvern bot") and share that account, so runs keep working when people change roles. A run started with an API key, or by a schedule made with one, can use only Asana accounts shared with the organization, and connecting an Asana account needs someone signed in to the app.
 

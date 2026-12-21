@@ -49,7 +49,7 @@ npm install @skyvern/client
 ```
 </CodeGroup>
 
-The Python SDK supports Python 3.11, 3.12, 3.13 and 3.14. The plain `skyvern` package covers the REST API: running tasks and agents, reading runs, managing credentials. To drive a browser page from your own code, you also need the `local` extra; see [Drive the browser from code](#drive-the-browser-from-code).
+The Python SDK supports Python 3.11.5 to 3.14. The plain `skyvern` package covers the REST API: running tasks and agents, reading runs, managing credentials. To drive a browser page from your own code, you also need the `local` extra; see [Drive the browser from code](#drive-the-browser-from-code).
 
 ## Run your first task
 
@@ -244,11 +244,11 @@ To give the agent browser tools directly instead of writing SDK code, connect th
 
 <ApiKeyPrompt>{`Set up Skyvern for browser automation:
 
-1. Install the Skyvern Python SDK with the local extra (requires Python 3.11-3.14).
+1. Install the Skyvern Python SDK with the local extra (requires Python 3.11.5 to 3.14).
    The browser methods below need it, even with a cloud browser:
    pip install "skyvern[local]"
-   If that fails because your default Python is older than 3.11, create a virtual environment
-   with any Python 3.11-3.14 and run the install inside it, for example:
+   If that fails because your default Python is older than 3.11.5, create a virtual environment
+   with any Python from 3.11.5 to 3.14 and run the install inside it, for example:
    python3.12 -m venv .venv && source .venv/bin/activate && pip install "skyvern[local]"
 
 2. Install the Skyvern skills into this project:
@@ -384,7 +384,7 @@ pip install "skyvern[local]"
 </Accordion>
 
 <Accordion title="Python version errors">
-The SDK requires Python 3.11 to 3.14. Check with `python3 --version`. To keep it isolated, install it into a virtual environment made with a supported Python (for example `python3.12 -m venv .venv`; any Python 3.11-3.14 works), not with pipx: pipx exposes only the `skyvern` command, so `from skyvern import Skyvern` in your script fails.
+The SDK requires Python 3.11.5 to 3.14. Check with `python3 --version`. On Python 3.11.0 to 3.11.4, pip installs an older Skyvern release instead of the current one. To keep it isolated, install it into a virtual environment made with a supported Python (for example `python3.12 -m venv .venv`; any Python from 3.11.5 to 3.14 works), not with pipx: pipx exposes only the `skyvern` command, so `from skyvern import Skyvern` in your script fails.
 </Accordion>
 
 <Accordion title="401 or invalid API key">

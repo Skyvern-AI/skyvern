@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's hosted MCP server gives your AI client 130 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client 129 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -46,6 +46,8 @@ The sections below show the same setups.
 Use this for Claude Code, Cursor, Codex CLI, Grok Build, ChatGPT and Claude custom connectors. There is no API key in the config. The client opens your browser, you sign in to Skyvern, and the client stores the token.
 
 When an Admin or a Member signs in, the token the client stores is a key bound to that person, not the organization API key. It acts as that person and can't read or rotate the organization's key. A Billing Admin can't sign in to the MCP server.
+
+Skyvern asks you to approve every connection. The page names the app and its client ID, the organization the connection acts in, the access it grants and where it sends you back to. The app's name is the one the app chose, which Skyvern has not verified, so approve only a connection you started yourself. If your account has more than one organization, pick one under **Organization** first. Click **Approve** to finish, or **Deny** to send the client back with `access_denied`.
 
 <Tabs>
 <Tab title="Claude Code">
@@ -300,20 +302,20 @@ Your assistant picks tools from your request. "Go to Hacker News and get the top
 | Agents | `skyvern_workflow_create`, `skyvern_workflow_run`, `skyvern_workflow_status` | Build, run and monitor agents |
 | Schedules and code | `skyvern_schedule_create`, `skyvern_script_get_code` | Schedule agents and inspect cached code |
 | Ember | `skyvern_ember_send`, `skyvern_ember_check`, `skyvern_ember_list`, `skyvern_ember_stop`, `skyvern_ember_answer`, `skyvern_ember_decide` | Ask Ember (the chat that builds agents in Studio) to build, test or fix an agent, then watch, steer or stop its turn, and pass on the user's answers and decisions |
-| Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then acknowledge, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
+| Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then mute, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
 | Feedback | `skyvern_feedback` | Report a Skyvern problem or missing capability to the team that runs the server |
 
 Other tools cover tabs, iframes, file upload, network and console inspection, browser profiles, folders and stored browser state.
 
 ### Limit the tool list with scopes
 
-130 tools is a lot of context for some clients. A scope serves a smaller set:
+131 tools is a lot of context for some clients. A scope serves a smaller set:
 
 | Scope | Tools | Use it to |
 |---|---:|---|
-| `all` (default) | 130 | Everything |
-| `operate` | 41 | Run, monitor and inspect agents that already exist, act on their Findings, and ask Ember to build. No browser tools. |
-| `build` | 73 | Create and edit agents, with a browser for inspecting pages |
+| `all` (default) | 131 | Everything |
+| `operate` | 40 | Run, monitor and inspect agents that already exist, act on their Findings, and ask Ember to build. No browser tools. |
+| `build` | 72 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
 | `lean` | 34 | A small browser set with direct actions and schema-constrained output |
 
@@ -349,6 +351,8 @@ Use the full path from `which python3` in the environment where Skyvern is insta
 
 A local server also serves `skyvern_bitwarden_config_set` and `skyvern_onepassword_config_set`, which save a vault secret read from the MCP server's own environment. The hosted server leaves them out, because it has no such environment.
 
+The hosted server also attaches only to your own Skyvern browser sessions. A `cdp_url` must name one of your `pbs_...` sessions; any other address is refused with `INVALID_INPUT` before the server connects, and a session your organization doesn't own is `BROWSER_NOT_FOUND`. Run the server locally to attach to a browser on your own machine.
+
 To drive the Chrome you already use, with its logins, see [Browsers](/browsers).
 
 ## Coding agents: the Skyvern skill and CLI
@@ -369,6 +373,8 @@ Besides MCP, coding agents can drive Skyvern through the `skyvern` CLI. The bund
     ```
 
     This opens your browser. After you sign in, the page names your organization and the local address the key goes to; click **Authorize** to send it to the CLI, which saves `SKYVERN_API_KEY` to a local `.env` file. **Cancel** sends nothing. You can also export `SKYVERN_API_KEY` yourself.
+
+    On Skyvern Cloud, **Authorize** creates a new API key for this computer, good for 90 days, which you can revoke on its own in **Settings → API keys**.
   </Step>
   <Step title="Copy the skills into your project">
     ```bash
@@ -412,7 +418,7 @@ A new browser session takes a few seconds to start, so the first call is the slo
 </Accordion>
 
 <Accordion title="Local mode: client doesn't see Skyvern, or connection refused">
-Use the absolute path to a Python 3.11 to 3.14 interpreter in `command`, not just `python3`. Re-running `skyvern setup <client> --local` from the right environment rewrites it.
+Use the absolute path to a Python 3.11.5 to 3.14 interpreter in `command`, not just `python3`. Re-running `skyvern setup <client> --local` from the right environment rewrites it.
 
 Connection refused means the Skyvern server isn't running. Start it (`skyvern run server`) and check that `SKYVERN_BASE_URL` matches its port.
 </Accordion>

@@ -1615,7 +1615,7 @@ class TestPreflightSurfacesSyntaxError:
         diagnostics = preflight_code_block(code, parameter_keys=())
 
         assert [diagnostic.code for diagnostic in diagnostics if diagnostic.code.startswith("AUTHOR_PAGE_")] == [reason]
-        assert any("not allowed in persisted workflow code blocks" in diagnostic.message for diagnostic in diagnostics)
+        assert any("not allowed in agent-written code blocks" in diagnostic.message for diagnostic in diagnostics)
 
     @pytest.mark.parametrize(
         "code",

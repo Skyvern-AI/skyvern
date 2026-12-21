@@ -128,6 +128,8 @@ class BrowserCodeCellResult:
     # Set when the interpreter was moved to another tab since the last result, which drops every page,
     # locator and frame handle the cell holds; a move the caller did not ask for is otherwise invisible.
     handles_invalidated: bool = False
+    # Set by the trusted recorder when a goto in this cell was refused for a private or internal destination.
+    navigation_denied: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -145,6 +147,7 @@ class BrowserCodeCellResult:
             "actions": [action.to_json() for action in self.actions],
             "interpreter_restarted": self.interpreter_restarted,
             "handles_invalidated": self.handles_invalidated,
+            "navigation_denied": self.navigation_denied,
         }
 
     @classmethod
@@ -164,6 +167,7 @@ class BrowserCodeCellResult:
             actions=tuple(BrowserCodeOperation.from_json(item) for item in payload.get("actions") or ()),
             interpreter_restarted=bool(payload.get("interpreter_restarted", False)),
             handles_invalidated=bool(payload.get("handles_invalidated", False)),
+            navigation_denied=bool(payload.get("navigation_denied", False)),
         )
 
 

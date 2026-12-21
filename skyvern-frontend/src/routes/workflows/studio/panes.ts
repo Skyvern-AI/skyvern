@@ -55,6 +55,27 @@ export const RUN_APPEND_PANES: readonly StudioPaneId[] = [
   "browser",
 ];
 
+// The desktop app injects this handler. There the debug browser and machine runs
+// are on screen already, so the Browser pane only opens when asked for.
+export function inDesktopApp(): boolean {
+  const webkit = (
+    window as { webkit?: { messageHandlers?: { skyvernAssist?: unknown } } }
+  ).webkit;
+  return Boolean(webkit?.messageHandlers?.skyvernAssist);
+}
+
+export function withoutDesktopAppBrowser(
+  panes: readonly StudioPaneId[],
+): StudioPaneId[] {
+  return inDesktopApp()
+    ? panes.filter((pane) => pane !== "browser")
+    : [...panes];
+}
+
+export function runAppendPanes(): StudioPaneId[] {
+  return withoutDesktopAppBrowser(RUN_APPEND_PANES);
+}
+
 // Panes that mutate the workflow (Ember builds, Editor saves), as opposed to
 // the ones that only watch a run. The top bar keys its authoring controls off
 // this, and it is also what a deleted agent blocks.
@@ -205,8 +226,8 @@ export function panesFromDeepLink(
   defaultPanes: readonly StudioPaneId[] = DEFAULT_STUDIO_PANES,
 ): StudioPaneId[] {
   return (params.runId || params.active) && !params.systemFocus
-    ? [...RUN_APPEND_PANES]
-    : [...defaultPanes];
+    ? runAppendPanes()
+    : withoutDesktopAppBrowser(defaultPanes);
 }
 
 export function resolveOpenPanes(

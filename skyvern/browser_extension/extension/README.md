@@ -39,9 +39,10 @@ extension becomes available.
 
 7. Add controllable tabs to the **Skyvern Controlled** group.
 
-Skyvern moves popups from controlled tabs into tabs in the opener's **Skyvern Controlled** group.
+Skyvern moves a popup into its opener's window and adds it to the opener's **Skyvern Controlled** group.
 The new tab becomes active only if the opener was active.
 If Chrome rejects the move, Skyvern keeps control of the separate popup.
+If Skyvern moves the popup but cannot add it to the group, it stays open in the opener's window as a normal tab.
 
 Every controlled HTTP(S) tab shows a glowing frame and the label "Skyvern is controlling this tab" while the agent is connected.
 To stop control of a tab, select **Remove from Skyvern Controlled** in the extension popup.
@@ -72,10 +73,15 @@ short reconnect window before session creation opens the one-click pairing page 
 `skyvern browser extension-broker-status` to inspect sanitized state and `skyvern browser extension-broker-stop` to
 drain the daemon and release the configured port.
 
-The extension records broker-created root tabs and popups in Chrome session storage while it owns them. When a tab
-leaves scope after an unshare or an unrecovered debugger detach, the extension gives up ownership and leaves the tab
-open. Later reset cleanup cannot close a handed-back tab. Controlling it again requires the operator to share it again.
-Explicit removal of an actively scoped tab and cleanup of incomplete tab creation still close those tabs.
+The extension owns only tabs it creates for an explicit `tabs.create` request. It records ownership in Chrome session storage.
+A successful reset closes those tabs while the extension still owns them. When you unshare a tab or debugger recovery fails,
+the extension gives up ownership and leaves the tab open. A later reset leaves it open too.
+
+Skyvern controls a tab or popup that Chrome opens from a controlled tab only while the new tab is in scope.
+On release or successful reset, the extension leaves the tab open and tries to remove it from the group.
+If Skyvern cannot add the tab to scope, it leaves the tab open and tries to remove it from the opener's group.
+If the tab was already shared, a failed second attempt leaves it shared.
+The client can still close a tab in scope with `tabs.remove`.
 
 When another extension loads its own frame inside a controlled tab, Chrome can end the debugger session with
 `target_closed`. The bridge attempts recovery only while connected and authenticated, with no release pending.

@@ -118,6 +118,8 @@ _TOOL_ACTIVITY_DISPLAY_LABELS = {
     "fill_credential_field": "Entering saved credentials",
     "solve_page_challenge": "Solving the page's verification challenge",
     "start_fresh_browser": "Starting a fresh browser",
+    "list_running_browsers": "Checking your running browsers",
+    "use_browser_session": "Switching browsers",
     "extend_browser_session": "Extending the browser session",
     "upload_attached_file": "Attaching your file to the page",
     "read_attached_pdf": "Reading your attached document",

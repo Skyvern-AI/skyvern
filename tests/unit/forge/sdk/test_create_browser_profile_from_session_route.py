@@ -432,7 +432,7 @@ async def _promote_persisted_workflow_archive(
     forge.AGENT_FUNCTION.hidden_workflow_permanent_ids = AsyncMock(return_value=None)
     forge.AGENT_FUNCTION.should_skip_debug_profile_writeback = AsyncMock(return_value=False)
     forge.AGENT_FUNCTION.persist_external_browser_profile = AsyncMock(return_value=False)
-    engine_run = mode in {"closed-stealth", "unmarked-managed"}
+    engine_run = mode in {"closed-stealth", "unmarked-managed"}  # oss-sync: allow
     memory_engine = forge.AGENT_FUNCTION.is_browser_memory_engine_enabled = AsyncMock(return_value=engine_run)
     workflow = SimpleNamespace(
         workflow_permanent_id="wp_1",
@@ -466,7 +466,7 @@ async def _promote_persisted_workflow_archive(
         if mode == "channel-less":
             artifacts._credential_profile_writer = None
 
-    if mode in {"closed-chrome", "closed-stealth", "unmarked-managed", "seed-copy"}:
+    if mode in {"closed-chrome", "closed-stealth", "unmarked-managed", "seed-copy"}:  # oss-sync: allow
         async with repository.Session() as db:
             db.add(
                 BrowserProfileModel(
@@ -777,7 +777,7 @@ async def _promote_persisted_workflow_archive(
         "closed-edge-plaintext",
         "deleted-during-upload",
         "closed-chrome",
-        "closed-stealth",
+        "closed-stealth",  # oss-sync: allow
         "attached",
         "channel-less",
         "old-worker",

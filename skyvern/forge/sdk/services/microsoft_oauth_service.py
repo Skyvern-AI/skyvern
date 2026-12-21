@@ -44,6 +44,8 @@ MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND = "outlook_mail_send"
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE = "outlook_mail_organize"
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE = "outlook_mail_send_organize"
 MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ = "powerbi_dataset_read"
 POWERBI_DATASET_READ_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.Read.All"
 POWERBI_DATASET_READ_SCOPES = (POWERBI_DATASET_READ_SCOPE, "offline_access", "openid", "profile")
@@ -51,6 +53,8 @@ MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: OUTLOOK_MAIL_SCOPES,
     # Unlike gmail_send it keeps Mail.Read, because the callback refuses any Outlook connection without it.
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND: (*OUTLOOK_MAIL_SCOPES, "Mail.Send"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.ReadWrite"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.Send", "Mail.ReadWrite"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: POWERBI_DATASET_READ_SCOPES,
 }
 
@@ -161,6 +165,15 @@ def _require_client_credentials() -> tuple[str, str]:
     return client_id, client_secret
 
 
+def is_configured() -> bool:
+    try:
+        _require_client_credentials()
+        _require_gcm_encryption()
+    except (ValueError, EncryptionNotConfiguredError):
+        return False
+    return bool(oauth_redirect_uri.registered_redirect_uris(settings.MICROSOFT_OAUTH_REDIRECT_URIS or []))
+
+
 def _coerce_scopes(scopes: str | list[str] | tuple[str, ...] | None) -> list[str]:
     if scopes is None:
         return list(OUTLOOK_MAIL_SCOPES)
@@ -188,6 +201,8 @@ def has_required_scopes(
     required_scopes: list[str] | tuple[str, ...],
 ) -> bool:
     granted = {_scope_segment(scope) for scope in (granted_scopes or [])}
+    if "Mail.ReadWrite" in granted:
+        granted.add("Mail.Read")
     return all(_scope_segment(scope) in granted for scope in required_scopes)
 
 

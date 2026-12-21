@@ -64,9 +64,11 @@ from skyvern.forge.sdk.ember.context import (
     CREATE_GOOGLE_SHEET_TOOL_NAME,
     EDIT_BLOCK_AND_RUN_TOOL_NAME,
     EDIT_BLOCK_TOOL_NAME,
+    LIST_RUNNING_BROWSERS_TOOL_NAME,
     REPLY_TOOL_NAME,
     UPDATE_AND_RUN_BLOCKS_TOOL_NAME,
     UPDATE_WORKFLOW_TOOL_NAME,
+    USE_BROWSER_SESSION_TOOL_NAME,
     USER_FACING_REASON_PARAM,
     USER_FACING_REASON_SCHEMA,
     EmberContext,
@@ -91,6 +93,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     sanitize_tool_result_for_llm,
 )
 from skyvern.forge.sdk.ember.repair_origin_run import use_named_output_source
+from skyvern.forge.sdk.ember.running_browser import list_running_browsers, use_browser_session
 from skyvern.forge.sdk.ember.runtime import (
     bound_call_browser_session,
     browser_session_recovery,
@@ -225,7 +228,6 @@ from .composition_capture import (
 )
 from .composition_capture import _normalized_inspect_url as _normalized_inspect_url
 from .composition_capture import _same_inspect_target as _same_inspect_target
-from .credential_fill import _credential_fill_authority_error as _credential_fill_authority_error
 from .credential_fill import _credential_fill_prerequisite_error as _credential_fill_prerequisite_error
 from .credential_fill import (
     _request_credential,
@@ -1021,14 +1023,11 @@ async def _verify_requested_output_reads(
 _LIST_CREDENTIALS_DESCRIPTION = f"""List stored credentials (metadata only — never passwords or secrets).
 Use this to find the credential IDs a workflow can log in with.
 
-When the agent selects a saved name or credential ID that appears as a complete
-credential reference in the latest literal user turn, or is already selected in the saved
-workflow or a credential-card reply, pass it as `exact_reference` without asking again.
-Exact mode verifies provenance and organization-wide cardinality, then atomically binds
-the single match into server-owned request authority. It does not classify the surrounding
-prose and never falls back to fuzzy search, discovery, or pagination. Zero or multiple exact
-matches grant no authority. After zero matches the server binds no login from a page's URL for
-the rest of the turn and withdraws one it had bound; the result lists it.
+Once you know which saved login the user meant (whether they picked it, named it, or described it
+in their own words), pass its exact saved name or `credential_id` as `exact_reference` and
+continue without asking again. Exact mode checks organization-wide cardinality, then binds the
+single match into server-owned request authority. It never falls back to fuzzy search, discovery,
+or pagination. Zero or multiple exact matches grant no authority.
 
 Without `exact_reference`, this is metadata-only discovery. Paginated. `page_size` caps at {LIST_CREDENTIALS_MAX_PAGE_SIZE}. The response includes `has_more`;
 before concluding no credential exists, keep incrementing `page` until
@@ -1452,10 +1451,9 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     If the requested account remains ambiguous or no compatible active row exists,
     use a grounded ordinary-language clarification instead.
 
-    An account field may instead hold the connection `name` or `email_address`
-    exactly as the user wrote it in this turn. The server resolves it when the
-    workflow is saved, and `connection_resolution` in the save result says what
-    happened to that slot.
+    An account field may instead hold a connection's exact `name` or
+    `email_address`. The server resolves it when the workflow is saved, and
+    `connection_resolution` in the save result says what happened to that slot.
 
     An entry may list `actions` and `triggers`. An `integration_action` block runs
     one action: `integration_id` is the entry's `id`, `action_id` the action's `id`,
@@ -1533,11 +1531,11 @@ async def request_connection_tool(
     organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
     later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
     only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
-    Otherwise `action_id` changes the card's scopes in two cases. Outlook `send_email` asks for `Mail.Read` and
-    `Mail.Send`, and a later Outlook call in this turn keeps that access; the card can also add sending to a read-only
-    Outlook account the user connected, which keeps its id. A Gmail organize action (`label_email`, `archive_email`,
-    `move_email`, `mark_email_read`) asks for Gmail modify access on an account connected through Skyvern's own Google
-    sign-in. Any other action, Gmail `send_email` included, gets the entry's own `required_scopes`. A test run Ember
+    Outlook cards ask for `Mail.Read`, plus `Mail.Send` for `send_email` or `Mail.ReadWrite` for `label_email`,
+    `archive_email`, `move_email` and `mark_email_read`. A later read request in the same turn keeps that access.
+    The card can add permission to an Outlook account the user connected, keeping its id. The same four organize
+    actions ask for Gmail modify access on a Google sign-in account. Any other action, Gmail `send_email` included,
+    gets the entry's own `required_scopes`. A test run Ember
     starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
     person owns.
 
@@ -1669,6 +1667,7 @@ async def run_blocks_tool(
     new_exit: bool = False,
     reuse_outputs_from_run_id: str | None = None,
     run_every_loop_iteration: bool = False,
+    desktop_machine: str | None = None,
 ) -> Any:
     """Run one or more blocks of the current workflow, wait for completion,
     and return compact debug output (status, failure reason, visible elements).
@@ -1703,6 +1702,10 @@ async def run_blocks_tool(
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
+
+    `desktop_machine` names, by name or id, the desktop machine a workflow with `computer_use` blocks runs on.
+    Omitted, the run uses a machine that can take it now; the result's `desktop_machine`
+    says which one ran it.
     """
     ember_ctx = ctx.context
     if await await_pending_credential_pause(ember_ctx):
@@ -1715,6 +1718,7 @@ async def run_blocks_tool(
         "new_exit": new_exit,
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
         "run_every_loop_iteration": run_every_loop_iteration,
+        **({"desktop_machine": desktop_machine} if desktop_machine else {}),
     }
     authority_error = _authority_tool_error(ember_ctx, "run_blocks_and_collect_debug")
     if authority_error:
@@ -1774,7 +1778,10 @@ async def run_blocks_tool(
     strict_mode=False,
 )
 async def test_workflow_from_blank_browser_tool(
-    ctx: RunContextWrapper, parameters: dict[str, Any] | None = None, run_every_loop_iteration: bool = False
+    ctx: RunContextWrapper,
+    parameters: dict[str, Any] | None = None,
+    run_every_loop_iteration: bool = False,
+    desktop_machine: str | None = None,
 ) -> str:
     """Test the staged candidate, or current canonical workflow, end to end.
 
@@ -1793,17 +1800,28 @@ async def test_workflow_from_blank_browser_tool(
     lookup failed). A saved run started without a browser session can use a different kind of browser; a pass in
     one is not evidence for a run in another, and the same family can still differ in proxy and profile.
     get_run_results shows the latest non-test run's browser. Never name a vendor or family to the user.
+
+    `desktop_machine` names, by name or id, the desktop machine a workflow with `computer_use` blocks runs on.
+    Omitted, the run uses a machine that can take it now; the result's `desktop_machine`
+    says which one ran it.
     """
     ember_ctx = ctx.context
     if await await_pending_credential_pause(ember_ctx):
         return _NOT_RUN_CARD_CLOSED_BY_MESSAGE
     result = await run_workflow_end_to_end(
-        ember_ctx, parameters=parameters, run_every_loop_iteration=run_every_loop_iteration
+        ember_ctx,
+        parameters=parameters,
+        run_every_loop_iteration=run_every_loop_iteration,
+        desktop_machine=desktop_machine,
     )
     record_tool_step_result_for_ctx(
         ember_ctx,
         "test_workflow_from_blank_browser",
-        {"parameters": parameters or {}, "run_every_loop_iteration": run_every_loop_iteration},
+        {
+            "parameters": parameters or {},
+            "run_every_loop_iteration": run_every_loop_iteration,
+            **({"desktop_machine": desktop_machine} if desktop_machine else {}),
+        },
         result,
     )
     enqueue_screenshot_from_result(
@@ -2282,6 +2300,43 @@ async def start_fresh_browser_tool(ctx: RunContextWrapper) -> str:
     return json.dumps(scrub_secrets_from_structure(ctx.context, result))
 
 
+@function_tool(failure_error_function=ember_tool_failure, name_override=LIST_RUNNING_BROWSERS_TOOL_NAME)
+async def list_running_browsers_tool(ctx: RunContextWrapper) -> str:
+    """List the running browser sessions `use_browser_session` can switch this chat to: sessions the user started
+    themselves, for example on the Browsers page or through the API, and this workflow's Studio browser.
+
+    Each entry gives its `browser_session_id`, when it started, whether something else is using it right now, whether
+    it is the Studio browser, and whether this chat is using it. It reads no pages; switch to one and list its tabs
+    to see what is open in it.
+    """
+    authority_error = _authority_tool_error(ctx.context, LIST_RUNNING_BROWSERS_TOOL_NAME)
+    if authority_error:
+        return _diagnosis_repair_tool_error(ctx.context, LIST_RUNNING_BROWSERS_TOOL_NAME, authority_error)
+    result = await list_running_browsers(ctx.context)
+    record_tool_step_result_for_ctx(ctx.context, LIST_RUNNING_BROWSERS_TOOL_NAME, {}, result)
+    return json.dumps(scrub_secrets_from_structure(ctx.context, result))
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=USE_BROWSER_SESSION_TOOL_NAME)
+async def use_browser_session_tool(ctx: RunContextWrapper, browser_session_id: str | None = None) -> str:
+    """Switch this chat to a running browser session, keeping its open tabs, page and sign-ins. Later browser tools
+    in this chat, including in later turns, use it until it is switched again or the session ends.
+
+    Without `browser_session_id`, the chat switches back to this workflow's Studio browser. Only sessions the user
+    started themselves and this workflow's Studio browser can be used; any other id, including one that does not
+    exist, gets the same not-available result. A session that is in use by something else or no longer running is
+    not used, and the chat keeps its current browser. This chat never closes a session it switched to, and while one
+    is in use `start_fresh_browser` does not replace it. Tests still start their own browser.
+    """
+    arguments = {} if browser_session_id is None else {"browser_session_id": browser_session_id}
+    authority_error = _authority_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME)
+    if authority_error:
+        return _diagnosis_repair_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, authority_error)
+    result = await use_browser_session(ctx.context, browser_session_id)
+    record_tool_step_result_for_ctx(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, arguments, result)
+    return json.dumps(scrub_secrets_from_structure(ctx.context, result))
+
+
 @function_tool(
     failure_error_function=ember_tool_failure,
     name_override=SESSION_EXTENSION_TOOL_NAME,
@@ -2734,6 +2789,8 @@ NATIVE_TOOLS = [
     run_browser_code_tool,
     solve_page_challenge_tool,
     start_fresh_browser_tool,
+    list_running_browsers_tool,
+    use_browser_session_tool,
     extend_browser_session_tool,
     upload_attached_file_tool,
     read_attached_pdf_tool,
@@ -2768,6 +2825,8 @@ BROWSER_BOUND_TOOL_NAMES = BLOCK_RUNNING_TOOLS | frozenset(
         BROWSER_CODE_TOOL_NAME,
         SOLVE_TOOL_NAME,
         FRESH_BROWSER_TOOL_NAME,
+        LIST_RUNNING_BROWSERS_TOOL_NAME,
+        USE_BROWSER_SESSION_TOOL_NAME,
         SESSION_EXTENSION_TOOL_NAME,
         UPLOAD_TOOL_NAME,
         ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
@@ -2783,6 +2842,8 @@ _PAGE_STATE_TOOL_NAMES = (
     - BLOCK_RUNNING_TOOLS
     - {
         SESSION_EXTENSION_TOOL_NAME,
+        LIST_RUNNING_BROWSERS_TOOL_NAME,
+        USE_BROWSER_SESSION_TOOL_NAME,
         ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
         INPUT_GROUP_TOOL_NAME,
         SINGLE_RUN_TOOL_NAME,

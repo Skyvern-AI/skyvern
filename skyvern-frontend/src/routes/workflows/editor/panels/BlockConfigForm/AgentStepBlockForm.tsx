@@ -33,6 +33,7 @@ function AgentStepBlockFormBody({
       approvedDestinations: node.data.approvedDestinations,
       allowOpenDestinationsAfterPrivateRead:
         node.data.allowOpenDestinationsAfterPrivateRead,
+      errorCodeMapping: node.data.errorCodeMapping,
     }),
     [
       node.data.prompt,
@@ -41,6 +42,7 @@ function AgentStepBlockFormBody({
       node.data.tools,
       node.data.approvedDestinations,
       node.data.allowOpenDestinationsAfterPrivateRead,
+      node.data.errorCodeMapping,
     ],
   );
   const { commit } = useDebouncedSidebarSave({ blockId, value });

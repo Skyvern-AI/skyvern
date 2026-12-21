@@ -82,6 +82,8 @@ BLANK_BROWSER_TEST_TOOL_NAME = "test_workflow_from_blank_browser"
 CREATE_WEBHOOK_TRIGGER_TOOL_NAME = "create_webhook_trigger"
 CREATE_GOOGLE_SHEET_TOOL_NAME = "create_google_sheet"
 FRESH_BROWSER_TOOL_NAME = "start_fresh_browser"
+USE_BROWSER_SESSION_TOOL_NAME = "use_browser_session"
+LIST_RUNNING_BROWSERS_TOOL_NAME = "list_running_browsers"
 BLOCK_RUNNING_TOOLS = frozenset(
     {RUN_BLOCKS_TOOL_NAME, UPDATE_AND_RUN_BLOCKS_TOOL_NAME, EDIT_BLOCK_AND_RUN_TOOL_NAME, BLANK_BROWSER_TEST_TOOL_NAME}
 )
@@ -486,7 +488,7 @@ class CredentialCheck(BaseModel):
 class ApprovedCredential(BaseModel):
     credential_id: str
     # Set for a credential-card selection or an answered carried proposal. The approval stays
-    # bound to that origin. Empty for a credential the user named without an origin.
+    # bound to that origin. Empty for a credential chosen without an origin.
     admitted_url: str = ""
     # A connected account Test end to end derived from the pending proposal: it admits fields that read, never one
     # that acts.
@@ -1008,14 +1010,11 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
             prior.picked_by = picked_by
     existing_records = {record.credential_id: record for record in sc.approved_credentials}
     for credential in policy.resolved_credentials:
-        # A credential the user picked from the card is durable approval even though the resume
-        # stamped an origin for it; only page-vouched ids have to be re-earned.
-        # A stamp the carry restored is not page evidence the user has to re-earn: without this a
-        # user who answers by naming the credential gets no durable approval, which is the re-ask
-        # loop this amendment exists to end. A stamp a live page wrote this turn still counts.
+        # A credential chosen this turn is durable approval whether or not a page stamped an origin for it first;
+        # only an id a page vouched for and nobody chose has to be re-earned.
         settled_ids = policy.current_turn_named_credential_ids | policy.origin_recovery_kept_named_credential_ids
-        # Read at turn end, when what the user settled is final: a card pick or a typed name landing
-        # after the citation is still them answering this ask by choosing a different credential.
+        # Read at turn end, when what was chosen is final: a card pick or a lookup of another login landing after the
+        # carry was resolved is still the answer to this ask, and it declines the carry.
         carry_stamp_the_user_answered = (
             credential.credential_id in policy.seeded_proposal_credential_ids
             and credential.credential_id in policy.carry_cited_credential_ids
@@ -1024,6 +1023,7 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
         card_selected = credential.credential_id in policy.credential_pause_connected_credential_ids
         stamped_by_page = (
             credential.credential_id in policy.live_page_admitted_urls
+            and credential.credential_id not in settled_ids
             and not card_selected
             and not carry_stamp_the_user_answered
         )
@@ -1037,9 +1037,10 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
             # approval that would outlive removal of the binding.
             continue
         source_url = policy.live_page_admitted_urls.get(credential.credential_id, "")
-        if source_url and (card_selected or carry_stamp_the_user_answered) and canonicalize_origin(source_url) is None:
+        keeps_origin = card_selected or carry_stamp_the_user_answered or credential.credential_id in settled_ids
+        if source_url and keeps_origin and canonicalize_origin(source_url) is None:
             continue
-        admitted_url = safe_admitted_url(source_url) if card_selected or carry_stamp_the_user_answered else ""
+        admitted_url = safe_admitted_url(source_url) if keeps_origin else ""
         existing_record = existing_records.get(credential.credential_id)
         if existing_record is not None:
             # A new explicit card answer can bind a prior name-only approval, or select a new
@@ -1166,7 +1167,7 @@ def record_proposed_credential_in_global_llm_context(
     ctx: EmberContext, raw_context: str | None, response_type: str
 ) -> str | None:
     """Carry the credential the server itself bound or filled, when the turn ends by asking the user,
-    so the next turn can verify a model citation against it. The write is unconditional in both
+    so the next turn can tell whether the model resolving it answers that ask. The write is unconditional in both
     directions, so any turn reaching here expires an older record.
     """
     policy = ctx.request_policy
@@ -1431,6 +1432,7 @@ class EmberContext(AgentContext):
     target_block_label: str | None = None
     selected_block_label: str | None = None
     doc_editor_enabled: bool = False
+    preferred_desktop_machine_id: str | None = None
     turn_context_packet: TurnContextPacket | None = None
     # Renders this chat's rows older than the chat_history window, oldest first, only when first called.
     earlier_chat_history_rows: Callable[[], tuple[ChatHistoryRow, ...]] = tuple

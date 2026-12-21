@@ -171,6 +171,7 @@ export type BlockYAML =
   | DataExportBlockYAML
   | ActionBlockYAML
   | NavigationBlockYAML
+  | ComputerUseBlockYAML
   | ExtractionBlockYAML
   | LoginBlockYAML
   | WaitBlockYAML
@@ -314,6 +315,18 @@ export type NavigationBlockYAML = BlockYAMLBase & {
   include_action_history_in_verification: boolean;
 };
 
+export type ComputerUseBlockYAML = BlockYAMLBase & {
+  block_type: "computer_use";
+  navigation_goal: string;
+  engine?: RunEngine;
+  max_retries?: number;
+  max_steps_per_run?: number | null;
+  parameter_keys?: Array<string> | null;
+  complete_criterion?: string | null;
+  terminate_criterion?: string | null;
+  model: WorkflowModel | null;
+};
+
 export type ExtractionBlockYAML = BlockYAMLBase & {
   block_type: "extraction";
   url: string | null;
@@ -371,6 +384,7 @@ export type AgentStepBlockYAML = BlockYAMLBase & {
   max_turns: number;
   model?: WorkflowModel | null;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
   approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
   allow_open_destinations_after_private_read?: boolean;
   parameter_keys?: Array<string> | null;
@@ -640,6 +654,8 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   received_after?: string | null;
   max_wait_seconds?: number | null;
   skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
+  checked_label?: string | null;
   parameter_keys?: Array<string> | null;
 };
 

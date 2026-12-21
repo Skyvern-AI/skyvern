@@ -383,7 +383,9 @@ async def test_custom_llm_masks_and_preserves_secret_extra_headers(
 @pytest.mark.asyncio
 async def test_models_route_lists_only_current_org_custom_llms_with_unique_labels(
     fake_organizations: FakeOrganizationsRepository,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(LLMConfigRegistry, "_configs", {})
     org = _org("o_models_1")
     other_org = _org("o_models_2")
     custom_llm_ids: set[str] = set()
@@ -429,10 +431,7 @@ async def test_models_route_lists_only_current_org_custom_llms_with_unique_label
 
         first_model_name = custom_llm_model_name(first_response.custom_llm.id)
         second_model_name = custom_llm_model_name(second_response.custom_llm.id)
-        other_model_name = custom_llm_model_name(other_response.custom_llm.id)
-        assert first_model_name in response.models
-        assert second_model_name in response.models
-        assert other_model_name not in response.models
+        assert set(response.models) == {first_model_name, second_model_name}
         first_label = response.models[first_model_name]
         second_label = response.models[second_model_name]
         assert first_response.custom_llm.id in first_label

@@ -33,7 +33,7 @@ export namespace GetRunResponse {
         run_type: "ui_tars";
     }
 
-    export interface YutoriNavigator extends Skyvern.TaskRunResponse {
+    export interface YutoriNavigator extends Omit<Skyvern.TaskRunResponse, "run_type"> {
         run_type: "yutori_navigator";
     }
 

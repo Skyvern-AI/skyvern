@@ -3156,8 +3156,10 @@ async def test_debugger_detached_relay_clears_page_attachment_and_forwards_targe
 
     async with ClientSession() as client, client.ws_connect(adapter.cdp_ws_url) as ws:
         assert await runtime.page_debugger_attached(page) is True
+        assert runtime.browser_tab_id(page) == 15
         await adapter.handle_extension_event("debugger.detached", {"tabId": 15, "reason": "controllability_lost"})
         await adapter.handle_extension_event("debugger.detached", {"tabId": 15, "reason": "controllability_lost"})
+        assert runtime.browser_tab_id(page) is None
         assert await runtime.page_debugger_attached(page) is False
         assert adapter.target_attachment_snapshot(target_id) is False
 

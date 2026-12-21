@@ -69,8 +69,9 @@ Every change Ember makes arrives as a **Proposed changes** card:
 Other things you can do in the Ember pane:
 
 - **Attach files** with the **+** button in the message box, or attach a PDF or Word (.docx) procedure (an SOP) for Ember to turn into blocks.
-- **Answer questions.** When Ember asks one, pick an answer or type your own.
-- **Give it a login.** When a site needs an account, the **Ember needs to sign in** card lets you pick from **Select saved credential** or add one with **Add credential**. See [Credentials and 2FA](/credentials).
+- **Answer questions.** When Ember asks one, pick an answer or type your own. **Skip** sends no choice or text, and approves no saved login or connected account. Ember is told which choice it had marked recommended, so it can go on with that choice instead of asking again.
+- **Give it a login.** When a site needs an account, the **Ember needs to sign in** card lets you pick from **Select saved credential** or add one with **Add credential**. The picker puts Ember's suggestion under **Suggested**, marked **Used by N of your agents** when your other agents sign in with it, and lists the rest under **All credentials**. A message you type while the card waits can still go out with **Send now**, which closes the card with **Closed: you sent a message** and reaches Ember in the same turn. You can also describe the login in that message instead of picking it on the card; its exact name isn't needed. Ember uses the saved login it decides you meant, as long as it's one you can access. See [Credentials and 2FA](/credentials).
+- **Use a browser you already have open.** Ask Ember to use your other running browser, with or without its session ID, and it switches to that browser with its open tabs, page and sign-ins. It can use your Studio browser for this agent and sessions you started yourself, on [Browsers](/browsers) or through the API with a key bound to you rather than the organization API key, as long as no run or agent owns them. Ember tells you when a browser is not available to you, is in use by something else, or is no longer running. The **Browser** pane then reads **Your browser**, and later messages in the chat keep using that browser until you ask Ember to switch back to Studio. Ember never closes a browser you started.
 - **Start over or go back.** **New chat** starts a fresh conversation. **History** reopens earlier chats on this agent.
 
 If a run fails, the Run pane offers **Fix with Ember**, which sends the failure to Ember to diagnose and propose a fix.
@@ -296,6 +297,8 @@ The trigger fills an input named `email` with the whole email. Blocks read its f
 ## Save and versions
 
 Ember's changes are saved when you accept them. Your own edits in the Editor or YAML are saved when you click the save icon. A **Saving Changes** dialog lists what will change before it saves.
+
+If your organization limits who may use a credential, a save that changes what the agent runs needs access to every credential the agent references, including one an input only defaults to. Without that access the save is refused with `403` and a message naming the inputs whose credentials you can't use. Remove those credentials, or ask someone with access to make the change. A save that doesn't change what runs, such as a new title or description, works as before.
 
 Each save creates a new version. Open **More actions** → **Version history** to see them in the **Agent History** panel. Select two versions and click **Compare** to see what changed. In the Doc, the comparison shows inline with what was added, changed or removed, and a card to keep the current version or restore an older one.
 

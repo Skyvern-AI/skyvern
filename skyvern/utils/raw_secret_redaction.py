@@ -4,8 +4,10 @@ import base64
 import binascii
 import contextlib
 import contextvars
+import gc
 import json
 import re
+import threading
 import time
 import urllib.parse
 from array import array
@@ -160,7 +162,7 @@ def _email_password_pair_segments(text: str) -> list[str]:
     pairs: list[str] = []
     for segment in _candidate_secret_segments(text):
         email, separator, secret_value = segment.partition(":")
-        if not separator:
+        if not separator or "@" not in email:
             continue
         if is_account_row_email(email) and _looks_like_colon_delimited_secret_value(secret_value):
             pairs.append(segment)
@@ -497,28 +499,59 @@ class ScanBudgetExceeded(RuntimeError):
     pass
 
 
-# CPU seconds of the scanning thread, so another thread holding the GIL does not use up the budget. A miss withholds
-# the artifact for good, so the slope is over 4x the slowest real input measured: nested LLM requests at 1.3 s per MB.
+# CPU seconds of the scanning thread outside garbage collection, so neither another thread holding the GIL nor a
+# collection that starts during the scan uses up the budget. A miss withholds the artifact for good, so the slope is
+# over 4x the slowest real input measured: nested LLM requests at 1.3 s per MB.
 SCAN_BUDGET_BASE_SECONDS = 0.5
 SCAN_BUDGET_SECONDS_PER_MB = 6.0
 _SCAN_BUDGET_CHECK_EVERY = 256
 _SCAN_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("_SCAN_DEADLINE", default=None)
 
 
+class _ThreadGcSeconds(threading.local):
+    def __init__(self) -> None:
+        self.scans = 0
+        self.started: float | None = None
+        self.total = 0.0
+
+
+_THREAD_GC_SECONDS = _ThreadGcSeconds()
+
+
+def _count_gc_seconds(phase: str, _info: dict[str, int]) -> None:
+    # A collection, finalizers included, is CPU time of whichever thread runs it, so a full pass over a large heap can
+    # land inside a tiny scan.
+    state = _THREAD_GC_SECONDS
+    if phase == "start":
+        state.started = time.thread_time() if state.scans else None
+    elif state.started is not None:
+        state.total += time.thread_time() - state.started
+        state.started = None
+
+
+def _thread_time_outside_gc() -> float:
+    return time.thread_time() - _THREAD_GC_SECONDS.total
+
+
 @contextlib.contextmanager
 def scan_budget(size: int) -> Iterator[None]:
     """Inside this, a credential scan of ``size`` characters that runs past its budget raises ScanBudgetExceeded."""
+    if _count_gc_seconds not in gc.callbacks:
+        gc.callbacks.append(_count_gc_seconds)
     seconds = SCAN_BUDGET_BASE_SECONDS + SCAN_BUDGET_SECONDS_PER_MB * size / (1024 * 1024)
-    token = _SCAN_DEADLINE.set(time.thread_time() + seconds)
+    state = _THREAD_GC_SECONDS
+    state.scans += 1
+    token = _SCAN_DEADLINE.set(_thread_time_outside_gc() + seconds)
     try:
         yield
     finally:
         _SCAN_DEADLINE.reset(token)
+        state.scans -= 1
 
 
 def check_scan_budget() -> None:
     deadline = _SCAN_DEADLINE.get()
-    if deadline is not None and time.thread_time() > deadline:
+    if deadline is not None and _thread_time_outside_gc() > deadline:
         raise ScanBudgetExceeded
 
 

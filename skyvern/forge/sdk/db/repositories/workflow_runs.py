@@ -4857,7 +4857,9 @@ class WorkflowRunsRepository(BaseRepository):
         output = (
             case(
                 (
-                    WorkflowRunBlockModel.block_type.in_((BlockType.CODE.value, BlockType.WEB_SEARCH.value)),
+                    WorkflowRunBlockModel.block_type.in_(
+                        (BlockType.CODE.value, BlockType.WEB_SEARCH.value, BlockType.AGENT_STEP.value)
+                    ),
                     WorkflowRunBlockModel.output,
                 ),
             ).label("output")

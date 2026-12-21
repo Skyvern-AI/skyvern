@@ -205,12 +205,11 @@ export type AccountFit = "yes" | "no" | "unknown";
 
 export function hasRichActionFields(integrationId: string, actionId: string) {
   return (
-    (integrationId === "outlook" && actionId === "send_email") ||
+    (integrationId === "gmail" && actionId === "read_inbox") ||
     (integrationId === "google_sheets" &&
       (actionId === "read_rows" || actionId === "write_rows")) ||
-    (integrationId === "gmail" &&
+    ((integrationId === "gmail" || integrationId === "outlook") &&
       [
-        "read_inbox",
         "send_email",
         "label_email",
         "archive_email",

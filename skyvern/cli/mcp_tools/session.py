@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import suppress
 from typing import Annotated, Any, Literal
 
 import structlog
@@ -31,6 +32,7 @@ from skyvern.cli.core.session_ops import (
     do_session_close,
     do_session_create,
     do_session_list,
+    session_detail_fields,
 )
 from skyvern.cli.core.trajectory_store import delete_session_trajectories
 from skyvern.client.types.extensions import Extensions
@@ -363,7 +365,7 @@ async def skyvern_browser_session_create(
                     and _extension_browser_is_connected(current.browser)
                 ):
                     runtime.set_shared_tab_start(use_shared_tab)
-                _browser, ctx = await resolve_browser(extension_runtime=runtime)
+                browser, ctx = await resolve_browser(extension_runtime=runtime)
                 timer.mark("sdk")
             except Exception as e:
                 if runtime.extension_connected:
@@ -397,6 +399,16 @@ async def skyvern_browser_session_create(
             build_status = await runtime.broker_build_status()
         except Exception:
             build_status = None
+        browser_tab_id = None
+        with suppress(Exception):
+            state = get_current_session()
+            # A closed selection must not fall back to another tab: the next call can still resolve it.
+            page = state._active_page or state._implicit_page
+            if page is None and not state.selection_lost:
+                page = browser._browser_context.pages[-1]
+            if page is not None:
+                await runtime.page_target_id(page)
+                browser_tab_id = runtime.browser_tab_id(page)
         build_warning = _extension_build_mismatch_warning(build_status)
         return make_result(
             "skyvern_browser_session_create",
@@ -404,6 +416,7 @@ async def skyvern_browser_session_create(
             data={
                 "browser": "extension",
                 "session": "implicit",
+                "browser_tab_id": browser_tab_id,
                 "note": "Extension sessions are implicit; call browser tools without a session_id.",
             },
             warnings=[build_warning] if build_warning else None,
@@ -811,6 +824,7 @@ async def skyvern_browser_session_get(
             "recordings": recordings,
             "recording_url": recording_url,
             "downloaded_files": downloaded_files,
+            **session_detail_fields(session),
         },
         timing_ms=timer.timing_ms,
     )

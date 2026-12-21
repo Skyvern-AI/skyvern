@@ -242,9 +242,10 @@ async def microsoft_oauth_callback(
             detail="No refresh token received. Ensure offline_access is included in the OAuth flow.",
         )
     scopes_granted = _require_scopes_from_token(token_data)
-    if microsoft_oauth_service.has_required_scopes(context.scopes_requested, ["Mail.Send"]) and not (
-        microsoft_oauth_service.has_required_scopes(scopes_granted, ["Mail.Send"])
-    ):
+    requested_writes = [
+        scope for scope in context.scopes_requested or [] if scope.rsplit("/", 1)[-1] in {"Mail.Send", "Mail.ReadWrite"}
+    ]
+    if not microsoft_oauth_service.has_required_scopes(scopes_granted, requested_writes):
         raise HTTPException(
             status_code=409,
             detail="Grant every required Microsoft permission and try again. The previous connection is unchanged.",
@@ -413,9 +414,12 @@ async def list_microsoft_oauth_credentials(
     current_user_id: Annotated[str | None, Depends(org_auth_service.get_current_user_id_or_none)],
     include_email: bool = False,
     outlook_send_only: bool = False,
+    outlook_organize_only: bool = False,
 ) -> MicrosoftOAuthCredentialListResponse:
     owners: dict[str, bool] | None = None
-    if outlook_send_only and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+    if outlook_organize_only or (
+        outlook_send_only and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
+    ):
         owners = await app.AGENT_FUNCTION.outlook_send_visible_owners(current_org.organization_id, current_user_id)
 
     async def visible_credentials() -> list[MicrosoftOAuthCredentialBase]:
@@ -449,7 +453,7 @@ async def list_microsoft_oauth_credentials(
         credentials=credentials,
         action_fit=(
             {credential.id: action_fits("microsoft", credential.scopes_granted) for credential in credentials}
-            if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED
+            if outlook_organize_only or settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED
             else None
         ),
     )

@@ -15,7 +15,7 @@ export default {
   theme: {
     container: {
       center: true,
-      padding: "2rem",
+      padding: { DEFAULT: "1rem", sm: "2rem" },
     },
     extend: {
       colors: {
@@ -57,6 +57,7 @@ export default {
         warning: {
           DEFAULT: "hsl(var(--warning))",
           foreground: "hsl(var(--warning-foreground))",
+          text: "hsl(var(--warning-text))",
         },
         success: {
           DEFAULT: "hsl(var(--success))",

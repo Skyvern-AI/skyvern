@@ -62,6 +62,7 @@ import {
   MicrosoftOAuthCredentialSelector,
   MICROSOFT_MAIL_REQUIRED_SCOPES,
 } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
+import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
   GOOGLE_GMAIL_MODIFY_SCOPE,
@@ -261,7 +262,9 @@ function ConnectionOptionInput(props: FieldProps) {
   const kind = schema["x-option-kind"];
   const parentKey = schema["x-option-parent"];
   const parentValue = parentKey ? toText(props.siblingInputs?.[parentKey]) : "";
-  const parent = /^\d+$/.test(parentValue) ? parentValue : undefined;
+  const parent = /^[A-Za-z0-9_-]{1,128}$/.test(parentValue)
+    ? parentValue
+    : undefined;
   const text = toText(value);
   // Typing by hand belongs to the account it was chosen for; another account starts on its list again.
   const [manualFor, setManualFor] = useState<string | null>(null);
@@ -734,7 +737,7 @@ function organizeAction(
   return undefined;
 }
 
-function GmailInboxActionFields({
+function EmailInboxActionFields({
   action,
   blockId,
   data,
@@ -745,6 +748,7 @@ function GmailInboxActionFields({
     ? emailInboxDataFromAction(data)
     : {
         ...emailInboxNodeDefaultData,
+        emailClient: data.integrationId === "outlook" ? "outlook" : "gmail",
         label: data.label,
         editable: data.editable,
         credentialId: data.connectionId,
@@ -962,7 +966,7 @@ function RichActionFields(props: RichActionFieldsProps) {
     ) {
       return <GmailSendActionFields {...props} />;
     }
-    return <GmailInboxActionFields {...props} />;
+    return <EmailInboxActionFields {...props} />;
   }
   return null;
 }
@@ -1009,7 +1013,11 @@ function StoredInboxAccount({
       nodeId={blockId}
       value={inbox.credentialId}
       onChange={onChange}
-      requiredScopes={MICROSOFT_MAIL_REQUIRED_SCOPES}
+      requiredScopes={
+        inbox.organizeAction
+          ? MICROSOFT_MAIL_ORGANIZE_SCOPES
+          : MICROSOFT_MAIL_REQUIRED_SCOPES
+      }
       editable={data.editable}
     />
   );
@@ -1046,7 +1054,7 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
   const listedActions = (entry.actions ?? []).filter(
     (item) =>
       item.id === data.actionId ||
-      (data.storedAsEmailBlock
+      (data.storedAsEmailBlock || entry.id === "outlook"
         ? isEmailAction(entry, item)
         : isGenericActionAvailable(item) && !builtInBlockFor(item)),
   );
@@ -1194,6 +1202,9 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 Object.prototype.hasOwnProperty.call(properties, key),
               ),
             );
+            if (entry.id === "outlook" && actionId !== data.actionId) {
+              delete inputs.organize_label;
+            }
             if (next && pointsAtTriggerEmail(data.inputs)) {
               Object.assign(inputs, triggerEmailInputs(next));
               if (pointsAtTriggerEmail(inputs)) {
@@ -1206,7 +1217,16 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
               actionId,
               inputs,
               ...(data.storedAsEmailBlock
-                ? { storedEmailAction: next, storedEmailData: undefined }
+                ? {
+                    storedEmailAction: next,
+                    // No action shows these two fields, so a new action must not lose them.
+                    storedEmailData: data.storedEmailData?.skipSenders
+                      ? {
+                          skipSenders: data.storedEmailData.skipSenders,
+                          checkedLabel: data.storedEmailData.checkedLabel,
+                        }
+                      : undefined,
+                  }
                 : {}),
               ...(actionAcceptsAccount(
                 next,

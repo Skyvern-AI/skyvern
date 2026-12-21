@@ -3,6 +3,11 @@ import {
   WorkflowDefinition,
 } from "@/routes/workflows/types/workflowTypes";
 
+export type EmberRunningBrowserSelection = {
+  state: "selected" | "cleared";
+  browser_session_id?: string | null;
+};
+
 export const EMBER_API_PREFIX = "/ember";
 
 // The API sends both chat-id keys while the rename window is open; an older API sends only the old key.
@@ -284,6 +289,7 @@ export interface EmberChatRequest {
   /** Internal capability: send only when the document editor is active. */
   doc_editor_enabled?: boolean;
   editor_settings_digest?: string | null;
+  preferred_desktop_machine_id?: string | null;
   cancel_token?: string;
   idempotency_key?: string | null;
   target_block_label?: string | null;
@@ -395,6 +401,7 @@ export interface EmberChatHistoryMessage {
         // Set on every interrupted row the server serves, since no late reply replaces
         // a stored row. Absent only from a backend that still replaced rows.
         interrupted_row_final?: boolean;
+        running_browser?: EmberRunningBrowserSelection | null;
       })
     | null;
   narrative_payload?: Record<string, unknown> | null;
@@ -671,6 +678,8 @@ export interface EmberDemonstrationStartedUpdate {
   action_count: number;
   resumed: boolean;
   can_fill_credentials: boolean;
+  // Missing from servers that cannot store steps taken outside the browser.
+  can_record_desktop?: boolean;
 }
 
 export interface EmberDemonstrationActionUpdate {
@@ -688,7 +697,9 @@ export interface EmberDemonstrationActionUpdate {
     | "upload_attached_file"
     | "fill_credential_field"
     | "note"
-    | "skyvern_tab_switch";
+    | "skyvern_tab_switch"
+    | "computer_use"
+    | "gap";
   // Present only on an upload the recorder attached; a skipped file request has none.
   file_id?: string;
   filename?: string;
@@ -726,6 +737,28 @@ export interface EmberDemonstrationStoppedUpdate {
   action_count: number;
 }
 
+export interface EmberDemonstrationDesktopStep {
+  ts: number;
+  action:
+    | "click"
+    | "double_click"
+    | "right_click"
+    | "type"
+    | "key"
+    | "secret"
+    | "scroll"
+    | "drag"
+    | "navigate"
+    | "gap";
+  app: string;
+  bundle_id?: string;
+  role?: string;
+  target?: string;
+  value?: string;
+  key?: string;
+  url?: string;
+}
+
 export interface EmberDemonstrationControlRequest {
   demonstration_id: string;
   action:
@@ -733,6 +766,7 @@ export interface EmberDemonstrationControlRequest {
     | "fill_credential"
     | "upload_file"
     | "note"
+    | "desktop"
     | "stop"
     | "cancel";
   url?: string | null;
@@ -741,6 +775,7 @@ export interface EmberDemonstrationControlRequest {
   credential_id?: string | null;
   field?: "password" | "totp" | null;
   stop_reason?: "browser_gone" | null;
+  steps?: EmberDemonstrationDesktopStep[] | null;
 }
 
 export interface EmberDemonstrationControlResult {
@@ -882,6 +917,7 @@ export interface EmberToolResultUpdate {
   // Keys and sources only; values are read from the run itself.
   test_inputs?: EmberTestInput[] | null;
   debug_session_id?: string | null;
+  running_browser?: EmberRunningBrowserSelection | null;
   timestamp?: string | null;
 }
 

@@ -142,6 +142,8 @@ ToolErrorClass = Literal[
     "invalid_offset",
     # `navigate`: nothing committed — a net error, or the commit budget expired with no response.
     "navigation_failed",
+    # `close_tab`: no other tab is open to run calls on, so nothing was closed.
+    "no_other_tab",
     # `type` into a click-to-edit grid cell: opening or committing its editor navigated, opened a dialog, or left a
     # page the edit could not be checked on.
     "edit_interrupted",

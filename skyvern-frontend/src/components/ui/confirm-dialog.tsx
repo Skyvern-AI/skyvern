@@ -153,6 +153,7 @@ function ConfirmDialog({
             </Label>
             <Input
               id={inputId}
+              className="max-md:h-11"
               value={typed}
               onChange={(event) => setTyped(event.target.value)}
               onKeyDown={(event) => {

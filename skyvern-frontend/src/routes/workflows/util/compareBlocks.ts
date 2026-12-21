@@ -64,6 +64,7 @@ const BLOCK_TYPE_DEFAULTS: Record<string, Record<string, unknown>> = {
     include_action_history_in_verification: true,
   },
   task_v2: { max_iterations: 50 },
+  computer_use: { engine: "anthropic-cua", max_retries: 0 },
   for_loop: { complete_if_empty: false },
 };
 

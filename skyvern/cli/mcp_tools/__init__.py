@@ -182,7 +182,6 @@ from .schedule import (
     skyvern_schedule_update,
 )
 from .scripts import (
-    skyvern_script_deploy,
     skyvern_script_fallback_episodes,
     skyvern_script_get_code,
     skyvern_script_list_for_workflow,
@@ -560,7 +559,6 @@ mcp.tool(tags={"script"}, annotations=_ro("List Workflow Scripts"))(skyvern_scri
 mcp.tool(tags={"script"}, annotations=_ro("Get Script Code"))(size_capped(skyvern_script_get_code))
 mcp.tool(tags={"script"}, annotations=_ro("List Script Versions"))(skyvern_script_versions)
 mcp.tool(tags={"script"}, annotations=_ro("Get Script Fallback Episodes"))(skyvern_script_fallback_episodes)
-mcp.tool(tags={"script"}, annotations=_mut("Deploy Workflow Script"))(skyvern_script_deploy)
 
 # -- Prompts (methodology guides injected into LLM conversations) --
 mcp.prompt()(build_workflow)
@@ -729,7 +727,6 @@ __all__ = [
     "skyvern_script_get_code",
     "skyvern_script_versions",
     "skyvern_script_fallback_episodes",
-    "skyvern_script_deploy",
     # Auth state persistence
     "skyvern_state_save",
     "skyvern_state_load",

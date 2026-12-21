@@ -45,6 +45,10 @@ await skyvern.run_task(
     include_action_history_in_verification: bool | None = None,
     max_screenshot_scrolls: int | None = None,
     browser_address: str | None = None,
+    *,
+    browser_profile_id: str | None = None,
+    start_fresh_browser: bool = False,
+    file_ids: list[str] | None = None,
 ) -> TaskRunResponse
 ```
 
@@ -179,6 +183,30 @@ The CDP address for the task.
 Default: `None`
 </ParamField>
 
+<ParamField path={"browser_profile_id"} type={"str | None"}>
+ID of a browser profile to reuse for this task
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"start_fresh_browser"} type={"bool"}>
+When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
+Default: `False`
+</ParamField>
+
+<ParamField path={"file_ids"} type={"list[str] | None"}>
+Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"otp_request_id"} type={"string"}>
+Explicit request marker for strict run-bound OTP delivery. When present, only codes carrying the exact same marker are accepted.
+
+TypeScript only
+</ParamField>
+
 <ParamField path={"cdp_connect_headers"} type={"Record<string, string | undefined>"}>
 HTTP headers attached ONLY to the CDP WebSocket handshake when connecting to a remote browser via browser_address. Use this for browser-provider auth (e.g., x-api-key for Skyvern Cloud, Browserless, or similar). These headers are NEVER forwarded to target websites.
 
@@ -217,6 +245,7 @@ TypeScript only
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `run_type` | `"task_v1" \| "task_v2" \| "task_v3" \| "openai_cua" \| "anthropic_cua" \| "ui_tars"` | Types of a task run - task_v1, task_v2, openai_cua, anthropic_cua, ui_tars |
 | `run_request` | `TaskRunRequestOutput \| None` | The original request parameters used to start this task run |
 
 </Accordion>
@@ -318,6 +347,9 @@ await skyvern.get_runs_v2(
     status: RunStatus | Sequence[RunStatus] | None = None,
     search_key: str | None = None,
     run_type: RunType | Sequence[RunType] | None = None,
+    workflow_permanent_id: str | Sequence[str] | None = None,
+    tags: str | Sequence[str] | None = None,
+    failure_category: str | None = None,
     exclude_ember_runs: bool | None = None,
 ) -> list[TaskRunListItem]
 ```
@@ -351,6 +383,24 @@ Default: `None`
 Default: `None`
 </ParamField>
 
+<ParamField path={"workflow_permanent_id"} type={"str | Sequence[str] | None"}>
+Filter to runs of these workflows (agents). Repeat the param to include multiple.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"tags"} type={"str | Sequence[str] | None"}>
+Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -&gt; customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"failure_category"} type={"str | None"}>
+Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.
+
+Default: `None`
+</ParamField>
+
 <ParamField path={"exclude_ember_runs"} type={"bool | None"}>
 Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
@@ -374,7 +424,8 @@ Default: `None`
 | `workflow_permanent_id` | `str \| None` |  |
 | `workflow_deleted` | `bool \| None` |  |
 | `script_run` | `bool \| None` |  |
-| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
+| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| "event" \| "job_recipe_extract" \| "job_recipe_apply" \| "seo_recipe_submit" \| None` |  |
+| `created_by` | `str \| None` | ID of the user who started the run |
 | `requested_by` | `str \| None` | ID of the user who asked Ember to start the run, when Ember started it |
 
 </Accordion>
@@ -437,6 +488,7 @@ TypeScript: `runId`
 | Field | Type | Description |
 |---|---|---|
 | `type` | `"thought" \| "block"` |  |
+| `attempt` | `int \| None` |  |
 | `block` | `WorkflowRunBlock \| None` |  |
 | `thought` | `Thought \| None` |  |
 | `children` | `list[WorkflowRunTimeline] \| None` |  |

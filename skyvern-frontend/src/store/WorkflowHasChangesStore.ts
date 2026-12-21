@@ -82,6 +82,8 @@ type WorkflowHasChangesStore = {
   internalUpdateCount: number;
   // Whether the mounted editor canvas has any block node; null when no editor is mounted.
   editorHasBlocks: boolean | null;
+  // Whether the mounted editor canvas has a computer_use node (nested ones too); null when no editor is mounted.
+  editorHasComputerUseBlock: boolean | null;
   setGetSaveData: (getSaveData: () => SaveData) => void;
   setHasChanges: (
     hasChanges: boolean,
@@ -170,6 +172,7 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
       showConfirmCodeCacheDeletion: false,
       internalUpdateCount: 0,
       editorHasBlocks: null,
+      editorHasComputerUseBlock: null,
       getSaveData: () => null,
       hydrateSavedSettings: null,
       setGetSaveData: (getSaveData: () => SaveData) => {

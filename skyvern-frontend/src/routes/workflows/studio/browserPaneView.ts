@@ -5,7 +5,7 @@ import type { RunVisuals } from "./useRunVisuals";
 
 export type BrowserPaneView = "live" | "recording" | "screenshots";
 
-export type LiveSurface = "debug" | "run" | "starting";
+export type LiveSurface = "debug" | "run" | "selected" | "starting";
 
 export const BROWSER_STARTING = {
   title: "Starting the browser",
@@ -51,6 +51,8 @@ type ResolveLiveSurfaceArgs = {
   running: boolean;
   runInDebugSession: boolean;
   hasRunId: boolean;
+  // The chat switched to a running browser that is still open.
+  runningBrowserSelected: boolean;
 };
 
 // A queued run is waiting for its turn, not starting a browser, and a run that
@@ -92,8 +94,9 @@ export function resolveReplayAvailability(
 }
 
 /**
- * What the Live view shows: the shared debug-session singleton, or the
- * inspected run's own per-run stream (running outside the debug session).
+ * What the Live view shows: the shared debug-session singleton, the inspected
+ * run's own per-run stream (running outside the debug session), or the running
+ * browser the chat switched to in place of the debug browser.
  */
 export function resolveLiveSurface({
   recording,
@@ -101,10 +104,12 @@ export function resolveLiveSurface({
   running,
   runInDebugSession,
   hasRunId,
-}: ResolveLiveSurfaceArgs): "debug" | "run" {
+  runningBrowserSelected,
+}: ResolveLiveSurfaceArgs): "debug" | "run" | "selected" {
   if (recording) return "debug";
   if (emberBrowserSurface) return emberBrowserSurface;
-  return running && !runInDebugSession && hasRunId ? "run" : "debug";
+  if (running && !runInDebugSession && hasRunId) return "run";
+  return runningBrowserSelected ? "selected" : "debug";
 }
 
 /**

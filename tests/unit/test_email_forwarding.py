@@ -317,6 +317,16 @@ def test_sender_allowlist_distinguishes_exact_mailboxes_from_domains() -> None:
         ["user@corp.example"],
     )
     assert email_forwarding._sender_allowed(
+        "author@partner.example",
+        "relay+bncBCabc123@corp.example",
+        ["relay@corp.example"],
+    )
+    assert not email_forwarding._sender_allowed(
+        "relay+tag@corp.example",
+        "other+bncBCabc123@corp.example",
+        ["relay@corp.example"],
+    )
+    assert email_forwarding._sender_allowed(
         "other@sub.corp.example.com",
         None,
         ["corp.example.com"],
@@ -467,6 +477,103 @@ async def test_original_recipient_and_confirmation_diversion(
     assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
     forged_rows = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
     assert any("112233" in row.content for row in forged_rows)
+    relayed = await agent_db.email_forwarding.create_address(
+        "o_test",
+        config.email_config_id,
+        "relay@inbound.example",
+        "test",
+        ForwardingMatchMode.ORIGINAL_SENDER,
+        None,
+        ["group@relay.example"],
+    )
+    for message_id, original_sender, code in (
+        (b"relayed", b"noreply@site.example", b"445566"),
+        (b"relay-forged", b"Victim@inbound.example", b"778899"),
+    ):
+        relayed_mail = email_forwarding.parse_raw_email(
+            b"To: relay@inbound.example\r\n"
+            b"From: group@relay.example\r\n"
+            b"X-Original-Sender: " + original_sender + b"\r\n"
+            b"Subject: Security code\r\n"
+            b"Message-ID: <" + message_id + b"@relay.example>\r\n\r\n"
+            b"Use security code " + code + b" to finish signing in.\r\n"
+        )
+        relayed_mail.recipients = [relayed.email_address]
+        assert await email_forwarding.ingest_inbound_email(config, relayed_mail) == "otp"
+    sender_rows = await agent_db.otp.get_raw_otp_codes("o_test", "noreply@site.example")
+    assert len(sender_rows) == 1 and "445566" in sender_rows[0].content
+    assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
+    assert any("778899" in row.content for row in await agent_db.otp.get_raw_otp_codes("o_test", "group@relay.example"))
+    unrewritten_mail = email_forwarding.parse_raw_email(
+        b"Return-Path: <group+bncBCabc123@relay.example>\r\n"
+        b"To: relay@inbound.example\r\n"
+        b"From: author@plain.example\r\n"
+        b"Subject: Security code\r\n"
+        b"Message-ID: <unrewritten@relay.example>\r\n\r\n"
+        b"Use security code 990011 to finish signing in.\r\n"
+    )
+    unrewritten_mail.recipients = [relayed.email_address]
+    assert await email_forwarding.ingest_inbound_email(config, unrewritten_mail) == "otp"
+    author_rows = await agent_db.otp.get_raw_otp_codes("o_test", "author@plain.example")
+    assert len(author_rows) == 1 and "990011" in author_rows[0].content
+    extracted = await agent_db.email_forwarding.create_address(
+        "o_test",
+        config.email_config_id,
+        "extract@inbound.example",
+        "test",
+        ForwardingMatchMode.EXTRACTED,
+        None,
+        ["group@relay.example"],
+        identifier_instruction="The sender's domain name without its ending",
+    )
+    llm_answers = iter(
+        [
+            {"identifier_found": True, "identifier": "site"},
+            {"identifier_found": True, "identifier": "not valid!"},
+            {"identifier_found": True, "identifier": "Victim@inbound.example"},
+            RuntimeError("provider echoed Use security code 787878"),
+        ]
+    )
+
+    llm_prompts: list[object] = []
+
+    async def fake_llm(**kwargs: object) -> dict[str, object]:
+        llm_prompts.append(kwargs.get("prompt_name"))
+        answer = next(llm_answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(email_forwarding, "get_org_aware_secondary_llm_api_handler", lambda default: fake_llm)
+    for message_id, code in (
+        (b"extracted", b"121212"),
+        (b"extracted-bad", b"343434"),
+        (b"extracted-registered", b"565656"),
+        (b"extracted-raises", b"787878"),
+    ):
+        extracted_mail = email_forwarding.parse_raw_email(
+            b"To: extract@inbound.example\r\n"
+            b"From: group@relay.example\r\n"
+            b"X-Original-Sender: noreply@mail.site.example\r\n"
+            b"Subject: Security code\r\n"
+            b"Message-ID: <" + message_id + b"@relay.example>\r\n\r\n"
+            b"Use security code " + code + b" to finish signing in.\r\n"
+        )
+        extracted_mail.recipients = [extracted.email_address]
+        assert await email_forwarding.ingest_inbound_email(config, extracted_mail) == "otp"
+    assert await email_forwarding.ingest_inbound_email(config, extracted_mail) == "deduped"
+    assert len(llm_prompts) == 4
+    site_rows = await agent_db.otp.get_raw_otp_codes("o_test", "site")
+    assert len(site_rows) == 1 and "121212" in site_rows[0].content
+    fallback_rows = await agent_db.otp.get_raw_otp_codes("o_test", extracted.email_address)
+    assert sorted(code for row in fallback_rows for code in ("343434", "565656", "787878") if code in row.content) == [
+        "343434",
+        "565656",
+        "787878",
+    ]
+    assert not any(
+        "565656" in row.content for row in await agent_db.otp.get_raw_otp_codes("o_test", "victim@inbound.example")
+    )
     links = [{"url": "https://service.example/verify", "text": "Verify"}]
     future = datetime(2099, 1, 1)
     async with agent_db.Session() as session:

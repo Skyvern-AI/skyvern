@@ -4,6 +4,8 @@ from enum import StrEnum
 
 # runnable_type of an unclaimed Copilot pre-started browser; uptime billing skips it until a test claims it.
 EMBER_PRESTART_RUNNABLE_TYPE = "copilot_build_test_prestart"
+# runnable_type of a user's running browser while an Ember chat's turn holds it; runnable_id is that chat's id.
+EMBER_RUNNING_BROWSER_RUNNABLE_TYPE = "copilot_running_browser"
 
 
 class BrowserSessionKind(StrEnum):

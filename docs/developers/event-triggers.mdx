@@ -160,11 +160,41 @@ Two more trigger sources accept events a sender signs its own way, so a system t
 
 Neither is in the **+ Trigger** menu. Ask Ember in the Studio chat for one; it answers with the receiver URL to register with the sender.
 
-The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then turn the trigger on from its chip under **Starts when**. Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
+The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then turn the trigger on from its chip under **Starts when**. Only an organization admin sees **Turn on** and **Turn off** there; everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
 
 The sender's own event ID makes a repeat idempotent: Stripe's `id` field, or the `webhook-id` header. Stripe re-sends an event with fields such as `pending_webhooks` changed, so a repeated Stripe event ID with a changed body answers `200` with the status `duplicate` rather than `409`. Each sender's timestamp must be within 300 seconds of Skyvern's clock.
 
 Mapping, the response codes below, the delivery log, replay and retention work the same as for a webhook trigger. A Stripe event arrives as the Stripe Event object, so map from `/data/object` and `/type`.
+
+## Start an agent when another agent finishes
+
+An **Another agent finishes** trigger starts an agent each time a run of another agent in the same organization ends. Nothing is signed and there is no URL to register, and the first agent needs no change. Ask Ember in the Studio chat for one, or create it with `POST /api/v1/triggers`:
+
+```json
+{
+  "workflow_permanent_id": "wpid_follower",
+  "source_kind": "agent_run_finished",
+  "settings": {"source_workflow_permanent_id": "wpid_first", "outcome": "failed"},
+  "mapping": {"source_run": "/run_id", "reason": "/failure_reason"}
+}
+```
+
+`outcome` is `succeeded` (the run completed), `failed` (failed, terminated or timed out) or `any` (those, or canceled). It defaults to `any`. To change the settings, delete the trigger and add it again.
+
+Each matching run starts one run of the follower, even when the first run's status is reported more than once. A run that is retried by its retry policy, or by a fallback credential, starts followers only when its last attempt ends. Test runs from the editor or from Ember never start them, nor do agents those test runs start. Followers start after the run has fully ended, including any step set to run on any outcome. The event holds:
+
+| Field | Value |
+|---|---|
+| `run_id` | The finished run's ID, for example `wr_123` |
+| `workflow_permanent_id`, `workflow_title` | The agent that finished |
+| `status`, `outcome` | The run's final status, and `succeeded`, `failed` or `canceled` |
+| `failure_reason` | Why it failed, or `null` |
+| `output`, `output_truncated` | The run's output, as the run's webhook carries it, read with the trigger owner's access. Over about 200 KB, `output` is `null` and `output_truncated` is `true`. The same happens, with `failure_reason` cleared too, when the trigger changed owner, or its owner lost access to the run's outputs, before the event started a run |
+| `app_url`, `started_at`, `finished_at`, `trigger_type` | Where to open the run, when it ran, and how it was started |
+| `chain_depth` | 1, or one more when the finished run was itself started by such a trigger |
+| `read_as` | The user id of the trigger owner whose access the event was read with |
+
+Map them like any event, for example `/run_id`, `/status`, `/failure_reason` or `/output`. A chain of followers stops after 10 runs, so two agents that start each other do not loop forever.
 
 ## Responses and retries
 

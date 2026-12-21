@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     )
     from skyvern.forge.sdk.ember.turn_halt import TurnHalt
     from skyvern.forge.sdk.schemas.credentials import Credential
-    from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice
+    from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice, EmberRunningBrowserSelection
     from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
     from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRunParameter
     from skyvern.schemas.proxy_location import ProxyLocationInput
@@ -470,6 +470,7 @@ class AgentContext:
     # capability, never this field.
     block_authoring_policy: BlockAuthoringPolicy = BlockAuthoringPolicy.TASK_V3_PURE
     agent_step_available: bool = False
+    desktop_machines_available: bool = False
     effective_workflow_proxy_location: ProxyLocationInput = None
     # The proxy the last dispatched run acted through, which is the attached session's whenever it
     # declares one. Kept apart from the declared location above, which the repair levers read.
@@ -674,6 +675,15 @@ class AgentContext:
     # reachable by this turn alone and are closed when it ends rather than left to bill out their
     # budgets. A run left to its owner takes its browser out of the ledger.
     minted_browser_sessions: dict[str, str | None] = field(default_factory=dict)
+    # A running browser this chat switched to. While set, nothing may replace, retire to a mint, or close it; the
+    # turn holds it under running_browser_lease_generation and releases that at turn end.
+    running_browser_pin: str | None = None
+    running_browser_lease_generation: str | None = None
+    # Why the pinned browser is not usable this turn; browser tools are refused with it instead of a new browser.
+    running_browser_unusable: str | None = None
+    # The switch this turn made, saved on its outcome so later turns keep it.
+    running_browser_record: EmberRunningBrowserSelection | None = None
+    studio_browser_session_id: str | None = None
     minted_browser_renewal_checks: dict[str, asyncio.TimerHandle] = field(default_factory=dict)
     # The next build test's blank browser, started while the model fixes a failed first-block test.
     build_test_prestart: BuildTestPrestart | None = None
@@ -714,10 +724,13 @@ class AgentContext:
     @property
     def authoring_capability(self) -> AuthoringCapability:
         return replace(
-            authoring_capability_from_policy(self.block_authoring_policy), agent_step=self.agent_step_available
+            authoring_capability_from_policy(self.block_authoring_policy),
+            agent_step=self.agent_step_available,
+            desktop_machines=self.desktop_machines_available,
         )
 
     @authoring_capability.setter
     def authoring_capability(self, capability: AuthoringCapability) -> None:
         self.block_authoring_policy = block_authoring_policy_from_capability(capability)
         self.agent_step_available = capability.agent_step
+        self.desktop_machines_available = capability.desktop_machines

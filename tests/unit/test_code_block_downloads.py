@@ -34,7 +34,7 @@ from skyvern.exceptions import (
     ScriptTerminationException,
 )
 from skyvern.forge import app as forge_app
-from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.agent_functions import AgentFunction, CodeBlockPageOpener
 from skyvern.forge.sdk.api.files import classify_download_visibility, observe_download_dir
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage import s3 as s3_module
@@ -920,7 +920,12 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
     page = SessionPage()
     if download_during == "secure-attempt":
 
-        async def secure_attempt_then_downgrade(**_: object) -> None:
+        async def secure_attempt_then_downgrade(
+            *, open_root_page: CodeBlockPageOpener | None = None, **_: object
+        ) -> None:
+            # A cold run's secure code reaches its page only through the opener, which starts the download log.
+            if open_root_page is not None:
+                await open_root_page(None)
             page.start_download("certificate (1).pdf")
             return None
 

@@ -35,6 +35,7 @@ import { URLBlockForm } from "./BlockConfigForm/URLBlockForm";
 import { UploadBlockForm } from "./BlockConfigForm/UploadBlockForm";
 import { ValidationBlockForm } from "./BlockConfigForm/ValidationBlockForm";
 import { TerminateBlockForm } from "./BlockConfigForm/TerminateBlockForm";
+import { ComputerUseBlockForm } from "./BlockConfigForm/ComputerUseBlockForm";
 import { AgentStepBlockForm } from "./BlockConfigForm/AgentStepBlockForm";
 import { WaitBlockForm } from "./BlockConfigForm/WaitBlockForm";
 import { WorkflowSettingsBlockForm } from "./BlockConfigForm/WorkflowSettingsBlockForm";
@@ -54,6 +55,7 @@ const BLOCK_FORMS: Record<WorkflowBlockNodeType, BlockFormComponent> = {
   login: LoginBlockForm,
   wait: WaitBlockForm,
   terminate: TerminateBlockForm,
+  computerUse: ComputerUseBlockForm,
   agentStep: AgentStepBlockForm,
   loop: LoopBlockForm,
   conditional: ConditionalBlockForm,

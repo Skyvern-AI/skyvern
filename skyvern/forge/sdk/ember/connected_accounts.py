@@ -6,7 +6,6 @@ from typing import Any, Literal, NotRequired
 
 from typing_extensions import TypedDict
 
-from skyvern.forge.sdk.ember.credential_resolution import grounded_references
 from skyvern.forge.sdk.integrations.connected_accounts import ConnectionProvider, OrgConnection
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE
 from skyvern.forge.sdk.services.request_principal import get_request_principal, human_user_id
@@ -46,34 +45,6 @@ def resolve_connection_reference(connections: Sequence[OrgConnection], reference
     if len({connection.id for connection in candidates}) != 1:
         return ConnectionResolution("ambiguous", None, candidates)
     return ConnectionResolution("resolved", candidates[0], candidates)
-
-
-def connection_labels(connections: Sequence[OrgConnection]) -> list[str]:
-    return [
-        label.casefold() for connection in connections for label in (connection.name, connection.email_address) if label
-    ]
-
-
-def reference_is_cited(message: str, reference: str, connections: Sequence[OrgConnection]) -> bool:
-    """The exact literal stands as its own token in the user's turn. A label that only occurs inside a longer
-    sibling label ("Marketing" within "Marketing Archive") is not cited on its own."""
-    if not message or not reference:
-        return False
-    return reference.casefold() in grounded_references(
-        message.casefold(), [reference.casefold(), *connection_labels(connections)]
-    )
-
-
-def connection_is_cited(message: str, connection: OrgConnection, connections: Sequence[OrgConnection]) -> bool:
-    """The user cited this connection's id, or a name that resolves to it alone among its provider's rows."""
-    peers = [peer for peer in connections if peer.provider == connection.provider]
-    for label in (connection.id, connection.name, connection.email_address):
-        if not label or not reference_is_cited(message, label, connections):
-            continue
-        resolved = resolve_connection_reference(peers, label).connection
-        if resolved is not None and resolved.id == connection.id:
-            return True
-    return False
 
 
 def listed_connection_ids(tool_activity: Sequence[dict[str, Any]]) -> set[str]:

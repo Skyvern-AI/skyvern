@@ -22,6 +22,8 @@ _SQLITE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("totp_codes", "fields_encrypted", "BOOLEAN"),
     ("organization_inbound_emails", "fields_encrypted", "BOOLEAN"),
     ("organization_inbound_emails", "links_ciphertext", "TEXT"),
+    ("organization_inbound_emails", "original_sender", "TEXT"),
+    ("organization_forwarding_addresses", "identifier_instruction", "TEXT"),
     ("workflows", "requested_by", "VARCHAR"),
     ("organization_auth_tokens", "expires_at", "DATETIME"),
     ("organization_auth_tokens", "last_used_at", "DATETIME"),

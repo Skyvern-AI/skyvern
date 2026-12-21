@@ -1,6 +1,9 @@
-"""Deterministic AST denylist over authored code blocks, enforced at authoring and at runtime pre-dispatch.
-Denies `page.request`, `page.context` and the dynamic attribute/namespace builtins that reach the live session's
-credentials; a guardrail on one code path, not a sandbox, and it does not cover exfiltration through `page.evaluate`."""
+"""Deterministic AST denylist over agent-written code blocks, enforced at authoring and at runtime pre-dispatch.
+Denies `page.request`, `page.context` and the dynamic attribute/namespace builtins that reach them, because
+agent-written code may be prompt-injected and those members act outside the page (HTTP sent from the worker process,
+a whole-session export that includes httpOnly cookies, browser state changed for later steps); a guardrail on one
+code path, not a sandbox, and no limit on what a person's own block may read, which `code_block_sensitive_code`
+warns its author about."""
 
 from __future__ import annotations
 
@@ -21,6 +24,16 @@ DENIED_PAGE_MEMBERS = tuple(_AUTHOR_ATTR_REASONS)
 _DYNAMIC_ATTRIBUTE_BUILTINS = frozenset({"getattr", "setattr", "delattr", "vars", "globals", "locals"})
 _AUTHOR_DYNAMIC_ATTRIBUTE_REASON = "AUTHOR_DYNAMIC_ATTRIBUTE"
 _RUNTIME_DYNAMIC_ATTRIBUTE_REASON = "RUNTIME_DYNAMIC_ATTRIBUTE"
+_PAGE_REQUEST_DENIAL = (
+    "it sends HTTP from the worker process instead of from the page, "
+    "so the request starts inside the deployment's network and does not go out through the browser"
+)
+_PAGE_CONTEXT_DENIAL = (
+    "it exposes `context.request`, which sends HTTP from the worker process instead of from the page, "
+    "an export of the whole session (`storage_state`), "
+    "and calls that change browser state for the steps that run after this block"
+)
+_DYNAMIC_ATTRIBUTE_DENIAL = "it can reach page.request or page.context by a name built at run time"
 
 
 @dataclass(frozen=True)
@@ -265,6 +278,17 @@ def _surface_for_reason(reason_code: str) -> str:
     return "python_ast"
 
 
+def denial_reason(reason_code: str) -> str | None:
+    """Why the denylist refuses the member behind `reason_code`; None for a refusal that names no member."""
+    if reason_code.endswith("PAGE_REQUEST"):
+        return _PAGE_REQUEST_DENIAL
+    if reason_code.endswith("PAGE_CONTEXT"):
+        return _PAGE_CONTEXT_DENIAL
+    if reason_code.endswith("DYNAMIC_ATTRIBUTE"):
+        return _DYNAMIC_ATTRIBUTE_DENIAL
+    return None
+
+
 def _message_for_reason(*, label: str, reason_code: str, surface: str) -> str:
     if reason_code == _PARAMETER_CODE_REASON:
         return (
@@ -273,6 +297,8 @@ def _message_for_reason(*, label: str, reason_code: str, surface: str) -> str:
         )
     if reason_code == "AUTHOR_SYNTAX_ERROR":
         return f"Code block `{label}` failed the code security check: the code does not parse as Python."
+    reason = denial_reason(reason_code)
+    because = f", because {reason}" if reason else ""
     if reason_code.startswith("AUTHOR_"):
-        return f"Code block `{label}` failed the code security check: {surface} is not allowed."
-    return f"Code block `{label}` was blocked before browser dispatch: {surface} is not allowed at runtime."
+        return f"Code block `{label}` failed the code security check: {surface} is not allowed{because}."
+    return f"Code block `{label}` was blocked before browser dispatch: {surface} is not allowed at runtime{because}."

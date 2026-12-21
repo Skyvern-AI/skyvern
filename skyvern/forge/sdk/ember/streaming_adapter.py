@@ -45,6 +45,7 @@ from skyvern.forge.sdk.ember.code_write_diff import CODE_WRITE_TOOL_NAMES, CodeW
 from skyvern.forge.sdk.ember.context import (
     FRESH_BROWSER_TOOL_NAME,
     REPLY_TOOL_NAME,
+    USE_BROWSER_SESSION_TOOL_NAME,
     USER_FACING_REASON_PARAM,
     EmberContext,
     EmberTestInput,
@@ -93,6 +94,7 @@ from skyvern.forge.sdk.schemas.ember import (
     EmberWorkflowDraftUpdate,
     client_visible_proposed_workflow,
 )
+from skyvern.forge.sdk.schemas.ember_turn_outcome import EmberRunningBrowserSelection
 
 if TYPE_CHECKING:
     from agents.result import RunResultStreaming
@@ -625,6 +627,7 @@ async def stream_to_sse(
                                 workflow_run_id=workflow_run_id,
                                 test_inputs=test_inputs,
                                 debug_session_id=_tool_result_debug_session_id(tool_name, parsed),
+                                running_browser=_tool_result_running_browser(tool_name, parsed),
                                 executed_source_reference=_tool_result_executed_source_reference(tool_name, parsed),
                                 timestamp=tool_result_ts,
                             )
@@ -704,6 +707,19 @@ def _tool_result_workflow_run_id(tool_name: str, parsed: dict[str, Any]) -> str 
     data = parsed.get("data")
     run_id = data.get("workflow_run_id") if isinstance(data, dict) else None
     return run_id if isinstance(run_id, str) else None
+
+
+def _tool_result_running_browser(tool_name: str, parsed: dict[str, Any]) -> EmberRunningBrowserSelection | None:
+    if tool_name != USE_BROWSER_SESSION_TOOL_NAME or parsed.get("ok") is not True:
+        return None
+    if parsed.get("is_studio_browser"):
+        return EmberRunningBrowserSelection(state="cleared")
+    session_id = parsed.get("browser_session_id")
+    return (
+        EmberRunningBrowserSelection(state="selected", browser_session_id=session_id)
+        if isinstance(session_id, str)
+        else None
+    )
 
 
 def _tool_result_debug_session_id(tool_name: str, parsed: dict[str, Any]) -> str | None:
@@ -932,6 +948,7 @@ async def _send_pending_tool_result(
             workflow_run_id=workflow_run_id,
             test_inputs=test_inputs,
             debug_session_id=_tool_result_debug_session_id(pending.tool_name, parsed),
+            running_browser=_tool_result_running_browser(pending.tool_name, parsed),
             executed_source_reference=_tool_result_executed_source_reference(pending.tool_name, parsed),
             timestamp=flush_ts,
         )

@@ -262,6 +262,8 @@ function promptForType(block: WorkflowBlock): BlockCardPrompt | null {
     }
     case "terminate":
       return { ...none, fields: fieldsOf(["Reason", block.reason]) };
+    case "computer_use":
+      return { ...none, fields: fieldsOf(["Prompt", block.navigation_goal]) };
     case "powerbi_query":
       return { ...none, fields: fieldsOf(["Query", block.query]) };
     case "data_export":

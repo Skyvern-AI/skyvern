@@ -3,7 +3,8 @@ import { useState } from "react";
 import { DisabledReasonMenuItem } from "@/components/DisabledReasonMenuItem";
 import { FolderIcon } from "@/components/icons/FolderIcon";
 import { GarbageIcon } from "@/components/icons/GarbageIcon";
-import { SelectionBar } from "@/components/SelectionBar";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import { PhoneBulkPicker, SelectionBar } from "@/components/SelectionBar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -31,6 +32,7 @@ import {
   ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
+  DotsHorizontalIcon,
   TokensIcon,
 } from "@radix-ui/react-icons";
 import { useQueryClient } from "@tanstack/react-query";
@@ -52,6 +54,7 @@ type Props = {
   selectedWorkflows: WorkflowApiResponse[];
   isOperating: boolean;
   onOperatingChange: (operating: boolean) => void;
+  onSelectAll?: () => void;
   onClearSelection: () => void;
   onDeleteRequest: () => void;
   onMoveToFolder: (folderId: string | null) => Promise<void>;
@@ -112,6 +115,7 @@ function BulkActionBar({
   selectedWorkflows,
   isOperating,
   onOperatingChange,
+  onSelectAll,
   onClearSelection,
   onDeleteRequest,
   onMoveToFolder,
@@ -120,6 +124,7 @@ function BulkActionBar({
   labelSuggestions,
   valueSuggestionsByKey,
 }: Props) {
+  const isPhone = useIsBelowMd();
   const credentialGetter = useCredentialGetter();
   const legacyEnginesDisabled =
     useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
@@ -323,12 +328,55 @@ function BulkActionBar({
 
   const agentNoun = count === 1 ? "agent" : "agents";
 
+  const tagPicker = (
+    <TagPickerCommand
+      tagKeys={tagKeys}
+      labelSuggestions={labelSuggestions}
+      valueSuggestionsByKey={valueSuggestionsByKey}
+      error={tagError}
+      onErrorChange={setTagError}
+      disabled={isOperating}
+      onApply={(tag) => void handleBulkTagApply(tag)}
+    />
+  );
+  const folderPicker = (
+    <FolderPickerCommand
+      currentFolderId={null}
+      showRemove={selectedWorkflows.some(
+        (workflow) => workflow.folder_id !== null,
+      )}
+      disabled={isOperating}
+      onSelect={(folderId) => void onMoveToFolder(folderId)}
+    />
+  );
   return (
     <SelectionBar
       count={count}
       isOperating={isOperating}
+      onSelectAll={onSelectAll}
       onClear={onClearSelection}
     >
+      {isPhone && (
+        <>
+          {taggingEnabled && (
+            <PhoneBulkPicker
+              label={`Tag ${count} ${agentNoun}`}
+              icon={<TokensIcon className="size-[18px]" />}
+              disabled={isOperating}
+              onClose={() => setTagError(null)}
+            >
+              {tagPicker}
+            </PhoneBulkPicker>
+          )}
+          <PhoneBulkPicker
+            label="Move to folder"
+            icon={<FolderIcon className="size-[18px]" />}
+            disabled={isOperating}
+          >
+            {folderPicker}
+          </PhoneBulkPicker>
+        </>
+      )}
       <DropdownMenu
         onOpenChange={(open) => {
           if (!open) {
@@ -337,58 +385,58 @@ function BulkActionBar({
         }}
       >
         <DropdownMenuTrigger asChild>
-          <Button size="sm" variant="ghost" disabled={isOperating}>
-            Actions
-            <ChevronDownIcon className="ml-1.5 h-4 w-4" />
-          </Button>
+          {isPhone ? (
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="More actions"
+              disabled={isOperating}
+            >
+              <DotsHorizontalIcon className="size-5" />
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" disabled={isOperating}>
+              Actions
+              <ChevronDownIcon className="ml-1.5 h-4 w-4" />
+            </Button>
+          )}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="top" className="w-56">
-          {taggingEnabled && (
-            <DropdownMenuSub
-              onOpenChange={(open) => {
-                if (!open) {
-                  setTagError(null);
-                }
-              }}
-            >
-              <DropdownMenuSubTrigger>
-                <TokensIcon className="mr-2 h-4 w-4" />
-                Tag {count} {agentNoun}
-              </DropdownMenuSubTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuSubContent className="w-72 p-0">
-                  <TagPickerCommand
-                    tagKeys={tagKeys}
-                    labelSuggestions={labelSuggestions}
-                    valueSuggestionsByKey={valueSuggestionsByKey}
-                    error={tagError}
-                    onErrorChange={setTagError}
-                    disabled={isOperating}
-                    onApply={(tag) => void handleBulkTagApply(tag)}
-                  />
-                </DropdownMenuSubContent>
-              </DropdownMenuPortal>
-            </DropdownMenuSub>
+          {!isPhone && (
+            <>
+              {taggingEnabled && (
+                <DropdownMenuSub
+                  onOpenChange={(open) => {
+                    if (!open) {
+                      setTagError(null);
+                    }
+                  }}
+                >
+                  <DropdownMenuSubTrigger>
+                    <TokensIcon className="mr-2 h-4 w-4" />
+                    Tag {count} {agentNoun}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuPortal>
+                    <DropdownMenuSubContent className="w-72 p-0">
+                      {tagPicker}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuPortal>
+                </DropdownMenuSub>
+              )}
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <FolderIcon className="mr-2 h-4 w-4" />
+                  Move {count} to folder
+                </DropdownMenuSubTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuSubContent className="w-72 p-0">
+                    {folderPicker}
+                  </DropdownMenuSubContent>
+                </DropdownMenuPortal>
+              </DropdownMenuSub>
+              <DropdownMenuSeparator />
+            </>
           )}
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <FolderIcon className="mr-2 h-4 w-4" />
-              Move {count} to folder
-            </DropdownMenuSubTrigger>
-            <DropdownMenuPortal>
-              <DropdownMenuSubContent className="w-72 p-0">
-                <FolderPickerCommand
-                  currentFolderId={null}
-                  showRemove={selectedWorkflows.some(
-                    (workflow) => workflow.folder_id !== null,
-                  )}
-                  disabled={isOperating}
-                  onSelect={(folderId) => void onMoveToFolder(folderId)}
-                />
-              </DropdownMenuSubContent>
-            </DropdownMenuPortal>
-          </DropdownMenuSub>
-          <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => void handleBulkClone()}>
             <CopyIcon className="mr-2 h-4 w-4" />
             Duplicate ({count})

@@ -164,7 +164,18 @@ export type RunTargetPickerProps = Readonly<{
   onChange: (machineId: string | null) => void;
   disabled: boolean;
   workflowPermanentId: string | undefined;
+  // The workflow has a computer_use block, so Skyvern cloud can't run it.
+  requiresMachine: boolean;
+  // true while the workflow's default machine may still be restored, so a run doesn't start on Skyvern cloud by mistake.
+  onSettlingChange: (settling: boolean) => void;
 }>;
+export type DebugBrowserTargetProps = Readonly<{
+  // null: a Skyvern cloud browser.
+  machineId: string | null;
+  onPick: (machineId: string | null) => void;
+  disabled: boolean;
+}>;
+export type MachineBrowserPanelProps = Readonly<{ machineId: string }>;
 export type StartRunOnMachine = (
   args: Readonly<{
     machineId: string;
@@ -215,9 +226,14 @@ export type PageSlots = {
       workflowPermanentId: string;
       title?: string;
       surface: "list" | "editor";
+      placement?: "header";
       reliability?: WorkflowReliability;
     }>
-  >;
+  > & {
+    // A hook: true while the trigger's panel shows the agent's reliability, so the Agent page leaves out its
+    // own Reliability block. Without it the block always shows.
+    useShowsReliability?: (workflowPermanentId?: string) => boolean;
+  };
   workflowCuratorSettings?: React.ComponentType<
     Readonly<{ workflowPermanentId: string; readOnly: boolean }>
   >;
@@ -226,6 +242,12 @@ export type PageSlots = {
   workflowStart?: React.ComponentType<
     Readonly<{ workflowPermanentId: string }>
   >;
+  // Agent settings' "When it ends" group: the agents that start when this one ends.
+  workflowFollowers?: React.ComponentType<
+    Readonly<{ workflowPermanentId: string }>
+  >;
+  // A hook: how many agents start when this one ends, for the group's summary.
+  useWorkflowFollowerCount?: (workflowPermanentId: string) => number;
   // The Doc's "Starts when" section: an agent's triggers and schedules.
   workflowDocStartsWhen?: React.ComponentType<WorkflowDocStartsWhenProps>;
   workflowInputFields?: React.ComponentType<
@@ -254,14 +276,33 @@ export type PageSlots = {
     children: React.ReactNode;
   }>;
   permissions?: PermissionsState;
+  // Cards that the Recipes page shows after its own.
+  recipeCards?: ReadonlyArray<
+    Readonly<{ title: string; description: string; to: string }>
+  >;
   // Where a run from the run form executes; both are set together.
   runTargetPicker?: React.ComponentType<RunTargetPickerProps>;
   startRunOnMachine?: StartRunOnMachine;
+  // Where the editor's browser runs, as items in the Browser pane's ⋯ menu.
+  debugBrowserTarget?: React.ComponentType<DebugBrowserTargetProps>;
+  // Shown in the Browser pane in place of a stream when the editor's browser runs on a machine.
+  machineBrowserPanel?: React.ComponentType<MachineBrowserPanelProps>;
+  // The machine an editor computer_use block run or an Ember test run goes to: This Mac, else the workflow's
+  // Run on machine, else null. `wanted` false skips its requests (a hook must still be called).
+  useAuthoringMachine?: (
+    workflowPermanentId: string | undefined,
+    wanted?: boolean,
+  ) => AuthoringMachine | null;
 };
 
 const PageSlotsContext = createContext<PageSlots>({});
 
 export const PageSlotsProvider = PageSlotsContext.Provider;
+
+// thisMac: the machine is the Mac the desktop app runs on.
+export type AuthoringMachine = { id: string; name: string; thisMac?: boolean };
+
+export const noAuthoringMachine = (): AuthoringMachine | null => null;
 
 export function usePageSlots(): PageSlots {
   return useContext(PageSlotsContext);

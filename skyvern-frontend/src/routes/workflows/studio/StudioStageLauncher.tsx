@@ -11,7 +11,7 @@ import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
 import { ControlTooltip } from "./ControlTooltip";
 import { PastRunsList } from "./PastRunsList";
-import { STUDIO_PANE_META, railLabel } from "./paneMeta";
+import { paneMeta, railLabel } from "./paneMeta";
 import { WORKFLOW_AUTHORING_PANES, type StudioPaneId } from "./panes";
 import { useStudioPaneIds, useStudioPanes } from "./useStudioPanes";
 import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
@@ -27,6 +27,7 @@ export function StudioStageLauncher() {
   const paneIds = useStudioPaneIds();
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
   const clearBrowserActivity = useStudioBrowserStore((s) => s.clearActivity);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
   const [runsSelectorOpen, setRunsSelectorOpen] = useState(false);
 
   const open = (id: StudioPaneId) => {
@@ -49,8 +50,8 @@ export function StudioStageLauncher() {
         </p>
         <div className="flex flex-wrap items-center justify-center gap-2">
           {paneIds.map((id) => {
-            const { icon: Icon } = STUDIO_PANE_META[id];
-            const label = railLabel(id);
+            const { icon: Icon } = paneMeta(id, computer);
+            const label = railLabel(id, undefined, computer);
             const blockedByDeletion =
               workflowDeleted && WORKFLOW_AUTHORING_PANES.includes(id);
             const tile = (

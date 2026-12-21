@@ -39,6 +39,10 @@ def _templated(value: Any) -> bool:
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _string_array(schema: dict[str, Any] | None) -> bool:
+    return schema is not None and schema.get("type") == "array" and (schema.get("items") or {}).get("type") == "string"
+
+
 def _accepts_text(schema: dict[str, Any]) -> bool:
     return schema.get("type") == "string" or any(_accepts_text(option) for option in schema.get("anyOf", []))
 
@@ -193,7 +197,7 @@ class IntegrationActionBlock(Block):
                     name: render(value)
                     if _templated(value)
                     else [render(item) for item in value]
-                    if action.runs_via == "runner:google_drive_download" and name == "items" and isinstance(value, list)
+                    if _string_array(action.inputs["properties"].get(name)) and isinstance(value, list)
                     # An object input such as {"Vendor": "{{ invoice.vendor }}"} renders its top-level values;
                     # nested ones go as written.
                     else {key: render(item) for key, item in value.items()}
@@ -211,6 +215,12 @@ class IntegrationActionBlock(Block):
                     workflow_run_id,
                     workflow_run_block_id,
                     organization_id,
+                )
+        for name in action.inputs.get("required", []):
+            value = inputs.get(name)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                return await self._failure(
+                    f"{entry.name}: {name!r} is required.", workflow_run_block_id, organization_id
                 )
         try:
             run_context = ActionRunContext(

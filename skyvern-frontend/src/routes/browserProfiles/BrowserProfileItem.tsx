@@ -1,5 +1,20 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneCardMeta,
+} from "@/components/phone/PhoneList";
+import { KeyIcon } from "@/components/icons/KeyIcon";
+import { RowActionsKebab } from "@/components/RowActions";
+import { copyRowAction } from "@/routes/browserSessions/copyRowAction";
 import { useState } from "react";
-import { Pencil1Icon } from "@radix-ui/react-icons";
+import {
+  Pencil1Icon,
+  UpdateIcon,
+  TrashIcon,
+  PersonIcon,
+  LightningBoltIcon,
+} from "@radix-ui/react-icons";
 import { useNavigate } from "react-router-dom";
 
 import { BrowserProfileApiResponse } from "@/api/types";
@@ -40,6 +55,8 @@ function BrowserProfileItem({
   hasSelection = false,
   onSelect,
 }: Props) {
+  const isPhone = useIsBelowMd();
+  const [dialog, setDialog] = useState<"refresh" | "delete" | null>(null);
   const navigate = useNavigate();
   const [renameOpen, setRenameOpen] = useState(false);
   const role = getBrowserProfileRole(profile);
@@ -48,6 +65,101 @@ function BrowserProfileItem({
       ? `${BROWSER_PROFILE_ROLE_TOOLTIP.credential} Linked to ${profile.linked_credential_name}.`
       : BROWSER_PROFILE_ROLE_TOOLTIP[role];
 
+  if (isPhone) {
+    const Icon = {
+      plain: PersonIcon,
+      credential: KeyIcon,
+      workflow_memory: LightningBoltIcon,
+    }[role];
+    const browser = profile.source_browser_type;
+    const selection =
+      onSelect && index >= 0
+        ? {
+            active: hasSelection,
+            selected,
+            onToggle: () => onSelect(index, false),
+            label: `Select ${profile.name}`,
+          }
+        : undefined;
+    return (
+      <>
+        <PhoneCard
+          to={`/browser-profiles/${profile.browser_profile_id}`}
+          leading={
+            <PhoneCardIcon>
+              <Icon className="size-[18px]" />
+            </PhoneCardIcon>
+          }
+          title={profile.name}
+          selection={selection}
+          trailing={
+            <RowActionsKebab
+              ariaLabel={`Actions for ${profile.name}`}
+              items={[
+                {
+                  kind: "item",
+                  label: "Refresh profile",
+                  icon: <UpdateIcon className="mr-2 size-4" />,
+                  disabled: Boolean(profile.deleted_at),
+                  onSelect: () => setDialog("refresh"),
+                },
+                {
+                  kind: "item",
+                  label: "Rename",
+                  icon: <Pencil1Icon className="mr-2 size-4" />,
+                  onSelect: () => setRenameOpen(true),
+                },
+                copyRowAction("Copy profile ID", profile.browser_profile_id),
+                {
+                  kind: "item",
+                  label: "Delete",
+                  destructive: true,
+                  icon: <TrashIcon className="mr-2 size-4" />,
+                  onSelect: () => setDialog("delete"),
+                },
+              ]}
+            />
+          }
+        >
+          {profile.description && (
+            <span className="line-clamp-2 [overflow-wrap:anywhere]">
+              {profile.description}
+            </span>
+          )}
+          <PhoneCardMeta>
+            <span className="font-medium capitalize text-foreground/80">
+              {BROWSER_PROFILE_ROLE_BADGE[role]}
+            </span>
+            {browser && (
+              <span className="max-w-full truncate capitalize">
+                {browser === "msedge" ? "Edge" : browser}
+              </span>
+            )}
+            <span>{compactLocalDateTime(profile.created_at)}</span>
+          </PhoneCardMeta>
+        </PhoneCard>
+        <RenameBrowserProfileDialog
+          profile={profile}
+          open={renameOpen}
+          onOpenChange={setRenameOpen}
+        />
+        <RefreshBrowserProfileButton
+          profile={profile}
+          dialog={{
+            open: dialog === "refresh",
+            onOpenChange: (open) => setDialog(open ? "refresh" : null),
+          }}
+        />
+        <DeleteBrowserProfileButton
+          profile={profile}
+          dialog={{
+            open: dialog === "delete",
+            onOpenChange: (open) => setDialog(open ? "delete" : null),
+          }}
+        />
+      </>
+    );
+  }
   const handleRowClick = (event: React.MouseEvent<HTMLTableRowElement>) => {
     if (event.ctrlKey || event.metaKey) {
       window.open(

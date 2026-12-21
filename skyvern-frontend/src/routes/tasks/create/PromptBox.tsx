@@ -860,7 +860,7 @@ function PromptBoxImpl(
 
   if (!minimal) {
     return (
-      <div className="relative isolate flex flex-col items-center pb-4 pt-12 md:pt-24">
+      <div className="relative isolate flex flex-col items-center pb-4 pt-2 md:pt-24">
         {/* The artwork is translucent white: it reads as shading on the dark background and is inverted for light. */}
         <div
           aria-hidden="true"

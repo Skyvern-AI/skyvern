@@ -21,6 +21,7 @@ EMBER_UPDATE_ACTION = "workflow_copilot.update"
 EMBER_SUGGEST_ACTION = "workflow_copilot.suggest"
 
 ROUTE_ACTIONS: Mapping[str, str] = {
+    "skyvern.forge.api_app.get_openapi_document": "api_schema.read",
     "skyvern.forge.sdk.routes.agent_protocol.apply_run_tags": "workflow_run.update",
     "skyvern.forge.sdk.routes.agent_protocol.apply_workflow_tags": "workflow.update",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_run_tags": "workflow_run.read",
@@ -241,10 +242,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.runtime_config.get_runtime_config": "runtime_config.read",
     "skyvern.forge.sdk.routes.scripts.clear_workflow_cache": "script.delete",
     "skyvern.forge.sdk.routes.scripts.compare_script_versions": "script.read",
-    "skyvern.forge.sdk.routes.scripts.create_script": "script.create",
     "skyvern.forge.sdk.routes.scripts.delete_workflow_cache_key_value": "script.delete",
-    "skyvern.forge.sdk.routes.scripts.deploy_cached_script": "script.update",
-    "skyvern.forge.sdk.routes.scripts.deploy_script": "script.update",
     "skyvern.forge.sdk.routes.scripts.get_fallback_episode": "script.read",
     "skyvern.forge.sdk.routes.scripts.get_fallback_episodes": "script.list",
     "skyvern.forge.sdk.routes.scripts.get_script": "script.read",
@@ -258,7 +256,6 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.scripts.list_workflow_scripts": "script.list",
     "skyvern.forge.sdk.routes.scripts.pin_workflow_script": "script.update",
     "skyvern.forge.sdk.routes.scripts.review_script_with_instructions": "script.review",
-    "skyvern.forge.sdk.routes.scripts.run_script": "script.run",
     "skyvern.forge.sdk.routes.scripts.unpin_workflow_script": "script.update",
     "skyvern.forge.sdk.routes.sdk.run_sdk_action": "sdk.run",
     "skyvern.forge.sdk.routes.self_heal.get_run_heal_episodes": "workflow_run.list",

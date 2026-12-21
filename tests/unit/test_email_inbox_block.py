@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from skyvern.forge import app
@@ -16,7 +17,12 @@ from skyvern.forge.sdk.workflow.models.block import Block
 from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
-from skyvern.schemas.emails import TRIGGER_EMAIL_NATIVE_ONLY_REASON, EmailAttachment, EmailMessage
+from skyvern.schemas.emails import (
+    GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
+    EmailAttachment,
+    EmailMessage,
+)
 from skyvern.schemas.workflows import BlockResult, BlockStatus, EmailInboxBlockYAML, WorkflowDefinitionYAML
 from skyvern.services import email
 
@@ -231,23 +237,130 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
 
 
 @pytest.mark.asyncio
-async def test_execute_reads_outlook_messages(monkeypatch: pytest.MonkeyPatch) -> None:
-    list_messages = AsyncMock(return_value=_messages())
-    monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", AsyncMock(return_value="AT"), raising=False)
-    monkeypatch.setattr(email, "list_folder_messages", list_messages)
+@pytest.mark.parametrize(
+    ("action", "target", "body", "failure"),
+    [
+        (None, None, None, None),
+        ("label", "Processed", {"categories": ["Finance", "Processed"]}, None),
+        ("move", "Receipts", {"destinationId": "receipts-id"}, None),
+        ("move", "Gelöschte Elemente", None, "forbidden_folder"),
+        ("move", "Old", None, "forbidden_folder"),
+        ("move", "Deleted Items/Old", None, "forbidden_path"),
+        ("move", "Missing", None, "missing_folder"),
+        ("archive", None, {"destinationId": "archive"}, None),
+        ("mark_read", None, {"isRead": True}, None),
+        ("archive", None, None, "timeout"),
+        ("archive", None, None, "first_502"),
+        ("archive", None, None, "first_403"),
+        ("archive", None, None, "second_403"),
+        ("archive", None, None, "missing_id"),
+    ],
+)
+async def test_outlook_inbox_changes_only_matched_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str | None,
+    target: str | None,
+    body: dict[str, object] | None,
+    failure: str | None,
+) -> None:
+    """Organizing an Outlook inbox could overwrite existing categories or change unrelated messages."""
+    if failure == "forbidden_path":
+        with pytest.raises(ValueError, match="cannot be move targets"):
+            EmailInboxBlockYAML(label="move", email_client="outlook", organize_action="move", organize_label=target)
+        return
 
-    result = await _execute_block_for_test(_make_block(email_client="outlook", folder="inbox"))
+    writes: list[tuple[str, str, dict[str, object]]] = []
 
-    assert result.success is True
-    assert result.output_parameter_value is not None
-    assert result.output_parameter_value["email_client"] == "outlook"
-    assert result.output_parameter_value["folder"] == "inbox"
-    assert result.output_parameter_value["candidate_count"] == 2
-    assert result.output_parameter_value["matched_count"] == 2
-    assert [email["id"] for email in result.output_parameter_value["emails"]] == ["msg_1", "msg_2"]
-    list_messages.assert_awaited_once()
-    assert list_messages.await_args.kwargs["email_client"] == "outlook"
-    assert list_messages.await_args.kwargs["folder"] == "inbox"
+    async def graph(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer AT"
+        if request.method == "GET":
+            if request.url.path == "/v1.0/me/mailFolders":
+                if failure == "missing_folder" or (target == "Old" and "$filter" in request.url.params):
+                    return httpx.Response(200, json={"value": []})
+                if target == "Old":
+                    return httpx.Response(200, json={"value": [{"id": "deleted-id", "displayName": "Deleted Items"}]})
+                assert request.url.params["$filter"] == f"displayName eq '{target}'"
+                folder_id = "deleted-id" if target == "Gelöschte Elemente" else "receipts-id"
+                return httpx.Response(200, json={"value": [{"id": folder_id}]})
+            if request.url.path == "/v1.0/me/mailFolders/deleteditems":
+                return httpx.Response(200, json={"id": "deleted-id"})
+            if request.url.path == "/v1.0/me/mailFolders/deleted-id/childFolders":
+                return httpx.Response(200, json={"value": [{"id": "work-id", "displayName": "Work"}]})
+            if request.url.path == "/v1.0/me/mailFolders/work-id/childFolders":
+                return httpx.Response(200, json={"value": [{"id": "old-id", "displayName": "Old"}]})
+            if request.url.path == "/v1.0/me/mailFolders/old-id":
+                return httpx.Response(200, json={"id": "old-id", "parentFolderId": "work-id"})
+            if request.url.path == "/v1.0/me/mailFolders/work-id":
+                return httpx.Response(200, json={"id": "work-id", "parentFolderId": "deleted-id"})
+            if request.url.path == "/v1.0/me/mailFolders/msgfolderroot":
+                return httpx.Response(200, json={"id": "root-id"})
+            if request.url.path == "/v1.0/me/mailFolders/receipts-id":
+                return httpx.Response(200, json={"id": "receipts-id", "parentFolderId": "root-id"})
+            if request.url.path.rsplit("/", 1)[-1] in {"junkemail", "drafts", "sentitems", "outbox"}:
+                return httpx.Response(404)
+            assert request.url.path == "/v1.0/me/mailFolders/inbox/messages"
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {"id": "msg_1", "subject": "Invoice", "categories": ["Finance"]},
+                        {"id": "msg_2", "subject": "Invoice", "categories": ["Finance", "Processed"]},
+                        {"id": "msg_3", "subject": "Other"},
+                    ]
+                },
+            )
+        writes.append((request.method, request.url.path, json.loads(request.content)))
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Lost move response", request=request)
+        if failure == "first_502":
+            return httpx.Response(502)
+        if failure == "first_403" or (failure == "second_403" and len(writes) == 2):
+            return httpx.Response(403)
+        if request.method == "POST":
+            moved_id = "moved_" + request.url.path.split("/")[-2]
+            return httpx.Response(201, json={} if failure == "missing_id" else {"id": moved_id})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", httpx.MockTransport(graph).handle_async_request
+    )
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", AsyncMock(return_value="AT"))
+    result = await _execute_block_for_test(
+        _make_block(email_client="outlook", subject="Invoice", organize_action=action, organize_label=target)
+    )
+    output = result.output_parameter_value
+    assert isinstance(output, dict)
+    if failure in {"forbidden_folder", "missing_folder", "first_403"}:
+        assert not result.success and result.can_continue_after_failure
+        assert output["code"] == "organize_failed"
+        if failure == "forbidden_folder":
+            assert "cannot be move targets" in output["error"]
+        assert output["organized_count"] == 0
+        assert len(writes) == (1 if failure == "first_403" else 0)
+        return
+    if failure:
+        assert not result.success and not result.can_continue_after_failure
+        assert output["code"] == GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
+        assert result.error_codes == [GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE]
+        assert output["organized_count"] == (0 if failure in {"timeout", "first_502"} else 1)
+        assert len(writes) == (2 if failure == "second_403" else 1)
+        return
+    assert result.success
+    assert output["email_client"] == "outlook"
+    assert output["folder"] == "inbox"
+    assert output["candidate_count"] == output["matched_count"] == 2
+    move = action in ("move", "archive")
+    expected_ids = ["moved_msg_1", "moved_msg_2"] if move else ["msg_1", "msg_2"]
+    assert [message["id"] for message in output["emails"]] == expected_ids
+    if action is None:
+        assert not writes and "organized_count" not in output
+        return
+    assert output["organize_action"] == action
+    assert output["organized_count"] == 2
+    assert writes == [
+        ("POST" if move else "PATCH", f"/v1.0/me/messages/{message_id}" + ("/move" if move else ""), body)
+        for message_id in ("msg_1", "msg_2")
+    ]
 
 
 @pytest.mark.asyncio

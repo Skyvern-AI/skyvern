@@ -217,6 +217,7 @@ export type WorkflowBlock =
   | DataExportBlock
   | ActionBlock
   | NavigationBlock
+  | ComputerUseBlock
   | ExtractionBlock
   | LoginBlock
   | WaitBlock
@@ -255,6 +256,7 @@ export const WorkflowBlockTypes = {
   DataExport: "data_export",
   Action: "action",
   Navigation: "navigation",
+  ComputerUse: "computer_use",
   Extraction: "extraction",
   Login: "login",
   Wait: "wait",
@@ -277,9 +279,9 @@ export const WorkflowBlockTypes = {
   IntegrationAction: "integration_action",
 } as const;
 
-// all of them
+// A computer_use block runs on a desktop machine, not in the debugger's browser session (see NodeHeader).
 export const debuggableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set(
-  Object.values(WorkflowBlockTypes),
+  Object.values(WorkflowBlockTypes).filter((type) => type !== "computer_use"),
 );
 
 const taskVariantWorkflowBlockTypes: Set<WorkflowBlockType> = new Set([
@@ -618,6 +620,17 @@ export type NavigationBlock = WorkflowBlockBase & {
   include_action_history_in_verification: boolean;
 };
 
+export type ComputerUseBlock = WorkflowBlockBase & {
+  block_type: "computer_use";
+  navigation_goal: string;
+  engine: RunEngine;
+  max_retries?: number;
+  max_steps_per_run?: number | null;
+  parameters: Array<WorkflowParameter>;
+  complete_criterion: string | null;
+  terminate_criterion: string | null;
+};
+
 export type ExtractionBlock = WorkflowBlockBase & {
   block_type: "extraction";
   data_extraction_goal: string | null;
@@ -682,6 +695,7 @@ export type AgentStepBlock = WorkflowBlockBase & {
   data_schema: Record<string, unknown>;
   max_turns: number;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
   approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
   allow_open_destinations_after_private_read?: boolean;
   parameters: Array<WorkflowParameter>;
@@ -822,6 +836,8 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   received_after?: string | null;
   max_wait_seconds?: number | null;
   skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
+  checked_label?: string | null;
   parameters: Array<WorkflowParameter>;
 };
 

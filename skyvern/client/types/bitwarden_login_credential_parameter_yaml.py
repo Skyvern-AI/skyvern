@@ -15,6 +15,7 @@ class BitwardenLoginCredentialParameterYaml(UniversalBaseModel):
     url_parameter_key: typing.Optional[str] = None
     bitwarden_collection_id: typing.Optional[str] = None
     bitwarden_item_id: typing.Optional[str] = None
+    totp_identifier: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

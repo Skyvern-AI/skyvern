@@ -9,8 +9,20 @@ export interface WorkflowRun {
     organization_id: string;
     browser_session_id?: string;
     browser_profile_id?: string;
+    browser_seed_source?: Skyvern.BrowserSeedSource;
+    browser_sink_profile_id?: string;
+    start_fresh_browser?: boolean;
+    reuse_browser_session?: boolean;
     debug_session_id?: string;
     status: Skyvern.WorkflowRunStatus;
+    /** One-based number of the current workflow run attempt */
+    attempt?: number;
+    /** Whether another attempt is scheduled for this workflow run */
+    retry_pending?: boolean;
+    /** Timestamp when the next workflow run attempt is scheduled */
+    next_attempt_at?: string;
+    /** Attempts recorded for this workflow run */
+    attempts?: Skyvern.WorkflowRunAttempt[];
     extra_http_headers?: Record<string, string | undefined>;
     cdp_connect_headers?: Record<string, string | undefined>;
     proxy_location?: WorkflowRun.ProxyLocation;
@@ -20,16 +32,23 @@ export interface WorkflowRun {
     totp_identifier?: string;
     failure_reason?: string;
     failure_category?: Record<string, unknown>[];
+    retried_from_workflow_run_id?: string;
+    fallback_attempt?: number;
     parent_workflow_run_id?: string;
     workflow_title?: string;
     max_screenshot_scrolls?: number;
     max_elapsed_time_minutes?: number;
     browser_address?: string;
     run_with?: string;
+    browser_type?: string;
+    /** Browser settings copied from the workflow version when the run was created */
+    browser_settings?: Skyvern.BrowserSettings;
+    browser_settings_receipt?: Skyvern.BrowserSettingsReceipt;
     script_run?: Skyvern.ScriptRunResponse;
     job_id?: string;
     depends_on_workflow_run_id?: string;
     sequential_key?: string;
+    sequential_credential_id?: string;
     ai_fallback?: boolean;
     code_gen?: boolean;
     trigger_type?: Skyvern.WorkflowRunTriggerType;
@@ -37,6 +56,8 @@ export interface WorkflowRun {
     ignore_inherited_workflow_system_prompt?: boolean;
     /** Deprecated: same value as `ember_session_id`. */
     copilot_session_id?: string;
+    /** ID of the user who started the run, or `copilot`. `copilot` means Ember. */
+    created_by?: string;
     /** ID of the Ember chat that started this run, or null. */
     ember_session_id?: string;
     credits_used?: number;

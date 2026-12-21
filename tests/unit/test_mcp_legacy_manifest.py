@@ -103,7 +103,6 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_schedule_list_for_workflow": "a9949b4ddce25849378936b675f59621165b9587e0ee6b516cb8b1e31b64709e",
     "skyvern_schedule_update": "f9da5e0ce2657c594c526f0201fcb082ff6b939f6c8c98a468f2140b8a35b75d",
     "skyvern_screenshot": "96f506db0c7780f79d45261d8a432114893130b04160f977214d08865771a2b8",
-    "skyvern_script_deploy": "c14adba89381f2e3b6010d44f5a2c66b840b57fc835cfe08ac864aaacba63b8e",
     "skyvern_script_fallback_episodes": "c6f23e8270426a40ff2692ef33dc738b8083e0a38eaf9d0e2e08f93768d645e6",
     "skyvern_script_get_code": "affbb1fea941088e5b9cb764850e95436259c8fd9ed0b6e26542be1bef03f936",
     "skyvern_script_list_for_workflow": "e86f7ce59edb77cb2d821ad2c77383e6e444c42e8257f301761ec4566fd868ef",
@@ -114,7 +113,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_state_load": "0a0e90bab93ce9c33d61cd1e5f9965bf34a516a03936f6ff3e99b8d28fe15dbe",
     "skyvern_state_save": "59ec8d8dddef8e351e3cd786ae4fb5d205dee4c45187ec7fe8d48d3a60429a2f",
     "skyvern_tab_close": "273b18bbace4c75ea1c23ba7056ba0770224a27f6e81aa72c09a925b6a8a0873",
-    "skyvern_tab_list": "feb277c12c9394d5a75b3aa3bd400c53af29e2cec7873632b495ef052fbd3d90",
+    # Re-frozen for SKY-22840: the description names the extension-only `browser_tab_id`. Description text only.
+    "skyvern_tab_list": "ba0caa64ce08c27a937e519270edd9f974c6caec6e1fb6a39b6b34249b6929ca",
     "skyvern_tab_new": "677fc2136550cc9ee2a4328cee890a3ef0439c41c7febc275af195bfd21c0a33",
     "skyvern_tab_switch": "4bad7852b8db4c9e1b7e421e12ad36a59321bdbf98c1203295259c6b6d3cdb96",
     "skyvern_tab_wait_for_new": "2b0131b628f71645137af7ca78af6d997126b0e1e302d8816cbeeba3ab41e0e2",
@@ -131,12 +131,16 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_workflow_list": "3b651992b2f20e020305fe308e0b1cde38d330e4dc3ee243887efaa212a2516a",
     "skyvern_workflow_retry": "da8782d457ba3bcc8b87fffb90ce9dbc287943f28260816d699233a7427b6978",
     # Re-frozen for SKY-17978: adds the optional `max_steps_override` and `ai_fallback` params the SDK accepts.
-    "skyvern_workflow_run": "4c5351d5dce73a8c4513d9ea7de548ccb74c6e6aa613ad2b382f0719a270ef76",
+    # Re-frozen for SKY-22851: adds the optional `browser_profile_id` param the SDK accepts.
+    "skyvern_workflow_run": "ae06646d8c39f577d0487b3be61dc61392b512967a79877a9bc87f8ceaf68ff3",
     # Re-frozen for SKY-15975: the `search_key` description now names webhook callback URLs and the
     # exact-match browser profile, browser session and credential IDs. Description text only.
-    "skyvern_workflow_run_list": "4e86472ab42dfd49f42bb882a6b966dde69ae34f9fa0cb603b25d84529e46333",
+    # Re-frozen for SKY-22851: adds the optional `tags` filter the API accepts.
+    "skyvern_workflow_run_list": "69658d96f7f6b44945c702fb7c880e94eed7a897803b0c696fedebf4540fc916",
     "skyvern_workflow_status": "730fd46aae7cb9e974b631abdca8fdbc5c5c8a77917c22c3bd76735388103487",
-    "skyvern_workflow_update": "5a121e079995156b2759f87a1babe14374db2b9cee206f883c4fe28f7d881287",
+    # Re-frozen for SKY-22851: the description says an omitted `retry_policy`, `browser_settings` or
+    # `completion_contract` is kept. Description text only; the schema is unchanged.
+    "skyvern_workflow_update": "8633d99618ba5d6c08ed4bdb939f656394d1462074476657d9cc470bf132b6cb",
     "skyvern_workflow_update_folder": "52efdfa02cf84cb9995bfbeb6d00562fdd1364e832e297e853d233ff6f68392d",
     "skyvern_write_grid": "84fb23a7e4a2436c9956d3dd756041b2e786368f4b680877fea49a4fc6058a06",
 }
@@ -144,8 +148,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
 # Resolved memberships of the three pre-existing scopes; a membership change must update these on purpose.
 LEGACY_SCOPE_MEMBERSHIP_DIGESTS: dict[MCPScope, tuple[int, str]] = {
     "browser": (55, "8e5cfe12a7983984a3f0f26b2032e4a06c587f80136ff5a5d691ce5ac9127d07"),
-    "build": (73, "bfd9537ba60397bb705967d07ec9c21c7ad929edf7725c52719597c354a36c22"),
-    "operate": (41, "3ab7c0d84be32c8aa14ae66d33d66fd06ec5cd555a041b53e70248818ef93510"),
+    "build": (72, "25b5ae91615d39c98a64ae105ba0536039875ba8f0a594ebfe9a8981ddf07b80"),
+    "operate": (40, "b8ce660c3b04433ae004442904615e901c6615124733d34123c1412bddb4ae55"),
 }
 
 

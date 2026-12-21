@@ -135,7 +135,7 @@ function TaskHistory() {
   return (
     <div className="space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-y-2">
-        <h1 className="text-2xl">Task Runs</h1>
+        <h1 className="text-2xl max-md:font-semibold">Task Runs</h1>
         <div className="flex flex-wrap gap-2">
           <StatusFilterDropdown
             values={statusFilters}

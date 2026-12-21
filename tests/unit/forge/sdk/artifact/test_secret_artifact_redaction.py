@@ -24,7 +24,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.models import ArtifactModel
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
-from skyvern.utils import raw_secret_redaction, run_data_scrub
+from skyvern.utils import raw_secret_redaction, run_data_scrub, secret_redaction
 from skyvern.utils.secret_redaction import (
     REDACTED_SECRET_PLACEHOLDER,
     REDACTION_FAILED_STUB,
@@ -1148,6 +1148,17 @@ _SLOWEST_JSON_SHAPES = (('Cookie: a="', "\r"), ('api_key="', "\n"), (':Cookie: a
 _ESCAPE_BUDGET_SHAPES = ('\\"' + "\\" * 64, '\\"&lt;')
 
 
+class _CycleWithSlowFinalizer:
+    def __init__(self) -> None:
+        self.cycle = self
+
+    def __del__(self) -> None:
+        # Runs inside the collection that frees the cycle, so that pass outlasts a 0.05 s budget on any runner.
+        started = time.thread_time()
+        while time.thread_time() - started < 0.2:
+            pass
+
+
 def _scan_seconds(data: bytes, *, json_document: bool, repeats: int = 1) -> float:
     # Repeated measures take the best of them with the collector off, so a loaded runner does not read as growth.
     gc.disable()
@@ -1293,6 +1304,12 @@ def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strin
         (ArtifactType.HTML_SCRAPE, b"<html>secret-value</html>", "lookup_with_redaction_switched_off"),
         (ArtifactType.SKYVERN_LOG, _LOG_LINE.encode(), "shape_scrub"),
         (ArtifactType.SKYVERN_LOG, _LOG_LINE.encode(), "shape_scrub_budget"),
+        pytest.param(
+            ArtifactType.SKYVERN_LOG,
+            _LOG_LINE.encode(),
+            "gc_pass_in_shape_scan",
+            id="a_gc_pass_inside_the_scan_is_not_charged_to_it",
+        ),
     ],
 )
 async def test_create_artifact_never_stores_raw_data_when_secret_lookup_fails(
@@ -1308,11 +1325,25 @@ async def test_create_artifact_never_stores_raw_data_when_secret_lookup_fails(
     def failing_scrub(*_: object, **__: object) -> bytes:
         raise RuntimeError("scrub failed")
 
+    gc_passes: list[float] = []
+
+    def check_after_a_gc_pass() -> None:
+        if not gc_passes:
+            started = time.thread_time()
+            _CycleWithSlowFinalizer()
+            gc.collect()
+            gc_passes.append(time.thread_time() - started)
+        raw_secret_redaction.check_scan_budget()
+
     if failure == "shape_scrub":
         monkeypatch.setattr(run_data_scrub, "redact_credential_shapes_from_bytes", failing_scrub)
     elif failure == "shape_scrub_budget":
         # A scan past its budget is withheld, so no input shape can hold the event loop.
         monkeypatch.setattr(raw_secret_redaction, "SCAN_BUDGET_BASE_SECONDS", -1.0)
+    elif failure == "gc_pass_in_shape_scan":
+        # A collection runs on the thread that triggers it, here right before the scan's first budget check.
+        monkeypatch.setattr(raw_secret_redaction, "SCAN_BUDGET_BASE_SECONDS", 0.05)
+        monkeypatch.setattr(secret_redaction, "check_scan_budget", check_after_a_gc_pass)
     else:
         monkeypatch.setattr(
             artifact_manager_module.app.WORKFLOW_CONTEXT_MANAGER, "get_secret_values_for_run", failing_lookup
@@ -1342,6 +1373,10 @@ async def test_create_artifact_never_stores_raw_data_when_secret_lookup_fails(
     if failure == "lookup_with_redaction_switched_off":
         # The kill switch restores the pre-redaction behavior: the artifact is stored as produced.
         assert stored == data
+    elif failure == "gc_pass_in_shape_scan":
+        # This pass is another object's finalizer, not the scan's work, so the artifact is stored scrubbed.
+        assert gc_passes[0] > raw_secret_redaction.SCAN_BUDGET_BASE_SECONDS, gc_passes
+        assert stored == f'INFO login Authorization: Bearer {_R} password="{_R}" user=someone\n'.encode()
     elif artifact_type == ArtifactType.HAR and failure == "lookup":
         # The HAR keeps its structure; the name-based scrub still removes the credential header value.
         assert b"Bearer token" not in stored

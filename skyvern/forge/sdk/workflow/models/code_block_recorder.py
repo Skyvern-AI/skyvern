@@ -11,12 +11,14 @@ from dataclasses import dataclass, replace
 from functools import partial
 from os import PathLike, fspath
 from types import FrameType
-from typing import Any, Literal, Protocol, cast, runtime_checkable
+from typing import Any, Literal, Protocol, cast, get_args, runtime_checkable
+from urllib.parse import urldefrag
 
 import pydantic
 import structlog
-from playwright.async_api import BrowserContext, Locator, Page, Request, Response
+from playwright.async_api import BrowserContext, Frame, Locator, Page, Request, Response
 
+from skyvern.forge.sdk.core.skyvern_context import canonical_url
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.id import generate_action_id
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
@@ -241,6 +243,26 @@ class DocumentFailureReceipt:
     relation: DocumentFailureRelation
 
 
+NAVIGATION_OBSERVATION_ATTRIBUTE = "_skyvern_navigation_observation"
+NavigationWaitUntil = Literal["commit", "domcontentloaded", "load", "networkidle"]
+_NAVIGATION_WAIT_STATES: frozenset[str] = frozenset(get_args(NavigationWaitUntil))
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationObservation:
+    """What the browser reported for a failed goto's own document; milestones are ms from the goto's start and
+    None means the browser did not report it."""
+
+    attempt_id: int | None
+    requested_wait_until: NavigationWaitUntil | None
+    response_status: int | None
+    commit_ms: int | None
+    domcontentloaded_ms: int | None
+    load_ms: int | None
+    elapsed_ms: int
+    superseded: bool | None
+
+
 @dataclass(slots=True)
 class _DocumentAttempt:
     attempt_id: int
@@ -250,6 +272,42 @@ class _DocumentAttempt:
     response_status: int | None = None
     failed: bool = False
     driver_code: str | None = None
+    committed_at: float | None = None
+    dcl_at: float | None = None
+    load_at: float | None = None
+    aborted: bool = False
+
+
+@dataclass(slots=True, eq=False)
+class _NavigationSlot:
+    started: float
+    target: str | None
+    attempt: _DocumentAttempt | None = None
+
+
+def _without_fragment(url: str) -> str:
+    return urldefrag(url).url
+
+
+def _document_identity(url: str) -> str:
+    return canonical_url(_without_fragment(url))
+
+
+def _elapsed_ms(started: float, at: float | None) -> int | None:
+    return None if at is None else int((at - started) * 1000)
+
+
+def _stamp_navigation_observation(exc: BaseException, observation: NavigationObservation) -> None:
+    with suppress(Exception):
+        BaseException.__getattribute__(exc, "__dict__")[NAVIGATION_OBSERVATION_ATTRIBUTE] = observation
+
+
+def navigation_observation_from_exception(exc: BaseException) -> NavigationObservation | None:
+    try:
+        stamped = BaseException.__getattribute__(exc, "__dict__").get(NAVIGATION_OBSERVATION_ATTRIBUTE)
+    except Exception:
+        return None
+    return stamped if isinstance(stamped, NavigationObservation) else None
 
 
 def _stamp_document_failure(exc: BaseException, receipt: DocumentFailureReceipt | None) -> None:
@@ -509,6 +567,8 @@ class _Recorder:
         self._document_attempt_count = 0
         self._document_listeners: list[tuple[Page, str, Callable[..., None]]] = []
         self._pending_document_binding: deque[tuple[BaseException, int, int, _DocumentAttempt]] = deque(maxlen=8)
+        self._navigation_slots: dict[int, list[_NavigationSlot]] = {}
+        self._committed_attempts: dict[int, _DocumentAttempt] = {}
         # One proxy per page of the run, shared by every wrapper: a page reached from a second tab
         # has to be the same object, or identity comparisons fail and the worker hands out a
         # second handle for the page it already registered.
@@ -593,6 +653,12 @@ class _Recorder:
             "response": lambda response: self._on_document_response(page, response),
             "requestfailed": lambda request: self._on_document_request_failed(page, request),
         }
+        # The raw-CDP engine emits no load or DOMContentLoaded events, so its milestones stay unknown.
+        with suppress(Exception):
+            if not isinstance(page.main_frame, _FrameIdentified):
+                handlers["framenavigated"] = lambda frame: self._on_main_frame_navigated(page, frame)
+                handlers["domcontentloaded"] = lambda _page: self._on_document_milestone(page, "domcontentloaded")
+                handlers["load"] = lambda _page: self._on_document_milestone(page, "load")
         for event, handler in handlers.items():
             with suppress(Exception):
                 page.on(event, handler)  # type: ignore[call-overload]
@@ -622,17 +688,104 @@ class _Recorder:
                 attempt.request = request
                 attempt.origin = _document_origin(request.url)
                 attempt.response_status = None
+                attempt.committed_at = attempt.dcl_at = attempt.load_at = None
                 return
             self._document_attempt_count += 1
-            self.document_attempts[id(page)] = _DocumentAttempt(
+            opened = _DocumentAttempt(
                 attempt_id=self._document_attempt_count,
                 opened_generation=self.failure_operation_generation,
                 request=request,
                 origin=_document_origin(request.url),
             )
+            self.document_attempts[id(page)] = opened
             self._pending_document_binding = deque(
                 (pending for pending in self._pending_document_binding if pending[3] is not attempt), maxlen=8
             )
+            slots = self._navigation_slots.get(id(page))
+            if slots:
+                # Only the goto's own first request binds; the old document can start one before it.
+                identity = _document_identity(request.url)
+                slot = next((s for s in slots if s.attempt is None and s.target == identity), None)
+                if slot is not None:
+                    slot.attempt = opened
+
+    def _on_main_frame_navigated(self, page: Page, frame: Frame) -> None:
+        with suppress(Exception):
+            attempt = self.document_attempts.get(id(page))
+            if attempt is not None and (attempt.aborted or attempt.response_status is None):
+                # A navigation that was aborted, or has no response yet, cannot be the one committing. A goto it
+                # failed to interrupt can: Chromium reports the loser between that goto's response and its commit.
+                newest = attempt
+                attempt = next(
+                    (
+                        slot.attempt
+                        for slot in self._navigation_slots.get(id(page), ())
+                        if slot.attempt is not None and slot.attempt is not newest
+                    ),
+                    None,
+                )
+            if (
+                attempt is None
+                or frame is not page.main_frame
+                or attempt.committed_at is not None
+                or attempt.response_status is None
+                or attempt.aborted
+                or _without_fragment(frame.url) != _without_fragment(attempt.request.url)
+            ):
+                return
+            attempt.committed_at = time.monotonic()
+            self._committed_attempts[id(page)] = attempt
+
+    def _on_document_milestone(self, page: Page, milestone: Literal["domcontentloaded", "load"]) -> None:
+        with suppress(Exception):
+            attempt = self._committed_attempts.get(id(page))
+            if attempt is None or attempt.committed_at is None:
+                return
+            if milestone == "domcontentloaded" and attempt.dcl_at is None:
+                attempt.dcl_at = time.monotonic()
+            elif milestone == "load" and attempt.load_at is None:
+                attempt.load_at = time.monotonic()
+
+    def open_navigation_slot(self, page: Page, target_url: str | None) -> _NavigationSlot:
+        target = None
+        with suppress(Exception):
+            target = _document_identity(target_url) if target_url is not None else None
+        slot = _NavigationSlot(started=time.monotonic(), target=target)
+        self._navigation_slots.setdefault(id(page), []).append(slot)
+        return slot
+
+    def close_navigation_slot(self, page: Page, slot: _NavigationSlot) -> None:
+        slots = self._navigation_slots.get(id(page))
+        if slots is not None and slot in slots:
+            slots.remove(slot)
+            if not slots:
+                del self._navigation_slots[id(page)]
+
+    def navigation_observation(
+        self, page: Page, slot: _NavigationSlot, kwargs: dict[str, Any]
+    ) -> NavigationObservation:
+        wait_until = kwargs.get("wait_until")
+        attempt = slot.attempt
+        # A navigation the browser aborted before it committed, such as one that became a download, reported nothing.
+        reported = attempt if attempt is not None and not attempt.aborted else None
+        latest = self.document_attempts.get(id(page))
+        return NavigationObservation(
+            attempt_id=attempt.attempt_id if attempt is not None else None,
+            requested_wait_until=(
+                cast(NavigationWaitUntil, wait_until)
+                if isinstance(wait_until, str) and wait_until in _NAVIGATION_WAIT_STATES
+                else None
+            ),
+            response_status=reported.response_status if reported is not None else None,
+            commit_ms=_elapsed_ms(slot.started, reported.committed_at) if reported is not None else None,
+            domcontentloaded_ms=_elapsed_ms(slot.started, reported.dcl_at) if reported is not None else None,
+            load_ms=_elapsed_ms(slot.started, reported.load_at) if reported is not None else None,
+            elapsed_ms=int((time.monotonic() - slot.started) * 1000),
+            # Unknown without an attempt of its own. A later download leaves this goto's document in place.
+            superseded=(
+                None if attempt is None else latest is not None and latest is not attempt and not latest.aborted
+            ),
+        )
 
     def _on_document_response(self, page: Page, response: Response) -> None:
         with suppress(Exception):
@@ -649,6 +802,8 @@ class _Recorder:
             driver_code = driver_nav_error_code(failure) if isinstance(failure, str) else None
             # Chromium reports a navigation that became a download, and a cancelled one, as ERR_ABORTED.
             if driver_code == _ABORTED_NAVIGATION_CODE:
+                if attempt.committed_at is None:
+                    attempt.aborted = True
                 return
             attempt.failed = True
             attempt.driver_code = driver_code
@@ -708,8 +863,10 @@ class _Recorder:
         record_failure_type_only: bool = False,
         extra_output: dict[str, Any] | None = None,
         document_page: Page | None = None,
+        navigation_page: Page | None = None,
     ) -> Any:
-        """``extra_output`` is read after ``call`` settles, so the call can fill it on its failure path too."""
+        """``extra_output`` is read after ``call`` settles, so the call can fill it on its failure path too.
+        ``navigation_page`` is set only for a goto on that page's main frame, whose failure carries its own document."""
         generation = self.begin_failure_operation()
         started = time.monotonic()
         started_wall = naive_utc_now()
@@ -744,6 +901,11 @@ class _Recorder:
                 action_order=action_order,
             )
         )
+        navigation_slot = (
+            self.open_navigation_slot(navigation_page, _navigation_target_url(action_type, args, kwargs))
+            if navigation_page is not None
+            else None
+        )
         try:
             result = await call()
             if record_boolean_response and isinstance(result, bool):
@@ -770,6 +932,11 @@ class _Recorder:
             # A navigation's own failure is reported by its nav code, never as an associated document.
             if action_type in _NAVIGATION_ACTION_TYPES:
                 _stamp_document_failure(exc, None)
+                if navigation_page is not None and navigation_slot is not None:
+                    with suppress(Exception):
+                        _stamp_navigation_observation(
+                            exc, self.navigation_observation(navigation_page, navigation_slot, kwargs)
+                        )
             else:
                 self.bind_document_failure(
                     exc, generation, document_page if document_page is not None else failure_page
@@ -785,6 +952,8 @@ class _Recorder:
                     )
             raise
         finally:
+            if navigation_page is not None and navigation_slot is not None:
+                self.close_navigation_slot(navigation_page, navigation_slot)
             if pending_handle is not None:
                 pending_handle.cancel()
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -1268,6 +1437,9 @@ class RecordingFrame:
             async def call() -> Any:
                 return await attr(*args, **kwargs)
 
+            navigation_page = None
+            with suppress(Exception):
+                navigation_page = page if self.__frame is page.main_frame else None
             return await self.__recorder.record(
                 ActionType.GOTO_URL,
                 "frame.goto",
@@ -1275,7 +1447,8 @@ class RecordingFrame:
                 call,
                 args,
                 kwargs,
-                failure_page=self.__page._underlying_page,
+                failure_page=page,
+                navigation_page=navigation_page,
             )
 
         return goto
@@ -1660,6 +1833,7 @@ class RecordingPage:
                 kwargs,
                 description=description,
                 failure_page=self.__page,
+                navigation_page=self.__page if name == "goto" else None,
             )
 
         return recorded

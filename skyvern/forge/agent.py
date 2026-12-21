@@ -185,8 +185,8 @@ from skyvern.forge.sdk.browser_action_preflight import (
     preflight_batch,
     stamp_parsed_actions,
 )
-from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.cache import extraction_cache
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import (
@@ -461,6 +461,7 @@ from skyvern.webeye.browser_state import (
     get_browser_state_diagnostic,
 )
 from skyvern.webeye.cdp_download_interceptor import (
+    DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
     STREAM_TO_DISK_THRESHOLD_BYTES,
     DownloadTally,
     _payload_contradiction_reason,
@@ -468,6 +469,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     _streamed_payload_contradiction_reason,
     begin_replay_candidate_hold,
     consume_unsolicited_download_error_for_context,
+    download_capture_unavailable,
     download_filename_from_suffix,
     download_limits,
     download_tally_for_context,
@@ -1820,45 +1822,6 @@ class ActionLinkedNode:
     def __init__(self, action: Action) -> None:
         self.action = action
         self.next: ActionLinkedNode | None = None
-
-
-def _schedule_summary_shadow_check_for_hit(
-    *,
-    task: Task,
-    workflow_run_id: str,
-    cache_key: str,
-    cached_value: Any,
-    cached_age_seconds: float,
-    summary_prompt: str,
-) -> None:
-    """Mirrors the miss-path LLM invocation exactly so the comparison can't
-    diverge for non-cache reasons."""
-
-    async def _shadow_gate() -> bool:
-        return await app.AGENT_FUNCTION.should_shadow_extraction_cache_hit(task)
-
-    async def _shadow_llm_call() -> Any:
-        return await get_org_aware_primary_llm_api_handler(default=app.EXTRACTION_LLM_API_HANDLER)(
-            prompt=summary_prompt,
-            step=None,
-            prompt_name="data-extraction-summary",
-            system_prompt=task.workflow_system_prompt,
-        )
-
-    shadow_logger = structlog.get_logger().bind(
-        prompt_name="data-extraction-summary",
-        cache_path="agent",
-    )
-    extraction_shadow.schedule_shadow_check(
-        gate=_shadow_gate,
-        cache_key=cache_key,
-        workflow_run_id=workflow_run_id,
-        cached_value=cached_value,
-        cached_age_seconds=cached_age_seconds,
-        llm_call=_shadow_llm_call,
-        schema=None,
-        logger=shadow_logger,
-    )
 
 
 _PENDING_DISCARDED_PLAN_PERSISTS: set[asyncio.Task] = set()
@@ -4938,6 +4901,8 @@ class ForgeAgent:
                 ),
                 submission_evidence=lambda: app.AGENT_FUNCTION.page_submission_evidence(task=task),
                 recover_page=lambda page: _recover_page(browser_state, task, page),
+                # No cap: the default cap closes the oldest tabs past it.
+                open_tabs=lambda: browser_state.list_valid_pages(max_pages=0),
                 staged_downloads=staged_downloads,
                 deadline_seconds=loop_deadline_seconds,
                 verification_blocker=verification_state.block_finish,
@@ -8429,12 +8394,12 @@ class ForgeAgent:
         type = "computer_20250124"
         betas = ["computer-use-2025-01-24"]
         # according to https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool
-        # "computer-use-2025-11-24" for Claude Opus 4.7, Claude Opus 4.6, Claude Sonnet 4.6, Claude Opus 4.5
+        # "computer-use-2025-11-24" for Opus 4.5 to 4.7, Sonnet 4.6 and Bedrock Sonnet 5.5
         # "computer-use-2025-01-24" for Sonnet 4.5, Haiku 4.5, Opus 4.1, Sonnet 4, Opus 4, and Sonnet 3.7 (deprecated)
 
         key = llm_caller.llm_key
         uses_new_computer_tool = ("OPUS" in key and any(v in key for v in ("4.5", "4.6", "4.7"))) or (
-            "SONNET" in key and "4.6" in key
+            "SONNET" in key and any(v in key for v in ("4.6", "5.5"))
         )
         if uses_new_computer_tool:
             type = "computer_20251124"
@@ -10705,8 +10670,8 @@ class ForgeAgent:
                 context.use_prompt_caching = True
                 use_caching = True
 
-                # Create Vertex AI cache for Gemini models
-                if effective_llm_key and "GEMINI" in effective_llm_key:
+                # Gemini 4 supports only implicit caching.
+                if effective_llm_key and "GEMINI" in effective_llm_key and "GEMINI_4_" not in effective_llm_key:
                     await self._create_vertex_cache_for_task(
                         task,
                         static_prompt,
@@ -11620,6 +11585,10 @@ class ForgeAgent:
         download_failure_reasons = (
             download_context.consume_download_failures(task.task_id) if download_context is not None else []
         )
+        if download_completion_pending and not materialized_download_files:
+            capture_state = _get_browser_state_for_cleanup(task)
+            if download_capture_unavailable(capture_state.browser_context if capture_state is not None else None):
+                download_failure_reasons.append(DOWNLOAD_CAPTURE_UNAVAILABLE_REASON)
         if download_completion_pending and task.status == TaskStatus.running:
             # A cell receipt already proved registration. A local file still needs an artifact after cleanup.
             retained_failure_reasons = drop_requested_download_failure_reasons(
@@ -11870,7 +11839,7 @@ class ForgeAgent:
                     sampling=True,
                     task_id=task.task_id,
                     resp_code=resp.status_code,
-                    resp_text_length=len(resp.text),
+                    resp_body_bytes=len(resp.content),
                 )
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
@@ -11878,12 +11847,15 @@ class ForgeAgent:
                     webhook_failure_reason="",
                 )
             else:
-                failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+                resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                    resp.headers.get("content-type", ""), resp.content
+                )
+                failure_reason = format_http_failure_reason(resp.status_code, resp_text)
                 LOG.info(
                     "Webhook failed",
                     task_id=task.task_id,
                     resp_code=resp.status_code,
-                    resp_text_length=len(resp.text),
+                    resp_body_bytes=len(resp.content),
                     status_code=resp.status_code,
                     error_reason=format_http_log_reason(resp.status_code),
                 )
@@ -14541,7 +14513,6 @@ class ForgeAgent:
         )
 
         workflow_run_id = context.workflow_run_id if context else None
-        wpid_for_cache = task.workflow_permanent_id or (context.workflow_permanent_id if context else None)
         cache_key: str | None = None
         lookup_result: extraction_cache.LookupResult | None = None
         try:
@@ -14599,90 +14570,16 @@ class ForgeAgent:
                     cache_path="agent",
                 )
 
-            cross_run_value: dict[str, Any] | None = None
-            if cache_key is not None:
-                try:
-                    raw = await app.AGENT_FUNCTION.lookup_cross_run_extraction_cache(wpid_for_cache, cache_key)
-                except Exception:
-                    LOG.warning(
-                        "data-extraction-summary cross-run cache lookup raised",
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        exc_info=True,
-                    )
-                    raw = None
-                if raw is not None and not isinstance(raw, dict):
-                    LOG.warning(
-                        "data-extraction-summary cross-run cache hit returned non-dict value; falling through to LLM",
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        value_type=type(raw).__name__,
-                        cache_path="agent",
-                    )
-                    raw = None
-                cross_run_value = raw if isinstance(raw, dict) else None
-
-            if cache_key is not None and cross_run_value is not None:
-                LOG.info(
-                    "data-extraction-summary cache hit — skipping LLM call (cross-run)",
-                    workflow_run_id=workflow_run_id,
-                    cache_key=cache_key,
-                    cache_hit=True,
-                    cache_scope=extraction_cache.SCOPE_WPID,
-                    cache_age_seconds=None,
-                    fallback_reason=None,
-                    cache_path="agent",
-                )
-                try:
-                    extraction_cache.store(workflow_run_id, cache_key, cross_run_value)
-                except Exception:
-                    LOG.warning(
-                        "data-extraction-summary cross-run cache backfill to in-run failed",
-                        exc_info=True,
-                    )
-                if workflow_run_id is not None:
-                    _schedule_summary_shadow_check_for_hit(
-                        task=task,
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        cached_value=cross_run_value,
-                        cached_age_seconds=extraction_shadow.UNKNOWN_CACHE_AGE_SENTINEL,
-                        summary_prompt=prompt,
-                    )
-                data_extraction_summary_resp = cross_run_value
-            else:
-                if cache_key is not None:
-                    LOG.info(
-                        "data-extraction-summary cache miss (cross-run)",
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        cache_hit=False,
-                        cache_scope=extraction_cache.SCOPE_WPID,
-                        cache_age_seconds=None,
-                        fallback_reason="cross_run_miss",
-                        cache_path="agent",
-                    )
-                data_extraction_summary_resp = await get_org_aware_primary_llm_api_handler(
-                    default=app.EXTRACTION_LLM_API_HANDLER
-                )(
-                    prompt=prompt,
-                    step=step,
-                    prompt_name="data-extraction-summary",
-                    system_prompt=task.workflow_system_prompt,
-                )
-                if cache_key and isinstance(data_extraction_summary_resp, dict):
-                    extraction_cache.store(workflow_run_id, cache_key, data_extraction_summary_resp)
-                    try:
-                        await app.AGENT_FUNCTION.store_cross_run_extraction_cache(
-                            wpid_for_cache, cache_key, data_extraction_summary_resp
-                        )
-                    except Exception:
-                        LOG.warning(
-                            "data-extraction-summary cross-run cache store raised; ignoring",
-                            workflow_run_id=workflow_run_id,
-                            cache_key=cache_key,
-                            exc_info=True,
-                        )
+            data_extraction_summary_resp = await get_org_aware_primary_llm_api_handler(
+                default=app.EXTRACTION_LLM_API_HANDLER
+            )(
+                prompt=prompt,
+                step=step,
+                prompt_name="data-extraction-summary",
+                system_prompt=task.workflow_system_prompt,
+            )
+            if cache_key and isinstance(data_extraction_summary_resp, dict):
+                extraction_cache.store(workflow_run_id, cache_key, data_extraction_summary_resp)
 
         if data_extraction_summary_resp is None:
             raise RuntimeError(

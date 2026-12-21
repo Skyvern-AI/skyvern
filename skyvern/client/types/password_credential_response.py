@@ -29,6 +29,11 @@ class PasswordCredentialResponse(UniversalBaseModel):
     Identifier (email or phone number) used to fetch TOTP codes
     """
 
+    has_totp: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Whether the stored password credential includes a non-empty TOTP seed. Legacy rows with an unknown value report false until the credential is updated.
+    """
+
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
     else:

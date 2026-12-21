@@ -83,17 +83,24 @@ export function isMicrosoftOAuthCredentialActive(
   return credential.valid === true;
 }
 
+function hasMicrosoftScopes(
+  scopes: readonly string[],
+  requiredScopes: readonly string[],
+): boolean {
+  const granted = new Set(scopes.map(normalizeMicrosoftScopeSegment));
+  if (granted.has("Mail.ReadWrite")) granted.add("Mail.Read");
+  return requiredScopes.every((scope) =>
+    granted.has(normalizeMicrosoftScopeSegment(scope)),
+  );
+}
+
 export function hasMicrosoftOAuthCredentialScopes(
   credential: MicrosoftOAuthCredential,
   requiredScopes: readonly string[],
 ): boolean {
-  const granted = new Set(
-    getMicrosoftOAuthCredentialScopesGranted(credential).map(
-      normalizeMicrosoftScopeSegment,
-    ),
-  );
-  return requiredScopes.every((scope) =>
-    granted.has(normalizeMicrosoftScopeSegment(scope)),
+  return hasMicrosoftScopes(
+    getMicrosoftOAuthCredentialScopesGranted(credential),
+    requiredScopes,
   );
 }
 
@@ -102,13 +109,9 @@ export function matchesMicrosoftOAuthIntegrationScopes(
   requiredScopes: readonly string[],
 ): boolean {
   const requested = getMicrosoftOAuthCredentialScopesRequested(credential);
-  if (requested.length > 0) {
-    const requestedSet = new Set(requested.map(normalizeMicrosoftScopeSegment));
-    return requiredScopes.every((scope) =>
-      requestedSet.has(normalizeMicrosoftScopeSegment(scope)),
-    );
-  }
-  return hasMicrosoftOAuthCredentialScopes(credential, requiredScopes);
+  return requested.length > 0
+    ? hasMicrosoftScopes(requested, requiredScopes)
+    : hasMicrosoftOAuthCredentialScopes(credential, requiredScopes);
 }
 
 export function getDefaultMicrosoftOAuthCredentialId(
@@ -142,10 +145,12 @@ export function useMicrosoftOAuthCredentials({
   enabled = true,
   includeEmail = false,
   outlookSendOnly = false,
+  outlookOrganizeOnly = false,
 }: {
   enabled?: boolean;
   includeEmail?: boolean;
   outlookSendOnly?: boolean;
+  outlookOrganizeOnly?: boolean;
 } = {}) {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
@@ -175,17 +180,20 @@ export function useMicrosoftOAuthCredentials({
     isSuccess,
     error,
   } = useQuery<MicrosoftOAuthCredential[]>({
-    queryKey: outlookSendOnly
-      ? ["microsoftOAuthCredentials", "includeEmail", "outlookSendOnly"]
-      : includeEmail
-        ? ["microsoftOAuthCredentials", "includeEmail"]
-        : ["microsoftOAuthCredentials"],
+    queryKey: outlookOrganizeOnly
+      ? ["microsoftOAuthCredentials", "includeEmail", "outlookOrganizeOnly"]
+      : outlookSendOnly
+        ? ["microsoftOAuthCredentials", "includeEmail", "outlookSendOnly"]
+        : includeEmail
+          ? ["microsoftOAuthCredentials", "includeEmail"]
+          : ["microsoftOAuthCredentials"],
     enabled,
     queryFn: async () => {
       const client = await getClient(credentialGetter);
       const params = new URLSearchParams();
       if (includeEmail) params.set("include_email", "true");
       if (outlookSendOnly) params.set("outlook_send_only", "true");
+      if (outlookOrganizeOnly) params.set("outlook_organize_only", "true");
       const query = params.toString();
       const response = await client.get(
         `/microsoft/oauth/credentials${query ? `?${query}` : ""}`,

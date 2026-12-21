@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.sdk.integrations import http as integrations_http
 from skyvern.forge.sdk.services import google_sheets_service
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
@@ -380,7 +381,7 @@ class TestRetry:
         async def fake_sleep(delay: float) -> None:
             sleeps.append(delay)
 
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
+        monkeypatch.setattr(integrations_http, "asyncio", ScopedAsyncio(sleep=fake_sleep))
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls["n"] += 1
@@ -400,8 +401,19 @@ class TestRetry:
         assert sleeps == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_status", "first_error"),
+        [
+            (429, {"message": "rate limit"}),
+            (403, {"message": "rate limit", "errors": [{"reason": "rateLimitExceeded"}]}),
+        ],
+    )
     async def test_values_get_honors_http_date_retry_after(
-        self, monkeypatch: pytest.MonkeyPatch, mock_sheets_transport: TransportInstaller
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_sheets_transport: TransportInstaller,
+        first_status: int,
+        first_error: dict[str, Any],
     ) -> None:
         calls = {"n": 0}
         sleeps: list[float] = []
@@ -409,7 +421,7 @@ class TestRetry:
         async def fake_sleep(delay: float) -> None:
             sleeps.append(delay)
 
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
+        monkeypatch.setattr(integrations_http, "asyncio", ScopedAsyncio(sleep=fake_sleep))
 
         frozen_now = datetime(2026, 4, 21, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -418,15 +430,15 @@ class TestRetry:
             def now(cls, tz: Any = None) -> datetime:
                 return frozen_now if tz is None else frozen_now.astimezone(tz)
 
-        monkeypatch.setattr(google_sheets_service, "datetime", FrozenDatetime)
+        monkeypatch.setattr(integrations_http, "datetime", FrozenDatetime)
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls["n"] += 1
             if calls["n"] == 1:
                 return httpx.Response(
-                    429,
+                    first_status,
                     headers={"Retry-After": "Tue, 21 Apr 2026 12:00:05 GMT"},
-                    json={"error": {"message": "rate limit"}},
+                    json={"error": first_error},
                 )
             return httpx.Response(200, json={"values": [["a"]]})
 
@@ -451,7 +463,7 @@ class TestRetry:
         async def fake_sleep(delay: float) -> None:
             sleeps.append(delay)
 
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
+        monkeypatch.setattr(integrations_http, "asyncio", ScopedAsyncio(sleep=fake_sleep))
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls["n"] += 1
@@ -479,7 +491,7 @@ class TestRetry:
         async def fake_sleep(delay: float) -> None:
             return None
 
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
+        monkeypatch.setattr(integrations_http, "asyncio", ScopedAsyncio(sleep=fake_sleep))
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls["n"] += 1

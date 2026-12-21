@@ -27,6 +27,7 @@ describe("pruneBlockOutput", () => {
       "extraction",
       "validation",
       "action",
+      "computer_use",
     ]) {
       const pruned = pruneBlockOutput(type, {
         task_id: "tsk_1",

@@ -15,6 +15,7 @@ import json
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Awaitable, Callable, Literal
+from urllib.parse import urlencode
 
 import structlog
 import yaml
@@ -32,7 +33,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 from skyvern.forge.sdk.workflow.response_value_caps import MCP_TRUNCATION_REASON, is_non_completed_envelope
 from skyvern.schemas.run_enums import TERMINAL_STATUSES
 from skyvern.schemas.runs import ProxyLocation
-from skyvern.schemas.workflows import BlockType
+from skyvern.schemas.workflows import REFERENCE_CLEARED_WARNING_CODE, BlockType
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest as WorkflowCreateYAMLRequestSchema
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
@@ -116,11 +117,35 @@ def _serialize_workflow(wf: Any) -> dict[str, Any]:
         "created_at": coerce_timestamp(_get_value(wf, "created_at")),
         "modified_at": coerce_timestamp(_get_value(wf, "modified_at")),
     }
-    for caching_field in ("run_with", "code_version", "adaptive_caching"):
-        val = _get_value(wf, caching_field)
+    for optional_field in (
+        "run_with",
+        "code_version",
+        "adaptive_caching",
+        "browser_type",
+        "reuse_browser_session",
+        "mask_secrets",
+        "build_source",
+        "effective_default_engine",
+    ):
+        val = _get_value(wf, optional_field)
         if val is not None:
-            data[caching_field] = val
+            data[optional_field] = val
     return data
+
+
+def _code_block_warning_messages(wf: Any) -> list[str]:
+    """The save response's block and field notices, one line per notice, for the tool result's warnings."""
+    warnings = _get_value(wf, "code_block_warnings")
+    return [_save_notice_message(warning) for warning in (warnings if isinstance(warnings, list) else [])]
+
+
+def _save_notice_message(warning: Any) -> str:
+    label = _get_value(warning, "block_label")
+    message = _get_value(warning, "message")
+    if label is None:
+        return str(message)
+    kind = "Block" if _get_value(warning, "code") == REFERENCE_CLEARED_WARNING_CODE else "Code block"
+    return f"{kind} `{label}`: {message}"
 
 
 def _serialize_workflow_full(wf: Any) -> dict[str, Any]:
@@ -139,6 +164,44 @@ def _serialize_workflow_full(wf: Any) -> dict[str, Any]:
     else:
         data["workflow_definition"] = str(wf_def)
     return data
+
+
+_RUN_BROWSER_FIELDS = ("browser_seed_source", "browser_settings_receipt", "browser_type", "reuse_browser_session")
+_COMPACT_ATTEMPT_FIELDS = ("attempt_number", "status", "error_codes", "retry_decision", "decision_reason")
+
+
+def _add_retry_and_browser_fields(data: dict[str, Any], run: Any, *, compact: bool) -> None:
+    """Add retry status and browser provenance. Read defensively: the typed SDK model or an older server may lack them.
+
+    A compact payload lists `attempts` only once a retry has happened, without each attempt's failure text,
+    to keep run lists small.
+    """
+    retry_pending = _get_value(run, "retry_pending")
+    if retry_pending is not None:
+        data["retry_pending"] = bool(retry_pending)
+    for field in ("attempt", "next_attempt_at"):
+        value = _get_value(run, field)
+        if value is not None:
+            data[field] = _jsonable(value)
+    attempts = _jsonable(_get_value(run, "attempts"))
+    if isinstance(attempts, list) and attempts:
+        if not compact:
+            data["attempts"] = attempts
+        elif len(attempts) > 1:
+            data["attempts"] = [
+                {
+                    key: attempt[key]
+                    for key in _COMPACT_ATTEMPT_FIELDS
+                    if isinstance(attempt, dict) and attempt.get(key) not in (None, [])
+                }
+                for attempt in attempts
+            ]
+    for field in _RUN_BROWSER_FIELDS:
+        value = _get_value(run, field)
+        if value is not None:
+            data[field] = _jsonable(value)
+    if _get_value(run, "start_fresh_browser") is True:
+        data["start_fresh_browser"] = True
 
 
 def _serialize_run(run: Any) -> dict[str, Any]:
@@ -162,12 +225,14 @@ def _serialize_run(run: Any) -> dict[str, Any]:
         "recording_url",
         "app_url",
         "browser_session_id",
+        "browser_profile_id",
         "run_with",
         "ai_fallback",
     ):
         val = getattr(run, field, None)
         if val is not None:
             data[field] = str(val) if not isinstance(val, (str, int, bool)) else val
+    _add_retry_and_browser_fields(data, run, compact=False)
 
     if hasattr(run, "output") and run.output is not None:
         try:
@@ -635,6 +700,7 @@ def _serialize_run_summary(run: Any) -> dict[str, Any]:
     if failed_blocks:
         summary["block_failures"] = {"total": len(failed_blocks)}
 
+    _add_retry_and_browser_fields(summary, run, compact=True)
     return {key: value for key, value in summary.items() if value is not None}
 
 
@@ -678,6 +744,7 @@ def _serialize_run_full(run: Any) -> dict[str, Any]:
         if value is not None:
             data[ts_field] = _jsonable(value)
 
+    _add_retry_and_browser_fields(data, run, compact=False)
     return {key: value for key, value in data.items() if value is not None}
 
 
@@ -744,6 +811,7 @@ _WORKFLOW_UPDATE_PRESERVED_TOP_LEVEL_FIELDS = (
     "run_sequentially",
     "sequential_key",
 )
+_WORKFLOW_UPDATE_PRESERVED_DEFINITION_FIELDS = ("retry_policy", "browser_settings", "completion_contract")
 
 
 def _deep_merge(base: Any, override: Any) -> Any:
@@ -1007,6 +1075,39 @@ async def _inject_workflow_update_top_level_settings(
         # Key-presence check (not `is not None`): a stored explicit None must survive omission too.
         if field in existing_workflow:
             raw[field] = existing_workflow[field]
+            changed = True
+
+    return _dump_definition_dict(raw, parsed_format) if changed else definition
+
+
+async def _inject_workflow_update_definition_settings(
+    definition: str,
+    fmt: str,
+    fetch_existing: Callable[[], Awaitable[dict[str, Any]]],
+) -> str:
+    """Keep the saved retry_policy, browser_settings and completion_contract when an update omits them; null clears.
+
+    Normalization writes an explicit null for every omitted key, and the server reads null as "clear".
+    """
+
+    raw, parsed_format = _load_definition_dict(definition, fmt)
+    if raw is None or parsed_format is None:
+        return definition
+    inner = raw.get("workflow_definition")
+    if not isinstance(inner, dict):
+        return definition
+
+    missing_fields = [field for field in _WORKFLOW_UPDATE_PRESERVED_DEFINITION_FIELDS if field not in inner]
+    if not missing_fields:
+        return definition
+
+    existing_definition = (await fetch_existing()).get("workflow_definition")
+    if not isinstance(existing_definition, dict):
+        return definition
+    changed = False
+    for field in missing_fields:
+        if existing_definition.get(field) is not None:
+            inner[field] = existing_definition[field]
             changed = True
 
     return _dump_definition_dict(raw, parsed_format) if changed else definition
@@ -1894,6 +1995,12 @@ async def skyvern_workflow_get(
     )
 
 
+def _run_list_extra_query(include_child_runs: bool, tags: list[str] | None) -> str:
+    params = [("include_child_runs", "true")] if include_child_runs else []
+    params.extend(("tags", tag) for tag in tags or [])
+    return urlencode(params, safe=":")
+
+
 async def skyvern_workflow_run_list(
     workflow_id: Annotated[str, "Workflow permanent ID (starts with wpid_)"],
     page: Annotated[int, Field(description="Page number (1-based)", ge=1)] = 1,
@@ -1918,6 +2025,17 @@ async def skyvern_workflow_run_list(
             )
         ),
     ] = False,
+    tags: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Filter by run tags, up to 20 terms. Each term is a label (production), a group (env:*), "
+                "or a group:label (env:prod). Terms in different groups must all match; labels in the "
+                "same group are alternatives. Only a run's current tag values match."
+            ),
+            max_length=20,
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     """List runs for a specific workflow. Use this when you have a workflow permanent ID
     and need to browse its run history with pagination and optional filters.
@@ -1935,6 +2053,7 @@ async def skyvern_workflow_run_list(
                 search_key=search_key,
                 error_code=error_code,
                 include_child_runs=include_child_runs,
+                tags=tags,
             )
             runs = await list_runs(page=page, page_size=page_size)
             has_more = False
@@ -1962,6 +2081,7 @@ async def skyvern_workflow_run_list(
                 error=make_error(ErrorCode.API_ERROR, str(e), "Check your API key and workflow run filters"),
             )
 
+    extra_query = _run_list_extra_query(include_child_runs, tags)
     return make_result(
         "skyvern_workflow_run_list",
         data={
@@ -1972,10 +2092,11 @@ async def skyvern_workflow_run_list(
             "count": len(runs),
             "has_more": has_more,
             "include_child_runs": include_child_runs,
+            **({"tags": tags} if tags else {}),
             "run_details_hint": _RUN_LIST_DETAILS_HINT,
             "sdk_equivalent": (
-                f"# No SDK argument yet — GET /v1/workflows/{workflow_id}/runs?include_child_runs=true"
-                if include_child_runs
+                f"# No SDK argument yet — GET /v1/workflows/{workflow_id}/runs?{extra_query}"
+                if extra_query
                 else (
                     f"await skyvern.get_workflow_runs_by_id(workflow_id={workflow_id!r}, "
                     f"page={page}, page_size={page_size})"
@@ -2084,7 +2205,12 @@ async def skyvern_workflow_create(
     fmt_label = "json_definition" if json_def is not None else "yaml_definition"
     folder_str = f", folder_id={folder_id!r}" if folder_id is not None else ""
     data["sdk_equivalent"] = f"await skyvern.create_workflow({fmt_label}=<definition>{folder_str})"
-    return make_result("skyvern_workflow_create", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_create",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_update(
@@ -2111,7 +2237,9 @@ async def skyvern_workflow_update(
     from the code. Existing code blocks are never migrated to those defaults.
 
     Preserve `workflow_definition.workflow_system_prompt` when updating — omitting it clears it; see
-    skyvern_workflow_get for the safe get → edit → update flow and format caveats."""
+    skyvern_workflow_get for the safe get → edit → update flow and format caveats. Omitting
+    `workflow_definition.retry_policy`, `workflow_definition.browser_settings` or
+    `workflow_definition.completion_contract` keeps the saved value; send null to clear it."""
     if err := validate_workflow_id(workflow_id, "skyvern_workflow_update"):
         return err
 
@@ -2138,6 +2266,7 @@ async def skyvern_workflow_update(
     try:
         definition = await _inject_workflow_update_proxy_default(definition, format, fetch_existing)
         definition = await _inject_workflow_update_top_level_settings(definition, format, fetch_existing)
+        definition = await _inject_workflow_update_definition_settings(definition, format, fetch_existing)
         definition = await _inject_workflow_update_code_block_prompt_defaults(definition, format, fetch_existing)
         definition = _inject_code_block_derived_steps(definition, format)
         definition, param_warnings = await _inject_workflow_update_parameters(definition, format, fetch_existing)
@@ -2212,7 +2341,12 @@ async def skyvern_workflow_update(
     data["sdk_equivalent"] = f"await skyvern.update_workflow({workflow_id!r}, {fmt_label}=<definition>)"
     if param_warnings:
         data["warnings"] = param_warnings
-    return make_result("skyvern_workflow_update", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_update",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_delete(
@@ -2364,6 +2498,15 @@ async def skyvern_workflow_run(
             "Null inherits from the workflow setting."
         ),
     ] = None,
+    browser_profile_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Browser profile (bp_...) to start this run's browser from, for this run only. "
+                "Null uses the workflow's own browser settings. Cannot be combined with browser_session_id."
+            )
+        ),
+    ] = None,
     verbosity: Annotated[
         Literal["summary", "full"],
         Field(description="Return compact run output or the full response, subject to the final size caps."),
@@ -2378,6 +2521,17 @@ async def skyvern_workflow_run(
     or use wait=false and poll with skyvern_workflow_status."""
     if err := validate_workflow_id(workflow_id, "skyvern_workflow_run"):
         return err
+
+    if browser_profile_id is not None and browser_session_id is not None:
+        return make_result(
+            "skyvern_workflow_run",
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                "browser_profile_id cannot be combined with browser_session_id: a live session is the browser for the run.",
+                "Pass either a browser session to continue in, or a browser profile to start from.",
+            ),
+        )
 
     parsed_params: dict[str, Any] | None = None
     if parameters is not None:
@@ -2424,6 +2578,7 @@ async def skyvern_workflow_run(
                 run_with=run_with,
                 max_steps_override=max_steps_override,
                 ai_fallback=ai_fallback,
+                browser_profile_id=browser_profile_id,
             )
             timer.mark("sdk")
         except asyncio.TimeoutError:
@@ -2464,7 +2619,11 @@ async def skyvern_workflow_run(
     wait_str = f", wait_for_completion=True, timeout={timeout_seconds}" if wait else ""
     overrides_str = "".join(
         f", {name}={value!r}"
-        for name, value in (("max_steps_override", max_steps_override), ("ai_fallback", ai_fallback))
+        for name, value in (
+            ("max_steps_override", max_steps_override),
+            ("ai_fallback", ai_fallback),
+            ("browser_profile_id", browser_profile_id),
+        )
         if value is not None
     )
     data["sdk_equivalent"] = (
@@ -2610,6 +2769,9 @@ async def skyvern_workflow_status(
     # back to the identifiers a poller needs so it never lands in the stripped envelope,
     # plus the download references, which are otherwise unreachable over MCP.
     minimal: dict[str, Any] = {"run_id": run_id, "status": summary_data.get("status")}
+    for retry_field in ("retry_pending", "next_attempt_at"):
+        if retry_field in summary_data:
+            minimal[retry_field] = summary_data[retry_field]
     if run_id.startswith("wr_"):
         minimal["sdk_equivalent"] = f"await skyvern_workflow_status(run_id={run_id!r}, verbosity='summary')"
     else:

@@ -1,0 +1,744 @@
+---
+title: "SMS numbers"
+description: "Set up phone numbers that receive 2FA codes by text message."
+slug: sdk-reference/sms-numbers
+keywords:
+  - "sms"
+  - "phone number"
+  - "twilio"
+  - "2fa"
+---
+
+{/* Generated from the Skyvern SDK source (signatures and docstrings). Do not edit by hand; change the SDK docstrings. */}
+
+Skyvern reads verification codes sent by text message to an enabled number. Use a Skyvern-managed number, or connect your Twilio account and enable one of its numbers. Twilio methods live on the `twilio` sub-client: `skyvern.twilio.<method>`.
+
+Every method here also accepts `request_options` (Python) or a final `requestOptions` argument (TypeScript) to override the timeout, retries or headers for one call; see [request options](/sdk-reference/overview#request-options).
+
+## Skyvern-managed numbers
+
+### list_managed_sms_numbers
+
+List the Skyvern-managed SMS numbers for the authenticated organization.
+
+<CodeGroup>
+```python Python
+await skyvern.list_managed_sms_numbers() -> list[OrganizationPhoneNumberResponse]
+```
+
+```typescript TypeScript
+skyvern.listManagedSmsNumbers(): Promise<OrganizationPhoneNumberResponse[]>
+```
+</CodeGroup>
+
+**Returns** `list[OrganizationPhoneNumberResponse]` · TypeScript `Promise<OrganizationPhoneNumberResponse[]>`
+
+<Accordion title="OrganizationPhoneNumberResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number_id` | `str` |  |
+| `organization_id` | `str` |  |
+| `sms_config_id` | `str` |  |
+| `phone_number` | `str` |  |
+| `provider` | `str` |  |
+| `credential_id` | `str \| None` |  |
+| `price_cents` | `int \| None` |  |
+| `billing_exempt` | `bool \| None` |  |
+| `status` | `"active" \| "disabled" \| "released" \| "quarantined" \| "provisioning" \| "quarantining" \| "releasing" \| "surrendering" \| "reversal_pending"` |  |
+| `cancel_at` | `datetime \| None` |  |
+| `quarantined_until` | `datetime \| None` |  |
+| `created_at` | `datetime` |  |
+| `modified_at` | `datetime` |  |
+| `deleted_at` | `datetime \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.list_managed_sms_numbers()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.listManagedSmsNumbers();
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### search_managed_sms_numbers
+
+Search for available US Skyvern-managed SMS numbers, optionally by area code.
+
+<CodeGroup>
+```python Python
+await skyvern.search_managed_sms_numbers(
+    *,
+    area_code: str | None = None,
+) -> list[AvailableManagedPhoneNumber]
+```
+
+```typescript TypeScript
+skyvern.searchManagedSmsNumbers(request?: SearchManagedSmsNumbersRequest): Promise<AvailableManagedPhoneNumber[]>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"area_code"} type={"str | None"}>
+Default: `None`
+</ParamField>
+
+**Returns** `list[AvailableManagedPhoneNumber]` · TypeScript `Promise<AvailableManagedPhoneNumber[]>`
+
+<Accordion title="AvailableManagedPhoneNumber fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number` | `str` |  |
+| `friendly_name` | `str \| None` |  |
+| `locality` | `str \| None` |  |
+| `region` | `str \| None` |  |
+| `iso_country` | `str \| None` |  |
+| `monthly_price_cents` | `int` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.search_managed_sms_numbers()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.searchManagedSmsNumbers();
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### provision_managed_sms_number
+
+Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
+
+<CodeGroup>
+```python Python
+await skyvern.provision_managed_sms_number(
+    *,
+    phone_number: str,
+) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.provisionManagedSmsNumber(request: ProvisionManagedNumberRequest): Promise<OrganizationPhoneNumberResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"phone_number"} type={"str"} required>
+</ParamField>
+
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
+
+<Accordion title="OrganizationPhoneNumberResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number_id` | `str` |  |
+| `organization_id` | `str` |  |
+| `sms_config_id` | `str` |  |
+| `phone_number` | `str` |  |
+| `provider` | `str` |  |
+| `credential_id` | `str \| None` |  |
+| `price_cents` | `int \| None` |  |
+| `billing_exempt` | `bool \| None` |  |
+| `status` | `"active" \| "disabled" \| "released" \| "quarantined" \| "provisioning" \| "quarantining" \| "releasing" \| "surrendering" \| "reversal_pending"` |  |
+| `cancel_at` | `datetime \| None` |  |
+| `quarantined_until` | `datetime \| None` |  |
+| `created_at` | `datetime` |  |
+| `modified_at` | `datetime` |  |
+| `deleted_at` | `datetime \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.provision_managed_sms_number(phone_number="+14155550123")
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.provisionManagedSmsNumber({ phone_number: "+14155550123" });
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### release_managed_sms_number
+
+For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
+
+<CodeGroup>
+```python Python
+await skyvern.release_managed_sms_number(
+    phone_number_id: str,
+) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.releaseManagedSmsNumber(phoneNumberId: string): Promise<OrganizationPhoneNumberResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"phone_number_id"} type={"str"} required>
+TypeScript: `phoneNumberId`
+</ParamField>
+
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
+
+<Accordion title="OrganizationPhoneNumberResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number_id` | `str` |  |
+| `organization_id` | `str` |  |
+| `sms_config_id` | `str` |  |
+| `phone_number` | `str` |  |
+| `provider` | `str` |  |
+| `credential_id` | `str \| None` |  |
+| `price_cents` | `int \| None` |  |
+| `billing_exempt` | `bool \| None` |  |
+| `status` | `"active" \| "disabled" \| "released" \| "quarantined" \| "provisioning" \| "quarantining" \| "releasing" \| "surrendering" \| "reversal_pending"` |  |
+| `cancel_at` | `datetime \| None` |  |
+| `quarantined_until` | `datetime \| None` |  |
+| `created_at` | `datetime` |  |
+| `modified_at` | `datetime` |  |
+| `deleted_at` | `datetime \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.release_managed_sms_number(phone_number_id="pn_123")
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.releaseManagedSmsNumber("pn_123");
+console.log(result);
+```
+</CodeGroup>
+
+## Twilio
+
+### twilio.create_credentials
+
+Validate and store Twilio credentials for the current organization.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.create_credentials(
+    *,
+    credential: TwilioCredential,
+) -> TwilioCredentialResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.createCredentials(request: CreateTwilioCredentialRequest): Promise<TwilioCredentialResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"credential"} type={"TwilioCredential"} required>
+</ParamField>
+
+**Returns** `TwilioCredentialResponse` · TypeScript `Promise<TwilioCredentialResponse>`
+
+<Accordion title="TwilioCredentialResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `credential` | `TwilioCredentialSafe \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.create_credentials(
+        credential={"account_sid": "AC123", "auth_token": "your-auth-token"},
+    )
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.createCredentials({
+    credential: { account_sid: "AC123", auth_token: "your-auth-token" },
+});
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### twilio.get_credentials
+
+Get the safe Twilio credential metadata for the current organization.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.get_credentials() -> TwilioCredentialResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.getCredentials(): Promise<TwilioCredentialResponse>
+```
+</CodeGroup>
+
+**Returns** `TwilioCredentialResponse` · TypeScript `Promise<TwilioCredentialResponse>`
+
+<Accordion title="TwilioCredentialResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `credential` | `TwilioCredentialSafe \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.get_credentials()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.getCredentials();
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### twilio.delete_credentials
+
+Remove the stored Twilio credentials after connected phone numbers are disabled.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.delete_credentials() -> dict[str, bool]
+```
+
+```typescript TypeScript
+skyvern.twilio.deleteCredentials(): Promise<Record<string, boolean>>
+```
+</CodeGroup>
+
+**Returns** `dict[str, bool]` · TypeScript `Promise<Record<string, boolean>>`
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.delete_credentials()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.deleteCredentials();
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### twilio.list_phone_numbers
+
+List SMS-capable phone numbers available in the connected Twilio account.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.list_phone_numbers() -> list[TwilioPhoneNumberInfo]
+```
+
+```typescript TypeScript
+skyvern.twilio.listPhoneNumbers(): Promise<TwilioPhoneNumberInfo[]>
+```
+</CodeGroup>
+
+**Returns** `list[TwilioPhoneNumberInfo]` · TypeScript `Promise<TwilioPhoneNumberInfo[]>`
+
+<Accordion title="TwilioPhoneNumberInfo fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `sid` | `str` |  |
+| `phone_number` | `str` |  |
+| `friendly_name` | `str` |  |
+| `sms_capable` | `bool` |  |
+| `current_sms_url` | `str \| None` |  |
+| `enabled` | `bool` |  |
+| `phone_number_id` | `str \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.list_phone_numbers()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.listPhoneNumbers();
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### twilio.list_registered_phone_numbers
+
+List the current organization's phone numbers registered for SMS forwarding.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.list_registered_phone_numbers(
+) -> list[OrganizationPhoneNumberResponse]
+```
+
+```typescript TypeScript
+skyvern.twilio.listRegisteredPhoneNumbers(): Promise<OrganizationPhoneNumberResponse[]>
+```
+</CodeGroup>
+
+**Returns** `list[OrganizationPhoneNumberResponse]` · TypeScript `Promise<OrganizationPhoneNumberResponse[]>`
+
+<Accordion title="OrganizationPhoneNumberResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number_id` | `str` |  |
+| `organization_id` | `str` |  |
+| `sms_config_id` | `str` |  |
+| `phone_number` | `str` |  |
+| `provider` | `str` |  |
+| `credential_id` | `str \| None` |  |
+| `price_cents` | `int \| None` |  |
+| `billing_exempt` | `bool \| None` |  |
+| `status` | `"active" \| "disabled" \| "released" \| "quarantined" \| "provisioning" \| "quarantining" \| "releasing" \| "surrendering" \| "reversal_pending"` |  |
+| `cancel_at` | `datetime \| None` |  |
+| `quarantined_until` | `datetime \| None` |  |
+| `created_at` | `datetime` |  |
+| `modified_at` | `datetime` |  |
+| `deleted_at` | `datetime \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.list_registered_phone_numbers()
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.listRegisteredPhoneNumbers();
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### twilio.enable_phone_number
+
+Enable SMS forwarding for a Twilio phone number in the current organization.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.enable_phone_number(
+    *,
+    phone_number_sid: str,
+    confirm_takeover: bool | None = ...,
+    credential_id: str | None = ...,
+) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.enablePhoneNumber(request: EnablePhoneNumberRequest): Promise<OrganizationPhoneNumberResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"phone_number_sid"} type={"str"} required>
+</ParamField>
+
+<ParamField path={"confirm_takeover"} type={"bool | None"}>
+Sent only when you pass it
+</ParamField>
+
+<ParamField path={"credential_id"} type={"str | None"}>
+Sent only when you pass it
+</ParamField>
+
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
+
+<Accordion title="OrganizationPhoneNumberResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number_id` | `str` |  |
+| `organization_id` | `str` |  |
+| `sms_config_id` | `str` |  |
+| `phone_number` | `str` |  |
+| `provider` | `str` |  |
+| `credential_id` | `str \| None` |  |
+| `price_cents` | `int \| None` |  |
+| `billing_exempt` | `bool \| None` |  |
+| `status` | `"active" \| "disabled" \| "released" \| "quarantined" \| "provisioning" \| "quarantining" \| "releasing" \| "surrendering" \| "reversal_pending"` |  |
+| `cancel_at` | `datetime \| None` |  |
+| `quarantined_until` | `datetime \| None` |  |
+| `created_at` | `datetime` |  |
+| `modified_at` | `datetime` |  |
+| `deleted_at` | `datetime \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.enable_phone_number(phone_number_sid="PN123")
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.enablePhoneNumber({ phone_number_sid: "PN123" });
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+### twilio.disable_phone_number
+
+Disable SMS forwarding for a phone number registered in the current organization.
+
+<CodeGroup>
+```python Python
+await skyvern.twilio.disable_phone_number(
+    *,
+    phone_number_id: str,
+) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.disablePhoneNumber(request: DisablePhoneNumberRequest): Promise<OrganizationPhoneNumberResponse>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"phone_number_id"} type={"str"} required>
+</ParamField>
+
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
+
+<Accordion title="OrganizationPhoneNumberResponse fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `phone_number_id` | `str` |  |
+| `organization_id` | `str` |  |
+| `sms_config_id` | `str` |  |
+| `phone_number` | `str` |  |
+| `provider` | `str` |  |
+| `credential_id` | `str \| None` |  |
+| `price_cents` | `int \| None` |  |
+| `billing_exempt` | `bool \| None` |  |
+| `status` | `"active" \| "disabled" \| "released" \| "quarantined" \| "provisioning" \| "quarantining" \| "releasing" \| "surrendering" \| "reversal_pending"` |  |
+| `cancel_at` | `datetime \| None` |  |
+| `quarantined_until` | `datetime \| None` |  |
+| `created_at` | `datetime` |  |
+| `modified_at` | `datetime` |  |
+| `deleted_at` | `datetime \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.twilio.disable_phone_number(phone_number_id="pn_123")
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.disablePhoneNumber({ phone_number_id: "pn_123" });
+console.log(result);
+```
+</CodeGroup>

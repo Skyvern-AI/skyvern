@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from pydantic import TypeAdapter
@@ -932,7 +933,7 @@ async def test_a_task_v2_roots_matched_code_is_stored_and_served_with_its_run_se
     assert stored is not None and run is not None
     api = await task_v2_service.build_task_v2_run_response(stored)
     await database.organizations.create_org_auth_token(org, OrganizationAuthTokenType.api, "tok_ffd")
-    deliver = AsyncMock(return_value=MagicMock(status_code=200, text=""))
+    deliver = AsyncMock(return_value=httpx.Response(200))
     monkeypatch.setattr(task_v2_service, "deliver_webhook_with_retries", deliver)
     await task_v2_service.send_task_v2_webhook(stored.model_copy(update={"webhook_callback_url": "https://h.test/x"}))
 

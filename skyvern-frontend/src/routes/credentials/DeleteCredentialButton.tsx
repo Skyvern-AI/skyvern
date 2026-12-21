@@ -18,14 +18,17 @@ import { TrashIcon } from "@radix-ui/react-icons";
 import { CredentialApiResponse } from "@/api/types";
 import { useHasCapability } from "@/store/PageSlots";
 type Props = {
+  dialog?: { open: boolean; onOpenChange: (open: boolean) => void };
   credential: CredentialApiResponse;
 };
 
-function DeleteCredentialButton({ credential }: Props) {
+function DeleteCredentialButton({ dialog, credential }: Props) {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
   const canDelete = useHasCapability("credential.delete");
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = dialog?.open ?? localOpen;
+  const setOpen = dialog?.onOpenChange ?? setLocalOpen;
 
   const deleteCredentialMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -54,25 +57,27 @@ function DeleteCredentialButton({ credential }: Props) {
 
   return (
     <>
-      <AdminOnlyTooltip allowed={canDelete}>
-        <TooltipProvider>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="icon"
-                variant="tertiary"
-                className="h-8 w-9"
-                aria-label="Delete credential"
-                disabled={!canDelete}
-                onClick={() => setOpen(true)}
-              >
-                <TrashIcon className="size-5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>Delete Credential</TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
-      </AdminOnlyTooltip>
+      {!dialog && (
+        <AdminOnlyTooltip allowed={canDelete}>
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="tertiary"
+                  className="h-8 w-9"
+                  aria-label="Delete credential"
+                  disabled={!canDelete}
+                  onClick={() => setOpen(true)}
+                >
+                  <TrashIcon className="size-5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Delete Credential</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        </AdminOnlyTooltip>
+      )}
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}

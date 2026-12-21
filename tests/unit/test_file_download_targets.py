@@ -13,7 +13,6 @@ import pytest
 
 from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, DownloadSaveIncompleteError, UnresolvableHost
-from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, sftp_service
@@ -1837,7 +1836,7 @@ async def test_prompt_selector_rejects_prior_block_filename_not_in_candidates(tm
     )
 
     with (
-        patch.object(LLMAPIHandlerFactory, "get_override_llm_api_handler", return_value=handler),
+        patch("skyvern.forge.sdk.workflow.models.block.get_org_aware_secondary_llm_api_handler", return_value=handler),
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
     ):
         mock_app.DATABASE.observer.get_workflow_run_block = AsyncMock(return_value=None)

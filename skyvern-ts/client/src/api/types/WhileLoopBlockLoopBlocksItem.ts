@@ -4,8 +4,11 @@ import type * as Skyvern from "../index.js";
 
 export type WhileLoopBlockLoopBlocksItem =
     | Skyvern.WhileLoopBlockLoopBlocksItem.Action
+    | Skyvern.WhileLoopBlockLoopBlocksItem.AgentStep
     | Skyvern.WhileLoopBlockLoopBlocksItem.Code
+    | Skyvern.WhileLoopBlockLoopBlocksItem.ComputerUse
     | Skyvern.WhileLoopBlockLoopBlocksItem.Conditional
+    | Skyvern.WhileLoopBlockLoopBlocksItem.DataExport
     | Skyvern.WhileLoopBlockLoopBlocksItem.DownloadToS3
     | Skyvern.WhileLoopBlockLoopBlocksItem.EmailInbox
     | Skyvern.WhileLoopBlockLoopBlocksItem.Extraction
@@ -18,19 +21,23 @@ export type WhileLoopBlockLoopBlocksItem =
     | Skyvern.WhileLoopBlockLoopBlocksItem.GotoUrl
     | Skyvern.WhileLoopBlockLoopBlocksItem.HttpRequest
     | Skyvern.WhileLoopBlockLoopBlocksItem.HumanInteraction
+    | Skyvern.WhileLoopBlockLoopBlocksItem.IntegrationAction
     | Skyvern.WhileLoopBlockLoopBlocksItem.Login
     | Skyvern.WhileLoopBlockLoopBlocksItem.Navigation
     | Skyvern.WhileLoopBlockLoopBlocksItem.PdfFill
     | Skyvern.WhileLoopBlockLoopBlocksItem.PdfParser
+    | Skyvern.WhileLoopBlockLoopBlocksItem.PowerbiQuery
     | Skyvern.WhileLoopBlockLoopBlocksItem.PrintPage
     | Skyvern.WhileLoopBlockLoopBlocksItem.SendEmail
     | Skyvern.WhileLoopBlockLoopBlocksItem.SplitPdf
     | Skyvern.WhileLoopBlockLoopBlocksItem.Task
     | Skyvern.WhileLoopBlockLoopBlocksItem.TaskV2
+    | Skyvern.WhileLoopBlockLoopBlocksItem.Terminate
     | Skyvern.WhileLoopBlockLoopBlocksItem.TextPrompt
     | Skyvern.WhileLoopBlockLoopBlocksItem.UploadToS3
     | Skyvern.WhileLoopBlockLoopBlocksItem.Validation
     | Skyvern.WhileLoopBlockLoopBlocksItem.Wait
+    | Skyvern.WhileLoopBlockLoopBlocksItem.WebSearch
     | Skyvern.WhileLoopBlockLoopBlocksItem.WhileLoop
     | Skyvern.WhileLoopBlockLoopBlocksItem.WorkflowTrigger;
 
@@ -39,12 +46,24 @@ export namespace WhileLoopBlockLoopBlocksItem {
         block_type: "action";
     }
 
+    export interface AgentStep extends Skyvern.AgentStepBlock {
+        block_type: "agent_step";
+    }
+
     export interface Code extends Skyvern.CodeBlock {
         block_type: "code";
     }
 
+    export interface ComputerUse extends Skyvern.ComputerUseBlock {
+        block_type: "computer_use";
+    }
+
     export interface Conditional extends Skyvern.ConditionalBlock {
         block_type: "conditional";
+    }
+
+    export interface DataExport extends Skyvern.DataExportBlock {
+        block_type: "data_export";
     }
 
     export interface DownloadToS3 extends Skyvern.DownloadToS3Block {
@@ -95,6 +114,10 @@ export namespace WhileLoopBlockLoopBlocksItem {
         block_type: "human_interaction";
     }
 
+    export interface IntegrationAction extends Skyvern.IntegrationActionBlock {
+        block_type: "integration_action";
+    }
+
     export interface Login extends Skyvern.LoginBlock {
         block_type: "login";
     }
@@ -109,6 +132,10 @@ export namespace WhileLoopBlockLoopBlocksItem {
 
     export interface PdfParser extends Skyvern.PdfParserBlock {
         block_type: "pdf_parser";
+    }
+
+    export interface PowerbiQuery extends Skyvern.PowerBiQueryBlock {
+        block_type: "powerbi_query";
     }
 
     export interface PrintPage extends Skyvern.PrintPageBlock {
@@ -131,6 +158,10 @@ export namespace WhileLoopBlockLoopBlocksItem {
         block_type: "task_v2";
     }
 
+    export interface Terminate extends Skyvern.TerminateBlock {
+        block_type: "terminate";
+    }
+
     export interface TextPrompt extends Skyvern.TextPromptBlock {
         block_type: "text_prompt";
     }
@@ -145,6 +176,10 @@ export namespace WhileLoopBlockLoopBlocksItem {
 
     export interface Wait extends Skyvern.WaitBlock {
         block_type: "wait";
+    }
+
+    export interface WebSearch extends Skyvern.WebSearchBlock {
+        block_type: "web_search";
     }
 
     export interface WhileLoop extends Skyvern.WhileLoopBlock {

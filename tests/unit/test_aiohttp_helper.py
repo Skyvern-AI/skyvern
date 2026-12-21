@@ -354,12 +354,18 @@ async def test_aiohttp_request_response_json_decoding() -> None:
 
 
 DEEPLY_NESTED_JSON = "[" * 30000 + "]" * 30000
+SPLIT_UTF8_TEXT = "a" * (16 * 1024 - 1) + "€" + "b" * (64 * 1024)
 RESPONSE_SIZE_LIMIT_BODIES: dict[str, tuple[bytes, str]] = {
     "/latin1-json": ('{"name": "caf\u00e9"}'.encode("iso-8859-1"), "application/json; charset=iso-8859-1"),
     "/mislabelled-json": ('{"name": "caf\u00e9"}'.encode(), "application/json; charset=iso-8859-1"),
     "/bom-json": ('{"name": "caf\u00e9"}'.encode("utf-8-sig"), "application/json; charset=utf-8"),
     "/utf16be-json": ('{"id": "123"}\n'.encode("utf-16-be"), "application/json; charset=utf-16-be"),
     "/deep-json": (DEEPLY_NESTED_JSON.encode(), "application/json"),
+    "/utf7": (b"+AOk-\xff", "text/plain; charset=utf-7"),
+    "/hex": (b"caf\xc3\xa9\xff", "text/plain; charset=hex"),
+    "/large-json": ('{"name": "café"}'.encode().rjust(64 * 1024 + 3), "application/json; charset=utf-8"),
+    "/split-utf8": (SPLIT_UTF8_TEXT.encode(), "text/plain; charset=utf-8"),
+    "/incomplete-iso2022": (b"a" * 80_000 + b"\x1b&" + b" " * 10, "text/plain; charset=iso-2022-jp"),
 }
 
 
@@ -377,6 +383,16 @@ RESPONSE_SIZE_LIMIT_BODIES: dict[str, tuple[bytes, str]] = {
         pytest.param("/bom-json", True, True, {"name": "caf\u00e9"}, id="bom-json-relay"),
         pytest.param("/utf16be-json", False, True, {"id": "123"}, id="utf16be-json"),
         pytest.param("/deep-json", False, True, DEEPLY_NESTED_JSON, id="deep-json"),
+        pytest.param("/utf7", False, True, "+AOk-\ufffd", id="utf7"),
+        pytest.param("/utf7", True, True, "+AOk-\ufffd", id="utf7-relay"),
+        pytest.param("/hex", False, True, "café\ufffd", id="hex"),
+        pytest.param("/hex", True, True, "café\ufffd", id="hex-relay"),
+        pytest.param("/large-json", False, True, {"name": "café"}, id="large-json"),
+        pytest.param("/large-json", True, True, {"name": "café"}, id="large-json-relay"),
+        pytest.param("/split-utf8", False, True, SPLIT_UTF8_TEXT, id="split-utf8"),
+        pytest.param("/split-utf8", True, True, SPLIT_UTF8_TEXT, id="split-utf8-relay"),
+        pytest.param("/incomplete-iso2022", False, True, "a" * 80_000 + "\ufffd", id="incomplete-iso2022"),
+        pytest.param("/incomplete-iso2022", True, True, "a" * 80_000 + "\ufffd", id="incomplete-iso2022-relay"),
     ],
 )
 async def test_aiohttp_request_response_size_limit(
@@ -418,7 +434,7 @@ async def test_aiohttp_request_response_size_limit(
             assert "private-value" not in str(exc_info.value)
         else:
             status, _headers, body = await aiohttp_request(
-                "GET", url, response_limit_bytes=64 * 1024, use_controlled_egress=use_relay, read_body=read_body
+                "GET", url, response_limit_bytes=128 * 1024, use_controlled_egress=use_relay, read_body=read_body
             )
             assert status == 200
             assert body == expected

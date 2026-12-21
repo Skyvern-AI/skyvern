@@ -1208,6 +1208,14 @@ class SkyvernLitellmProvider(LitellmProvider):
         self._observer = observer
         self._model_call_indices = count(1)
 
+    @property
+    def base_url(self) -> str | None:
+        return self._base_url
+
+    @property
+    def api_key(self) -> str | None:
+        return self._api_key
+
     def get_model(self, model_name: str | None) -> Model:
         return SkyvernLitellmModel(
             model=model_name or get_default_model(),

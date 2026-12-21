@@ -24,6 +24,7 @@ import {
 import { SelectPortalContainer } from "@/components/ui/select";
 import { cn } from "@/util/utils";
 import type { CredentialModalType } from "../useCredentialModalState";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import "./credentialWindow.css";
 
 const words = {
@@ -35,11 +36,13 @@ const words = {
 export function Hint({
   side,
   disabled = false,
+  open = false,
   text,
   children,
 }: {
   side?: "top" | "bottom";
   disabled?: boolean;
+  open?: boolean;
   text: string;
   children: ReactNode;
 }) {
@@ -48,13 +51,22 @@ export function Hint({
   return (
     <TooltipPrimitive.Provider delayDuration={200}>
       <TooltipPrimitive.Root
-        open={visible && !disabled}
-        onOpenChange={(next) => setVisible(next && !disabled)}
+        open={open || (visible && !disabled)}
+        onOpenChange={(next) => {
+          // Between blur and focus, removing the tip makes the dialog take the focus.
+          if (!next && document.activeElement === document.body)
+            requestAnimationFrame(() => setVisible(false));
+          else setVisible(next && !disabled);
+        }}
       >
         <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
         <TooltipPrimitive.Portal container={container}>
           <TooltipPrimitive.Content
             className="cw-tip"
+            onPointerDownOutside={(event) => {
+              if (event.detail.originalEvent.defaultPrevented)
+                event.preventDefault();
+            }}
             onEscapeKeyDown={(event) => {
               event.preventDefault();
               setVisible(false);
@@ -225,23 +237,36 @@ export function Field({
   );
 }
 
-export function RotateIpButton({
+export function RoundButton({
+  label,
+  labelOpen,
+  className,
   disabled,
-  onRotate,
+  onClick,
+  children,
 }: {
-  disabled: boolean;
-  onRotate: () => void;
+  label: string;
+  labelOpen?: boolean;
+  className?: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
 }) {
   return (
-    <Hint text="Get a new IP address">
+    <Hint text={label} open={labelOpen}>
       <button
-        className="cw-round"
+        className={cn("cw-round", className)}
         type="button"
-        aria-label="Get a new IP address"
-        onClick={onRotate}
+        aria-label={label}
+        // Keeps the label open through a click, so it shows what the button does next.
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={(event) => {
+          event.preventDefault();
+          onClick();
+        }}
         disabled={disabled}
       >
-        <ReloadIcon />
+        {children}
       </button>
     </Hint>
   );
@@ -402,6 +427,7 @@ export function CredentialWindow({
   saving: boolean;
   onSave: () => void;
 }) {
+  const isPhone = useIsBelowMd();
   const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const nameId = useId();
@@ -429,7 +455,7 @@ export function CredentialWindow({
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           const content = event.currentTarget as HTMLElement;
-          if (edit) content.focus();
+          if (edit || isPhone) content.focus();
           else
             content
               .querySelector<HTMLInputElement>(".cw-fields input")

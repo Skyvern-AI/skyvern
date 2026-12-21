@@ -137,6 +137,9 @@ async def test_run_ember_agent_finalizes_false_gate_on_turn_span(
             pending_build_test_prestarts={},
             pending_scout_challenge_detachers=[],
             live_narrative_task=None,
+            running_browser_pin=None,
+            running_browser_lease_generation=None,
+            running_browser_record=None,
         )
         record_gate_decision(
             ctx,

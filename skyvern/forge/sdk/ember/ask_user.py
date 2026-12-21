@@ -909,8 +909,7 @@ async def approve_account_picks(
     policy: RequestPolicy, organization_id: str, interaction: QuestionInteraction
 ) -> list[dict[str, str]]:
     """Approve each account-part pick and marked choice that is still an active Google row, before any dispatch in this
-    turn reads the approved set, and return the picks left unapproved. Typed text is the user's words for this turn
-    only, like a chat message."""
+    turn reads the approved set, and return the picks left unapproved."""
     picks = [(connection_id, "account_part") for connection_id in interaction.account_picks()]
     picks += [(connection_id, "marked_choice") for connection_id in interaction.picked_choice_connection_ids()]
     if not picks:
@@ -970,8 +969,7 @@ async def ask_user(ctx: EmberContext, arguments: AskUserArguments, tool_call_id:
             "status": "unknown_account",
             "error": (
                 f"Not an active connected Google account: {', '.join(unknown)}. A choice can mark only an active "
-                "Google account; a name the user types in the answer counts for this turn only, like a chat "
-                "message."
+                "Google account."
             ),
         }
     interaction = create_question_interaction(

@@ -20,6 +20,8 @@ export interface BrowserSessionResponse {
     timeout?: number;
     /** Url for connecting to the browser */
     browser_address?: string;
+    /** Whether the browser address was withheld because this caller cannot connect */
+    browser_address_redacted?: boolean;
     /** Url for the browser session page */
     app_url?: string;
     /** A list of extensions installed in the browser session. */
@@ -30,6 +32,10 @@ export interface BrowserSessionResponse {
     browser_profile_id?: string;
     /** Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. */
     generate_browser_profile?: boolean;
+    /** Browser settings requested when the session was created. */
+    browser_settings?: Skyvern.BrowserSettings;
+    /** What the browser reported after launch for the requested settings. Null until it is measured, and always null when no settings were requested. */
+    browser_settings_receipt?: Skyvern.BrowserSettingsReceipt;
     /** Whether the browser session supports VNC streaming */
     vnc_streaming_supported?: boolean;
     /** The path where the browser session downloads files */
@@ -42,10 +48,27 @@ export interface BrowserSessionResponse {
     started_at?: string;
     /** Timestamp when the session was completed */
     completed_at?: string;
+    /** ID of the user who created the session, or `copilot`. `copilot` means Ember. */
+    created_by?: string;
     /** Timestamp when the session was created (the timestamp for the initial request) */
     created_at: string;
     /** Timestamp when the session was last modified */
     modified_at: string;
     /** Timestamp when the session was deleted, if applicable */
     deleted_at?: string;
+    /** Advisory message about how the request was adjusted, if it was. Set when a requested timeout above the maximum was capped at creation, when an extension was granted less than it asked for, or when an extension was accepted but not yet confirmed; null otherwise. */
+    warning?: string;
+    /** "external" for a browser the caller registered and runs itself; "managed" for one Skyvern runs. */
+    source?: BrowserSessionResponse.Source;
+    /** Seconds left before a registered external browser's fixed deadline. Null for managed sessions and once the session has ended. */
+    remaining_lifetime_seconds?: number;
+}
+
+export namespace BrowserSessionResponse {
+    /** "external" for a browser the caller registered and runs itself; "managed" for one Skyvern runs. */
+    export const Source = {
+        Managed: "managed",
+        External: "external",
+    } as const;
+    export type Source = (typeof Source)[keyof typeof Source];
 }

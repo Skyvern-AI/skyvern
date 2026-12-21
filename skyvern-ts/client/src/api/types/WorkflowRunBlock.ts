@@ -6,6 +6,7 @@ export interface WorkflowRunBlock {
     workflow_run_block_id: string;
     block_workflow_run_id?: string;
     workflow_run_id: string;
+    attempt_number?: number;
     organization_id: string;
     description?: string;
     parent_workflow_run_block_id?: string;
@@ -19,6 +20,8 @@ export interface WorkflowRunBlock {
     engine?: Skyvern.RunEngine;
     task_id?: string;
     url?: string;
+    final_url?: string;
+    finish_reason?: string;
     navigation_goal?: string;
     navigation_payload?: WorkflowRunBlock.NavigationPayload;
     data_extraction_goal?: string;
