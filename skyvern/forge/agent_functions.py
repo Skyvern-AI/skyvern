@@ -174,7 +174,11 @@ if TYPE_CHECKING:
     )
     from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
-    from skyvern.forge.sdk.workflow.models.code_block_recorder import DocumentFailureReceipt, RecordingPage
+    from skyvern.forge.sdk.workflow.models.code_block_recorder import (
+        DocumentFailureReceipt,
+        NavigationObservation,
+        RecordingPage,
+    )
     from skyvern.forge.sdk.workflow.models.tags import CallerType
     from skyvern.forge.sdk.workflow.models.workflow import (
         Workflow,
@@ -490,6 +494,7 @@ class CodeBlockEngineFailure:
     sign_in_form_visible: bool | None = None
     # Unredacted; associated_navigation_output masks it where it is persisted.
     document_failure: DocumentFailureReceipt | None = None
+    navigation_observation: NavigationObservation | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None

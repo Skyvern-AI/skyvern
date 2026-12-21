@@ -381,6 +381,7 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     RecordingPage,
     is_element_handle,
     json_safe_recorder_output,
+    navigation_observation_from_exception,
     page_shows_sign_in_form,
     user_code_line_from_exception,
 )
@@ -11754,6 +11755,8 @@ async def wrapper({default_args}):
                                 failure_output["associated_navigation"] = associated_navigation_output(
                                     secure_failure.document_failure, workflow_run_context, serialized_parameter_values
                                 )
+                            if secure_failure.navigation_observation is not None:
+                                failure_output["navigation_observation"] = asdict(secure_failure.navigation_observation)
                             if secure_failure.denied_exception_class is not None:
                                 failure_output["runner_exception_class"] = secure_failure.denied_exception_class
                             if secure_failure.code_failure is not None:
@@ -12383,6 +12386,7 @@ async def wrapper({default_args}):
                 if inline_document_failure is not None
                 else None
             )
+            inline_navigation_observation = navigation_observation_from_exception(e)
             legacy_healable = self._is_healable_page_failure(
                 e,
                 recording_page,
@@ -12442,13 +12446,14 @@ async def wrapper({default_args}):
                     organization_id=organization_id,
                 )
                 block_row_output = download_aware_failure_output or failure_output
-                if code_failure is not None:
-                    # Only the block row carries it, for the run view and the run's errors list: what later
+                if code_failure is not None or inline_navigation_observation is not None:
+                    # Only the block row carries these, for the run view and the run's errors list: what later
                     # blocks and loop outputs read stays the recorded value above.
-                    block_row_output = {
-                        **(block_row_output or build_block_failure_output(failure_reason, [])),
-                        "code_failure": code_failure,
-                    }
+                    block_row_output = dict(block_row_output or build_block_failure_output(failure_reason, []))
+                    if inline_navigation_observation is not None:
+                        block_row_output["navigation_observation"] = asdict(inline_navigation_observation)
+                    if code_failure is not None:
+                        block_row_output["code_failure"] = code_failure
                 return await self.build_block_result(
                     success=False,
                     failure_reason=_with_fallback_note(failure_reason, note),
