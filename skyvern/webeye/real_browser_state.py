@@ -537,11 +537,9 @@ class RealBrowserState(BrowserState):
         # The run that saw this browser end unexpectedly, and how. Unlike the diagnostic it survives a context
         # rebuild, so that run never gets the browser back; a later run that reuses this state does not see it.
         self._connection_loss: tuple[str | None, BrowserStateDiagnostic] | None = None
-        # HTTP status of the most recent navigate_to_url (None until one runs, or when it produced no
-        # response). Read by the Task V3 loop to classify a dead/removed starting URL; v1 ignores it.
-        self.last_navigation_status: int | None = None
-        # The URL that status came back on, recorded from the same response so the pair cannot disagree.
-        self.last_navigation_url: str | None = None
+        # The most recent navigate_to_url's HTTP error response (status >= 400) and whether its document is
+        # still showing. Task V3 setup reports it on its starting page to the model; v1 ignores it.
+        self.last_navigation_error: StartUrlSiteError | None = None
         self.last_navigation_site_error: StartUrlSiteError | None = None
         self._action_site_error: tuple[str, datetime | None, tuple[str, int], StartUrlSiteError] | None = None
         # The proxy this browser was actually built with. Downstream layers see only a flattened
@@ -1106,6 +1104,12 @@ class RealBrowserState(BrowserState):
     def _site_error_for_response(self, page: Page, response: Response | None) -> StartUrlSiteError | None:
         return self.site_request_error(page, getattr(response, "request", None), getattr(response, "status", None))
 
+    def _error_response(self, page: Page, response: Response | None) -> StartUrlSiteError | None:
+        status = getattr(response, "status", None)
+        if type(status) is not int or status < 400:
+            return None
+        return self._response_document(page, getattr(response, "request", None), status)
+
     @staticmethod
     def observe_action_frame(page: Page, frame: Frame) -> None:
         # Reuse the commit event on the selected child only. Raw CDP frames expose their loader directly.
@@ -1208,6 +1212,11 @@ class RealBrowserState(BrowserState):
     ) -> StartUrlSiteError | None:
         if type(status) is not int or not 500 <= status < 600:
             return None
+        return self._response_document(page, request, status, frame=frame)
+
+    def _response_document(
+        self, page: Page, request: Request | None, status: int, *, frame: Frame | None = None
+    ) -> StartUrlSiteError | None:
         document_id = getattr(request, "loader_id", None) or getattr(getattr(request, "_impl_obj", None), "_guid", None)
         if type(document_id) is not str:
             return None
@@ -1263,22 +1272,17 @@ class RealBrowserState(BrowserState):
         wait_until: Literal["load", "domcontentloaded", "commit"] = "load",
     ) -> int | None:
         self.last_navigation_site_error = None
+        self.last_navigation_error = None
         self._refuse_after_connection_loss()
         cover_opened_redacted_values(page, url)
-        landed_url: str | None = None
         site_error: StartUrlSiteError | None = None
+        error_response: StartUrlSiteError | None = None
 
         async def goto(strategy: str) -> object:
-            nonlocal landed_url, site_error
+            nonlocal site_error, error_response
             response = await page.goto(url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy)
-            # Read off the SAME response the status is read from (duck-typed like _navigation_status:
-            # whichever engine's response object this is, its url is the last redirect hop's). The settle
-            # wait inside navigate_with_retry and the challenge-solver wait below both give a client-side
-            # redirect time to move page.url off the URL the status belongs to, so a later read of the
-            # page would pair the status with a page the status was never about (SKY-16271).
-            response_url = getattr(response, "url", None)
-            landed_url = response_url if isinstance(response_url, str) else None
             site_error = self._site_error_for_response(page, response)
+            error_response = self._error_response(page, response)
             return response
 
         browser_context = getattr(self, "_browser_context", None)
@@ -1317,8 +1321,7 @@ class RealBrowserState(BrowserState):
             raise
         finally:
             page.remove_listener("request", _on_request)
-        self.last_navigation_status = status
-        self.last_navigation_url = landed_url
+        self.last_navigation_error = error_response
         self.last_navigation_site_error = site_error
         await self.record_navigation_result(None, url=url)
         await self._wait_for_challenge_solver(page=page)

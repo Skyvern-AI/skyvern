@@ -43,6 +43,7 @@ from skyvern.forge.taskv3.tools import (
     OBSERVE_URL_MAX_CHARS,
     PageProvider,
     TotpCodeAuthorizer,
+    refuse_secret_url_on_unverified_host,
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext
 from skyvern.services.otp_service import (
@@ -971,6 +972,7 @@ def build_auth_tools(
         navigated = False
         cookies_before = await _cookie_jar(page)
         response_watch = _ResponseWatch(page)
+        await refuse_secret_url_on_unverified_host(page, url)
         # The link comes from an email the target site controls, so it clears the same SSRF gate as the
         # step engine's goto, redirect chain included.
         try:

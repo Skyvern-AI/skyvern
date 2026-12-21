@@ -220,7 +220,6 @@ from skyvern.forge.sdk.experimentation.transient_ui_capture import (
     resolve_transient_ui_capture_arm,
     transient_ui_capture_arm,
 )
-from skyvern.forge.sdk.experimentation.workflow_block_engine import task_v3_disabled
 from skyvern.forge.sdk.fail_fast.shadow import record_fail_fast_shadow
 from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.forge.sdk.log_artifacts import save_step_logs, save_task_logs
@@ -270,7 +269,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     ComputerUseBlock,
     FileDownloadBlock,
     ValidationBlock,
-    _task_block_supports_v3,
+    _is_goto_only,
+    _runs_task_v3,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
@@ -283,13 +283,11 @@ from skyvern.forge.taskv3.goal_check import (
     GOAL_CHECK_PROMPT_NAME,
     GoalJudge,
 )
-from skyvern.forge.taskv3.goal_composition import CodeProgressRecord, StartUrlDownload
-from skyvern.forge.taskv3.handoff_redaction import string_leaves
+from skyvern.forge.taskv3.goal_composition import CodeProgressRecord, StartingPage, StartUrlDownload
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
     COMPLETION_GATE_GUARD,
     DEFAULT_MAX_SETTLE_DEFERRALS,
-    NAVIGATION_DEAD_END_STATUSES,
     DownloadSettle,
     DownloadUntil,
     DownloadWait,
@@ -487,7 +485,7 @@ from skyvern.webeye.computer_surface import (
 )
 from skyvern.webeye.dom_inspection import read_current_url
 from skyvern.webeye.native_downloads import NativeDownloadAttempt, NativeDownloads
-from skyvern.webeye.navigation import StartUrlSiteError
+from skyvern.webeye.navigation import StartUrlSiteError, record_task_nav_error_code
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat, ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import (
@@ -830,8 +828,6 @@ def _taskv3_row_response(outcome: dict[str, Any]) -> str | None:
     status = outcome.get("http_status")
     if isinstance(status, int):
         notes.append(f"HTTP {status}")
-    if outcome.get("navigation_dead_end") is not None:
-        notes.append("dead end")
     transitioned = outcome.get("page_transitioned")
     if isinstance(transitioned, bool):
         notes.append("page changed" if transitioned else "same page")
@@ -3473,6 +3469,7 @@ class ForgeAgent:
         recovery_capture_publisher: RecoveryCapturePublisher | None = None,
         start_url_download: StartUrlDownload | None = None,
         start_url_site_error: StartUrlSiteError | None = None,
+        starting_page: StartingPage | None = None,
     ) -> tuple[Step, Task]:
         """Run a whole task via the native Task V3 tool-loop (one persistent conversation).
 
@@ -3504,8 +3501,6 @@ class ForgeAgent:
         )
         from skyvern.forge.taskv3.handoff_redaction import (
             MAX_PERSISTED_FINISH_REASON_CHARS,
-            caller_authored_block_urls,
-            caller_known_published_urls,
             mask_signed_urls_in_text,
             sanitize_handoff_url,
         )
@@ -3531,15 +3526,6 @@ class ForgeAgent:
         starting_url_is_current = (
             task_block is not None and task.url is not None and canonical_url(start_page.url) == canonical_url(task.url)
         )
-        # A block reuses the browser across blocks, so neither the landing status nor its URL belongs
-        # to this block's start; only a bare task names a starting page in the dead-end verdict.
-        initial_navigation_url: str | None = None
-        if task_block is None and not workflow_owned_recovery:
-            # The pair setup recorded, not the page's URL now: the status belongs to the landed response
-            # (page.goto returns the last redirect hop), and the settle and challenge-solver waits that
-            # follow it give a client-side redirect time to move the page somewhere the status was never
-            # about. Reading the page here would name that destination as the page that 404ed.
-            initial_navigation_url = browser_state.last_navigation_url
 
         async def _page_provider() -> Any:
             # must_get (not get): recovers a crashed/closed page via _reopen_lost_working_page,
@@ -3577,6 +3563,15 @@ class ForgeAgent:
             secret_input_placeholders(workflow_run_context) if workflow_run_context is not None else frozenset()
         )
         context = skyvern_context.current()
+        if starting_page is not None and starting_page.error is not None:
+            # No tool saw this load fail, so its driver code is kept here the way navigate keeps a failed load's.
+            await record_task_nav_error_code(task.task_id, starting_page.error)
+        if (
+            starting_page is not None
+            and starting_page.still_showing is not None
+            and not await starting_page.still_showing()
+        ):
+            starting_page = None
         turn_dom_arm: RunArm = "unrandomized"
         if context:
             # Once for the whole run, before anything reads it: the tool list is built from these reads,
@@ -3754,26 +3749,6 @@ class ForgeAgent:
                 span_count=sum(shown.spans for shown in presented_fields.values()),
                 withheld_reasons=withheld,
             )
-
-        # A BARE task's `url`/`navigation_goal` are the caller's own typed text -- not the composed
-        # `goal` above, which also carries a prior block's handoff prose. Inside a workflow run neither
-        # field is caller-typed any more: both are Jinja-rendered from a context holding prior blocks'
-        # page-derived output, so the sources are the block's unrendered definition strings, read at the
-        # block seam before that render. Nothing pinned for this task -> host only, never the rendered
-        # fields (SKY-16271).
-        verdict_known_urls = (
-            caller_known_published_urls(task.url, task.navigation_goal)
-            if task_block is None and not task.workflow_run_id
-            else caller_authored_block_urls(
-                context,
-                workflow_run_id=task.workflow_run_id,
-                block_label=task_block.label if task_block is not None else None,
-            )
-        )
-        payload_strings = string_leaves(coerce_v3_parameters(task.navigation_payload))
-        task_target_urls = caller_known_published_urls(
-            task.url, task.navigation_goal, *payload_strings, keep_query=True
-        )
 
         def _label_secret_values() -> Collection[str]:
             # Read per verdict, not once here: a run resolves credentials and codes as it goes, and a
@@ -4909,17 +4884,10 @@ class ForgeAgent:
                 initial_navigation_status=(
                     start_url_site_error.status
                     if start_url_site_error is not None and await start_url_site_error.is_current()
-                    else browser_state.last_navigation_status
-                    if task_block is None
-                    and not workflow_owned_recovery
-                    and browser_state.last_navigation_status in NAVIGATION_DEAD_END_STATUSES
                     else None
                 ),
                 initial_target_document_check=start_url_site_error.is_current if start_url_site_error else None,
-                initial_navigation_url=initial_navigation_url,
-                initial_navigation_requested_url=task.url,
-                caller_known_urls=verdict_known_urls,
-                task_target_urls=task_target_urls,
+                starting_page=starting_page,
                 label_secret_values=_label_secret_values,
                 login_identifier_tokens=_login_identifier_tokens,
                 swapped_literal_tokens=swapped_literal_tokens,
@@ -4968,6 +4936,12 @@ class ForgeAgent:
             tool_calls=outcome.tool_calls,
             action_steps=outcome.action_steps,
             block_type=block_type,
+            starting_page_status=starting_page.status if starting_page else None,
+            starting_page_error=(
+                (starting_page.error.nav_error_code or type(starting_page.error).__name__)
+                if starting_page and starting_page.error
+                else None
+            ),
         )
         completion_rejection: str | None = None
         rejection_guard: str | None = None
@@ -5520,6 +5494,8 @@ class ForgeAgent:
         pre_resolved_browser_state: BrowserState | None = None,
         start_url_download: StartUrlDownload | None = None,
         start_url_site_error: StartUrlSiteError | None = None,
+        runs_task_v3: bool | None = None,
+        starting_page: StartingPage | None = None,
     ) -> Tuple[Step, DetailedAgentStepOutput | None, Step | None]:
         # set the step_id and task_id in the context
         context = skyvern_context.ensure_context()
@@ -5664,19 +5640,22 @@ class ForgeAgent:
                 list_files_before = list_files_before + browser_session_downloaded_files
             # Check some conditions before executing the step, throw an exception if the step can't be executed
             await app.AGENT_FUNCTION.validate_step_execution(task, step)
+            if runs_task_v3 is None:
+                runs_task_v3 = await _runs_task_v3(task, task_block, engine)
 
-            (
-                step,
-                browser_state,
-                detailed_output,
-            ) = await self.initialize_execution_state(
+            starting_pages: list[StartingPage] = []
+            step, browser_state, detailed_output = await self.initialize_execution_state(
                 task,
                 step,
                 workflow_run,
                 browser_session_id,
                 pre_resolved_browser_state=pre_resolved_browser_state,
                 engine=engine,
+                # A bare Task V3 task's model is told how its start URL loaded, instead of the step failing on it.
+                on_starting_page=starting_pages.append if runs_task_v3 and task_block is None else None,
             )
+            if starting_pages:
+                starting_page = starting_pages[0]
             if start_url_site_error is None and isinstance(
                 evidence := getattr(detailed_output, "start_url_site_error", None), StartUrlSiteError
             ):
@@ -5687,12 +5666,7 @@ class ForgeAgent:
                 await app.AGENT_FUNCTION.bind_page_reload_owner(task=task, browser_state=browser_state)
 
             # mark step as completed and mark task as completed
-            if (
-                not task.navigation_goal
-                and not task.data_extraction_goal
-                and not task.complete_criterion
-                and not task.terminate_criterion
-            ):
+            if _is_goto_only(task):
                 # most likely a GOTO_URL task block
                 page = await browser_state.must_get_working_page()
                 current_url = page.url
@@ -5729,41 +5703,7 @@ class ForgeAgent:
                 return step, detailed_output, None
 
             dispatched_as_v3 = engine == RunEngine.skyvern_v3
-            # A bare task always qualifies; a workflow block must be an allowed type.
-            task_block_supports_v3 = task_block is None or _task_block_supports_v3(task_block)
-            if engine == RunEngine.skyvern_v3 and task_block is not None and not task_block_supports_v3:
-                LOG.info(
-                    "Task V3 block type unsupported; falling back to the step engine",
-                    task_id=task.task_id,
-                    block_label=task_block.label,
-                    block_type=task_block.block_type,
-                    reason="taskv3_unsupported_block",
-                )
-
-            # Task V3 native engine: run the whole task as one persistent tool-loop and
-            # complete here. Returns next_step=None, so neither retry nor execute-all-steps
-            # recursion re-invokes the loop. DISABLE_TASK_V3 falls through to the step engine.
-            task_v3_available = engine == RunEngine.skyvern_v3 and task_block_supports_v3
-            if task_v3_available:
-                try:
-                    task_v3_available = not await task_v3_disabled(
-                        task.workflow_run_id or task.task_id, task.organization_id
-                    )
-                except Exception:
-                    LOG.warning(
-                        "DISABLE_TASK_V3 could not be evaluated; falling back to the step engine",
-                        task_id=task.task_id,
-                        workflow_run_id=task.workflow_run_id,
-                        # The arm still reads v3; cohort reads exclude these by this line.
-                        route_reason="flag_error",
-                        exc_info=True,
-                    )
-                    task_v3_available = False
-                    # A raised read is not cached, so pin v1 for the recursion or a later step
-                    # could re-read the flag successfully and restart the task on v3.
-                    engine = RunEngine.skyvern_v1
-                    context.engine = engine
-            if task_v3_available:
+            if runs_task_v3:
                 try:
                     step, task = await self._execute_task_v3(
                         task=task,
@@ -5782,6 +5722,7 @@ class ForgeAgent:
                         recovery_capture_publisher=recovery_capture_publisher,
                         start_url_download=start_url_download,
                         start_url_site_error=start_url_site_error,
+                        starting_page=starting_page,
                     )
                 finally:
                     # The block's turn steps share its ZIP: one storage PUT per block rather than one per turn.
@@ -5814,26 +5755,28 @@ class ForgeAgent:
                 )
                 return step, detailed_output, None
 
-            if dispatched_as_v3 and task.workflow_run_id:
-                # The block row was labeled v3 before dispatch, and script generation skips a run with a
-                # v3 row, so a fallback left labeled v3 would lose a script the run was asked to generate.
-                try:
-                    if not await app.DATABASE.observer.set_workflow_run_block_engine_by_task_id(
-                        task.task_id, RunEngine.skyvern_v1, organization_id=task.organization_id
-                    ):
+            if dispatched_as_v3:
+                if task.workflow_run_id:
+                    # The block row was labeled v3 before dispatch, and script generation skips a run with a
+                    # v3 row, so a fallback left labeled v3 would lose a script the run was asked to generate.
+                    try:
+                        if not await app.DATABASE.observer.set_workflow_run_block_engine_by_task_id(
+                            task.task_id, RunEngine.skyvern_v1, organization_id=task.organization_id
+                        ):
+                            LOG.warning(
+                                "No block row matched the step-engine fallback relabel",
+                                task_id=task.task_id,
+                                workflow_run_id=task.workflow_run_id,
+                            )
+                    except Exception:
                         LOG.warning(
-                            "No block row matched the step-engine fallback relabel",
+                            "Could not record the step-engine fallback on the block row",
                             task_id=task.task_id,
                             workflow_run_id=task.workflow_run_id,
+                            exc_info=True,
                         )
-                except Exception:
-                    LOG.warning(
-                        "Could not record the step-engine fallback on the block row",
-                        task_id=task.task_id,
-                        workflow_run_id=task.workflow_run_id,
-                        exc_info=True,
-                    )
-                # Later steps recurse with this engine; pinning v1 keeps them off the gate and this write.
+                # Later steps recurse with this engine; pinning v1 keeps them off the gate and this write. A raised
+                # flag read is not cached, so without the pin a later step could re-read it and restart on v3.
                 engine = RunEngine.skyvern_v1
                 context.engine = engine
 
@@ -9309,6 +9252,7 @@ class ForgeAgent:
         pre_resolved_browser_state: BrowserState | None = None,
         *,
         engine: RunEngine,
+        on_starting_page: Callable[[StartingPage], None] | None = None,
     ) -> tuple[Step, BrowserState, DetailedAgentStepOutput]:
         detailed_output = DetailedAgentStepOutput(
             scraped_page=None,
@@ -9326,19 +9270,22 @@ class ForgeAgent:
         if surface is not None and engine in CUA_ENGINES:
             return step, cast(BrowserState, SurfaceBrowserState(surface)), detailed_output
         navigated_state: BrowserState | None = None
+        failed_start: FailedToNavigateToUrl | None = None
 
         def before_navigation(state: BrowserState) -> None:
             nonlocal navigated_state
             navigated_state = state
 
+        def keep_failed_start(error: FailedToNavigateToUrl) -> None:
+            nonlocal failed_start
+            failed_start = error
+
         if pre_resolved_browser_state is not None:
             browser_state = pre_resolved_browser_state
             # An inherited browser_state was NOT navigated to this task's url here, so its
-            # last_navigation_status belongs to an earlier navigation, not this task's starting URL.
-            # Clear it so the Task V3 loop never reads a stale status as this run's starting-URL dead-end,
-            # and the URL with it: the two are only ever read as a pair.
-            browser_state.last_navigation_status = None
-            browser_state.last_navigation_url = None
+            # last_navigation_error belongs to an earlier navigation, not this task's starting URL.
+            # Clear it so Task V3 never reports that status as this run's starting page.
+            browser_state.last_navigation_error = None
         elif workflow_run:
             browser_state = await app.BROWSER_MANAGER.get_or_create_for_workflow_run(
                 workflow_run=workflow_run,
@@ -9351,9 +9298,18 @@ class ForgeAgent:
                 task=task,
                 browser_session_id=browser_session_id,
                 before_navigation=before_navigation if task.url and engine not in CUA_ENGINES else None,
+                on_failed_start=keep_failed_start if on_starting_page is not None else None,
             )
-        if navigated_state is browser_state:
+        if navigated_state is not None and navigated_state is browser_state:
             detailed_output.start_url_site_error = StartUrlSiteError.from_browser(browser_state)
+            if on_starting_page is not None:
+                starting_page = (
+                    StartingPage(error=failed_start)
+                    if failed_start is not None
+                    else StartingPage.from_response(navigated_state.last_navigation_error)
+                )
+                if starting_page is not None:
+                    on_starting_page(starting_page)
         # Every way a step can acquire a browser converges here, including a caller-supplied one.
         fail_step_if_browser_already_gone(task=task, step=step, browser_state=browser_state)
         # Initialize video artifact for the task here, afterwards it'll only get updated.

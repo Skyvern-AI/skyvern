@@ -13,6 +13,7 @@ from skyvern.webeye.browser_artifacts import RecordingPrefixSnapshot, VideoArtif
 from skyvern.webeye.browser_state import BrowserState
 
 if TYPE_CHECKING:
+    from skyvern.exceptions import FailedToNavigateToUrl
     from skyvern.forge.sdk.executor.run_liveness import RunOwner
     from skyvern.forge.sdk.streaming.registries import _ClosingStreamState
 
@@ -50,6 +51,7 @@ class BrowserManager(Protocol):
         browser_session_id: str | None = None,
         *,
         before_navigation: Callable[[BrowserState], None] | None = None,
+        on_failed_start: Callable[[FailedToNavigateToUrl], None] | None = None,
     ) -> BrowserState: ...
 
     async def get_or_create_for_workflow_run(
@@ -62,6 +64,7 @@ class BrowserManager(Protocol):
         browser_session_runnable_id: str | None = None,
         browser_session_runnable_generation_id: str | None = None,
         before_navigation: Callable[[BrowserState], None] | None = None,
+        on_failed_start: Callable[[FailedToNavigateToUrl], None] | None = None,
     ) -> BrowserState: ...
 
     async def cleanup_for_task(

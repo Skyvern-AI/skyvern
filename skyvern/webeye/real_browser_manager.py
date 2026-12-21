@@ -86,7 +86,7 @@ from skyvern.webeye.browser_settings_receipts import (
     measure_timezone_receipt,
     record_session_timezone_receipt,
 )
-from skyvern.webeye.browser_state import BrowserState, raise_if_browser_connection_lost
+from skyvern.webeye.browser_state import BrowserState, failed_start_reaches_model, raise_if_browser_connection_lost
 from skyvern.webeye.cdp_frame_publisher import (
     CDPFramePublisher,
     stream_key_for_task,
@@ -108,6 +108,8 @@ from skyvern.webeye.session_cookies import persist_session_cookies
 from skyvern.webeye.video_utils import prepare_recording_for_upload
 
 if TYPE_CHECKING:
+    from playwright.async_api import Page
+
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserType
 
 LOG = structlog.get_logger()
@@ -385,6 +387,35 @@ async def _on_browser_state_acquired(
         _bind_browser_run(browser_state, workflow_run_id, task_id=task_id, browser_session_id=browser_session_id)
         browser_state.record_browser_acquisition("reuse")
     return browser_state
+
+
+async def _hand_over_failed_start(
+    error: FailedToNavigateToUrl,
+    browser_state: BrowserState,
+    on_failed_start: Callable[[FailedToNavigateToUrl], None] | None,
+) -> bool:
+    """Whether a start URL that did not load went to on_failed_start, so the browser finishes setting up."""
+    if on_failed_start is None or not await failed_start_reaches_model(error, browser_state):
+        return False
+    on_failed_start(error)
+    return True
+
+
+async def _navigate_start(
+    browser_state: BrowserState,
+    page: Page,
+    url: str,
+    on_failed_start: Callable[[FailedToNavigateToUrl], None] | None,
+) -> None:
+    """Open a start URL on an existing page, handing an ordinary failure to on_failed_start. A dropped CDP
+    connection is re-raised: the caller reconnects or fails the run, since the model has no browser to act in."""
+    try:
+        await browser_state.navigate_to_url(page=page, url=url)
+    except FailedToNavigateToUrl as start_error:
+        if _is_cached_cdp_drop_error(start_error) or not await _hand_over_failed_start(
+            start_error, browser_state, on_failed_start
+        ):
+            raise
 
 
 def _merge_proxy_session_headers(
@@ -1522,6 +1553,7 @@ class RealBrowserManager(BrowserManager):
         browser_session_id: str | None = None,
         *,
         before_navigation: Callable[[BrowserState], None] | None = None,
+        on_failed_start: Callable[[FailedToNavigateToUrl], None] | None = None,
     ) -> BrowserState:
         with _credential_use_refusal():
             if task.workflow_run_id:
@@ -1660,7 +1692,7 @@ class RealBrowserManager(BrowserManager):
                     )
                     if task.url and before_navigation is not None:
                         before_navigation(browser_state)
-                    await browser_state.navigate_to_url(page=page, url=task.url)
+                    await _navigate_start(browser_state, page, task.url, on_failed_start)
                 else:
                     LOG.warning("Browser state has no page", workflow_run_id=task.workflow_run_id)
 
@@ -1723,20 +1755,24 @@ class RealBrowserManager(BrowserManager):
 
         # The URL here is only used when creating a new page, and not when using an existing page.
         # This will make sure browser_state.page is not None.
-        await browser_state.get_or_create_page(
-            url=task.url,
-            proxy_location=proxy_location,
-            task_id=task.task_id,
-            workflow_permanent_id=task.workflow_permanent_id,
-            organization_id=task.organization_id,
-            extra_http_headers=extra_http_headers,
-            cdp_connect_headers=task.cdp_connect_headers,
-            browser_address=task.browser_address,
-            # Keep quarantine deduplication on the workflow run without changing browser-context scoping.
-            navigation_run_id=task.workflow_run_id or task.task_id,
-            browser_session_id=browser_session_id,
-            before_navigation=before_navigation,
-        )
+        try:
+            await browser_state.get_or_create_page(
+                url=task.url,
+                proxy_location=proxy_location,
+                task_id=task.task_id,
+                workflow_permanent_id=task.workflow_permanent_id,
+                organization_id=task.organization_id,
+                extra_http_headers=extra_http_headers,
+                cdp_connect_headers=task.cdp_connect_headers,
+                browser_address=task.browser_address,
+                # Keep quarantine deduplication on the workflow run without changing browser-context scoping.
+                navigation_run_id=task.workflow_run_id or task.task_id,
+                browser_session_id=browser_session_id,
+                before_navigation=before_navigation,
+            )
+        except FailedToNavigateToUrl as start_error:
+            if not await _hand_over_failed_start(start_error, browser_state, on_failed_start):
+                raise
         await self._start_frame_publisher(
             browser_state=browser_state,
             workflow_run_id=task.workflow_run_id,
@@ -1776,6 +1812,7 @@ class RealBrowserManager(BrowserManager):
         browser_session_runnable_id: str | None = None,
         browser_session_runnable_generation_id: str | None = None,
         before_navigation: Callable[[BrowserState], None] | None = None,
+        on_failed_start: Callable[[FailedToNavigateToUrl], None] | None = None,
     ) -> BrowserState:
         parent_workflow_run_id = workflow_run.parent_workflow_run_id
         workflow_run_id = workflow_run.workflow_run_id
@@ -1995,7 +2032,7 @@ class RealBrowserManager(BrowserManager):
                         if before_navigation is not None:
                             before_navigation(browser_state)
                         try:
-                            await browser_state.navigate_to_url(page=page, url=url)
+                            await _navigate_start(browser_state, page, url, on_failed_start)
                         except FailedToNavigateToUrl as nav_exc:
                             if not _is_cached_cdp_drop_error(nav_exc):
                                 raise
@@ -2068,7 +2105,7 @@ class RealBrowserManager(BrowserManager):
                                 )
                                 if before_navigation is not None:
                                     before_navigation(browser_state)
-                                await browser_state.navigate_to_url(page=page, url=url)
+                                await _navigate_start(browser_state, page, url, on_failed_start)
                             else:
                                 # The fresh CDP connection has no working page (e.g. the
                                 # prior context closed its last tab during the dead-CDP
@@ -2169,19 +2206,23 @@ class RealBrowserManager(BrowserManager):
         # When navigate is False, the URL has already been used for proxy selection in
         # _create_browser_state above; we skip navigation so the caller (e.g. a generated
         # script) performs the first goto itself, avoiding a redundant page load.
-        await browser_state.get_or_create_page(
-            url=url if navigate else None,
-            proxy_location=proxy_location,
-            workflow_run_id=workflow_run.workflow_run_id,
-            workflow_permanent_id=workflow_run.workflow_permanent_id,
-            organization_id=workflow_run.organization_id,
-            extra_http_headers=extra_http_headers,
-            cdp_connect_headers=workflow_run.cdp_connect_headers,
-            browser_address=workflow_run.browser_address,
-            browser_profile_id=browser_profile_id,
-            browser_session_id=browser_session_id,
-            before_navigation=before_navigation,
-        )
+        try:
+            await browser_state.get_or_create_page(
+                url=url if navigate else None,
+                proxy_location=proxy_location,
+                workflow_run_id=workflow_run.workflow_run_id,
+                workflow_permanent_id=workflow_run.workflow_permanent_id,
+                organization_id=workflow_run.organization_id,
+                extra_http_headers=extra_http_headers,
+                cdp_connect_headers=workflow_run.cdp_connect_headers,
+                browser_address=workflow_run.browser_address,
+                browser_profile_id=browser_profile_id,
+                browser_session_id=browser_session_id,
+                before_navigation=before_navigation,
+            )
+        except FailedToNavigateToUrl as start_error:
+            if not await _hand_over_failed_start(start_error, browser_state, on_failed_start):
+                raise
         if launched_session is not None and requested_timezone_id(launched_session.browser_settings) is not None:
             await record_session_timezone_receipt(launched_session, await browser_state.get_working_page())
         await _record_run_timezone_receipt(

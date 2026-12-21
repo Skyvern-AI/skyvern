@@ -64,7 +64,7 @@ from skyvern.forge.taskv3.goal_check import (
     run_terminate_premise,
     run_unlisted_reask,
 )
-from skyvern.forge.taskv3.goal_composition import CodeTypedValue, build_user_prompt, typed_value_rows
+from skyvern.forge.taskv3.goal_composition import CodeTypedValue, StartingPage, build_user_prompt, typed_value_rows
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
 from skyvern.forge.taskv3.llm_call_params import build_call_kwargs
 from skyvern.forge.taskv3.loop import (
@@ -112,6 +112,7 @@ from skyvern.forge.taskv3.tools import (
     apply_blank_page_guard,
     apply_request_record,
     build_browser_tools,
+    driver_error_detail,
 )
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
@@ -371,10 +372,7 @@ async def run_task_v3_agent_loop(
     verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
-    initial_navigation_url: str | None = None,
-    initial_navigation_requested_url: str | None = None,
-    caller_known_urls: frozenset[str] = frozenset(),
-    task_target_urls: frozenset[str] = frozenset(),
+    starting_page: StartingPage | None = None,
     label_secret_values: Callable[[], Collection[str]] | None = None,
     login_identifier_tokens: Callable[[], Collection[str]] | None = None,
     swapped_literal_tokens: frozenset[str] = frozenset(),
@@ -439,6 +437,7 @@ async def run_task_v3_agent_loop(
     # Workflow templates render a file parameter straight into the goal, the system guidance and the
     # block URL, so every model-facing text is minted into the same refs as the payload.
     model_starting_url = starting_url
+    starting_url_ref: str | None = None
     if page_free:
         refs = OpaqueUrlRefs(masked=parameters, refs={})
         model_goal = goal
@@ -455,7 +454,7 @@ async def run_task_v3_agent_loop(
             )
         # One whole URL, not prose: the text scan would stop at a legal path character such as "'".
         if starting_url and is_signed_url(starting_url):
-            model_starting_url = refs.derive(starting_url)
+            model_starting_url = starting_url_ref = refs.derive(starting_url)
     starting_url_withheld = False
     if starting_url_from_page and starting_url and model_starting_url == starting_url:
         # Nothing has seen how that page was reached yet; observe shows its query once it proves an ordinary navigation.
@@ -474,6 +473,13 @@ async def run_task_v3_agent_loop(
     ctx = skyvern_context.current()
     if ctx is not None:
         ctx.opaque_url_refs = refs.refs
+    starting_page_fact = (
+        starting_page.fact(lambda text: driver_error_detail(text, starting_url_ref))
+        if starting_page is not None
+        else None
+    )
+    if starting_page_fact is not None and ctx is not None:
+        starting_page_fact = ctx.hide_from_model(starting_page_fact)
     if refs.refs:
         resolve_typed_text = refs.chain(resolve_typed_text)
 
@@ -916,6 +922,7 @@ async def run_task_v3_agent_loop(
                 starting_url_is_current=starting_url_is_current,
                 starting_url_withheld=starting_url_withheld,
                 credential_totp_usable=credential_totp_usable,
+                starting_page_fact=starting_page_fact,
             )
             + f"\n\n{defaults_text}"
             # The later user messages count too: they join a transcript that already holds the typed rows.
@@ -936,6 +943,7 @@ async def run_task_v3_agent_loop(
         starting_url_is_current=starting_url_is_current,
         starting_url_withheld=starting_url_withheld,
         credential_totp_usable=credential_totp_usable,
+        starting_page_fact=starting_page_fact,
     )
     # After the data, never in the system prompt: the data and the task's own instructions outrank the default.
     if defaults_text:
@@ -977,10 +985,6 @@ async def run_task_v3_agent_loop(
             staged_downloads=staged_downloads,
             initial_navigation_status=initial_navigation_status,
             initial_target_document_check=initial_target_document_check,
-            initial_navigation_url=initial_navigation_url,
-            initial_navigation_requested_url=initial_navigation_requested_url,
-            caller_known_urls=caller_known_urls,
-            task_target_urls=task_target_urls,
             label_secret_values=label_secret_values,
             login_identifier_tokens=login_identifier_tokens,
             swapped_literal_tokens=swapped_literal_tokens,
@@ -1077,7 +1081,6 @@ async def run_task_v3_agent_loop(
         attempts_at_hold_gate=activity.attempts_at_hold_gate,
         perceptions_at_hold_gate=activity.perceptions_at_hold_gate,
         status_at_hold_gate=activity.status_at_hold_gate,
-        dead_ends_returned=activity.dead_ends_returned,
         **activity.justify_summary(outcome.status),
         has_navigation_goal=has_navigation_goal,
         # On a declaring run these say what the run received; the two reasons stay the payload check's.

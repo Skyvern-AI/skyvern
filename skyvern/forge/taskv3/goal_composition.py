@@ -8,8 +8,8 @@ not another ad-hoc sentence patched onto the goal string in ``ForgeAgent._execut
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from skyvern.forge.sdk.schemas.tasks import TaskType
 from skyvern.forge.sdk.workflow.page_derived_templates import (
@@ -21,9 +21,11 @@ from skyvern.schemas.workflows import BlockType
 from skyvern.utils.token_counter import count_tokens
 
 if TYPE_CHECKING:
+    from skyvern.exceptions import FailedToNavigateToUrl
     from skyvern.forge.sdk.schemas.tasks import Task
     from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock
     from skyvern.webeye.cdp_download_interceptor import DownloadTally
+    from skyvern.webeye.navigation import StartUrlSiteError
 
 DOWNLOAD_BLOCK_FACT = "No file has landed in this block yet."
 
@@ -40,6 +42,25 @@ class StartUrlDownload:
 
     baseline: list[str]
     tally_before: DownloadTally | None = None
+
+
+@dataclass(frozen=True)
+class StartingPage:
+    """What opening a task's start URL reported: an HTTP error status, or the error the load raised."""
+
+    status: int | None = None
+    error: FailedToNavigateToUrl | None = None
+    # A status describes the page only while the document that answered it is still showing.
+    still_showing: Callable[[], Awaitable[bool]] | None = field(default=None, compare=False)
+
+    @classmethod
+    def from_response(cls, response: StartUrlSiteError | None) -> StartingPage | None:
+        return None if response is None else cls(status=response.status, still_showing=response.is_current)
+
+    def fact(self, shown_error: Callable[[str], str]) -> str:
+        if self.error is not None:
+            return f"The starting page did not load: {shown_error(self.error.error_message)}"
+        return f"The starting page answered HTTP {self.status}."
 
 
 PAGE_FIELD_NOUNS = {
@@ -386,6 +407,7 @@ def build_user_prompt(
     starting_url_is_current: bool = False,
     starting_url_withheld: bool = False,
     credential_totp_usable: bool = False,
+    starting_page_fact: str | None = None,
 ) -> str:
     parts = [goal.strip()]
     if starting_url_is_current and starting_url:
@@ -395,6 +417,8 @@ def build_user_prompt(
         parts.append(f"\nYou are already on this page ({starting_url}){withheld}")
     elif starting_url:
         parts.append(f"\nYou start on: {starting_url}")
+    if starting_page_fact:
+        parts.append(starting_page_fact)
     if parameters:
         parts.append("\nData provided for this task:\n" + json.dumps(parameters, indent=2, default=str))
         if credential_totp_usable:
