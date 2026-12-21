@@ -94,6 +94,62 @@ def _install_genai_prices_stub(monkeypatch: pytest.MonkeyPatch, calc_price: Any)
     return usages
 
 
+@pytest.mark.parametrize(
+    ("tier", "prompt", "cached", "expected"),
+    [
+        ("flex", 100_000, 0, 0.112),
+        ("priority", 100_000, 0, 0.4032),
+        # The long-prompt threshold includes cached tokens, billed separately.
+        ("flex", 250_000, 100_000, 0.358),
+    ],
+)
+def test_gemini_served_tier_matches_ember_ledger(
+    monkeypatch: pytest.MonkeyPatch, tier: str, prompt: int, cached: int, expected: float
+) -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import _model_call_telemetry_scope
+    from skyvern.forge.sdk.ember.cost_telemetry import ember_cost_scope
+
+    _install_genai_prices_stub(monkeypatch, lambda *a, **kw: SimpleNamespace(total_price=0.224))
+    model = "gemini-3.1-pro-preview"
+    attrs: dict[str, Any] = {}
+    with ember_cost_scope() as ledger, _model_call_telemetry_scope(1, model=model) as telemetry:
+        telemetry.served_provider = "gemini"
+        telemetry.service_tier = tier
+        telemetry.input_tokens = prompt
+        telemetry.cache_read_tokens = cached
+        telemetry.output_tokens = 2_000
+        tracing_setup._attach_cost_attr(attrs, telemetry, model)
+
+    assert attrs["operation.cost"] == pytest.approx(expected)
+    assert ledger.snapshot()["known_cost_usd"] == pytest.approx(expected)
+    assert ledger.snapshot()["pricing_sources"] == ["llm_prices_estimate"]
+
+
+def test_gemini_unknown_tier_price_is_not_replaced_with_standard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry
+
+    _install_genai_prices_stub(monkeypatch, lambda *a, **kw: SimpleNamespace(total_price=0.224))
+    telemetry = ModelCallTelemetry(
+        model_call_index=1, input_tokens=10, output_tokens=1, served_provider="gemini", service_tier="flex"
+    )
+    attrs: dict[str, Any] = {}
+    tracing_setup._attach_cost_attr(attrs, telemetry, "unlisted-model")
+    assert "operation.cost" not in attrs
+
+    telemetry.reported_cost = 0.0
+    tracing_setup._attach_cost_attr(attrs, telemetry, "gemini-3.1-pro-preview")
+    assert attrs["operation.cost"] == 0.0
+
+
+def test_vertex_does_not_use_direct_gemini_prices() -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry, _model_call_cost
+
+    telemetry = ModelCallTelemetry(
+        model_call_index=1, input_tokens=100_000, output_tokens=2_000, served_provider="vertex_ai", service_tier="flex"
+    )
+    assert _model_call_cost(telemetry, "gemini/gemini-3.1-pro-preview") is None
+
+
 def test_attach_cost_attr_uses_litellm_prefix_as_provider_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
