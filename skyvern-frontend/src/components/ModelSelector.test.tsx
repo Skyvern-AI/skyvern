@@ -84,6 +84,9 @@ describe("ModelSelector in a read-only comparison scope", () => {
           "claude-opus-4-8": "Anthropic Claude 4.8 Opus",
           "claude-opus-5": "Anthropic Claude Opus 5",
           "claude-opus-5-5": "Anthropic Claude Opus 5.5",
+          "claude-opus-5-6": "Anthropic Claude Opus 5.6",
+          "claude-opus-5-6-medium": "Anthropic Claude Opus 5.6 (medium)",
+          "claude-opus-5-6-high": "Anthropic Claude Opus 5.6 (high)",
         },
       },
     });
@@ -100,7 +103,7 @@ describe("ModelSelector in a read-only comparison scope", () => {
       screen.queryByText("Anthropic Claude Opus 5 (deprecated)"),
     ).toBeNull();
     expect(await screen.findByText("Anthropic Claude Opus 5.5")).toBeTruthy();
-    expect(screen.getAllByText("Enterprise")).toHaveLength(4);
+    expect(screen.getAllByText("Enterprise")).toHaveLength(7);
   });
 
   test("marks selected deprecated Claude Opus 4.5 as enterprise-only", async () => {

@@ -16,6 +16,9 @@ ENTERPRISE_GATED_MODEL_NAMES: dict[str, str] = {
     "claude-fable-5-1": "Anthropic Claude Fable 5.1",
     "claude-opus-5": "Anthropic Claude Opus 5",
     "claude-opus-5-5": "Anthropic Claude Opus 5.5",
+    "claude-opus-5-6": "Anthropic Claude Opus 5.6",
+    "claude-opus-5-6-medium": "Anthropic Claude Opus 5.6 (medium)",
+    "claude-opus-5-6-high": "Anthropic Claude Opus 5.6 (high)",
 }
 
 
