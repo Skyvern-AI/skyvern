@@ -96,6 +96,9 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 ### Tabs & Frames
 `skyvern_tab_new`, `skyvern_tab_list`, `skyvern_tab_switch`, `skyvern_tab_close`, `skyvern_tab_wait_for_new`, `skyvern_frame_list`, `skyvern_frame_switch`, `skyvern_frame_main`
 
+In extension mode, `skyvern_tab_close(hand_back=True)` gives the tab back to the user and leaves it open in Chrome.
+The default, `hand_back=False`, asks Chrome to close the tab.
+
 ### Network & Console Inspection
 `skyvern_console_messages`, `skyvern_network_requests`, `skyvern_network_request_detail`, `skyvern_network_route`, `skyvern_network_unroute`, `skyvern_get_errors`, `skyvern_har_start`, `skyvern_har_stop`, `skyvern_handle_dialog`
 

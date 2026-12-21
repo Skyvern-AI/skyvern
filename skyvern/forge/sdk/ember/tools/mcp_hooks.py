@@ -3154,7 +3154,7 @@ def _build_skyvern_mcp_overlays(
                 "Close one browser tab, the one named by tab_id (from skyvern_tab_list) or index, or the active "
                 "tab when neither is given. skyvern_tab_list reports which tab is active afterwards."
             ),
-            hide_params=frozenset({"session_id", "cdp_url"}),
+            hide_params=frozenset({"session_id", "cdp_url", "hand_back"}),
             ember_params={BROWSER_TARGET_PARAM_NAME: BROWSER_TARGET_PARAM},
             requires_browser=True,
         ),
