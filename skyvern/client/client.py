@@ -76,6 +76,7 @@ from .types.task_run_response import TaskRunResponse
 from .types.totp_code import TotpCode
 from .types.update_browser_profile_request_proxy_location import UpdateBrowserProfileRequestProxyLocation
 from .types.upload_file_response import UploadFileResponse
+from .types.webhook_headers_response import WebhookHeadersResponse
 from .types.workflow import Workflow
 from .types.workflow_create_yaml_request import WorkflowCreateYamlRequest
 from .types.workflow_run import WorkflowRun
@@ -1789,6 +1790,77 @@ class Skyvern:
         )
         """
         _response = self._raw_client.retry_run_webhook(run_id, request=request, request_options=request_options)
+        return _response.data
+
+    def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> WebhookHeadersResponse:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The organization's webhook origins and masked headers.
+
+        Examples
+        --------
+        from skyvern.client import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.get_webhook_headers()
+        """
+        _response = self._raw_client.get_webhook_headers(request_options=request_options)
+        return _response.data
+
+    def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> WebhookHeadersResponse:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            One to ten HTTP or HTTPS origins when headers are set.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The updated origins and masked headers.
+
+        Examples
+        --------
+        from skyvern.client import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.update_webhook_headers(
+            origins=["https://gateway.example.com"],
+            headers={"Authorization": "Bearer <your-gateway-token>"},
+        )
+        """
+        _response = self._raw_client.update_webhook_headers(
+            headers=headers, origins=origins, request_options=request_options
+        )
         return _response.data
 
     def get_run_timeline(
@@ -6614,6 +6686,93 @@ class AsyncSkyvern:
         asyncio.run(main())
         """
         _response = await self._raw_client.retry_run_webhook(run_id, request=request, request_options=request_options)
+        return _response.data
+
+    async def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> WebhookHeadersResponse:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The organization's webhook origins and masked headers.
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern.client import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.get_webhook_headers()
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.get_webhook_headers(request_options=request_options)
+        return _response.data
+
+    async def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> WebhookHeadersResponse:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            One to ten HTTP or HTTPS origins when headers are set.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The updated origins and masked headers.
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern.client import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.update_webhook_headers(
+                origins=["https://gateway.example.com"],
+                headers={"Authorization": "Bearer <your-gateway-token>"},
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.update_webhook_headers(
+            headers=headers, origins=origins, request_options=request_options
+        )
         return _response.data
 
     async def get_run_timeline(

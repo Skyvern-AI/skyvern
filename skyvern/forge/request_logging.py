@@ -47,6 +47,7 @@ if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
 LOG = structlog.get_logger()
 
 _SENSITIVE_ENDPOINTS = {
+    "PUT /v1/webhooks/headers",
     # The internal Power BI hops carry a run capability and customer query/result data.
     "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/powerbi/native-query",

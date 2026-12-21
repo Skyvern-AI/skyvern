@@ -12,6 +12,7 @@ class OrganizationAuthTokenType(StrEnum):
     custom_llm = "custom_llm"
     google_oauth_client_config = "google_oauth_client_config"
     twilio_credential = "twilio_credential"
+    webhook_headers = "webhook_headers"
 
 
 class TaskType(StrEnum):

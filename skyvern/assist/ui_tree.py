@@ -45,6 +45,50 @@ OWN_APPS = frozenset({"skyvern", "skyvern assist"})
 OWN_APP_REFUSAL = "Skyvern's own windows can't be read or used as a tree. Work in another app."
 # Codes that mean the tree route can't do this headless; the mouse and keyboard can.
 NEEDS_COMPUTER = frozenset({"POLICY_DENIED", "ACTION_NOT_SUPPORTED"})
+# Budget for one computer-tool action sent through agent-desktop (a drag holds over the drop target before release).
+# The helper trusts agent-desktop for handsLimit (ui_darwin.go) at most, which must stay above this.
+HANDS_SECONDS = 10.0
+# Keys agent-desktop names like this. Shortcuts with cmd, ctrl or alt run menu items only from real keyboard events, so
+# they go through agent-desktop only with the real pointer (--headed) and stay on the helper otherwise.
+HANDS_KEYS = {
+    "RETURN": "return",
+    "ENTER": "return",
+    "KPENTER": "return",
+    "TAB": "tab",
+    "ESC": "escape",
+    "ESCAPE": "escape",
+    "BACKSPACE": "backspace",
+    "SPACE": "space",
+    "DELETE": "forwarddelete",
+    "HOME": "home",
+    "END": "end",
+    "PAGEUP": "pageup",
+    "PRIOR": "pageup",
+    "PAGEDOWN": "pagedown",
+    "NEXT": "pagedown",
+    "LEFT": "left",
+    "ARROWLEFT": "left",
+    "RIGHT": "right",
+    "ARROWRIGHT": "right",
+    "UP": "up",
+    "ARROWUP": "up",
+    "DOWN": "down",
+    "ARROWDOWN": "down",
+    **{f"F{n}": f"f{n}" for n in range(1, 13)},
+}
+HANDS_MODIFIERS = {
+    "SHIFT": "shift",
+    "CMD": "cmd",
+    "COMMAND": "cmd",
+    "META": "cmd",
+    "SUPER": "cmd",
+    "WIN": "cmd",
+    "OS": "cmd",
+    "CTRL": "ctrl",
+    "CONTROL": "ctrl",
+    "ALT": "alt",
+    "OPTION": "alt",
+}
 # A web view may not mark a password box secure, so its label decides too.
 SECRET_FIELD = re.compile(
     r"password|passcode|\bpin\b|one[- ]time|verification code|2fa|api[ _-]?key|token|secret", re.IGNORECASE
@@ -110,6 +154,8 @@ class AgentDesktop:
         except asyncio.CancelledError:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
+            # Reaped before `sent` closes the helper's window, so it can post nothing after.
+            await asyncio.shield(process.wait())
             raise
         try:
             envelope = json.loads(out)
@@ -131,6 +177,21 @@ class AgentDesktop:
 
     async def status(self) -> dict[str, Any]:
         return await self.run("status", seconds=5)
+
+
+def hands_combo(keys: str, shortcuts: bool = False) -> str | None:
+    """The computer tool's key combo as agent-desktop names it, or None when it can't send it. Without shortcuts (no
+    real keyboard) only shift may be held, since a headless press never runs a menu item."""
+    raw = keys.split("+")[-1].strip()
+    *modifiers, key = (part.strip().upper().replace("_", "") for part in keys.split("+"))
+    # An upper-case letter means shift to the helper, which agent-desktop's lower-case key name would drop.
+    named = HANDS_KEYS.get(key) or (
+        key.lower() if shortcuts and len(raw) == 1 and raw.isascii() and (raw.isdigit() or raw.islower()) else None
+    )
+    held = [HANDS_MODIFIERS.get(modifier) for modifier in modifiers]
+    if named is None or None in held or (not shortcuts and any(name != "shift" for name in held)):
+        return None
+    return "+".join([*dict.fromkeys(name for name in held if name), named])
 
 
 def center(bounds: Any) -> tuple[float, float] | None:
@@ -510,4 +571,5 @@ async def open_ui_desk(
     if accessibility not in (None, "granted"):
         out("UI tree: no Accessibility permission for agent-desktop, using screenshots only.")
         return None
+    desk.hands = tool
     return UiDesk(tool, desk, refusals)

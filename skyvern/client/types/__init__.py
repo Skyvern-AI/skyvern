@@ -695,6 +695,7 @@ if typing.TYPE_CHECKING:
     from .twilio_credential_safe import TwilioCredentialSafe
     from .twilio_phone_number_info import TwilioPhoneNumberInfo
     from .update_browser_profile_request_proxy_location import UpdateBrowserProfileRequestProxyLocation
+    from .update_webhook_headers_request import UpdateWebhookHeadersRequest
     from .upload_file_action import UploadFileAction
     from .upload_file_action_data import UploadFileActionData
     from .upload_file_response import UploadFileResponse
@@ -772,6 +773,7 @@ if typing.TYPE_CHECKING:
     from .web_search_block_provider import WebSearchBlockProvider
     from .web_search_block_yaml import WebSearchBlockYaml
     from .web_search_block_yaml_provider import WebSearchBlockYamlProvider
+    from .webhook_headers_response import WebhookHeadersResponse
     from .while_loop_block import WhileLoopBlock
     from .while_loop_block_condition import (
         WhileLoopBlockCondition,
@@ -1656,6 +1658,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "TwilioCredentialSafe": ".twilio_credential_safe",
     "TwilioPhoneNumberInfo": ".twilio_phone_number_info",
     "UpdateBrowserProfileRequestProxyLocation": ".update_browser_profile_request_proxy_location",
+    "UpdateWebhookHeadersRequest": ".update_webhook_headers_request",
     "UploadFileAction": ".upload_file_action",
     "UploadFileActionData": ".upload_file_action_data",
     "UploadFileResponse": ".upload_file_response",
@@ -1725,6 +1728,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WebSearchBlockProvider": ".web_search_block_provider",
     "WebSearchBlockYaml": ".web_search_block_yaml",
     "WebSearchBlockYamlProvider": ".web_search_block_yaml_provider",
+    "WebhookHeadersResponse": ".webhook_headers_response",
     "WhileLoopBlock": ".while_loop_block",
     "WhileLoopBlockCondition": ".while_loop_block_condition",
     "WhileLoopBlockCondition_Jinja2Template": ".while_loop_block_condition",
@@ -2617,6 +2621,7 @@ __all__ = [
     "TwilioCredentialSafe",
     "TwilioPhoneNumberInfo",
     "UpdateBrowserProfileRequestProxyLocation",
+    "UpdateWebhookHeadersRequest",
     "UploadFileAction",
     "UploadFileActionData",
     "UploadFileResponse",
@@ -2686,6 +2691,7 @@ __all__ = [
     "WebSearchBlockProvider",
     "WebSearchBlockYaml",
     "WebSearchBlockYamlProvider",
+    "WebhookHeadersResponse",
     "WhileLoopBlock",
     "WhileLoopBlockCondition",
     "WhileLoopBlockCondition_Jinja2Template",

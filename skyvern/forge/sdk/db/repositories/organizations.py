@@ -302,6 +302,7 @@ class OrganizationsRepository(BaseRepository):
             "custom_credential_service",
             "custom_llm",
             "google_oauth_client_config",
+            "webhook_headers",
         ],
     ) -> OrganizationAuthToken | None: ...
 
@@ -338,6 +339,7 @@ class OrganizationsRepository(BaseRepository):
             "custom_credential_service",
             "custom_llm",
             "google_oauth_client_config",
+            "webhook_headers",
             "twilio_credential",
         ],
     ) -> (
