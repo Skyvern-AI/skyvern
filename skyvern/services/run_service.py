@@ -443,6 +443,7 @@ async def cancel_workflow_run(
             )
             return
         await app.WORKFLOW_SERVICE.execute_workflow_webhook(workflow_run, api_key=api_key, finalizer="api_cancel")
+        await app.WORKFLOW_SERVICE.run_workflow_run_settled_hook(workflow_run)
 
 
 async def cancel_run(

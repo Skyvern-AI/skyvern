@@ -3687,10 +3687,38 @@ class WorkflowService:
                 exc_info=True,
             )
 
-    def _schedule_credential_fallback_retry(self, workflow_run: WorkflowRun) -> None:
-        task = asyncio.create_task(self._start_credential_fallback_retry_best_effort(workflow_run))
+    @staticmethod
+    async def run_workflow_run_settled_hook(workflow_run: WorkflowRun, *, unless_cleanup_settles: bool = False) -> None:
+        try:
+            await app.AGENT_FUNCTION.on_workflow_run_settled(
+                workflow_run_id=workflow_run.workflow_run_id,
+                organization_id=workflow_run.organization_id,
+                unless_cleanup_settles=unless_cleanup_settles,
+            )
+        except Exception:
+            LOG.warning(
+                "Workflow run settled hook failed",
+                workflow_run_id=workflow_run.workflow_run_id,
+                organization_id=workflow_run.organization_id,
+                exc_info=True,
+            )
+
+    async def settle_workflow_run(self, workflow_run: WorkflowRun, start_credential_fallback: bool) -> None:
+        # The settled hook reads whether a fallback carries the run on, so it waits for that decision.
+        if start_credential_fallback:
+            await self._start_credential_fallback_retry_best_effort(workflow_run)
+        await self.run_workflow_run_settled_hook(workflow_run)
+
+    def _schedule_settle(self, workflow_run: WorkflowRun, start_credential_fallback: bool) -> None:
+        task = asyncio.create_task(self.settle_workflow_run(workflow_run, start_credential_fallback))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def _schedule_credential_fallback_retry(self, workflow_run: WorkflowRun) -> None:
+        self._schedule_settle(workflow_run, start_credential_fallback=True)
+
+    def _schedule_workflow_run_settled(self, workflow_run: WorkflowRun) -> None:
+        self._schedule_settle(workflow_run, start_credential_fallback=False)
 
     @staticmethod
     def _determine_cache_invalidation(
@@ -16194,6 +16222,9 @@ class WorkflowService:
             status=status,
             workflow_run=workflow_run,
         )
+        # Policy runs reach this only with the final decision, after the credential fallback effect. Followers
+        # start in the background so their submissions never count against this effect's time limit.
+        self._schedule_workflow_run_settled(workflow_run)
 
     async def _side_effects_lease_is_current(
         self,
@@ -20070,6 +20101,18 @@ class WorkflowService:
         close_browser_on_completion = browser_cleanup_result.close_browser_on_completion
         har_evidence = HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
         capture_cancellation: asyncio.CancelledError | None = None
+        if not policy_run:
+            # The webhook activity runs after this process returns and must not settle the run before the
+            # background credential fallback decision. Claimed only here, where the finally below always
+            # schedules the settle, so an earlier exit leaves the webhook activity to settle the run.
+            try:
+                await app.AGENT_FUNCTION.claim_workflow_run_settle(workflow_run_id=workflow_run.workflow_run_id)
+            except Exception:
+                LOG.warning(
+                    "Failed to claim the settled hook for cleanup",
+                    workflow_run_id=workflow_run.workflow_run_id,
+                    exc_info=True,
+                )
         try:
             if browser_state:
                 if (
@@ -20247,6 +20290,8 @@ class WorkflowService:
             # suppress it because replaying the workflow cannot repair post-run cleanup.
             if schedule_credential_fallback_retry and not policy_run:
                 self._schedule_credential_fallback_retry(workflow_run)
+            elif not policy_run:
+                self._schedule_workflow_run_settled(workflow_run)
             # Keep this close last: it is the only await in this finally, so a cancellation
             # delivered here can skip nothing after it.
             if owned_browser_session_id:

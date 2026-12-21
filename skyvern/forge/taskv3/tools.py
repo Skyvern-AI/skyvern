@@ -45,7 +45,7 @@ from PIL import Image, ImageDraw
 from playwright.async_api import BrowserContext, Download, ElementHandle, Frame, Page, Request, Response
 
 from skyvern.config import settings
-from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX
+from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, BROWSER_PAGE_CLOSE_TIMEOUT
 from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import normalize_download_identity, resolve_run_download_id
@@ -14736,6 +14736,7 @@ def _text_delta_cut(
     *,
     before_this_call: bool = False,
     after_pending: bool = False,
+    header: str | None = None,
 ) -> tuple[str, list[int]]:
     """The section, and the indices of the risen lines it left out."""
     # `render` redacts before the cut, so a cut can split a placeholder but never a hidden value. Lines are
@@ -14758,7 +14759,9 @@ def _text_delta_cut(
         chosen.add(index)
         used += cost
     shown = [encoded[i] for i in sorted(chosen)]
-    section = _text_delta_header(calls, before_this_call, after_pending) + separator.join(shown)
+    if header is None:
+        header = _text_delta_header(calls, before_this_call, after_pending)
+    section = header + separator.join(shown)
     if len(risen) > len(shown):
         section += f" (+{len(risen) - len(shown)} more lines)"
     return section, [i for i in range(len(risen)) if i not in chosen]
@@ -16108,6 +16111,7 @@ def build_browser_tools(
     uses_cell_downloads: Callable[[], bool] | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
     url_display: UrlDisplay | None = None,
+    open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
 ) -> list[ToolSpec]:
     """Raw-browser tools that resolve their page from `page_provider` on every call.
 
@@ -16393,6 +16397,10 @@ def build_browser_tools(
     # because the loop dispatches one tool at a time; concurrent tool calls on a single build would
     # need this to become per-call state.
     _acted_page: list[Any] = []
+    # The page the current call first resolved and the tabs open then, and the tabs a result has named to the model.
+    _call_page: list[Any] = []
+    _call_tabs: list[Any] = []
+    _told_tabs: list[Any] = []
     # Original selector -> the one a handler actually acts on, recorded only where a handler rewrites
     # it: a bare `#id` that names a shadow HOST resolves to the mirrored control inside the root, and
     # the driver then waits on THAT element. The guard only sees the original, so without this the
@@ -16425,6 +16433,12 @@ def build_browser_tools(
         if page is None:
             return None, ToolResult.error(PAGE_UNAVAILABLE_ERROR)
         _acted_page[:] = [page]
+        if not _call_tabs:
+            _call_page[:] = [page]
+            _call_tabs[:] = await _open_tabs(page)
+            # The tabs open before the first call are where the block starts, not news.
+            if not _told_tabs:
+                _told_tabs[:] = _call_tabs
         # Before any action on the page, so the provenance of every document it then loads is seen as it commits.
         await _provenance_of(page)
         # Per call, not per rewrite: only some handlers rewrite their selector, so clearing this where
@@ -16443,6 +16457,14 @@ def build_browser_tools(
     def _current_page() -> Any:
         """The page behind the current call, whatever realm its selector resolves in."""
         return _acted_page[0] if _acted_page else None
+
+    async def _open_tabs(tab: Any) -> list[Any]:
+        """The tabs a call can run on, oldest first: the page provider's own list, or `tab`'s context without one."""
+        try:
+            tabs = tab.context.pages if open_tabs is None else await open_tabs()
+            return [other for other in tabs if not _page_is_closed(other) and is_selectable_page_url(other.url)]
+        except Exception:
+            return []
 
     def _navigated_phrase() -> str:
         """How to tell the model that the document it was acting in moved.
@@ -16586,12 +16608,15 @@ def build_browser_tools(
         url_display.sampler = _bound_sample
         url_display.closer = _close_provenance
 
-    async def _other_tab_url(page: Any, read: list[Any]) -> str | None:
-        if not read or read[0] is page:
-            return None
+    async def _tab_url(page: Any) -> str:
         url = await _url(page)
         shown = await _display_url(page, url)
         return f"{_mask_refs(shown)}{_withheld_note(url, shown)}"
+
+    async def _other_tab_url(page: Any, read: list[Any]) -> str | None:
+        if not read or read[0] is page:
+            return None
+        return await _tab_url(page)
 
     async def _realm_url(page: Any, realm: Any) -> str:
         """The URL of the document a realm is currently showing; `None` means the page's main frame."""
@@ -18040,6 +18065,44 @@ def build_browser_tools(
             data={**(result.data or {}), "delta_at": delta_at, "delta_end": delta_at + len(section)},
         )
 
+    def _apply_opened_tab(specs: list[ToolSpec]) -> None:
+        """Wrap every tool so its result says when calls now run on a tab no result has named."""
+        for spec in specs:
+
+            async def wrapped(args: dict[str, Any], _handler: ToolHandler = spec.handler) -> ToolResult:
+                _call_tabs.clear()
+                result = await _handler(args)
+                # A call that resolved no page has no list of the tabs from before it.
+                if not _call_tabs:
+                    return result
+                ran_on = _call_page[0]
+                tabs = await _open_tabs(ran_on)
+                if not tabs:
+                    return result
+                # Calls run on the newest open tab; a blank one may be a download's leftover that is closed next.
+                new = tabs[-1]
+                if new in _told_tabs or new.url in BLANK_PAGE_URLS:
+                    return result
+                if new not in _call_tabs:
+                    line = f"A new tab opened during this call, at {await _tab_url(new)}."
+                    line += " Tool calls now run on that tab."
+                    if not _page_is_closed(ran_on):
+                        line += f" The tab this call ran on is still open at {await _tab_url(ran_on)}."
+                else:
+                    # The browser can list a tab a moment after the click that opened it has returned.
+                    line = f"A new tab has opened, at {await _tab_url(new)}. Tool calls now run on that tab."
+                    if earlier := [tab for tab in tabs if tab in _told_tabs]:
+                        line += f" An earlier tab is still open at {await _tab_url(earlier[-1])}."
+                _told_tabs.append(new)
+                # Under the screenshot line's key, which keeps the earlier offset: page text ends where either line starts.
+                return dataclasses.replace(
+                    result,
+                    content=f"{result.content}\n{line}",
+                    data={"screenshot_at": len(result.content), **(result.data or {})},
+                )
+
+            spec.handler = wrapped
+
     def _apply_text_delta(specs: list[ToolSpec]) -> None:
         """After an ok result on the page, or a press the page around the target's frame received, append the rendered
         lines whose count rose since the last reporting read on this document, verbatim. A new document resets the
@@ -18120,8 +18183,12 @@ def build_browser_tools(
                 if spec_name in ("observe", "get_html", "look"):
                     if result.status == "ok" and page is not None:
                         _read_page[:] = [page]
-                # A stale ref/mark already names the tab it was read from.
-                elif page is not None and result.error_class not in ("stale_ref", "stale_mark"):
+                # A stale ref/mark already names the tab it was read from, and close_tab the tab calls run on next.
+                elif (
+                    page is not None
+                    and spec_name != "close_tab"
+                    and result.error_class not in ("stale_ref", "stale_mark")
+                ):
                     if (other_tab := await _other_tab_url(page, _read_page)) is not None:
                         result = dataclasses.replace(
                             result,
@@ -18281,17 +18348,8 @@ def build_browser_tools(
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
         # Resolved like any call, so a popup the last click opened is the page read, but not once every tab is gone:
         # resolving then would reopen and navigate one during a finish.
-        if last_page and _page_is_closed(last_page[0]):
-            try:
-                survivors = [
-                    tab
-                    for tab in last_page[0].context.pages
-                    if not _page_is_closed(tab) and is_selectable_page_url(tab.url)
-                ]
-            except Exception:
-                survivors = []
-            if not survivors:
-                return ""
+        if last_page and _page_is_closed(last_page[0]) and not _open_tabs(last_page[0]):
+            return ""
         return await _unreported_on(await page_provider(), seq, before_this_call, answered_on)
 
     async def _unseen_answered_text(answered_on: Collection[Any]) -> str:
@@ -26058,6 +26116,36 @@ def build_browser_tools(
         await asyncio.sleep(min(float(args.get("time_ms", 1000)) / 1000.0, 20.0))
         return ToolResult.ok("waited")
 
+    async def close_tab(args: dict[str, Any]) -> ToolResult:
+        _, error = await _resolve_page()
+        if error is not None:
+            return error
+        tab = _current_page()
+        if not any(other is not tab for other in await _open_tabs(tab)):
+            raise ToolRefusal("close_tab closed nothing: no other tab is open.", error_class="no_other_tab")
+        closed = f"closed the tab at {await _tab_url(tab)}"
+        quote: dict[str, Any] = {}
+        # Said here because no read of a closed tab can be repeated, and the next observe elides the last one.
+        read = await _read_page_text(tab, frames=True)
+        if isinstance(read, _PageText) and (lines := read.lines + (read.frame_lines or [])):
+            shown, _ = _text_delta_cut(_risen_lines(Counter(), lines, set()), 1, _render_delta_line, header="")
+            closed += ", which showed: "
+            # Reported as page text, so a finish queued in the same batch is held on it.
+            quote = {"delta_at": len(closed), "delta_end": len(closed) + len(shown)}
+            closed += shown
+        else:
+            closed += ", with no page text read from it"
+        # A tab on a stalled connection can leave close() pending forever.
+        async with asyncio.timeout(BROWSER_PAGE_CLOSE_TIMEOUT):
+            await tab.close()
+        # Resolved again, as the next call will, so the result names the tab the provider picks.
+        _, error = await _resolve_page()
+        if error is not None:
+            return ToolResult.ok(closed, quote or None)
+        return ToolResult.ok(
+            f"{closed} — tool calls now run on the tab at {await _tab_url(_current_page())}", quote or None
+        )
+
     async def navigate(args: dict[str, Any]) -> ToolResult:
         from skyvern.utils.url_validators import validate_fetch_url
 
@@ -26752,7 +26840,7 @@ def build_browser_tools(
             return dataclasses.replace(
                 result,
                 content=result.content + "\n" + line,
-                data={**(result.data or {}), "screenshot_at": len(result.content)},
+                data={"screenshot_at": len(result.content), **(result.data or {})},
                 screenshots=[image] if image is not None else None,
             )
 
@@ -27877,6 +27965,13 @@ def build_browser_tools(
             navigate,
         ),
         _spec(
+            "close_tab",
+            "Close the tab tool calls run on. The result says what the closed tab showed and gives the address of "
+            "the tab calls run on next. With no other tab open it closes nothing.",
+            _obj({}),
+            close_tab,
+        ),
+        _spec(
             "file_upload",
             "Upload a file (local path or URL) into a file input, or into the upload button/dropzone that "
             "holds or opens one, by its observe ref (e.g. ref=12) or a CSS selector.",
@@ -27908,6 +28003,8 @@ def build_browser_tools(
             # to see (one action row + the round's screenshot), but it mutates no page, so it must not
             # consume the action-step budget or meter like one that does.
             _tool_spec.recordable = True
+        if _tool_spec.name == "close_tab":
+            _tool_spec.engages_page = True
         if _tool_spec.name in ("observe", "get_html", "look"):
             # Large perception dumps the loop may elide from the re-sent transcript (`_PerceptionStore`).
             # look's legend (not its ephemeral image, which never enters the transcript) rides the same rule.
@@ -27982,6 +28079,8 @@ def build_browser_tools(
         navigation_watch=navigation_watch,
         uses_cell_downloads=uses_cell_downloads,
     )
+    # Outside the download signal, so a tab is reported as download's wait left it.
+    _apply_opened_tab(tools)
     if observe_screenshot_width:
         # Outermost, so the screenshot line is the result's last line, after text-delta and download lines.
         for _tool_spec in tools:

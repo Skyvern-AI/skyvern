@@ -4901,6 +4901,8 @@ class ForgeAgent:
                 ),
                 submission_evidence=lambda: app.AGENT_FUNCTION.page_submission_evidence(task=task),
                 recover_page=lambda page: _recover_page(browser_state, task, page),
+                # No cap: the default cap closes the oldest tabs past it.
+                open_tabs=lambda: browser_state.list_valid_pages(max_pages=0),
                 staged_downloads=staged_downloads,
                 deadline_seconds=loop_deadline_seconds,
                 verification_blocker=verification_state.block_finish,

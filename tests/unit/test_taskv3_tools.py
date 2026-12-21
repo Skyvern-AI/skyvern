@@ -46825,6 +46825,7 @@ _SURFACE_OFF_TOOL_NAMES = frozenset(
         "scroll",
         "wait",
         "navigate",
+        "close_tab",
         "file_upload",
     }
 )

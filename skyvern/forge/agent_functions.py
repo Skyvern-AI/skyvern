@@ -4973,6 +4973,19 @@ class AgentFunction:
         """
         return
 
+    async def on_workflow_run_settled(
+        self, *, workflow_run_id: str, organization_id: str, unless_cleanup_settles: bool = False
+    ) -> None:
+        """Fired once a run's outcome is settled: after its finally block, its cleanup and any credential
+        fallback decision. It can fire more than once for one run; overrides must be idempotent and never raise.
+        With unless_cleanup_settles, it does nothing for a run whose clean_up_workflow claimed the settle.
+        """
+        return
+
+    async def claim_workflow_run_settle(self, *, workflow_run_id: str) -> None:
+        """Records, before the run's own process returns, that clean_up_workflow will fire the settled hook."""
+        return
+
     # Called after a user rates a run or a copilot turn. OSS keeps the row and nothing else;
     # cloud overrides to fan the event out (Slack, product analytics).
     async def on_feedback_submitted(self, *, organization: Organization, event: FeedbackEvent) -> None:
