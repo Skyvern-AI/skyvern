@@ -53,7 +53,6 @@ from skyvern.forge.taskv3.goal_check import (
     TrailEntry,
     UnlistedReask,
 )
-from skyvern.forge.taskv3.handoff_redaction import MAX_HANDOFF_URL_CHARS, normalized_url, sanitize_published_url
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission, SubmissionOutcome
 from skyvern.forge.taskv3.target_label import describe_target
 from skyvern.schemas.steps import StepToolCall
@@ -151,6 +150,8 @@ ToolErrorClass = Literal[
     "no_one_time_code_source",
     # A one-time-code placeholder was combined with other text, or named no credential field.
     "unusable_one_time_code_value",
+    # A secret or one-time code was not entered: Chrome loaded the page past a certificate error.
+    "unverified_connection",
     # The handler raised instead of returning; classified by `_raised_error_class`.
     "driver_timeout",
     "timeout_other",
@@ -443,7 +444,7 @@ class GuardEnd(NamedTuple):
 # The durable selector of the element a `drag` dropped onto, for the pending-submit watch.
 DROP_TARGET_DATA_KEY = "drop_target"
 # The tool-result `data` key a recorded action's outcome rides on: the machine facts about what the
-# call achieved (`requested_url`, `url`, `http_status`, `page_transitioned`, `navigation_dead_end`),
+# call achieved (`requested_url`, `url`, `http_status`, `page_transitioned`),
 # carried verbatim to `RoundAction.outcome` for the caller to persist on the action row. Internal to
 # the loop like the two keys above -- never shown to the model, which reads the tool's own content.
 ACTION_OUTCOME_DATA_KEY = "action_outcome"
@@ -1363,39 +1364,11 @@ PAGE_STATE_STALL_SHADOW_EVENT = "taskv3 loop page state stall would terminate"
 # customer-facing sentence of its own the day it stops being shadow-only.
 PAGE_STATE_STALL_GUARD = "page_state_stall"
 
-# Hard "the resource does not exist / is gone" HTTP statuses. A navigation landing on one of these is
-# a genuine non-capability dead-end (a dead or removed posting), which v1 routes to `terminated`. Both
-# the in-loop `navigate` tool and the pre-loop initial-URL navigation classify against this set. NARROW
-# on purpose: auth (401/403), rate-limit (429) and transient server errors (5xx) are recoverable or
-# capability failures, not dead-ends, and are left to the model / stay `failed`.
-NAVIGATION_DEAD_END_STATUSES = frozenset({404, 410})
-
-
-class _NavDeadEnd(NamedTuple):
-    """A navigation that landed on a hard dead-end status, and the URL it landed on when the tool
-    reported one."""
-
-    status: int
-    url: str | None
-    requested_url: str | None = None
-    revisit: bool = False
-
-
-def _dead_end_provenance(urls: tuple[object, ...], task_target_urls: Collection[str], revisit: bool) -> dict[str, Any]:
-    task_supplied = any(normalized_url(url) in task_target_urls for url in urls)
-    provenance = "task_supplied" if task_supplied else "previously_visited" if revisit else "undecided"
-    return {"task_supplied": task_supplied, "previously_visited": revisit, "provenance": provenance}
-
 
 # Defined here (not tools.py) so the batch-dispatch poisoning check below can compare against it
 # without an import cycle -- tools.py already imports ToolResult/ToolSpec from this module.
 PAGE_UNAVAILABLE_ERROR = "browser page unavailable"
 
-# A navigation landed on a hard dead-end (HTTP 404/410): the target posting does not exist or was
-# removed. Ends the run as `terminated`, matching v1's terminate verdict, for the pre-loop initial-URL
-# navigation and for an in-loop `navigate` on the granted final turn; any other in-loop dead end is returned to
-# the model. Facetable sibling of the classes above.
-NAV_DEAD_END_GUARD = "navigation_dead_end"
 # A page-level handler kept asking for the page to be reloaded past the per-run cap: the page cannot
 # be stabilized, and acting on it would mean acting on a page declared stale.
 PAGE_REFRESH_EXHAUSTED_GUARD = "page_refresh_exhausted"
@@ -1416,12 +1389,6 @@ BROWSER_LOST_EVENT = "taskv3 loop browser lost"
 BROWSER_LOST_REASON = "The run lost its connection to the browser and could not continue."
 # What the model is told about the calls queued behind the one that found the browser gone.
 BROWSER_LOST_SKIP_REASON = "the run lost its connection to the browser"
-
-# A URL long enough to be a payload rather than a place is DROPPED from a verdict, never cut: the
-# customer-facing reason is redacted by whole-value match, so a truncated URL would no longer match a
-# registered secret it was cut from (the rule `clean_target_label` applies to an element name). The cap
-# is the handoff one rather than a second number: both answer "how much URL may leave the run".
-VERDICT_URL_MAX_CHARS = MAX_HANDOFF_URL_CHARS
 
 # Emitted, never acted on, when the oscillation rule WOULD have terminated. The step engine's
 # tripwires (skyvern/forge/sdk/fail_fast/shadow.py) earn the right to act by publishing this event
@@ -2198,8 +2165,6 @@ class ActivityRecency:
     attempts_at_hold_gate: int | None = None
     perceptions_at_hold_gate: int | None = None
     status_at_hold_gate: str | None = None
-    # In-loop dead ends returned to the model as the navigate result instead of ending the run.
-    dead_ends_returned: int = 0
     # The justification hold's verdict and the state then, and the first failed/terminated verdict that reached the
     # hold's position after it.
     justify_hold_turn: int | None = None
@@ -2699,34 +2664,6 @@ def _guard_verdict(guard: str, reason: str, *, status: Literal["failed", "termin
     run reached no such verdict and passes `failed`.
     """
     return LoopOutcome(status, reason, guard=guard)
-
-
-def _verdict_url(url: Any, caller_known_urls: Collection[str]) -> str | None:
-    """A URL fit to name in a customer-facing verdict, or None when nothing can be named.
-
-    `sanitize_published_url` owns the invariant this surface rests on -- a verdict publishes only what
-    the caller already gave us, plus the host -- so the scheme and host are always named and the path
-    only when the landed URL is one of `caller_known_urls`, elided to `/…` otherwise.
-    """
-    if not isinstance(url, str) or not url.startswith(("http://", "https://")) or any(ch.isspace() for ch in url):
-        return None
-    published = sanitize_published_url(url, caller_known_urls)
-    # Only a caller URL can be this long once the path is elided, and the caller can read it in their
-    # own task config; cutting it would name a page that does not exist, so it is dropped whole.
-    if published is not None and len(published) > VERDICT_URL_MAX_CHARS:
-        return None
-    return published
-
-
-def _dead_end_reason(status: int, url: Any, *, page_noun: str, caller_known_urls: Collection[str]) -> str:
-    """The HTTP status stays in the sentence: `classify_from_failure_reason` derives NAVIGATION_FAILURE
-    from it, and it is the one fact separating a page that is gone from a page that is merely wrong."""
-    where = _verdict_url(url, caller_known_urls)
-    named = f"{page_noun} ({where})" if where else page_noun
-    return (
-        f"{named} returned HTTP {status}: it no longer exists or has been removed, so the task could "
-        "not be completed there."
-    )
 
 
 def _verdict_target(
@@ -4509,7 +4446,6 @@ class LoopState:
     """
 
     outcome: LoopOutcome | None = None
-    pending_nav_dead_end: _NavDeadEnd | None = None
     stall_nudges_due: list[tuple[str, int]] = field(default_factory=list)
     # Page-state stall detector (SKY-15265): consecutive billable rounds on a byte-identical
     # fingerprint, whether the one re-plan nudge went out, and whether one is due this turn.
@@ -4697,16 +4633,6 @@ async def run_agent_tool_loop(
     staged_downloads: set[str] | None = None,
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
-    # Only ever named in the dead-end verdict's text, so a caller that has the status but not the URL
-    # (or whose URL is unfit to print) still gets the same verdict, minus the place.
-    initial_navigation_url: str | None = None,
-    initial_navigation_requested_url: str | None = None,
-    # Every URL the CALLER gave this run, normalized by `caller_known_published_urls`. A guard verdict
-    # publishes a landed URL's path only when it is one of these; every other path is elided to its
-    # host. Computed once by the caller (it owns the task config) and never read by a tool.
-    caller_known_urls: frozenset[str] = frozenset(),
-    # Log-only: the URLs the task's RENDERED inputs name, for a dead end's provenance fields. Never published.
-    task_target_urls: frozenset[str] = frozenset(),
     # Resolves the run's drop-check secret values when a verdict is about to name a page-supplied
     # element. Read at verdict time, not loop start: the registry grows as a run resolves credentials.
     label_secret_values: Callable[[], Collection[str]] | None = None,
@@ -5015,7 +4941,6 @@ async def run_agent_tool_loop(
         if activity is not None:
             activity.perception_stall_imminent = False
         st.pending_screenshots = {}
-        st.pending_nav_dead_end = None
         st.stall_nudges_due = []
         if st.progress is not None:
             st.progress.hard_progress()
@@ -5381,34 +5306,6 @@ async def run_agent_tool_loop(
         )
         return True
 
-    # The task's starting URL is navigated during browser setup, before this loop runs, so a dead/removed
-    # starting posting never routes through the in-loop `navigate` tool — the model just observes the dead
-    # page and finishes (defaulting to failed). Classify that pre-loop navigation here so the dominant
-    # dead-posting case ends `terminated`, matching v1, without waiting on the model's finish discretion.
-    # Cancellation is checked first, exactly as the first loop turn would: a run canceled during setup must
-    # persist as `canceled` (and stay unbilled), not be pre-empted into `terminated` by this fast path.
-    if st.outcome is None and initial_navigation_status in NAVIGATION_DEAD_END_STATUSES:
-        if should_cancel is not None and await should_cancel():
-            st.outcome = LoopOutcome("canceled", "run canceled")
-        else:
-            LOG.info(
-                "taskv3 loop initial navigation dead end",
-                http_status=initial_navigation_status,
-                **_dead_end_provenance(
-                    (initial_navigation_url, initial_navigation_requested_url), task_target_urls, False
-                ),
-                guard=NAV_DEAD_END_GUARD,
-            )
-            st.outcome = _guard_verdict(
-                NAV_DEAD_END_GUARD,
-                _dead_end_reason(
-                    initial_navigation_status,
-                    initial_navigation_url,
-                    page_noun="The task's starting page",
-                    caller_known_urls=caller_known_urls,
-                ),
-            )
-
     while st.outcome is None:
         # The previous turn ends here rather than at each of its exits: a turn leaves by `continue` as well.
         await _close_turn()
@@ -5673,10 +5570,6 @@ async def run_agent_tool_loop(
             except Exception:
                 LOG.warning("taskv3 on_action_round callback failed", turn=st.turns, exc_info=True)
 
-        # A hard 404/410 from an in-loop navigate, applied only AFTER the batch so a same-turn fallback
-        # navigate can clear it — the model is told to batch aggressively, and terminating on the first
-        # of a batched [navigate(dead), navigate(live)] would discard the recovery it planned.
-        st.pending_nav_dead_end = None
         # A same-selector action after a failed page-action call is skipped (a perception read of that selector
         # still runs: it reports the page as it is now); any later click, Enter-shaped submit, or finish in the
         # batch is skipped too -- the loop cannot tell a submit from the first two, and a verdict written before
@@ -6973,21 +6866,6 @@ async def run_agent_tool_loop(
                 if refresh_action is None or refresh_action is _RefreshDisposition.FAILED:
                     batch_had_failure = True
 
-            dead_end_status = result_data.get("navigation_dead_end")
-            if dead_end_status is not None:
-                # A hard 404/410 landing is a non-capability dead-end (a dead/removed posting). Remember
-                # it but do NOT break the batch: a later navigate in the same turn can land the run on a
-                # live page and clear it below. Applied once the batch settles (after this for-loop).
-                st.pending_nav_dead_end = _NavDeadEnd(
-                    dead_end_status,
-                    result_data.get("navigation_dead_end_url"),
-                    args.get("url"),
-                    result_data.get("nav_revisit") is True,
-                )
-            elif result_data.get("page_state_changed"):
-                # A successful navigate moved the run off any dead page seen earlier this batch.
-                st.pending_nav_dead_end = None
-
             guard_end = result_data.get(GUARD_END_DATA_KEY) if result.refused else None
             if isinstance(guard_end, GuardEnd):
                 LOG.info("taskv3 loop guard ended the run", tool=tool_name, turn=st.turns, guard=guard_end.guard)
@@ -7062,11 +6940,7 @@ async def run_agent_tool_loop(
                 call_moved_page = (
                     tool_name == "navigate"
                     or result.content == PAGE_UNAVAILABLE_ERROR
-                    or bool(
-                        result_data.get("page_transitioned")
-                        or result_data.get("page_state_changed")
-                        or result_data.get("navigation_dead_end")
-                    )
+                    or bool(result_data.get("page_transitioned") or result_data.get("page_state_changed"))
                 )
                 # A live refusal needs a new model choice, so stop_batch skips pending calls without claiming progress.
                 list_left_open = not call_moved_page and bool(result_data.get("stop_batch"))
@@ -7146,33 +7020,6 @@ async def run_agent_tool_loop(
             )
             if staged is not None:
                 st.final_turn_staged_output = staged
-
-        # The batch settled on a dead page (an in-loop navigate hit a hard 404/410 and no later navigate
-        # recovered): the navigate's result is returned to the model, except on the granted final turn, where
-        # no turn is left to act on it and the run ends terminated rather than budget_exhausted.
-        if st.outcome is None and st.pending_nav_dead_end is not None:
-            dead = st.pending_nav_dead_end
-            returned = not (activity is not None and activity.final_turn_active)
-            LOG.info(
-                "taskv3 loop navigation dead end",
-                http_status=dead.status,
-                turn=st.turns,
-                guard=NAV_DEAD_END_GUARD,
-                returned_to_model=returned,
-                **_dead_end_provenance((dead.url, dead.requested_url), task_target_urls, dead.revisit),
-            )
-            if returned:
-                # The navigate's own result already gave the model the status and the URL it landed on.
-                st.pending_nav_dead_end = None
-                if activity is not None:
-                    activity.dead_ends_returned += 1
-            else:
-                st.outcome = _guard_verdict(
-                    NAV_DEAD_END_GUARD,
-                    _dead_end_reason(
-                        dead.status, dead.url, page_noun="The page the run opened", caller_known_urls=caller_known_urls
-                    ),
-                )
 
         # Page-state stall detector (SKY-15265): tool-independent — any batch of billable work that
         # leaves the rendered document byte-identical ticks the counter, whatever tools produced it.

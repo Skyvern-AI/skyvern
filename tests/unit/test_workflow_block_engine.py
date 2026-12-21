@@ -21,7 +21,7 @@ from structlog.testing import capture_logs
 import skyvern.forge.sdk.workflow.models.block as block_module
 import skyvern.webeye.cdp_download_interceptor as cdp_module
 from skyvern.config import settings
-from skyvern.exceptions import FailedToNavigateToUrl
+from skyvern.exceptions import BlockedNavigationDestination, FailedToNavigateToUrl
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -78,7 +78,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
 )
 from skyvern.forge.sdk.workflow.service import WorkflowService, workflow_definitions_differ
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
-from skyvern.forge.taskv3.goal_composition import render_block_context
+from skyvern.forge.taskv3.goal_composition import StartingPage, StartUrlDownload, render_block_context
 from skyvern.forge.taskv3.tools import DownloadFailureWatch
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.schemas.workflows import (
@@ -92,6 +92,7 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, begin_replay_candidate_hold
 from skyvern.webeye.navigation import StartUrlSiteError
+from skyvern.webeye.real_browser_manager import _hand_over_failed_start
 from tests.unit._task_block_fakes import mock_block_execute_deps, output_parameter
 from tests.unit._workflow_block_engine_fakes import (
     WORKFLOW_BLOCK_ENGINE_APP_TARGET,
@@ -100,7 +101,7 @@ from tests.unit._workflow_block_engine_fakes import (
     resolve_arm,
 )
 from tests.unit.conftest import SqliteEngineFactory
-from tests.unit.helpers import make_organization, make_task
+from tests.unit.helpers import make_organization, make_task, start_error_response
 from tests.unit.test_agent_task_v3 import (
     _make_block,
     _make_output_parameter,
@@ -412,6 +413,143 @@ async def test_base_task_block_execute_dispatches_with_the_resolved_engine(scope
             )
 
     assert captured["engine"] == RunEngine.skyvern_v3
+
+
+_BLOCK_START = "https://jobs.example.test/acme/42"
+
+
+@contextlib.contextmanager
+def _block_start_fails(
+    error: FailedToNavigateToUrl, *, first: bool = True, v3_disabled: bool = False
+) -> Iterator[SimpleNamespace]:
+    """A task block whose start navigation raises ``error``, on the first block or a later one. Yields what the
+    block sent on: each execute_step call's arguments, each failure reason, and whether each browser acquire
+    offered the manager a way to hand a failed start back."""
+    seen = SimpleNamespace(steps=[], failures=[], acquires=[])
+
+    async def _execute_step(**kwargs: object) -> None:
+        seen.steps.append(kwargs)
+        raise _EngineCaptured()
+
+    async def _failed(*_args: object, failure_reason: str, **_kwargs: object) -> None:
+        seen.failures.append(failure_reason)
+
+    with (
+        mock_block_execute_deps(working_page_url="chrome-error://chromewebdata/") as deps,
+        patch("skyvern.forge.sdk.workflow.models.block.task_v3_disabled", AsyncMock(return_value=v3_disabled)),
+        patch.object(TaskBlock, "get_task_order", AsyncMock(return_value=(0 if first else 1, 0))),
+        patch.object(TaskBlock, "_handle_task_failure_with_error_detection", _failed),
+    ):
+
+        async def _acquire(**kwargs: Any) -> MagicMock:
+            seen.acquires.append(kwargs.get("on_failed_start") is not None)
+            if not await _hand_over_failed_start(error, deps.browser_state, kwargs.get("on_failed_start")):
+                raise error
+            return deps.browser_state
+
+        deps.browser_state.get_working_page = deps.browser_state.must_get_working_page
+        deps.browser_manager.get_for_workflow_run = MagicMock(return_value=deps.browser_state)
+        deps.browser_manager.get_or_create_for_workflow_run = _acquire
+        deps.browser_state.navigate_to_url = AsyncMock(side_effect=error)
+        deps.agent.execute_step = _execute_step
+        yield seen
+
+
+async def _execute_v3_block(scoped_context: SkyvernContext) -> TaskBlock:
+    scoped_context.workflow_block_engine_resolved_run_id = "wr_task_block_test"
+    scoped_context.workflow_block_engine_override = RunEngine.skyvern_v3
+    block = _make_block(TaskBlock, label="apply", url=_BLOCK_START, navigation_goal="Apply to the role")
+    await block.execute(
+        workflow_run_id="wr_task_block_test", workflow_run_block_id="wrb_test", organization_id="o_test"
+    )
+    return block
+
+
+_REFUSED = FailedToNavigateToUrl(url=_BLOCK_START, error_message="net::ERR_CONNECTION_REFUSED")
+_TUNNEL = FailedToNavigateToUrl(url=_BLOCK_START, error_message="net::ERR_TUNNEL_CONNECTION_FAILED")
+_BLOCKED = BlockedNavigationDestination(url=_BLOCK_START, reason="internal host")
+
+
+@pytest.mark.parametrize("error", [_REFUSED, _TUNNEL], ids=["refused", "tunnel"])
+@pytest.mark.parametrize("first", [True, False], ids=["first_block", "later_block"])
+@pytest.mark.asyncio
+async def test_a_blocks_failed_start_reaches_task_v3_as_a_starting_page_fact(
+    scoped_context: SkyvernContext, first: bool, error: FailedToNavigateToUrl
+) -> None:
+    with _block_start_fails(error, first=first) as seen, pytest.raises(_EngineCaptured):
+        await _execute_v3_block(scoped_context)
+
+    (step,) = seen.steps
+    assert (step["starting_page"], step["runs_task_v3"]) == (StartingPage(error=error), True)
+    assert seen.failures == []
+    assert seen.acquires == ([True] if first else [])
+
+
+@pytest.mark.parametrize(
+    ("error", "v3_disabled", "first"),
+    [
+        (_REFUSED, True, True),
+        (_REFUSED, True, False),
+        (_BLOCKED, False, True),
+        (_BLOCKED, False, False),
+    ],
+    ids=["first_v3_disabled", "later_v3_disabled", "first_blocked_destination", "later_blocked_destination"],
+)
+@pytest.mark.asyncio
+async def test_a_blocks_failed_start_fails_as_before_when_task_v3_cannot_take_it(
+    scoped_context: SkyvernContext, error: FailedToNavigateToUrl, v3_disabled: bool, first: bool
+) -> None:
+    with (
+        _block_start_fails(error, first=first, v3_disabled=v3_disabled) as seen,
+        pytest.raises(FailedToNavigateToUrl) as raised,
+    ):
+        await _execute_v3_block(scoped_context)
+
+    assert raised.value is error
+    assert (seen.steps, seen.failures) == ([], [str(error)])
+
+
+@pytest.mark.parametrize(("status", "expected"), [(200, None), (404, 404)])
+@pytest.mark.asyncio
+async def test_a_blocks_start_status_is_a_fact_only_from_its_own_http_error(
+    scoped_context: SkyvernContext, status: int, expected: int | None
+) -> None:
+    starting_pages: list[object] = []
+
+    async def _execute_step(**kwargs: object) -> None:
+        starting_pages.append(kwargs["starting_page"])
+        raise _EngineCaptured()
+
+    with (
+        mock_block_execute_deps(working_page_url="https://example.com/dashboard") as deps,
+        patch("skyvern.forge.sdk.workflow.models.block.task_v3_disabled", AsyncMock(return_value=False)),
+    ):
+        deps.browser_state.last_navigation_error = start_error_response(status)
+        deps.agent.execute_step = _execute_step
+
+        async def _navigated(**kwargs: Any) -> Any:
+            kwargs["before_navigation"](deps.browser_state)
+            return deps.browser_state
+
+        deps.browser_manager.get_or_create_for_workflow_run = AsyncMock(side_effect=_navigated)
+        with pytest.raises(_EngineCaptured):
+            await _execute_v3_block(scoped_context)
+
+        # A block whose setup did not navigate never reports a status, whatever the browser last saw.
+        deps.browser_state.last_navigation_error = start_error_response(404)
+        deps.browser_manager.get_or_create_for_workflow_run = AsyncMock(return_value=deps.browser_state)
+        with pytest.raises(_EngineCaptured):
+            await _execute_v3_block(scoped_context)
+
+        # A start URL that began a download recorded no status of its own; the 404 is an earlier navigation's.
+        deps.browser_state.last_navigation_error = start_error_response(404)
+        deps.browser_manager.get_for_workflow_run = MagicMock(return_value=deps.browser_state)
+        deps.agent.navigate_to_block_url = AsyncMock(return_value=StartUrlDownload(baseline=[]))
+        with patch.object(TaskBlock, "get_task_order", AsyncMock(return_value=(1, 0))), pytest.raises(_EngineCaptured):
+            await _execute_v3_block(scoped_context)
+
+    own = None if expected is None else StartingPage(status=expected)
+    assert starting_pages == [own, None, None]
 
 
 @pytest.mark.asyncio
@@ -1929,7 +2067,6 @@ def _v3_block_deps(working_page_url: str, context: MagicMock | None = None) -> I
         mock_block_execute_deps(working_page_url=working_page_url) as deps,
         patch("skyvern.forge.sdk.workflow.models.block.task_v3_disabled", AsyncMock(return_value=False)),
     ):
-        deps.task.organization_id = "o_test"
         if context is not None:
             deps.browser_state.browser_context = context
         yield deps
@@ -2100,7 +2237,6 @@ async def test_parallel_and_nested_blocks_each_end_only_their_own_holds(tmp_path
             sibling_done.set()
 
     with mock_block_execute_deps(working_page_url="https://site.example/export") as deps:
-        deps.task.organization_id = "o_test"
         deps.agent.execute_step = AsyncMock(side_effect=execute_step)
         await asyncio.gather(_execute_block(blocks["outer"]), sibling_then_signal())
 

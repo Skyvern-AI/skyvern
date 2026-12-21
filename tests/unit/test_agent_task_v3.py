@@ -36,7 +36,10 @@ from skyvern.config import Settings, settings
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    BlockedNavigationDestination,
+    BrowserStateDiagnostic,
     CompletionGateTerminationError,
+    FailedToNavigateToUrl,
     MissingBrowserStatePage,
     StepTerminationError,
 )
@@ -73,6 +76,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     NavigationBlock,
     TaskBlock,
     ValidationBlock,
+    _task_block_supports_v3,
     task_block_failure_category,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import CodeBlockCredentialReleaseError
@@ -100,20 +104,18 @@ from skyvern.forge.taskv3.goal_composition import (
     DOWNLOAD_BLOCK_FACT,
     CodeProgressRecord,
     CodeTypedValue,
+    StartingPage,
 )
-from skyvern.forge.taskv3.handoff_redaction import pin_caller_authored_block_urls
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
     ACTION_LOOP_GUARD,
     DOWNLOAD_NO_FILE_FACT,
     LLM_CALL_FAILED_GUARD,
-    NAV_DEAD_END_GUARD,
     LoopOutcome,
     RoundAction,
     ToolResult,
     ToolSpec,
     TurnRecord,
-    _dead_end_reason,
     make_finish_tool,
     run_agent_tool_loop,
 )
@@ -153,6 +155,7 @@ from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.cdp_download_interceptor import DownloadTally
 from skyvern.webeye.native_downloads import NativeDownloads
 from skyvern.webeye.navigation import StartUrlSiteError
+from skyvern.webeye.real_browser_manager import _hand_over_failed_start
 from tests.unit._download_provider_fakes import (
     _ActionDownloadSource,
     _FakeActionDownloadObservation,
@@ -169,6 +172,7 @@ from tests.unit.helpers import (
     make_organization,
     make_step,
     make_task,
+    start_error_response,
 )
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import SkewedTime
@@ -206,15 +210,11 @@ async def _run_execute_task_v3(
     own_block_lookup_raises: BaseException | None = None,
     workflow_owned_recovery: bool = False,
     recovery_code_progress: CodeProgressRecord | None = None,
-    landed_url: str | None = None,
     navigation_status: int | None = None,
     start_url_site_error: StartUrlSiteError | None = None,
     page_url_after_settle: str | None = None,
     # Where the page is once the loop returns -- the loop itself can leave the tab somewhere else.
     page_url_after_loop: str | None = None,
-    # The block's own (url, navigation_goal) as the AUTHOR typed them, pinned through the real block
-    # seam before the render that produced the task fields above.
-    unrendered_block_fields: tuple[str | None, str | None] | None = None,
     # Called with the loop's kwargs before the loop returns, to drive state the loop's tools own.
     on_loop: Callable[[dict[str, Any]], None] | None = None,
     on_loop_async: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -243,13 +243,10 @@ async def _run_execute_task_v3(
     browser_state, _, page = make_browser_state()
     if prebuilt_browser_state is not None:
         browser_state = prebuilt_browser_state
-    # What setup's navigation RECORDED: the response's own URL beside the status it came back with,
-    # which after a redirect is not the URL it asked for.
-    browser_state.last_navigation_status = navigation_status
-    browser_state.last_navigation_url = landed_url if landed_url is not None else task.url
+    browser_state.last_navigation_error = start_error_response(navigation_status)
     # Where the page is by the time the loop starts -- a client-side redirect during the settle or
-    # challenge-solver wait moves it off the URL the status belongs to.
-    page.url = page_url_after_settle if page_url_after_settle is not None else browser_state.last_navigation_url
+    # challenge-solver wait moves it off the start URL.
+    page.url = page_url_after_settle if page_url_after_settle is not None else task.url
     browser_state.must_get_working_page = AsyncMock(return_value=page, side_effect=must_get_working_page_side_effect)
     if get_working_page_side_effect is not None:
         browser_state.get_working_page = AsyncMock(side_effect=get_working_page_side_effect)
@@ -368,15 +365,6 @@ async def _run_execute_task_v3(
     )
     for name, value in (context_overrides or {}).items():
         setattr(context, name, value)
-    if unrendered_block_fields is not None:
-        assert task_block is not None
-        pin_caller_authored_block_urls(
-            context,
-            workflow_run_id=task.workflow_run_id or "",
-            block_label=task_block.label,
-            url=unrendered_block_fields[0],
-            navigation_goal=unrendered_block_fields[1],
-        )
     skyvern_context.set(context)
     try:
         out_step, out_task = await agent._execute_task_v3(
@@ -2004,9 +1992,8 @@ async def test_execute_task_v3_keeps_a_trailing_navigation_off_the_step_budget(
 async def test_execute_task_v3_persists_a_dead_end_navigation_as_a_failed_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The live shape this exists for: two navigations the model typed, the second landing on a hard 404,
-    # then the loop's dead-end terminate. The 404 must read as a FAILED goto_url row carrying the status,
-    # with the terminate row still following it -- not a terminate out of nowhere.
+    # Two navigations the model typed, the second landing on a 404, then the model's terminate. The 404
+    # must read as a FAILED goto_url row carrying the status, with the terminate row still following it.
     from skyvern.forge import agent as agent_mod
 
     dead_end = {
@@ -2014,16 +2001,8 @@ async def test_execute_task_v3_persists_a_dead_end_navigation_as_a_failed_row(
         "url": "https://forms.example.test/get-in-touch",
         "http_status": 404,
         "page_transitioned": True,
-        "navigation_dead_end": 404,
     }
-    outcome = LoopOutcome(
-        status="terminated",
-        reason=_dead_end_reason(
-            404, dead_end["url"], page_noun="The page the run opened", caller_known_urls=frozenset()
-        ),
-        guard=NAV_DEAD_END_GUARD,
-        billable_actions=[],
-    )
+    outcome = LoopOutcome(status="terminated", reason="The contact page is gone.", billable_actions=[])
     rounds = [
         [
             RoundAction("navigate", {"url": _GOTO_OUTCOME["requested_url"]}, True, None, None, False, _GOTO_OUTCOME),
@@ -2041,7 +2020,7 @@ async def test_execute_task_v3_persists_a_dead_end_navigation_as_a_failed_row(
     assert [a.action_type for a in persisted] == [ActionType.GOTO_URL, ActionType.GOTO_URL, ActionType.TERMINATE]
     live, dead, terminate = persisted
     assert (live.status, dead.status) == (ActionStatus.completed, ActionStatus.failed)
-    assert dead.response is not None and "HTTP 404" in dead.response and "dead end" in dead.response
+    assert dead.response is not None and "HTTP 404" in dead.response
     assert live.intention == f"Navigated to {_GOTO_OUTCOME['requested_url']}"
     assert dead.intention == f"Tried to navigate to {dead_end['requested_url']}"
     assert terminate.reasoning == outcome.reason
@@ -2705,12 +2684,12 @@ _ALLOWED_BLOCK_IDS = ["task", "navigation", "login", "action", "validation", "ex
 def test_task_block_supports_v3_allows_supported_block_types(
     block_cls: type[BaseTaskBlock], overrides: dict[str, Any]
 ) -> None:
-    assert agent_module._task_block_supports_v3(_make_block(block_cls, **overrides)) is True
+    assert _task_block_supports_v3(_make_block(block_cls, **overrides)) is True
 
 
 def test_task_block_supports_v3_denies_unsupported_block_type() -> None:
     # HUMAN_INTERACTION is a BaseTaskBlock subclass but not in the v3 allow-list.
-    assert agent_module._task_block_supports_v3(_make_block(HumanInteractionBlock)) is False
+    assert _task_block_supports_v3(_make_block(HumanInteractionBlock)) is False
 
 
 @pytest.mark.parametrize(
@@ -2723,7 +2702,7 @@ def test_task_block_supports_v3_denies_unsupported_block_type() -> None:
     ids=["complete_on_download", "download_suffix", "download_timeout"],
 )
 def test_task_block_supports_v3_allows_download_semantics(overrides: dict[str, Any]) -> None:
-    assert agent_module._task_block_supports_v3(_make_block(ActionBlock, **overrides)) is True
+    assert _task_block_supports_v3(_make_block(ActionBlock, **overrides)) is True
 
 
 @pytest.mark.parametrize(
@@ -2732,17 +2711,17 @@ def test_task_block_supports_v3_allows_download_semantics(overrides: dict[str, A
 def test_task_block_supports_v3_allows_complete_on_download_for_non_validation(
     block_cls: type[BaseTaskBlock],
 ) -> None:
-    assert agent_module._task_block_supports_v3(_make_block(block_cls, complete_on_download=True)) is True
+    assert _task_block_supports_v3(_make_block(block_cls, complete_on_download=True)) is True
 
 
 def test_task_block_supports_v3_denies_download_gated_validation() -> None:
     # A validation block never acts on the page, so it can't trigger the download it would
     # complete on; this combination must stay on the step engine (SKY-14905).
-    assert agent_module._task_block_supports_v3(_make_block(ValidationBlock, complete_on_download=True)) is False
+    assert _task_block_supports_v3(_make_block(ValidationBlock, complete_on_download=True)) is False
 
 
 def test_task_block_supports_v3_allows_validation_without_complete_on_download() -> None:
-    assert agent_module._task_block_supports_v3(_make_block(ValidationBlock)) is True
+    assert _task_block_supports_v3(_make_block(ValidationBlock)) is True
 
 
 class _StepEngineDispatched(BaseException):
@@ -2764,27 +2743,69 @@ async def _run_execute_step_gate(
     observer: Any = None,
     artifact_manager: ArtifactManager | None = None,
     confine_credentials: bool = False,
+    start_error: FailedToNavigateToUrl | None = None,
+    browser_open: bool = False,
+    registered_connection_lost: bool = False,
+    navigation_status: int | None = None,
+    starting_page: StartingPage | None = None,
+    runs_task_v3: bool | None = None,
     **task_overrides: Any,
 ) -> tuple[AsyncMock, AsyncMock]:
     """Drive ForgeAgent.execute_step through the v3 dispatch gate and return (mocked _execute_task_v3,
     mocked agent_step), the latter a terminal probe that raises a sentinel so a fallthrough is detected.
-    The task row and the mocked fail_task are stashed on the returned _execute_task_v3 mock."""
+    The task row and the mocked fail_task are stashed on the returned _execute_task_v3 mock, with what
+    execute_step sent on: `sent` (each Task V3 dispatch's arguments), `setups` (whether each browser setup
+    was offered a failed start), `failures` (each reason it failed the task with) and `step_engine_ran`.
+    The browser manager is faked; `start_error` is its start URL's final load failure."""
     agent = ForgeAgent()
     now = datetime.now(UTC)
     organization = make_organization(now)
     task = make_task(now, organization, data_extraction_goal=None, extracted_information_schema=None, **task_overrides)
     step = make_step(now, task, step_id="step-gate", status=StepStatus.created, order=0, output=None)
     browser_state, _, _ = make_browser_state()
-    browser_state.get_working_page = AsyncMock(return_value=None)
+    # A failed start load leaves its error page as the working page.
+    browser_state.get_working_page = AsyncMock(return_value=MagicMock() if start_error else None)
+    browser_state.last_navigation_error = start_error_response(navigation_status)
+    browser_state.get_browser_connection_loss = MagicMock(
+        return_value=BrowserStateDiagnostic(reason="browser_disconnected", disconnect_observed_at=now)
+        if registered_connection_lost
+        else None
+    )
 
-    v3_mock = AsyncMock(return_value=(step, task))
+    sent: list[dict[str, object]] = []
+    setups: list[bool] = []
+    failures: list[object] = []
+    step_engine_ran = False
+
+    async def fake_task_v3(**kwargs: object) -> tuple[Step, Task]:
+        sent.append(kwargs)
+        return step, task
+
+    v3_mock = AsyncMock(side_effect=fake_task_v3)
     step_engine_mock = AsyncMock(side_effect=_StepEngineDispatched)
     agent._execute_task_v3 = v3_mock  # type: ignore[method-assign]
     agent.agent_step = step_engine_mock  # type: ignore[method-assign]
-    agent.initialize_execution_state = AsyncMock(return_value=(step, browser_state, None))  # type: ignore[method-assign]
 
-    async def fake_fail_task(task_arg: Task, *_args: Any, **_kwargs: Any) -> bool:
+    async def fake_get_or_create_for_task(
+        *,
+        task: Task,
+        browser_session_id: str | None = None,
+        before_navigation: Any = None,
+        on_failed_start: Any = None,
+    ) -> MagicMock:
+        setups.append(on_failed_start is not None)
+        if not browser_open:
+            if before_navigation is not None:
+                before_navigation(browser_state)
+            if start_error is not None and not await _hand_over_failed_start(
+                start_error, browser_state, on_failed_start
+            ):
+                raise start_error
+        return browser_state
+
+    async def fake_fail_task(task_arg: Task, *args: object, **kwargs: object) -> bool:
         task_arg.status = TaskStatus.failed
+        failures.append(args[1] if len(args) > 1 else kwargs.get("reason"))
         return True
 
     fail_task_mock = AsyncMock(side_effect=fake_fail_task)
@@ -2821,6 +2842,9 @@ async def _run_execute_step_gate(
                 mock_app.ARTIFACT_MANAGER = artifact_manager
             else:
                 mock_app.ARTIFACT_MANAGER.flush_task_step_archives_as_one = AsyncMock()
+            mock_app.BROWSER_MANAGER.get_or_create_for_task = fake_get_or_create_for_task
+            mock_app.BROWSER_MANAGER.get_or_create_for_workflow_run = AsyncMock(return_value=browser_state)
+            mock_app.AGENT_FUNCTION.get_computer_surface = AsyncMock(return_value=None)
             try:
                 await agent.execute_step(
                     organization=organization,
@@ -2831,15 +2855,152 @@ async def _run_execute_step_gate(
                     workflow_owned_recovery=workflow_owned_recovery,
                     recovery_code_progress=recovery_code_progress,
                     download_baseline_files=[],
+                    runs_task_v3=runs_task_v3,
+                    starting_page=starting_page,
                 )
             except _StepEngineDispatched:
-                pass
+                step_engine_ran = True
     finally:
         skyvern_context.reset()
     v3_mock.task = task
     v3_mock.context = context
     v3_mock.fail_task_mock = fail_task_mock
+    v3_mock.sent, v3_mock.setups, v3_mock.failures = sent, setups, failures
+    v3_mock.step_engine_ran = step_engine_ran
     return v3_mock, step_engine_mock
+
+
+_START_URL = "https://jobs.example.test/acme/42"
+_START_ERROR = f"net::ERR_CONNECTION_REFUSED at {_START_URL}"
+
+
+def _start_failure(error_message: str = _START_ERROR, *, blocked: bool = False) -> FailedToNavigateToUrl:
+    if blocked:
+        return BlockedNavigationDestination(url=_START_URL, reason="internal, loopback, link-local, or metadata host")
+    return FailedToNavigateToUrl(
+        url=_START_URL, error_message=error_message, nav_error_code="net::ERR_CONNECTION_REFUSED"
+    )
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [_START_ERROR, f"net::ERR_TUNNEL_CONNECTION_FAILED at {_START_URL}"],
+    ids=["refused", "tunnel"],
+)
+@pytest.mark.asyncio
+async def test_a_bare_tasks_failed_start_reaches_task_v3_as_a_starting_page_fact(error_message: str) -> None:
+    error = _start_failure(error_message)
+    ran, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3, task_block=None, start_error=error, url=_START_URL
+    )
+
+    (dispatch,) = ran.sent
+    assert dispatch["starting_page"] == StartingPage(error=error)
+    assert (ran.step_engine_ran, ran.failures) == (False, [])
+    assert ran.setups == [True]
+
+
+@pytest.mark.parametrize(
+    ("engine", "flag", "error", "goals"),
+    [
+        (agent_module.RunEngine.skyvern_v1, False, _start_failure(), True),
+        (agent_module.RunEngine.skyvern_v3, True, _start_failure(), True),
+        (agent_module.RunEngine.skyvern_v3, RuntimeError("flag read failed"), _start_failure(), True),
+        (agent_module.RunEngine.skyvern_v3, False, _start_failure(blocked=True), True),
+        (agent_module.RunEngine.skyvern_v3, False, _start_failure(), False),
+    ],
+    ids=["v1", "v3_disabled", "flag_error", "blocked_destination", "goto_only"],
+)
+@pytest.mark.asyncio
+async def test_a_bare_tasks_failed_start_fails_as_before_when_task_v3_cannot_take_it(
+    engine: agent_module.RunEngine, flag: Any, error: FailedToNavigateToUrl, goals: bool
+) -> None:
+    provider = MagicMock()
+    provider.is_feature_enabled_cached = AsyncMock(return_value=False)
+    provider.resolve_feature_flag_strict = AsyncMock(
+        side_effect=flag if isinstance(flag, Exception) else None, return_value=flag
+    )
+    ran, _ = await _run_execute_step_gate(
+        engine=engine,
+        task_block=None,
+        experimentation_provider=provider,
+        start_error=error,
+        url=_START_URL,
+        **({} if goals else {"navigation_goal": None, "complete_criterion": None, "terminate_criterion": None}),
+    )
+
+    assert (ran.sent, ran.step_engine_ran, len(ran.setups)) == ([], False, 1)
+    assert ran.failures == [f"Failed to navigate to URL. URL:{_START_URL}, Error:{error.error_message}"]
+    assert ran.context.task_nav_error_codes.get(ran.task.task_id) == error.nav_error_code
+
+
+@pytest.mark.asyncio
+async def test_a_bare_tasks_lost_browser_still_fails_at_setup() -> None:
+    ran, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3,
+        task_block=None,
+        start_error=_start_failure(),
+        registered_connection_lost=True,
+        url=_START_URL,
+    )
+
+    assert (ran.sent, len(ran.failures)) == ([], 1)
+
+
+@pytest.mark.parametrize(("status", "expected"), [(200, None), (302, None), (404, 404), (503, 503)])
+@pytest.mark.asyncio
+async def test_a_bare_tasks_start_status_is_a_fact_only_from_an_http_error(status: int, expected: int | None) -> None:
+    ran, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3, task_block=None, navigation_status=status, url=_START_URL
+    )
+
+    (dispatch,) = ran.sent
+    assert dispatch["starting_page"] == (None if expected is None else StartingPage(status=expected))
+
+
+@pytest.mark.asyncio
+async def test_a_blocks_or_recoverys_reused_browser_status_is_not_its_start() -> None:
+    for kwargs in (
+        {"task_block": _make_block(TaskBlock)},
+        {"task_block": None, "workflow_owned_recovery": True, "workflow_run": MagicMock(), "workflow_run_id": "wr_1"},
+        {"task_block": None, "browser_open": True, "url": _START_URL},
+    ):
+        ran, _ = await _run_execute_step_gate(engine=agent_module.RunEngine.skyvern_v3, navigation_status=404, **kwargs)
+        (dispatch,) = ran.sent
+        assert dispatch["starting_page"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_task_v3_answer_is_read_once_so_setup_and_dispatch_cannot_disagree() -> None:
+    # A raised flag read is not cached; a second read here would say Task V3 runs.
+    error = _start_failure()
+    provider = MagicMock()
+    provider.is_feature_enabled_cached = AsyncMock(return_value=False)
+    provider.resolve_feature_flag_strict = AsyncMock(side_effect=[RuntimeError("flag read failed"), False])
+    ran, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3,
+        task_block=None,
+        experimentation_provider=provider,
+        start_error=error,
+        url=_START_URL,
+    )
+    assert (ran.sent, ran.step_engine_ran) == ([], False)
+    assert ran.failures == [f"Failed to navigate to URL. URL:{_START_URL}, Error:{error.error_message}"]
+
+    # A block that asked before setup is held to that answer, even if the flag has since turned Task V3 off.
+    block_page = StartingPage(error=error)
+    disabled = MagicMock()
+    disabled.is_feature_enabled_cached = AsyncMock(return_value=False)
+    disabled.resolve_feature_flag_strict = AsyncMock(return_value=True)
+    ran, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3,
+        task_block=_make_block(TaskBlock),
+        experimentation_provider=disabled,
+        starting_page=block_page,
+        runs_task_v3=True,
+    )
+    (dispatch,) = ran.sent
+    assert dispatch["starting_page"] == block_page
 
 
 @pytest.mark.asyncio
@@ -4288,24 +4449,6 @@ async def test_a_workflow_owned_recovery_spends_from_the_workflow_run_pool(monke
     )
     assert loop_mock.await_args.kwargs["max_action_steps"] == 3
     assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] == 3
-
-
-@pytest.mark.asyncio
-async def test_a_workflow_owned_recovery_ignores_an_earlier_blocks_navigation_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The browser state is reused across blocks, so a 404 it recorded earlier is not this recovery's
-    # starting page and would end the loop before its first model call.
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=["click"])
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        workflow_owned_recovery=True,
-        navigation_status=404,
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert loop_mock.await_args.kwargs["initial_navigation_status"] is None
 
 
 @pytest.mark.asyncio
@@ -7182,7 +7325,6 @@ def _stop_entry(name: str, category: str, **extra: Any) -> list[dict[str, Any]]:
                 ("action_loop", "terminated", "UNKNOWN"),
                 ("page_refresh_exhausted", "terminated", "UNKNOWN"),
                 ("answer_basis_hold_bound", "terminated", "UNKNOWN"),
-                ("navigation_dead_end", "terminated", "NAVIGATION_FAILURE"),
                 ("browser_lost", "failed", "BROWSER_ERROR"),
                 ("llm_call_failed", "loop_error", "LLM_ERROR"),
                 ("no_outcome", "loop_error", "UNKNOWN"),
@@ -8587,142 +8729,6 @@ async def test_execute_task_v3_persists_reload_row_with_its_own_reason(monkeypat
     assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 2
     persisted = agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[0].kwargs["action"]
     assert persisted.reasoning == "a page-level handler requested a refresh"
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_hands_a_bare_tasks_landed_url_to_the_engine(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The dead-end verdict names the starting page to the customer (SKY-16271), which it can only do if a
-    # URL travels beside the status that classifies it. That status is the LANDED response's, so a
-    # redirected start must hand over where the browser ended -- naming the requested URL would make the
-    # sentence a false statement about it. And a page that moves AFTER the response (a client-side
-    # redirect during the settle or challenge-solver wait) must not be the page the sentence names: the
-    # status was never about that one.
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    landed = "https://jobs.example.test/acme/expired"
-    redirected_to = "https://jobs.example.test/acme/careers"
-    _step, task, bare_loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        landed_url=landed,
-        navigation_status=404,
-        page_url_after_settle=redirected_to,
-    )
-    assert task.url != landed
-    # The pair, not one of each: the sentence the loop builds from it is about the page that returned
-    # the status (test_initial_navigation_dead_end_verdict_names_the_starting_page pins that half).
-    kwargs = bare_loop_mock.await_args.kwargs
-    assert kwargs["initial_navigation_status"] == 404
-    assert kwargs["initial_navigation_url"] == landed
-    assert kwargs["initial_navigation_url"] != redirected_to
-
-    # A workflow block reuses the browser across blocks, so neither the status nor a URL belongs to this
-    # block's start.
-    _step, _task, block_loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        task_block=_make_block(TaskBlock, label="shipping"),
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert block_loop_mock.await_args.kwargs["initial_navigation_url"] is None
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_hands_the_loop_only_the_callers_own_urls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A guard verdict publishes a landed URL's path only when the caller already had that URL
-    # (SKY-16271), so who counts as the caller is decided here: the task's own URL and the URL literals
-    # in the task's own navigation goal. The COMPOSED goal the loop is prompted with is deliberately not
-    # the source — it also carries a prior block's handoff prose, whose URLs came off a page.
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    elsewhere = "https://cdn.example.test/terms.pdf"
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        url="https://jobs.example.test/acme/apply?ref=email",
-        navigation_goal="Read https://jobs.example.test/acme/faq, then apply.",
-        data_extraction_goal=f"Extract what {elsewhere} says",
-    )
-
-    kwargs = loop_mock.await_args.kwargs
-    # The task URL is normalized the way the verdict normalizes a landed URL, so the two can be
-    # compared: the query it arrived with is not part of what may be published.
-    assert kwargs["caller_known_urls"] == frozenset(
-        {"https://jobs.example.test/acme/apply", "https://jobs.example.test/acme/faq"}
-    )
-    # The composed prompt carries a URL from elsewhere in the task config; the set is narrower than
-    # the prompt on purpose, because the prompt is also where page-derived prose arrives.
-    assert elsewhere in kwargs["goal"]  # nosemgrep: incomplete-url-substring-sanitization
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_reads_a_blocks_caller_urls_from_its_unrendered_definition(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Inside a workflow run the task's own url/navigation_goal are no longer the caller's text: both are
-    # Jinja templates the block renders against a context holding prior blocks' recorded output, so a
-    # reset link an earlier block read off a page arrives on the task looking configured. The caller is
-    # the AUTHOR, so the sources are the block's definition strings as typed (SKY-16271).
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    off_the_page = "https://mail.example.test/reset/9f2c8a1b4d6e"
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        task_block=_make_block(NavigationBlock, navigation_goal="rendered"),
-        workflow_run_id="wr_templated_url",
-        url=off_the_page,
-        navigation_goal=f"Open {off_the_page} and finish.",
-        unrendered_block_fields=(
-            "https://portal.example.test/start",
-            "Open {{ mail_output }}, then check https://portal.example.test/faq.",
-        ),
-        navigation_payload={
-            "posting": {"note": "Apply at https://jobs.example.test/acme/42/apply\nthanks"},
-            "links": ["see\thttps://jobs.example.test/b/7\tnow", 'Open "https://jobs.example.test/c/9" now'],
-        },
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-
-    kwargs = loop_mock.await_args.kwargs
-    # Typed by the author, so publishable; the one the template produced is not in the set even though
-    # it is sitting right there on the task the loop was handed.
-    assert kwargs["caller_known_urls"] == frozenset(
-        {"https://portal.example.test/start", "https://portal.example.test/faq"}
-    )
-    # The log-only provenance set counts the RENDERED fields and every payload string, each read as
-    # itself so a newline, tab or quote next to a URL is not glued onto it.
-    assert kwargs["task_target_urls"] >= {
-        "https://mail.example.test/reset/9f2c8a1b4d6e",
-        "https://jobs.example.test/acme/42/apply",
-        "https://jobs.example.test/b/7",
-        "https://jobs.example.test/c/9",
-    }
-    assert off_the_page in kwargs["goal"]  # nosemgrep: incomplete-url-substring-sanitization
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_publishes_no_path_for_a_block_that_never_reached_the_pin(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Fail-closed by construction: a workflow-run task whose block seam did not run -- a reconstructed
-    # block, another entry point -- gets the empty set and a host-only verdict, never a fallback to the
-    # rendered task fields.
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        task_block=_make_block(NavigationBlock, navigation_goal="rendered"),
-        workflow_run_id="wr_no_pin",
-        url="https://mail.example.test/reset/9f2c8a1b4d6e",
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-
-    assert loop_mock.await_args.kwargs["caller_known_urls"] == frozenset()
 
 
 @pytest.mark.asyncio

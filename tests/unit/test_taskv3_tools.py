@@ -121,7 +121,6 @@ from skyvern.forge.taskv3.tools import (
     CREDENTIAL_RELEASE_MAX_REFUSALS,
     DOWNLOAD_NO_FILE_THIS_ACTION,
     DOWNLOAD_NO_SESSION_FILE_YET,
-    NAVIGATION_DEAD_END_STATUSES,
     NO_ONE_TIME_CODE_SOURCE,
     OBSERVE_DISPLAY_WIDTHS,
     OBSERVE_POINTER_ROOT_CAP,
@@ -436,6 +435,40 @@ class _NoCdpContext:
 
     async def new_cdp_session(self, page: Any) -> Any:
         raise RuntimeError("no CDP session on this engine")
+
+
+class _SecurityStateSession:
+    """Chrome's CDP view of a tab's security state: Security.enable replies with the visible security state."""
+
+    def __init__(self, certificate_error: str | None) -> None:
+        self._certificate_error = certificate_error
+        self._listeners: list[Callable[[dict[str, Any]], None]] = []
+
+    def on(self, event: str, handler: Callable[[dict[str, Any]], None]) -> None:
+        if event == "Security.visibleSecurityStateChanged":
+            self._listeners.append(handler)
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method != "Security.enable":
+            raise RuntimeError(f"{method} is not answered here")
+        state = {
+            "securityState": "insecure-broken" if self._certificate_error else "secure",
+            "certificateSecurityState": {"certificateNetworkError": self._certificate_error},
+        }
+        for listener in self._listeners:
+            listener({"visibleSecurityState": state})
+        return {}
+
+    async def detach(self) -> None:
+        return None
+
+
+class _SecurityStateContext:
+    def __init__(self, certificate_error: str | None) -> None:
+        self._certificate_error = certificate_error
+
+    async def new_cdp_session(self, page: Any) -> _SecurityStateSession:
+        return _SecurityStateSession(self._certificate_error)
 
 
 class _CommittedDocumentSession:
@@ -1544,41 +1577,13 @@ async def _navigate_status(
     return await _tool(tools, "navigate").handler({"url": "https://jobs.example.test/acme/123"})
 
 
-@pytest.mark.parametrize("status", sorted(NAVIGATION_DEAD_END_STATUSES))
+@pytest.mark.parametrize("status", [404, 410, 500])
 @pytest.mark.asyncio
-async def test_navigate_flags_dead_end_on_hard_404_or_410(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
-    # A genuinely dead/removed posting (HTTP 404/410) is a non-capability dead-end: v1 routes it to
-    # terminated; v3 must surface a deterministic signal the loop maps to terminated rather than
-    # leaving failed/terminated to the model's finish-tool discretion.
+async def test_navigate_reports_an_http_error_status_as_a_fact(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     r = await _navigate_status(monkeypatch, status)
     assert r.status == "ok"
-    assert (r.data or {}).get("navigation_dead_end") == status
-
-
-@pytest.mark.asyncio
-async def test_navigate_dead_end_reports_the_page_the_status_came_back_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The loop names this page in the customer-facing verdict (SKY-16271), so it must be where the
-    # status came from -- after a redirect, that is not the URL the model asked for, and after a
-    # document rewrites its own address bar during load it is not where the page ends up either.
-    expired = "https://jobs.example.test/acme/expired"
-    rewritten = "https://jobs.example.test/acme/browse"
-    r = await _navigate_status(monkeypatch, 404, landed_url=expired, page_url_after_load=rewritten)
-    assert (r.data or {}).get("navigation_dead_end") == 404
-    assert (r.data or {}).get("navigation_dead_end_url") == expired
-
-
-@pytest.mark.parametrize("status", [None, 200, 302, 401, 403, 429, 500, 503])
-@pytest.mark.asyncio
-async def test_navigate_does_not_flag_dead_end_for_non_dead_statuses(
-    monkeypatch: pytest.MonkeyPatch, status: int | None
-) -> None:
-    # NARROW: only hard "resource does not exist / gone". Auth (401/403), rate-limit (429), transient
-    # server errors (5xx), redirects (3xx) and OK are NOT dead-ends — a real capability failure or a
-    # recoverable condition must stay unflagged so it is never over-routed to terminated.
-    r = await _navigate_status(monkeypatch, status)
-    assert r.status == "ok"
-    assert "navigation_dead_end" not in (r.data or {})
-    assert "navigation_dead_end_url" not in (r.data or {})
+    assert f"(HTTP {status})" in r.content
+    assert (r.data or {})[ACTION_OUTCOME_DATA_KEY]["http_status"] == status
 
 
 def _navigate_tools(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any]]:
@@ -2399,6 +2404,39 @@ async def test_type_resolves_secret_placeholder_at_fill_time(
     if tool == "type":
         assert "real-secret" not in result.content
         assert "placeholder_abc" not in result.content
+
+
+_CERT_ERROR = "net::ERR_CERT_DATE_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "certificate_error", "refused"),
+    [
+        ("type", {"selector": "#code", "text": "482 913"}, None, False),
+        ("type", {"selector": "#code", "text": "482 913"}, _CERT_ERROR, True),
+        ("type", {"selector": "#password", "text": "placeholder_pw"}, _CERT_ERROR, True),
+        ("press_key", {"key": "4"}, _CERT_ERROR, True),
+        ("navigate", {"url": "https://site.test/verify?code=482913"}, _CERT_ERROR, True),
+    ],
+    ids=["verified", "delivered_code", "resolved_secret", "key_press", "code_in_url"],
+)
+@pytest.mark.asyncio
+async def test_a_one_time_code_is_typed_only_on_a_page_loaded_without_a_certificate_error(
+    tool: str, args: dict[str, Any], certificate_error: str | None, refused: bool
+) -> None:
+    """A one-time code would be typed into a page Chrome loaded past a certificate warning, over an unverified link."""
+    page = _FakePage()
+    page.url = "https://site.test/account"
+    page.context = _SecurityStateContext(certificate_error)
+    tools = build_browser_tools(
+        _fixed_page_provider(page), resolve_typed_text=lambda text: "s3cret-pw" if text == "placeholder_pw" else text
+    )
+    with skyvern_context.scoped(SkyvernContext(runtime_secret_values={"482913", "s3cret-pw"})):
+        result = await _tool(tools, tool).handler(args)
+    assert (result.error_class == "unverified_connection") is refused
+    assert "482913" not in result.content and "s3cret-pw" not in result.content
+    wrote = any(call[0] in ("fill", "type", "press", "goto") for call in page.calls)
+    assert wrote is not refused
 
 
 class _MaskRecordingPage(_FakePage):
@@ -9161,7 +9199,6 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
         "url": "https://example.test/not-found",
         "http_status": 404,
         "page_transitioned": True,
-        "navigation_dead_end": 404,
         "redirected": True,
     }
 
@@ -11963,7 +12000,7 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
 @pytest.mark.parametrize(
     "scenario",
     [
-        "navigate-dead-end",
+        "navigate-404",
         "navigate-current-504",
         "navigate-recovered",
         "navigate-recovered-then-503",
@@ -11974,12 +12011,11 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
         "frame-replaced",
     ],
 )
-async def test_navigate_dead_end_reaches_the_model_through_real_handler(
+async def test_navigate_error_status_reaches_the_model_through_real_handler(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
 ) -> None:
-    # End-to-end through the REAL navigate handler and the REAL loop (not a fake tool): a model-issued
-    # navigate that lands on a hard 404 is returned to the model, whose verdict stands. Reverting the
-    # tools.py dead-end flag drops the dead-end log line (RED).
+    # Through the REAL navigate handler and the REAL loop: a model-issued navigate that lands on a 404
+    # is returned to the model as a fact, and the model's own verdict ends the run.
     import skyvern.utils.url_validators as urlv
     from skyvern.forge.taskv3.loop import make_finish_tool, run_agent_tool_loop
     from tests.unit.test_taskv3_loop import _run
@@ -12091,7 +12127,7 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
         assert outcome.target_site_failure_status == (504 if expected_504 else None)
         return
 
-    dead_end = scenario == "navigate-dead-end"
+    not_found = scenario == "navigate-404"
     commits = EventEmitter()
     page.main_frame = SimpleNamespace(_impl_obj=SimpleNamespace(_event_emitter=commits))
     state = RealBrowserState(MagicMock(), MagicMock(pages=[page]), page=page)  # type: ignore[arg-type]
@@ -12103,7 +12139,7 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
         commits.emit("navigated", {"newDocument": {"request": request}})
         if "recovered" in scenario and not url.endswith("/retry"):
             commits.emit("navigated", {"newDocument": {"request": SimpleNamespace(_guid="replacement")}})
-        status = 404 if dead_end else 503 if url.endswith("/retry") else 504
+        status = 404 if not_found else 503 if url.endswith("/retry") else 504
         return SimpleNamespace(status=status, request=SimpleNamespace(_impl_obj=request))
 
     page.goto = _goto  # type: ignore[assignment]
@@ -12119,25 +12155,25 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
     async def _on_round(round_actions: list[Any], _turn_text: str | None, *, round_done: bool) -> None:
         rounds.append(round_actions)
 
-    with capture_logs() as logs:
-        outcome = await run_agent_tool_loop(
-            llm_caller=_ScriptedCaller(script),
-            system_prompt="sys",
-            user_prompt="goal",
-            tools=all_tools,
-            max_turns=10,
-            max_tool_calls=20,
-            on_action_round=_on_round,
-        )
+    outcome = await run_agent_tool_loop(
+        llm_caller=_ScriptedCaller(script),
+        system_prompt="sys",
+        user_prompt="goal",
+        tools=all_tools,
+        max_turns=10,
+        max_tool_calls=20,
+        on_action_round=_on_round,
+    )
 
-    assert (outcome.status, outcome.reason) == ("failed", "the posting is gone")
-    if not dead_end:
+    assert (outcome.status, outcome.reason, outcome.guard) == ("failed", "the posting is gone", None)
+    if not not_found:
         assert any("HTTP 504" in message["content"] for message in outcome.messages if message["role"] == "tool")
         expected = {"navigate-current-504": 504, "navigate-recovered-then-503": 503}
         assert outcome.target_site_failure_status == expected.get(scenario)
         return
-    (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
-    assert (line["http_status"], line["returned_to_model"]) == (404, True)
+    assert [m["content"] for m in outcome.messages if m.get("name") == "navigate"] == [
+        "navigated to https://jobs.example.test/acme/closed (HTTP 404)"
+    ]
     # ...and the whole production chain behind the row the customer reads: the real spec is recordable,
     # so the navigation reaches the caller as its own round; the real handler's outcome rides it; and a
     # 404 landing is flagged as a FAILED action even though the tool honestly returned ok (SKY-16374).
@@ -12149,7 +12185,6 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
         "url": "https://jobs.example.test/acme/closed",
         "http_status": 404,
         "page_transitioned": True,
-        "navigation_dead_end": 404,
         "redirected": False,
     }
 

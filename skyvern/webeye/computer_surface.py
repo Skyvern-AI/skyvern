@@ -92,8 +92,7 @@ class SurfaceBrowserState:
     browser_context = None
     browser_context_route_policy_url = None
     engine_selection = None
-    last_navigation_status = None
-    last_navigation_url = None
+    last_navigation_error = None
 
     def __init__(self, surface: ComputerSurface) -> None:
         self.surface = surface

@@ -816,7 +816,6 @@ V3_STOP_CATEGORIES: dict[str, FailureCategory] = {
     "answer_basis_hold_bound": FailureCategory.UNKNOWN,
     "no_outcome": FailureCategory.UNKNOWN,
     "completion_gate": FailureCategory.UNKNOWN,
-    "navigation_dead_end": FailureCategory.NAVIGATION_FAILURE,
     "browser_lost": FailureCategory.BROWSER_ERROR,
     V3_BROWSER_CONNECTION_LOST_REASON_CODE: FailureCategory.BROWSER_ERROR,
     "llm_call_failed": FailureCategory.LLM_ERROR,

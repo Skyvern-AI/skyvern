@@ -952,9 +952,8 @@ async def navigate_with_retry(
     download_started: Callable[[], bool] | None = None,
     browser_context: BrowserContext | None = None,
 ) -> int | None:
-    # Returns the final navigation response's HTTP status when one is available (None when the
-    # navigation produced no response object). Additive: every caller today ignores the return; the
-    # value exists so the Task V3 loop can classify a dead/removed starting URL (a hard 404/410).
+    # Returns the final navigation response's HTTP status, or None when the navigation produced no
+    # response object. Task V3 reports it to the model as a starting-page fact.
     # Late-bound so a test patching ``asyncio.sleep`` reaches the retry backoff.
     if sleep is None:
         sleep = asyncio.sleep

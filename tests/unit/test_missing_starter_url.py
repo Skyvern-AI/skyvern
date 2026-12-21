@@ -14,14 +14,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from skyvern.exceptions import InvalidWorkflowTaskURLState, MissingStarterUrl
+from skyvern.exceptions import InvalidWorkflowTaskURLState
 from skyvern.forge.agent import ForgeAgent, resolve_inherited_workflow_task_page
-from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.models.block import TaskBlock
-from skyvern.forge.taskv3.handoff_redaction import caller_authored_block_urls
 from skyvern.webeye.real_browser_state import RealBrowserState
-from tests.unit._task_block_fakes import mock_block_execute_deps, output_parameter
+from tests.unit._task_block_fakes import output_parameter
 
 
 def _workflow_run_for_create_task() -> SimpleNamespace:
@@ -192,40 +189,6 @@ async def test_resolved_inherited_marker_page_preserves_selected_tab() -> None:
 
     assert await resolve_inherited_workflow_task_page(browser_state, "wr_missing_starter_url_test") is selected_page
     assert await browser_state.get_working_page() is selected_page
-
-
-@pytest.mark.asyncio
-async def test_execute_pins_the_blocks_caller_urls_before_the_template_render() -> None:
-    """A block's url/navigation_goal are Jinja templates rendered against a context carrying prior
-    blocks' recorded output, so a reset link an earlier block read off a page renders into them. The
-    caller-known set is read before that render, so only the author's own literals are in it
-    (SKY-16271)."""
-
-    off_the_page = "https://mail.example.test/reset/9f2c8a1b4d6e"
-    block = TaskBlock(
-        label="open_vendor_url",
-        output_parameter=output_parameter(),
-        title="Open vendor URL",
-        url=None,
-        navigation_goal="Open {{ mail_output }}, then check https://portal.example.test/faq.",
-    )
-
-    context = SkyvernContext(workflow_run_id="wr_task_block_test")
-    skyvern_context.set(context)
-    with mock_block_execute_deps(working_page_url="about:blank", run_context_values={"mail_output": off_the_page}):
-        with pytest.raises(MissingStarterUrl):
-            await block.execute(
-                workflow_run_id="wr_task_block_test",
-                workflow_run_block_id="wrb_test",
-                organization_id="o_test",
-            )
-
-    # The render really happened and really produced the page-derived URL...
-    assert off_the_page in block.navigation_goal  # nosemgrep: incomplete-url-substring-sanitization
-    # ...and what may be published is still only what the author typed.
-    assert caller_authored_block_urls(
-        context, workflow_run_id="wr_task_block_test", block_label="open_vendor_url"
-    ) == frozenset({"https://portal.example.test/faq"})
 
 
 @pytest.mark.asyncio

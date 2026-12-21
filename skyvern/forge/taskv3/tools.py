@@ -108,7 +108,6 @@ from skyvern.forge.taskv3.loop import (
     DROP_TARGET_DATA_KEY,
     FILL_TOOLS,
     GUARD_END_DATA_KEY,
-    NAVIGATION_DEAD_END_STATUSES,
     OPENED_LIST_ERROR_CLASSES,
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
@@ -166,7 +165,6 @@ from skyvern.forge.taskv3.run_arms import (
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
-from skyvern.utils.url_validators import redact_url_query
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS, ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
@@ -15105,6 +15103,14 @@ def _scrub_urls_in_text(text: str) -> str:
     return URL_IN_TEXT.sub(_redact, text)
 
 
+def driver_error_detail(text: str, ref: str | None) -> str:
+    """A driver's navigation error as the model sees it.
+
+    After a navigation that followed a ref, every URL in it was reached from the ref, so each reads as the ref token.
+    """
+    return URL_IN_TEXT.sub(lambda _m: ref, text) if ref is not None else _scrub_urls_in_text(text)
+
+
 def _readiness_note(reached: str | None, waited_seconds: float) -> str:
     """What the model is told about a page whose load event has not fired; empty once it has."""
     if reached == "load":
@@ -15157,6 +15163,56 @@ async def _page_cdp_session(page: Any) -> Any:
         session = await page.context.new_cdp_session(page)
         state.cdp_session = session
     return session
+
+
+_SECURITY_STATE_READ_S = 2.0
+_SECURITY_STATE_RETRY_S = 0.3
+
+
+async def _certificate_error(page: Any) -> str | None:
+    """The `net::ERR_CERT_*` code Chrome reports for the document on screen, or None; raises when Chrome cannot answer.
+    Chrome sends the tab's visible security state with its reply to Security.enable; the headless shell sends none,
+    and it shows no certificate warning to proceed past either."""
+    top = _realm_page(page)
+    for attempt in range(2):
+        # Its own session, not the cached one: a session opened before a certificate warning replaced the document is
+        # no longer attached to the page.
+        try:
+            session = await top.context.new_cdp_session(top)
+        except Exception:
+            if not attempt:
+                await asyncio.sleep(_SECURITY_STATE_RETRY_S)
+                continue
+            # An engine without CDP, which Task V3 already tolerates for document identity. Every engine the browser
+            # factory registers is Chromium, which opens one unless its page is already gone.
+            LOG.warning("taskv3 cannot read the security state on this engine", exc_info=True)
+            return None
+        states: list[dict[str, Any]] = []
+
+        # A plain function: Playwright tags each handler with an attribute, which a builtin method cannot take.
+        def listener(event: dict[str, Any]) -> None:
+            states.append(event)
+
+        session.on("Security.visibleSecurityStateChanged", listener)
+        try:
+            await asyncio.wait_for(session.send("Security.enable"), _SECURITY_STATE_READ_S)
+        except Exception:
+            if attempt:
+                raise
+            # A cross-site navigation can swap the page's target mid-read; one retry rides it out.
+            await asyncio.sleep(_SECURITY_STATE_RETRY_S)
+            continue
+        finally:
+            # A crashed tab or an open dialog can leave detach unanswered.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(session.detach(), _SECURITY_STATE_READ_S)
+        if not states:
+            LOG.info("taskv3 got no security state for the page")
+            return None
+        certificate = (states[-1].get("visibleSecurityState") or {}).get("certificateSecurityState") or {}
+        code = certificate.get("certificateNetworkError")
+        return code if isinstance(code, str) and code else None
+    return None
 
 
 def _realm_page(target: Any) -> Any:
@@ -16074,6 +16130,55 @@ ONE_TIME_CODE_PLACEHOLDER_NOT_A_FIELD = (
     "a one-time-code placeholder can only be typed into a field; it is never a URL or file. "
     "Never invent or guess a code."
 )
+UNVERIFIED_CONNECTION_SECRET = (
+    "refused: this page was loaded after its certificate check failed ({code}), so the connection is not verified. "
+    "Secrets are entered only on pages with a verified connection, and while the run holds a one-time code nothing "
+    "is typed into or sent to such a page."
+)
+UNCHECKED_CONNECTION_SECRET = (
+    "refused: this page's connection could not be checked. Secrets are entered only on pages with a verified "
+    "connection, and while the run holds a one-time code nothing is typed into or sent to such a page."
+)
+
+
+def _holds_given_secrets() -> bool:
+    """Whether the run was given a one-time code or another secret value the model could type in any form: whole, split
+    across boxes, key by key."""
+    ctx = skyvern_context.current()
+    return ctx is not None and bool(ctx.runtime_secret_values)
+
+
+def _carries_named_secret(text: str, resolved: str) -> bool:
+    """Whether the value itself is a secret this run holds: a resolved secret placeholder or a value given to the run."""
+    ctx = skyvern_context.current()
+    return ctx is not None and (
+        _is_runtime_secret(resolved)
+        or (resolved != text and app.WORKFLOW_CONTEXT_MANAGER.is_secret_text(ctx.workflow_run_id, text))
+    )
+
+
+def _may_write_secret(text: str, resolved: str) -> bool:
+    return _holds_given_secrets() or _carries_named_secret(text, resolved)
+
+
+async def refuse_secret_url_on_unverified_host(page: Any, url: str) -> None:
+    """A secret in a URL bound for the host of a document Chrome loaded past a certificate error would leave over that
+    unverified connection: Chrome remembers the exception for the host and shows no warning again."""
+    here = urlparse(_realm_page(page).url).hostname
+    if here and urlparse(url).hostname == here:
+        await _refuse_on_unverified_connection(page)
+
+
+async def _refuse_on_unverified_connection(page: Any) -> None:
+    try:
+        code = await _certificate_error(page)
+    except Exception:
+        LOG.warning("taskv3 refused a secret: the page's security state could not be read", exc_info=True)
+        raise ToolRefusal(UNCHECKED_CONNECTION_SECRET, error_class="unverified_connection")
+    if code is not None:
+        LOG.info("taskv3 refused a secret on a page loaded past a certificate error", nav_error_code=code)
+        raise ToolRefusal(UNVERIFIED_CONNECTION_SECRET.format(code=code), error_class="unverified_connection")
+
 
 # Called with (code, owning credential parameter key) once the code exists; raises to refuse typing it.
 TotpCodeAuthorizer = Callable[[str, str], Awaitable[None]]
@@ -16280,6 +16385,8 @@ def build_browser_tools(
         # Workflow credential values reach the model only as secret placeholders; resolve them to the
         # real value at fill time (the same boundary the step engine uses). Fail open to the literal.
         if resolve_typed_text is None:
+            if not url_is_target and page is not None and _may_write_secret(text, text):
+                await _refuse_on_unverified_connection(page)
             return text
         try:
             resolved = resolve_typed_text(text)
@@ -16301,6 +16408,7 @@ def build_browser_tools(
                 # Judged once the code exists, after any wait for a fresh TOTP window, on the page it
                 # is about to be typed into.
                 async def _authorize(code: str, parameter_key: str) -> None:
+                    await _refuse_on_unverified_connection(page)
                     await _check_totp_code_release(
                         marker, code, parameter_key, operation=operation, page=page, selector=selector
                     )
@@ -16331,6 +16439,8 @@ def build_browser_tools(
             selector=selector,
             url_is_target=url_is_target,
         )
+        if not url_is_target and page is not None and (carries_held_secret or _may_write_secret(text, resolved)):
+            await _refuse_on_unverified_connection(page)
         if not url_is_target and selector:
             ctx = skyvern_context.current()
             if (carries_held_secret and _masks_held_secrets()) or (
@@ -23485,6 +23595,8 @@ def build_browser_tools(
                     )
                     for whole in (wholes if _confines_secrets() else ())
                 ]
+                if any(carries_held_secret):
+                    await _refuse_on_unverified_connection(page)
                 if any(carries_held_secret) and _masks_held_secrets():
                     await apply_secret_visual_mask_to_locator(page.locator(selector).first, timeout=_ACTION_TIMEOUT_MS)
                 if at_end:
@@ -26055,6 +26167,8 @@ def build_browser_tools(
             return error
         key = normalize_key_chord(args["key"])
         selector = args.get("selector")
+        if _holds_given_secrets():
+            await _refuse_on_unverified_connection(page)
         # The tab's URL, like click's: the re-ask's URL rule reads where a key press that may submit started.
         url_before = _url_key(await _url(_current_page()))
         if selector:
@@ -26154,6 +26268,8 @@ def build_browser_tools(
             return error
         requested = args["url"]
         resolved = await _resolve_text(requested, operation="navigate", url_is_target=True)
+        if _may_write_secret(requested, resolved):
+            await refuse_secret_url_on_unverified_host(page, resolved)
         # Payload provenance means an opaque token was resolved, not any substitution (a credential
         # placeholder resolves too, but a page reached through one is the model's own to see).
         from_ref = opaque_refs is not None and opaque_refs.resolve(requested) != requested
@@ -26197,7 +26313,7 @@ def build_browser_tools(
             # in the cause was reached by following the ref, so the model sees it as the token. A URL
             # that was never a ref is reduced to scheme and host instead — the driver names it whole,
             # query string included, and the model's own argument is already echoed above.
-            detail = URL_IN_TEXT.sub(lambda _m: requested, str(exc)) if from_ref else _scrub_urls_in_text(str(exc))
+            detail = driver_error_detail(str(exc), requested if from_ref else None)
             failure: dict[str, Any] = {}
             if nav_error_code is not None:
                 failure["nav_error_code"] = nav_error_code
@@ -26269,30 +26385,14 @@ def build_browser_tools(
             data["nav_revisit"] = True
         _recent_nav_canonicals.append(pre_nav_canonical)
         _recent_nav_canonicals.append(landed_canonical)
-        # A hard 404/410 landing is a dead/removed target: flag it so the loop logs it and, on the granted
-        # final turn, ends the run as terminated (v1's behavior). The landing URL rides
-        # along because the loop's verdict names the dead page to the customer, and only this call knows
-        # where the status came from -- after a redirect that is not the URL it was asked for.
-        if response is not None and response.status in NAVIGATION_DEAD_END_STATUSES:
-            data["navigation_dead_end"] = response.status
-            # The response's OWN url, not the page's: a dead document that rewrites the address bar as
-            # it loads (history.replaceState) moves `landed` off the URL the status came back on, and
-            # the verdict would name a page no response was received for. The page URL remains the
-            # fallback for an engine whose response object does not carry one.
-            response_url = getattr(response, "url", None)
-            dead_end_url = response_url if isinstance(response_url, str) and response_url else landed
-            data["navigation_dead_end_url"] = redact_url_query(dead_end_url) if shown_landed != landed else dead_end_url
         # What the persisted action row says happened. The requested URL is the model's own argument
-        # (a placeholder or payload ref must not be unwrapped into a row), and the dead-end status is
-        # repeated from the loop's signal above because the row never sees that one.
+        # (a placeholder or payload ref must not be unwrapped into a row).
         outcome: dict[str, Any] = {"requested_url": requested, "url": shown_landed}
         if response is not None:
             outcome["http_status"] = response.status
         outcome["page_transitioned"] = landed_canonical != pre_nav_canonical
         # Decided on the actual addresses: the row's `url` may hide a query, and comparing it would read as a move.
         outcome["redirected"] = landed_canonical != canonical_url(url)
-        if "navigation_dead_end" in data:
-            outcome["navigation_dead_end"] = data["navigation_dead_end"]
         data[ACTION_OUTCOME_DATA_KEY] = outcome
         # Spelled literally per branch, not looked up: `ok_class` is only type-checked inside loop.py,
         # so a computed value here would be checked by nothing.

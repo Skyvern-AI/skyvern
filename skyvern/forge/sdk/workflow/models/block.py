@@ -435,9 +435,9 @@ from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
     CodeProgressRecord,
     CodeTypedValue,
+    StartingPage,
     StartUrlDownload,
 )
-from skyvern.forge.taskv3.handoff_redaction import pin_caller_authored_block_urls
 from skyvern.forge.taskv3.recovery_capture_tools import frame_has_no_content, mask_secret_fields
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
@@ -521,6 +521,7 @@ from skyvern.webeye.browser_object_predicates import is_page_like
 from skyvern.webeye.browser_state import (
     BrowserState,
     browser_connection_lost_reason,
+    failed_start_reaches_model,
     get_browser_connection_loss,
     get_browser_state_diagnostic,
     raise_if_browser_connection_lost,
@@ -3029,21 +3030,6 @@ class BaseTaskBlock(Block):
 
         return order, retry + 1
 
-    async def _holds_start_url(self, task: Task) -> bool:
-        """Whether this block runs as a Task V3 download block, whose start URL is navigated inside its hold."""
-        if not (
-            self.complete_on_download
-            and task.workflow_run_id
-            and _task_block_supports_v3(self)
-            and self.resolve_engine(task.workflow_run_id) == RunEngine.skyvern_v3
-        ):
-            return False
-        try:
-            # The read execute_step makes, cached per run; on an error that decision stays execute_step's.
-            return not await task_v3_disabled(task.workflow_run_id or task.task_id, task.organization_id)
-        except Exception:
-            return False
-
     async def _handle_task_failure_with_error_detection(
         self,
         task: Task,
@@ -3145,17 +3131,6 @@ class BaseTaskBlock(Block):
         block_context = skyvern_context.current()
         if block_context:
             await capture_block_download_baseline(block_context, organization_id or "", workflow_run_id, self.label)
-
-        # Read the block's caller-known URLs off its own definition strings before anything replaces
-        # them: both the parameter substitution below and the Jinja render after it resolve against the
-        # run context, which holds prior blocks' page-derived output (SKY-16271).
-        pin_caller_authored_block_urls(
-            block_context,
-            workflow_run_id=workflow_run_id,
-            block_label=self.label,
-            url=self.url,
-            navigation_goal=self.navigation_goal,
-        )
 
         # Get workflow from context if available, otherwise query database
         workflow = workflow_run_context.workflow
@@ -3297,11 +3272,22 @@ class BaseTaskBlock(Block):
             if not organization:
                 raise Exception(f"Organization is missing organization_id={workflow_run.organization_id}")
 
+            engine = self.resolve_engine(workflow_run_id)
+            runs_task_v3 = await _runs_task_v3(task, self, engine)
             browser_state: BrowserState | None = None
             navigation: bool | StartUrlDownload | StartUrlSiteError = False
             close_browser_on_completion = browser_session_id is None and not workflow_run.browser_address
-            holds_start_url = await self._holds_start_url(task)
+            holds_start_url = runs_task_v3 and self.complete_on_download
             working_page: Page | None = None
+            starting_page: StartingPage | None = None
+            start_navigated = False
+
+            def _before_start_navigation(state: BrowserState) -> None:
+                nonlocal start_navigated
+                start_navigated = True
+                if holds_start_url:
+                    _hold_for_start_url(state)
+
             if self.block_type == BlockType.COMPUTER_USE:
                 # Acts only through the run's bound desktop surface, so it never acquires or navigates a browser.
                 try:
@@ -3324,11 +3310,11 @@ class BaseTaskBlock(Block):
             ):
                 # the first task block will create the browser state and do the navigation
                 manager_navigations: list[BrowserState] = []
+                failed_starts: list[FailedToNavigateToUrl] = []
 
                 def before_start_navigation(state: BrowserState) -> None:
                     manager_navigations[:] = [state]
-                    if holds_start_url:
-                        _hold_for_start_url(state)
+                    _before_start_navigation(state)
 
                 try:
                     # SKY-8818: for file_download blocks, skip the browser factory's built-in
@@ -3340,8 +3326,13 @@ class BaseTaskBlock(Block):
                         url=_bm_url,
                         browser_session_id=browser_session_id,
                         browser_profile_id=workflow_run.browser_profile_id,
+                        # Called just before the manager's own navigation to the start URL, on every context it uses.
                         before_navigation=before_start_navigation if holds_start_url or _bm_url else None,
+                        # A Task V3 block's model is told its start URL did not load, instead of the block failing.
+                        on_failed_start=failed_starts.append if runs_task_v3 else None,
                     )
+                    if failed_starts:
+                        starting_page = StartingPage(error=failed_starts[0])
                     if manager_navigations and manager_navigations[0] is browser_state:
                         navigation = StartUrlSiteError.from_browser(browser_state) or False
                     working_page = await browser_state.must_get_working_page()
@@ -3351,12 +3342,13 @@ class BaseTaskBlock(Block):
                     # working page is not already on the target URL (e.g. persistent
                     # browser sessions that carry state from a prior block).
                     if self.url:
-                        _needs_navigation = working_page.url == "about:blank" or (
-                            _is_file_download and working_page.url.rstrip("/") != self.url.rstrip("/")
+                        # A start the manager handed over was already tried, with its retries.
+                        _needs_navigation = not failed_starts and (
+                            working_page.url == "about:blank"
+                            or (_is_file_download and working_page.url.rstrip("/") != self.url.rstrip("/"))
                         )
                         if _needs_navigation:
-                            if holds_start_url:
-                                _hold_for_start_url(browser_state)
+                            _before_start_navigation(browser_state)
                             navigation = await app.agent.navigate_to_block_url(
                                 task=task,
                                 step=step,
@@ -3401,41 +3393,56 @@ class BaseTaskBlock(Block):
 
                 except Exception as e:
                     if (
-                        isinstance(e, FailedToNavigateToUrl)
-                        and not isinstance(e, BlockedNavigationDestination)
-                        and not is_egress_attributable_navigation_failure(e)
+                        runs_task_v3
+                        and isinstance(e, FailedToNavigateToUrl)
+                        and browser_state is not None
+                        and working_page is not None
+                        and await failed_start_reaches_model(e, browser_state)
                     ):
-                        # The target site did not load. Site-caused, and already surfaced on the run
-                        # through the failure_reason recorded below. Two classes stay at error
-                        # because they are ours rather than the site's: BlockedNavigationDestination
-                        # is the SSRF guard tripping, and EGRESS_ATTRIBUTABLE_NAV_ERRORS is our own
-                        # egress failing, which get_or_create_page may recover from on a different
-                        # proxy node. The block-execution handler above applies only the first of
-                        # those two carve-outs; see the PR discussion. Classify on the exception, not
-                        # its message: a target with no address record borrows an egress-attributable
-                        # error code from the proxy while being as site-caused as a site that 404s.
-                        LOG.warning(
-                            "Failed to get browser state for first task",
+                        LOG.info(
+                            "Start URL did not load; handing the failure to Task V3",
                             task_id=task.task_id,
                             workflow_run_id=workflow_run_id,
-                            url=e.url,
-                            exc_info=True,
+                            nav_error_code=e.nav_error_code,
                         )
+                        starting_page = StartingPage(error=e)
                     else:
-                        LOG.exception(
-                            "Failed to get browser state for first task",
-                            task_id=task.task_id,
-                            workflow_run_id=workflow_run_id,
-                            url=getattr(e, "url", None),
+                        if (
+                            isinstance(e, FailedToNavigateToUrl)
+                            and not isinstance(e, BlockedNavigationDestination)
+                            and not is_egress_attributable_navigation_failure(e)
+                        ):
+                            # The target site did not load. Site-caused, and already surfaced on the run
+                            # through the failure_reason recorded below. Two classes stay at error
+                            # because they are ours rather than the site's: BlockedNavigationDestination
+                            # is the SSRF guard tripping, and EGRESS_ATTRIBUTABLE_NAV_ERRORS is our own
+                            # egress failing, which get_or_create_page may recover from on a different
+                            # proxy node. The block-execution handler above applies only the first of
+                            # those two carve-outs; see the PR discussion. Classify on the exception, not
+                            # its message: a target with no address record borrows an egress-attributable
+                            # error code from the proxy while being as site-caused as a site that 404s.
+                            LOG.warning(
+                                "Failed to get browser state for first task",
+                                task_id=task.task_id,
+                                workflow_run_id=workflow_run_id,
+                                url=e.url,
+                                exc_info=True,
+                            )
+                        else:
+                            LOG.exception(
+                                "Failed to get browser state for first task",
+                                task_id=task.task_id,
+                                workflow_run_id=workflow_run_id,
+                                url=getattr(e, "url", None),
+                            )
+                        await self._handle_task_failure_with_error_detection(
+                            task=task,
+                            step=step,
+                            browser_state=browser_state,
+                            failure_reason=str(e),
+                            organization_id=workflow_run.organization_id,
                         )
-                    await self._handle_task_failure_with_error_detection(
-                        task=task,
-                        step=step,
-                        browser_state=browser_state,
-                        failure_reason=str(e),
-                        organization_id=workflow_run.organization_id,
-                    )
-                    raise e
+                        raise e
 
                 # Validate starter URL before downstream scraping on a blank page
                 if (
@@ -3509,8 +3516,7 @@ class BaseTaskBlock(Block):
                     try:
                         # SKY-8818: use the hoisted wait_until override so file_download
                         # pages with slow subresources can still resolve via domcontentloaded.
-                        if holds_start_url:
-                            _hold_for_start_url(browser_state)
+                        _before_start_navigation(browser_state)
                         navigation = await app.agent.navigate_to_block_url(
                             task=task,
                             step=step,
@@ -3524,14 +3530,37 @@ class BaseTaskBlock(Block):
                             hand_to_agent=holds_start_url,
                         )
                     except Exception as e:
-                        await self._handle_task_failure_with_error_detection(
-                            task=task,
-                            step=step,
-                            browser_state=browser_state,
-                            failure_reason=str(e),
-                            organization_id=workflow_run.organization_id,
-                        )
-                        raise e
+                        if (
+                            runs_task_v3
+                            and isinstance(e, FailedToNavigateToUrl)
+                            and await failed_start_reaches_model(e, browser_state)
+                        ):
+                            LOG.info(
+                                "Start URL did not load; handing the failure to Task V3",
+                                task_id=task.task_id,
+                                workflow_run_id=workflow_run_id,
+                                nav_error_code=e.nav_error_code,
+                            )
+                            starting_page = StartingPage(error=e)
+                        else:
+                            await self._handle_task_failure_with_error_detection(
+                                task=task,
+                                step=step,
+                                browser_state=browser_state,
+                                failure_reason=str(e),
+                                organization_id=workflow_run.organization_id,
+                            )
+                            raise e
+
+            # A start URL that began a download raised before the browser recorded a status for it.
+            if (
+                runs_task_v3
+                and starting_page is None
+                and start_navigated
+                and browser_state is not None
+                and not isinstance(navigation, StartUrlDownload)
+            ):
+                starting_page = StartingPage.from_response(browser_state.last_navigation_error)
 
             if self._allow_blank_start and working_page is not None:
                 self._allow_blank_start = page_is_dead_blank(working_page)
@@ -3550,9 +3579,11 @@ class BaseTaskBlock(Block):
                         browser_session_id=browser_session_id,
                         close_browser_on_completion=close_browser_on_completion,
                         complete_verification=self.complete_verification,
-                        engine=self.resolve_engine(workflow_run.workflow_run_id),
+                        engine=engine,
                         start_url_download=navigation if isinstance(navigation, StartUrlDownload) else None,
                         start_url_site_error=navigation if isinstance(navigation, StartUrlSiteError) else None,
+                        runs_task_v3=runs_task_v3,
+                        starting_page=starting_page,
                     )
             except Exception as e:
                 # Make sure the task is marked as failed in the database before raising the exception
@@ -23947,6 +23978,40 @@ def _task_block_supports_v3(task_block: BaseTaskBlock) -> bool:
         # would complete on.
         return False
     return task_block.block_type in _TASK_V3_SUPPORTED_BLOCK_TYPES
+
+
+def _is_goto_only(task: Task) -> bool:
+    return not (
+        task.navigation_goal or task.data_extraction_goal or task.complete_criterion or task.terminate_criterion
+    )
+
+
+async def _runs_task_v3(task: Task, task_block: BaseTaskBlock | None, engine: RunEngine) -> bool:
+    """Whether execute_step runs this task on Task V3. A caller that asks before setup passes the answer in."""
+    # execute_step completes a goto-only task before it would dispatch.
+    if engine != RunEngine.skyvern_v3 or _is_goto_only(task):
+        return False
+    if task_block is not None and not _task_block_supports_v3(task_block):
+        LOG.info(
+            "Task V3 block type unsupported; falling back to the step engine",
+            task_id=task.task_id,
+            block_label=task_block.label,
+            block_type=task_block.block_type,
+            reason="taskv3_unsupported_block",
+        )
+        return False
+    try:
+        return not await task_v3_disabled(task.workflow_run_id or task.task_id, task.organization_id)
+    except Exception:
+        LOG.warning(
+            "DISABLE_TASK_V3 could not be evaluated; falling back to the step engine",
+            task_id=task.task_id,
+            workflow_run_id=task.workflow_run_id,
+            # The arm still reads v3; cohort reads exclude these by this line.
+            route_reason="flag_error",
+            exc_info=True,
+        )
+        return False
 
 
 class V3AbIneligibleReason(StrEnum):
