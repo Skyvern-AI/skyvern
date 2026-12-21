@@ -74,7 +74,7 @@ skyvern stop docker           # Stop the Docker Compose services
 
 `run code` takes its options before the script path. After the path, they are rejected.
 
-`run mcp` with `--transport streamable-http` or `sse` listens on `127.0.0.1:8000` at `/mcp`, the same port as the API server. When both run on one machine, give the MCP server another `--port`. `--host` and `--path` change the address and the endpoint path, and `--scope` limits the tools it offers: `all` (the default), `operate`, `build`, `browser` or `lean`.
+`run mcp` with `--transport streamable-http` or `sse` listens on `127.0.0.1:8000` at `/mcp`, the same port as the API server. When both run on one machine, give the MCP server another `--port`. An HTTP server sends its API calls to `SKYVERN_BASE_URL` when you set it, and otherwise to the API server at `http://127.0.0.1:8000` (the `PORT` setting). `--host` and `--path` change the address and the endpoint path, and `--scope` limits the tools it offers: `all` (the default), `operate`, `build`, `browser` or `lean`.
 
 `stop all`, `stop server` and `stop ui` don't check that a process on those ports is Skyvern's, so they also end any other program listening there.
 
@@ -86,6 +86,9 @@ All browser commands operate on an active session. Create one first, then run ac
 # Browser session management
 skyvern browser session create              # Start a cloud browser session
 skyvern browser session create --timeout 30 # Custom timeout (minutes)
+skyvern browser session create --browser-profile-id bp_xxx --browser-type chrome  # Load a browser profile, pick the engine (msedge, chrome, stealth-chromium)
+skyvern browser session create --extension ad-blocker --extension captcha-solver  # Install extensions (repeat the flag)
+skyvern browser session create --generate-browser-profile  # Export the session's state on close so it can become a profile
 skyvern browser session list                # List active sessions
 skyvern browser session get --session pbs_xxx
 skyvern browser session connect --cdp ws://localhost:9222  # Connect to local Chrome
@@ -179,7 +182,7 @@ skyvern browser serve --tunnel --headless --api-key "${SKYVERN_API_KEY:?Set SKYV
 The `--use-local-profile` flag clones cookies and saved passwords from your Chrome profile into the served browser. Your original profile is never modified, and it works while Chrome is open.
 
 <Warning>
-Always pass `--api-key` when using `--tunnel`. Without it, anyone with the ngrok URL has full browser control. When you start a run with this browser, pass the same value as `x-api-key` in `cdp_connect_headers`, or the run can't connect.
+`--tunnel` needs an API key from `--api-key`, `SKYVERN_BROWSER_SERVE_API_KEY` or `SKYVERN_API_KEY`. The CLI refuses to start a tunnel without one, because anyone with the ngrok URL would have full browser control. When you start a run with this browser, pass the same value as `x-api-key` in `cdp_connect_headers`, or the run can't connect.
 </Warning>
 
 See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for a run example, all options, manual tunnel setup, and security details.
@@ -189,14 +192,18 @@ See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for a run example
 ```bash
 skyvern workflow list                              # List workflows, 10 at a time (--page, --page-size up to 100, --search)
 skyvern workflow get --id wpid_xxx                 # Get workflow details
+skyvern workflow get --id wpid_xxx --definition-file wf.json  # Write only the definition, to edit and pass back with workflow update --definition @wf.json
 skyvern workflow create --definition @workflow.json  # Create from a JSON/YAML file (or inline string)
 skyvern workflow update --id wpid_xxx --definition @updated.json
 skyvern workflow delete --id wpid_xxx --force       # --force confirms the permanent delete
 skyvern workflow run --id wpid_xxx                  # Execute a workflow
 skyvern workflow run --id wpid_xxx --params '{"url": "https://example.com"}'
 skyvern workflow run --id wpid_xxx --wait --timeout 600  # Return when the run finishes (--timeout in seconds, default 300)
+skyvern workflow run --id wpid_xxx --browser-profile-id bp_xxx  # Start this run's browser from a browser profile (not with --session)
 skyvern workflow runs --id wpid_xxx                 # List runs of a workflow (--status, --search-key, --error-code, --page, --page-size)
-skyvern workflow status --run-id wr_xxx              # Check run status
+skyvern workflow runs --id wpid_xxx --tag env:prod --tag batch:nightly  # Filter by run tag (label, group:*, or group:label; repeat the flag)
+skyvern workflow runs --id wpid_xxx --include-child-runs  # Also list runs that other workflow runs started
+skyvern workflow status --run-id wr_xxx              # Check run status (retry_pending, attempt, next_attempt_at and attempts show retries)
 skyvern workflow cancel --run-id wr_xxx              # Cancel a running workflow
 skyvern workflow retry --run-id wr_xxx               # Retry a finished workflow run
 skyvern tasks list --workflow-run-id wr_xxx          # List the tasks of a workflow run (the 100 newest)
@@ -285,6 +292,8 @@ For the local self-hosted path, `skyvern quickstart` or `skyvern init` can also 
 
 `skyvern mcp switch` updates existing Skyvern entries in Claude Code, Claude Desktop, Cursor, Windsurf, Codex, Hermes, OpenClaw, and OpenCode configs. It lets you choose a source from env, saved profiles, existing configs already on disk, or manual entry; creates backups before writing; and preserves the config's current transport shape. If a tool has no Skyvern entry yet, run `skyvern setup` first.
 
+`skyvern setup` and `skyvern mcp switch` save a copy of each config file they overwrite in `~/.config/skyvern/mcp-backups/` (`$XDG_CONFIG_HOME/skyvern/mcp-backups/` when `XDG_CONFIG_HOME` is set, `%APPDATA%\skyvern\mcp-backups\` on Windows). The copies can hold your API key; on macOS and Linux only your user can read them.
+
 ### Other
 
 ```bash
@@ -303,6 +312,8 @@ skyvern doctor streaming         # Check that local browser streaming works (--b
 `skyvern login` opens the Skyvern CLI sign-in page in your browser. After you sign in, the page names your organization and the local address the key goes to (`http://127.0.0.1:<port>/callback`), and sends the API key to the CLI only when you click **Authorize**. **Cancel** sends nothing. The command stops waiting after `--timeout` seconds (300 by default).
 
 On Skyvern Cloud, **Authorize** creates a new API key for this computer instead of sending the organization's default key. The key is named `CLI sign-in` with the date and your email, expires in 90 days, and can be revoked on its own in **Settings → API keys**. It carries only what the CLI, its MCP server and the SDK call, so `skyvern schedule create`, `update`, `enable` and `disable` are refused with `403` and `Scoped API keys cannot create or update schedules.` Use the app or the organization's default key for those; `schedule list`, `get` and `delete` keep working.
+
+When the API rejects your key because it expired, was revoked or is no longer valid, CLI commands say which (`Your Skyvern API key expired on <date>.` or `Your Skyvern API key was revoked or is no longer valid.`) and tell you to run `skyvern login`. MCP tools return the same message and also tell you to run `skyvern setup` afterwards, which gives the MCP client the new key.
 
 For a local server, `skyvern init` uses PostgreSQL if it is already running, or offers to start a container in Docker (`--no-postgres` skips the offer, and `--database-string` points it at your own database). It then runs the database migrations. Start Skyvern afterwards with `skyvern run server`.
 

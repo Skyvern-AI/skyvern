@@ -461,7 +461,7 @@ curl -X POST "https://api.skyvern.com/v1/run/tasks" \
 ```
 
 <Warning>
-Without `--api-key`, anyone with the tunnel URL controls your browser and every account signed in to it. `--api-key` can also be set with `SKYVERN_BROWSER_SERVE_API_KEY`.
+`--tunnel` needs an API key from `--api-key`, `SKYVERN_BROWSER_SERVE_API_KEY` or `SKYVERN_API_KEY`, and the CLI refuses to start a tunnel without one: anyone with the tunnel URL would control your browser and every account signed in to it.
 </Warning>
 
 `--use-local-profile` copies the logins from your Chrome's `Default` profile. Two options only work with it: `--chrome-profile-name` copies from another profile, such as `Profile 1`, and `--full-profile-copy` copies the whole Chrome data directory instead of only the sign-in files (Chrome must be closed).
