@@ -577,6 +577,11 @@ def _sender_allowed(sender: str, return_path: str | None, allowlist: list[str] |
     if not allowlist:
         return True
     sender_addresses = {normalize_email_address(value) for value in (sender, return_path) if value}
+    if return_path:
+        # A relay group keeps the author's From unless the author's domain enforces DMARC, and
+        # delivers from a per-message bounce address: the group address plus a "+tag".
+        local_part, _, domain = normalize_email_address(return_path).rpartition("@")
+        sender_addresses.add(f"{local_part.rsplit('+', 1)[0]}@{domain}")
     sender_domains = {_registrable_domain(value) for value in sender_addresses}
     for entry in allowlist:
         normalized_entry = normalize_email_address(entry)
