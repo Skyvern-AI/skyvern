@@ -3,6 +3,7 @@
 // component without re-evaluating reducer state, and so the reducer can be
 // exercised under vitest without a JSX runtime.
 
+import { parseServerDate } from "@/util/timeFormat";
 import { formatElapsedSeconds } from "@/util/utils";
 import { buildRevealOffsets } from "./actionReveal";
 import {
@@ -640,16 +641,8 @@ export function activityMayBeTrimmed(narrative: TurnNarrativeState): boolean {
   );
 }
 
-// Some BE paths emit naive ISO datetimes (no timezone offset), e.g. the
-// chat-history endpoint serializing SQLAlchemy created_at columns. JS
-// Date.parse interprets those as local time, producing a multi-hour
-// drift versus timestamps that ARE timezone-aware (narrative_payload
-// startedAt/endedAt). Normalize to UTC when the offset is absent.
 export function parseUtcIsoMs(iso: string | null | undefined): number | null {
-  if (!iso) return null;
-  const hasTz = /Z$|[+-]\d{2}:?\d{2}$/.test(iso);
-  const ms = Date.parse(hasTz ? iso : `${iso}+00:00`);
-  return Number.isFinite(ms) ? ms : null;
+  return parseServerDate(iso)?.getTime() ?? null;
 }
 
 export function parseResponseKind(value: unknown): TurnResponseKind | null {

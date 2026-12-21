@@ -8,6 +8,7 @@ import {
   formatExecutionTime,
   formatSeconds,
   normalizeUtcTimestamp,
+  parseServerDate,
 } from "./timeFormat";
 import { formatElapsedSeconds } from "./utils";
 
@@ -28,6 +29,24 @@ describe("normalizeUtcTimestamp", () => {
     expect(normalizeUtcTimestamp("2026-03-04T18:30:00Z")).toBe(
       "2026-03-04T18:30:00Z",
     );
+  });
+});
+
+describe("parseServerDate", () => {
+  test.each([
+    ["2026-03-04T18:30:00", "2026-03-04T18:30:00.000Z"],
+    ["2026-03-04T18:30:00.123456", "2026-03-04T18:30:00.123Z"],
+    ["2026-03-04T18:30:00Z", "2026-03-04T18:30:00.000Z"],
+    ["2026-03-04T18:30:00.123456+00:00", "2026-03-04T18:30:00.123Z"],
+    ["2026-03-04T11:30:00-07:00", "2026-03-04T18:30:00.000Z"],
+    ["2026-03-04", "2026-03-04T00:00:00.000Z"],
+  ])("%s is %s", (input, expected) => {
+    expect(parseServerDate(input)?.toISOString()).toBe(expected);
+  });
+
+  test("returns null for unparseable input", () => {
+    expect(parseServerDate("not a date")).toBeNull();
+    expect(parseServerDate("")).toBeNull();
   });
 });
 

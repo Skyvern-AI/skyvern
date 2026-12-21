@@ -120,10 +120,7 @@ function ConfirmDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent
-        className={contentClassName}
-        onCloseAutoFocus={(e) => e.preventDefault()}
-      >
+      <DialogContent className={contentClassName}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           {hasDescriptionBlock ? (

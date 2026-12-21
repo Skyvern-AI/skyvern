@@ -1,4 +1,4 @@
-import type { ComponentType } from "react";
+import { createElement, type ComponentType } from "react";
 import { EnvelopeClosedIcon } from "@radix-ui/react-icons";
 import { GoogleSheetsIcon } from "@/components/icons/GoogleSheetsIcon";
 import { GmailIcon } from "@/components/icons/GmailIcon";
@@ -18,7 +18,6 @@ import { OnePasswordIcon } from "@/components/icons/OnePasswordIcon";
 import { BitwardenIcon } from "@/components/icons/BitwardenIcon";
 import { AzureKeyVaultIcon } from "@/components/icons/AzureKeyVaultIcon";
 import { PowerBIIcon } from "@/components/icons/PowerBIIcon";
-import { AsanaIcon } from "@/components/icons/AsanaIcon";
 
 type IntegrationLogo = ComponentType<{ className?: string }>;
 
@@ -42,11 +41,23 @@ const INTEGRATION_LOGOS: Readonly<Record<string, IntegrationLogo>> = {
   bitwarden: BitwardenIcon,
   azure_key_vault: AzureKeyVaultIcon,
   powerbi: PowerBIIcon,
-  asana: AsanaIcon,
 };
+
+const FILE_LOGOS: Record<string, IntegrationLogo> = {};
+
+export function registerIntegrationLogoFiles(
+  urls: Readonly<Record<string, string>>,
+): void {
+  for (const [key, src] of Object.entries(urls)) {
+    if (key in INTEGRATION_LOGOS || key in FILE_LOGOS) continue;
+    FILE_LOGOS[key] = function FileLogo({ className }: { className?: string }) {
+      return createElement("img", { src, alt: "", className });
+    };
+  }
+}
 
 export function integrationLogo(
   key: string | undefined,
 ): IntegrationLogo | undefined {
-  return key ? INTEGRATION_LOGOS[key] : undefined;
+  return key ? (INTEGRATION_LOGOS[key] ?? FILE_LOGOS[key]) : undefined;
 }
