@@ -82,7 +82,7 @@ import { useKeywordSearch } from "./hooks/useKeywordSearch";
 import { useParameterExpansion } from "./hooks/useParameterExpansion";
 import { ParameterDisplayInline } from "./components/ParameterDisplayInline";
 import { getOrderedRunParameters } from "./utils";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import { buildWorkflowAnalyticsPath } from "./workflowAnalyticsPath";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
 import { EXPERIMENT, isABVariant } from "@/util/onboarding/experimentConfig";
@@ -135,7 +135,7 @@ function WorkflowPage() {
         : resolveRunWindow(searchParams, runWindowNow.current),
     [searchParams, filteringByRunIds],
   );
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const statusFilters = useMemo(
     () => parseStatusParam(searchParams.get("status")),
     [searchParams],
@@ -204,10 +204,19 @@ function WorkflowPage() {
     refetchOnMount: "always",
   });
 
+  // A full last page keeps Next enabled, so an empty page right after a page
+  // with rows steps back one; any other empty page (a deep link) goes to page 1.
+  const lastPageWithRows = useRef<number | null>(null);
   useEffect(() => {
-    if (!isLoading && workflowRuns && workflowRuns.length === 0 && page > 1) {
+    if (isLoading || !workflowRuns) return;
+    if (workflowRuns.length > 0) {
+      lastPageWithRows.current = page;
+    } else if (page > 1) {
       const params = new URLSearchParams(searchParams);
-      params.set("page", String(page - 1));
+      params.set(
+        "page",
+        lastPageWithRows.current === page - 1 ? String(page - 1) : "1",
+      );
       setSearchParams(params, { replace: true });
     }
   }, [workflowRuns, isLoading, page, searchParams, setSearchParams]);

@@ -73,7 +73,7 @@ import {
   compactLocalDateTime,
   formatExecutionTime,
 } from "@/util/timeFormat";
-import { cn, formatMs, toDate } from "@/util/utils";
+import { cn, formatMs, parsePageParam, toDate } from "@/util/utils";
 
 function sessionIsOpen(browserSession: BrowserSession): boolean {
   return (
@@ -199,7 +199,7 @@ function BrowserSessionsContent() {
     extensions: [],
   });
 
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const itemsPerPage = searchParams.get("page_size")
     ? Number(searchParams.get("page_size"))
     : 10;

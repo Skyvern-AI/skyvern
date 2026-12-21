@@ -1,6 +1,6 @@
 import { getClient } from "@/api/AxiosClient";
 import { StepApiResponse } from "@/api/types";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { PAGE_SIZE } from "../constants";
@@ -17,7 +17,7 @@ type Props = {
 function StepNavigation({ activeIndex, onActiveIndexChange }: Props) {
   const taskId = useFirstParam("taskId", "runId");
   const [searchParams] = useSearchParams();
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const credentialGetter = useCredentialGetter();
 
   const {

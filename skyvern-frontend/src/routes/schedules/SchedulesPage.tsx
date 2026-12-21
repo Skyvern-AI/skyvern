@@ -86,7 +86,7 @@ import {
   PhoneListMessage,
 } from "@/components/phone/PhoneList";
 import { PHONE_FILTER_ROW } from "@/components/phone/phoneStyles";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import {
   basicLocalTimeFormat,
   basicTimeFormat,
@@ -126,7 +126,7 @@ function SchedulesPage() {
   const isPhone = useIsBelowMd();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const page = Number(searchParams.get("page") || "1");
+  const page = parsePageParam(searchParams.get("page"));
   const pageSize = Number(searchParams.get("page_size") || "10");
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebounce(search, 500);

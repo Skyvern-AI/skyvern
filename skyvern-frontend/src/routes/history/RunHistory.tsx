@@ -66,7 +66,7 @@ import {
   compactLocalDateTime,
   formatExecutionTime,
 } from "@/util/timeFormat";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import { useQuery } from "@tanstack/react-query";
 import React, { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -204,7 +204,7 @@ function RunHistory() {
   const onboardingState = onboarding?.state ?? null;
   const onboardingFlag = useFeatureFlagVariantKey(EXPERIMENT.flagKey);
   const [searchParams, setSearchParams] = useSearchParams();
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const itemsPerPage = searchParams.get("page_size")
     ? Number(searchParams.get("page_size"))
     : 10;
