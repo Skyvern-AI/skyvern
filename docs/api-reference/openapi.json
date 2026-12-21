@@ -4975,6 +4975,89 @@
         ]
       }
     },
+    "/v1/webhooks/headers": {
+      "get": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Get webhook headers",
+        "description": "List the origins and custom headers for run webhooks. Each saved value appears as ***.",
+        "operationId": "get_webhook_headers_v1_webhooks_headers_get",
+        "responses": {
+          "200": {
+            "description": "The organization's webhook origins and masked headers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookHeadersResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The saved webhook headers cannot be read. Save them again."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-fern-sdk-method-name": "get_webhook_headers",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Update webhook headers",
+        "description": "Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.",
+        "operationId": "update_webhook_headers_v1_webhooks_headers_put",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWebhookHeadersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated origins and masked headers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookHeadersResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller cannot update organization settings."
+          },
+          "422": {
+            "description": "Invalid webhook headers or origins."
+          }
+        },
+        "x-fern-sdk-method-name": "update_webhook_headers",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/v1/schedules": {
       "get": {
         "tags": [
@@ -30144,6 +30227,31 @@
         ],
         "title": "UpdateBrowserSessionRequest"
       },
+      "UpdateWebhookHeadersRequest": {
+        "properties": {
+          "origins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Origins",
+            "description": "One to ten HTTP or HTTPS origins when headers are set."
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Headers",
+            "description": "Up to ten headers. Use *** to keep a saved value with the same name. Send {} to clear all headers."
+          }
+        },
+        "type": "object",
+        "required": [
+          "headers"
+        ],
+        "title": "UpdateWebhookHeadersRequest"
+      },
       "UpdateWorkflowFolderRequest": {
         "properties": {
           "folder_id": {
@@ -31962,6 +32070,32 @@
           "query"
         ],
         "title": "WebSearchBlockYAML"
+      },
+      "WebhookHeadersResponse": {
+        "properties": {
+          "origins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Origins",
+            "description": "Normalized origins that receive the headers."
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Headers",
+            "description": "Webhook header names with each value masked as ***."
+          }
+        },
+        "type": "object",
+        "required": [
+          "origins",
+          "headers"
+        ],
+        "title": "WebhookHeadersResponse"
       },
       "WhileLoopBlock": {
         "properties": {
