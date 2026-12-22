@@ -918,6 +918,9 @@ class TaskRunListItem(BaseModel):
     requested_by: str | None = Field(
         default=None, description="ID of the user who asked Ember to start the run, when Ember started it"
     )
+    failure_reason: str | None = Field(
+        default=None, description="Why the run failed before it started. Null for a run that started"
+    )
     searchable_text: str | None = Field(default=None, exclude=True)
 
     @field_validator("script_run", mode="before")

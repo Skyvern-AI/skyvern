@@ -383,6 +383,10 @@ def _switch_target_specs() -> list[SwitchTargetSpec]:
     return specs
 
 
+def _is_mcp_remote_package(arg: object) -> bool:
+    return isinstance(arg, str) and re.fullmatch(r"mcp-remote(?:@[^@\s]+)?", arg) is not None
+
+
 def _entry_kind(entry: dict | None) -> str:
     if entry is None:
         return "unsupported"
@@ -401,7 +405,7 @@ def _entry_kind(entry: dict | None) -> str:
     else:
         command_name = Path(command).name if command else ""
     args = entry.get("args", [])
-    if command_name == "npx" and isinstance(args, list) and args and args[0] == "mcp-remote":
+    if command_name == "npx" and isinstance(args, list) and args and _is_mcp_remote_package(args[0]):
         return "mcp-remote bridge"
 
     if entry.get("type") == "http" or "url" in entry or isinstance(entry.get("http_headers"), dict):
@@ -797,7 +801,7 @@ def _patch_entry_with_profile(
     if kind == "mcp-remote bridge":
         args = list(patched.get("args") or [])
         target_url = _profile_to_mcp_url(profile.base_url)
-        if not args or args[0] != "mcp-remote":
+        if not args or not _is_mcp_remote_package(args[0]):
             raise ValueError("Unsupported mcp-remote entry format.")
 
         if len(args) == 1:

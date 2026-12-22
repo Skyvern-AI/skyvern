@@ -454,14 +454,16 @@ async def redact_workflow_run_artifact_rows(rows: list[_RunRow], organization_id
             if row.failure_reason is not None:
                 redacted.failure_reason = REDACTED_ARTIFACT
             return redacted
-        access = await browser_session_artifact_access(
-            organization_id, workflow_run_id=row.workflow_run_id, workflow_run=run, include_run_tasks=True
-        )
         child_access = await child_run_artifact_access(organization_id, row.workflow_run_id)
         if not child_access.allowed:
             if row.failure_reason is not None:
                 redacted.failure_reason = REDACTED_ARTIFACT
             return redacted
+        if redacted == row:
+            return row
+        access = await browser_session_artifact_access(
+            organization_id, workflow_run_id=row.workflow_run_id, workflow_run=run, include_run_tasks=True
+        )
         return row if access.allowed else redacted
 
     result: list[_RunRow] = []

@@ -2576,6 +2576,15 @@ class WorkflowRunsRepository(BaseRepository):
             ),
             else_=None,
         )
+        # Runs from before we recorded start and end times have neither timestamp.
+        # A missing start time alone does not mean the run never started.
+        never_started_reason = case(
+            (
+                and_(WorkflowRunModel.started_at.is_(None), WorkflowRunModel.finished_at.is_not(None)),
+                WorkflowRunModel.failure_reason,
+            ),
+            else_=None,
+        ).label("failure_reason")
         query = (
             select(
                 TaskRunModel.task_run_id.label("task_run_id"),
@@ -2592,6 +2601,7 @@ class WorkflowRunsRepository(BaseRepository):
                 WorkflowRunModel.trigger_type.label("trigger_type"),
                 created_by_expr.label("created_by"),
                 ember_requested_by.label("requested_by"),
+                never_started_reason,
                 workflow_deleted_expr,
             )
             .select_from(TaskRunModel)
@@ -2705,6 +2715,7 @@ class WorkflowRunsRepository(BaseRepository):
                 WorkflowRunModel.trigger_type.label("trigger_type"),
                 workflow_run_created_by.label("created_by"),
                 ember_requested_by.label("requested_by"),
+                never_started_reason,
                 self._workflow_deleted_expr(
                     WorkflowRunModel.workflow_permanent_id,
                     WorkflowRunModel.organization_id,
