@@ -110,12 +110,13 @@ def test_apply_profile_to_target_updates_local_entry_and_creates_backup(tmp_path
     assert backup["mcpServers"]["Skyvern"]["env"]["SKYVERN_API_KEY"] == "old-key"
 
 
-def test_patch_entry_with_profile_updates_mcp_remote_bridge() -> None:
+@pytest.mark.parametrize("package", ["mcp-remote", "mcp-remote@0.19.0"])
+def test_patch_entry_with_profile_updates_mcp_remote_bridge(package: str) -> None:
     profile = _build_profile("Cloud Alt", "new-key-1234567890", "https://alt.skyvern.example")
     entry = {
         "command": "npx",
         "args": [
-            "mcp-remote",
+            package,
             "https://api.skyvern.com/mcp/",
             "--header",
             "x-api-key:old-key",
@@ -126,7 +127,8 @@ def test_patch_entry_with_profile_updates_mcp_remote_bridge() -> None:
 
     patched = _patch_entry_with_profile(entry, profile, config_format="json5")
 
-    assert patched["args"][0] == "mcp-remote"
+    assert _entry_kind(entry) == "mcp-remote bridge"
+    assert patched["args"][0] == package
     assert patched["args"][1] == "https://alt.skyvern.example/mcp/"
     assert patched["args"].count("--header") == 1
     assert "x-api-key:new-key-1234567890" in patched["args"]
