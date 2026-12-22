@@ -13305,6 +13305,8 @@ async (__tv3TextArgs) => {
     // rendered line: it is page-controlled, and a newline in it would print a second, fabricated
     // element line for a selector that does not exist.
     if (role && _WIDGET_ROLES.indexOf(String(role)) !== -1) rec.role = String(role);
+    // Nothing else on the line says that this element, unlike a click-only div, takes typed text.
+    else if (!rec.type && _matches.call(el, '[contenteditable]') && el.isContentEditable) rec.type = 'contenteditable';
     if (el.tagName === 'SELECT') {
       rec.options = Array.from(el.options).slice(0, 60).map((o) => o.value + '|' + o.text);
       rec.optionsTotal = el.options.length;
