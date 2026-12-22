@@ -27989,6 +27989,18 @@
             ],
             "title": "Requested By",
             "description": "ID of the user who asked Ember to start the run, when Ember started it"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason",
+            "description": "Why the run failed before it started. Null for a run that started"
           }
         },
         "type": "object",

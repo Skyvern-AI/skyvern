@@ -104,6 +104,7 @@ import { RunRowActions } from "@/routes/runs/RunRowActions";
 import { parseStatusParam } from "@/routes/runs/statusFilterParam";
 import { WorkflowReliabilityPanel } from "./workflowRun/WorkflowReliabilityPanel";
 import { RunOutcomeRiskMarker } from "./workflowRun/RunOutcomeRiskMarker";
+import { neverStartedReason } from "./workflowRun/failureReasonFormat";
 import { useRunsHealSummaryBatchQuery } from "./hooks/useRunsHealSummaryBatchQuery";
 import {
   getFailureCategoryDisplay,
@@ -891,6 +892,10 @@ const REASON_STATUSES: ReadonlySet<Status> = new Set([
 const WIDE_ONLY = "hidden md:table-cell";
 
 function runReasonLabel(run: WorkflowRunApiResponse): string | null {
+  const reason = neverStartedReason(run);
+  if (reason) {
+    return reason;
+  }
   const primary = REASON_STATUSES.has(run.status)
     ? getPrimaryFailureCategory(run.failure_category)
     : null;

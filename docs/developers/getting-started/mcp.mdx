@@ -164,7 +164,7 @@ If Claude says Skyvern needs authorization, the key is missing: open **Settings 
   "mcpServers": {
     "Skyvern": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://api.skyvern.com/mcp/", "--header", "x-api-key:${SKYVERN_API_KEY}"],
+      "args": ["-y", "mcp-remote@0.19.0", "https://api.skyvern.com/mcp/", "--header", "x-api-key:${SKYVERN_API_KEY}"],
       "env": { "SKYVERN_API_KEY": "YOUR_SKYVERN_API_KEY" }
     }
   }

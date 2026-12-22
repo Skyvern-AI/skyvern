@@ -427,6 +427,7 @@ Default: `None`
 | `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| "event" \| "job_recipe_extract" \| "job_recipe_apply" \| "seo_recipe_submit" \| None` |  |
 | `created_by` | `str \| None` | ID of the user who started the run |
 | `requested_by` | `str \| None` | ID of the user who asked Ember to start the run, when Ember started it |
+| `failure_reason` | `str \| None` | Why the run failed before it started. Null for a run that started |
 
 </Accordion>
 

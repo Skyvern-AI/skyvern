@@ -5489,6 +5489,25 @@ async def _redact_workflow_run_list(runs: list[WorkflowRun], organization_id: st
         return await redact_workflow_run_artifact_rows(runs, organization_id)
 
 
+class _RunListFailureReason(BaseModel):
+    workflow_run_id: str
+    failure_reason: str | None
+
+
+async def _redact_run_list_reasons(items: list[TaskRunListItem], organization_id: str) -> None:
+    items_with_reasons = [item for item in items if item.failure_reason]
+    if not items_with_reasons:
+        return
+    reasons = [
+        _RunListFailureReason(workflow_run_id=item.run_id, failure_reason=item.failure_reason)
+        for item in items_with_reasons
+    ]
+    with browser_session_artifact_read(get_request_principal()):
+        redacted = await redact_workflow_run_artifact_rows(reasons, organization_id)
+    for item, row in zip(items_with_reasons, redacted, strict=True):
+        item.failure_reason = row.failure_reason
+
+
 # What a caller without run read access sees in a list of WorkflowRun rows: status and metadata. Any other field,
 # including one added later, is reset to its default, so run inputs, settings and failure text stay with run readers.
 WORKFLOW_RUN_LIST_METADATA_FIELDS = frozenset(
@@ -5939,6 +5958,7 @@ async def get_runs_v2(
             search_detail=_RUNS_LIST_SEARCH_TIMEOUT_DETAIL,
         ) from exc
     items = [TaskRunListItem.model_validate(row) for row in rows]
+    await _redact_run_list_reasons(items, current_org.organization_id)
     workflow_run_ids = [row["run_id"] for row in rows if row["task_run_type"] == RunType.workflow_run.value]
     latest_attempts = await app.DATABASE.workflow_run_attempts.get_latest_attempt_summaries_for_runs(workflow_run_ids)
     response_items = []

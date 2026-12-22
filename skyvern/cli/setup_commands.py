@@ -41,6 +41,7 @@ setup_app = typer.Typer(
 )
 
 _DEFAULT_REMOTE_URL = "https://api.skyvern.com/mcp/"
+_MCP_REMOTE_PACKAGE = "mcp-remote@0.19.0"
 _DEFAULT_CLAUDE_DESKTOP_BUNDLE_URL = (
     "https://github.com/Skyvern-AI/skyvern/raw/main/skyvern/cli/mcpb/releases/skyvern-claude-desktop.mcpb"
 )
@@ -113,7 +114,7 @@ def _build_remote_mcp_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL) -> dic
 
 def _build_mcp_remote_bridge_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL) -> dict:
     """Build an npx mcp-remote entry for clients that only support stdio (e.g. Claude Desktop)."""
-    args = ["mcp-remote", url]
+    args = [_MCP_REMOTE_PACKAGE, url]
     if api_key:
         args.extend(["--header", f"x-api-key:{api_key}"])
     return {
