@@ -100,8 +100,8 @@ function BrowserTabStrip({
               isActive
                 ? // Same surface as the toolbar directly beneath, so the active tab
                   // reads as fused to the window rather than sitting on top of it.
-                  "bg-slate-800 text-foreground"
-                : "text-slate-400 hover:bg-slate-800/50 hover:text-foreground",
+                  "bg-slate-800 text-white dark:text-foreground"
+                : "text-slate-400 hover:bg-slate-800/50 hover:text-white dark:hover:text-foreground",
             )
           }
         >
