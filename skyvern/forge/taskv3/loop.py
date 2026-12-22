@@ -2010,8 +2010,8 @@ def _may_submit(tool_name: str, args: dict[str, Any]) -> bool:
 # Secret values reach the model only as `placeholder_...` tokens, so the guard below keys on the
 # token the model passed back and never on what it resolves to — it cannot handle a plaintext secret.
 # The prefix covers every registered secret, not only a login: AWS and Azure parameters and card
-# fields are minted the same way, which is why the refusal names a rejected value rather than a
-# failed sign-in. This matches greedily where the registry matches longest-known-key, so it shares
+# fields are minted the same way, which is why the refusal names a secret value rather than a
+# sign-in. This matches greedily where the registry matches longest-known-key, so it shares
 # find_embedded_placeholder_tokens' boundary limitation and adds one: two tokens concatenated with no
 # separator merge into one, and a token the model reproduces with a different trailing fragment reads
 # as a different key and goes uncounted. Both fail toward under-counting. It cannot call the registry,
@@ -5719,23 +5719,37 @@ async def run_agent_tool_loop(
                 if tool_name in CREDENTIAL_ENTRY_TOOLS
                 else set()
             )
+            identifiers: set[str] = set()
             if spent_credentials and login_identifier_tokens is not None:
                 try:
                     identifiers = set(login_identifier_tokens())
                 except Exception:
                     LOG.warning("taskv3 loop could not resolve the run's login identifier tokens", tool=tool_name)
-                    identifiers = set()
                 spent_credentials = {
                     token
                     for token in spent_credentials
                     if token not in identifiers or st.credential_submits.get(token, 0) >= LOGIN_IDENTIFIER_SUBMIT_BUDGET
                 }
             if spent_credentials:
+                worst = max(spent_credentials, key=lambda t: st.credential_submits.get(t, 0))
+                refused_count = st.credential_submits.get(worst, 0)
+                refused_limit, refused_why = (
+                    (
+                        LOGIN_IDENTIFIER_SUBMIT_BUDGET,
+                        "send a code or slow lookups down each time a username is submitted",
+                    )
+                    if worst in identifiers
+                    else (
+                        CREDENTIAL_SUBMIT_BUDGET,
+                        "lock an account or decline a card after a few submissions it does not accept",
+                    )
+                )
                 LOG.info(
                     CREDENTIAL_RESUBMIT_REFUSED_EVENT,
                     tool=tool_name,
                     turn=st.turns,
                     charges_from_failed_calls=max(st.credential_failed_submits.get(t, 0) for t in spent_credentials),
+                    limit=refused_limit,
                 )
                 if activity is not None:
                     activity.action_attempts += 1
@@ -5749,12 +5763,12 @@ async def run_agent_tool_loop(
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
                         "content": (
-                            "refused: this secret value has already been entered and submitted in this task. The "
-                            "page asking for it again means it was not accepted, and every further attempt spends a "
-                            "real allowance on the account behind it — a sign-in lockout budget, a card's retry "
-                            "limit — so it will not be entered again: retyping it, rewording it or putting it in a "
-                            "different field will all be refused the same way. Finish with a status that reflects "
-                            "the rejected value, or continue with whatever does not need it"
+                            "refused: this secret value has been entered and then followed by a click, an Enter or "
+                            f"Space press, a drag or a code call {refused_count} times in this task, counting calls "
+                            f"that failed, and the limit is {refused_limit}. The limit exists because a site can "
+                            f"{refused_why}. The count does not check whether the site accepted these. Retyping it, "
+                            "rewording it or putting it in a different field is refused the same way. Continue with "
+                            "whatever does not need it, or finish"
                         ),
                     }
                 )

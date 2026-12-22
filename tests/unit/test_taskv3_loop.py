@@ -15573,17 +15573,16 @@ async def test_a_credential_runs_out_of_budget_even_from_a_new_field() -> None:
         outcome, caller = await _run(script, tools)
 
     assert [args.get("text") for name, args in calls if name == "type"] == [_USERNAME, _PASSWORD, _PASSWORD]
-    assert [e["tool"] for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT] == ["type"]
+    refusals = [e for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT]
+    assert [(e["tool"], e["limit"]) for e in refusals] == [("type", 2)]
     refusal = next(
         m
         for m in caller.message_history
         if m.get("role") == "tool" and m["name"] == "type" and m["content"].startswith("refused")
     )
-    # The model must be told the rule and given an exit, or it thrashes against the guard for the
-    # rest of its budget -- the failure mode the guard exists to remove. The promise is "not
-    # ENTERED again", which is what an entry-anchored guard can actually keep.
-    assert "will not be entered again" in refusal["content"]
-    assert "Finish with a status" in refusal["content"]
+    # The model is told what was counted and the limit, never that the site rejected the value: the count is no proof.
+    assert "2 times in this task" in refusal["content"] and "the limit is 2." in refusal["content"]
+    assert "not accepted" not in refusal["content"]
     assert outcome.status == "failed", outcome.reason
 
 
@@ -15724,7 +15723,8 @@ async def test_a_login_identifier_past_its_own_budget_is_refused() -> None:
         outcome, _ = await _run(script, tools, login_identifier_tokens=_issued_identifiers, max_turns=40)
 
     assert [args.get("text") for name, args in calls if name == "type"] == [_USERNAME] * budget
-    assert [e["tool"] for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT] == ["type"]
+    refusals = [e for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT]
+    assert [(e["tool"], e["limit"]) for e in refusals] == [("type", budget)]
     assert outcome.status == "failed", outcome.reason
 
 
