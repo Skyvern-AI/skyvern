@@ -189,6 +189,7 @@ ToolErrorClass = Literal[
     "page_unavailable",
     "solve_timed_out",
     "solve_raised",
+    "image_not_visible",
     "challenge_unsupported",
     "challenge_not_attempted",
     "challenge_unsolved",
@@ -235,6 +236,9 @@ ToolOkClass = Literal[
     # `solve_captcha` with `image_selector`: characters were read off the image. Not "solved" -- only the
     # page can say whether they were right, after the model types them.
     "image_text_read",
+    # Discovery returned a candidate listing without reading or solving a challenge.
+    "image_candidates_listed",
+    "image_discovery_incomplete",
     # `file_upload`. `attached_no_activity` is the file confirmed on the input with no upload request
     # seen -- a form that sends the file with the submit lands here, and so does an unwired handler.
     "upload_seen",
