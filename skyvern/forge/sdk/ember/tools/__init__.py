@@ -3060,6 +3060,7 @@ def ember_native_tools(
             tool.name in person_card_tools
             or (tool.name == "ask_user" and not supports_question_tool)
             or (tool.name == BROWSER_CODE_TOOL_NAME and not browser_code_available)
+            or (tool.name == fill_credential_field_tool.name and not capability.code_blocks)
             or (tool.name in ACCOUNT_GROUP_TOOL_NAMES and not supports_account_group_card)
             or (
                 tool.name in {RUN_GROUP_CHECK_BACK_TOOL_NAME, ACCOUNT_GROUP_HOLD_TOOL_NAME}
