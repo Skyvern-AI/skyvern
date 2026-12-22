@@ -96,6 +96,7 @@ import { EXPERIMENT, isABVariant } from "@/util/onboarding/experimentConfig";
 import { useRunTagsBatchQuery } from "@/routes/tasks/hooks/useRunTagsBatchQuery";
 import { useRunsHealSummaryBatchQuery } from "@/routes/workflows/hooks/useRunsHealSummaryBatchQuery";
 import { RunOutcomeRiskMarker } from "@/routes/workflows/workflowRun/RunOutcomeRiskMarker";
+import { neverStartedReason } from "@/routes/workflows/workflowRun/failureReasonFormat";
 import { useRunTagSuggestionsQuery } from "@/routes/tasks/hooks/useRunTagSuggestionsQuery";
 import { useTagKeysQuery } from "@/routes/workflows/hooks/useTagKeysQuery";
 import { useTagValuesQuery } from "@/routes/workflows/hooks/useTagValuesQuery";
@@ -431,6 +432,7 @@ function RunHistory() {
       const isExpanded = isWorkflowRun && expandedRows.has(run.run_id);
       const navPath = getRunNavigationPath(run);
       const triggerType = inferTriggerType(run);
+      const reason = neverStartedReason(run);
       const runTags = runTagsMap[run.run_id];
       const selectableIndex = selectableIndexById.get(run.run_id) ?? -1;
       const isRowSelected = isSelected(run.run_id);
@@ -498,6 +500,11 @@ function RunHistory() {
             <span>{compactLocalDateTime(run.created_at)}</span>
             {run.finished_at ? <span>{executionTime}</span> : null}
           </PhoneCardMeta>
+          {reason ? (
+            <div className="line-clamp-2 [overflow-wrap:anywhere]">
+              {reason}
+            </div>
+          ) : null}
           {showCreator && (
             <WorkflowCreatorLabel
               createdBy={run.created_by}
@@ -596,6 +603,14 @@ function RunHistory() {
                 }
               />
             </div>
+            {reason ? (
+              <div
+                className="mt-1 truncate text-xs text-muted-foreground"
+                title={reason}
+              >
+                {reason}
+              </div>
+            ) : null}
           </TableCell>
           {showCreator && (
             <TableCell className="max-w-0">

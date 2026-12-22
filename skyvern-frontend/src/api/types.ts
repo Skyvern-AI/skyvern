@@ -1063,6 +1063,7 @@ export type TaskRunListItem = {
   trigger_type?: TriggerType | null;
   created_by?: string | null;
   requested_by?: string | null;
+  failure_reason?: string | null;
   searchable_text: string | null;
 } & Pick<
   WorkflowRunRetryFields,
