@@ -242,6 +242,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     viewer_saved_workflow,
     workflow_run_status_for_reads,
 )
+from skyvern.forge.sdk.workflow.private_settings import workflow_for_reader
 from skyvern.forge.sdk.workflow.retry_policy import is_retry_pending
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_for_api
 from skyvern.forge.sdk.workflow.service import (
@@ -7145,8 +7146,7 @@ async def get_workflows(
             search_key=effective_search or "",
             statuses=effective_statuses,
         )
-        await _redact_inaccessible_workflow_credential_ids(workflows)
-        return [mask_workflow_for_api(workflow) for workflow in workflows]
+        return await _workflows_for_reader(workflows, current_org.organization_id)
 
     if only_saved_tasks and only_workflows:
         raise HTTPException(
@@ -7191,8 +7191,13 @@ async def get_workflows(
                 tags=tags,
             ),
         )
-    await _redact_inaccessible_workflow_credential_ids(workflows)
-    return [mask_workflow_for_api(workflow) for workflow in workflows]
+    return await _workflows_for_reader(workflows, current_org.organization_id)
+
+
+async def _workflows_for_reader(workflows: Sequence[Workflow], organization_id: str | None) -> list[Workflow]:
+    visible = [workflow_for_reader(workflow, organization_id) for workflow in workflows]
+    await _redact_inaccessible_workflow_credential_ids(visible)
+    return [mask_workflow_for_api(workflow) for workflow in visible]
 
 
 async def _redact_inaccessible_workflow_credential_ids(workflows: Sequence[Workflow]) -> None:
@@ -7323,8 +7328,7 @@ async def get_workflow_templates() -> list[Workflow]:
         statuses=[WorkflowStatus.published, WorkflowStatus.draft],
     )
 
-    await _redact_inaccessible_workflow_credential_ids(workflows)
-    return [mask_workflow_for_api(workflow) for workflow in workflows]
+    return await _workflows_for_reader(workflows, None)
 
 
 @legacy_base_router.get(
@@ -7413,8 +7417,8 @@ async def get_workflow(
         # On a failed lookup the field stays omitted, so the UI leaves Delete to the server's check.
         if original_creators is not None:
             workflow.set_original_created_by(original_creators.get(workflow_permanent_id))
-    await _redact_inaccessible_workflow_credential_ids([workflow])
-    return mask_workflow_for_api(workflow)
+    [visible] = await _workflows_for_reader([workflow], current_org.organization_id)
+    return visible
 
 
 @legacy_base_router.get(
@@ -7452,8 +7456,7 @@ async def get_workflow_versions(
         workflow_permanent_id=workflow_permanent_id,
         organization_id=None if template else current_org.organization_id,
     )
-    await _redact_inaccessible_workflow_credential_ids(workflows)
-    return [mask_workflow_for_api(workflow) for workflow in workflows]
+    return await _workflows_for_reader(workflows, current_org.organization_id)
 
 
 @base_router.post(

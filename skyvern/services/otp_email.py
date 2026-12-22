@@ -79,6 +79,7 @@ class EmailOTPSourceContext:
     permission_missing: bool = False
     provider_state: dict[str, dict] = field(default_factory=dict)
     spam_sender_site: str | None = None
+    get_private_recipient: google_gmail_service.PrivateRecipientLookup | None = field(default=None, repr=False)
 
     def has_seen_message(self, credential_id: str, message_id: str) -> bool:
         return (credential_id, message_id) in self.seen_message_keys
@@ -214,6 +215,7 @@ class GmailOTPSource:
                 client=client,
                 excluded_message_ids=excluded_message_ids,
                 spam_sender_site=context.spam_sender_site,
+                get_private_recipient=context.get_private_recipient,
                 counts=counts,
             )
         except google_gmail_service.GmailAPIError as exc:
@@ -223,7 +225,9 @@ class GmailOTPSource:
                 status=exc.status,
                 code=exc.code,
             ) from exc
-        context.spam_refused_by_credential[credential_id] = counts.spam_listed - counts.sender_check_passed
+        context.spam_refused_by_credential[credential_id] = (
+            counts.spam_listed - counts.sender_check_passed - counts.private_recipient_matched
+        )
         withhold_counts: dict[str, int] = context.provider_state.setdefault(credential_id, {}).setdefault(
             _HYDRATION_FAILURE_COUNTS_STATE_KEY, {}
         )
