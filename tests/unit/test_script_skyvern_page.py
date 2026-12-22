@@ -59,6 +59,7 @@ from skyvern.library.skyvern import Skyvern
 from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
 from skyvern.services import script_service
 from skyvern.services.script_reviewer_v3.skills.interact import _handler_live_get_dom
+from skyvern.utils.strings import escape_page_attribute
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.handler import ActionHandler
 from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionSuccess
@@ -1499,8 +1500,11 @@ async def test_input_text_selector_failure_redacts_resolved_value_from_raised_ex
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sentinel_secret", ["sentinel-secret-SKY-13079", "sentinel-sécrét-SKY-13079"])
+@pytest.mark.parametrize(
+    "sentinel_secret", ["sentinel-secret-SKY-13079", "sentinel-sécrét-SKY-13079", 'sentinel\'s "s3cret" <13079']
+)
 async def test_fallback_episode_redacts_sensitive_metadata(sentinel_secret: str) -> None:
+    """A failed script step kept a sensitive value that the page tree spells in another way."""
     page_ai = RealSkyvernPageAi.__new__(RealSkyvernPageAi)
     page_ai.page = SimpleNamespace(url=f"https://example.com/{sentinel_secret}")
     page_ai.current_label = "Login"
@@ -1518,7 +1522,7 @@ async def test_fallback_episode_redacts_sensitive_metadata(sentinel_secret: str)
             action_type="fill",
             failed_selector=f"[data-secret='{sentinel_secret}']",
             intention=f"Fill {sentinel_secret}",
-            action=SimpleNamespace(reasoning=f"Resolved {sentinel_secret}"),
+            action=SimpleNamespace(reasoning=f"Resolved {escape_page_attribute(sentinel_secret)}"),
             sensitive_value=sentinel_secret,
         )
     assert sentinel_secret not in repr(scripts.create_fallback_episode.await_args)
