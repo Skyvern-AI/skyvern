@@ -1246,14 +1246,15 @@ async def _type_text_pre_hook(
     # plaintext username field because it did not.
     typed_is_registered_secret = isinstance(text, str) and bool(text) and text in set(registered_scrub_values(ctx))
     if typed_is_registered_secret:
-        return {
-            "ok": False,
-            "error": (
-                "type_text cannot type an exact value already registered as a secret. Use "
-                "fill_credential_field with the saved credential and the field it belongs in, rather "
+        error = "type_text cannot type an exact value already registered as a secret. "
+        if _ember_authoring_capability(ctx).code_blocks:
+            error += (
+                "Use fill_credential_field with the saved credential and the field it belongs in, rather "
                 "than typing that registered value into a field yourself."
-            ),
-        }
+            )
+        else:
+            error += "A `login` block bound to the credential parameter enters a saved login during a run."
+        return {"ok": False, "error": error}
     if isinstance(text, str) and text:
         ctx.pending_scout_input_value = text
     await _capture_scout_pre_action(ctx, selector)

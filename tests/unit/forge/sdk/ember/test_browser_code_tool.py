@@ -33,6 +33,7 @@ from skyvern.forge.sdk.ember.browser_code_contract import (
     BrowserCodeSession,
     BrowserCodeSessionUnavailableError,
 )
+from skyvern.forge.sdk.ember.config import ALL_BLOCK_FAMILIES
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import pending_screenshot_message
 from skyvern.forge.sdk.ember.runtime import (
@@ -91,6 +92,7 @@ async def test_the_code_tool_mode_decides_whether_it_joins_or_replaces_the_direc
                 supports_question_tool=True,
                 browser_code_available=mode != EmberBrowserCodeMode.OFF,
                 run_tools_available=True,
+                authoring_capability=ALL_BLOCK_FAMILIES,
             ),
             alias_map=aliases,
             overlays=overlays,

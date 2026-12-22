@@ -89,7 +89,12 @@ from skyvern.schemas.workflows import DEFAULT_LISTED_WORKFLOW_STATUSES, BlockTyp
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 from ._shared import _iter_yaml_blocks, _workflow_definition_as_dict
-from .banned_blocks import CREDENTIAL_CODE_ACCESSORS, ONE_TIME_CODE_TOTP_TYPES, credential_code_accessors
+from .banned_blocks import (
+    CREDENTIAL_CODE_ACCESSORS,
+    ONE_TIME_CODE_TOTP_TYPES,
+    _ember_authoring_capability,
+    credential_code_accessors,
+)
 
 LOG = structlog.get_logger()
 
@@ -1255,7 +1260,10 @@ async def _credential_reference_validation_error(value: Any, ctx: AgentContext) 
 
 
 def _serialize_credential(
-    credential: Credential, agents_by_credential_id: Mapping[str, list[dict[str, str]]] | None = None
+    credential: Credential,
+    agents_by_credential_id: Mapping[str, list[dict[str, str]]] | None = None,
+    *,
+    can_fill_live_page: bool = True,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "credential_id": credential.credential_id,
@@ -1280,7 +1288,7 @@ def _serialize_credential(
             entry["totp_identifier"] = credential.totp_identifier
         if credential.totp_type in ONE_TIME_CODE_TOTP_TYPES:
             scouting: dict[str, Any]
-            if credential.totp_type == TotpType.AUTHENTICATOR:
+            if credential.totp_type == TotpType.AUTHENTICATOR and can_fill_live_page:
                 scouting = {
                     "tool": "fill_credential_field",
                     "credential_id": credential.credential_id,
@@ -1347,11 +1355,14 @@ async def _resolve_exact_credential(reference: str, ctx: AgentContext) -> dict[s
         if reference in {credential.name, credential.credential_id}
     }
     matches = list(matches_by_id.values())
+    can_fill_live_page = _ember_authoring_capability(ctx).code_blocks
     if len(matches) != 1:
         data: dict[str, Any] = {
             "status": "ambiguous" if matches else "not_found",
             "reference": reference,
-            "candidates": [_serialize_credential(credential) for credential in matches],
+            "candidates": [
+                _serialize_credential(credential, can_fill_live_page=can_fill_live_page) for credential in matches
+            ],
             **_unseen_vault_login_facts(listing),
         }
         return {"ok": False, "data": data}
@@ -1368,7 +1379,7 @@ async def _resolve_exact_credential(reference: str, ctx: AgentContext) -> dict[s
         "data": {
             "status": "resolved",
             "reference": reference,
-            "credential": _serialize_credential(credential),
+            "credential": _serialize_credential(credential, can_fill_live_page=can_fill_live_page),
         },
     }
 
@@ -1385,8 +1396,11 @@ async def _list_credentials(params: dict[str, Any], ctx: AgentContext) -> dict[s
     page_size = min(max(1, params.get("page_size") or 10), LIST_CREDENTIALS_MAX_PAGE_SIZE)
     credentials = await load_credentials(ctx.organization_id, page=page, page_size=page_size)
     agent_usage = await _agents_by_credential_id(ctx)
+    can_fill_live_page = _ember_authoring_capability(ctx).code_blocks
     serialized = [
-        _serialize_credential(credential, agent_usage if isinstance(agent_usage, dict) else None)
+        _serialize_credential(
+            credential, agent_usage if isinstance(agent_usage, dict) else None, can_fill_live_page=can_fill_live_page
+        )
         for credential in credentials
     ]
     _record_discovered_credentials_on_policy(ctx, credentials)

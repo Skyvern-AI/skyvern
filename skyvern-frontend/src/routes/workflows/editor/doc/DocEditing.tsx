@@ -31,7 +31,10 @@ import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
-import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
+import {
+  isEditorMutationLocked,
+  useWorkflowYamlEditorStore,
+} from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 import { AGENT_BLOCK_FLAG, DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
@@ -1142,7 +1145,8 @@ export function DocEditBar({
     void saveAndReport(save).finally(() => setSaving(false));
   };
   useEffect(() => {
-    if (hasChanges && matchesSaved && !saving) {
+    // The lock is deliberately not a dependency: an unlock replays deferred edits before `matchesSaved` catches up.
+    if (hasChanges && matchesSaved && !saving && !isEditorMutationLocked()) {
       useWorkflowHasChangesStore.getState().setHasChanges(false);
     }
   }, [hasChanges, matchesSaved, saving]);
