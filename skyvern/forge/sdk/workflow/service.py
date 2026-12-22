@@ -20508,6 +20508,7 @@ class WorkflowService:
             headers=signed_data.headers,
             execution_status=execution_status,
             execution_finished_at=execution_finished_at,
+            legacy_keys_present="outputs" in payload_dict,
         )
 
     async def deliver_prepared_workflow_webhook(
@@ -20632,13 +20633,16 @@ class WorkflowService:
                     exc_info=True,
                 )
 
+        # Not sampled: the size of every delivery is what shows an org nearing its receiver's body limit.
         LOG.info(
             "Sending webhook run status to webhook callback url",
-            sampling=True,
             workflow_id=webhook.workflow_id,
             workflow_run_id=webhook.workflow_run_id,
+            organization_id=webhook.organization_id,
             webhook_callback_url=webhook.webhook_callback_url,
             webhook_timestamp=webhook.headers.get("x-skyvern-timestamp"),
+            payload_bytes=len(webhook.signed_payload.encode("utf-8")),
+            legacy_keys_present=webhook.legacy_keys_present,
         )
         try:
             resp = await deliver_webhook_with_retries(
