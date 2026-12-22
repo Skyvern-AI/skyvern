@@ -1948,7 +1948,7 @@ async def update_workflow_legacy(
             workflow_permanent_id=workflow_id,
             organization_id=current_org.organization_id,
         )
-        raise FailedToUpdateWorkflow(workflow_id, f"<{type(e).__name__}: {str(e)}>")
+        raise FailedToUpdateWorkflow(workflow_id, "An unexpected error occurred") from e
     if changed_fields:
         await app.AGENT_FUNCTION.on_workflow_updated_by_user(current_org.organization_id, user_id, workflow)
         await app.AGENT_FUNCTION.record_audit_event(
@@ -2057,7 +2057,7 @@ async def update_workflow(
             organization_id=current_org.organization_id,
             workflow_permanent_id=workflow_id,
         )
-        raise FailedToUpdateWorkflow(workflow_id, f"<{type(e).__name__}: {str(e)}>")
+        raise FailedToUpdateWorkflow(workflow_id, "An unexpected error occurred") from e
     if changed_fields:
         await app.AGENT_FUNCTION.on_workflow_updated_by_user(current_org.organization_id, user_id, workflow)
         await app.AGENT_FUNCTION.record_audit_event(
@@ -6088,6 +6088,7 @@ async def get_artifacts(
     }
     artifacts = await app.DATABASE.artifacts.get_artifacts_by_entity_id(
         organization_id=current_org.organization_id,
+        include_legacy_null_org=False,
         **params,  # type: ignore[arg-type]
     )
     await _authorize_artifact_list(artifacts)

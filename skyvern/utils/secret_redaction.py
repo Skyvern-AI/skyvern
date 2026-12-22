@@ -32,6 +32,7 @@ from skyvern.utils.raw_secret_redaction import (
     percent_decoded,
     scan_budget,
 )
+from skyvern.utils.strings import page_tree_forms
 
 LOG = structlog.get_logger()
 
@@ -281,15 +282,17 @@ def collect_secret_values_at_any_length(secrets: Mapping[str, Any], otp_values: 
 
 
 def expand_secret_encodings(value: str) -> set[str]:
-    return {
-        value,
-        urllib.parse.quote(value, safe=""),
-        urllib.parse.quote_plus(value),
-        json.dumps(value)[1:-1],
-        json.dumps(value, ensure_ascii=False)[1:-1],
-        html.escape(value, quote=True),
-        base64.b64encode(value.encode()).decode(),
-    }
+    return page_tree_forms(
+        {
+            value,
+            urllib.parse.quote(value, safe=""),
+            urllib.parse.quote_plus(value),
+            json.dumps(value)[1:-1],
+            json.dumps(value, ensure_ascii=False)[1:-1],
+            html.escape(value, quote=True),
+            base64.b64encode(value.encode()).decode(),
+        }
+    )
 
 
 @functools.lru_cache(maxsize=64)

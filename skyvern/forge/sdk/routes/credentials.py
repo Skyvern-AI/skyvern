@@ -3929,9 +3929,6 @@ async def update_onepassword_token(
 ) -> CreateOnePasswordTokenResponse:
     """
     Create or update a OnePassword service account token for the current organization.
-
-    This endpoint ensures only one valid OnePassword token exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         await asyncio.wait_for(_validate_onepassword_service_account_token(data.token), timeout=10.0)
@@ -3962,14 +3959,7 @@ async def update_onepassword_token(
         ) from e
 
     try:
-        # Invalidate any existing valid OnePassword tokens for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.onepassword_service_account,
-        )
-
-        # Create the new token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.onepassword_service_account,
             token=data.token,
@@ -4283,9 +4273,6 @@ async def update_azure_client_secret_credential(
 ) -> AzureClientSecretCredentialResponse:
     """
     Create or update an Azure Client Secret Credential for the current organization.
-
-    This endpoint ensures only one valid Azure Client Secret Credential exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         credential = request.credential
@@ -4303,14 +4290,7 @@ async def update_azure_client_secret_credential(
                 raise HTTPException(status_code=409, detail="Azure tenant or client changed; enter the secret again")
             credential = credential.model_copy(update={"client_secret": existing.credential.client_secret})
 
-        # Invalidate any existing valid Azure Client Secret Credential for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.azure_client_secret_credential,
-        )
-
-        # Create the new Azure token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.azure_client_secret_credential,
             token=credential,
@@ -4431,28 +4411,15 @@ async def update_custom_credential_service_config(
 ) -> CustomCredentialServiceConfigResponse:
     """
     Create or update a custom credential service configuration for the current organization.
-
-    This endpoint ensures only one valid custom credential service configuration exists per organization.
-    If a valid configuration already exists, it will be invalidated before creating the new one.
     """
     try:
         _require_https_credential_service(request.config)
         config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
 
-        # Invalidate any existing valid custom credential service configuration for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.custom_credential_service,
-        )
-
-        # Store the configuration as JSON in the token field
-        config_json = json.dumps(config.model_dump())
-
-        # Create the new configuration
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.custom_credential_service,
-            token=config_json,
+            token=json.dumps(config.model_dump()),
         )
 
         LOG.info(

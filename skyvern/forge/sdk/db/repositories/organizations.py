@@ -48,6 +48,13 @@ from skyvern.utils.organization_slug import (
 )
 
 
+def _invalidated_token_values(token_type: OrganizationAuthTokenType) -> dict[str, bool | str]:
+    # A caller can still present an old API key or UI session, and the check recognizes it by the value of its row.
+    if token_type in (OrganizationAuthTokenType.api, OrganizationAuthTokenType.ui_session):
+        return {"valid": False}
+    return {"valid": False, "token": "", "encrypted_token": ""}
+
+
 class OrganizationsRepository(BaseRepository):
     """Database operations for organization and auth-token management."""
 
@@ -433,7 +440,7 @@ class OrganizationsRepository(BaseRepository):
                 .filter_by(organization_id=organization_id)
                 .filter_by(token_type=token_type)
                 .filter_by(valid=True)
-                .values(valid=False)
+                .values(**_invalidated_token_values(token_type))
             )
             # Create new token
             auth_token = OrganizationAuthTokenModel(
@@ -446,10 +453,13 @@ class OrganizationsRepository(BaseRepository):
                 key_lookup_digest=lifecycle[1] if lifecycle is not None else None,
             )
             session.add(auth_token)
-            await session.commit()
+            await session.flush()
             await session.refresh(auth_token)
+            # After the commit another save can already have emptied this row.
+            created = await convert_to_organization_auth_token(auth_token, token_type)
+            await session.commit()
 
-        return await convert_to_organization_auth_token(auth_token, token_type)
+        return created
 
     @db_operation("get_valid_org_auth_tokens")
     async def get_valid_org_auth_tokens(
@@ -618,25 +628,29 @@ class OrganizationsRepository(BaseRepository):
             plaintext_token = ""
 
         async with self.Session() as session:
+            # One statement, so a delete at the same time cannot leave a value in a row that is no longer valid.
             auth_token = (
                 await session.scalars(
-                    select(OrganizationAuthTokenModel)
+                    update(OrganizationAuthTokenModel)
                     .filter_by(id=token_id)
                     .filter_by(organization_id=organization_id)
                     .filter_by(token_type=token_type)
                     .filter_by(valid=True)
+                    .values(
+                        token=plaintext_token,
+                        encrypted_token=encrypted_token,
+                        encrypted_method=encrypted_method.value if encrypted_method is not None else "",
+                    )
+                    .returning(OrganizationAuthTokenModel)
                 )
             ).first()
             if auth_token is None:
                 raise NotFoundError("Organization auth token not found")
 
-            auth_token.token = plaintext_token
-            auth_token.encrypted_token = encrypted_token
-            auth_token.encrypted_method = encrypted_method.value if encrypted_method is not None else ""
+            updated = await convert_to_organization_auth_token(auth_token, token_type)
             await session.commit()
-            await session.refresh(auth_token)
 
-        return await convert_to_organization_auth_token(auth_token, token_type)
+        return updated
 
     @db_operation("invalidate_org_auth_tokens")
     async def invalidate_org_auth_tokens(
@@ -651,7 +665,7 @@ class OrganizationsRepository(BaseRepository):
                 .filter_by(organization_id=organization_id)
                 .filter_by(token_type=token_type)
                 .filter_by(valid=True)
-                .values(valid=False)
+                .values(**_invalidated_token_values(token_type))
             )
             await session.commit()
             return result.rowcount
@@ -670,7 +684,7 @@ class OrganizationsRepository(BaseRepository):
                 .filter_by(organization_id=organization_id)
                 .filter_by(token_type=token_type)
                 .filter_by(valid=True)
-                .values(valid=False)
+                .values(**_invalidated_token_values(token_type))
             )
             if result.rowcount == 0:
                 raise NotFoundError("Organization auth token not found")
