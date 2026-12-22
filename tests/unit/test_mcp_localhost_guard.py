@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import browser as mcp_browser
-from skyvern.cli.mcp_tools._localhost import is_localhost_url
 
 LOCALHOST_RECOVERY_HINT = (
     "This browser session can't open localhost URLs. If the MCP server runs on your own machine, use `local=true` in "
@@ -47,6 +47,7 @@ def test_is_localhost_url_detects_localhost(url: str) -> None:
         "https://api.skyvern.com/mcp/",
         "http://192.168.1.1:3000",
         "https://10.0.0.1:8080",
+        "http://192.168.1.1\\@localhost:3000",
     ],
 )
 def test_is_localhost_url_allows_non_localhost(url: str) -> None:
