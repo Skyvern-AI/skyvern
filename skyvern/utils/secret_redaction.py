@@ -110,6 +110,10 @@ _NORMALIZED_HEADER_NAMES = frozenset(_normalized_name(name) for name in SENSITIV
 _NORMALIZED_QUERY_PARAM_NAMES = frozenset(_normalized_name(name) for name in SENSITIVE_QUERY_PARAM_NAMES)
 _NORMALIZED_FORM_FIELD_NAMES = frozenset(_normalized_name(name) for name in SENSITIVE_FORM_FIELD_NAMES)
 _URL_HEADER_NAMES = frozenset({"referer", "location", "contentlocation", ":path"})
+# The last word of a header name whose number is a size, a time or a limit, such as `Access-Control-Max-Age`.
+_SIZE_HEADER_LAST_WORDS = frozenset(
+    {"length", "size", "age", "after", "time", "duration", "limit", "remaining", "reset"}
+)
 _NAME_PART_SEPARATOR_RE = re.compile(r"[\[\]$:.]+")
 # A twin of a listed name keeps the listed name as its exact residue once TWIN_PREFIXES, TWIN_SUFFIXES and trailing
 # digits come off; nothing else may sit in the name.
@@ -220,6 +224,9 @@ _NAMED_QUERY_VALUE_SCRUB = _NamedValueScrub(
 )
 _JSON_VALUE_FIELD_RE = re.compile(r'("value"\s*:\s*")' + _JSON_STRING_BODY)
 _COOKIES_ARRAY_START_RE = re.compile(r'"cookies"\s*:\s*\[')
+_JSON_STRING_RE = re.compile(r'"(?P<body>[^"\\]*(?:\\.[^"\\]*)*)(?P<end>"|\\?\Z)')
+_URL_DELIMITER_RE = re.compile(r"([/?&=#;])")
+_JSON_DELIMITER_RE = re.compile(r'((?:\\+(?:u[0-9A-Fa-f]{4}|[bfnrt/])?|[\[\]{}",:])+\s*)')
 _JSON_ARRAY_TOKEN_RE = re.compile(r'"' + _JSON_STRING_BODY + r'"?|[\[\]]|[^"\[\]]+')
 
 # Source constants: BitwardenConstants.TOTP, OnePasswordConstants.TOTP, AzureVaultConstants.TOTP.
@@ -389,6 +396,89 @@ def _secret_text_redactor(
         return "".join(segments)
 
     return redact
+
+
+# A shorter piece of base64 text also occurs in unrelated tokens.
+_MIN_EMBEDDED_BASE64_CHARS = 6
+_DIGIT_GROUPING_RE = re.compile(r"[\s-]")
+
+
+def _any_of(texts: Collection[str]) -> str:
+    """The pattern of the longest match in ``texts``. A number also matches in groups, as pages show a card number."""
+    longest_first = sorted(texts, key=len, reverse=True)
+    return "|".join(r"[\s+-]*".join(text) if text.isdigit() else re.escape(text) for text in longest_first) or r"(?!)"
+
+
+class _SavedValueScrub:
+    """Takes saved credential values out of one field of a HAR, whatever their length. A short number counts only as
+    the whole field, so a size, a time or an id keeps its digits."""
+
+    def __init__(
+        self, values: Collection[str], secret_values: Collection[str], placeholder_ids: Collection[str]
+    ) -> None:
+        # A page that sends JSON as a form without encoding it turns each `+` into a space.
+        texts = {*values, *map(urllib.parse.unquote_plus, values)}
+        numbers = {number for text in texts if (number := _DIGIT_GROUPING_RE.sub("", text)).isdigit()}
+        words = {text for text in texts if _DIGIT_GROUPING_RE.sub("", text) not in numbers}
+        # The longest match goes first, so another secret that holds one of these values leaves nothing behind.
+        words |= {secret for secret in secret_values if any(text in secret for text in words)}
+        whole: set[str] = set()
+        embedded: set[str] = set()
+        for text in {*texts, *numbers}:
+            raw = text.encode()
+            whole |= {text, raw.hex(), raw.hex().upper()}
+            if len(raw.hex()) >= MIN_UNANCHORED_SECRET_LENGTH:
+                embedded |= {raw.hex(), raw.hex().upper()}
+            for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                whole.add(encode(raw).decode().rstrip("="))
+                # In a longer base64 text the characters depend on where the value starts, so all three offsets count.
+                for offset in range(3):
+                    part = encode(b"\0" * offset + raw).decode()[-(-offset * 8 // 6) : (offset + len(raw)) * 8 // 6]
+                    if len(part) >= _MIN_EMBEDDED_BASE64_CHARS:
+                        embedded.add(part)
+        self._redact_words = _secret_text_redactor(words, placeholder_ids=placeholder_ids) or (lambda text: text)
+        self._long_number = re.compile(_any_of([text for text in numbers if len(text) >= MIN_UNANCHORED_SECRET_LENGTH]))
+        self._embedded = re.compile(_any_of(embedded))
+        self._value_or_punctuation = re.compile(rf"({_any_of(whole)})|[\W_]")
+        self._json_scrub = _JsonScrub(self._scrub_inside_json, [])
+
+    def scrub(self, field: str) -> str:
+        if _looks_like_json(field):
+            # A number becomes a string, so the text still parses.
+            return _redact_json_string(field, self._json_scrub, 0)
+        if _looks_like_json(decoded := percent_decoded(field)) and self.scrub(decoded) != decoded:
+            return REDACTED_SECRET_PLACEHOLDER
+        return self._scrub_piece(field)
+
+    def scrub_in_pieces(self, text: str) -> str:
+        """For text that does not parse, so its fields are unknown: it is taken apart as an address is."""
+        return self.scrub("".join(map(self.scrub, _URL_DELIMITER_RE.split(text))))
+
+    def _scrub_inside_json(self, text: str) -> str:
+        """Each value inside is a field of its own, and so is the whole text, which a value can span."""
+        pieces = _JSON_DELIMITER_RE.split(self._redact_words(text))
+        return self._scrub_piece("".join(map(self._scrub_piece, pieces)))
+
+    def _scrub_piece(self, field: str) -> str:
+        decoded = html.unescape(percent_decoded(field))
+        if self._holds_only_values(decoded) or self._embedded.search(decoded):
+            return REDACTED_SECRET_PLACEHOLDER
+        scrubbed = self._replace(field)
+        if decoded == field:
+            return scrubbed
+        # A script can leave characters as they are that a form escapes; then only the decoded text shows the value.
+        decoded = html.unescape(percent_decoded(scrubbed))
+        return scrubbed if self._replace(decoded) == decoded else REDACTED_SECRET_PLACEHOLDER
+
+    def _holds_only_values(self, text: str) -> bool:
+        """Nothing but saved values and punctuation, such as a password and a code in one field."""
+        position, found = 0, False
+        while match := self._value_or_punctuation.match(text, position):
+            position, found = match.end(), found or match[1] is not None
+        return found and position == len(text)
+
+    def _replace(self, text: str) -> str:
+        return self._long_number.sub(REDACTED_SECRET_PLACEHOLDER, self._redact_words(text))
 
 
 def redact_multi_field_totp_artifact_bytes(data: bytes, placeholder_ids: Collection[str] = ()) -> bytes:
@@ -703,12 +793,20 @@ def redact_har_bytes(
     har_data: bytes,
     secret_values: Collection[str],
     *,
+    saved_values: Collection[str] = (),
     multi_field_totp: bool = True,
     placeholder_ids: Collection[str] = (),
 ) -> bytes:
+    """``secret_values`` are replaced wherever text holds them. ``saved_values``, the run's saved credential values of
+    any length, are looked for field by field; the long ones are also replaced in text."""
     if not har_data.strip():
         return har_data
-    number_redact = _secret_text_redactor(secret_values, digits_match_anywhere=True)
+    # A JSON number in a HAR is a size, a time, a status or a port, so a saved value is not looked for in one.
+    number_redact = _secret_text_redactor(
+        [value for value in secret_values if value not in saved_values], digits_match_anywhere=True
+    )
+    secret_values = {*secret_values, *(value for value in saved_values if len(value) >= MIN_UNANCHORED_SECRET_LENGTH)}
+    saved_value_scrub = _SavedValueScrub(saved_values, secret_values, placeholder_ids) if saved_values else None
     try:
         if number_redact is None:
             har, numbers_replaced = json.loads(har_data), False
@@ -725,28 +823,36 @@ def redact_har_bytes(
             multi_field_totp=multi_field_totp,
             digits_match_anywhere=True,
             placeholder_ids=placeholder_ids,
-        )
-        return _pattern_scrub_har_text(scrubbed.decode()).encode()
+        ).decode()
+        if saved_value_scrub is not None:
+            scrubbed = _JSON_STRING_RE.sub(
+                lambda match: f'"{saved_value_scrub.scrub_in_pieces(match["body"])}{match["end"]}', scrubbed
+            )
+        return _pattern_scrub_har_text(scrubbed).encode()
 
     original_serialized_har = json.dumps(har)
     base64_containers: set[int] = set()
 
     def redact_body(container: Any) -> None:
-        if (
-            isinstance(container, dict)
-            and container.get("encoding") == "base64"
-            and isinstance(container.get("text"), str)
-        ):
+        if not isinstance(container, dict) or not isinstance(container.get("text"), str):
+            return
+        if container.get("encoding") == "base64":
             _redact_base64_text(
                 container, secret_values, multi_field_totp=multi_field_totp, placeholder_ids=placeholder_ids
             )
             base64_containers.add(id(container))
+        else:
+            container["text"] = _without_saved_values(container["text"])
 
     log = har.get("log", {}) if isinstance(har, dict) else {}
     entries = log.get("entries", []) if isinstance(log, dict) else []
-    fallback_state = _HarRedactionState(secret_values, multi_field_totp, placeholder_ids)
+    fallback_state = _HarRedactionState(secret_values, multi_field_totp, placeholder_ids, saved_value_scrub)
     state_token = _HAR_REDACTION_STATE.set(fallback_state)
     try:
+        if isinstance(log, dict) and isinstance(log.get("pages"), list):
+            for page in log["pages"]:
+                if isinstance(page, dict) and isinstance(page.get("title"), str):
+                    page["title"] = _without_saved_values(page["title"])
         if isinstance(entries, list):
             for entry in entries:
                 if not isinstance(entry, dict):
@@ -815,11 +921,16 @@ def redact_har_bytes(
         string_redact = _secret_text_redactor(
             secret_values, digits_match_anywhere=True, placeholder_ids=placeholder_ids
         )
+        # A short saved number in a size header can be the size.
+        size_redact = _secret_text_redactor(
+            [text for text in secret_values if text not in saved_values or len(text) >= MIN_UNANCHORED_SECRET_LENGTH],
+            digits_match_anywhere=True,
+        )
         # The serialized pass below is for a secret spanning keys and values. An all-digit secret cannot span
         # them, and in the serialized text it could match inside an escape such as \u5482, so it is left out.
         span_values = [value for value in secret_values if not (value.isascii() and value.isdigit())]
         try:
-            walked = _redact_json_strings(har, string_redact) if string_redact else har
+            walked = _redact_json_strings(har, string_redact, size_redact or str) if string_redact else har
         except RecursionError:
             # Too deep for the walk: the serialized pass takes every secret on the word boundary, as it did before.
             walked, span_values = har, list(secret_values)
@@ -834,13 +945,21 @@ def redact_har_bytes(
     return redacted_serialized_har.encode()
 
 
-def _redact_json_strings(value: Any, redact: Callable[[str], str]) -> Any:
+def _redact_json_strings(
+    value: Any, redact: Callable[[str], str], redact_size: Callable[[str], str], *, in_headers: bool = False
+) -> Any:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {redact(key): _redact_json_strings(item, redact) for key, item in value.items()}
+        size_key = "value" if in_headers and _is_size_header(value) else None
+        return {
+            redact(key): redact_size(item)
+            if key == size_key
+            else _redact_json_strings(item, redact, redact_size, in_headers=key == "headers")
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_redact_json_strings(item, redact) for item in value]
+        return [_redact_json_strings(item, redact, redact_size, in_headers=in_headers) for item in value]
     return value
 
 
@@ -882,6 +1001,7 @@ class _HarRedactionState:
     secret_values: Collection[str]
     multi_field_totp: bool
     placeholder_ids: Collection[str]
+    saved_value_scrub: _SavedValueScrub | None
     count: int = 0
     # Ordinals, never a hash of the token: distinct tokens stay distinct URLs, equal tokens stay equal.
     path_placeholders: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -890,6 +1010,15 @@ class _HarRedactionState:
 _HAR_REDACTION_STATE: contextvars.ContextVar[_HarRedactionState | None] = contextvars.ContextVar(
     "har_redaction_state", default=None
 )
+
+
+def _without_saved_values(field: str) -> str:
+    state = _HAR_REDACTION_STATE.get()
+    return field if state is None or state.saved_value_scrub is None else state.saved_value_scrub.scrub(field)
+
+
+def _is_credential(field: str) -> bool:
+    return has_credential_shape(field) or _without_saved_values(field) != field
 
 
 def _pattern_scrub_urlencoded(text: str, pattern: _NamedValueScrub) -> str:
@@ -906,6 +1035,8 @@ def _pattern_scrub_urlencoded(text: str, pattern: _NamedValueScrub) -> str:
             digits_match_anywhere=True,
             placeholder_ids=state.placeholder_ids,
         ).decode()
+        if state.saved_value_scrub is not None:
+            text = state.saved_value_scrub.scrub_in_pieces(text)
     return pattern.scrub(text)
 
 
@@ -929,6 +1060,21 @@ def _redact_headers(headers: Any) -> None:
             header["value"] = _scrub_url(value)
         elif has_credential_shape(value):
             header["value"] = REDACTED_SECRET_PLACEHOLDER
+        elif not _is_size_header(header):
+            header["value"] = _without_saved_values(value)
+
+
+def _is_size_header(header: Mapping[str, Any]) -> bool:
+    name, value = header.get("name"), header.get("value")
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    return name.lower().split("-")[-1] in _SIZE_HEADER_LAST_WORDS and value.isdigit()
+
+
+def _scrub_saved_values_in_pair(pair: dict[str, Any]) -> None:
+    for key in ("name", "value"):
+        if isinstance(pair.get(key), str):
+            pair[key] = _without_saved_values(pair[key])
 
 
 def _is_sensitive_pair(name: Any, value: Any, normalized_names: frozenset[str]) -> bool:
@@ -954,10 +1100,29 @@ def _redact_query_string(query_string: Any) -> None:
             query_param["value"] = REDACTED_SECRET_PLACEHOLDER
         elif _is_bare_credential_name(query_param.get("name"), query_param.get("value")):
             query_param["name"] = REDACTED_SECRET_PLACEHOLDER
+        _scrub_saved_values_in_pair(query_param)
+
+
+def _is_cut_json(params: list[Any]) -> bool:
+    """Whether a JSON body posted under a form mime type was cut at a `&` or `=` inside it."""
+    start = params[0].get("name") if params and isinstance(params[0], dict) else None
+    return (
+        isinstance(start, str)
+        and start != REDACTED_SECRET_PLACEHOLDER
+        and _looks_like_json(start)
+        and _scrub_json_text(start) is None
+    )
 
 
 def _redact_form_fields(params: Any) -> None:
     if not isinstance(params, list):
+        return
+    state = _HAR_REDACTION_STATE.get()
+    if state is not None and state.saved_value_scrub is not None and _is_cut_json(params):
+        # The cut can go through a saved value, and no field holds all of it then.
+        for field in params:
+            if isinstance(field, dict):
+                field.update({key: REDACTED_SECRET_PLACEHOLDER for key in ("name", "value") if field.get(key)})
         return
     for field in params:
         if not isinstance(field, dict):
@@ -970,6 +1135,7 @@ def _redact_form_fields(params: Any) -> None:
                 field[key] = _scrub_json_text(field[key]) or REDACTED_SECRET_PLACEHOLDER
         if _is_bare_credential_name(field.get("name"), field.get("value")):
             field["name"] = REDACTED_SECRET_PLACEHOLDER
+        _scrub_saved_values_in_pair(field)
 
 
 def _redact_named_urlencoded_values(text: str, normalized_names: frozenset[str], fallback: _NamedValueScrub) -> str:
@@ -978,18 +1144,14 @@ def _redact_named_urlencoded_values(text: str, normalized_names: frozenset[str],
     except Exception:
         return _pattern_scrub_urlencoded(text, fallback)
 
-    changed = False
     redacted_pairs: list[tuple[str, str]] = []
     for name, value in pairs:
         if _is_sensitive_pair(name, value, normalized_names):
-            redacted_pairs.append((name, REDACTED_SECRET_PLACEHOLDER))
-            changed = True
+            value = REDACTED_SECRET_PLACEHOLDER
         elif _is_bare_credential_name(name, value):
-            redacted_pairs.append((REDACTED_SECRET_PLACEHOLDER, ""))
-            changed = True
-        else:
-            redacted_pairs.append((name, value))
-    if not changed:
+            name = REDACTED_SECRET_PLACEHOLDER
+        redacted_pairs.append((_without_saved_values(name), _without_saved_values(value)))
+    if redacted_pairs == pairs:
         return text
     try:
         return urllib.parse.urlencode(redacted_pairs, safe="[]")
@@ -1000,9 +1162,9 @@ def _redact_named_urlencoded_values(text: str, normalized_names: frozenset[str],
 def _scrub_path_piece(piece: str) -> str:
     """A credential stem keeps its extension (`<hex>.js` stays a `.js`); otherwise the whole raw piece is replaced."""
     extension = _TRAILING_EXTENSION_RE.search(piece)
-    if extension and has_credential_shape(piece[: extension.start()]):
+    if extension and _is_credential(piece[: extension.start()]):
         return _path_placeholder(piece[: extension.start()]) + extension.group()
-    if has_credential_shape(piece):
+    if _is_credential(piece):
         return _path_placeholder(piece)
     return piece
 
@@ -1020,6 +1182,9 @@ def _path_placeholder(token: str) -> str:
 def _scrub_url_path(path: str) -> str:
     segments: list[str] = []
     for segment in path.split("/"):
+        if ";" in segment and _without_saved_values(segment) != segment:
+            segments.append(_path_placeholder(segment))
+            continue
         head, *matrix_params = segment.split(";")
         pieces = [_scrub_path_piece(head)]
         for param in matrix_params:
@@ -1027,7 +1192,7 @@ def _scrub_url_path(path: str) -> str:
             if not separator:
                 pieces.append(_scrub_path_piece(param))
             elif not _PATH_PLACEHOLDER_RE.fullmatch(value) and (
-                _is_sensitive_pair(name, value, _NORMALIZED_QUERY_PARAM_NAMES)
+                _is_sensitive_pair(name, value, _NORMALIZED_QUERY_PARAM_NAMES) or _is_credential(value)
             ):
                 pieces.append(f"{name}={_path_placeholder(value)}")
             else:
@@ -1139,7 +1304,8 @@ def _scrubbed_body_text(mime_type: Any, text: str) -> str | None:
             scrubbed = _redact_named_urlencoded_values(core, _NORMALIZED_FORM_FIELD_NAMES, _NAMED_FORM_VALUE_SCRUB)
             return scrubbed + text[len(core) :]
     if "json" in mime or _looks_like_json(text):
-        return _scrub_json_text(text)
+        scrubbed_json = _scrub_json_text(text)
+        return None if scrubbed_json is None else _without_saved_values(scrubbed_json)
     return None
 
 
@@ -1543,7 +1709,7 @@ def _redact_base64_text(
     except UnicodeDecodeError:
         return
     redacted_text = redact_secrets_from_bytes(
-        decoded_text.encode(),
+        _without_saved_values(decoded_text).encode(),
         secret_values,
         multi_field_totp=multi_field_totp,
         digits_match_anywhere=True,

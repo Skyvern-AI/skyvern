@@ -1,6 +1,7 @@
-"""The assist loop on an OpenAI-compatible chat completions API (OpenRouter's, or Skyvern's hosted one for models other
+"""The assist loop on an OpenAI-compatible API (a provider of CHAT_PROVIDERS, or Skyvern's hosted one for models other
 than Claude), so any vision model with tool calling can drive the screen. The computer is one function tool whose
-`action` names a member of the assist computer toolset."""
+`action` names a member of the assist computer toolset. The conversation is kept as chat completions messages, and
+converted for providers that need the Responses API."""
 
 from __future__ import annotations
 
@@ -12,12 +13,11 @@ import httpx
 from anthropic.tools import ToolError
 from anthropic.tools.computer import BetaToolsetCallContext
 
+from skyvern.assist.providers import ChatProvider
 from skyvern.assist.skyvern_account import START_RUN_TOOL, openai_functions
 from skyvern.assist.ui_tree import DROPPED_TREE, UI_ACTION_TOOLS, is_tree_text
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "anthropic/claude-sonnet-4.5"
-MAX_TOKENS = 4096
 REQUEST_SECONDS = 180
 # Older screenshots are dropped from the conversation: each costs tokens and latency on every later request.
 KEPT_SCREENSHOTS = 3
@@ -133,11 +133,10 @@ def tool_text(parts: list[dict[str, Any]]) -> str:
 
 async def run_openrouter_loop(
     *,
-    api_key: str,
     model: str,
-    url: str = OPENROUTER_URL,
-    auth: dict[str, str] | None = None,
-    label: str = "OpenRouter",
+    url: str,
+    auth: dict[str, str],
+    chat: ChatProvider,
     system: str,
     request: str,
     first: Any,
@@ -160,31 +159,38 @@ async def run_openrouter_loop(
         {"role": "system", "content": system},
         {"role": "user", "content": [{"type": "text", "text": request}, *to_openai_content(first)]},
     ]
+    label = chat.label
     owned = http is None
     client = http or httpx.AsyncClient(timeout=REQUEST_SECONDS)
-    headers = {**(auth or {"Authorization": f"Bearer {api_key}"}), "X-Title": "Skyvern assist"}
+    headers = {**auth, **({"X-Title": "Skyvern assist"} if label == "OpenRouter" else {})}
     tools = {tool.name: tool for tool in extra_tools or []}
     functions = [COMPUTER_FUNCTION, CONFIRM_FUNCTION, *openai_functions(list(tools.values()))]
+    include = ["reasoning.encrypted_content"]
     try:
         for _ in range(max_steps):
             timing.start_turn()
-            body = {
-                "model": model,
-                "max_tokens": MAX_TOKENS,
-                "messages": messages,
-                "tools": functions,
-            }
+            body: dict[str, Any] = (
+                responses_body(model, chat.max_tokens, messages, functions, include)
+                if chat.responses_api
+                else {"model": model, "max_tokens": chat.max_tokens, "messages": messages, "tools": functions}
+            )
             try:
                 response = await client.post(url, json=body, headers=headers, timeout=REQUEST_SECONDS)
             except httpx.HTTPError as error:
                 return "error", f"The {label} request failed: {error}"
+            if response.status_code == 400 and include and "encrypted content" in response.text.lower():
+                # OpenAI's models without reasoning refuse the include.
+                include = []
+                continue
             if response.status_code != 200:
                 return "error", f"{label} answered {response.status_code}: {response.text[:500]}"
             data = response.json()
             timing.model_done(Usage(data.get("usage")))
             if data.get("error"):
                 return "error", f"{label} returned an error: {json.dumps(data['error'])[:500]}"
-            reply = data["choices"][0]["message"]
+            if chat.responses_api and data.get("status") == "incomplete":
+                return "error", f"{label} stopped early: {(data.get('incomplete_details') or {}).get('reason')}."
+            reply = responses_reply(data) if chat.responses_api else data["choices"][0]["message"]
             said = reply.get("content") or ""
             if isinstance(said, list):
                 said = tool_text(said)
@@ -196,7 +202,14 @@ async def run_openrouter_loop(
                     function = call.get("function") or {}
                     out(f"   would call {function.get('name')} {function.get('arguments')}")
                 return "done", f"{len(calls)} tool calls, nothing sent."
-            messages.append({"role": "assistant", "content": said or None, **({"tool_calls": calls} if calls else {})})
+            message = {"role": "assistant", "content": said or None, **({"tool_calls": calls} if calls else {})}
+            if chat.responses_api:
+                message["output"] = reply["output"]
+            if chat.replay_reasoning and reply.get("reasoning_content"):
+                message["reasoning_content"] = reply["reasoning_content"]
+            messages.append(message)
+            if not calls and not chat.responses_api and data["choices"][0].get("finish_reason") == "length":
+                return "error", f"{label} stopped early: the reply was too long."
             if not calls:
                 return "done", said.strip() or "Done."
             screen: list[dict[str, Any]] = []
@@ -242,17 +255,71 @@ async def run_openrouter_loop(
             await client.aclose()
 
 
+def responses_body(
+    model: str,
+    max_tokens: int,
+    messages: list[dict[str, Any]],
+    functions: list[dict[str, Any]],
+    include: list[str],
+) -> dict[str, Any]:
+    """The conversation as a stateless Responses API request."""
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        role, content = message["role"], message.get("content")
+        if role == "tool":
+            items.append({"type": "function_call_output", "call_id": message["tool_call_id"], "output": content})
+            continue
+        if role == "assistant":
+            items += message["output"]
+            continue
+        if isinstance(content, list):
+            content = [
+                {"type": "input_image", "image_url": part["image_url"]["url"]}
+                if part["type"] == "image_url"
+                else {"type": "input_text", "text": part["text"]}
+                for part in content
+            ]
+        items.append({"role": role, "content": content})
+    return {
+        "model": model,
+        "max_output_tokens": max_tokens,
+        "input": items,
+        # Strict schemas refuse optional arguments, which most of these tools have.
+        "tools": [{"type": "function", "strict": False, **function["function"]} for function in functions],
+        "store": False,
+        "include": include,
+    }
+
+
+def responses_reply(data: dict[str, Any]) -> dict[str, Any]:
+    """A Responses API answer as a chat completions message, with the output items the next request sends back."""
+    text: list[str] = []
+    calls: list[dict[str, Any]] = []
+    output: list[dict[str, Any]] = []
+    for item in data.get("output") or []:
+        # Nothing is stored, so reasoning can only go back encrypted. A call's id would tie it to reasoning left out.
+        if item.get("type") != "reasoning" or item.get("encrypted_content"):
+            unsent = "id" if item.get("type") == "function_call" else ""
+            output.append({key: value for key, value in item.items() if value is not None and key != unsent})
+        if item.get("type") == "message":
+            text += [part.get("text") or part.get("refusal") or "" for part in item.get("content") or []]
+        elif item.get("type") == "function_call":
+            function = {"name": item["name"], "arguments": item["arguments"]}
+            calls.append({"id": item["call_id"], "type": "function", "function": function})
+    return {"content": "\n".join(text), "tool_calls": calls, "output": output}
+
+
 class Usage:
-    """OpenRouter's usage counts under the Anthropic names Timing reads."""
+    """OpenAI-style usage counts (chat completions or Responses) under the Anthropic names Timing reads."""
 
     def __init__(self, usage: Any) -> None:
         usage = usage if isinstance(usage, dict) else {}
-        details = usage.get("prompt_tokens_details") or {}
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
         cached = details.get("cached_tokens") if isinstance(details, dict) else None
-        prompt = usage.get("prompt_tokens")
+        prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
         self.cache_read_input_tokens = cached if isinstance(cached, int) else None
         self.input_tokens = prompt - (cached or 0) if isinstance(prompt, int) else None
-        self.output_tokens = usage.get("completion_tokens")
+        self.output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
 
 
 async def run_call(

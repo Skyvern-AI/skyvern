@@ -67,6 +67,7 @@ def _fake_app(
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             secret_redaction_enabled_for_run=Mock(return_value=redaction_enabled),
             get_secret_values_for_run=Mock(return_value={SECRET}),
+            saved_credential_values_for_run=Mock(return_value=set()),
             runtime_secret_values_for_artifacts=Mock(return_value=set(runtime_secret_values or set())),
         ),
         AGENT_FUNCTION=SimpleNamespace(on_run_har_captured=AsyncMock(side_effect=_capture_har)),
@@ -284,6 +285,7 @@ def test_task_artifact_gate_floors_runtime_secret_for_har_and_console(
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             artifact_redaction_enabled=Mock(return_value=False),
             get_secret_values_for_run=_ungated_secret_lookup_only,
+            saved_credential_values_for_run=Mock(return_value=set()),
             runtime_secret_values_for_artifacts=Mock(return_value={_SHORT_RUNTIME_CODE}),
         )
     )

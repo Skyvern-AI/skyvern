@@ -123,6 +123,7 @@ from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
     collect_redactable_secret_values,
+    collect_secret_values_at_any_length,
     is_redactable_secret_value,
 )
 from skyvern.utils.strings import canonical_uuid_or_original, generate_random_string, normalize_dns_name
@@ -301,6 +302,15 @@ NON_SECRET_CREDENTIAL_FIELDS = frozenset({"card_brand"})
 # Secrets shorter than this mask only on exact whole-string match: substring-replacing a short
 # value (a CVV, a 2-digit expiry) corrupts unrelated scalars such as timestamp milliseconds.
 SECRET_SUBSTRING_MIN_LENGTH = 5
+
+# `placeholder_<random>_<field>` is a field of a saved credential. The fields left out only describe the login or card,
+# and a short value of one is ordinary text elsewhere in a stored file.
+_SAVED_SECRET_ID_RE = re.compile(
+    rf"{RANDOM_SECRET_ID_PREFIX}[^_]+_"
+    r"(?!(?:username|type|totp_identifier|secret_label|card_exp.*|card_holder_name|billing_.*)(?:_\d+)?\Z).+"
+)
+# A CVV is three digits.
+_MIN_SAVED_CREDENTIAL_VALUE_LENGTH = 3
 
 # Credential fields whose plaintext must never be legible in a stored screenshot or recording, so
 # they are visually masked regardless of the workflow's Mask Secrets opt-in. Expiry, cardholder
@@ -630,6 +640,13 @@ def secret_input_placeholders(context: "WorkflowRunContext") -> frozenset[str]:
     )
 
 
+def _saved_credential_values(secrets: Mapping[str, Any], codes: Iterable[str]) -> set[str]:
+    saved = {secret_id: value for secret_id, value in secrets.items() if _SAVED_SECRET_ID_RE.fullmatch(secret_id)}
+    values = collect_secret_values_at_any_length(saved, codes)
+    # A login page drops the space or line break that was pasted with a value.
+    return {text for value in values if len(text := value.strip()) >= _MIN_SAVED_CREDENTIAL_VALUE_LENGTH}
+
+
 class WorkflowRunContext:
     attempt_number: int = 1
     # The run's own outcome, set before the any-outcome block runs; the summary reports it over block statuses.
@@ -924,6 +941,8 @@ class WorkflowRunContext:
         self.bitwarden_login_sites: dict[str, list[LoginSite]] = {}
         self.materialized_file_paths: dict[str, tuple[str, str]] = {}
         self.runtime_otp_values: set[str] = set()
+        # The live `secrets` and `runtime_otp_values` of every run started from this one; they outlive its context.
+        self.started_run_secrets: list[tuple[dict[str, Any], set[str]]] = []
         self._failure_evidence_capture: _FailureEvidenceCapture | None = None
 
     @property
@@ -3365,6 +3384,7 @@ class RetiredRedactionInputs:
     secrets: dict[str, Any]
     runtime_otp_values: frozenset[str]
     redacted_values: frozenset[str]
+    started_run_secrets: tuple[tuple[dict[str, Any], set[str]], ...]
 
 
 # Work the run started can still write artifacts after its context is removed (a background model call is
@@ -3512,6 +3532,11 @@ class WorkflowContextManager:
             powerbi_hop_refusals=powerbi_hop_refusals,
         )
         self.workflow_run_contexts[workflow_run_id] = workflow_run_context
+        # A started run can use its parent's browser, and that browser's network log is stored with the parent.
+        ancestor_id = parent_workflow_run_id
+        while ancestor_id and (ancestor := self.workflow_run_contexts.get(ancestor_id)) is not None:
+            ancestor.started_run_secrets.append((workflow_run_context.secrets, workflow_run_context.runtime_otp_values))
+            ancestor_id = ancestor.parent_workflow_run_id
         return workflow_run_context
 
     def get_workflow_run_context(self, workflow_run_id: str) -> WorkflowRunContext:
@@ -3544,6 +3569,7 @@ class WorkflowContextManager:
             secrets=dict(context.secrets),
             runtime_otp_values=frozenset(context.runtime_otp_values),
             redacted_values=context.redacted_values,
+            started_run_secrets=tuple(context.started_run_secrets),
         )
         store = self._retired_redaction
         with store.lock:
@@ -3626,6 +3652,16 @@ class WorkflowContextManager:
             secret_values -= runtime_otp_values
             secret_values -= set(totp_values)
         return secret_values | task_secret_values
+
+    def saved_credential_values_for_run(self, workflow_run_id: str | None) -> set[str]:
+        """The secret values of the saved credentials that the run and the runs it started loaded, and the one-time
+        codes, whatever their length and Mask Secrets. Only for a scrub that checks single fields: in running text a
+        short value would rewrite unrelated words and numbers."""
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        if context is None:
+            return set()
+        loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets]
+        return set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
 
     def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
         """Values of the run's inputs marked redacted, for the stored-text, log and on-screen covers only."""

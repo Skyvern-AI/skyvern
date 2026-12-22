@@ -4830,7 +4830,7 @@ describe("A49 metadata authorship through editor actions", () => {
       const selector = screen
         .getAllByRole("combobox")
         .find((element) => element.textContent?.includes("Proposal model"))!;
-      fireEvent.keyDown(selector, { key: " " });
+      fireEvent.click(selector);
       fireEvent.click(
         await screen.findByRole("option", { name: "User model" }),
       );

@@ -211,6 +211,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             runtime_otp_values=set(runtime_otp_values or set()),
             attempt_number=attempt_number,
             redacted_values=redacted_values,
+            started_run_secrets=[],
         )
         return manager
 

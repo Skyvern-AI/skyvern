@@ -1487,6 +1487,12 @@ async def test_create_artifact_leaves_data_unchanged_for_binary_types_and_disabl
     assert artifact_redaction_setup.stored[0][1] == data
 
 
+# A saved password, a card's security code, and a one-time code made from a saved seed.
+_SAVED_CREDENTIAL_VALUES = ("Qz7!kV", "739", "618204")
+# Each alone, the password and the code in one field, and the code in percent-encoded JSON.
+_SAVED_VALUE_FIELDS = (*_SAVED_CREDENTIAL_VALUES, "Qz7!kV618204", "%7B%22step%22%3A618204%7D")
+
+
 def _har_with_session_material(base64_body: bool) -> bytes:
     body = '{"echo": "secret-value", "code": "482913", "n": 94829130, "msg": "code:\\n482913"}'
     content = (
@@ -1513,6 +1519,8 @@ def _har_with_session_material(base64_body: bool) -> bytes:
                                 "params": [
                                     {"name": "username", "value": "someone"},
                                     {"name": "password", "value": "form-password-1"},
+                                    {"name": "user", "value": "bob_k"},
+                                    *({"name": "field", "value": value} for value in _SAVED_VALUE_FIELDS),
                                 ],
                             },
                         },
@@ -1520,11 +1528,13 @@ def _har_with_session_material(base64_body: bool) -> bytes:
                             "headers": [
                                 {"name": "Set-Cookie", "value": "sid=cookie-value-2; Path=/"},
                                 {"name": "Content-Type", "value": "application/json"},
+                                {"name": "Access-Control-Max-Age", "value": "739"},
                             ],
                             "cookies": [{"name": "sid", "value": "cookie-value-2"}],
                             "bodySize": 4829135,
                             "content": content,
                         },
+                        "timings": {"wait": 739, "receive": 0.618204},
                     }
                 ]
             }
@@ -1839,7 +1849,15 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     base64_body: bool,
 ) -> None:
     context_manager = workflow_context_manager_factory(
-        workflow_run_id="wr_redact", mask_secrets=mask_secrets, secrets={"password": "secret-value"}
+        workflow_run_id="wr_redact",
+        mask_secrets=mask_secrets,
+        secrets={
+            "password": "secret-value",
+            "placeholder_ab12_username": "bob_k",
+            "placeholder_ab12_password": _SAVED_CREDENTIAL_VALUES[0],
+            "placeholder_ab12_card_cvv": _SAVED_CREDENTIAL_VALUES[1],
+        },
+        runtime_otp_values={_SAVED_CREDENTIAL_VALUES[2]},
     )
     if lookup_fails:
 
@@ -1894,6 +1912,13 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     # A run whose secret lookup succeeded also scrubs its credential values from bodies; an opted-out run
     # does so under the all-runs switch, which is on by default.
     assert (b"secret-value" in stored) is lookup_fails
+    # A saved credential value goes whatever its length; a short user name goes only when the run opted in, and a size
+    # or a time with the same digits stays.
+    fields = [param["value"] for param in entry["request"]["postData"]["params"] if param["name"] == "field"]
+    assert fields == [value if lookup_fails else "[REDACTED_SECRET]" for value in _SAVED_VALUE_FIELDS]
+    assert (b"bob_k" in stored) is (lookup_fails or not mask_secrets)
+    assert entry["timings"] == {"wait": 739, "receive": 0.618204}
+    assert {"name": "Access-Control-Max-Age", "value": "739"} in entry["response"]["headers"]
     # The one-time code comes from the task, so only the opted-in lookup's failure loses it.
     assert (b"482913" in stored) is (mask_secrets and lookup_fails)
 

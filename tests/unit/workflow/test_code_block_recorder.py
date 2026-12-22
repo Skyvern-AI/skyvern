@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
@@ -37,6 +39,7 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.code_block_steps import _METHOD_ACTION_TYPES
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
+from skyvern.forge.sdk.workflow.models import code_block_recorder
 from skyvern.forge.sdk.workflow.models.block import CodeBlock, Credential
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     _HIGH_LEVEL_ACTION_MAP,
@@ -54,10 +57,13 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     RecordingKeyboard,
     RecordingLocator,
     RecordingPage,
+    VisibilityWaitObservation,
     _Recorder,
     json_safe_recorder_output,
     navigation_observation_from_exception,
+    observe_visibility_wait,
     user_code_line_from_exception,
+    visibility_wait_superseded,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import (
     _VALUE_RELEASE_NAMES,
@@ -470,21 +476,24 @@ async def test_keyboard_press_records_keypress_action() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_by_role_click_is_recorded() -> None:
+@pytest.mark.parametrize(
+    ("build", "description"),
+    [
+        (lambda page: page.get_by_role("button", name="Go"), "locator.click get_by_role(button)"),
+        (lambda page: page.locator("#form").get_by_text("Submit"), "locator.click get_by_text(Submit)"),
+        (lambda page: page.get_by_role("button", name="Go").filter(has_text="Submit"), "locator.click filter"),
+    ],
+    ids=["page_factory", "locator_factory", "filter"],
+)
+async def test_a_click_through_a_locator_factory_is_recorded(
+    build: Callable[[RecordingPage], RecordingLocator], description: str
+) -> None:
+    """A click made through a locator factory is missing from the run's recorded actions."""
     page = RecordingPage(FakePage())
-    await page.get_by_role("button", name="Go").click()
+    await build(page).click()
     recorded = page.recorded_actions()
     assert [a.action_type for a in recorded] == [ActionType.CLICK]
-    assert recorded[0].description == "locator.click get_by_role(button)"
-
-
-@pytest.mark.asyncio
-async def test_locator_get_by_chain_is_recorded() -> None:
-    page = RecordingPage(FakePage())
-    await page.locator("#form").get_by_text("Submit").click()
-    recorded = page.recorded_actions()
-    assert [a.action_type for a in recorded] == [ActionType.CLICK]
-    assert recorded[0].description == "locator.click get_by_text(Submit)"
+    assert recorded[0].description == description
 
 
 @pytest.mark.asyncio
@@ -883,14 +892,6 @@ async def test_ember_recording_rejects_malformed_playwright_input_before_strateg
     strategy_aware_input.assert_not_awaited()
     enforce_credential_release.assert_not_awaited()
     assert raw_page.inner.calls == []
-
-
-@pytest.mark.asyncio
-async def test_filter_locator_chain_click_is_recorded() -> None:
-    page = RecordingPage(FakePage())
-    await page.get_by_role("button", name="Go").filter(has_text="Submit").click()
-    recorded = page.recorded_actions()
-    assert [a.action_type for a in recorded] == [ActionType.CLICK]
 
 
 @pytest.mark.asyncio
@@ -4451,6 +4452,222 @@ async def test_locator_probe_reraises_cancellation() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await _probe_code_block()._probe_failed_locator_count(_CancelLocator())
+
+
+class _WaitedRows:
+    """Rows the wait never saw visible; ``read`` runs before every driver read. Like the driver, it reads a pick after
+    an unclosed quote as text. Its module is not Playwright's, so the recorder leaves the rows it lists as they are."""
+
+    def __init__(
+        self,
+        rows: list[bool],
+        read: Callable[[], Awaitable[None]] | None = None,
+        selector: str = "#rows",
+        page: _WaitedRows | None = None,
+    ) -> None:
+        self.page = page or self
+        self._rows = rows
+        self._read = read
+        self._impl_obj = SimpleNamespace(_selector=selector)
+
+    async def wait_for(self, **kwargs: Any) -> None:
+        raise PlaywrightTimeoutError("Locator.wait_for: Timeout 5000ms exceeded.")
+
+    def locator(self, selector: str) -> _WaitedRows:
+        matches, _, pick = selector.rpartition(" >> nth=")
+        rows = self._rows
+        if matches:
+            rows = rows[int(pick) :][:1] if pick.lstrip("-").isdigit() and "'" not in matches else []
+        return _WaitedRows(rows, self._read, selector, self)
+
+    async def all(self) -> list[_WaitedRows]:
+        return [_WaitedRows([row]) for row in self._rows]
+
+    async def count(self) -> int:
+        if self._read is not None:
+            await self._read()
+        return len(self._rows)
+
+    def nth(self, index: int) -> SimpleNamespace:
+        async def is_visible() -> bool:
+            if self._read is not None:
+                await self._read()
+            return any(self._rows[index:][:1])
+
+        return SimpleNamespace(is_visible=is_visible)
+
+
+async def _hanging_read() -> None:
+    await asyncio.sleep(30)
+
+
+def _one_read_fails_and_the_rest_hang() -> Callable[[], Awaitable[None]]:
+    reads = iter([True])
+
+    async def read() -> None:
+        if next(reads, False):
+            raise PlaywrightError("Execution context was destroyed")
+        await asyncio.sleep(30)
+
+    return read
+
+
+def _rows_that_keep_growing() -> _WaitedRows:
+    rows = [False, True]
+
+    async def grow() -> None:
+        rows.append(True)
+
+    return _WaitedRows(rows, grow)
+
+
+async def _wait_for_rows(page: RecordingPage) -> None:
+    await page.locator("#rows").wait_for(timeout=5000)
+
+
+async def _wait_for_each_listed_row(page: RecordingPage) -> None:
+    for row in await page.locator("#rows").all():
+        await row.wait_for(timeout=5000)
+
+
+async def _wait_during_another_call(page: RecordingPage) -> None:
+    waited, _ = await asyncio.gather(_wait_for_rows(page), page.locator("#rows").count(), return_exceptions=True)
+    assert isinstance(waited, PlaywrightTimeoutError)
+    raise waited
+
+
+def _wait_then(use: Callable[[RecordingPage], object]) -> Callable[[RecordingPage], Awaitable[None]]:
+    async def wait(page: RecordingPage) -> None:
+        try:
+            await _wait_for_rows(page)
+        except PlaywrightTimeoutError:
+            use(page)
+            raise
+
+    return wait
+
+
+_UNAVAILABLE_WAIT = VisibilityWaitObservation(status="unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "wait", "expected"),
+    [
+        pytest.param(_WaitedRows([True], _hanging_read), _wait_for_rows, _UNAVAILABLE_WAIT, id="reads_hang"),
+        pytest.param(
+            _WaitedRows([True], _one_read_fails_and_the_rest_hang()),
+            _wait_for_rows,
+            _UNAVAILABLE_WAIT,
+            id="one_read_fails",
+        ),
+        pytest.param(_rows_that_keep_growing(), _wait_for_rows, _UNAVAILABLE_WAIT, id="matches_change_between_samples"),
+        pytest.param(
+            _WaitedRows([False, True]),
+            _wait_for_rows,
+            VisibilityWaitObservation("observed", 2, None, 2, 1),
+            id="no_single_match_to_select",
+        ),
+        pytest.param(
+            _WaitedRows([True, False]),
+            lambda page: page.locator("#rows >> nth=1").wait_for(timeout=5000),
+            VisibilityWaitObservation("observed", 2, False, 2, 1),
+            id="index_sent_in_the_selector",
+        ),
+        pytest.param(
+            _WaitedRows([True, False]),
+            lambda page: page.locator("#rows >> nth=-1").wait_for(timeout=5000),
+            VisibilityWaitObservation("observed", 2, False, 2, 1),
+            id="last_sent_in_the_selector",
+        ),
+        pytest.param(
+            _WaitedRows([True]),
+            lambda page: page.locator("#rows >> nth=3").wait_for(timeout=5000),
+            VisibilityWaitObservation("observed", 1, None, 1, 1),
+            id="index_past_the_matches",
+        ),
+        pytest.param(
+            _WaitedRows([True, False]),
+            lambda page: page.locator("#rows >> nth=1.0").wait_for(timeout=5000),
+            _UNAVAILABLE_WAIT,
+            id="index_in_another_form",
+        ),
+        pytest.param(
+            _WaitedRows([True, False]),
+            lambda page: page.locator('#rows >> nth=1 >> internal:describe="a >> b"').wait_for(timeout=5000),
+            _UNAVAILABLE_WAIT,
+            id="index_before_a_label",
+        ),
+        pytest.param(
+            _WaitedRows([True, False]),
+            lambda page: page.locator("text='rows >> nth=1").wait_for(timeout=5000),
+            _UNAVAILABLE_WAIT,
+            id="index_the_driver_reads_as_text",
+        ),
+        pytest.param(
+            _WaitedRows([True, False]),
+            lambda page: page.locator("#rows" + " " * 60_000 + "p").wait_for(timeout=5000),
+            VisibilityWaitObservation("observed", 2, None, 2, 1),
+            id="long_run_of_spaces_in_the_selector",
+        ),
+        pytest.param(_WaitedRows([False]), _wait_for_each_listed_row, None, id="listed_rows_are_not_recorded"),
+        pytest.param(
+            _WaitedRows([True], partial(asyncio.sleep, 0.01)),
+            _wait_during_another_call,
+            _UNAVAILABLE_WAIT,
+            id="another_call_ends_after_the_wait",
+        ),
+        pytest.param(
+            _WaitedRows([True]), _wait_then(lambda page: page.mouse), _UNAVAILABLE_WAIT, id="mouse_taken_after_the_wait"
+        ),
+        pytest.param(
+            _WaitedRows([True]),
+            _wait_then(lambda page: page.frames[1].locator("#rows")),
+            _UNAVAILABLE_WAIT,
+            id="child_frame_locator_taken_after_the_wait",
+        ),
+        pytest.param(
+            _WaitedRows([True]),
+            _wait_then(lambda page: page.locator("#rows").page),
+            _UNAVAILABLE_WAIT,
+            id="raw_page_taken_after_the_wait",
+        ),
+        pytest.param(
+            _WaitedRows([False]),
+            _wait_then(lambda page: page.url),
+            VisibilityWaitObservation("observed", 1, False, 1, 0),
+            id="url_read_after_the_wait",
+        ),
+    ],
+)
+async def test_a_timed_out_visibility_wait_never_reports_values_it_could_not_settle(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: _WaitedRows,
+    wait: Callable[[RecordingPage], Awaitable[None]],
+    expected: VisibilityWaitObservation | None,
+) -> None:
+    """A browser that stops answering holds a failed block past the budget, or a guess is stored as a fact."""
+    budget_seconds = 0.2
+    monkeypatch.setattr(code_block_recorder, "VISIBILITY_WAIT_OBSERVATION_SECONDS", budget_seconds)
+    page = DocumentEventPage()
+    page.locator = rows.locator  # type: ignore[assignment,method-assign]
+    page.mouse = SimpleNamespace()
+    page.frames = [page.main_frame, SimpleNamespace(locator=rows.locator)]
+    recording = RecordingPage(page)
+    started = time.monotonic()
+    with pytest.raises(PlaywrightTimeoutError) as failure:
+        await wait(recording)
+    assert time.monotonic() - started < 2
+    running = asyncio.all_tasks()
+
+    async with asyncio.timeout(budget_seconds * 5):
+        observation = await observe_visibility_wait(failure.value, superseded=visibility_wait_superseded(failure.value))
+    # Lets the cancelled reads finish unwinding.
+    await asyncio.sleep(0.05)
+
+    assert observation == expected
+    assert asyncio.all_tasks() == running
+    assert await observe_visibility_wait(PlaywrightTimeoutError("Timeout"), superseded=False) is None
 
 
 @pytest.mark.asyncio

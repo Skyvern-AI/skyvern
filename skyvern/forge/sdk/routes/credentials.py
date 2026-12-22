@@ -893,9 +893,13 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
+            filed = {normalize_identifier(code.totp_identifier) for code in page}
+            # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
+            searched = {normalize_identifier(totp_identifier)} if totp_identifier and "@" in totp_identifier else set()
             credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-                {normalize_identifier(code.totp_identifier) for code in page}, curr_org.organization_id
+                filed | searched, curr_org.organization_id
             )
+            searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
             credential_ids = set().union(*credential_ids_by_identifier.values())
             allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
                 principal, "credential.use", credential_ids
@@ -904,10 +908,13 @@ async def get_totp_codes(
                 code
                 for code in page
                 if (
-                    (linked_ids := credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier))) is None
-                    and (code.workflow_id or code.workflow_run_id or code.task_id)
+                    linked_ids <= allowed_credential_ids
+                    if (
+                        linked_ids := searched_ids
+                        | credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier), set())
+                    )
+                    else code.workflow_id or code.workflow_run_id or code.task_id
                 )
-                or (linked_ids is not None and linked_ids <= allowed_credential_ids)
             ]
 
         codes.extend(page)

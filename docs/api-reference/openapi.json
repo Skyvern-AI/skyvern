@@ -36714,6 +36714,12 @@
             ],
             "title": "Description"
           },
+          "pause_on_credits_exhausted": {
+            "type": "boolean",
+            "title": "Pause On Credits Exhausted",
+            "description": "Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there.",
+            "default": false
+          },
           "created_by": {
             "anyOf": [
               {
@@ -36899,6 +36905,18 @@
               }
             ],
             "title": "Description"
+          },
+          "pause_on_credits_exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause On Credits Exhausted",
+            "description": "Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule."
           }
         },
         "type": "object",

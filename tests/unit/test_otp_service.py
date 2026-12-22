@@ -832,36 +832,50 @@ class TestParseOtpLogin:
         from skyvern.services import otp_service
 
         raw = "135790"
-        resp = {
-            "reasoning": f"the code is {raw}",
-            "otp_type": "totp",
-            "otp_value_found": True,
-            "otp_value": raw,
-        }
+        answers = iter(
+            [
+                {"otp_value_found": False, "reasoning": f"The code is {raw}, but I can’t disclose sign-in codes."},
+                {"otp_value_found": True, "otp_number": 1, "reasoning": f"the link, not {raw}"},
+                {"otp_value_found": True, "otp_number": 4, "reasoning": f"the code is {raw}"},
+            ]
+        )
 
-        async def fake_handler(*_args: object, **_kwargs: object) -> dict[str, object]:
-            return resp
+        async def fake_handler(*, prompt: str, **_kwargs: object) -> dict[str, object]:
+            assert "<<1>>https://example.test/help or enter <<2>>" in prompt
+            assert f"<<2>>1234Code{raw}This (digits only: <<3>>1234, <<4>>{raw}) code" in prompt
+            return {"otp_type": "totp", **next(answers)}
 
-        monkeypatch.setattr(otp_service.prompt_engine, "load_prompt", lambda *a, **k: "prompt")
         monkeypatch.setattr(otp_service.app, "SECONDARY_LLM_API_HANDLER", fake_handler, raising=False)
 
         with structlog.testing.capture_logs() as logs:
-            result = await parse_otp_login(content="raw email body 135790", organization_id="o_test")
+            results = [
+                await parse_otp_login(
+                    content=f"See https://example.test/help or enter 1234Code{raw}This code expires. Reference: {raw}77",
+                    organization_id="o_test",
+                    enforced_otp_type=OTPType.TOTP,
+                    reading=reading,
+                )
+                for reading in (1, 2, 3)
+            ]
 
-        assert result == OTPValue(value=raw, type="totp")
+        assert results == [None, None, OTPValue(value=raw, type="totp")]
 
         for record in logs:
             assert raw not in repr(record)
             for value in record.values():
                 assert raw not in str(value)
 
-        parser = next((r for r in logs if r.get("event") == "OTP Login Parser Response"), None)
-        assert parser is not None
+        readings = [r for r in logs if r.get("event") == "OTP Login Parser Response"]
+        assert [(r["otp_value_found"], r["miss_reason"]) for r in readings] == [
+            (False, "declined"),
+            (True, "position wrong"),
+            (True, None),
+        ]
+        parser = readings[-1]
         assert "resp" not in parser
         assert "reasoning" not in parser
         assert "otp_value" not in parser
         assert parser["otp_type"] == "totp"
-        assert parser["otp_value_found"] is True
         assert parser["otp_length"] == len(raw)
 
     @pytest.mark.asyncio
@@ -916,9 +930,12 @@ class TestParseOtpLogin:
             raising=False,
         )
 
-        result = await parse_otp_login(content="raw email body with no code inside it", organization_id="o_test")
+        for reading in (1, 2):
+            result = await parse_otp_login(
+                content="raw email body with no code inside it", organization_id="o_test", reading=reading
+            )
+            assert result is None
 
-        assert result is None
         charge.assert_awaited_once_with("o_test")
 
     @pytest.mark.asyncio
@@ -2695,6 +2712,7 @@ async def test_get_otp_value_from_db_scopes_query_to_workflow_run_when_provided(
     """Run-scoped polling prefers exact rows but keeps unscoped email/SMS pushes eligible."""
     unscoped = SimpleNamespace(
         totp_code_id="otp_unscoped",
+        totp_identifier="otp@example.com",
         code="111111",
         otp_type=OTPType.TOTP,
         created_at=datetime(2026, 6, 8, 20, 4, 0),
@@ -2706,6 +2724,7 @@ async def test_get_otp_value_from_db_scopes_query_to_workflow_run_when_provided(
     )
     other_run = SimpleNamespace(
         totp_code_id="otp_other_run",
+        totp_identifier="otp@example.com",
         code="333333",
         otp_type=OTPType.TOTP,
         created_at=datetime(2026, 6, 8, 20, 5, 0),
@@ -2717,6 +2736,7 @@ async def test_get_otp_value_from_db_scopes_query_to_workflow_run_when_provided(
     )
     scoped = SimpleNamespace(
         totp_code_id="otp_scoped",
+        totp_identifier="otp@example.com",
         code="222222",
         otp_type=OTPType.TOTP,
         created_at=datetime(2026, 6, 8, 20, 6, 0),
@@ -2751,6 +2771,7 @@ async def test_get_otp_value_from_db_scopes_query_to_workflow_run_when_provided(
 async def test_get_otp_value_from_db_allows_unscoped_code_for_run_scoped_poll() -> None:
     unscoped = SimpleNamespace(
         totp_code_id="otp_unscoped",
+        totp_identifier="otp@example.com",
         code="111111",
         otp_type=OTPType.TOTP,
         created_at=datetime(2026, 6, 8, 20, 4, 0),
@@ -2762,6 +2783,7 @@ async def test_get_otp_value_from_db_allows_unscoped_code_for_run_scoped_poll() 
     )
     other_run = SimpleNamespace(
         totp_code_id="otp_other_run",
+        totp_identifier="otp@example.com",
         code="333333",
         otp_type=OTPType.TOTP,
         created_at=datetime(2026, 6, 8, 20, 5, 0),
@@ -2791,6 +2813,7 @@ async def test_get_otp_value_from_db_allows_unscoped_code_for_run_scoped_poll() 
 async def test_get_otp_value_from_db_preserves_unscoped_lookup_without_workflow_run() -> None:
     unscoped = SimpleNamespace(
         totp_code_id="otp_unscoped",
+        totp_identifier="otp@example.com",
         code="111111",
         otp_type=OTPType.TOTP,
         created_at=datetime(2026, 6, 8, 20, 4, 0),
@@ -2823,6 +2846,7 @@ def _parsed_otp_row(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         totp_code_id=totp_code_id,
+        totp_identifier="otp@example.test",
         content=content,
         code=code,
         otp_type=otp_type,
@@ -2860,7 +2884,7 @@ async def test_get_otp_value_from_db_reparses_mismatched_parsed_content_for_expe
         )
 
     assert result == expected
-    parse.assert_awaited_once_with(mixed_content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK)
+    parse.assert_awaited_once_with(mixed_content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK, reading=1)
     mock_app.DATABASE.otp.get_raw_otp_codes.assert_awaited_once()
     mock_app.DATABASE.otp.promote_raw_otp_code.assert_not_awaited()
 
@@ -2895,7 +2919,7 @@ async def test_get_otp_value_from_db_reparses_newer_mismatch_before_older_matchi
         )
 
     assert result == expected
-    parse.assert_awaited_once_with(newest_content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK)
+    parse.assert_awaited_once_with(newest_content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK, reading=1)
     mock_app.DATABASE.otp.get_raw_otp_codes.assert_awaited_once()
 
 
@@ -2935,7 +2959,7 @@ async def test_get_otp_value_from_db_uses_actual_recency_across_scoped_and_unsco
         )
 
     assert result == expected
-    parse.assert_awaited_once_with(newer_unscoped_content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK)
+    parse.assert_awaited_once_with(newer_unscoped_content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK, reading=1)
     mock_app.DATABASE.otp.get_raw_otp_codes.assert_awaited_once()
 
 
@@ -2971,8 +2995,8 @@ async def test_get_otp_value_from_db_falls_back_after_newer_content_lacks_expect
         )
 
     assert result == OTPValue(value="https://example.test/old-login", type=OTPType.MAGIC_LINK)
-    parse.assert_awaited_once_with(newest.content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK)
-    assert context.misses == {("otp_totp", OTPType.MAGIC_LINK)}
+    parse.assert_awaited_once_with(newest.content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK, reading=1)
+    assert context.readings == {("otp_totp", OTPType.MAGIC_LINK): 1}
     mock_app.DATABASE.otp.get_raw_otp_codes.assert_awaited_once()
 
 
@@ -3057,7 +3081,7 @@ async def test_get_otp_value_from_db_retries_unchecked_newer_content_after_attem
     assert first_result is None
     assert second_result == expected
     assert parse.await_count == 4
-    assert context.misses == {(f"otp_totp_{index}", OTPType.MAGIC_LINK) for index in range(3)}
+    assert context.readings == {(f"otp_totp_{index}", OTPType.MAGIC_LINK): 1 for index in range(3)}
     assert mock_app.DATABASE.otp.get_raw_otp_codes.await_count == 2
 
 
@@ -3246,7 +3270,7 @@ async def test_code_poll_hands_back_only_a_fresh_unspent_link_bound_to_this_run(
         mock_app.DATABASE.otp.get_raw_otp_codes = AsyncMock(return_value=[])
         result = await _get_otp_value_from_db(
             "o_test",
-            "application_synthetic0001",
+            "otp@example.test",
             task_id="tsk_test",
             workflow_run_id="wr_test",
             expected_otp_type=OTPType.TOTP,
@@ -3265,6 +3289,7 @@ def _raw_otp_row(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         totp_code_id=totp_code_id,
+        totp_identifier="otp@example.test",
         content="open the sign-in link",
         created_at=created_at,
         workflow_run_id=None,
@@ -3304,30 +3329,42 @@ async def test_get_otp_value_from_db_counts_rows_the_filters_drop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_seen_rows_include_rows_the_reparse_budget_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_wait_reads_each_stored_message_three_times_and_unread_ones_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches a wait that never reads a misread message again, or that takes an old code while a newer one waits."""
+    limit = otp_service._RAW_OTP_REPARSE_LIMIT
     rows = [
         _raw_otp_row(totp_code_id=f"otp_{index}", created_at=datetime(2026, 7, 30, 12, index, 0))
-        for index in range(otp_service._RAW_OTP_REPARSE_LIMIT + 2)
+        for index in range(limit + 2)
     ]
+    for row in rows:
+        row.content = row.totp_code_id
+    newest_first = [row.totp_code_id for row in reversed(rows)]
     context = otp_service.RawOTPVerificationContext()
+    read: list[str] = []
 
-    async def fake_parse_otp_login(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def fake_parse_otp_login(content: str, *_args: object, **_kwargs: object) -> None:
+        read.append(content)
 
     monkeypatch.setattr(otp_service, "parse_otp_login", fake_parse_otp_login)
     with patch("skyvern.services.otp_service.app") as mock_app:
         mock_app.DATABASE.otp.get_otp_codes = AsyncMock(return_value=[])
         mock_app.DATABASE.otp.get_raw_otp_codes = AsyncMock(return_value=rows)
-        result = await _get_otp_value_from_db(
-            "o_test",
-            "otp@example.test",
-            expected_otp_type=OTPType.MAGIC_LINK,
-            raw_context=context,
-        )
+        for tick in range(14):
+            result = await _get_otp_value_from_db(
+                "o_test",
+                "otp@example.test",
+                expected_otp_type=OTPType.MAGIC_LINK,
+                raw_context=context,
+            )
+            assert result is None
+            if tick == 0:
+                assert read == newest_first[:limit]
+                assert len(context.seen_row_ids) == len(rows)
 
-    assert result is None
-    assert len(context.seen_row_ids) == len(rows)
-    assert len(context.misses) == otp_service._RAW_OTP_REPARSE_LIMIT
+    rereads = otp_service._STORED_OTP_MAX_READINGS - 1
+    assert read == newest_first + [row_id for row_id in newest_first for _ in range(rereads)]
 
 
 @pytest.mark.asyncio
@@ -3359,7 +3396,7 @@ async def test_newer_raw_message_is_reparsed_before_older_parsed_value() -> None
         )
 
     assert result == expected
-    parse.assert_awaited_once_with(newer_raw.content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK)
+    parse.assert_awaited_once_with(newer_raw.content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK, reading=1)
     mock_app.DATABASE.otp.promote_raw_otp_code.assert_awaited_once_with(
         totp_code_id=newer_raw.totp_code_id,
         organization_id="o_test",
@@ -3389,7 +3426,7 @@ async def test_raw_otp_reparse_promotes_expected_type() -> None:
             raw_context=otp_service.RawOTPVerificationContext(),
         )
     assert result == OTPValue(value="https://example.test/login", type=OTPType.MAGIC_LINK)
-    parse.assert_awaited_once_with(raw.content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK)
+    parse.assert_awaited_once_with(raw.content, "o_test", enforced_otp_type=OTPType.MAGIC_LINK, reading=1)
     mock_app.DATABASE.otp.promote_raw_otp_code.assert_awaited_once()
 
 
@@ -3456,7 +3493,7 @@ async def test_raw_otp_wrong_type_is_negative_cached_per_session() -> None:
         mock_app.DATABASE.otp.get_otp_codes = AsyncMock(return_value=[])
         mock_app.DATABASE.otp.get_raw_otp_codes = AsyncMock(side_effect=get_raw_otp_codes)
         mock_app.DATABASE.otp.promote_raw_otp_code = AsyncMock()
-        for _ in range(2):
+        for _ in range(12):
             assert (
                 await _get_otp_value_from_db(
                     "o_test",
@@ -3466,7 +3503,7 @@ async def test_raw_otp_wrong_type_is_negative_cached_per_session() -> None:
                 )
                 is None
             )
-    assert parse.await_count == 4
+    assert parse.await_count == 4 * otp_service._STORED_OTP_MAX_READINGS
     mock_app.DATABASE.otp.promote_raw_otp_code.assert_not_awaited()
 
 
@@ -3661,7 +3698,7 @@ async def test_retry_db_skips_rejected_candidates_in_same_batch(monkeypatch: pyt
     )
     result = await _get_otp_value_from_db(
         "org-test",
-        "test@example.test",
+        "otp@example.test",
         expected_otp_type=OTPType.TOTP,
         created_after=cutoff,
         rejected_code_hash=hashlib.sha256(b"650294").hexdigest(),
@@ -3721,7 +3758,7 @@ async def test_rejected_raw_otp_is_parsed_once_across_poll_iterations(monkeypatc
         assert (
             await _get_otp_value_from_db(
                 "org-test",
-                "test@example.test",
+                "otp@example.test",
                 expected_otp_type=OTPType.TOTP,
                 raw_context=context,
                 rejected_code_hash=hashlib.sha256(b"ABCDEF").hexdigest(),

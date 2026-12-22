@@ -154,6 +154,13 @@ class SkyvernHTTPException(SkyvernException):
         super().__init__(message)
 
 
+class WorkflowRunCreditsExhausted(SkyvernHTTPException):
+    """The billing check refused a run's start because the organization's credits are used up."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=HTTPStatus.PAYMENT_REQUIRED)
+
+
 class WorkflowPinnedByRunGroup(SkyvernHTTPException):
     def __init__(self, workflow_id: str) -> None:
         super().__init__(

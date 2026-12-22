@@ -133,6 +133,8 @@ class NormalizedInboundEmail:
     original_sender: str | None = None
     reply_to: str | None = None
     delivered_recipients: list[str] = field(default_factory=list)
+    # Groups that only ``X-BeenThere`` names, not a delivery header or the provider.
+    relay_groups: list[str] = field(default_factory=list)
     verdicts: dict[str, str] | None = None
     received_at: datetime | None = None
     origin: OriginEvidence | None = None
@@ -363,7 +365,9 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         for name in ("Delivered-To", "X-Original-To", "X-Forwarded-To", "Resent-To")
     ]
     original_headers = [recipient for group in original_header_groups for recipient in group]
-    original_headers.extend(_group_addresses(*_message_header_values(message, "X-BeenThere")))
+    groups = _group_addresses(*_message_header_values(message, "X-BeenThere"))
+    relay_groups = [group for group in groups if group not in original_headers]
+    original_headers.extend(groups)
     transport_id = message.get("X-Skyvern-External-Message-ID") or message.get("X-SES-Message-ID")
     rfc_message_id = message.get("Message-ID")
     external_id = transport_id or rfc_message_id
@@ -380,6 +384,7 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         original_sender=_first_address(*_message_header_values(message, "X-Original-Sender")),
         reply_to=_first_address(*_message_header_values(message, "Reply-To")),
         delivered_recipients=_addresses(*original_headers),
+        relay_groups=relay_groups,
     )
 
 
@@ -464,14 +469,16 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
         *headers.get("x-forwarded-to", []),
         *headers.get("resent-to", []),
     )
-    delivered_recipients = _addresses(
+    delivery_values = [
         _field(data, "Delivered-To", "delivered-to", "delivered_to"),
         *headers.get("delivered-to", []),
         *headers.get("x-original-to", []),
         *headers.get("x-forwarded-to", []),
         *headers.get("resent-to", []),
-        *_group_addresses(*headers.get("x-beenthere", [])),
-    )
+    ]
+    groups = _group_addresses(*headers.get("x-beenthere", []))
+    delivered_recipients = _addresses(*delivery_values, *groups)
+    named_recipients = {*smtp_recipients, *_addresses(*delivery_values)}
     to_recipients = _addresses(
         _field(data, "To", "to"),
         *headers.get("to", []),
@@ -519,6 +526,7 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
         original_sender=next(iter(_addresses(*headers.get("x-original-sender", []))), None),
         reply_to=next(iter(_addresses(*headers.get("reply-to", []), _field(data, "ReplyTo", "reply_to"))), None),
         delivered_recipients=delivered_recipients,
+        relay_groups=[group for group in groups if group not in named_recipients],
         verdicts=verdicts,
     )
 
@@ -780,6 +788,7 @@ async def ingest_inbound_email(
         ]
     )
     original_recipient = await _original_recipient(message, address)
+    relayed_by_group = original_recipient in message.relay_groups
     original_recipient = sanitize_postgres_text(original_recipient) if original_recipient else None
     sender = sanitize_postgres_text(message.sender)
     original_sender = None
@@ -842,6 +851,9 @@ async def ingest_inbound_email(
             )
         identifier = extracted or address.email_address
     identifier = sanitize_postgres_text(identifier)
+    if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and relayed_by_group:
+        # Marks group mail, which a lookup for the forwarding address must also find.
+        original_sender = await _original_sender(message, sender, address) or original_recipient
     record_status, _, _ = await app.DATABASE.email_forwarding.record_inbound(
         organization_id=config.organization_id,
         email_config_id=config.email_config_id,
@@ -897,6 +909,8 @@ async def ingest_inbound_email(
         organization_id=config.organization_id,
         email_config_id=config.email_config_id,
         forwarding_address_id=address.forwarding_address_id,
+        match_mode=address.match_mode.value,
+        relayed_by_group=relayed_by_group,
         # Sender-controlled and may embed a live secret; log only a bounded digest.
         external_message_id_sha=hashlib.sha256(external_message_id.encode()).hexdigest()[:12]
         if external_message_id

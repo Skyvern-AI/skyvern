@@ -549,3 +549,10 @@ def test_stdio_server_boot_and_shutdown_never_import_the_server_graph(tmp_path: 
     }
     assert sorted(SERVER_ONLY_MODULES & imported) == []
     assert len(imported) < MAX_BOOT_MODULES, f"{len(imported)} modules imported at boot"
+
+    probe = (
+        "import sys, skyvern.library.skyvern_browser_page; "
+        "loaded = {'litellm', 'openai', 'anthropic'}.intersection(sys.modules); "
+        "assert not loaded, loaded"
+    )
+    subprocess.run([sys.executable, "-c", probe], env=env, check=True, timeout=60)

@@ -382,8 +382,10 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     is_element_handle,
     json_safe_recorder_output,
     navigation_observation_from_exception,
+    observe_visibility_wait,
     page_shows_sign_in_form,
     user_code_line_from_exception,
+    visibility_wait_superseded,
 )
 from skyvern.forge.sdk.workflow.models.code_block_recording import (
     CodeBlockActionRecording,
@@ -11815,6 +11817,12 @@ async def wrapper({default_args}):
                                 workflow_run_block_id=workflow_run_block_id,
                                 organization_id=organization_id,
                             )
+                            if secure_failure.visibility_wait_observation is not None:
+                                # Only the block row carries it, as on the inline runner.
+                                failure_output = {
+                                    **failure_output,
+                                    "visibility_wait_observation": asdict(secure_failure.visibility_wait_observation),
+                                }
                             return await self.build_block_result(
                                 success=False,
                                 failure_reason=_with_fallback_note(secure_failure_reason, note),
@@ -12236,6 +12244,8 @@ async def wrapper({default_args}):
                 )
             failing_line = user_code_line_from_exception(e)
             failing_tab = recording_page.failing_tab(e)
+            # Read before the diagnostic calls below, which the recorder also counts as calls after the wait.
+            wait_superseded = visibility_wait_superseded(e)
             declared_error = self._extract_declared_error(e, workflow_run_context)
             if declared_error is not None:
                 await recorder.persist(recorder.recorded_actions())
@@ -12404,6 +12414,9 @@ async def wrapper({default_args}):
                 # CancelledError is a BaseException on the supported Python (>=3.11) and is not caught
                 # here, so cancellation still propagates while every other failure stays fail-open.
                 LOG.debug("codeblock.locator_probe failed open; original failure preserved", exc_info=True)
+            # Asked first: on a page with a slow selector the reads below can keep it past its time limit.
+            inline_sign_in_form_visible = await page_shows_sign_in_form(failing_tab or page)
+            inline_visibility_wait_observation = await observe_visibility_wait(e, superseded=wait_superseded)
             recorded = recorder.recorded_actions()
             if recorder.last_recorded_exception() is not e:
                 # The exception did not come from a recorded page call; add a synthetic failure row.
@@ -12490,12 +12503,18 @@ async def wrapper({default_args}):
                     organization_id=organization_id,
                 )
                 block_row_output = download_aware_failure_output or failure_output
-                if code_failure is not None or inline_navigation_observation is not None:
+                if (
+                    code_failure is not None
+                    or inline_navigation_observation is not None
+                    or inline_visibility_wait_observation is not None
+                ):
                     # Only the block row carries these, for the run view and the run's errors list: what later
                     # blocks and loop outputs read stays the recorded value above.
                     block_row_output = dict(block_row_output or build_block_failure_output(failure_reason, []))
                     if inline_navigation_observation is not None:
                         block_row_output["navigation_observation"] = asdict(inline_navigation_observation)
+                    if inline_visibility_wait_observation is not None:
+                        block_row_output["visibility_wait_observation"] = asdict(inline_visibility_wait_observation)
                     if code_failure is not None:
                         block_row_output["code_failure"] = code_failure
                 return await self.build_block_result(
@@ -12521,7 +12540,7 @@ async def wrapper({default_args}):
                 is_first_resolution=not secure_resolution_started,
                 classification=legacy_classification,
                 failed_nav_error_code=inline_nav_code,
-                sign_in_form_visible=await page_shows_sign_in_form(failing_tab or page),
+                sign_in_form_visible=inline_sign_in_form_visible,
                 recorder=recorder,
                 workflow_run_context=workflow_run_context,
                 workflow_run_id=workflow_run_id,

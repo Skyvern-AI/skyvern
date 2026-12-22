@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import sys
 import time
 from collections import deque
@@ -26,6 +27,7 @@ from skyvern.utils.url_validators import redacted_url_origin
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ACTION_TYPE_TO_CLASS, Action, ActionStatus, SelectOption
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
+from skyvern.webeye.browser_driver_errors import is_driver_timeout_error
 from skyvern.webeye.navigation import driver_nav_error_code, reported_nav_error_code
 from skyvern.webeye.playwright_input import PlaywrightInputDefaults
 
@@ -263,6 +265,46 @@ class NavigationObservation:
     superseded: bool | None
 
 
+VISIBILITY_WAIT_ATTRIBUTE = "_skyvern_visibility_wait"
+VISIBILITY_WAIT_EXAMINED_MATCHES = 5
+VISIBILITY_WAIT_OBSERVATION_SECONDS = 1.0
+VisibilityWaitStatus = Literal["observed", "truncated", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class VisibilityWaitObservation:
+    """What a timed-out visibility wait's locator matched just after the timeout. ``truncated`` means it matched more
+    elements than were examined; ``unavailable`` carries no values."""
+
+    status: VisibilityWaitStatus
+    match_count: int | None = None
+    selected_visible: bool | None = None
+    examined_count: int | None = None
+    visible_count: int | None = None
+
+
+_VISIBILITY_WAIT_UNAVAILABLE = VisibilityWaitObservation(status="unavailable")
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchSet:
+    """What a wait looked at: ``picked``, chosen from ``matches`` by ``index``. A wait that needs a single match picks
+    none, so ``picked`` is ``matches`` and ``index`` is None."""
+
+    picked: Locator
+    matches: Locator
+    index: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _VisibilityWait:
+    match_set: _MatchSet | None
+    page: Page | None
+    activity: int
+    commit_count: int | None
+    recorder: _Recorder
+
+
 @dataclass(slots=True)
 class _DocumentAttempt:
     attempt_id: int
@@ -308,6 +350,138 @@ def navigation_observation_from_exception(exc: BaseException) -> NavigationObser
     except Exception:
         return None
     return stamped if isinstance(stamped, NavigationObservation) else None
+
+
+# However block code picks one match (``.first``, ``.last``, ``.nth(n)``, ``.all()``), the driver's own selector ends in
+# this part. An index in any other form than a short whole number is left to the driver and matches without a group.
+_PICK = re.compile(r"\s*\*?nth\s*=(?:\s*(-?[0-9]{1,9})\s*$)?")
+
+
+def _locator_match_set(locator: Locator) -> _MatchSet | None:
+    """None when the selector does not show what ``locator`` was picked from."""
+    selector = locator._impl_obj._selector
+    matches, _, last_part = selector.rpartition(">>")
+    pick = _PICK.match(last_part)
+    # A label from ``.describe()`` follows the pick and can hold any text.
+    if "internal:describe=" in selector or (pick is not None and (pick[1] is None or not matches.strip())):
+        return None
+    if pick is None:
+        return _MatchSet(locator, locator, None)
+    return _MatchSet(locator, locator.page.locator(matches), int(pick[1]))
+
+
+def _selector_wait_match_set(
+    page: Page, recorder: _Recorder, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> _MatchSet | None:
+    locator = page.locator(kwargs.get("selector", _arg(args, 0)))
+    match_set = _locator_match_set(locator)
+    strict = kwargs.get("strict")
+    if strict is None:
+        strict = recorder.playwright_input_defaults.strict_selectors
+    return (
+        match_set
+        if strict or match_set is None or match_set.index is not None
+        else _MatchSet(locator.first, locator, 0)
+    )
+
+
+def _waits_until_visible(kwargs: dict[str, Any]) -> bool:
+    return kwargs.get("state") in (None, "visible")
+
+
+def _stamp_visibility_wait(
+    exc: BaseException, recorder: _Recorder, page: Page | None, match_set: Callable[[], _MatchSet | None]
+) -> None:
+    with suppress(Exception):
+        if is_driver_timeout_error(exc):
+            BaseException.__getattribute__(exc, "__dict__")[VISIBILITY_WAIT_ATTRIBUTE] = _VisibilityWait(
+                match_set=match_set(),
+                page=page,
+                activity=recorder.activity,
+                commit_count=recorder.frame_commits.get(id(page)),
+                recorder=recorder,
+            )
+
+
+def _stamped_visibility_wait(exc: BaseException) -> _VisibilityWait | None:
+    try:
+        stamped = BaseException.__getattribute__(exc, "__dict__").get(VISIBILITY_WAIT_ATTRIBUTE)
+    except Exception:
+        return None
+    return stamped if isinstance(stamped, _VisibilityWait) else None
+
+
+def visibility_wait_superseded(exc: BaseException) -> bool:
+    """Whether the block made another call, or could have made one unseen, after the wait that raised ``exc``."""
+    wait = _stamped_visibility_wait(exc)
+    return wait is not None and wait.activity != wait.recorder.activity
+
+
+async def observe_visibility_wait(exc: BaseException, *, superseded: bool) -> VisibilityWaitObservation | None:
+    """Read the matches of the timed-out visibility wait that raised ``exc``; None when no such wait did."""
+    wait = _stamped_visibility_wait(exc)
+    if wait is None:
+        return None
+    if superseded:
+        return _VISIBILITY_WAIT_UNAVAILABLE
+    task = asyncio.ensure_future(_read_visibility_wait(wait))
+    try:
+        await asyncio.wait({task}, timeout=VISIBILITY_WAIT_OBSERVATION_SECONDS)
+        if not task.done() or task.cancelled() or task.exception() is not None:
+            return _VISIBILITY_WAIT_UNAVAILABLE
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            # Retrieves a late driver error, which asyncio would otherwise log as never retrieved.
+            task.add_done_callback(lambda late: late.cancelled() or late.exception())
+
+
+async def _read_visibility_wait(wait: _VisibilityWait) -> VisibilityWaitObservation:
+    match_set = wait.match_set
+
+    def same_document() -> bool:
+        return wait.commit_count is not None and wait.recorder.frame_commits.get(id(wait.page)) == wait.commit_count
+
+    if match_set is None or not same_document():
+        return _VISIBILITY_WAIT_UNAVAILABLE
+    first = await _sample_match_set(match_set)
+    # The reads of one sample are separate driver calls, so a list that is still changing shows as two that differ.
+    if first is None or await _sample_match_set(match_set) != first or not same_document():
+        return _VISIBILITY_WAIT_UNAVAILABLE
+    total, examined, selected_visible = first
+    return VisibilityWaitObservation(
+        status="truncated" if total > len(examined) else "observed",
+        match_count=total,
+        selected_visible=selected_visible,
+        examined_count=len(examined),
+        visible_count=sum(examined),
+    )
+
+
+async def _sample_match_set(match_set: _MatchSet) -> tuple[int, list[bool], bool | None] | None:
+    picked, matches, index = match_set.picked, match_set.matches, match_set.index
+    started = time.monotonic()
+    total = await matches.count()
+    # Two samples of two steps each no longer fit, and the page would keep working on reads nobody waits for.
+    if time.monotonic() - started > VISIBILITY_WAIT_OBSERVATION_SECONDS / 4:
+        return None
+    if index is None:
+        position = 0 if total == 1 else -1
+    else:
+        position = index if index >= 0 else total + index
+    selected = 0 <= position < total
+    examined = min(total, VISIBILITY_WAIT_EXAMINED_MATCHES)
+    async with asyncio.TaskGroup() as reads:
+        picked_count = reads.create_task(picked.count()) if index is not None else None
+        visible = [reads.create_task(matches.nth(place).is_visible()) for place in range(examined)]
+        if selected and position >= examined:
+            visible.append(reads.create_task(picked.is_visible()))
+    # The driver is the authority on what the selector picks.
+    if picked_count is not None and picked_count.result() != selected:
+        return None
+    values = [read.result() for read in visible]
+    return total, values[:examined], values[min(position, examined)] if selected else None
 
 
 def _stamp_document_failure(exc: BaseException, receipt: DocumentFailureReceipt | None) -> None:
@@ -564,6 +738,8 @@ class _Recorder:
         self.document_attempts: dict[int, _DocumentAttempt] = {}
         self.document_failure: tuple[BaseException, DocumentFailureReceipt] | None = None
         self.document_failure_generation = 0
+        # Documents committed in any frame of a page; a page missing here cannot tell whether its document changed.
+        self.frame_commits: dict[int, int] = {}
         self._document_attempt_count = 0
         self._document_listeners: list[tuple[Page, str, Callable[..., None]]] = []
         self._pending_document_binding: deque[tuple[BaseException, int, int, _DocumentAttempt]] = deque(maxlen=8)
@@ -575,6 +751,8 @@ class _Recorder:
         self.page_proxies: dict[int, tuple[Any, Any]] = {}
         self.claimed_popups: dict[int, Page] = {}
         self.failure_operation_generation = 0
+        # Calls the block has started and ended, and unwrapped driver objects it has taken.
+        self.activity = 0
         self._next_action_order = 0
         self._on_action = on_action
         self._on_pending_action = on_pending_action
@@ -644,25 +822,37 @@ class _Recorder:
     def begin_document_operation(self) -> int:
         """Opens a call's document-association window, leaving the last failed call in place."""
         self.failure_operation_generation += 1
+        self.activity += 1
         return self.failure_operation_generation
+
+    def hand_out(self, value: Any) -> Any:
+        """Gives block code ``value`` unwrapped. Calls on a driver object are not recorded, so taking one is activity."""
+        if not isinstance(value, str | dict | None):
+            self.activity += 1
+        return value
 
     def observe_documents(self, page: Page) -> None:
         """Watch ``page``'s main-frame document requests; read-only, removed by detach_document_observers."""
-        handlers: dict[str, Callable[..., None]] = {
-            "request": lambda request: self._on_document_request(page, request),
-            "response": lambda response: self._on_document_response(page, response),
-            "requestfailed": lambda request: self._on_document_request_failed(page, request),
-        }
+        handlers: list[tuple[str, Callable[..., None]]] = [
+            ("request", lambda request: self._on_document_request(page, request)),
+            ("response", lambda response: self._on_document_response(page, response)),
+            ("requestfailed", lambda request: self._on_document_request_failed(page, request)),
+        ]
         # The raw-CDP engine emits no load or DOMContentLoaded events, so its milestones stay unknown.
         with suppress(Exception):
             if not isinstance(page.main_frame, _FrameIdentified):
-                handlers["framenavigated"] = lambda frame: self._on_main_frame_navigated(page, frame)
-                handlers["domcontentloaded"] = lambda _page: self._on_document_milestone(page, "domcontentloaded")
-                handlers["load"] = lambda _page: self._on_document_milestone(page, "load")
-        for event, handler in handlers.items():
+                handlers += [
+                    ("framenavigated", lambda _frame: self._on_frame_navigated(page)),
+                    ("framenavigated", lambda frame: self._on_main_frame_navigated(page, frame)),
+                    ("domcontentloaded", lambda _page: self._on_document_milestone(page, "domcontentloaded")),
+                    ("load", lambda _page: self._on_document_milestone(page, "load")),
+                ]
+        for event, handler in handlers:
             with suppress(Exception):
                 page.on(event, handler)  # type: ignore[call-overload]
                 self._document_listeners.append((page, event, handler))
+                if event == "framenavigated":
+                    self.frame_commits.setdefault(id(page), 0)
 
     def detach_document_observers(self) -> None:
         listeners, self._document_listeners = self._document_listeners, []
@@ -735,6 +925,9 @@ class _Recorder:
                 return
             attempt.committed_at = time.monotonic()
             self._committed_attempts[id(page)] = attempt
+
+    def _on_frame_navigated(self, page: Page) -> None:
+        self.frame_commits[id(page)] += 1
 
     def _on_document_milestone(self, page: Page, milestone: Literal["domcontentloaded", "load"]) -> None:
         with suppress(Exception):
@@ -952,6 +1145,7 @@ class _Recorder:
                     )
             raise
         finally:
+            self.activity += 1
             if navigation_page is not None and navigation_slot is not None:
                 self.close_navigation_slot(navigation_page, navigation_slot)
             if pending_handle is not None:
@@ -1037,8 +1231,11 @@ def _bind_document_failure_on_raise(
     *,
     failed_locator: Locator | None = None,
     event_value: Callable[[Any], Any] = _unchanged,
+    visibility_match_set: Callable[[], _MatchSet | None] | None = None,
 ) -> Any:
     def fail(exc: BaseException) -> None:
+        if visibility_match_set is not None:
+            _stamp_visibility_wait(exc, recorder, page, visibility_match_set)
         recorder.bind_document_failure(exc, generation, page)
         _stamp_failure_page(exc, failed_locator, page)
         if failed_locator is not None and generation == recorder.failure_operation_generation:
@@ -1048,13 +1245,16 @@ def _bind_document_failure_on_raise(
 
     # An expect_* wait raises from __aexit__ or from its info's value, after the body's trigger began.
     if isinstance(value, AbstractAsyncContextManager):
-        return _RecordingExpectContext(value, event_value, fail)
+        return _RecordingExpectContext(value, event_value, fail, recorder)
     if not inspect.isawaitable(value):
         return value
 
     async def resolve() -> Any:
         try:
-            return await value
+            try:
+                return await value
+            finally:
+                recorder.activity += 1
         except BaseException as exc:
             fail(exc)
             raise
@@ -1117,7 +1317,7 @@ class RecordingLocator:
             # Locator.content_frame and FrameLocator.owner are properties that continue the chain.
             if type(attr).__name__ in _RECORDABLE_HANDLE_TYPE_NAMES:
                 return RecordingLocator(attr, self.__recorder, self.__selector, self.__page)
-            return attr
+            return self.__recorder.hand_out(attr)
         if action_type is None:
 
             def forwarded(*args: Any, **kwargs: Any) -> Any:
@@ -1126,7 +1326,16 @@ class RecordingLocator:
                     attr(*args, **kwargs), self.__recorder, self.__selector, f"locator.{name}", page=self.__page
                 )
                 return _bind_document_failure_on_raise(
-                    value, self.__recorder, generation, self.__page, failed_locator=self.__locator
+                    value,
+                    self.__recorder,
+                    generation,
+                    self.__page,
+                    failed_locator=self.__locator,
+                    visibility_match_set=(
+                        partial(_locator_match_set, self.__locator)
+                        if name == "wait_for" and _waits_until_visible(kwargs)
+                        else None
+                    ),
                 )
 
             return forwarded
@@ -1255,8 +1464,11 @@ class _RecordingEventInfo:
     Only ``value`` is answered here; everything else is the real object's.
     """
 
-    def __init__(self, info: Any, wrap: Callable[[Any], Any], fail: Callable[[BaseException], None]) -> None:
+    def __init__(
+        self, info: Any, wrap: Callable[[Any], Any], fail: Callable[[BaseException], None], recorder: _Recorder
+    ) -> None:
         self.__info = info
+        self.__recorder = recorder
         self.__wrap = wrap
         self.__fail = fail
 
@@ -1268,7 +1480,7 @@ class _RecordingEventInfo:
             except BaseException as exc:
                 self.__fail(exc)
                 raise
-            return self.__wrap(value)
+            return self.__recorder.hand_out(self.__wrap(value))
 
         return resolve()
 
@@ -1284,13 +1496,15 @@ class _RecordingExpectContext:
         manager: AbstractAsyncContextManager[Any],
         wrap: Callable[[Any], Any],
         fail: Callable[[BaseException], None],
+        recorder: _Recorder,
     ) -> None:
         self.__manager = manager
+        self.__recorder = recorder
         self.__wrap = wrap
         self.__fail = fail
 
     async def __aenter__(self) -> Any:
-        return _RecordingEventInfo(await self.__manager.__aenter__(), self.__wrap, self.__fail)
+        return _RecordingEventInfo(await self.__manager.__aenter__(), self.__wrap, self.__fail, self.__recorder)
 
     async def __aexit__(self, *exc_info: Any) -> Any:
         try:
@@ -1356,7 +1570,7 @@ class RecordingBrowserContext:
 
             return wait_for_event
         if name != "set_default_timeout" or not callable(attr) or not self.__intercept_timeout:
-            return attr
+            return self.__recorder.hand_out(attr)
 
         def set_default_timeout(timeout: float) -> None:
             attr(timeout)
@@ -1407,7 +1621,7 @@ class RecordingFrame:
         # A locator factory starts no browser call, so like the page's it opens no new failure window.
         if locator_factory:
             if not wrap_for_page:
-                return attr
+                return self.__recorder.hand_out(attr)
 
             def factory(*args: Any, **kwargs: Any) -> RecordingLocator:
                 selector = args[0] if name == "locator" and args and isinstance(args[0], str) else None
@@ -1429,7 +1643,17 @@ class RecordingFrame:
                     value = _wrap_call_result(
                         value, self.__recorder, _factory_selector(name, args), f"frame.{name}", page=page
                     )
-                return _bind_document_failure_on_raise(value, self.__recorder, generation, page)
+                return _bind_document_failure_on_raise(
+                    value,
+                    self.__recorder,
+                    generation,
+                    page,
+                    visibility_match_set=(
+                        partial(_selector_wait_match_set, page, self.__recorder, args, kwargs)
+                        if name == "wait_for_selector" and wrap_for_page and _waits_until_visible(kwargs)
+                        else None
+                    ),
+                )
 
             return forwarded
 
@@ -1734,7 +1958,7 @@ class RecordingPage:
         # SkyvernPage API (page.extract/complete/...) with the same redaction as the locator path.
         action_type = _LOCATOR_ACTION_MAP.get(name) or _PAGE_ACTION_MAP.get(name) or _HIGH_LEVEL_ACTION_MAP.get(name)
         if not callable(attr):
-            return attr
+            return self.__recorder.hand_out(attr)
         if action_type is None:
 
             def forwarded(*args: Any, **kwargs: Any) -> Any:
@@ -1760,6 +1984,11 @@ class RecordingPage:
                     self.__page,
                     event_value=(
                         self.__claim_popup if name == "expect_popup" else partial(_wrap_if_page, self.__recording_page)
+                    ),
+                    visibility_match_set=(
+                        partial(_selector_wait_match_set, self.__page, self.__recorder, args, kwargs)
+                        if name == "wait_for_selector" and _waits_until_visible(kwargs)
+                        else None
                     ),
                 )
 

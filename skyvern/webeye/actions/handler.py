@@ -3913,6 +3913,7 @@ async def _fill_secret_with_readback(
     engine_selection: BrowserEngineSelection | None = None,
     sequential_first: bool = False,
     readback_ignores_grouping: bool = False,
+    retry_empty_text_with_keys: bool = True,
 ) -> ActionFailure | None:
     # A credential entered across the fill/type seam can race a hardened field's caret restore and rotate the
     # value, or be dropped by a controlled field and truncate it, submitting a wrong/empty credential with no
@@ -4028,12 +4029,23 @@ async def _fill_secret_with_readback(
     # instead re-fills the canonical ISO atomically: the per-character seam hard-throws on a structured date
     # input and the locale text is not what the field accepts.
     await skyvern_element.refresh_locator_if_stale()
-    await skyvern_element.input_clear()
-    if date_recovered:
-        await skyvern_element.input_fill(text=readback_expected)
-        await skyvern_element.commit_input_value()
+    if (
+        retry_empty_text_with_keys
+        and input_type == "text"
+        and not sequential_first
+        and not deferred_editing
+        and not date_recovered
+        and actual_value == ""
+        and len(text) > TEXT_PRESS_MAX_LENGTH
+    ):
+        await skyvern_element.input_sequentially(text=text, clear_for_key_retry=True)
     else:
-        await skyvern_element.input_sequentially(text=text)
+        await skyvern_element.input_clear()
+        if date_recovered:
+            await skyvern_element.input_fill(text=readback_expected)
+            await skyvern_element.commit_input_value()
+        else:
+            await skyvern_element.input_sequentially(text=text)
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info(
@@ -10957,6 +10969,7 @@ async def _handle_input_text_action(
                 maxlength=totp_maxlength,
                 engine_selection=engine_selection,
                 readback_ignores_grouping=True,
+                retry_empty_text_with_keys=False,
             )
             if totp_failure is not None:
                 return [totp_failure]
