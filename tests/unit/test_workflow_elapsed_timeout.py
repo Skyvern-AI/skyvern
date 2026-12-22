@@ -28,6 +28,7 @@ from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.runs import WorkflowRunRequest
 from skyvern.schemas.workflows import BlockResult, BlockStatus, WorkflowCreateYAMLRequest, WorkflowDefinitionYAML
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
+from tests.unit.scoped_time import ScopedTime
 
 
 def _workflow_run(
@@ -546,7 +547,7 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
 ) -> None:
     # The window ends 0.5 s from now, before the 1 s reopen write returns, or ended 10 s ago.
     window_left = {"lands_reopen_outlives_window": 0.5, "lands_window_passed": -10.0}.get(timed_out_write)
-    started_at = datetime.now(timezone.utc)
+    started_at = now = datetime.now(timezone.utc)
     if window_left is not None:
         started_at -= timedelta(seconds=60 + FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS - window_left)
     created_run = _workflow_run(WorkflowRunStatus.created, started_at=started_at)
@@ -583,6 +584,10 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
     )
     timeout_seconds = iter([10.0, 0.0001])
 
+    # Both clocks stand still, so a slow runner cannot use up the window. Only the reopen write moves the loop's.
+    clock = ScopedTime()
+    monkeypatch.setattr(service_module, "datetime", SimpleNamespace(now=lambda _tz: now))
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", clock.monotonic)
     monkeypatch.setattr(service_module.app, "WORKFLOW_CONTEXT_MANAGER", workflow_context_manager)
     monkeypatch.setattr(service_module.app, "DATABASE", database)
     monkeypatch.setattr(service_module.workflow_script_service, "workflow_has_conditionals", lambda _workflow: False)
@@ -618,6 +623,8 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
     async def write_status(*, status: WorkflowRunStatus, **_kwargs: object) -> SimpleNamespace:
         status_writes.append(status)
         if timed_out_write == "lands_reopen_outlives_window":
+            # Moves the clock once the sleep has started: past the end of the window, then past the return of the write.
+            asyncio.get_running_loop().call_soon(setattr, clock, "now", 1.01)
             await asyncio.sleep(1.0)
         return running_run
 
