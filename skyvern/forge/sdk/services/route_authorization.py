@@ -119,7 +119,6 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.agent_protocol.validate_saved_workflow_trailing_slash": "workflow.read",
     "skyvern.forge.sdk.routes.agent_protocol.validate_workflow": "workflow.read",
     "skyvern.forge.sdk.routes.agent_protocol.validate_workflow_trailing_slash": "workflow.read",
-    "skyvern.forge.sdk.routes.agent_protocol.webhook": "webhook.execute",
     "skyvern.forge.sdk.routes.browser_profiles.create_browser_profile": "browser_profile.create",
     "skyvern.forge.sdk.routes.browser_profiles.delete_browser_profile": "browser_profile.delete",
     "skyvern.forge.sdk.routes.browser_profiles.get_browser_profile": "browser_profile.read",

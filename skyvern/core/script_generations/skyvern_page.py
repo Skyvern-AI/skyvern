@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, overload
 
 import structlog
-from playwright.async_api import Locator, Page
+from playwright.async_api import Locator, Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.config import settings
@@ -210,9 +210,12 @@ class SkyvernPage(Page):
 
     async def goto(self, url: str, **kwargs: Any) -> None:
         url = await asyncio.to_thread(validate_fetch_url, url)
+        await self._goto_checked_url(url, **kwargs)
+
+    async def _goto_checked_url(self, url: str, **kwargs: Any) -> Response | None:
         timeout = kwargs.pop("timeout", settings.BROWSER_LOADING_TIMEOUT_MS)
         cover_opened_redacted_values(self.page, url)
-        await self.page.goto(url, timeout=timeout, **kwargs)
+        return await self.page.goto(url, timeout=timeout, **kwargs)
 
     async def get_actual_value(
         self,

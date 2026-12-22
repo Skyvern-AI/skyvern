@@ -52,6 +52,7 @@ from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, Path,
 from onepassword.client import Client as OnePasswordClient
 from onepassword.errors import DesktopSessionExpiredException, RateLimitExceededException
 from onepassword.types import Item
+from pydantic import AnyHttpUrl, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.config import settings
@@ -282,6 +283,20 @@ async def _should_redact_org_credential_secrets(organization_id: str) -> bool:
     return await app.AGENT_FUNCTION.should_redact_organization_credential_secrets(
         get_request_principal(), organization_id
     )
+
+
+def _require_https_credential_service(config: CustomCredentialServiceConfig) -> None:
+    if not settings.ENABLE_URL_VALIDATION:
+        return
+    try:
+        is_https = AnyHttpUrl(config.api_base_url).scheme == "https"
+    except ValidationError:
+        is_https = False
+    if not is_https:
+        raise HTTPException(
+            status_code=400,
+            detail="The API base URL of the credential service must start with https://",
+        )
 
 
 async def _restore_redacted_custom_credential_secret(
@@ -4421,6 +4436,7 @@ async def update_custom_credential_service_config(
     If a valid configuration already exists, it will be invalidated before creating the new one.
     """
     try:
+        _require_https_credential_service(request.config)
         config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
 
         # Invalidate any existing valid custom credential service configuration for this organization
@@ -4489,6 +4505,7 @@ async def test_custom_credential_service_connection(
     to verify the service is reachable and the token is valid.
     Uses the shared URL validator for scheme/host validation (respects ALLOWED_HOSTS / BLOCKED_HOSTS).
     """
+    _require_https_credential_service(request.config)
     config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
     api_base_url = config.api_base_url
     api_token = config.api_token
