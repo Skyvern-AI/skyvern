@@ -923,7 +923,9 @@ class UnseenPageText:
     since_last_call: Callable[[Collection[Any]], Awaitable[str]] | None = None
     # The page the last call ended on, quoted whole when no read showed it to the model and it is one of the given pages.
     unseen_answered: Callable[[Collection[Any]], Awaitable[str]] | None = None
+    preview_stop_news: Callable[[], Awaitable[Callable[[], str] | None]] | None = None
     batch: list[str] = field(default_factory=list)
+    stop_page_facts: tuple[object, str, list[str]] | None = None
     # The request-record lines of this turn's results that newly reported an answer.
     answers: list[str] = field(default_factory=list)
     # A hold already fired in this batch: later finishes in it hold too without spending the budget again.
@@ -3267,6 +3269,7 @@ def make_finish_tool(
     error_code_mapping = _offered_error_codes(error_code_mapping)
     deferrals = 0
     stale_holds = 0
+    stop_news_held = False
     failure_deferrals = 0
     premise_checks = 0
     reask_asked = False
@@ -3576,8 +3579,25 @@ def make_finish_tool(
             return ToolResult.error(submission_hold_message, error_class="submission_hold")
         return None
 
+    def can_report_unseen_facts() -> bool:
+        return _has_hold_headroom(activity, deadline_at) and (
+            activity is None or activity.action_steps_remaining is None or activity.action_steps_remaining > 0
+        )
+
+    def hold_unseen_text(facts: UnseenPageText, *, stop_batch: bool = False) -> ToolResult:
+        nonlocal stale_holds
+        if not facts.held:
+            stale_holds += 1
+            facts.held = True
+        return ToolResult.error(
+            UNSEEN_FACTS_HOLD_MESSAGE.format(news="".join(facts.batch)),
+            {"stop_batch": _JUSTIFY_HOLD_SKIP} if stop_batch else None,
+            error_class="unseen_text_hold",
+        )
+
     async def handler(args: dict[str, Any]) -> ToolResult:
         nonlocal deferrals, stale_holds, failure_deferrals, reask_asked, premise_checks
+        nonlocal stop_news_held
         nonlocal submission_hold_turn, submission_hold_message
         nonlocal retry_offered, retry_would_offer, retry_granted_on
         nonlocal justify_spent, held_reason_key, file_landed_held, unsaved_held, unseen_facts_checked
@@ -3587,6 +3607,8 @@ def make_finish_tool(
                 f"invalid finish status: {status!r}; call finish again with status=completed|failed|terminated",
                 error_class="invalid_argument",
             )
+        if status != "completed" and unseen_text is not None and unseen_text.held and can_report_unseen_facts():
+            return hold_unseen_text(unseen_text, stop_batch=True)
         if (
             status == "completed"
             and pending_marker is not None
@@ -3673,10 +3695,8 @@ def make_finish_tool(
                     "report failure.",
                     error_class="unsettled_page_hold",
                 )
-        # The completion gate's condition too: without a turn and an action step left, a hold cannot be acted on.
-        can_act_on_hold = _has_hold_headroom(activity, deadline_at) and (
-            activity is None or activity.action_steps_remaining is None or activity.action_steps_remaining > 0
-        )
+
+        can_act_on_hold = can_report_unseen_facts()
         if (
             status == "completed"
             and unseen_text is not None
@@ -3699,11 +3719,9 @@ def make_finish_tool(
             # batch so a second finish queued in the same batch, which has not received this hold either, holds too.
             unseen_text.batch[:] = [news] if news else []
             if news:
-                if not unseen_text.held:
-                    stale_holds += 1
-                    unseen_text.held = True
+                result = hold_unseen_text(unseen_text)
                 LOG.info("taskv3 finish held on page text the model was not shown", holds=stale_holds)
-                return ToolResult.error(UNSEEN_FACTS_HOLD_MESSAGE.format(news=news), error_class="unseen_text_hold")
+                return result
         elif (
             status != "completed"
             and late_request_lines is not None
@@ -3711,7 +3729,7 @@ def make_finish_tool(
             and can_act_on_hold
         ):
             # The next turn would open with these answers, or with the results in this batch that reported them, and a
-            # verdict that stands has no next turn. Answers only: a stop is not held on page text alone.
+            # verdict that stands has no next turn.
             not_reported = await _late_answers(late_request_lines, unseen_text, deadline_at)
             reported = unseen_text.answers if unseen_text is not None else []
             answers = "\n".join([*reported, *([not_reported] if not_reported is not None else [])])
@@ -4147,6 +4165,41 @@ def make_finish_tool(
                 no_file_line = [DOWNLOAD_NO_FILE_FACT, *no_file_line]
         if unselected:
             no_file_line.append(f"Download candidate(s) {', '.join(unselected)} not selected, so not saved.")
+        if (
+            original is not None
+            and unseen_text is not None
+            and unseen_text.preview_stop_news is not None
+            and not stop_news_held
+            and stale_holds < STALE_READ_MAX_HOLDS
+            and can_report_unseen_facts()
+        ):
+            try:
+                canceled = await _canceled_during_settle()
+                consume = None
+                if not canceled and can_report_unseen_facts():
+                    try:
+                        async with asyncio.timeout(None if deadline_at is None else deadline_at - time.monotonic()):
+                            consume = await unseen_text.preview_stop_news()
+                    except Exception:
+                        LOG.debug("taskv3 stop page text could not be read", exc_info=True)
+                    canceled = await _canceled_during_settle()
+            except BaseException:
+                if premise is not None:
+                    premise.cancel()
+                raise
+            if canceled:
+                if premise is not None:
+                    premise.cancel()
+                return ToolResult.error(
+                    "the run was canceled while the verdict was being checked.", error_class="canceled_during_finish"
+                )
+            if consume is not None and can_report_unseen_facts() and (news := consume()):
+                if premise is not None:
+                    premise.cancel()
+                stop_news_held = True
+                unseen_text.batch.append(news)
+                LOG.info("taskv3 stop held on page text the model was not shown", status=status)
+                return hold_unseen_text(unseen_text, stop_batch=True)
         # Drained only here: a held finish leaves the failures for the next tool result to show.
         download_lines = no_file_line + (download_facts.deliver() if download_facts is not None else [])
         error_code, error_code_declined = _finish_error_code(status, args.get("error_code"), error_code_mapping)
@@ -5567,6 +5620,7 @@ async def run_agent_tool_loop(
         layer_nudge_due = False
         if unseen_text is not None:
             unseen_text.batch.clear()
+            unseen_text.stop_page_facts = None
             unseen_text.answers.clear()
             unseen_text.held = False
         # A refusal leaves its value in the field, so no click after it -- toggle or not -- may run.
