@@ -45988,6 +45988,7 @@ async def test_observe_names_an_icon_by_a_contenteditable_field_beside_it() -> N
         assert len(icons) == 2, r.content
         for expected in ("Alpha Contact", "Beta Contact"):
             assert sum(f"field={expected!r}" in line for line in icons) == 1, r.content
+            assert f"div/contenteditable {expected!r}" in r.content, r.content
         assert r.data["summary"]["duplicate_digest_lines"] == 0, r.data
 
 
