@@ -290,7 +290,7 @@ skyvern mcp profile save work-prod --api-key YOUR_KEY --base-url https://api.sky
 
 For the local self-hosted path, `skyvern quickstart` or `skyvern init` can also configure Claude Code during the interactive MCP step. In a project directory that flow writes `.mcp.json`, installs the bundled skills (including `/qa`) into `.claude/skills/`, and keeps the MCP connection fully local for localhost testing.
 
-`skyvern mcp switch` updates existing Skyvern entries in Claude Code, Claude Desktop, Cursor, Windsurf, Codex, Hermes, OpenClaw, and OpenCode configs. It lets you choose a source from env, saved profiles, existing configs already on disk, or manual entry; creates backups before writing; and preserves the config's current transport shape. If a tool has no Skyvern entry yet, run `skyvern setup` first.
+`skyvern mcp switch` updates existing Skyvern entries in Claude Code, Claude Desktop, Cursor, Windsurf, Codex, Hermes, OpenClaw, and OpenCode configs. It lets you choose a source from env, saved profiles, existing configs already on disk, or manual entry; creates backups before writing; and preserves the config's current transport shape. It changes only entries in a form that `skyvern setup`, these docs, or the MCP page in the app gives you. Any other entry stays as it is, and the command prints the line that replaces it. If a tool has no Skyvern entry yet, run `skyvern setup` first.
 
 `skyvern setup` and `skyvern mcp switch` save a copy of each config file they overwrite in `~/.config/skyvern/mcp-backups/` (`$XDG_CONFIG_HOME/skyvern/mcp-backups/` when `XDG_CONFIG_HOME` is set, `%APPDATA%\skyvern\mcp-backups\` on Windows). The copies can hold your API key; on macOS and Linux only your user can read them.
 
