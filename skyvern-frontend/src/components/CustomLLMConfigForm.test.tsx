@@ -31,6 +31,9 @@ const state = vi.hoisted(() => ({
   isDeleting: false,
 }));
 
+vi.mock("@/hooks/useOpenRouterModels", () => ({
+  useOpenRouterModels: () => ({ models: [], isLoading: false }),
+}));
 vi.mock("@/hooks/useCustomLLMs", () => ({
   useCustomLLMs: () => state,
 }));

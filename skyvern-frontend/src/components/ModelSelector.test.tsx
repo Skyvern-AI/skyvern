@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeContext";
@@ -19,25 +18,13 @@ vi.mock("@/api/AxiosClient", () => ({
 vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => null,
 }));
-vi.mock("@/components/ui/select", () => ({
-  Select: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  SelectContent: ({ children }: { children?: ReactNode }) => (
-    <div>{children}</div>
-  ),
-  SelectItem: ({
-    children,
-    value,
-  }: {
-    children?: ReactNode;
-    value: string;
-  }) => <div data-testid={`select-item-${value}`}>{children}</div>,
-  SelectTrigger: ({ children }: { children?: ReactNode }) => (
-    <button type="button">{children}</button>
-  ),
-  SelectValue: ({ placeholder }: { placeholder?: string }) => (
-    <span>{placeholder}</span>
-  ),
-}));
+
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+Element.prototype.scrollIntoView ??= () => {};
 
 afterEach(() => {
   cleanup();
@@ -47,6 +34,7 @@ afterEach(() => {
 function renderSelector(
   readOnly: boolean,
   value: { model_name: string } | null = { model_name: "removed-model-x" },
+  onChange: (value: { model_name: string } | null) => void = () => {},
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -54,10 +42,14 @@ function renderSelector(
   return render(
     <QueryClientProvider client={client}>
       <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
-        <ModelSelector value={value} onChange={() => {}} />
+        <ModelSelector value={value} onChange={onChange} />
       </WorkflowScopeContext.Provider>
     </QueryClientProvider>,
   );
+}
+
+function openPicker() {
+  fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
 }
 
 describe("ModelSelector in a read-only comparison scope", () => {
@@ -92,6 +84,7 @@ describe("ModelSelector in a read-only comparison scope", () => {
     });
 
     renderSelector(false, null);
+    openPicker();
 
     expect(await screen.findByText("Anthropic Claude 4 Opus")).toBeTruthy();
     expect(
@@ -116,11 +109,13 @@ describe("ModelSelector in a read-only comparison scope", () => {
     });
 
     renderSelector(false, { model_name: "claude-opus-4-5-20251101" });
+    openPicker();
 
     expect(
-      await screen.findByText("Anthropic Claude 4.5 Opus (deprecated)"),
+      await screen.findByRole("option", {
+        name: /^Anthropic Claude 4\.5 Opus \(deprecated\)\s*Enterprise$/,
+      }),
     ).toBeTruthy();
-    expect(screen.getByText("Enterprise")).toBeTruthy();
   });
 
   test("hides newly deprecated models unless currently selected", async () => {
@@ -137,6 +132,7 @@ describe("ModelSelector in a read-only comparison scope", () => {
     });
 
     renderSelector(false, null);
+    openPicker();
 
     expect(await screen.findByText("GPT 6.2 Sol")).toBeTruthy();
     expect(screen.queryByText("GPT 6 Sol (deprecated)")).toBeNull();
@@ -158,24 +154,35 @@ describe("ModelSelector in a read-only comparison scope", () => {
     });
 
     renderSelector(false, { model_name: "azure/gpt-5.2" });
+    openPicker();
 
-    expect(await screen.findByText("GPT 5.2 (deprecated)")).toBeTruthy();
+    expect(
+      await screen.findByRole("option", { name: "GPT 5.2 (deprecated)" }),
+    ).toBeTruthy();
   });
 
-  test("surfaces the open-source OpenRouter models", async () => {
+  test("finds a model by typing part of its name and saves its id", async () => {
+    /** Catches the picker saving the shown name, or nothing, instead of the model id. */
     getMock.mockResolvedValueOnce({
       data: {
         models: {
-          "deepseek-v4-flash": "DeepSeek V4 Flash",
-          "mimo-v2.5": "Xiaomi MiMo V2.5",
+          "azure/gpt-6.2-sol": "GPT 6.2 Sol",
+          "claude-sonnet-5-6": "Anthropic Claude Sonnet 5.6",
         },
       },
     });
+    const saved: Array<{ model_name: string } | null> = [];
 
-    renderSelector(false, null);
+    renderSelector(false, null, (model) => saved.push(model));
+    openPicker();
+    await screen.findByText("GPT 6.2 Sol");
+    fireEvent.change(screen.getByPlaceholderText("Search models"), {
+      target: { value: "sonnet5.6" },
+    });
 
-    expect(await screen.findByText("DeepSeek V4 Flash")).toBeTruthy();
-    expect(screen.getByText("Xiaomi MiMo V2.5")).toBeTruthy();
+    expect(screen.queryByText("GPT 6.2 Sol")).toBeNull();
+    fireEvent.click(screen.getByText("Anthropic Claude Sonnet 5.6"));
+    expect(saved).toEqual([{ model_name: "claude-sonnet-5-6" }]);
   });
 
   test("surfaces Gemini 3.5 Flash Lite and hides the replaced Gemini 3.6 Flash", async () => {
@@ -189,6 +196,7 @@ describe("ModelSelector in a read-only comparison scope", () => {
     });
 
     renderSelector(false, null);
+    openPicker();
 
     expect(await screen.findByText("Gemini 3.5 Flash Lite")).toBeTruthy();
     expect(screen.queryByText("Gemini 3.6 Flash (deprecated)")).toBeNull();
