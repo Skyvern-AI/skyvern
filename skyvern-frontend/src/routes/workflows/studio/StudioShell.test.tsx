@@ -77,6 +77,7 @@ vi.mock("./runview/RunPaneHeader", () => ({
   RunPaneViewToggles: () => null,
 }));
 vi.mock("./StudioBrowserStream", () => ({ StudioBrowserStream: () => null }));
+vi.mock("./StudioRunNotice", () => ({ StudioRunNotice: () => null }));
 vi.mock("./StudioStageLauncher", () => ({ StudioStageLauncher: () => null }));
 // Stand-ins for controls that ask to see a pane that may already be open: the
 // top bar's Past Runs pick and the Run pane's "watch live".
