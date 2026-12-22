@@ -14,6 +14,7 @@ import {
   isGoogleOAuthCredentialActive,
   useGoogleOAuthCredentials,
 } from "@/hooks/useGoogleOAuthCredentials";
+import { useConnectOnWebsite } from "@/hooks/useConnectOnWebsite";
 import {
   hasMicrosoftOAuthCredentialScopes,
   isMicrosoftOAuthCredentialActive,
@@ -521,6 +522,7 @@ function ConnectionCardBody({
     });
   };
 
+  const connectOnWebsite = useConnectOnWebsite();
   const startConnectedGmail = () => {
     if (!gmailFlow) return;
     captureConnectStarted();
@@ -537,6 +539,7 @@ function ConnectionCardBody({
       return;
     }
     captureConnectStarted();
+    if (connectOnWebsite("Google")) return;
     snapshotRef.current = google.credentials;
     attemptRef.current = null;
     // One named window per card, so starting a sibling card's consent cannot take over this card's popup.
