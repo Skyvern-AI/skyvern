@@ -1,5 +1,6 @@
 import re
 from collections.abc import Collection, Sequence
+from contextlib import suppress
 from datetime import datetime
 
 import httpx
@@ -14,6 +15,7 @@ from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError, LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.services.email import gmail, outlook
+from skyvern.services.email.gmail_client import body_text
 from skyvern.services.email.response_limits import run_side_by_side
 from skyvern.services.email.types import EmailMessage
 
@@ -121,13 +123,24 @@ async def download_attachment(
     raise ValueError(f"Unsupported email_client: {email_client}")
 
 
+def match_body(message: EmailMessage) -> str:
+    """What the model reads of the body of an email."""
+    body = message.body_text
+    if message.body_html and not body.strip():
+        body = message.body_html
+        # HTML can start with more styling than the limit holds. Where the parser finds no text or fails, HTML stays.
+        with suppress(Exception):
+            body = body_text(body, "text/html") or body
+    return body[:MATCH_BODY_LIMIT]
+
+
 def _prompt_fields(message: EmailMessage) -> dict[str, str]:
     fields = {
         # On one line each: a line break in them could pass for the start of another email.
         "subject": " ".join(message.subject.split()),
         "sender": " ".join(message.from_email.split()),
         "snippet": message.snippet,
-        "body": message.body_text or message.body_html or "",
+        "body": match_body(message),
     }
     return {name: text[:MATCH_BODY_LIMIT] for name, text in fields.items()}
 
