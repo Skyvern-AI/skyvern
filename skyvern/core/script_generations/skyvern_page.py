@@ -28,7 +28,6 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.files import download_file as download_file_from_url
-from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.forge.sdk.services.credentials import is_unresolved_totp_value
@@ -37,16 +36,17 @@ from skyvern.services.script_reviewer_v3.redaction import redact_sensitive_value
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.actions.action_types import ActionType
+from skyvern.webeye.browser_driver_errors import is_post_dispatch_click_timeout
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.navigation import redact_url_secrets, revalidate_redirect_chain
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.typed_logins import before_typing
-from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
 from skyvern.webeye.utils.page import apply_secret_visual_mask_to_locator, mask_otp_values_in_html
 
 if TYPE_CHECKING:
+    from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
     from skyvern.webeye.actions.actions import Action
     from skyvern.webeye.actions.responses import ActionResult
     from skyvern.webeye.browser_engine import EngineFrame
@@ -58,6 +58,13 @@ _EXTRACT_FORM_FIELDS_JS: str | None = None
 
 class ResolvedSensitiveValue(str):
     """String value whose resolved credential provenance must survive."""
+
+
+def _get_secondary_llm_handler() -> LLMAPIHandler:
+    # The factory loads expensive model libraries that most browser sessions never use.
+    from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
+
+    return get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
 
 
 def _is_pointer_interception_error(exc: Exception) -> bool:
@@ -1904,7 +1911,7 @@ class SkyvernPage(Page):
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
 
-            json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            json_response = await _get_secondary_llm_handler()(
                 prompt=prompt_text,
                 prompt_name="form-field-mapper",
                 organization_id=org_id,
@@ -2330,7 +2337,7 @@ class SkyvernPage(Page):
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
 
-            result = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            result = await _get_secondary_llm_handler()(
                 prompt=prompt_text,
                 prompt_name="form-validate-mapping",
                 organization_id=org_id,
@@ -2968,7 +2975,7 @@ class SkyvernPage(Page):
             org_id = skyvern_ctx.organization_id if skyvern_ctx else None
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
-            json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            json_response = await _get_secondary_llm_handler()(
                 prompt=prompt,
                 prompt_name="select-from-group",
                 organization_id=org_id,
@@ -3224,7 +3231,7 @@ class SkyvernPage(Page):
             org_id = skyvern_ctx.organization_id if skyvern_ctx else None
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
-            json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            json_response = await _get_secondary_llm_handler()(
                 prompt=prompt,
                 prompt_name="batch-form-fill-plan",
                 organization_id=org_id,
@@ -3645,7 +3652,7 @@ class SkyvernPage(Page):
             skyvern_ctx = skyvern_context.current()
             org_id = skyvern_ctx.organization_id if skyvern_ctx else None
 
-            result = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            result = await _get_secondary_llm_handler()(
                 prompt=prompt_text,
                 prompt_name="quality-audit",
                 organization_id=org_id,

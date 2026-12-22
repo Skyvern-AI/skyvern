@@ -47,7 +47,7 @@ _SKYVERN_PAGE_MODULE = "skyvern.core.script_generations.skyvern_page"
 
 
 def is_skyvern_page(page: Any) -> bool:
-    # Importing skyvern_page loads the whole server graph, and an instance cannot exist before its module does.
+    # Importing skyvern_page costs time and memory at boot, and an instance cannot exist before its module does.
     module = sys.modules.get(_SKYVERN_PAGE_MODULE)
     return module is not None and isinstance(page, module.SkyvernPage)
 

@@ -45,6 +45,7 @@ from skyvern.forge.sdk.services.credentials import (
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
 from skyvern.utils.contained_effects import contained_effect
+from skyvern.utils.phone_validation import normalize_identifier
 from skyvern.utils.url_validators import (
     BLOCKED_HOST_ALLOWLIST_HINT,
     SAFE_REDIRECT_STATUS_CODES,
@@ -55,6 +56,10 @@ from skyvern.utils.url_validators import (
 LOG = structlog.get_logger()
 
 _RAW_OTP_REPARSE_LIMIT = 3
+# The LLM sometimes answers "no code" for a message that holds one, so a wait reads a stored message up to this often.
+_STORED_OTP_MAX_READINGS = 3
+# A slow reading takes up to 20 s, and the next tick comes 10 s after it. A later reread could delay the last read.
+_REREAD_MARGIN = timedelta(seconds=30)
 
 # How far before its call a magic_link() poll may look. A link's email is often sent while the
 # triggering click is still settling, so a strict call-time anchor filters out the very link the
@@ -65,6 +70,8 @@ MAGIC_LINK_ANCHOR_GRACE = timedelta(seconds=60)
 @dataclass
 class RawOTPVerificationContext:
     misses: set[tuple[str, OTPType]] = field(default_factory=set)
+    # How often a stored message was read without the expected value. A miss is not read again in this wait.
+    readings: Counter[tuple[str, OTPType]] = field(default_factory=Counter)
     # Types that were present but rejected for not matching expected_otp_type; lets a caller
     # that times out say which kind of OTP did arrive instead of only that none matched.
     observed_otp_types: set[OTPType] = field(default_factory=set)
@@ -79,6 +86,7 @@ class RawOTPVerificationContext:
     other_run_row_ids: set[str] = field(default_factory=set)
     expired_row_ids: set[str] = field(default_factory=set)
     rejected_row_ids: set[str] = field(default_factory=set)
+    other_credential_row_ids: set[str] = field(default_factory=set)
     # A strict request reads only codes bound to this run's request, so "nothing stored" would overstate.
     strict_request: bool = False
 
@@ -253,6 +261,7 @@ def otp_sources_checked(
                 len(raw_context.rejected_row_ids),
                 "was already tried" if len(raw_context.rejected_row_ids) == 1 else "were already tried",
             ),
+            (len(raw_context.other_credential_row_ids), "belonged to another credential"),
         )
         if count
     ]
@@ -365,6 +374,13 @@ _DOMAIN_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private
 # Six digits minimum keeps a footer year glued to the company name ("2026Example") out of the candidates.
 _GLUED_DIGIT_RUN_PATTERN = re.compile(r"(?<![A-Za-z0-9])([0-9]{6,8})(?=[A-Z][a-z])")
 _ALL_DIGITS_PATTERN = re.compile(r"[0-9]+")
+# A word of the text can be stuck to a code: "PIN482913", "482913This", "482913Expires10". One letter, two capitals, or
+# two letters between digits belong to the code: "B482913", "AB1234", "482913Ab56".
+_WORD_BEFORE = r"(?:(?<=[A-Za-z][a-z])|(?<=[A-Z]{3}))(?<![0-9][A-Za-z]{2})"
+_WORD_AFTER = r"(?=[A-Za-z][a-z]|[A-Z]{3})(?![A-Za-z]{2}[0-9])"
+_DIGITS_AT_WORD_PATTERN = re.compile(
+    rf"{_WORD_BEFORE}[0-9]{{4,8}}(?:{_WORD_AFTER}|(?![A-Za-z0-9]))|(?<![A-Za-z0-9])[0-9]{{4,8}}{_WORD_AFTER}"
+)
 TOTP_WEBHOOK_EXPECTED_RESPONSE_SHAPE = '{"verification_code":"123456"}'
 # Recovers the verification_code value when the surrounding JSON is malformed
 # (e.g. unescaped quotes inside a relayed email). Assumes verification_code is
@@ -416,7 +432,22 @@ class OTPResultParsedByLLM(BaseModel):
     reasoning: str = Field(..., description="The reasoning of the OTP code.")
     otp_type: OTPType | None = Field(None, description="The type of the OTP code.")
     otp_value_found: bool = Field(..., description="Whether the OTP value is found.")
-    otp_value: str | None = Field(None, description="The OTP value.")
+    otp_number: int | None = Field(None, description="The number that stands in front of the OTP value in the prompt.")
+    otp_value: str | None = Field(None, description="The OTP value, when it has no number.")
+
+
+_DECLINED_PATTERN = re.compile(
+    r"\bI(?:\s+(?:can(?:no|.?)t|won.?t|will not|am unable|decline)|.m unable)\b"
+    r"(?!\s+(?:to\s+)?(?:find|locate|see|determine)\b)",
+    re.IGNORECASE,
+)
+
+
+def _otp_miss_reason(otp_result: OTPResultParsedByLLM) -> str:
+    """Name why a reading gave no value. The LLM's reasoning can quote the message, so the log gets only this name."""
+    if otp_result.otp_value_found:
+        return "position wrong"
+    return "declined" if _DECLINED_PATTERN.search(otp_result.reasoning) else "no code"
 
 
 def _clean_url(url: str) -> str:
@@ -425,6 +456,60 @@ def _clean_url(url: str) -> str:
     href carries, so a query separator is the real & rather than the encoded source bytes. A full
     html.unescape would corrupt a plain-text link whose query parameter is a legacy entity (&copy=1)."""
     return _AMPERSAND_ENTITY_PATTERN.sub("&", url).rstrip(".,;:!?")
+
+
+def _number_otp_candidates(content: str) -> tuple[str, dict[int, str]]:
+    """Number the links and the possible codes, because an LLM that has to repeat a sign-in code often declines."""
+    candidates: dict[int, str] = {}
+
+    def number(candidate: str) -> str:
+        candidates[len(candidates) + 1] = candidate
+        return f"<<{len(candidates)}>>{candidate}"
+
+    def number_code(match: re.Match[str]) -> str:
+        token = match.group()
+        code = _CODE_SEPARATOR_PATTERN.sub("", token)
+        if len(code) < 4 or not (code.isupper() or any(char.isdigit() for char in code)):
+            return token
+        digit_runs = _DIGITS_AT_WORD_PATTERN.findall(token)
+        if not digit_runs:
+            return number(token)
+        # HTML-to-text output can glue a code to a word ("Code482913This"); only the LLM can tell that from a code.
+        return f"{number(token)} (digits only: {', '.join(map(number, digit_runs))})"
+
+    # A marker that the message holds itself must not pass for one of ours.
+    content = re.sub("<(?=<)", "< ", content)
+    parts = re.split(rf"({_URL_IN_TEXT_PATTERN.pattern})", content, flags=re.IGNORECASE)
+    numbered = [
+        number(part) if index % 2 else _CODE_CANDIDATE_PATTERN.sub(number_code, part)
+        for index, part in enumerate(parts)
+    ]
+    return "".join(numbered), candidates
+
+
+def _clean_otp(value: str) -> str:
+    return _clean_url(value) if "://" in value else _CODE_SEPARATOR_PATTERN.sub("", value)
+
+
+def _located_otp_value(content: str, candidates: dict[int, str], otp_result: OTPResultParsedByLLM) -> str | None:
+    """Take the OTP out of ``content``; None when the LLM found none or named a string that cannot be one."""
+    if not otp_result.otp_value_found:
+        return None
+    if otp_result.otp_number is not None:
+        located = candidates.get(otp_result.otp_number)
+    else:
+        located = otp_result.otp_value
+    if not located:
+        return None
+    if otp_result.otp_type not in (None, OTPType.MAGIC_LINK if "://" in located else OTPType.TOTP):
+        return None
+    value = _clean_otp(located)
+    if otp_result.otp_number is None:
+        # The LLM wrote this value itself, so it must be a whole string of the message. A code in a link does not count.
+        strings = [*candidates.values(), *_CODE_CANDIDATE_PATTERN.findall(_URL_IN_TEXT_PATTERN.sub(" ", content))]
+        if value not in map(_clean_otp, strings):
+            return None
+    return value
 
 
 def _verbatim_otp_value(content: str, otp_type: OTPType | None, llm_value: str | None) -> str | None:
@@ -533,10 +618,11 @@ async def parse_otp_login(
     content: str,
     organization_id: str,
     enforced_otp_type: OTPType | None = None,
+    reading: int = 1,
 ) -> OTPValue | None:
     # Gate the paid extraction before spending on the LLM: an org that is out of
     # credits should not incur the secondary-LLM cost only to be charged for it.
-    if not await app.AGENT_FUNCTION.has_sufficient_credit_for_otp_parse(organization_id):
+    if reading == 1 and not await app.AGENT_FUNCTION.has_sufficient_credit_for_otp_parse(organization_id):
         LOG.info("Skipping OTP parse; organization has insufficient credits", organization_id=organization_id)
         raise InsufficientCreditsForOTPParse
     # A bare magic-link URL is the entire message: store it verbatim and skip the LLM entirely, so a
@@ -546,17 +632,19 @@ async def parse_otp_login(
     if enforced_otp_type in (None, OTPType.MAGIC_LINK) and _BARE_URL_PATTERN.match(stripped_content):
         await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
         return OTPValue(value=_clean_url(stripped_content), type=OTPType.MAGIC_LINK)
+    prompt_content, candidates = _number_otp_candidates(content) if enforced_otp_type else (content, {})
     prompt = prompt_engine.load_prompt(
         "parse-otp-login",
-        content=content,
+        content=prompt_content,
         enforced_otp_type=enforced_otp_type.value if enforced_otp_type else None,
     )
     resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
         prompt=prompt, prompt_name="parse-otp-login", organization_id=organization_id
     )
-    # The LLM call succeeded, so the extraction work is billable regardless of
+    # The LLM call succeeded, so the extraction work is billable once, regardless of
     # whether a code is ultimately found. Charging is best-effort and never raises.
-    await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
+    if reading == 1:
+        await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
     try:
         otp_result = OTPResultParsedByLLM.model_validate(resp)
     except ValidationError as e:
@@ -569,18 +657,22 @@ async def parse_otp_login(
             exception_type=type(e).__name__,
         )
         return None
+    if enforced_otp_type:
+        value = _located_otp_value(content, candidates, otp_result)
+    elif otp_result.otp_value_found:
+        value = _verbatim_otp_value(content, otp_result.otp_type, otp_result.otp_value)
+    else:
+        value = None
     LOG.info(
         "OTP Login Parser Response",
         enforced_otp_type=enforced_otp_type,
         otp_type=otp_result.otp_type,
         otp_value_found=otp_result.otp_value_found,
-        otp_length=len(otp_result.otp_value) if otp_result.otp_value else 0,
+        otp_length=len(value) if value else 0,
+        miss_reason=None if value else _otp_miss_reason(otp_result),
+        reading=reading,
     )
-    if otp_result.otp_value_found and otp_result.otp_value:
-        verbatim_value = _verbatim_otp_value(content, otp_result.otp_type, otp_result.otp_value)
-        if verbatim_value:
-            return OTPValue(value=verbatim_value, type=otp_result.otp_type)
-    return None
+    return OTPValue(value=value, type=otp_result.otp_type) if value else None
 
 
 def _is_mfa_like_parameter_key(key: object) -> bool:
@@ -1533,6 +1625,7 @@ async def poll_otp_value(
                     rejected_code_hash=rejected_code_hash,
                     multi_field_expected_digits=multi_field_expected_digits,
                     surface_magic_link=surface_magic_link,
+                    may_reread=read_at_deadline or timeout_datetime - now > _REREAD_MARGIN,
                 )
         except FailedToGetTOTPVerificationCode as e:
             consecutive_failures += 1
@@ -1815,6 +1908,7 @@ async def _get_otp_value_from_db(
     multi_field_expected_digits: int | None = None,
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
+    may_reread: bool = True,
 ) -> OTPValue | None:
     context = raw_context or RawOTPVerificationContext()
     if otp_request_id is not None:
@@ -1891,9 +1985,34 @@ async def _get_otp_value_from_db(
         *((row, True) for row in raw_rows),
     ]
     candidates.sort(key=lambda candidate: candidate[0].created_at, reverse=True)
+    # A lookup for a forwarding address also finds group mail, which is filed under the group. Where folders or roles
+    # limit credentials, one on the group keeps that mail, because this run was checked for the asked address only.
+    groups = {normalize_identifier(row.totp_identifier) for row, _ in candidates if "@" in row.totp_identifier}
+    kept_groups: set[str] = set()
+    for group in groups - {normalize_identifier(totp_identifier)}:
+        try:
+            await app.AGENT_FUNCTION.enforce_task_totp_credential_use(None, organization_id, group)
+        except PermissionError:
+            kept_groups.add(group)
+    kept_row_ids = {
+        row.totp_code_id for row, _ in candidates if normalize_identifier(row.totp_identifier) in kept_groups
+    }
+    candidates = [row for row in candidates if row[0].totp_code_id not in kept_row_ids]
+    # A wait outlasts the lookup window, so a kept row still counts later; one that only a failed check kept does not.
+    context.other_credential_row_ids |= kept_row_ids
+    context.other_credential_row_ids -= {row.totp_code_id for row, _ in candidates}
+    # A message without a result is read again after all others, one per tick and the newest first, so it delays no
+    # first reading. An older message whose code is stored, or is found at its first reading, still wins over it.
+    walk = [(row, is_raw, False) for row, is_raw in candidates]
+    if may_reread:
+        walk += [
+            (row, is_raw, True)
+            for row, is_raw in candidates
+            if (row.totp_code_id, expected_otp_type) in context.readings
+        ]
     attempts = 0
     surfacing = surface_magic_link
-    for row, is_raw in candidates:
+    for row, is_raw, is_reread in walk:
         if (
             (row.workflow_run_id and workflow_run_id and row.workflow_run_id != workflow_run_id)
             or (row.workflow_id and workflow_id and row.workflow_id != workflow_id)
@@ -1941,15 +2060,20 @@ async def _get_otp_value_from_db(
         if expected_otp_type is None:
             continue
         cache_key = (row.totp_code_id, expected_otp_type)
-        if cache_key in context.misses:
+        if cache_key in context.misses or is_reread != (cache_key in context.readings):
             continue
-        if attempts >= _RAW_OTP_REPARSE_LIMIT:
+        if attempts >= (1 if is_reread else _RAW_OTP_REPARSE_LIMIT):
             # Defer unchecked newer content to the next tick instead of
             # returning a potentially invalidated older value.
             return None
         attempts += 1
         try:
-            otp_value = await parse_otp_login(row.content, organization_id, enforced_otp_type=expected_otp_type)
+            otp_value = await parse_otp_login(
+                row.content,
+                organization_id,
+                enforced_otp_type=expected_otp_type,
+                reading=context.readings[cache_key] + 1,
+            )
         except InsufficientCreditsForOTPParse:
             # Unlike a transient failure, a later tick cannot parse this row either, so its link is the best answer.
             return link_to_surface
@@ -1965,7 +2089,9 @@ async def _get_otp_value_from_db(
             # next polling tick retries the newest content.
             return None
         if otp_value is None or otp_value.get_otp_type() != expected_otp_type:
-            context.misses.add(cache_key)
+            context.readings[cache_key] += 1
+            if context.readings[cache_key] >= _STORED_OTP_MAX_READINGS:
+                context.misses.add(cache_key)
             if otp_value is not None:
                 context.observed_otp_types.add(otp_value.get_otp_type())
             if link_to_surface is not None:

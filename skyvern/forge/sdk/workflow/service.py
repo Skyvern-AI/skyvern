@@ -92,6 +92,7 @@ from skyvern.exceptions import (
     WorkflowNotFound,
     WorkflowNotFoundForWorkflowRun,
     WorkflowRetryAttemptLookupError,
+    WorkflowRunCreditsExhausted,
     WorkflowRunNotFound,
     WorkflowRunParameterPersistenceError,
     get_user_facing_exception_message,
@@ -559,6 +560,7 @@ from skyvern.services.webhook_delivery import (
     refine_exhausted_webhook_delivery,
     status_code_from_exception,
 )
+from skyvern.services.workflow_schedule_service import pause_schedule_after_credits_exhausted
 from skyvern.services.workflow_script_service import (  # noqa: F401 -- re-exported; several tests import it from this module
     BLOCK_TYPES_THAT_SHOULD_BE_CACHED,
     create_script_version_from_review,
@@ -9845,6 +9847,13 @@ class WorkflowService:
             )
             if failed_run is None:
                 return await self.get_workflow_run(workflow_run_id=workflow_run_id, organization_id=organization_id)
+            if isinstance(error, WorkflowRunCreditsExhausted) and attempt_number == 1:
+                with contained_effect(
+                    "pause of a schedule out of credits",
+                    workflow_run_id=workflow_run_id,
+                    workflow_schedule_id=workflow_run.workflow_schedule_id,
+                ):
+                    await pause_schedule_after_credits_exhausted(workflow_run)
             workflow_run = failed_run
             await self.clean_up_workflow(
                 workflow=workflow,
@@ -21129,7 +21138,12 @@ class WorkflowService:
             browser_state=browser_state,
         )
         if should_redact:
-            har_data = await asyncio.to_thread(redact_har_bytes, har_data, secret_values)
+            saved_values = (
+                app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(workflow_run.workflow_run_id)
+                if redaction_enabled or settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS
+                else set()
+            )
+            har_data = await asyncio.to_thread(redact_har_bytes, har_data, secret_values, saved_values=saved_values)
         if settings.SKYVERN_SUBMISSION_SIGNAL_SHADOW:
             submission_shadow.schedule_submission_signal_shadow(
                 har_data=har_data,

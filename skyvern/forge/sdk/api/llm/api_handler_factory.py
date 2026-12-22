@@ -442,6 +442,7 @@ DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
         "extract-text-from-image",
         "match-email",
         "match-emails",
+        "parse-otp-login",
         "pdf-fill-field-mapping",
         "pdf-fill-flat-placement",
         "split-pdf",

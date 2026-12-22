@@ -169,7 +169,7 @@ class _LeanHTMLParser(HTMLParser):
         # handler), but offset is a per-line column, so it must be rebased onto its line start.
         lineno, column = self.getpos()
         position = self._line_starts[lineno - 1] + column
-        return ";" if self._source[position:].startswith(f"{reference};") else ""
+        return ";" if self._source.startswith(f"{reference};", position) else ""
 
     def handle_comment(self, data: str) -> None:
         if self.suppressed_tag is None:

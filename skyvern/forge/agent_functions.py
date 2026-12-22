@@ -178,6 +178,7 @@ if TYPE_CHECKING:
         DocumentFailureReceipt,
         NavigationObservation,
         RecordingPage,
+        VisibilityWaitObservation,
     )
     from skyvern.forge.sdk.workflow.models.tags import CallerType
     from skyvern.forge.sdk.workflow.models.workflow import (
@@ -495,6 +496,8 @@ class CodeBlockEngineFailure:
     # Unredacted; associated_navigation_output masks it where it is persisted.
     document_failure: DocumentFailureReceipt | None = None
     navigation_observation: NavigationObservation | None = None
+    # Read by the worker, for the block row only.
+    visibility_wait_observation: VisibilityWaitObservation | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None
@@ -3985,13 +3988,13 @@ class AgentFunction:
                             source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
                             source_context.remember_message(credential_id, candidate.message_id)
                             return None
-                        except Exception:
+                        except Exception as exc:
                             LOG.warning(
                                 "Failed to parse email OTP candidate",
                                 source=source.name,
                                 credential_id=credential_id,
                                 message_id=candidate.message_id,
-                                exc_info=True,
+                                exception_type=type(exc).__name__,
                             )
                             continue
                         source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))

@@ -14,6 +14,8 @@ from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.models import (
+    OrganizationForwardingAddressModel,
+    OrganizationInboundEmailModel,
     OTPRequestAcquisitionModel,
     OTPRequestBindingModel,
     TOTPCodeModel,
@@ -21,6 +23,7 @@ from skyvern.forge.sdk.db.models import (
 )
 from skyvern.forge.sdk.encrypt.base import TokenDecryptionError
 from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field, stored_totp_fields, totp_code_digest
+from skyvern.forge.sdk.schemas.email_forwarding import ForwardingMatchMode
 from skyvern.forge.sdk.schemas.totp_codes import (
     OTPType,
     RawTOTPCode,
@@ -83,10 +86,39 @@ def _is_duplicate_strict_webhook_code(error: IntegrityError) -> bool:
     )
 
 
+def _relayed_through(forwarding_address: str) -> ColumnElement[bool]:
+    """Match group mail, filed under the group, by the ``original_recipient`` address it came through.
+    In that mode only the inbox row of group mail names an original sender."""
+    inbox = OrganizationInboundEmailModel
+    address = OrganizationForwardingAddressModel
+    return (
+        select(1)
+        .select_from(inbox)
+        .join(address, address.forwarding_address_id == inbox.forwarding_address_id)
+        .where(
+            # The inbox has a unique index on (organization_id, external_message_id) and none on totp_code_id.
+            inbox.organization_id == TOTPCodeModel.organization_id,
+            inbox.external_message_id == TOTPCodeModel.external_message_id,
+            inbox.totp_code_id == TOTPCodeModel.totp_code_id,
+            # The scrubber clears a code before its inbox row; a cleared code must not match.
+            inbox.original_recipient == TOTPCodeModel.totp_identifier,
+            inbox.original_sender.is_not(None),
+            address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT,
+            func.lower(address.email_address) == forwarding_address,
+        )
+        .correlate(TOTPCodeModel)
+        .exists()
+    )
+
+
 def _identifier_filter(totp_identifier: str) -> ColumnElement[bool]:
     stripped_identifier = totp_identifier.strip()
     if SAFE_EMAIL_ADDRESS_PATTERN.fullmatch(stripped_identifier):
-        return func.lower(TOTPCodeModel.totp_identifier) == normalize_email_address(totp_identifier)
+        normalized_address = normalize_email_address(totp_identifier)
+        return or_(
+            func.lower(TOTPCodeModel.totp_identifier) == normalized_address,
+            _relayed_through(normalized_address),
+        )
     if looks_like_phone_identifier(stripped_identifier):
         return TOTPCodeModel.totp_identifier.in_({totp_identifier, *phone_identifier_candidates(stripped_identifier)})
     return TOTPCodeModel.totp_identifier == totp_identifier
