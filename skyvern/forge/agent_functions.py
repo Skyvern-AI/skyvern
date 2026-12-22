@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Collection, Mapping, Seque
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Protocol, TypedDict, TypeVar
 from uuid import uuid4
 
@@ -3879,6 +3880,10 @@ class AgentFunction:
         """Email code sources a deployment adds after the built-in inbox sources."""
         return []
 
+    async def get_private_email_recipient(self, organization_id: str, workflow_run_id: str) -> str | None:
+        """Return an address only the sender of this run's verification email can know."""
+        return None
+
     async def get_otp_value_from_email(
         self,
         *,
@@ -3906,6 +3911,12 @@ class AgentFunction:
         async with httpx.AsyncClient(timeout=20.0) as client:
             for source in sources:
                 source_context = lookup_context.for_source(source.name)
+                if source.name == "gmail":
+                    source_context.get_private_recipient = (
+                        partial(self.get_private_email_recipient, organization_id, workflow_run_id)
+                        if workflow_run_id and lookup_context.spam_sender_site
+                        else None
+                    )
                 now = datetime.now(timezone.utc)
                 credential_cache_age = (
                     (now - source_context.credential_ids_loaded_at).total_seconds()
