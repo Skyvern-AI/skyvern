@@ -169,14 +169,15 @@ Most browser commands support `--json` for machine-readable output. Commands tha
 Expose your local Chrome to Skyvern Cloud so tasks can access localhost, internal tools, and your existing login sessions.
 
 ```bash
-# Launch with ngrok tunnel and your Chrome profile's cookies/logins
-skyvern browser serve --tunnel --use-local-profile --api-key "${SKYVERN_API_KEY:?Set SKYVERN_API_KEY first}"
+# Launch with ngrok tunnel and your Chrome profile's cookies/logins.
+# The tunnel takes its API key from SKYVERN_API_KEY.
+skyvern browser serve --tunnel --use-local-profile
 
 # Use a specific Chrome profile
-skyvern browser serve --tunnel --use-local-profile --chrome-profile-name "Profile 2" --api-key "${SKYVERN_API_KEY:?Set SKYVERN_API_KEY first}"
+skyvern browser serve --tunnel --use-local-profile --chrome-profile-name "Profile 2"
 
 # Headless mode (--json cannot be combined with --tunnel)
-skyvern browser serve --tunnel --headless --api-key "${SKYVERN_API_KEY:?Set SKYVERN_API_KEY first}"
+skyvern browser serve --tunnel --headless
 ```
 
 The `--use-local-profile` flag clones cookies and saved passwords from your Chrome profile into the served browser. Your original profile is never modified, and it works while Chrome is open.
