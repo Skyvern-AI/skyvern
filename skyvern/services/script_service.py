@@ -141,6 +141,7 @@ from skyvern.schemas.scripts import (
 )
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, FileDownloadTarget, FileStorageType, FileType
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.css_selector import build_action_summaries_with_timing
 from skyvern.utils.script_file_paths import SCRIPT_FILE_PATH_ERROR, normalize_script_file_path
 from skyvern.utils.templating import reject_jinja_transformations_on_variable
@@ -154,6 +155,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     download_filename_from_suffix,
 )
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat
+from skyvern.webeye.typed_logins import begin_block
 
 LOG = structlog.get_logger()
 jinja_sandbox_env = SandboxedEnvironment()
@@ -592,6 +594,7 @@ async def _create_workflow_block_run_and_task(
     context = skyvern_context.current()
     if not context or not context.workflow_run_id or not context.organization_id:
         return None, None, None
+    context.typing_block = None
     workflow_run_id = context.workflow_run_id
     organization_id = context.organization_id
 
@@ -782,6 +785,12 @@ async def _create_workflow_block_run_and_task(
 
         context.step_id = step_id
         context.task_id = task_id
+        if task_id:
+            with contained_effect("typed login block"):
+                start_url = url
+                if not start_url and (script_run := script_run_context_manager.get_run_context()):
+                    start_url = script_run.page.url
+                begin_block(context, task_id, block_type, start_url, scripted=True)
         # Set for archive accumulator DB rows. Overwritten at the start of each block,
         # so no explicit clear is needed between sequential blocks.
         context.workflow_run_block_id = workflow_run_block_id

@@ -155,6 +155,7 @@ from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
 from skyvern.webeye.actions.handler import single_target_click
+from skyvern.webeye.typed_logins import begin_block
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -1201,6 +1202,7 @@ async def _run_page(state: _RunState) -> AsyncIterator[ScriptSkyvernPage]:
         step.step_id,
         state.workflow_run_block_id,
     )
+    begin_block(context, task.task_id, BlockType.AGENT_STEP, None, scripted=True)
     try:
         if state.page is not None:
             page, state.page = state.page, None

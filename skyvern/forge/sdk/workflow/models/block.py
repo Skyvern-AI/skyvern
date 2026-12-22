@@ -2396,15 +2396,22 @@ class Block(BaseModel, abc.ABC):
         current_index: int | None = None,
         **kwargs: dict,
     ) -> BlockResult:
-        result = await self._execute_to_block_result(
-            workflow_run_id,
-            parent_workflow_run_block_id,
-            organization_id,
-            browser_session_id,
-            current_value,
-            current_index,
-            **kwargs,
-        )
+        if (context := skyvern_context.current()) is not None:
+            previous_typing_block = context.typing_block
+            context.typing_block = None
+        try:
+            result = await self._execute_to_block_result(
+                workflow_run_id,
+                parent_workflow_run_block_id,
+                organization_id,
+                browser_session_id,
+                current_value,
+                current_index,
+                **kwargs,
+            )
+        finally:
+            if context is not None:
+                context.typing_block = previous_typing_block
         self.record_result_outcome(workflow_run_id, result)
         return result
 

@@ -41,7 +41,8 @@ from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.navigation import redact_url_secrets
-from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
+from skyvern.webeye.typed_logins import before_typing
 from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
 from skyvern.webeye.utils.page import apply_secret_visual_mask_to_locator, mask_otp_values_in_html
 
@@ -240,7 +241,7 @@ class SkyvernPage(Page):
         return False
 
     async def _mask_secret_field(self, locator: Locator, original_value: str, value: str, timeout: float) -> None:
-        await cover_typed_redacted_values(None, locator, value)
+        await before_typing(self._working_frame or self.page, locator, value)
         # A vault card number or CVV is masked whatever the run's Mask Secrets setting: the mask is CSS-only.
         if (
             settings.ENABLE_SECRET_VISUAL_MASKING
@@ -1090,7 +1091,7 @@ class SkyvernPage(Page):
 
         # Clear existing value and type character-by-character to trigger autocomplete
         await locator.clear(timeout=timeout)
-        await handler_utils.input_sequentially(locator, value, timeout=timeout)
+        await handler_utils.input_sequentially(locator, value, timeout=timeout, realm=self._working_frame or self.page)
 
         # Poll for dropdown options to appear (check every 0.3s up to wait_seconds)
         option_locators: list[Locator] = []
@@ -1126,7 +1127,9 @@ class SkyvernPage(Page):
                 "fill_autocomplete: value cleared after Enter, retrying with longer wait",
             )
             await locator.clear(timeout=timeout)
-            await handler_utils.input_sequentially(locator, value, timeout=timeout)
+            await handler_utils.input_sequentially(
+                locator, value, timeout=timeout, realm=self._working_frame or self.page
+            )
             await asyncio.sleep(3.0)  # longer wait for slow API responses
             option_locators = await self._find_autocomplete_options(option_selector)
             if not option_locators:
@@ -2117,7 +2120,7 @@ class SkyvernPage(Page):
                     await asyncio.sleep(0.3)
                     await locator.fill("")
                     search_text = str_value.split(",")[0].strip()[:25]
-                    await cover_typed_redacted_values(None, locator, search_text)
+                    await before_typing(self._working_frame or self.page, locator, search_text)
                     await self.page.keyboard.type(search_text, delay=50)
                     await asyncio.sleep(0.5)
                     option = self._locator_scope.locator('[class*="select__option"]:visible').first

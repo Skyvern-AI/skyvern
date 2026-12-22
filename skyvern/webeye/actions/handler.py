@@ -287,7 +287,7 @@ from skyvern.webeye.navigation import (
     revalidate_redirect_chain,
 )
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
-from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -303,6 +303,7 @@ from skyvern.webeye.scraper.scraper import (
     structural_identity,
     trim_element_tree,
 )
+from skyvern.webeye.typed_logins import before_typing, record_typed_login
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.dom import (
     COMMON_INPUT_TAGS,
@@ -9415,6 +9416,7 @@ async def _fill_multi_field_totp_group(
 
         page_url_before_stream = _multi_field_totp_page_url(page)
         await elements[0].focus()
+        record_typed_login(elements[0].get_frame(), code)
         try:
             await asyncio.wait_for(page.keyboard.type(code), timeout=_MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS)
             stream_completed = True
@@ -10167,7 +10169,7 @@ async def _handle_input_text_action(
         if computer_surface is not None:
             await computer_surface.type_text(cua_text)
         else:
-            await cover_typed_redacted_values(page, None, cua_text)
+            await before_typing(page, None, cua_text)
             await EventStrategyFactory.type_text(page, None, cua_text)
         return [ActionSuccess()]
 
@@ -12780,7 +12782,7 @@ async def handle_paste_text_action(
         except Exception as e:
             LOG.info("paste_text: clipboard write unavailable on this page", exc_info=True)
             return [ActionFailure(e)]
-        await cover_typed_redacted_values(page, None, paste_text)
+        await before_typing(page, None, paste_text)
         try:
             await handler_utils.keypress(page, ["ControlOrMeta", "v"])
         finally:

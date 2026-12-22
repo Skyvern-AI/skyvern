@@ -29,7 +29,7 @@ def origin_of(url: str | None) -> BrowserOrigin | None:
     return canonicalize_origin(raw)
 
 
-def site_of(url: str | None) -> tuple[str, int | None, str] | None:
+def site_of(url: str | None, extract: tldextract.TLDExtract | None = None) -> tuple[str, int | None, str] | None:
     """A URL's site: scheme and port alongside its domain under the public suffix.
 
     Scheme and port ride along so a site-wide grant moves between a site's hosts without also
@@ -38,7 +38,7 @@ def site_of(url: str | None) -> tuple[str, int | None, str] | None:
     origin = origin_of(url)
     if origin is None:
         return None
-    extracted = _SITE_EXTRACT(origin.host)
+    extracted = (extract or _SITE_EXTRACT)(origin.host)
     # tldextract renamed this property; read the new name where the installed version has it.
     site = (
         extracted.top_domain_under_public_suffix
@@ -48,14 +48,14 @@ def site_of(url: str | None) -> tuple[str, int | None, str] | None:
     return (origin.scheme, origin.port, site) if site else None
 
 
-def same_site(current_url: str | None, granted_url: str) -> bool:
-    current, granted = site_of(current_url), site_of(granted_url)
+def same_site(current_url: str | None, granted_url: str, extract: tldextract.TLDExtract | None = None) -> bool:
+    current, granted = site_of(current_url, extract), site_of(granted_url, extract)
     return bool(current and granted and current == granted)
 
 
-def same_release_scope(current_url: str | None, granted_url: str) -> bool:
+def same_release_scope(current_url: str | None, granted_url: str, extract: tldextract.TLDExtract | None = None) -> bool:
     """Same site, or same origin for hosts without a registrable domain (localhost, bare IPs)."""
-    return same_site(current_url, granted_url) or same_origin(current_url, granted_url)
+    return same_site(current_url, granted_url, extract) or same_origin(current_url, granted_url)
 
 
 def same_origin(current_url: str | None, granted_url: str) -> bool:
@@ -70,8 +70,8 @@ class LoginSite:
     url: str
     whole_site: bool
 
-    def admits(self, page_url: str | None) -> bool:
-        return same_release_scope(page_url, self.url) if self.whole_site else same_origin(page_url, self.url)
+    def admits(self, page_url: str | None, extract: tldextract.TLDExtract | None = None) -> bool:
+        return same_release_scope(page_url, self.url, extract) if self.whole_site else same_origin(page_url, self.url)
 
 
 def describe_release_scope(url: str | None, *, whole_site: bool = True) -> str | None:

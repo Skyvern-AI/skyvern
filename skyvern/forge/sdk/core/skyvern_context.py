@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     # must not pull a service module at import time. String annotation below.
     from skyvern.services.script_reviewer_v3.budget import RunBudget
     from skyvern.webeye.actions.actions import Action
+    from skyvern.webeye.typed_logins import TypingBlock
     from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveReceipt
 
 
@@ -761,6 +762,7 @@ class SkyvernContext:
     task_id: str | None = None
     step_id: str | None = None
     engine: RunEngine | None = None
+    typing_block: TypingBlock | None = field(default=None, repr=False, compare=False)
     workflow_id: str | None = None
     workflow_permanent_id: str | None = None
     workflow_run_id: str | None = None
