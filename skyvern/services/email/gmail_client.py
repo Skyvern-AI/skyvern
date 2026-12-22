@@ -113,7 +113,6 @@ async def get_json(
     access_token: str,
     params: dict[str, Any] | None = None,
     max_response_bytes: int | None = EMAIL_MAX_RESPONSE_BYTES,
-    empty_ok: bool = False,
 ) -> dict[str, Any]:
     try:
         response = await _send(
@@ -132,7 +131,7 @@ async def get_json(
         ) from None
     if response.is_success:
         # Gmail answers 204 without a body when a message search selects fields and nothing matches.
-        if empty_ok and response.status_code == 204:
+        if response.status_code == 204 and url == f"{GMAIL_API_BASE}/users/me/messages":
             return {}
         return response.json() or {}
 
