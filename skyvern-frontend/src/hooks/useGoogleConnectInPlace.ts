@@ -10,6 +10,7 @@ import {
   googleOAuthPopupAuthorizeUrl,
   markGoogleOAuthPopup,
 } from "@/routes/integrations/googleOAuthPopup";
+import { useConnectOnWebsite, type WebsitePage } from "./useConnectOnWebsite";
 import {
   googleAccountConnectedToast,
   useGoogleOAuthCredentials,
@@ -32,9 +33,13 @@ export function broadcastGooglePopupResult(
   }
 }
 
-export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
+export function useGoogleConnectInPlace(
+  onConnected: (id: string) => void,
+  websitePage?: WebsitePage,
+) {
   const { startAuthorize } = useGoogleOAuthCredentials({ enabled: false });
   const { toast } = useToast();
+  const connectOnWebsite = useConnectOnWebsite();
   const pending = useRef<{ state: string; credentialId?: string } | null>(null);
   const channelReady = useRef(false);
   const callback = useRef(onConnected);
@@ -79,6 +84,7 @@ export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
     credentialId?: string;
     setAccount?: boolean;
   }) => {
+    if (connectOnWebsite("Google", websitePage)) return;
     if (!channelReady.current) {
       toast({
         title: "Google sign-in is unavailable in this browser",
