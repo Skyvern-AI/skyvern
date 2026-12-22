@@ -59,6 +59,7 @@ import {
   useBrowserTypeOptionsQuery,
 } from "@/routes/workflows/utils";
 import { useResetProfileMutation } from "@/routes/workflows/hooks/useResetProfileMutation";
+import { CallbackUrlWarning } from "@/routes/workflows/components/CallbackUrlWarning";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { updateWorkflowBrowserSessionReuse } from "@/store/WorkflowSettingsStore";
@@ -760,6 +761,10 @@ function WorkflowSettingsEditorBody({
                 setLocalWebhookUrl(event.target.value);
                 update({ webhookCallbackUrl: event.target.value });
               }}
+            />
+            <CallbackUrlWarning
+              url={localWebhookUrl}
+              followersAbove={Boolean(workflowPermanentId)}
             />
           </div>
         </SettingsGroup>
