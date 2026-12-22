@@ -1,5 +1,6 @@
-// PostHog event names keep their pre-rename bytes so insights and funnels stay continuous.
+// PostHog names from before the rename keep their bytes, so funnels stay continuous. New names begin with `ember.`.
 export const EMBER_EVENTS = {
+  emptyChatShown: "ember.empty_chat.shown",
   messageSent: "copilot.message.sent",
   turnFailed: "copilot.turn.failed",
   turnRecovered: "copilot.turn.recovered",

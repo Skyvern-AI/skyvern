@@ -3,6 +3,8 @@
 export function composerPlaceholder({
   queuedPrompt,
   isLoading,
+  emptyChat = false,
+  hasSteps = false,
   isWaitingForLiveBrowser,
   isDemonstrating = false,
   latestTurnIsAsk,
@@ -13,6 +15,8 @@ export function composerPlaceholder({
   // Whether a send adds to the queued message or replaces it (a programmatic one).
   queuedPrompt: "add" | "replace" | null;
   isLoading: boolean;
+  emptyChat?: boolean;
+  hasSteps?: boolean;
   isWaitingForLiveBrowser: boolean;
   isDemonstrating?: boolean;
   latestTurnIsAsk: boolean;
@@ -27,6 +31,10 @@ export function composerPlaceholder({
   if (queuedPrompt === "add") return "Add to the queued message…";
   if (queuedPrompt === "replace") return "Type to replace the queued message…";
   if (isLoading) return "Type to queue a message…";
+  if (emptyChat)
+    return hasSteps
+      ? "Tell Ember what to change. For example: Save the invoice in Google Drive too."
+      : "Describe the job and the website. For example: Download the newest invoice from our supplier portal.";
   if (isWaitingForLiveBrowser) return "Type a prompt to send when ready...";
   // While a question is pending the composer is the text field for the question on screen, so
   // it says so rather than inviting an unrelated new request.
@@ -38,6 +46,6 @@ export function composerPlaceholder({
         ? "Or type your own…"
         : "Type your answer…";
   return skillsAvailable
-    ? "Ask Ember to build or change your workflow, or type / for skills…"
-    : "Ask Ember to build or change your workflow…";
+    ? "Tell Ember what to change, or type / for skills…"
+    : "Tell Ember what to change…";
 }

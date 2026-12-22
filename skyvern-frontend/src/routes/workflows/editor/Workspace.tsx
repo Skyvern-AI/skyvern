@@ -146,6 +146,7 @@ import {
 } from "./workflowYamlDocument";
 import {
   applyYamlCommitMetadata,
+  isDefaultTitle,
   useWorkflowTitleStore,
 } from "@/store/WorkflowTitleStore";
 import { isMacPlatform } from "@/util/platform";
@@ -3175,6 +3176,11 @@ function Workspace({
       {withStudioPaneBoundary(
         EMBER_PANE_CRASH_LABEL,
         <EmberChat
+          isNewAgent={
+            workflow.workflow_definition.blocks.length === 0 &&
+            isDefaultTitle(workflow.title)
+          }
+          hasSteps={nodes.some(isWorkflowBlockNode)}
           templateGuidance={templateGuidance}
           onTemplateGuidanceShown={handleTemplateGuidanceShown}
           organizationId={workflow.organization_id}
