@@ -191,23 +191,31 @@ async def _extract_body_texts(
     payload: dict[str, Any],
     log_otp_failures: bool,
     strip_quotes: bool = False,
+    reply_marker: re.Pattern[str] | None = None,
 ) -> _BodyExtraction:
     render = addressed_body_text if strip_quotes else gmail_client.body_text
+
+    def trim(text: str, alternative: bool) -> str:
+        return reply_marker.split(text, maxsplit=1)[0] if alternative and reply_marker else text
+
     if strip_quotes:
+        parts = payload["parts"]
         texts = [
-            render(decoded, part["mimeType"].casefold())
-            for part in _message_body_parts(payload)
+            trim(render(decoded, part["mimeType"].casefold()), part["alternative"])
+            for part in parts
             if (decoded := _decode(part.get("body", {}).get("data")))
         ]
+        externalized = [(ref, part["alternative"]) for part in parts for ref in _externalized_text_parts(part)]
     else:
         texts = list(_payload_text(payload))
+        externalized = [(ref, False) for ref in _externalized_text_parts(payload)]
     fetched = 0
     failed = 0
     skipped = 0
     attempts = 0
     # Shared per-message budget so the assembled content stays bounded for the parse prompt.
     remaining = _MAX_EXTERNALIZED_TEXT_PART_BYTES
-    for attachment_id, size, mime_type in _externalized_text_parts(payload):
+    for (attachment_id, size, mime_type), alternative in externalized:
         if size is not None and size > remaining:
             skipped += 1
             continue
@@ -263,7 +271,7 @@ async def _extract_body_texts(
         if not decoded:
             failed += 1
             continue
-        texts.append(render(decoded, mime_type))
+        texts.append(trim(render(decoded, mime_type), alternative))
         fetched += 1
         remaining -= len(decoded)
     return _BodyExtraction(
@@ -465,15 +473,15 @@ def _addressed_to(headers: list[dict[str, str]], address: str) -> bool:
     return False
 
 
-def _message_body_parts(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _message_body_parts(payload: dict[str, Any], alternative: bool = False) -> Iterator[dict[str, Any]]:
     mime_type = (payload.get("mimeType") or "").casefold()
     if payload.get("filename") or mime_type == "message/rfc822":
         return
     if mime_type in {"text/plain", "text/html"}:
-        yield payload
+        yield {**payload, "alternative": alternative}
         return
     for part in payload.get("parts") or []:
-        yield from _message_body_parts(part)
+        yield from _message_body_parts(part, alternative or mime_type == "multipart/alternative")
 
 
 async def list_messages_to_address(
@@ -540,6 +548,7 @@ async def list_messages_to_address(
             payload={"parts": parts},
             log_otp_failures=False,
             strip_quotes=True,
+            reply_marker=reply_marker,
         )
         expected_parts = sum(
             bool(body.get("data") or body.get("attachmentId") or body.get("size"))
@@ -552,8 +561,6 @@ async def list_messages_to_address(
         ):
             result.incomplete = True
         texts = extraction.texts
-        if reply_marker is not None and (payload.get("mimeType") or "").casefold() == "multipart/alternative":
-            texts = tuple(reply_marker.split(text, maxsplit=1)[0] for text in texts)
         result.add(
             AddressedMessage(
                 received_at=received,
