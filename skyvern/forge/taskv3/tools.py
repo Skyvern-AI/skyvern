@@ -18164,7 +18164,12 @@ def build_browser_tools(
                     # In the finally, so a handler that resolved a tab and then raised still moves the finish's tab.
                     if (acted := _current_page()) is not None:
                         last_page[:] = [acted]
+                        if unseen_text is not None:
+                            stop_facts = unseen_text.stop_page_facts
+                            if stop_facts is not None and stop_facts[0] is not acted:
+                                unseen_text.stop_page_facts = None
                 page = _current_page()
+                prior_read_page = _read_page[0] if _read_page else None
                 if spec_name in ("observe", "get_html", "look"):
                     if result.status == "ok" and page is not None:
                         _read_page[:] = [page]
@@ -18257,6 +18262,23 @@ def build_browser_tools(
                     return _with_delta_section(result, flush + before_section)
                 _read_succeeded(page)
                 if spec_name == "observe":
+                    if unseen_text is not None:
+                        stop_facts = unseen_text.stop_page_facts
+                        unseen_text.stop_page_facts = None
+                        before_observe = text_baselines.get(page)
+                        if (
+                            prior_read_page is page
+                            and before_observe is not None
+                            and hash(before_observe.nonce) in perceived
+                        ):
+                            new_main = _risen_lines(
+                                before_observe.counts + before_observe.deferred, read.lines, before_observe.seen
+                            )
+                            pending_lines = Counter(line for line, _ in new_main)
+                            if stop_facts is not None and stop_facts[0] is page and stop_facts[1] == read.nonce:
+                                pending_lines |= Counter(stop_facts[2]) & Counter(read.lines)
+                            if pending_lines:
+                                unseen_text.stop_page_facts = page, read.nonce, list(pending_lines.elements())
                     if unseen_text is not None and hash(read.nonce) not in perceived:
                         # A finish batched behind this first observe of the document has not received it yet.
                         first = _risen_lines(Counter(), read.lines + (read.frame_lines or []), set())
@@ -18303,6 +18325,43 @@ def build_browser_tools(
 
             spec.handler = wrapped
 
+    def _first_unreported_frame_lines(prior: _TextBaseline, read: _PageText) -> list[tuple[str, int]]:
+        if prior.frame_counts is None and read.frame_lines:
+            # The baseline takes first-readable frames, but nobody has shown their lines to the model yet.
+            return _risen_lines(Counter(), read.frame_lines, set())
+        return []
+
+    def _render_unreported(
+        risen: list[tuple[str, int]], calls: int, *, before_this_call: bool, fresh_lines: set[str] | None = None
+    ) -> tuple[str, list[tuple[str, int]]]:
+        if not risen:
+            return "", []
+        ranked = (
+            risen if fresh_lines is None else [(line, 0 if line in fresh_lines else rank + 1) for line, rank in risen]
+        )
+        shown, cut = _text_delta_cut(ranked, calls, _render_delta_line, before_this_call=before_this_call)
+        if fresh_lines is not None:
+            omitted = set(cut)
+            if not any(line in fresh_lines and i not in omitted for i, (line, _) in enumerate(risen)):
+                return "", []
+        return "\n" + shown, [risen[i] for i in cut]
+
+    def _commit_unreported(
+        page: Any,
+        read: _PageText,
+        cut: list[tuple[str, int]],
+        prior: _TextBaseline | None,
+        since: int | None,
+        *,
+        flush_displaced: bool = False,
+    ) -> None:
+        perceived.add(hash(read.nonce))
+        # Whole documents are quoted once and whole-page reads already showed their lines.
+        if cut and prior is not None and since is not None:
+            _defer(page, [line for line, _ in cut], prior, since)
+            if flush_displaced and (displaced := Counter(line for line, rank in cut if rank == 0)):
+                flushed.append((displaced, since))
+
     def _take_unreported(
         page: Any, read: _PageText, seq: int, *, shown_whole: bool = False, before_this_call: bool = True
     ) -> str:
@@ -18313,19 +18372,13 @@ def build_browser_tools(
         risen, since = _remember(page, read, seq)
         if same is None or hash(read.nonce) not in perceived:
             risen, since, same = _risen_lines(Counter(), read.lines + (read.frame_lines or []), set()), seq - 1, None
-        elif same.frame_counts is None and read.frame_lines:
-            # The baseline takes frames read for the first time unreported, but no read showed them to the model.
-            risen = risen + _risen_lines(Counter(), read.frame_lines, set())
-        perceived.add(hash(read.nonce))
-        if not risen or since is None:
-            return ""
-        shown, cut = _text_delta_cut(risen, seq - since, _render_delta_line, before_this_call=before_this_call)
-        # Cut lines are held for the next report only when they rose on a document the model has seen. A whole
-        # unseen document is quoted once, its count telling the model to read the rest, rather than 300 characters
-        # per hold; a whole-page read already showed every line.
-        if cut and same is not None and not shown_whole:
-            _defer(page, [risen[i][0] for i in cut], same, since)
-        return "\n" + shown
+        else:
+            risen += _first_unreported_frame_lines(same, read)
+        shown, cut = _render_unreported(
+            risen, seq - since if since is not None else 0, before_this_call=before_this_call
+        )
+        _commit_unreported(page, read, cut, None if shown_whole else same, since)
+        return shown
 
     async def _unreported_text(before_this_call: bool = True, answered_on: Collection[Any] = ()) -> str:
         """The section for the current tab's lines no report carried; "" when there are none or the read fails."""
@@ -18346,6 +18399,59 @@ def build_browser_tools(
         loop_seq = current_tool_call_seq()
         seq = loop_seq if loop_seq is not None else browser_calls[0]
         return await _unreported_on(last_page[0], seq, False, answered_on, unseen_only=True)
+
+    async def _preview_stop_news() -> Callable[[], str] | None:
+        if not last_page or not _read_page or last_page[0] is not _read_page[0]:
+            return None
+        page = last_page[0]
+        prior = text_baselines.get(page)
+        if prior is None or hash(prior.nonce) not in perceived or _page_is_closed(page):
+            return None
+        read = await _read_page_text(page, frames=_reads_frames(page, page in navigated))
+        if not isinstance(read, _PageText):
+            return None
+        main_news = _risen_lines(prior.counts + prior.deferred, read.lines, prior.seen)
+        seq = current_tool_call_seq() or browser_calls[0] + 1
+        pending = unseen_text.stop_page_facts if unseen_text is not None else None
+        use_pending = not main_news and pending is not None and pending[0] is page and pending[1] == read.nonce
+        if use_pending and pending is not None:
+            # An observe earlier in this batch updated the baseline before its result could reach the model.
+            pending_lines = Counter(pending[2]) & Counter(read.lines)
+            risen, since = [(line, 1) for line in pending_lines.elements()], seq - 1
+            fresh_lines = set(pending_lines)
+        else:
+            if not main_news:
+                return None
+            if prior.nonce == read.nonce:
+                risen, since = _risen_since(prior, read)
+                risen += _first_unreported_frame_lines(prior, read)
+            else:
+                frame_news = _risen_lines(prior.frame_counts or Counter(), read.frame_lines or [], set())
+                risen, since = main_news + frame_news, seq - 1
+            fresh_lines = {line for line, _ in main_news}
+        shown, cut = _render_unreported(risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
+        if not shown:
+            return None
+
+        def consume() -> str:
+            # The finish may have lost its budget or tab while the read was in flight.
+            if (
+                not last_page
+                or last_page[0] is not page
+                or not _read_page
+                or _read_page[0] is not page
+                or _page_is_closed(page)
+                or text_baselines.get(page) is not prior
+            ):
+                return ""
+            if use_pending:
+                return shown
+            _read_succeeded(page)
+            _remember(page, read, seq)
+            _commit_unreported(page, read, cut, prior, since, flush_displaced=True)
+            return _take_flushed(seq)[0] + shown
+
+        return consume
 
     async def _unreported_on(
         page: Any, seq: int, before_this_call: bool, answered_on: Collection[Any], *, unseen_only: bool = False
@@ -28041,6 +28147,7 @@ def build_browser_tools(
         unseen_text.unreported = _unreported_text
         unseen_text.since_last_call = functools.partial(_unreported_text, False)
         unseen_text.unseen_answered = _unseen_answered_text
+        unseen_text.preview_stop_news = _preview_stop_news
     return tools
 
 
