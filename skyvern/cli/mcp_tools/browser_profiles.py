@@ -9,6 +9,7 @@ from skyvern.client.types.browser_profile import BrowserProfile
 
 from ._common import BrowserContext, ErrorCode, Timer, make_error, make_result
 from ._session import get_skyvern
+from ._validation import validate_browser_profile_id
 
 
 def _profile_to_dict(profile: BrowserProfile) -> dict[str, Any]:
@@ -145,6 +146,9 @@ async def skyvern_browser_profile_get(
     browser_profile_id: Annotated[str, Field(description="Browser profile ID. Browser profile IDs start with bp_.")],
 ) -> dict[str, Any]:
     """Get a browser profile by ID."""
+    if err := validate_browser_profile_id(browser_profile_id, "skyvern_browser_profile_get"):
+        return err
+
     with Timer() as timer:
         try:
             profile = await get_skyvern().get_browser_profile(browser_profile_id)
@@ -169,6 +173,9 @@ async def skyvern_browser_profile_update(
     description: Annotated[str | None, Field(description="New browser profile description.")] = None,
 ) -> dict[str, Any]:
     """Update a browser profile's name and/or description."""
+    if err := validate_browser_profile_id(browser_profile_id, "skyvern_browser_profile_update"):
+        return err
+
     with Timer() as timer:
         try:
             if name is None and description is None:
@@ -206,6 +213,9 @@ async def skyvern_browser_profile_delete(
     browser_profile_id: Annotated[str, Field(description="Browser profile ID. Browser profile IDs start with bp_.")],
 ) -> dict[str, Any]:
     """Delete a browser profile."""
+    if err := validate_browser_profile_id(browser_profile_id, "skyvern_browser_profile_delete"):
+        return err
+
     with Timer() as timer:
         try:
             await get_skyvern().delete_browser_profile(browser_profile_id)

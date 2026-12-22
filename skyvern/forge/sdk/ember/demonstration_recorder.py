@@ -20,7 +20,7 @@ import structlog
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
-from skyvern.cli.mcp_tools._localhost import is_localhost_url
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge import app

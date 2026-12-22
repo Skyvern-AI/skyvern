@@ -19,13 +19,13 @@ from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.cli.core.browser_ops import do_navigate, do_screenshot
 from skyvern.cli.core.guards import GuardError, validate_wait_until
 from skyvern.cli.core.js_dispatch import under_action_deadline
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.cli.core.session_manager import BrowserPageSelectionLostError, SessionState, reconcile_extension_selection
 from skyvern.exceptions import ActionDeadlineExceeded, BlockedHost, SkyvernHTTPException
 from skyvern.utils.url_validators import validate_fetch_url
 
 from ._common import ErrorCode, Timer, make_error, make_result, save_artifact
 from ._element_state import DEFAULT_ACTION_TIMEOUT_MS, action_deadline_error
-from ._localhost import is_localhost_url
 from ._session import (
     BrowserNotAvailableError,
     clear_session_ref_map,
@@ -321,12 +321,16 @@ async def skyvern_tab_new(
                     timing_ms=timer.timing_ms,
                     error=action_deadline_error(e, details=details, suffix=hint),
                 )
+            code = ErrorCode.ACTION_FAILED
+            if isinstance(e, GuardError):
+                code = ErrorCode.INVALID_INPUT
+                hint = f"{e.hint}. {hint}"
             return make_result(
                 "skyvern_tab_new",
                 ok=False,
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
-                error=make_error(ErrorCode.ACTION_FAILED, str(e), hint, details=details, exc=e),
+                error=make_error(code, str(e), hint, details=details, exc=e),
             )
 
     pages = browser._browser_context.pages

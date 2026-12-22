@@ -81,6 +81,7 @@ from skyvern.cli.core.js_dispatch import (
     unwrap_caller_js_error,
     without_navigation_recovery,
 )
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.cli.core.page_change import is_page_change_error
 from skyvern.cli.core.perception_telemetry import PerceptionSnapshotCategory, track_perception_snapshot
 from skyvern.cli.core.session_manager import ObserveV2State, get_observe_v2_state, is_stateless_http_mode
@@ -132,7 +133,6 @@ from ._element_state import (
     make_direct_action_error,
     resolve_action_timeout_ms,
 )
-from ._localhost import is_localhost_url
 from ._read_retry import retry_read_on_page_change
 from ._session import (
     BrowserNotAvailableError,

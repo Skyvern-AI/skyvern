@@ -49,6 +49,7 @@ from ._session import (
     resolve_browser,
     set_current_session,
 )
+from ._validation import validate_browser_session_id
 
 LOG = structlog.get_logger(__name__)
 
@@ -622,6 +623,9 @@ async def skyvern_browser_session_close(
     Returns session_id and closed status, plus app_url for the live view and recording_url alongside the recordings list.
     Closes the specified session or the current active session.
     """
+    if session_id and (err := validate_browser_session_id(session_id, "skyvern_browser_session_close")):
+        return err
+
     current = get_current_session()
     await drain_action_log_events()
     closed_id: str | None = None
@@ -789,6 +793,9 @@ async def skyvern_browser_session_get(
 
     The result includes app_url for the live view and recording_url for the first recording.
     """
+    if err := validate_browser_session_id(session_id, "skyvern_browser_session_get"):
+        return err
+
     with Timer() as timer:
         try:
             skyvern = get_skyvern()
@@ -838,6 +845,9 @@ async def skyvern_browser_session_connect(
 
     Use this to resume work in a previously created session or attach to an external browser.
     """
+    if session_id and (err := validate_browser_session_id(session_id, "skyvern_browser_session_connect")):
+        return err
+
     if not session_id and not cdp_url:
         return make_result(
             "skyvern_browser_session_connect",

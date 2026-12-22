@@ -86,7 +86,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.curl_converter import curl_to_http_request_block_params
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.core.run_submission_gate import OPENAPI_SHED_RESPONSE, run_submission_slot
-from skyvern.forge.sdk.core.security import generate_skyvern_signature
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
     OrganizationAuthTokenType,
@@ -4559,51 +4558,6 @@ async def run_block(
 
 
 ################# Legacy Endpoints #################
-@legacy_base_router.post(
-    "/webhook",
-    tags=["server"],
-    openapi_extra={
-        "x-fern-sdk-method-name": "webhook",
-    },
-    include_in_schema=False,
-)
-@legacy_base_router.post("/webhook/", include_in_schema=False)
-async def webhook(
-    request: Request,
-    x_skyvern_signature: Annotated[str | None, Header()] = None,
-    x_skyvern_timestamp: Annotated[str | None, Header()] = None,
-) -> Response:
-    analytics.capture("skyvern-oss-agent-webhook-received")
-    payload = await request.body()
-
-    if not x_skyvern_signature or not x_skyvern_timestamp:
-        LOG.error(
-            "Webhook signature or timestamp missing",
-            x_skyvern_signature=x_skyvern_signature,
-            x_skyvern_timestamp=x_skyvern_timestamp,
-            payload_length=len(payload),
-        )
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail="Missing webhook signature or timestamp",
-        )
-
-    generated_signature = generate_skyvern_signature(
-        payload.decode("utf-8"),
-        settings.SKYVERN_API_KEY,
-    )
-
-    LOG.info(
-        "Webhook received",
-        x_skyvern_signature=x_skyvern_signature,
-        x_skyvern_timestamp=x_skyvern_timestamp,
-        payload_length=len(payload),
-        generated_signature=generated_signature,
-        valid_signature=x_skyvern_signature == generated_signature,
-    )
-    return Response(content="webhook validation", status_code=200)
-
-
 @legacy_base_router.get(
     "/heartbeat",
     tags=["server"],

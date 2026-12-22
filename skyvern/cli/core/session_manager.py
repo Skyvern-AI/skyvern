@@ -793,6 +793,9 @@ async def resolve_browser(
             set_current_session(registered)
             return registered.browser, registered.context
 
+    if session_id and not re.fullmatch(r"pbs_[A-Za-z0-9_]+", session_id):
+        raise BrowserSessionNotFoundError(session_id)
+
     browser: SkyvernBrowser | None = None
     # Rollback may only end a browser session this call created. On the attach paths the session
     # belongs to the caller, so a failure there must drop our CDP connection and nothing else.
