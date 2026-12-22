@@ -648,10 +648,7 @@ def tracked_onepassword_tokens(mocked_route_app_database):
     existing_token = SimpleNamespace(token="existing-token", valid=True)
     active_tokens = [existing_token]
 
-    async def invalidate_tokens(**_kwargs):
-        active_tokens.clear()
-
-    async def create_token(**_kwargs):
+    async def replace_token(**_kwargs):
         token = SimpleNamespace(
             id="new-token",
             organization_id="o_test",
@@ -660,12 +657,11 @@ def tracked_onepassword_tokens(mocked_route_app_database):
             created_at=now,
             modified_at=now,
         )
-        active_tokens.append(token)
+        active_tokens[:] = [token]
         return token
 
-    mocked_route_app_database.organizations.invalidate_org_auth_tokens = AsyncMock(side_effect=invalidate_tokens)
-    mocked_route_app_database.organizations.create_org_auth_token = AsyncMock(side_effect=create_token)
-    return mocked_route_app_database, active_tokens, existing_token
+    mocked_route_app_database.organizations.replace_org_auth_token = replace_token
+    return active_tokens, existing_token
 
 
 @pytest.mark.asyncio
@@ -673,7 +669,7 @@ async def test_update_onepassword_token_rejects_invalid_token_before_replacing_e
     tracked_onepassword_tokens,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    database, active_tokens, existing_token = tracked_onepassword_tokens
+    active_tokens, existing_token = tracked_onepassword_tokens
     capture = AsyncMock()
     monkeypatch.setattr(
         forge_app,
@@ -694,8 +690,6 @@ async def test_update_onepassword_token_rejects_invalid_token_before_replacing_e
     assert exc_info.value.status_code == 400
     assert "invalid or expired" in exc_info.value.detail
     assert active_tokens == [existing_token]
-    database.organizations.invalidate_org_auth_tokens.assert_not_awaited()
-    database.organizations.create_org_auth_token.assert_not_awaited()
     capture.assert_called_once_with(
         organization_id="o_test",
         event="onepassword.token_saved",
@@ -709,7 +703,7 @@ async def test_update_onepassword_token_keeps_existing_token_when_validation_tim
     tracked_onepassword_tokens,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    database, active_tokens, existing_token = tracked_onepassword_tokens
+    active_tokens, existing_token = tracked_onepassword_tokens
     capture = AsyncMock()
     monkeypatch.setattr(
         forge_app,
@@ -732,8 +726,6 @@ async def test_update_onepassword_token_keeps_existing_token_when_validation_tim
     authenticate.assert_awaited_once()
     client.vaults.list.assert_awaited_once()
     assert active_tokens == [existing_token]
-    database.organizations.invalidate_org_auth_tokens.assert_not_awaited()
-    database.organizations.create_org_auth_token.assert_not_awaited()
     capture.assert_called_once_with(
         organization_id="o_test",
         event="onepassword.token_saved",
