@@ -194,6 +194,19 @@ export function extractApiErrorMessage(
   return err?.response?.data?.detail || err?.message || fallback;
 }
 
+export function googleAccountConnectedToast(shared = false) {
+  return shared
+    ? {
+        title: "Google account connected",
+        description:
+          "Any run in your organization can use it. To change that, go to Integrations.",
+      }
+    : {
+        title: "Success",
+        description: "Google account connected successfully",
+      };
+}
+
 export function useGoogleOAuthCredentials({
   enabled = true,
   includeEmail = false,
@@ -290,15 +303,12 @@ export function useGoogleOAuthCredentials({
         .post("/google/oauth/callback", data)
         .then((response) => response.data as GoogleOAuthCredentialResponse);
     },
-    onSuccess: () => {
+    onSuccess: (response) => {
       queryClient.invalidateQueries({
         queryKey: ["googleOAuthCredentials"],
       });
       broadcastGoogleOAuthCredentialsChanged();
-      toast({
-        title: "Success",
-        description: "Google account connected successfully",
-      });
+      toast(googleAccountConnectedToast(response.credential.is_shared));
     },
     onError: (error: unknown) => {
       toast({

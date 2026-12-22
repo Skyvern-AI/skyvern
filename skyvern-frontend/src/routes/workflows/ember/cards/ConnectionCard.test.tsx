@@ -11,7 +11,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GoogleOAuthCredential } from "@/api/types";
 import { broadcastMicrosoftPopupResult } from "@/hooks/useMicrosoftConnectInPlace";
-import { type ConnectedGmailFlow, PageSlotsProvider } from "@/store/PageSlots";
+import {
+  type ConnectedGmailFlow,
+  type PageSlots,
+  PageSlotsProvider,
+} from "@/store/PageSlots";
 
 import type { ConnectionCard as ConnectionCardData } from "../narrativeState";
 
@@ -19,18 +23,25 @@ import { ConnectionCard } from "./ConnectionCard";
 import { googleConnectionOutcome } from "./googleConnectionOutcome";
 
 const {
+  messages,
   googleCredentials,
   microsoftCredentials,
   microsoftSendCredentials,
   microsoftListResponse,
   startAuthorize,
 } = vi.hoisted(() => ({
+  messages: [] as unknown[],
   googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
   microsoftCredentials: { current: [] as Record<string, unknown>[] },
   microsoftSendCredentials: { current: [] as Record<string, unknown>[] },
   microsoftListResponse: { current: new Promise<unknown>(() => {}) },
   startAuthorize: vi.fn(),
 }));
+
+vi.mock("@/components/ui/use-toast", () => {
+  const toast = (message: unknown) => messages.push(message);
+  return { useToast: () => ({ toast }), toast };
+});
 
 vi.mock("@/api/AxiosClient", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -125,6 +136,7 @@ function stubPopup(credentialId = "goac_new") {
 }
 
 afterEach(() => {
+  messages.length = 0;
   googleCredentials.current = [];
   microsoftCredentials.current = [];
   microsoftSendCredentials.current = [];
@@ -337,20 +349,33 @@ describe("ConnectionCard", () => {
   });
 
   it.each([
-    ["the account its own sign-in created", [], "goac_new"],
+    ["the shared account its own sign-in created", [], "goac_new", "shared"],
+    ["the account made in a personal workspace", [], "goac_new", "workspace"],
+    ["the personal account its own sign-in created", [], "goac_new", "owner"],
     // Connect stays enabled while the list loads, so the click-time snapshot can be empty.
-    ["no existing account when the snapshot was empty", [], null],
-    ["no account another sign-in added meanwhile", ["goac_other"], null],
-  ])("sends %s as the pick", async (_, addedMeanwhile, picked) => {
+    ["no existing account when the snapshot was empty", [], null, null],
+    ["no account another sign-in added meanwhile", ["goac_other"], null, null],
+  ])("sends %s as the pick", async (_, addedMeanwhile, picked, access) => {
     const { popup } = stubPopup("goac_new");
     const onSelect = vi.fn();
+    const slots: PageSlots =
+      access === "workspace"
+        ? {
+            permissions: {
+              status: "unavailable",
+              personalWorkspaceOwner: true,
+            },
+          }
+        : {};
     render(
-      <ConnectionCard
-        card={SHEETS_CARD}
-        turnId="t1"
-        postedAt={POSTED_AT}
-        onSelect={onSelect}
-      />,
+      <PageSlotsProvider value={slots}>
+        <ConnectionCard
+          card={SHEETS_CARD}
+          turnId="t1"
+          postedAt={POSTED_AT}
+          onSelect={onSelect}
+        />
+      </PageSlotsProvider>,
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
@@ -361,7 +386,12 @@ describe("ConnectionCard", () => {
         row(id, [SHEETS], "active", "2026-01-02T00:05:00"),
       ),
       ...(picked
-        ? [row(picked, [SHEETS], "active", "2026-01-02T00:05:00")]
+        ? [
+            {
+              ...row(picked, [SHEETS], "active", "2026-01-02T00:05:00"),
+              is_shared: access !== "owner",
+            },
+          ]
         : []),
     ];
     popup.closed = true;
@@ -374,6 +404,17 @@ describe("ConnectionCard", () => {
       { timeout: 2000 },
     );
     expect(onSelect.mock.calls).toEqual(picked ? [[picked]] : []);
+    expect(messages).toEqual(
+      access === "shared"
+        ? [
+            {
+              title: "Google account connected",
+              description:
+                "Any run in your organization can use it. To change that, go to Integrations.",
+            },
+          ]
+        : [],
+    );
   });
 
   it("keeps a partial grant visible across a reload and reconnects the partly granted account", async () => {
@@ -388,6 +429,7 @@ describe("ConnectionCard", () => {
       {
         ...row("goac_new", [GMAIL], "active", "2026-01-02T00:05:00"),
         credential_name: "Work",
+        is_shared: true,
       },
     ];
     popup.closed = true;
@@ -396,6 +438,9 @@ describe("ConnectionCard", () => {
     expect(alert.textContent).toContain(
       "Work was connected without the Google Sheets permission",
     );
+    expect(messages).toEqual([
+      expect.objectContaining({ title: "Google account connected" }),
+    ]);
     unmount();
     render(
       <ConnectionCard card={SHEETS_CARD} turnId="t1" postedAt={POSTED_AT} />,

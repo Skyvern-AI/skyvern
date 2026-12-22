@@ -6,8 +6,10 @@ import type {
   MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { useToast } from "@/components/ui/use-toast";
 import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
 import {
+  googleAccountConnectedToast,
   hasGoogleOAuthCredentialScopes,
   isGoogleOAuthCredentialActive,
   useGoogleOAuthCredentials,
@@ -284,6 +286,12 @@ function ConnectionCardBody({
   const gmailFlowLoading = connectedGmail?.status === "loading";
   const postHog = usePostHog();
   const orgId = useCurrentOrgId();
+  const { toast } = useToast();
+  const { permissions } = usePageSlots();
+  const personalWorkspaceRef = useRef(false);
+  personalWorkspaceRef.current =
+    permissions?.status === "unavailable" &&
+    permissions.personalWorkspaceOwner === true;
   const isGoogle = card.provider === "google";
   const accountKind = isGoogle ? "Google" : card.integrationName;
   const google = useGoogleOAuthCredentials({
@@ -400,17 +408,23 @@ function ConnectionCardBody({
       window.clearInterval(timer);
       popupRef.current = null;
       void refetchGoogle()
-        .then(({ data }) =>
-          googleConnectionOutcome(
+        .catch(() => ({ data: undefined }))
+        .then(({ data }) => {
+          if (cancelled) return;
+          const result = googleConnectionOutcome(
             snapshotRef.current,
             data ?? [],
             attemptRef.current,
             requiredScopesKey.split(" ").filter(Boolean),
-          ),
-        )
-        .catch(() => ({ kind: "not_completed" }) as const)
-        .then((result) => {
-          if (cancelled) return;
+          );
+          if (
+            "connectionId" in result &&
+            !personalWorkspaceRef.current &&
+            !attemptRef.current?.reconnect &&
+            data?.find((row) => row.id === result.connectionId)?.is_shared
+          ) {
+            toast(googleAccountConnectedToast(true));
+          }
           if (result.kind === "connected") pickRef.current(result.connectionId);
           settleRef.current(
             result.kind === "connected" || result.kind === "unattributed"
@@ -428,7 +442,14 @@ function ConnectionCardBody({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey, pickRef]);
+  }, [
+    attempt,
+    refetchGoogle,
+    partialConnectionId,
+    requiredScopesKey,
+    pickRef,
+    toast,
+  ]);
 
   const nativeChoices: ConnectedAccountChoice[] = isGoogle
     ? google.credentials
