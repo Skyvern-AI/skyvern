@@ -340,7 +340,7 @@ On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (
 
 ### Runs refused for credits
 
-Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt, PDF Fill and Agent blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
+Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt, PDF Fill and Agent blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue. A recurring schedule can opt in through the API (`pause_on_credits_exhausted`) to pause at the first run refused for exhausted credits; enable it again after you add credits.
 
 | Message | Why | Fix |
 |---|---|---|
