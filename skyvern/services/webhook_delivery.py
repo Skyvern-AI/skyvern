@@ -89,6 +89,8 @@ class PreparedWorkflowWebhook:
     headers: dict[str, str]
     execution_status: WorkflowRunStatus | None = None
     execution_finished_at: datetime | None = None
+    # Whether the payload still has the top-level `outputs` key, the older copy of `output`.
+    legacy_keys_present: bool | None = None
 
 
 @dataclass
