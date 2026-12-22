@@ -46,6 +46,7 @@ import { toast } from "@/components/ui/use-toast";
 import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { usePageSlots } from "@/store/PageSlots";
+import { CallbackUrlWarning } from "@/routes/workflows/components/CallbackUrlWarning";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -69,11 +70,7 @@ import { validateIntegrationActionNode } from "./editor/nodes/IntegrationActionN
 import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
-import {
-  API_KEY_PLACEHOLDER,
-  type ApiCommandOptions,
-} from "@/util/apiCommands";
-import { runsApiBaseUrl } from "@/util/env";
+import { workflowRunApiCommandOptions } from "@/util/apiCommands";
 import { parseHeaderJson } from "@/util/secretHeaders";
 import {
   getRecoveryGuidanceRetryContext,
@@ -944,20 +941,12 @@ function RunWorkflowForm({
                   workflowPermanentId,
                 );
 
-                // Build headers - x-max-steps-override is optional and can be added manually if needed
-                const headers: Record<string, string> = {
-                  "Content-Type": "application/json",
-                  "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
-                };
-
-                return {
-                  method: "POST",
-                  url: `${runsApiBaseUrl}/run/workflows`,
-                  body: runMachineId
+                return workflowRunApiCommandOptions(
+                  runMachineId
                     ? { ...transformedBody, desktop_machine_id: runMachineId }
                     : transformedBody,
-                  headers,
-                } satisfies ApiCommandOptions;
+                  copyApiCredential,
+                );
               }}
             />
             <Button
@@ -1468,6 +1457,7 @@ function RunWorkflowForm({
                           }
                         />
                       </FormControl>
+                      <CallbackUrlWarning url={field.value as string | null} />
                       <FormMessage />
                     </div>
                   </div>

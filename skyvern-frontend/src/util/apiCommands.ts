@@ -1,4 +1,5 @@
 import { fetchToCurl } from "fetch-to-curl";
+import { runsApiBaseUrl } from "@/util/env";
 
 export interface ApiCommandOptions {
   method: string;
@@ -48,6 +49,22 @@ function generateApiCommands(options: ApiCommandOptions): {
   return { curl, powershell };
 }
 
+// x-max-steps-override is optional and can be added to the command by hand.
+function workflowRunApiCommandOptions(
+  body: Record<string, unknown>,
+  apiKey: string | null,
+): ApiCommandOptions {
+  return {
+    method: "POST",
+    url: `${runsApiBaseUrl}/run/workflows`,
+    body,
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey ?? API_KEY_PLACEHOLDER,
+    },
+  };
+}
+
 function describeCopiedCommand(kind: string): string {
   return `The ${kind} command has been copied to your clipboard.`;
 }
@@ -57,4 +74,5 @@ export {
   generateApiCommands,
   describeCopiedCommand,
   getCopyableApiCredential,
+  workflowRunApiCommandOptions,
 };
