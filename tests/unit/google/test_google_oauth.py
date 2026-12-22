@@ -4524,6 +4524,8 @@ async def test_google_oauth_callback_allows_matching_or_legacy_client(
             "credential_id": "goac_1",
             "is_claim": False,
             "consent_client_id": context_client_id,
+            "share": False,
+            "default_name": None,
         }
     ]
 
@@ -5279,6 +5281,28 @@ async def test_google_oauth_callback_consumes_state_and_rejects_replay(
         redirect_uri="https://x/cb",
         initiator_id="user_initiator",
     )
+
+    codes = {"code"}
+
+    async def exchange_once(code: str, **_: Any) -> dict[str, str]:
+        codes.remove(code)
+        return {"refresh_token": "rt", "scope": "https://www.googleapis.com/auth/spreadsheets"}
+
+    monkeypatch.setattr(google_oauth_service, "exchange_code_for_tokens", exchange_once)
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(
+            google_oauth_service.app.AGENT_FUNCTION,
+            "can_share_google_credentials",
+            AsyncMock(side_effect=HTTPException(status_code=503)),
+        )
+        with pytest.raises(HTTPException) as lookup:
+            await google_oauth_routes.google_oauth_callback(
+                CreateGoogleOAuthCallbackRequest(code="code", state=start.state),
+                current_org=SimpleNamespace(organization_id="org_1"),
+                current_user_id="user_initiator",
+            )
+        assert lookup.value.status_code == 503
+        assert codes == {"code"}
 
     response = await google_oauth_routes.google_oauth_callback(
         CreateGoogleOAuthCallbackRequest(code="code", state=start.state),

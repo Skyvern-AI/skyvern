@@ -228,6 +228,7 @@ def create_forge_stub_app() -> ForgeApp:
     # Auto-mocked, the read-through would hand the Sheets routes a mock instead of the minted token.
     fake_app_module.AGENT_FUNCTION.get_or_mint_google_access_token = base_agent_function.get_or_mint_google_access_token
     fake_app_module.AGENT_FUNCTION.google_credential_access = base_agent_function.google_credential_access
+    fake_app_module.AGENT_FUNCTION.can_share_google_credentials = base_agent_function.can_share_google_credentials
     fake_app_module.AGENT_FUNCTION.refresh_google_credential = base_agent_function.refresh_google_credential
     fake_app_module.AGENT_FUNCTION.google_client_config_requires_shared_lock = (
         base_agent_function.google_client_config_requires_shared_lock
