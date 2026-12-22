@@ -11,7 +11,7 @@
                 "limit": 2,
                 "sheetId": "Skyvern results",
                 "__IMTCONN__": 3069038,
-                "spreadsheetId": "/1JvWVhD4JsdrdSgYEYvl9_1_wQT3r9Q5bpKfDdE1r-t0",
+                "spreadsheetId": "",
                 "tableFirstRow": "A1:Z1",
                 "includesHeaders": true,
                 "valueRenderOption": "FORMATTED_VALUE",
@@ -39,11 +39,11 @@
                                 "scoped": "true",
                                 "connection": "google"
                             },
-                            "label": "Kaitlyn's google (kaitlyn@skyvern.com)"
+                            "label": "My Google connection"
                         },
                         "spreadsheetId": {
                             "path": [
-                                "Testing Contact Form (Skyvern Demo)"
+                                "Contact form"
                             ]
                         },
                         "includesHeaders": {
@@ -558,7 +558,7 @@
                 "mode": "select",
                 "valueInputOption": "USER_ENTERED",
                 "from": "drive",
-                "spreadsheetId": "/1JvWVhD4JsdrdSgYEYvl9_1_wQT3r9Q5bpKfDdE1r-t0",
+                "spreadsheetId": "",
                 "sheetId": "Skyvern results",
                 "rowNumber": "{{9.`__ROW_NUMBER__`}}",
                 "includesHeaders": true,
@@ -576,7 +576,7 @@
                 "restore": {
                     "parameters": {
                         "__IMTCONN__": {
-                            "label": "Kaitlyn's google (kaitlyn@skyvern.com)",
+                            "label": "My Google connection",
                             "data": {
                                 "scoped": "true",
                                 "connection": "google"
@@ -596,7 +596,7 @@
                         },
                         "spreadsheetId": {
                             "path": [
-                                "Testing Contact Form (Skyvern Demo)"
+                                "Contact form"
                             ]
                         },
                         "sheetId": {
