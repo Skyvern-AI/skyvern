@@ -635,10 +635,21 @@ class Skyvern(AsyncSkyvern):
         Returns:
             SkyvernBrowser: A browser instance connected to the existing browser.
         """
+        return await self._connect_to_browser_over_cdp(cdp_url)
+
+    async def _connect_to_browser_over_cdp(
+        self, cdp_url: str, *, address_to_check: str | None = None
+    ) -> SkyvernBrowser:
+        """With ``address_to_check``, the normal form of ``cdp_url``, the address check covers the whole connection."""
         from skyvern.library.skyvern_browser import SkyvernBrowser  # noqa: PLC0415
 
         playwright = await self._get_playwright()
-        browser = await playwright.chromium.connect_over_cdp(cdp_url)
+        if address_to_check is None:
+            browser = await playwright.chromium.connect_over_cdp(cdp_url)
+        else:
+            from skyvern.webeye.cdp_retry import connect_over_cdp_with_retry  # noqa: PLC0415
+
+            browser = await connect_over_cdp_with_retry(playwright, address_to_check, retry=False)
         try:
             browser_context = browser.contexts[0] if browser.contexts else await browser.new_context()
         except BaseException:

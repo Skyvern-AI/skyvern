@@ -24,6 +24,7 @@ from skyvern.cli.core.session_manager import (
     CdpUrlNotAllowedError,
     _extension_browser_is_connected,
     _matches_current,
+    configured_cdp_url,
     is_stateless_http_mode,
     no_browser_error,
 )
@@ -186,15 +187,6 @@ def _session_api_key_hash() -> str | None:
     if not api_key:
         return None
     return hash_api_key_for_cache(api_key)
-
-
-def _should_default_to_cdp() -> tuple[bool, str | None]:
-    """Check if BROWSER_TYPE is cdp-connect and return the configured debugging URL."""
-    browser_type = os.environ.get("BROWSER_TYPE", "")
-    if browser_type == "cdp-connect":
-        cdp_url = os.environ.get("BROWSER_REMOTE_DEBUGGING_URL", "http://127.0.0.1:9222")
-        return True, cdp_url
-    return False, None
 
 
 def _should_default_to_extension() -> bool:
@@ -424,8 +416,8 @@ async def skyvern_browser_session_create(
             timing_ms=timer.timing_ms,
         )
 
-    use_cdp, cdp_url = _should_default_to_cdp()
-    if use_cdp and not local and cdp_url:
+    cdp_url = configured_cdp_url()
+    if cdp_url and not local:
         if browser_profile_id is not None or generate_browser_profile or browser_type is not None:
             return make_result(
                 "skyvern_browser_session_create",
