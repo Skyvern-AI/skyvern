@@ -190,7 +190,7 @@ class _FakeNavigablePage:
         self._reset_error = reset_error
         self.url = "about:blank"
 
-    async def goto(self, url: str, *, timeout: float | None = None) -> object:
+    async def goto(self, url: str, *, timeout: float | None = None, wait_until: str | None = None) -> object:
         self.goto_calls.append(url)
         self.goto_timeouts.append(timeout)
         if url == "about:blank" and self._reset_error is not None:
