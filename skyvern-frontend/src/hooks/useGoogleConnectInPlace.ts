@@ -10,18 +10,22 @@ import {
   googleOAuthPopupAuthorizeUrl,
   markGoogleOAuthPopup,
 } from "@/routes/integrations/googleOAuthPopup";
-import { useGoogleOAuthCredentials } from "./useGoogleOAuthCredentials";
+import {
+  googleAccountConnectedToast,
+  useGoogleOAuthCredentials,
+} from "./useGoogleOAuthCredentials";
 
 const CHANNEL = "skyvern:google-oauth-popup-result";
 
 export function broadcastGooglePopupResult(
   state: string,
   credentialId: string,
+  shared = false,
 ) {
   if (typeof BroadcastChannel === "undefined") return;
   try {
     const channel = new BroadcastChannel(CHANNEL);
-    channel.postMessage({ state, credentialId });
+    channel.postMessage({ state, credentialId, shared });
     channel.close();
   } catch {
     // Some browsers disable cross-tab messaging; the connection itself still succeeds.
@@ -49,6 +53,7 @@ export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
       const result = event.data as {
         state?: unknown;
         credentialId?: unknown;
+        shared?: unknown;
       } | null;
       if (
         !pending.current ||
@@ -59,13 +64,14 @@ export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
       )
         return;
       pending.current = null;
+      if (result.shared === true) toast(googleAccountConnectedToast(true));
       callback.current(result.credentialId);
     };
     return () => {
       channelReady.current = false;
       channel.close();
     };
-  }, []);
+  }, [toast]);
 
   const connect = async (request: {
     integrationId: string;

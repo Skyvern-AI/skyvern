@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 import structlog
-from sqlalchemy import and_, false, func, or_, select, true, update
+from sqlalchemy import and_, case, false, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Select
 
@@ -16,7 +17,7 @@ from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.models import GmailSendDispatchModel, GoogleOAuthCredentialModel
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
-from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
+from skyvern.forge.sdk.schemas.google_oauth import DEFAULT_CREDENTIAL_NAME, GoogleOAuthCredentialBase
 from skyvern.schemas.emails import GmailSendErrorCode
 
 LOG = structlog.get_logger()
@@ -458,6 +459,9 @@ class GoogleOAuthRepository(BaseRepository):
         async with self.Session() as session:
             return list((await session.scalars(select(GoogleOAuthCredentialModel.id).where(*filters))).all())
 
+    async def _record_shared(self, session: AsyncSession, organization_id: str, credential_id: str) -> None:
+        """Open-source builds have no personal accounts, so there is no sharing to record."""
+
     @db_operation("promote_pending_to_active")
     async def promote_pending_to_active(
         self,
@@ -473,6 +477,8 @@ class GoogleOAuthRepository(BaseRepository):
         *,
         credential_id: str | None = None,
         access: GoogleCredentialAccess | None = None,
+        default_name: str | None = None,
+        share: bool = False,
     ) -> GoogleOAuthCredentialBase:
         if access is not None and initiating_user_id != access.user_id:
             raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
@@ -525,6 +531,25 @@ class GoogleOAuthRepository(BaseRepository):
                 )
                 .returning(GoogleOAuthCredentialModel)
             )
+            if default_name is not None:
+                names = await session.scalars(
+                    select(GoogleOAuthCredentialModel.credential_name).where(
+                        GoogleOAuthCredentialModel.organization_id == organization_id,
+                        GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    )
+                )
+                taken = {name.strip().casefold() for name in names}
+                candidate = default_name
+                suffix = 2
+                while candidate.strip().casefold() in taken:
+                    candidate = f"{default_name} {suffix}"
+                    suffix += 1
+                stmt = stmt.values(
+                    credential_name=case(
+                        (GoogleOAuthCredentialModel.credential_name == DEFAULT_CREDENTIAL_NAME, candidate),
+                        else_=GoogleOAuthCredentialModel.credential_name,
+                    )
+                )
             promoted = (await session.execute(stmt)).scalar_one_or_none()
             if promoted is None:
                 fallback = (
@@ -545,6 +570,9 @@ class GoogleOAuthRepository(BaseRepository):
                     raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
                 raise InvalidConsentNonceError("OAuth consent nonce expired")
             result = GoogleOAuthCredentialBase.model_validate(promoted, from_attributes=True)
+            if share:
+                await self._record_shared(session, organization_id, result.id)
+                result.is_shared = True
             await session.commit()
             LOG.info(
                 "Promoted pending Google OAuth credential",

@@ -96,7 +96,11 @@ function GoogleOAuthCallback() {
         const response = await submitOAuthCallbackAsync({ code, state });
         queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
         if (storedIntegrationId || popup)
-          broadcastGooglePopupResult(state, response.credential.id);
+          broadcastGooglePopupResult(
+            state,
+            response.credential.id,
+            response.credential.is_shared,
+          );
       } catch (error) {
         // The callback mutation's onError already reports the failure.
         if (popup) {

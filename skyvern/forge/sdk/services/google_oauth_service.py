@@ -13,6 +13,7 @@ import asyncio
 import datetime
 import hmac
 import json
+import re
 import secrets
 import unicodedata
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -52,6 +53,7 @@ from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.schemas.google_credential_authorization import GoogleCredentialAuthorizationContext
 from skyvern.forge.sdk.schemas.google_oauth import (
+    DEFAULT_CREDENTIAL_NAME,
     GOOGLE_GMAIL_SEND_SCOPE,
     GoogleOAuthClientConfig,
     GoogleOAuthClientConfigSafe,
@@ -740,7 +742,7 @@ class GoogleAuthorizationStart:
 async def start_authorization(
     organization_id: str,
     redirect_uri: str,
-    credential_name: str = "Default",
+    credential_name: str = DEFAULT_CREDENTIAL_NAME,
     scope_profile: str | None = None,
     app_origin: str | None = None,
     credential_id: str | None = None,
@@ -878,6 +880,12 @@ async def start_authorization(
     return GoogleAuthorizationStart(authorize_url=authorize_url, state=state, credential_id=credential_id)
 
 
+def account_name_from_address(email_address: str) -> str:
+    local = email_address.rsplit("@", 1)[0]
+    words = re.split(r"[._-]+", local)
+    return " ".join(word[0].upper() + word[1:] for word in words if word) or local
+
+
 async def promote_pending_credential(
     organization_id: str,
     state: str,
@@ -889,6 +897,8 @@ async def promote_pending_credential(
     credential_id: str,
     is_claim: bool = False,
     consent_client_id: str | None = None,
+    default_name: str | None = None,
+    share: bool = False,
 ) -> GoogleOAuthCredentialBase:
     """Encrypt the refresh token and promote the matching pending row to active."""
     nonce = oauth_consent.consent_nonce(state, initiator_id)
@@ -914,6 +924,8 @@ async def promote_pending_credential(
             initiating_user_id=None if initiator_id == synthetic_user_id(organization_id) else initiator_id,
             google_subject=identity.subject if identity else None,
             email_address=identity.email if identity else None,
+            default_name=default_name,
+            share=share,
             access=await app.AGENT_FUNCTION.google_credential_access(
                 organization_id, "claim" if is_claim else "manage"
             ),
@@ -1523,8 +1535,8 @@ async def describe_credential_failure(
             f"credential_id '{reference}' can't be used by this run: this Google account is personal, so only runs "
             "started by the person who connected it, on a version of the workflow they saved, can use it. If you "
             "connected it, open and save the workflow, then run it again. Runs started with an API key, or by a "
-            "schedule made with one, need an account shared with the organization: an admin connects it on the "
-            "Integrations page and chooses Share with organization."
+            "schedule made with one, need an account shared with the organization: the person who connected "
+            "it chooses Share with organization on the Integrations page."
         )
     if not credentials:
         return (
