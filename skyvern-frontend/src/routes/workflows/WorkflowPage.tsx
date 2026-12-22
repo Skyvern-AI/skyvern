@@ -592,6 +592,7 @@ function WorkflowPage() {
           <div className="flex gap-2 max-md:[&>a]:h-11 max-md:[&>a]:flex-1 max-md:[&>button]:order-last max-md:[&>button]:size-11 max-md:[&>button]:shrink-0">
             {workflow && (
               <WorkflowActions
+                key={workflow.workflow_permanent_id}
                 workflow={workflow}
                 onSuccessfullyDeleted={() => navigate("/agents")}
                 analyticsPath={analyticsPath}

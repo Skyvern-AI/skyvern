@@ -18,6 +18,7 @@ import {
   type ReactNode,
   type RefObject,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -83,6 +84,7 @@ import { useSaveWorkflow } from "../editor/hooks/useSaveWorkflow";
 import { PendingGoalChangesDialog } from "../editor/PendingGoalChangesDialog";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useEmberProposalStore } from "@/store/EmberProposalStore";
+import { usePageSlots } from "@/store/PageSlots";
 import { useToggleHistoryPanel } from "../editor/hooks/useToggleHistoryPanel";
 import { getRunBlockingTooltipText } from "../editor/runValidation/runBlockingCopy";
 import { useRunValidationStore } from "../editor/runValidation/useRunValidationStore";
@@ -93,7 +95,7 @@ import { getRerunNavigationState } from "../utils";
 import { ControlTooltip } from "./ControlTooltip";
 import { PaneHeaderDivider } from "./PaneHeaderDivider";
 import { useStudioNarrow } from "./useStudioNarrow";
-import { StudioPaneToggles } from "./StudioPaneToggles";
+import { type PaneLabelStep, StudioPaneToggles } from "./StudioPaneToggles";
 import { isAuthoringLayout } from "./panes";
 import { useStudioPanes } from "./useStudioPanes";
 import { useStudioRunId } from "./useStudioRunId";
@@ -113,7 +115,38 @@ import {
 } from "../editor/doc/docRunCheckStore";
 import { useDocOnScreen } from "../editor/doc/useDocOnScreen";
 
-export function TitleSection({ editable = true }: { editable?: boolean }) {
+// Mounted while the name's tooltip is open. A cut name shows whole in it.
+function NameTip({
+  title,
+  nameRef,
+}: {
+  title: string;
+  nameRef?: RefObject<HTMLAnchorElement>;
+}) {
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const name = nameRef?.current;
+    if (!name) return;
+    const measure = () => setCut(name.scrollWidth > name.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(name);
+    return () => observer.disconnect();
+  }, [title, nameRef]);
+  return cut ? (
+    <span className="block max-w-xs break-words">{title}</span>
+  ) : (
+    "View past runs"
+  );
+}
+
+export function TitleSection({
+  editable = true,
+  nameRef,
+}: {
+  editable?: boolean;
+  nameRef?: RefObject<HTMLAnchorElement>;
+}) {
   const title = useWorkflowTitleStore((state) => state.title);
   const { mutationLocked, onTitleChange } = useDeferredTitleEdit();
   const lockReason = useWorkflowYamlEditorStore((state) =>
@@ -122,7 +155,7 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
   const workflowPermanentId = useWorkflowPermanentId();
   const canEdit = editable && !mutationLocked;
   return (
-    <div className="flex min-w-0 max-w-[19rem] items-center gap-1">
+    <div className="flex min-w-0 items-center gap-1">
       <EditableNodeTitle
         editable={canEdit}
         mutationLocked={mutationLocked}
@@ -134,10 +167,11 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
             {/* min-w-0 shrink overrides ControlTooltip's default shrink-0 (cn/twMerge
                 drops shrink-0) so the wrapper stays shrinkable and the Link truncates. */}
             <ControlTooltip
-              content="View past runs"
+              content={<NameTip title={title} nameRef={nameRef} />}
               wrapperClassName="min-w-0 shrink"
             >
               <Link
+                ref={nameRef}
                 to={`/agents/${workflowPermanentId}/runs`}
                 className="min-w-0 truncate px-2 text-base hover:text-blue-700 hover:underline hover:underline-offset-2 dark:hover:text-blue-400"
               >
@@ -862,13 +896,63 @@ function DocProblemsRunDialog({
   );
 }
 
+// About 13 letters.
+const NAME_MIN_WIDTH = 120;
+
+/**
+ * With a run open the bar can run out of room. The run's id goes first, then the agent's name is cut, and once the
+ * name has less than NAME_MIN_WIDTH the pane buttons give up their names. Each step is tried on the element and put
+ * back within one task, so only the fitting one paints.
+ */
+function usePaneLabels() {
+  const barRef = useRef<HTMLDivElement>(null);
+  const nameRef = useRef<HTMLAnchorElement>(null);
+  const [paneLabels, setPaneLabels] = useState<PaneLabelStep>("all");
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const runId = useStudioRunId();
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    if (!bar || typeof ResizeObserver === "undefined") return;
+    const fit = () => {
+      const name = nameRef.current;
+      const runCopy = bar.querySelector("[data-run-copy]");
+      // The name is a text field while it is being changed. And while the run's copy button is open, the pointer
+      // is on these buttons, so they must not move.
+      if (!name || runCopy?.getBoundingClientRect().width) return;
+      const shown = bar.dataset.paneLabels;
+      const leaves = (step: PaneLabelStep, width: number) => {
+        bar.dataset.paneLabels = step;
+        return name.clientWidth >= Math.min(width, name.scrollWidth);
+      };
+      const next =
+        !runId || leaves("all", Infinity)
+          ? "all"
+          : leaves("no-run-id", NAME_MIN_WIDTH)
+            ? "no-run-id"
+            : "none";
+      bar.dataset.paneLabels = shown;
+      setPaneLabels(next);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    for (const child of bar.children) observer.observe(child);
+    return () => observer.disconnect();
+    // A hidden name that changes resizes nothing, so these two measure again.
+  }, [computer, runId]);
+  return { barRef, nameRef, paneLabels };
+}
+
 export function StudioTopBar() {
   const workflowPermanentId = useWorkflowPermanentId();
   const workflowTitle = useWorkflowTitleStore((state) => state.title);
   const isGlobalWorkflow = useIsGlobalWorkflow();
   const workflowDeletedAt = useStudioWorkflowDeletedAt();
   const { panes, setOpenPanes } = useStudioPanes();
+  const { workflowFindingsMenuItem } = usePageSlots();
   const toggleHistoryPanel = useToggleHistoryPanel();
+  const [issueLogOpen, setIssueLogOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const { barRef, nameRef, paneLabels } = usePaneLabels();
   const contentDirty = useWorkflowSnapshotStore((s) => s.contentDirty);
   const hasChanges = useWorkflowHasChangesStore((s) => s.hasChanges);
   // Watching a run and authoring one are different jobs sharing this bar. The
@@ -878,6 +962,8 @@ export function StudioTopBar() {
   const authoring = isAuthoringLayout(panes);
   // Unsaved work always keeps Save reachable, whichever panes are open.
   const showSave = authoring || contentDirty || hasChanges;
+  // With no open issue the "…" menu is the way to the Issue log, so where there is one, every layout has the menu.
+  const showMenu = authoring || !!workflowFindingsMenuItem;
   // Version comparison renders in the editor canvas: collapse to an
   // editor-only layout on entry (an explicit override, like the full-run
   // reset). Exiting doesn't restore the previous set — reopen as needed.
@@ -886,17 +972,17 @@ export function StudioTopBar() {
     toggleHistoryPanel();
   };
   return (
-    <div className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-slate-elevation2 px-4 max-[719px]:gap-2 max-[719px]:px-3">
-      <TitleSection editable={!isGlobalWorkflow && !workflowDeletedAt} />
-      {!isGlobalWorkflow && !workflowDeletedAt && workflowPermanentId ? (
-        <WorkflowFindingsButton
-          workflowPermanentId={workflowPermanentId}
-          title={workflowTitle}
-          surface="editor"
-        />
-      ) : null}
+    <div
+      ref={barRef}
+      data-pane-labels={paneLabels}
+      className="group/bar flex h-14 shrink-0 items-center gap-3 border-b border-border bg-slate-elevation2 px-4 max-[719px]:gap-2 max-[719px]:px-3"
+    >
+      <TitleSection
+        editable={!isGlobalWorkflow && !workflowDeletedAt}
+        nameRef={nameRef}
+      />
       <PaneHeaderDivider />
-      <StudioPaneToggles />
+      <StudioPaneToggles labels={paneLabels} />
       <div className="min-w-3 flex-1" />
       {workflowDeletedAt ? (
         // Legacy run-header tag idiom; every workflow-mutating action (save,
@@ -915,28 +1001,39 @@ export function StudioTopBar() {
         </div>
       ) : (
         <div data-tour="editor-actions" className="flex items-center gap-2">
-          {showSave ? (
-            <>
-              <div className="flex items-center gap-1">
-                <SaveButton />
-                {authoring ? (
-                  <>
-                    <PanelToggle
-                      content="schedules"
-                      label="Schedule"
-                      icon={<CalendarIcon className="size-4" />}
-                    />
-                    <EditorOverflowMenu
-                      triggerClassName="h-8 w-8 rounded-md border-0 bg-transparent text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                      onVersionHistory={openVersionHistory}
-                      embedded
-                      leadingItems={<PhoneTopBarItems />}
-                    />
-                  </>
-                ) : null}
-              </div>
-              <div className="h-6 w-px bg-border" aria-hidden />
-            </>
+          <div className="flex items-center gap-1 empty:hidden">
+            {/* Mounted whichever panes are open: it also holds the panel that ?findings= links open. */}
+            {workflowPermanentId ? (
+              <WorkflowFindingsButton
+                workflowPermanentId={workflowPermanentId}
+                title={workflowTitle}
+                surface="editor"
+                open={issueLogOpen}
+                onOpenChange={setIssueLogOpen}
+                returnFocus={() => menuButtonRef.current?.focus()}
+              />
+            ) : null}
+            {showSave ? <SaveButton /> : null}
+            {authoring ? (
+              <PanelToggle
+                content="schedules"
+                label="Schedule"
+                icon={<CalendarIcon className="size-4" />}
+              />
+            ) : null}
+            {showMenu ? (
+              <EditorOverflowMenu
+                triggerClassName="h-8 w-8 rounded-md border-0 bg-transparent text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                triggerRef={menuButtonRef}
+                onIssueLog={() => setIssueLogOpen(true)}
+                onVersionHistory={openVersionHistory}
+                embedded
+                leadingItems={authoring ? <PhoneTopBarItems /> : undefined}
+              />
+            ) : null}
+          </div>
+          {showSave || showMenu ? (
+            <div className="h-6 w-px bg-border" aria-hidden />
           ) : null}
           <div className="flex items-center gap-2">
             {authoring ? <InputsToggle /> : null}

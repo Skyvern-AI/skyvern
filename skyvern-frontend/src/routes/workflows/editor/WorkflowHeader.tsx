@@ -278,8 +278,21 @@ function InputsToggleButton() {
 }
 
 function EditorActionToolbar() {
+  const workflowTitle = useWorkflowTitleStore((state) => state.title);
+  const workflowPermanentId = useWorkflowPermanentId();
+  const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
+  const [issueLogOpen, setIssueLogOpen] = useState(false);
   return (
     <div data-tour="editor-actions" className="flex items-center gap-2">
+      {!workflow?.deleted_at && workflowPermanentId ? (
+        <WorkflowFindingsButton
+          workflowPermanentId={workflowPermanentId}
+          title={workflowTitle}
+          surface="editor"
+          open={issueLogOpen}
+          onOpenChange={setIssueLogOpen}
+        />
+      ) : null}
       <BrowserModeButton />
       <SaveButton />
       <PanelToggleButton
@@ -288,7 +301,7 @@ function EditorActionToolbar() {
         leadingIcon={<CalendarIcon className="h-5 w-5" />}
         iconOnly
       />
-      <EditorOverflowMenu />
+      <EditorOverflowMenu onIssueLog={() => setIssueLogOpen(true)} />
       <div
         className="mx-1 h-6 w-px bg-muted dark:bg-slate-700"
         aria-hidden="true"
@@ -317,10 +330,8 @@ function TitleSection() {
 }
 
 function WorkflowHeader() {
-  const workflowTitle = useWorkflowTitleStore((state) => state.title);
   const workflowPermanentId = useWorkflowPermanentId();
   const { data: globalWorkflows } = useGlobalWorkflowsQuery();
-  const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
 
   const collapsed = useWorkflowHeaderCollapseStore((s) => s.collapsed);
   const toggleCollapsed = useWorkflowHeaderCollapseStore((s) => s.toggle);
@@ -346,13 +357,6 @@ function WorkflowHeader() {
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <TitleSection />
-          {!isGlobalWorkflow && !workflow?.deleted_at && workflowPermanentId ? (
-            <WorkflowFindingsButton
-              workflowPermanentId={workflowPermanentId}
-              title={workflowTitle}
-              surface="editor"
-            />
-          ) : null}
         </div>
         <div className="flex h-full shrink-0 items-center justify-end gap-4">
           {isGlobalWorkflow ? <MakeACopyButton /> : <EditorActionToolbar />}
