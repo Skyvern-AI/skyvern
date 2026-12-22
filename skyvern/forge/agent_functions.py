@@ -1782,6 +1782,10 @@ class AgentFunction:
     ) -> None:
         """Cloud checks the caller's role and the credential's folder before a request binds the credential."""
 
+    def is_sign_in_provider_host(self, host: str) -> bool:
+        """Whether ``host`` serves a known identity provider's sign-in page. Cloud holds the list."""
+        return False
+
     def confine_task_credentials_to_saved_sites(self, task: Task) -> bool:
         """Whether a block task may type its credentials only on their saved websites."""
         return False

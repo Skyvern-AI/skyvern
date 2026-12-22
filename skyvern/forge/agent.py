@@ -493,6 +493,7 @@ from skyvern.webeye.scraper.scraper import (
     page_is_http_survivor,
     redact_input_values_in_element_trees,
 )
+from skyvern.webeye.typed_logins import begin_block
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.page import (
     OTP_INPUT_PRIVACY_JS,
@@ -5503,6 +5504,12 @@ class ForgeAgent:
         context.step_retry_index = step.retry_index
         context.task_id = task.task_id
         context.engine = engine
+        begin_block(
+            context,
+            task.task_id,
+            BlockType.CODE if workflow_owned_recovery else task_block.block_type if task_block else None,
+            task.url,
+        )
         context.navigation_goal = task.navigation_goal
         context.navigation_payload = task.navigation_payload
         if download_baseline_files is None:

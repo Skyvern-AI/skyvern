@@ -112,6 +112,7 @@ def create_forge_stub_app() -> ForgeApp:
     base_agent_function = AgentFunction()
     # These synchronous hooks return a cache, lock, or turn ID, not an awaitable.
     for hook in (
+        "is_sign_in_provider_host",
         "new_ember_turn_id",
         "ember_credential_pause_cache",
         "ember_cancel_signals",

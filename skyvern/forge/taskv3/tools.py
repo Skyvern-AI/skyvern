@@ -198,7 +198,7 @@ from skyvern.webeye.navigation import (
     record_task_nav_error_code,
     redact_url_secrets,
 )
-from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
+from skyvern.webeye.typed_logins import before_typing, record_typed_login
 from skyvern.webeye.utils.challenge_signature import (
     CHALLENGE_VENDOR_FRAME_URL,
     CHALLENGE_VENDOR_SIGNATURE,
@@ -23150,6 +23150,7 @@ def build_browser_tools(
         press_enter: bool,
         url_before: str | None,
     ) -> ToolResult:
+        record_typed_login(page, text)
         n = len(text)
         url_before_fill = await _url(_current_page())
         field = f"the {n}-box code field at {selector}"
@@ -23523,7 +23524,7 @@ def build_browser_tools(
             sent = 0
             gone = False
             if key_last:
-                await cover_typed_redacted_values(page, selector, written)
+                await before_typing(page, selector, written)
                 # fill("") on an empty field still sends Delete, which drops a chip or re-mounts some inputs.
                 if cut or await _read_field_value(page, selector) != "":
                     await input_dispatch.fill(page, selector, written[:cut], timeout=_ACTION_TIMEOUT_MS)
@@ -23959,7 +23960,7 @@ def build_browser_tools(
         # waiting, into whatever field the next action focuses. The keyboard is the page's; a frame has none.
         top = _current_page()
         # The keys below go out one at a time, so the whole text is looked at here.
-        await cover_typed_redacted_values(top, None, text)
+        await before_typing(top, None, text)
         deadline = time.monotonic() + _typing_timeout_ms(text) / 1000
         if press_end:
             try:

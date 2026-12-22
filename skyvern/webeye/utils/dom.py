@@ -52,9 +52,9 @@ from skyvern.webeye.dom_inspection import (
     read_whether_link_or_button,
 )
 from skyvern.webeye.navigation import revalidate_redirect_chain
-from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import IncrementalScrapePage, trim_element
+from skyvern.webeye.typed_logins import before_typing
 from skyvern.webeye.utils.page import SECRET_VISUAL_MASK_SCRIPT, SkyvernFrame
 
 LOG = structlog.get_logger()
@@ -1211,7 +1211,9 @@ class SkyvernElement:
     async def input_sequentially(self, text: str, default_timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         await self.refresh_locator_if_stale()
         try:
-            await handler_utils.input_sequentially(self.get_locator(), text, timeout=default_timeout)
+            await handler_utils.input_sequentially(
+                self.get_locator(), text, timeout=default_timeout, realm=self.get_frame()
+            )
         except Exception as exc:
             if is_engine_error(exc, self._engine_selection) and is_incompatible_text_input_error(exc):
                 raise InvalidElementForTextInput(element_id=self.get_id(), tag_name=self.get_tag_name())
@@ -1263,7 +1265,7 @@ class SkyvernElement:
     async def press_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         await self.refresh_locator_if_stale()
         locator = self.get_locator()
-        await cover_typed_redacted_values(None, locator, text)
+        await before_typing(self.get_frame(), locator, text)
         try:
             await EventStrategyFactory.type_text(locator.page, locator, text)
         except Exception as exc:
@@ -1280,7 +1282,7 @@ class SkyvernElement:
 
     async def input_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         locator = self.get_locator()
-        await cover_typed_redacted_values(None, locator, text)
+        await before_typing(self.get_frame(), locator, text)
         try:
             await locator.fill(text, timeout=timeout)
         except Exception as exc:

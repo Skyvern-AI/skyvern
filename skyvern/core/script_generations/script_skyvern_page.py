@@ -82,6 +82,7 @@ from skyvern.webeye.browser_state import BrowserState, get_browser_connection_lo
 from skyvern.webeye.navigation import default_navigation_settle, navigate_with_retry, redact_url_secrets
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
+from skyvern.webeye.typed_logins import record_typed_login
 from skyvern.webeye.utils.challenge_solve_record import calling_solve_client
 from skyvern.webeye.utils.page import SkyvernFrame
 
@@ -1140,6 +1141,9 @@ class ScriptSkyvernPage(SkyvernPage):
         # If we still don't have a TOTP code, try resolving via get_actual_value
         if not totp_code:
             totp_code = await self.get_actual_value(raw_value, totp_identifier, totp_url)
+
+        if digit_index == 0 and totp_code:
+            record_typed_login(self._working_frame or self.page, totp_code)
 
         # Return the specific digit
         if digit_index < len(totp_code):
