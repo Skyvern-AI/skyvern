@@ -17,11 +17,6 @@ _UNTRUSTED_WEB_PAGE_DATA_SENTINELS = (
 )
 _NEUTRALIZED_UNTRUSTED_WEB_PAGE_DATA_SENTINEL = "UNTRUSTED_BLOCK_SENTINEL_REMOVED"
 
-# `escape_code_fences` applies NFKC to a whole prompt later: it turns \uff1c and \ufe64 into <, \uff02 into ", and can
-# join \u0338 with the > before a text.
-_PAGE_TEXT_ENTITIES = str.maketrans({"<": "&lt;", "\uff1c": "&lt;", "\ufe64": "&lt;", "\u0338": "&#x338;"})
-_PAGE_ATTRIBUTE_ENTITIES = _PAGE_TEXT_ENTITIES | str.maketrans({'"': "&quot;", "\uff02": "&quot;"})
-
 
 def generate_random_string(length: int = 5) -> str:
     # Use the os.urandom(16) as the seed
@@ -84,11 +79,18 @@ def join_phrases(items: Sequence[str], conjunction: str, *, serial_comma: bool =
 def escape_page_text(text: str) -> str:
     """Keep page text from reading as a tag in the rendered page tree. Every other character stays, because models
     copy the text and the copy is compared with the page."""
-    return text.translate(_PAGE_TEXT_ENTITIES)
+    # `escape_code_fences` applies NFKC to a whole prompt later: it turns \uff1c and \ufe64 into <, \uff02 into ", and
+    # can join \u0338 with the > before a text. On these short texts, `str.translate` takes several times as long.
+    return (
+        str.replace(text, "<", "&lt;")  # Not `text.replace`: a `Markup` text would escape the entity again.
+        .replace("\uff1c", "&lt;")
+        .replace("\ufe64", "&lt;")
+        .replace("\u0338", "&#x338;")
+    )
 
 
 def escape_page_attribute(value: str) -> str:
-    return value.translate(_PAGE_ATTRIBUTE_ENTITIES)
+    return escape_page_text(value).replace('"', "&quot;").replace("\uff02", "&quot;")
 
 
 def page_tree_forms(forms: Iterable[str]) -> set[str]:

@@ -160,7 +160,11 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
 )
 from skyvern.forge.sdk.api.llm.ui_tars_llm_caller import UITarsLLMCaller
 from skyvern.forge.sdk.api.llm.us_only import require_us_only_route, run_us_only_llm_key
-from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata, uses_only_anthropic_models
+from skyvern.forge.sdk.api.llm.utils import (
+    llm_response_log_metadata,
+    takes_openai_cache_marks,
+    uses_only_anthropic_models,
+)
 from skyvern.forge.sdk.api.llm.vertex_cache_manager import get_cache_manager
 from skyvern.forge.sdk.api.real_gcp import get_gcs_client
 from skyvern.forge.sdk.artifact.manager import BulkArtifactCreationRequest
@@ -10462,18 +10466,19 @@ class ForgeAgent:
         handler_for_key = LLMAPIHandlerFactory.get_override_llm_api_handler(
             task.llm_key, default=get_org_aware_primary_llm_api_handler()
         )
-        # A bound LLMCaller.call exposes no llm_key and never adds the Anthropic marker, so it stays off.
+        # A bound LLMCaller.call exposes no llm_key and never adds a cache mark, so it stays off.
         handler_llm_key = getattr(handler_for_key, "llm_key", None)
         effective_llm_key = task.llm_key or handler_llm_key
-        uses_anthropic_handler = (
-            isinstance(handler_llm_key, str)
-            and LLMConfigRegistry.is_registered(handler_llm_key)
-            and uses_only_anthropic_models(LLMConfigRegistry.get_config(handler_llm_key))
-        )
+        handler_marks_cached_prompt = False
+        if isinstance(handler_llm_key, str) and LLMConfigRegistry.is_registered(handler_llm_key):
+            handler_config = LLMConfigRegistry.get_config(handler_llm_key)
+            handler_marks_cached_prompt = uses_only_anthropic_models(handler_config) or takes_openai_cache_marks(
+                handler_config
+            )
         cache_enabled = (
             prompt_caching_settings.get(EXTRACT_ACTION_PROMPT_NAME)
             or prompt_caching_settings.get(EXTRACT_ACTION_TEMPLATE)
-            or (template == EXTRACT_ACTION_TEMPLATE and uses_anthropic_handler)
+            or (template == EXTRACT_ACTION_TEMPLATE and handler_marks_cached_prompt)
         )
         LOG.debug(
             "Extract-action prompt caching evaluation",
