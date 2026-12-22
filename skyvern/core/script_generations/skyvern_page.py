@@ -40,7 +40,7 @@ from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.machine_file_inputs import input_files_for
-from skyvern.webeye.navigation import redact_url_secrets
+from skyvern.webeye.navigation import redact_url_secrets, revalidate_redirect_chain
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.typed_logins import before_typing
 from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
@@ -210,7 +210,9 @@ class SkyvernPage(Page):
 
     async def goto(self, url: str, **kwargs: Any) -> None:
         url = await asyncio.to_thread(validate_fetch_url, url)
-        await self._goto_checked_url(url, **kwargs)
+        response = await self._goto_checked_url(url, **kwargs)
+        if settings.ENABLE_URL_VALIDATION:
+            await revalidate_redirect_chain(response, validate_fetch_url, self._goto_checked_url)
 
     async def _goto_checked_url(self, url: str, **kwargs: Any) -> Response | None:
         timeout = kwargs.pop("timeout", settings.BROWSER_LOADING_TIMEOUT_MS)

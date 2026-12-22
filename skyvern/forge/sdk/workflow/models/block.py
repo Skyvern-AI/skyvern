@@ -509,6 +509,7 @@ from skyvern.utils.url_validators import (
     prepend_scheme_and_validate_url,
     redact_url_for_display,
     resolve_fetch_host_ips,
+    validate_fetch_url,
 )
 from skyvern.webeye import dialog_handler
 from skyvern.webeye.actions.action_types import ActionType
@@ -556,6 +557,7 @@ from skyvern.webeye.navigation import (
     navigate_with_retry,
     record_task_nav_error_code,
     redact_url_secrets,
+    revalidate_redirect_chain,
 )
 from skyvern.webeye.playwright_input import playwright_input_defaults_for_page
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
@@ -7925,6 +7927,8 @@ def _bind_code_block_open_page(
         resolved = resolve_open_page_href(url, page.url)
         if urlsplit(resolved).scheme not in ("http", "https"):
             raise ValueError(f"open_page can only open an http(s) URL, not {url!r}.")
+        if settings.ENABLE_URL_VALIDATION:
+            resolved = await asyncio.to_thread(validate_fetch_url, resolved)
         open_tabs = await open_page_tab_count(_raw_code_block_page(page), browser_state)
         if open_page_cap_reached(open_tabs):
             raise RuntimeError(open_page_cap_error(open_tabs))
@@ -7935,7 +7939,9 @@ def _bind_code_block_open_page(
         else:
             opened = await page.context.new_page()
         try:
-            await opened.goto(resolved)
+            response = await opened.goto(resolved)
+            if settings.ENABLE_URL_VALIDATION:
+                await revalidate_redirect_chain(response, validate_fetch_url)
         except BaseException:
             with contextlib.suppress(Exception):
                 await opened.close()

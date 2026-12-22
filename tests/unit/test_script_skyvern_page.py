@@ -37,6 +37,7 @@ from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPag
 from skyvern.core.script_generations.skyvern_page import ResolvedSensitiveValue, SkyvernPage
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
+    BlockedHost,
     IllegitCompleteScriptTermination,
     MissingBrowserState,
     NoTOTPSecretFound,
@@ -171,17 +172,19 @@ async def test_script_page_reports_deferred_navigation_failure(mock_scraped_page
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("seam", "dispatches", "backoffs"),
+    ("seam", "dispatches", "backoffs", "expected_error"),
     [
-        ("native_close_during_goto", 1, 0),
-        ("ordinary_navigation_error", 5, 4),
-        ("native_close_during_backoff", 1, 1),
-        ("lost_before_first_dispatch", 0, 0),
+        ("native_close_during_goto", 1, 0, PlaywrightError),
+        ("ordinary_navigation_error", 5, 4, PlaywrightError),
+        ("native_close_during_backoff", 1, 1, PlaywrightError),
+        ("lost_before_first_dispatch", 0, 0, MissingBrowserState),
+        ("blocked_redirect", 2, 0, BlockedHost),
     ],
 )
 async def test_script_page_stops_retrying_navigation_after_native_browser_loss(
-    seam: str, dispatches: int, backoffs: int, mock_ai, monkeypatch: pytest.MonkeyPatch
+    seam: str, dispatches: int, backoffs: int, expected_error: type[Exception], mock_ai, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A script must not retry after losing the browser or clearing a refused redirect."""
     from skyvern.core.script_generations import script_skyvern_page as module
 
     browser_state, context = run_bound_browser_state("wr_script")
@@ -189,7 +192,11 @@ async def test_script_page_stops_retrying_navigation_after_native_browser_loss(
     scraped_page = SimpleNamespace(_browser_state=browser_state)
     page, raw_page = build_navigation_page(ScriptSkyvernPage, scraped_page, mock_ai)
 
-    async def goto(url: str, **_: object) -> None:
+    async def goto(url: str, **_: object) -> SimpleNamespace | None:
+        if seam == "blocked_redirect":
+            if url == "about:blank":
+                return None
+            return SimpleNamespace(request=SimpleNamespace(url="http://10.0.0.5/", redirected_from=None))
         if seam == "native_close_during_goto":
             browser_state._on_browser_context_closed(context)
             raise PlaywrightError("Target page, context or browser has been closed")
@@ -205,7 +212,7 @@ async def test_script_page_stops_retrying_navigation_after_native_browser_loss(
     if seam == "lost_before_first_dispatch":
         browser_state._on_browser_context_closed(context)
 
-    with pytest.raises(MissingBrowserState if seam == "lost_before_first_dispatch" else PlaywrightError) as error:
+    with pytest.raises(expected_error) as error:
         await page.goto("https://93.184.216.34/path", max_retries=5)
 
     assert raw_page.goto.await_count == dispatches

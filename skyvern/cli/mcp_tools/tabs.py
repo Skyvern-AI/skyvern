@@ -21,6 +21,7 @@ from skyvern.cli.core.guards import GuardError, validate_wait_until
 from skyvern.cli.core.js_dispatch import under_action_deadline
 from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.cli.core.session_manager import BrowserPageSelectionLostError, SessionState, reconcile_extension_selection
+from skyvern.config import settings
 from skyvern.exceptions import ActionDeadlineExceeded, BlockedHost, SkyvernHTTPException
 from skyvern.utils.url_validators import validate_fetch_url
 
@@ -441,6 +442,19 @@ async def skyvern_open_tabs(
     opened = []
     last_ok = None
 
+    async def navigate(new_page: Page, url: str) -> None:
+        if settings.ENABLE_URL_VALIDATION:
+            await do_navigate(
+                new_page,
+                url,
+                timeout=per_tab_timeout_ms,
+                wait_until=wait_until,
+                can_access_localhost=ctx.can_access_localhost is True,
+                is_localhost_destination=is_localhost_url(url),
+            )
+        else:
+            await new_page.goto(url, wait_until=wait_until, timeout=per_tab_timeout_ms)
+
     for url in urls:
         if _must_reject_localhost_url(ctx, url):
             opened.append(
@@ -460,9 +474,9 @@ async def skyvern_open_tabs(
             if ctx.mode == "extension" and (runtime := BrowserExtensionRuntime.instance()) is not None:
                 async with under_action_deadline(budget_ms=per_tab_timeout_ms):
                     await runtime.page_target_id(new_page)
-                    await new_page.goto(url, wait_until=wait_until, timeout=per_tab_timeout_ms)
+                    await navigate(new_page, url)
             else:
-                await new_page.goto(url, wait_until=wait_until, timeout=per_tab_timeout_ms)
+                await navigate(new_page, url)
             pages = browser._browser_context.pages
             index = pages.index(new_page) if new_page in pages else len(pages) - 1
             tab = await _tab_info_with_title(new_page, index=index, is_active=False)

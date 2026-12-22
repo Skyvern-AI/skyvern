@@ -28,6 +28,7 @@ from skyvern.core.script_generations.skyvern_page_ai import SkyvernPageAi
 from skyvern.errors.errors import UserDefinedError, filter_to_user_defined_codes
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    BlockedHost,
     BrowserSessionSwitchNotAllowed,
     IllegitCompleteScriptTermination,
     MissingBrowserState,
@@ -79,7 +80,12 @@ from skyvern.webeye.actions.responses import ActionFailure, ActionResult, Action
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
-from skyvern.webeye.navigation import default_navigation_settle, navigate_with_retry, redact_url_secrets
+from skyvern.webeye.navigation import (
+    default_navigation_settle,
+    navigate_with_retry,
+    redact_url_secrets,
+    revalidate_redirect_chain,
+)
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.typed_logins import record_typed_login
@@ -1185,7 +1191,9 @@ class ScriptSkyvernPage(SkyvernPage):
                 )
                 break
             try:
-                await self.page.goto(url, timeout=timeout, **kwargs)
+                response = await self.page.goto(url, timeout=timeout, **kwargs)
+                if settings.ENABLE_URL_VALIDATION:
+                    await revalidate_redirect_chain(response, validate_fetch_url, self.page.goto)
                 await _get_scraped_page(self)._browser_state.record_navigation_result(None, url=url)
                 if is_script_mode:
                     LOG.debug("Page loaded")
@@ -1193,7 +1201,8 @@ class ScriptSkyvernPage(SkyvernPage):
             except Exception as e:
                 last_error = e
                 if (
-                    attempt >= max_retries - 1
+                    isinstance(e, BlockedHost)
+                    or attempt >= max_retries - 1
                     or get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None
                 ):
                     break

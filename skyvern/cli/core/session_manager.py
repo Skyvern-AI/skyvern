@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import os
 import re
 import secrets
 import time
@@ -15,11 +16,12 @@ from urllib.parse import urlsplit
 
 import httpx
 import structlog
+from pydantic import AnyUrl, ValidationError
 
 from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.client.core.api_error import ApiError
 from skyvern.config import settings
-from skyvern.exceptions import get_user_facing_exception_message, is_stalled_attach_handshake
+from skyvern.exceptions import BlockedHost, get_user_facing_exception_message, is_stalled_attach_handshake
 from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
 
 from .api_key_hash import hash_api_key_for_cache
@@ -36,6 +38,7 @@ _TAB_RECONNECT_ADOPTION_TIMEOUT_SECONDS = 10.0
 if TYPE_CHECKING:
     from playwright.async_api import Frame, Page, Playwright, Request
 
+    from skyvern.library.skyvern import Skyvern
     from skyvern.library.skyvern_browser import SkyvernBrowser
     from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
     from skyvern.webeye.browser_engine import EngineFrame
@@ -820,7 +823,10 @@ async def resolve_browser(
             return browser, ctx
 
         if cdp_url:
-            browser = await skyvern.connect_to_browser_over_cdp(cdp_url)
+            if settings.ENABLE_URL_VALIDATION and cdp_url != configured_cdp_url():
+                browser = await _connect_to_checked_address(skyvern, cdp_url)
+            else:
+                browser = await skyvern.connect_to_browser_over_cdp(cdp_url)
             _own_call_connection(browser)
             ctx = BrowserContext(mode="cdp", cdp_url=cdp_url)
             set_current_session(SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash))
@@ -844,6 +850,9 @@ async def resolve_browser(
             )
             set_current_session(SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash))
             return browser, ctx
+    except CdpHostBlockedError:
+        # Nothing was connected, so the current session stays.
+        raise
     except Exception as exc:
         if browser is not None:
             try:
@@ -876,6 +885,30 @@ async def resolve_browser(
             return healed
 
     raise BrowserNotAvailableError()
+
+
+def configured_cdp_url() -> str | None:
+    """The address of the browser that the server's own settings name, or None when they name none."""
+    if os.environ.get("BROWSER_TYPE") != "cdp-connect":
+        return None
+    return os.environ.get("BROWSER_REMOTE_DEBUGGING_URL", "http://127.0.0.1:9222")
+
+
+async def _connect_to_checked_address(skyvern: Skyvern, cdp_url: str) -> SkyvernBrowser:
+    try:
+        # AnyUrl reads an address as the browser driver does; urllib reads a backslash in it differently.
+        address = AnyUrl(cdp_url)
+    except ValidationError as exc:
+        raise CdpHostBlockedError("Invalid url: malformed.") from exc
+    if address.scheme not in _CDP_URL_SCHEMES:
+        raise CdpHostBlockedError("Invalid url: malformed.")
+    try:
+        return await skyvern._connect_to_browser_over_cdp(cdp_url, address_to_check=str(address))
+    except BlockedHost as exc:
+        raise CdpHostBlockedError(str(exc)) from exc
+    except Exception as exc:
+        LOG.warning("Browser session connection failed", cdp_host=address.host, error_type=type(exc).__name__)
+        raise BrowserSessionConnectionError(f"connect_over_cdp: {exc!r}") from exc
 
 
 async def _reconnect_extension_session(
@@ -1349,6 +1382,10 @@ class CdpUrlNotAllowedError(BrowserNotAvailableError):
     """The hosted MCP server attaches only to the caller's own Skyvern browser sessions."""
 
 
+class CdpHostBlockedError(CdpUrlNotAllowedError):
+    """The address check does not allow the host of the browser address."""
+
+
 class BrowserSessionNotFoundError(BrowserNotAvailableError):
     def __init__(self, session_id: str) -> None:
         super().__init__(session_id)
@@ -1432,6 +1469,8 @@ def _wrap_browser_connection_failure(exc: Exception) -> BrowserSessionConnection
 
 
 def no_browser_error(exc: BrowserNotAvailableError | None = None) -> dict[str, Any]:
+    if isinstance(exc, CdpHostBlockedError):
+        return make_error(ErrorCode.INVALID_INPUT, str(exc), "Use a public browser address")
     if isinstance(exc, CdpUrlNotAllowedError):
         return make_error(
             ErrorCode.INVALID_INPUT,
