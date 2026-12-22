@@ -194,26 +194,6 @@ class EmailInboxBlock(Block):
             organization_id=organization_id,
         )
 
-    async def _match_emails(
-        self,
-        candidates: list[email.EmailMessage],
-        *,
-        criteria: str,
-        organization_id: str,
-    ) -> list[email.EmailMessage]:
-        semaphore = asyncio.Semaphore(_CONCURRENT_MATCHES)
-
-        async def _match(candidate: email.EmailMessage) -> bool:
-            async with semaphore:
-                return await email.match_email(
-                    criteria=criteria,
-                    email=candidate,
-                    organization_id=organization_id,
-                )
-
-        results = await asyncio.gather(*(_match(candidate) for candidate in candidates))
-        return [candidate for candidate, matches in zip(candidates, results) if matches]
-
     async def _download_matched_attachments(
         self,
         messages: list[email.EmailMessage],
@@ -833,7 +813,7 @@ class EmailInboxBlock(Block):
             candidates = [c for c in checked if c.attachment_list_error != "message_too_large" and c.id not in seen]
             seen.update(dict.fromkeys(c.id for c in checked))
             matched = (
-                await self._match_emails(candidates, criteria=criteria, organization_id=effective_org_id)
+                await email.match_emails(criteria=criteria, emails=candidates, organization_id=effective_org_id)
                 if criteria
                 else candidates
             )
@@ -1147,6 +1127,7 @@ class EmailInboxBlock(Block):
             output_parameter_value=error_data,
             error_codes=[exc.code]
             if exc.code
+            and exc.code
             in (
                 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
                 EMBER_TEST_RUN_UNSUPPORTED_CODE,

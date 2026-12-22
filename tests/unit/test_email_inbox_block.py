@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from skyvern.forge import app
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -364,25 +365,35 @@ async def test_outlook_inbox_changes_only_matched_messages(
 
 
 @pytest.mark.asyncio
-async def test_execute_excludes_malformed_llm_output_and_continues(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "joint_answer",
+    [{"2": True}, {"1": False, "2": True, "3": True}, {"1": None, "2": True}, LLMProviderError("refused")],
+)
+async def test_execute_judges_each_email_alone_without_a_complete_joint_answer(
+    monkeypatch: pytest.MonkeyPatch, joint_answer: dict[str, Any] | LLMProviderError
+) -> None:
+    """A joint answer with a verdict too few or too many could put the wrong emails in the result without an error."""
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=SimpleNamespace(token="AT"))
     )
     monkeypatch.setattr(email, "list_folder_messages", AsyncMock(return_value=_messages()))
-    responses = iter([{"reasoning": "missing matches"}, {"reasoning": "matches", "matches": True}])
+    responses = iter([joint_answer, {"reasoning": "matches", "matches": True}, {"reasoning": "missing matches"}])
 
     async def match_llm(**_kwargs: Any) -> dict[str, Any]:
-        return next(responses)
+        response = next(responses)
+        if isinstance(response, LLMProviderError):
+            raise response
+        return response
 
     monkeypatch.setattr(email.inbox.app, "SECONDARY_LLM_API_HANDLER", match_llm)
 
-    result = await _execute_block_for_test(_make_block(prompt="Find the second email"))
+    result = await _execute_block_for_test(_make_block(prompt="Find the first email"))
 
     assert result.success is True
     assert result.output_parameter_value is not None
     assert result.output_parameter_value["candidate_count"] == 2
     assert result.output_parameter_value["matched_count"] == 1
-    assert [message["id"] for message in result.output_parameter_value["emails"]] == ["msg_2"]
+    assert [message["id"] for message in result.output_parameter_value["emails"]] == ["msg_1"]
 
 
 @pytest.mark.asyncio
@@ -613,15 +624,15 @@ async def test_downloads_attachments_only_for_emails_matching_prompt(monkeypatch
     ]
     messages[0].attachment_list_error = "ServiceUnavailable"
 
-    async def match_email(*, email: EmailMessage, **_kwargs: Any) -> bool:
-        return email.id == "msg_matched"
+    async def match_emails(*, emails: list[EmailMessage], **_kwargs: Any) -> list[EmailMessage]:
+        return [message for message in emails if message.id == "msg_matched"]
 
     download_attachment = AsyncMock(return_value=b"x")
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=SimpleNamespace(token="AT"))
     )
     monkeypatch.setattr(email, "list_folder_messages", AsyncMock(return_value=messages))
-    monkeypatch.setattr(email, "match_email", match_email)
+    monkeypatch.setattr(email, "match_emails", match_emails)
     monkeypatch.setattr(email, "download_attachment", download_attachment)
     monkeypatch.setattr(
         "skyvern.forge.sdk.workflow.models.email_inbox_block.get_path_for_workflow_download_directory",

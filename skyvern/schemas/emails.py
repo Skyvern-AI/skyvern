@@ -5,8 +5,9 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field
 
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
 GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "gmail_trigger_email_unavailable"
@@ -192,8 +193,16 @@ class GmailSendErrorCode(StrEnum):
     INTERNAL_ERROR = "internal_error"
 
 
+def _replace_unpaired_surrogates(text: str) -> str:
+    # Provider JSON can carry lone surrogates, which Postgres JSONB output rejects.
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+ProviderText = Annotated[str, AfterValidator(_replace_unpaired_surrogates)]
+
+
 class EmailAttachment(BaseModel):
-    name: str
+    name: ProviderText
     mime_type: str | None = None
     size: int | None = None
     attachment_id: str | None = None
@@ -203,28 +212,22 @@ class EmailAttachment(BaseModel):
     # Opaque proof, issued with the listing, that a connected-account download targets a listed attachment.
     download_grant: str | None = Field(default=None, exclude=True, repr=False)
 
-    @field_validator("name")
-    @classmethod
-    def _replace_unpaired_surrogates(cls, name: str) -> str:
-        # Provider JSON can carry lone surrogates, which Postgres JSONB output rejects.
-        return name.encode("utf-8", "replace").decode("utf-8")
-
 
 class EmailMessage(BaseModel):
     id: str
     thread_id: str | None = None
-    subject: str = ""
-    from_email: str = ""
+    subject: ProviderText = ""
+    from_email: ProviderText = ""
     # A Google Group can put its own address in From; this is who sent the email to the group.
     group_sender_email: str | None = Field(default=None, exclude=True)
     is_from_colleague: bool = Field(default=False, exclude=True)
-    from_name: str | None = None
-    to: list[str] = Field(default_factory=list)
-    cc: list[str] = Field(default_factory=list)
+    from_name: ProviderText | None = None
+    to: list[ProviderText] = Field(default_factory=list)
+    cc: list[ProviderText] = Field(default_factory=list)
     date: str | None = None
-    snippet: str = ""
-    body_text: str = ""
-    body_html: str | None = None
+    snippet: ProviderText = ""
+    body_text: ProviderText = ""
+    body_html: ProviderText | None = None
     has_attachments: bool | None = None
     attachments: list[EmailAttachment] = Field(default_factory=list)
     # Provider error code when attachments were requested but could not all be listed.
