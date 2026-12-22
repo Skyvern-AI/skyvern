@@ -28,6 +28,7 @@ from skyvern.services.email.response_limits import (
     ResponseTooLargeError,
     body_bytes,
     get_capped,
+    run_side_by_side,
 )
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
@@ -37,6 +38,8 @@ LOG = structlog.get_logger()
 _MAX_SUBJECT_FILTER_PAGES = 10
 _MAX_SUBJECT_FILTER_FETCHED = 250
 _MAX_ATTACHMENT_PAGES = 4
+# Microsoft Graph takes four requests at a time from one app for a mailbox: two leave room for another run.
+_READS_AT_ONCE = 2
 _MAX_FOLDER_SEARCH_DEPTH = 5
 _MAX_FOLDER_SEARCH_FOLDERS = 500
 _PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND = "1900-01-01T00:00:00Z"
@@ -1185,11 +1188,25 @@ async def list_folder_messages(
         truncated = False
         retained_body_bytes = 0
 
+        async def list_attachments(item: dict[str, Any]) -> tuple[list[EmailAttachment], str | None]:
+            if not (include_body or include_attachments) or not item.get("hasAttachments"):
+                return [], None
+            try:
+                return await _attachments(
+                    client_, access_token=access_token, message_id=item["id"], raise_errors=include_attachments
+                ), None
+            except OutlookAPIError as exc:
+                if exc.code == "reconnect_required":
+                    raise
+                # Recorded rather than raised: only a message that later matches should fail the block.
+                return [], exc.code or "attachment_list_failed"
+
         while request_url and len(messages) < max_results_clamped:
             payload = await _get_json(client_, request_url, access_token=access_token, params=request_params)
             page_count += 1
             raw_items = payload.get("value")
             items = raw_items if isinstance(raw_items, list) else []
+            selected: list[dict[str, Any]] = []
             for item in items:
                 if fetched_count >= _MAX_SUBJECT_FILTER_FETCHED:
                     truncated = True
@@ -1197,28 +1214,17 @@ async def list_folder_messages(
                 fetched_count += 1
                 if (
                     not isinstance(item, dict)
-                    or item.get("id") in exclude_ids
+                    or not isinstance(item.get("id"), str)
+                    or item["id"] in exclude_ids
                     or not _subject_matches(item, subject_filter)
                     or _has_category(item, skip_label)
                 ):
                     continue
-                message_id = item.get("id")
-                item_attachments: list[EmailAttachment] = []
-                attachment_list_error: str | None = None
-                if (
-                    (include_body or include_attachments)
-                    and bool(item.get("hasAttachments"))
-                    and isinstance(message_id, str)
-                ):
-                    try:
-                        item_attachments = await _attachments(
-                            client_, access_token=access_token, message_id=message_id, raise_errors=include_attachments
-                        )
-                    except OutlookAPIError as exc:
-                        if exc.code == "reconnect_required":
-                            raise
-                        # Recorded rather than raised: only a message that later matches should fail the block.
-                        attachment_list_error = exc.code or "attachment_list_failed"
+                selected.append(item)
+                if len(messages) + len(selected) >= max_results_clamped:
+                    break
+            listed = await run_side_by_side(list_attachments, selected, at_once=_READS_AT_ONCE)
+            for item, (item_attachments, attachment_list_error) in zip(selected, listed):
                 message = _message_from_graph(item, item_attachments, include_body=include_body)
                 if message:
                     retained_body_bytes += body_bytes(message)
@@ -1231,8 +1237,6 @@ async def list_folder_messages(
                         )
                     message.attachment_list_error = attachment_list_error
                     messages.append(message)
-                if len(messages) >= max_results_clamped:
-                    break
             if not (subject_filter or skip_label or exclude_ids) or len(messages) >= max_results_clamped or truncated:
                 break
             if page_count >= _MAX_SUBJECT_FILTER_PAGES:

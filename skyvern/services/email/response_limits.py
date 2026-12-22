@@ -1,4 +1,6 @@
-from typing import Any
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable
+from typing import Any, TypeVar
 
 import httpx
 
@@ -7,6 +9,9 @@ from skyvern.services.email.types import EmailMessage
 # Bodies in a mailbox are sender-controlled, so a provider response and the bodies one read keeps are both bounded.
 EMAIL_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 EMAIL_MAX_RETAINED_BODY_BYTES = 16 * 1024 * 1024
+
+_ItemT = TypeVar("_ItemT")
+_ResultT = TypeVar("_ResultT")
 
 
 class ResponseTooLargeError(Exception):
@@ -53,3 +58,23 @@ def body_bytes(message: EmailMessage) -> int:
         + len((message.body_html or "").encode())
         + sum(len((attachment.embedded_data or "").encode()) for attachment in message.attachments)
     )
+
+
+async def run_side_by_side(
+    run: Callable[[_ItemT], Awaitable[_ResultT]], items: Iterable[_ItemT], *, at_once: int
+) -> list[_ResultT]:
+    """Results keep the order of the items. The first failure stops the rest."""
+    slots = asyncio.Semaphore(at_once)
+
+    async def run_one(item: _ItemT) -> _ResultT:
+        async with slots:
+            return await run(item)
+
+    tasks = [asyncio.create_task(run_one(item)) for item in items]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        # gather leaves the other tasks running after a failure, on a client that is about to close.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
