@@ -4,7 +4,7 @@ import re
 import string
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 RANDOM_STRING_POOL = string.ascii_letters + string.digits
 
@@ -16,6 +16,11 @@ _UNTRUSTED_WEB_PAGE_DATA_SENTINELS = (
     UNTRUSTED_WEB_PAGE_DATA_END,
 )
 _NEUTRALIZED_UNTRUSTED_WEB_PAGE_DATA_SENTINEL = "UNTRUSTED_BLOCK_SENTINEL_REMOVED"
+
+# `escape_code_fences` applies NFKC to a whole prompt later: it turns \uff1c and \ufe64 into <, \uff02 into ", and can
+# join \u0338 with the > before a text.
+_PAGE_TEXT_ENTITIES = str.maketrans({"<": "&lt;", "\uff1c": "&lt;", "\ufe64": "&lt;", "\u0338": "&#x338;"})
+_PAGE_ATTRIBUTE_ENTITIES = _PAGE_TEXT_ENTITIES | str.maketrans({'"': "&quot;", "\uff02": "&quot;"})
 
 
 def generate_random_string(length: int = 5) -> str:
@@ -74,6 +79,21 @@ def join_phrases(items: Sequence[str], conjunction: str, *, serial_comma: bool =
     if len(items) <= 2:
         return f" {conjunction} ".join(items)
     return f"{', '.join(items[:-1])}{',' if serial_comma else ''} {conjunction} {items[-1]}"
+
+
+def escape_page_text(text: str) -> str:
+    """Keep page text from reading as a tag in the rendered page tree. Every other character stays, because models
+    copy the text and the copy is compared with the page."""
+    return text.translate(_PAGE_TEXT_ENTITIES)
+
+
+def escape_page_attribute(value: str) -> str:
+    return value.translate(_PAGE_ATTRIBUTE_ENTITIES)
+
+
+def page_tree_forms(forms: Iterable[str]) -> set[str]:
+    """The given spellings of a value, each also as it stands in the text and in an attribute of a page tree."""
+    return {written for form in forms for written in (form, escape_page_text(form), escape_page_attribute(form))}
 
 
 def escape_code_fences(text: str | None, escape_quotes: bool = False) -> str:

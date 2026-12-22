@@ -132,17 +132,17 @@ class TestTrimElementIconOnly:
 
 
 class TestPUAReplacement:
-    def test_fontawesome_arrow_right(self):
-        assert _replace_pua_with_marker("\uf061") == "[icon]"
-
-    def test_multiple_pua_chars(self):
-        assert _replace_pua_with_marker("\uf061\uf062") == "[icon]"
-
-    def test_mixed_pua_and_text(self):
-        assert _replace_pua_with_marker("Next \uf061") == "Next [icon]"
-
-    def test_no_pua(self):
-        assert _replace_pua_with_marker("Next") == "Next"
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("\uf061", "[icon]"),
+            ("\uf061\uf062", "[icon]"),
+            ("Next \uf061", "Next [icon]"),
+            ("Next", "Next"),
+        ],
+    )
+    def test_replace_pua_with_marker(self, text: str, expected: str) -> None:
+        assert _replace_pua_with_marker(text) == expected
 
 
 class TestJsonToHtmlWithIconElements:
