@@ -30,7 +30,7 @@ from skyvern.assist.agent import (
 )
 from skyvern.assist.helper import Helper, HelperError, HelperGone
 from skyvern.assist.providers import CHAT_PROVIDERS
-from skyvern.assist.session import assist_home
+from skyvern.assist.session import private_folder
 
 LOG = structlog.get_logger()
 
@@ -114,9 +114,7 @@ class Server:
 
     def open_helper_log(self) -> IO[str]:
         if self.helper_log is None:
-            directory = assist_home() / "logs"
-            directory.mkdir(parents=True, exist_ok=True)
-            self.helper_log = open(directory / "helper.log", "a", encoding="utf-8")  # noqa: SIM115
+            self.helper_log = open(private_folder("logs") / "helper.log", "a", encoding="utf-8")  # noqa: SIM115
         return self.helper_log
 
     async def start_standby(self) -> None:
