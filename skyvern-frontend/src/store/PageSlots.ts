@@ -228,12 +228,25 @@ export type PageSlots = {
       surface: "list" | "editor";
       placement?: "header";
       reliability?: WorkflowReliability;
+      // A header holds the panel's open state, because its "…" menu opens the panel too.
+      open?: boolean;
+      onOpenChange?: (open: boolean) => void;
+      // Takes the focus when the panel closes and the trigger is gone with the last open issue.
+      returnFocus?: () => void;
     }>
   > & {
     // A hook: true while the trigger's panel shows the agent's reliability, so the Agent page leaves out its
     // own Reliability block. Without it the block always shows.
     useShowsReliability?: (workflowPermanentId?: string) => boolean;
   };
+  // The Issue log's entry in an agent's "…" menu. It shows while the trigger does not: no issue is open.
+  workflowFindingsMenuItem?: React.ComponentType<
+    Readonly<{
+      workflowPermanentId: string;
+      onSelect: () => void;
+      className?: string;
+    }>
+  >;
   workflowCuratorSettings?: React.ComponentType<
     Readonly<{ workflowPermanentId: string; readOnly: boolean }>
   >;

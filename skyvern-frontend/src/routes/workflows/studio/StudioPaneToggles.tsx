@@ -81,6 +81,9 @@ function useLabelsCollapsed(): boolean {
   return collapsed;
 }
 
+// What the pane buttons say: every name, no run id, or icons only.
+export type PaneLabelStep = "all" | "no-run-id" | "none";
+
 /**
  * The studio's pane toggles, top-center in the top bar. Ember, Editor and
  * Browser are peer TOGGLES (multi-active — each opens or closes its pane). The
@@ -88,9 +91,15 @@ function useLabelsCollapsed(): boolean {
  * toggles that run's pane, the copy button inside it copies the run's link,
  * and the adjacent chevron opens the Past Runs selector. With no run to
  * inspect, the single Past Runs button opens the selector. Labels collapse to
- * icons below xl so the cluster never crowds the title or the run actions.
+ * icons below xl, and while a run leaves the agent's name no room, so the
+ * cluster never crowds the title or the run actions.
  */
-export function StudioPaneToggles() {
+export function StudioPaneToggles({
+  labels = "all",
+}: {
+  // The bar's data-pane-labels hides the text; this is for the tooltips that then carry it.
+  labels?: PaneLabelStep;
+}) {
   const { panes, togglePane, openPane } = useStudioPanes();
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
   const { isPaneFolded } = useStudioShellContext();
@@ -103,7 +112,7 @@ export function StudioPaneToggles() {
   const emberAttention = useEmberHeaderStore((s) => s.attention);
 
   const { runId, runStatus } = useStudioRunSignals();
-  const labelsCollapsed = useLabelsCollapsed();
+  const labelsCollapsed = useLabelsCollapsed() || labels === "none";
   // At phone width the pane switch under the stage picks panes; only the run
   // control (it holds Past Runs) stays up here.
   const narrow = useStudioNarrow();
@@ -228,7 +237,18 @@ export function StudioPaneToggles() {
         const iconAndDot = (
           <>
             <Icon className="size-3.5" aria-hidden />
-            <span className="hidden xl:inline">{label}</span>
+            <span className="hidden group-data-[pane-labels=none]/bar:hidden xl:inline">
+              {isRunControl && runId ? (
+                <>
+                  View Run
+                  <span className="group-data-[pane-labels=no-run-id]/bar:hidden">
+                    : {runId}
+                  </span>
+                </>
+              ) : (
+                label
+              )}
+            </span>
             {showActivityDot ? (
               <StudioPaneAttentionDot
                 tone="activity"
@@ -318,6 +338,15 @@ export function StudioPaneToggles() {
             : runStatus
               ? `${label} · ${runStatusLabel(runStatus)}`
               : label;
+          const runTip =
+            labels !== "all" || labelsCollapsed || showRunStatusDot
+              ? tip
+              : null;
+          const selectorTip = runId
+            ? "Past Runs"
+            : labelsCollapsed
+              ? tip
+              : null;
           return (
             <Popover
               key={id}
@@ -341,14 +370,12 @@ export function StudioPaneToggles() {
                 }}
               >
                 {runId ? (
-                  labelsCollapsed || showRunStatusDot ? (
-                    <Tooltip>
-                      <TooltipTrigger asChild>{runButton}</TooltipTrigger>
-                      <TooltipContent side="bottom">{tip}</TooltipContent>
-                    </Tooltip>
-                  ) : (
-                    runButton
-                  )
+                  <Tooltip disableHoverableContent={!runTip}>
+                    <TooltipTrigger asChild>{runButton}</TooltipTrigger>
+                    {runTip ? (
+                      <TooltipContent side="bottom">{runTip}</TooltipContent>
+                    ) : null}
+                  </Tooltip>
                 ) : null}
                 {/* Sibling, not a child of the toggle: a button may not
                     contain interactive content, and nesting it also made it a
@@ -358,6 +385,7 @@ export function StudioPaneToggles() {
                 {runId ? (
                   <span
                     ref={runCopyRef}
+                    data-run-copy
                     className={cn(
                       // Clip, not hidden: focus cannot scroll a clip box.
                       "inline-flex w-0 shrink-0 overflow-clip transition-[width] motion-reduce:transition-none",
@@ -385,19 +413,12 @@ export function StudioPaneToggles() {
                     />
                   </span>
                 ) : null}
-                {runId ? (
-                  <Tooltip>
-                    <TooltipTrigger asChild>{selectorTrigger}</TooltipTrigger>
-                    <TooltipContent side="bottom">Past Runs</TooltipContent>
-                  </Tooltip>
-                ) : labelsCollapsed ? (
-                  <Tooltip>
-                    <TooltipTrigger asChild>{selectorTrigger}</TooltipTrigger>
-                    <TooltipContent side="bottom">{tip}</TooltipContent>
-                  </Tooltip>
-                ) : (
-                  selectorTrigger
-                )}
+                <Tooltip disableHoverableContent={!selectorTip}>
+                  <TooltipTrigger asChild>{selectorTrigger}</TooltipTrigger>
+                  {selectorTip ? (
+                    <TooltipContent side="bottom">{selectorTip}</TooltipContent>
+                  ) : null}
+                </Tooltip>
               </span>
               <PopoverContent
                 align={runId ? "end" : "start"}
@@ -434,11 +455,13 @@ export function StudioPaneToggles() {
         );
         // Disabled toggles always voice their reason; enabled ones tooltip
         // only while icon-collapsed.
-        if (!disabled && !labelsCollapsed) {
-          return button;
-        }
         return (
-          <ControlTooltip key={id} content={tip} blocked={disabled}>
+          <ControlTooltip
+            key={id}
+            content={disabled || labelsCollapsed ? tip : undefined}
+            keepWrapper
+            blocked={disabled}
+          >
             {button}
           </ControlTooltip>
         );
