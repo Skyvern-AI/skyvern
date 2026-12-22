@@ -273,6 +273,10 @@ async def test_execute_workflow_webhook_logs_named_fields_without_the_payload_ob
     assert synthetic_credential not in json.dumps(logs)
     dispatched_payload = deliver.await_args.kwargs["payload"]
     assert synthetic_credential in dispatched_payload
+    sending = next(event for event in webhook_events if event["event"].startswith("Sending"))
+    assert sending["organization_id"] == "o_abc"
+    assert sending["payload_bytes"] == len(dispatched_payload.encode("utf-8"))
+    assert sending["legacy_keys_present"] is False
     expected_signature = hmac.new(b"api-key", dispatched_payload.encode("utf-8"), hashlib.sha256).hexdigest()
     assert deliver.await_args.kwargs["headers"]["x-skyvern-signature"] == expected_signature
 
