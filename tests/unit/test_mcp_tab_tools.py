@@ -30,7 +30,8 @@ def _make_mock_page(url: str = "https://example.com", title: str = "Example", *,
     page.is_closed.return_value = closed
     page.close = AsyncMock()
     page.bring_to_front = AsyncMock()
-    page.goto = AsyncMock()
+    page.goto = AsyncMock(return_value=None)
+    page.wait_for_load_state = AsyncMock()
     return page
 
 
@@ -1470,7 +1471,9 @@ async def test_open_tabs_rejects_localhost_before_creating_page(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
 async def test_open_tabs_keeps_success_when_page_leaves_context_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tab that closes after loading must still count as opened."""
     existing_page = _make_mock_page("https://old.example", "Old")
     self_closing_page = _make_mock_page("https://done.example", "Done")
     browser = _make_mock_browser(existing_page)
@@ -1495,17 +1498,19 @@ async def test_open_tabs_keeps_success_when_page_leaves_context_list(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_open_tabs_clears_the_ref_map_when_it_moves_the_active_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Parity with tab_new / tab_switch / tab_close: refs captured on the previous tab must not
-    # resolve against the newly active one.
+@pytest.mark.usefixtures("public_dns")
+@pytest.mark.parametrize(("first_url", "first_ok"), [("https://a.com", True), ("http://10.0.0.5/", False)])
+async def test_open_tabs_clears_the_ref_map_when_it_moves_the_active_tab(
+    monkeypatch: pytest.MonkeyPatch, first_url: str, first_ok: bool
+) -> None:
+    """A refused tab must not prevent the next tab from opening with fresh element references."""
     state, clear = _patch_open_tabs(monkeypatch)
     state.selection_lost = True
 
-    result = await mcp_tabs.skyvern_open_tabs(
-        urls=["https://a.com", "https://b.com"], screenshot=False, set_active_last=True
-    )
+    result = await mcp_tabs.skyvern_open_tabs(urls=[first_url, "https://b.com"], screenshot=False, set_active_last=True)
 
     assert result["ok"] is True, result
+    assert [tab["ok"] for tab in result["data"]["tabs"]] == [first_ok, True]
     assert state._active_page is not None
     assert state._active_page.url == "https://b.com"
     assert state.selection_lost is False
@@ -1513,7 +1518,9 @@ async def test_open_tabs_clears_the_ref_map_when_it_moves_the_active_tab(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
 async def test_open_tabs_clears_lost_selection_when_active_tab_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opening a new active tab must clear the previous tab's lost selection."""
     state, _ = _patch_open_tabs(monkeypatch)
     state.selection_lost = True
 
@@ -1526,7 +1533,9 @@ async def test_open_tabs_clears_lost_selection_when_active_tab_changes(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
 async def test_open_tabs_keeps_lost_selection_when_every_navigation_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed batch must not clear a lost selection."""
     state, _ = _patch_open_tabs(monkeypatch)
     for page in state.browser._browser_context.pages[1:]:
         page.goto.side_effect = RuntimeError("navigation failed")
@@ -1542,7 +1551,9 @@ async def test_open_tabs_keeps_lost_selection_when_every_navigation_fails(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
 async def test_open_tabs_closes_page_when_navigation_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed navigation must not leave an empty tab open."""
     existing_page = _make_mock_page("https://old.com", "Old")
     failed_page = _make_mock_page("https://failed.example", "Failed")
     failed_page.goto.side_effect = RuntimeError("navigation failed")
@@ -1568,9 +1579,11 @@ async def test_open_tabs_closes_page_when_navigation_fails(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
 async def test_open_tabs_does_not_screenshot_preexisting_tab_when_every_navigation_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A failed batch must not return a screenshot of the previous tab."""
     existing_page = _make_mock_page("https://old.example", "Old")
     failed_page = _make_mock_page("https://failed.example", "Failed")
     failed_page.goto.side_effect = RuntimeError("navigation failed")

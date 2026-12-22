@@ -4163,6 +4163,7 @@ class TestReadDocumentTextHelperBinding:
         assert "click_and_claim_download" in result["error"]
 
 
+@pytest.mark.usefixtures("public_dns")
 class TestOpenPageHelperBinding:
     @staticmethod
     def _block() -> CodeBlock:
