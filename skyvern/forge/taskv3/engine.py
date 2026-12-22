@@ -824,7 +824,6 @@ async def run_task_v3_agent_loop(
         error_code_mapping=error_code_mapping,
         intercepted_submissions=block_submissions,
         justify_stops=justify_on,
-        justify_levers=run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION),
         file_landed_hold=file_landed_hold,
         unsaved_downloads=unsaved_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,

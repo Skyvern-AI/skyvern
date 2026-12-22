@@ -14,6 +14,9 @@ Every live view is a CDP screencast. A viewer opens up to three sockets, and eac
 The message channel runs its commands through an `ExecutionChannel` (`channels/execution.py`), a short-lived
 Playwright handle on the session's browser that `channels/cdp.py` connects over CDP.
 
+The CDP input socket and the message channel both move the page through `page_moves.py`. It checks an address before the
+move, and again where the page lands.
+
 No socket depends on another, so the sockets of one viewer may reach different API servers and need no sticky
 sessions. `ChannelKey` (organization, the workflow run or browser session, and `client_id`) still keys the
 CDP input registry, so one viewer's input socket replaces its own earlier one.

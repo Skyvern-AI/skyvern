@@ -2024,8 +2024,8 @@ def serve(
       1. Start the browser serve:
          skyvern browser serve
 
-      2. (Optional) Auto-tunnel with ngrok:
-         skyvern browser serve --tunnel --api-key YOUR_KEY
+      2. (Optional) Auto-tunnel with ngrok, with the API key in SKYVERN_API_KEY:
+         skyvern browser serve --tunnel
 
       3. Or manually set up a tunnel:
          ngrok http 9222
