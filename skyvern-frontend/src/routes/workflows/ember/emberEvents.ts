@@ -2,6 +2,8 @@
 export const EMBER_EVENTS = {
   messageSent: "copilot.message.sent",
   turnFailed: "copilot.turn.failed",
+  turnRecovered: "copilot.turn.recovered",
+  turnInterrupted: "copilot.turn.interrupted",
   turnCancelled: "copilot.turn.cancelled",
   proposalAccepted: "copilot.proposal.accepted",
   proposalRejected: "copilot.proposal.rejected",

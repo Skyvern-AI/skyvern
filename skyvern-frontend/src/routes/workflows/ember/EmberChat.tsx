@@ -1755,6 +1755,9 @@ export const canonicalRecoveriesByWorkflow = new Map<
   CanonicalRecovery
 >();
 
+// Keep stream failures across route changes until history shows the saved turn.
+const failedStreamTimes = new Map<string, number>();
+
 const AUTO_SEND_TIMEOUT_MS = 5000;
 
 const DEFAULT_WINDOW_WIDTH = 600;
@@ -2595,6 +2598,9 @@ export function EmberChat({
     },
     [captureProductEvent, organizationId, workflowPermanentId],
   );
+  // A new applyHistoryResponse restarts the startup history load, so it reads this function from a ref.
+  const captureEmberEventRef = useRef(captureEmberEvent);
+  captureEmberEventRef.current = captureEmberEvent;
   const turnSnapshots = useRef<Map<string, TurnSnapshot>>(new Map());
   // Snapshot captured at submit time. Moved into turnSnapshots once
   // turn_start lands and we know the BE-assigned turn_id.
@@ -4210,6 +4216,27 @@ export function EmberChat({
         setAutoAccept(data.auto_accept ?? false);
       }
       setWorkPlan(data.work_plan ?? []);
+      for (const message of data.chat_history) {
+        const outcome = message.turn_outcome;
+        if (!outcome?.request_cancel_token) continue;
+        const failedAt = failedStreamTimes.get(outcome.request_cancel_token);
+        if (failedAt === undefined) continue;
+        failedStreamTimes.delete(outcome.request_cancel_token);
+        try {
+          captureEmberEventRef.current(
+            outcome.terminal_reason === INTERRUPTED_TERMINAL_REASON
+              ? EMBER_EVENTS.turnInterrupted
+              : EMBER_EVENTS.turnRecovered,
+            {
+              chat_id: emberChatIdOf(data),
+              terminal_reason: outcome.terminal_reason ?? null,
+              seconds_since_failure: Math.round((Date.now() - failedAt) / 1000),
+            },
+          );
+        } catch {
+          // The callers still adopt the recovered turn after this function.
+        }
+      }
     },
     [
       rememberTurnOwnedRun,
@@ -10327,11 +10354,20 @@ export function EmberChat({
           error,
           streamChatId ?? emberChatIdRef.current,
         );
+        retainUnconfirmedOutcome();
+        const recovering = shouldArmRecovery();
+        if (recovering) failedStreamTimes.set(cancelToken, Date.now());
+        const { error_type, http_status } = getEmberFailureLogFields(error);
         captureEmberEvent(EMBER_EVENTS.turnFailed, {
           chat_id: streamChatId ?? emberChatIdRef.current,
           failure_kind: "client_stream",
+          error_type,
+          http_status,
+          turn_started: streamTurnId !== null,
+          recovery_armed: recovering,
+          page_hidden: document.visibilityState === "hidden",
+          online: navigator.onLine,
         });
-        retainUnconfirmedOutcome();
         if (
           !definitiveRejection &&
           options.idempotencyKey !== undefined &&
@@ -10344,7 +10380,6 @@ export function EmberChat({
           });
           await loadChatInPlace(emberChatId);
         } else {
-          const recovering = shouldArmRecovery();
           const errorMessage: ChatMessage = {
             id: Date.now().toString(),
             sender: "ai",
