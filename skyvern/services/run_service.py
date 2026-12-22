@@ -27,7 +27,6 @@ from skyvern.forge.sdk.services.request_reads import (
     run_status_link_capture,
 )
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus, WorkflowRunWithWorkflowResponse
-from skyvern.forge.sdk.workflow.private_settings import workflow_for_reader
 from skyvern.forge.sdk.workflow.response_value_caps import (
     truncate_oversized_response_text,
     truncate_oversized_response_value,
@@ -95,7 +94,7 @@ async def build_workflow_and_run_from_workflow_run_id(
         "browser_session_id"
     )
 
-    workflow_run_status_api_response["workflow"] = workflow_for_reader(workflow, organization_id)
+    workflow_run_status_api_response["workflow"] = workflow
 
     if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED:
         workflow_run_status_api_response["started_by"] = await app.AGENT_FUNCTION.workflow_run_started_by(

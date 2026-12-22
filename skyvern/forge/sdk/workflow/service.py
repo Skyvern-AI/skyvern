@@ -407,6 +407,7 @@ from skyvern.forge.sdk.workflow.private_settings import (
     resolve_totp_identifier,
     resolve_totp_verification_url,
     resolve_webhook_callback_url,
+    workflow_for_reader,
 )
 from skyvern.forge.sdk.workflow.reached_download_target import (
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
@@ -5763,6 +5764,9 @@ class WorkflowService:
             if reject_empty_workflow and not workflow.workflow_definition.blocks:
                 raise WorkflowHasNoBlocks(workflow_permanent_id=workflow_permanent_id)
             workflow_id = workflow.workflow_id
+            # The new run is compared with the version as its owner saved it; everything else uses the reader's view.
+            saved_workflow = workflow
+            workflow = workflow_for_reader(workflow, organization.organization_id)
             if parent_workflow_run_id is not None and workflow_request.otp_request_id is None:
                 parent_workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
                     parent_workflow_run_id,
@@ -5896,7 +5900,7 @@ class WorkflowService:
             if refuse_unusable_parameters_before_create:
                 # The caller is waiting on this request for the 400 either way; checking first means a run that
                 # could never start is not also written and recorded as failed.
-                prevalidated_workflow_parameters = await self.get_workflow_parameters(workflow_id=workflow.workflow_id)
+                prevalidated_workflow_parameters = await self._run_inputs(workflow, organization)
                 try:
                     await self._refuse_unusable_request_parameters(
                         workflow=workflow,
@@ -5948,7 +5952,7 @@ class WorkflowService:
                 ignore_inherited_workflow_system_prompt=ignore_inherited_workflow_system_prompt,
                 copilot_session_id=resolved_ember_session_id,
                 requested_by=resolved_requested_by,
-                workflow=workflow,
+                workflow=saved_workflow,
                 block_scoped=block_scoped,
                 created_by=created_by,
                 enroll_child_in_retries=enroll_child_in_retries,
@@ -6077,7 +6081,7 @@ class WorkflowService:
             all_workflow_parameters = (
                 prevalidated_workflow_parameters
                 if prevalidated_workflow_parameters is not None
-                else await self.get_workflow_parameters(workflow_id=workflow.workflow_id)
+                else await self._run_inputs(workflow, organization)
             )
             try:
                 request_parameters = self._resolve_request_parameter_values(
@@ -6255,6 +6259,18 @@ class WorkflowService:
                     workflow_run.mark_row_write_unconfirmed()
 
             return workflow_run
+
+    async def _run_inputs(self, workflow: Workflow, organization: Organization) -> list[WorkflowParameter]:
+        """The saved inputs, with the defaults that `workflow_for_reader` left for the account that starts the run."""
+        parameters = await self.get_workflow_parameters(workflow_id=workflow.workflow_id)
+        if workflow.organization_id == organization.organization_id:
+            return parameters
+        defaults = {
+            parameter.key: parameter.default_value
+            for parameter in workflow.workflow_definition.parameters
+            if isinstance(parameter, WorkflowParameter)
+        }
+        return [parameter.model_copy(update={"default_value": defaults.get(parameter.key)}) for parameter in parameters]
 
     @staticmethod
     def _format_parameter_persistence_error(error: SQLAlchemyError) -> str:
@@ -14572,7 +14588,7 @@ class WorkflowService:
         if not workflow:
             raise WorkflowNotFoundForWorkflowRun(workflow_run_id=workflow_run_id)
 
-        return workflow
+        return workflow_for_reader(workflow, organization_id) if organization_id else workflow
 
     async def get_block_outputs_for_debug_session(
         self,
