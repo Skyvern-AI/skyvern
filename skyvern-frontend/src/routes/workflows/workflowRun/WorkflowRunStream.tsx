@@ -5,13 +5,14 @@ import { statusIsNotFinalized } from "@/routes/tasks/types";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { useFirstParam } from "@/hooks/useFirstParam";
-import { getWebSocketProtocols } from "@/util/env";
+import { getWebSocketProtocols, hasWebSocketCredential } from "@/util/env";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import { InteractiveStreamView } from "@/routes/streaming/InteractiveStreamView";
 import { BrowserSessionConsole } from "@/routes/browserSessions/BrowserSessionConsole";
 import {
+  STREAM_ERROR_DIAGNOSTIC,
   StreamStatusPanel,
   type StreamDiagnostic,
 } from "@/routes/streaming/StreamDiagnostics";
@@ -151,6 +152,7 @@ function WorkflowRunStream({
     userIsControlling,
     setUserIsControlling,
     inputReady,
+    inputOutage,
     containerRef,
     handlers,
     consoleAvailable,
@@ -160,6 +162,7 @@ function WorkflowRunStream({
     clientId,
     inputWsUrl,
     interactive: controllable,
+    pictureShown: streamImgSrc.length > 0,
     viewportWidth,
     viewportHeight,
     onToggleConsole: showConsole ? handleToggleConsole : undefined,
@@ -203,8 +206,18 @@ function WorkflowRunStream({
     };
 
     async function run() {
-      const protocols = await getWebSocketProtocols(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter).catch(
+        (error) => {
+          console.error("Failed to get stream credentials", error);
+          return [];
+        },
+      );
       if (cancelled) {
+        return;
+      }
+      // A missing token can be temporary. Connecting without it ends the stream for good.
+      if (!hasWebSocketCredential(protocols)) {
+        retryOrGiveUp(STREAM_ERROR_DIAGNOSTIC);
         return;
       }
 
@@ -318,6 +331,8 @@ function WorkflowRunStream({
           // The backend only sends non-JSON text to reject credentials, and
           // retrying that would just burn the reconnect budget in silence.
           streamFinishedRef.current = true;
+          hasFrameRef.current = false;
+          setStreamImgSrc("");
           setIsStopped(true);
           setDiagnostic({
             title: "The stream said something funny",
@@ -330,10 +345,7 @@ function WorkflowRunStream({
         if (!isCurrentSocket()) {
           return;
         }
-        setDiagnostic({
-          title: "The stream hit a snag",
-          detail: "The connection ran into a network or server error.",
-        });
+        setDiagnostic(STREAM_ERROR_DIAGNOSTIC);
       });
 
       socket.addEventListener("close", (event) => {
@@ -344,8 +356,12 @@ function WorkflowRunStream({
 
         // Prefer the reason the server gave over "the socket closed": after a clean
         // close those are the same event, and only the former says anything useful.
-        const closeDiagnostic =
-          streamEndedDiagnosticRef.current ?? diagnosticForClose(event);
+        retryOrGiveUp(
+          streamEndedDiagnosticRef.current ?? diagnosticForClose(event),
+        );
+      });
+
+      function retryOrGiveUp(closeDiagnostic: StreamDiagnostic) {
         if (!cancelled && !hasFrameRef.current && !streamFinishedRef.current) {
           setDiagnostic(closeDiagnostic);
         }
@@ -394,7 +410,7 @@ function WorkflowRunStream({
             reconnect_attempts: reconnectAttemptsRef.current,
           });
         }
-      });
+      }
     }
     void run();
 
@@ -468,6 +484,7 @@ function WorkflowRunStream({
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
+        inputOutage={showControlButtons ? inputOutage : null}
         containerRef={containerRef}
         showControlButtons={showControlButtons}
         handlers={handlers}
