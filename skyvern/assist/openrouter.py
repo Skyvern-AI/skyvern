@@ -167,7 +167,7 @@ async def run_openrouter_loop(
     functions = [COMPUTER_FUNCTION, CONFIRM_FUNCTION, *openai_functions(list(tools.values()))]
     include = ["reasoning.encrypted_content"]
     try:
-        for _ in range(max_steps):
+        for step in range(max_steps):
             timing.start_turn()
             body: dict[str, Any] = (
                 responses_body(model, chat.max_tokens, messages, functions, include)
@@ -211,7 +211,13 @@ async def run_openrouter_loop(
             if not calls and not chat.responses_api and data["choices"][0].get("finish_reason") == "length":
                 return "error", f"{label} stopped early: the reply was too long."
             if not calls:
-                return "done", said.strip() or "Done."
+                # On the last step there is no turn left to act on it, and the run did finish.
+                if step + 1 >= max_steps or (correction := take_corrections()) is None:
+                    return "done", said.strip() or "Done."
+                # Said while the model wrote its closing answer.
+                messages.append({"role": "user", "content": [{"type": "text", "text": correction}]})
+                timing.end_turn()
+                continue
             screen: list[dict[str, Any]] = []
             needs_frame = needs_tree = False
             desk.after_confirm = False
@@ -234,6 +240,9 @@ async def run_openrouter_loop(
             await wait_running()
             if is_stopped():
                 return "stopped", f"Stopped: {is_stopped()}."
+            correction = take_corrections()
+            if correction and not screen and not needs_tree:
+                needs_frame = True
             if needs_frame:
                 _, screen, _ = await run_call(
                     {"function": {"name": "computer", "arguments": '{"action": "screenshot"}'}},
@@ -243,7 +252,7 @@ async def run_openrouter_loop(
                 )
             if needs_tree and tree_after is not None:
                 screen = [*screen, *await tree_after()]
-            if correction := take_corrections():
+            if correction:
                 messages.append({"role": "user", "content": [{"type": "text", "text": correction}]})
             if screen:
                 messages.append({"role": "user", "content": [{"type": "text", "text": "The screen now:"}, *screen]})

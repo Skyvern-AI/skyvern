@@ -39,6 +39,7 @@ class FakeDesktop:
         self.paused = False
         self.typed: list[str] = []
         self.last_action = "none"
+        self.pending_confirm: str | None = None
 
     def emit(self, message: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(message) + "\n")
@@ -151,6 +152,7 @@ class FakeDesktop:
             for event in self.events.pop("confirm", []):
                 self.emit({"event": event})
             if self.hold_confirm:
+                self.pending_confirm = request_id
                 return True
             if not self.panel:
                 reply = {"id": request_id, "ok": False, "error": "no_panel"}
@@ -159,6 +161,13 @@ class FakeDesktop:
         elif op == "listen":
             self.note({"listen": request.get("max_seconds")})
             reply.update(text=self.say, reason="silence")
+        elif op == "mic":
+            self.note({"mic": request.get("on")})
+        elif op == "dismiss":
+            self.note({"dismissed": True})
+            if self.pending_confirm is not None:
+                self.emit({"id": self.pending_confirm, "ok": True, "allowed": False})
+                self.pending_confirm = None
         elif op == "pause":
             self.paused = True
         elif op == "resume":
@@ -196,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--height", type=int, default=1800)
     parser.add_argument("--dpi", type=int, default=144)
     parser.add_argument("--panel", action="store_true", help="Answer confirm itself instead of no_panel.")
-    parser.add_argument("--confirm", choices=("allow", "deny", "hold"), default="allow", help="hold never answers.")
+    parser.add_argument("--confirm", choices=("allow", "deny", "hold"), default="allow", help="hold waits for dismiss.")
     parser.add_argument("--refuse", default="", help="Refuse input attempts, e.g. stale_frame@2,paused@3")
     parser.add_argument(
         "--events", default="", help="Events to emit after N inputs, e.g. human_input@2,resume@3 (crash exits)"

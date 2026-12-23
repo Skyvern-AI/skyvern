@@ -1,6 +1,8 @@
 """`skyvern assist --serve`: the menu bar app's long-lived agent process, fed one JSON request per stdin line.
 
-Requests: warm (the prompt opened), run (id, prompt, env, log) and stop. Events on stdout: ready, started, ended.
+Requests: warm (the prompt opened), run (id, prompt, env, log), stop, and for the app's microphone during a run hearing
+(text so far), say (a finished sentence) and mic (on, and a note when it can't listen). Events on stdout: ready, started,
+ended, mic (the panel's mic was pressed) and unsaid (a sentence that came too late for the run).
 """
 
 from __future__ import annotations
@@ -20,12 +22,18 @@ import structlog
 from anthropic import APIError, AsyncAnthropic
 
 from skyvern.assist.agent import (
+    NO_WORDS,
+    STOP_WORDS,
+    WAIT_WORDS,
+    YES_WORDS,
+    Control,
     Options,
     Outcome,
     Provider,
     anthropic_client,
     assist,
     pick_provider,
+    plain_words,
     skyvern_model_url,
 )
 from skyvern.assist.helper import Helper, HelperError, HelperGone
@@ -45,6 +53,7 @@ RUN_ENV_PREFIXES = (
     *(chat.key_env for chat in CHAT_PROVIDERS.values()),
 )
 WARM_SECONDS = 5.0
+FILLER = STOP_WORDS | WAIT_WORDS | YES_WORDS | NO_WORDS
 OPENROUTER_WARM_URL = "https://openrouter.ai/api/v1/key"
 
 
@@ -93,6 +102,11 @@ class Server:
         self.helper_log: IO[str] | None = None
         self.applied_env: set[str] = set()
         self.warming: set[asyncio.Task[None]] = set()
+        self.control: Control | None = None
+        # The app's mic during this run; None until the app says it has one.
+        self.mic: bool | None = None
+        # Said while the run was still starting its helper.
+        self.early: list[str] = []
 
     def send(self, **message: Any) -> None:
         self.proto.write(json.dumps(message) + "\n")
@@ -155,6 +169,37 @@ class Server:
                 helper, self.standby = self.standby, None
                 await helper.close()
 
+    def attach(self, control: Control) -> None:
+        self.control = control
+        control.on_mic = lambda: self.send(event="mic")
+        if self.mic is not None:
+            control.spawn("mic", on=self.mic)
+        early, self.early = self.early, []
+        for text in early:
+            control.heard(text)
+
+    def say(self, text: str) -> None:
+        if self.run_task is None or self.run_task.done():
+            self.send_unsaid([text])
+        elif self.control is None:
+            self.early.append(text)
+        else:
+            self.control.heard(text)
+
+    def send_unsaid(self, said: list[str]) -> None:
+        # The app leaves these in its prompt as the next request, which a late "okay" or "no" is not.
+        requests = [text for text in said if plain_words(text) not in FILLER]
+        if requests:
+            self.send(event="unsaid", text=" ".join(requests))
+
+    def set_mic(self, on: bool, note: str) -> None:
+        self.mic = on
+        if self.control is None:
+            return
+        self.control.spawn("mic", on=on)
+        if note and not self.control.asking:
+            self.control.status(note, self.control.panel_state())
+
     async def warm(self, env: dict[str, str]) -> None:
         if self.run_task is not None and not self.run_task.done():
             return
@@ -200,6 +245,7 @@ class Server:
                 interactive=False,
                 save_workflow=False,
                 on_starting=starting.append,
+                on_control=self.attach,
                 auto_approve=os.environ.get("SKYVERN_ASSIST_AUTO_APPROVE", "") in ("1", "true", "yes"),
                 ui_tree=self.base_options.ui_tree
                 and os.environ.get("SKYVERN_ASSIST_UI_TREE", "1") not in ("0", "false", "no"),
@@ -240,7 +286,10 @@ class Server:
             notice = ""
             if starting and outcome.status != "error":
                 notice = outcome.message if outcome.status == "done" else starting[-1]
+            control, self.control, self.mic, self.early = self.control, None, None, []
             self.send(event="ended", id=run_id, status=outcome.status, message=outcome.message, notice=notice)
+            if control is not None and outcome.status == "done":
+                self.send_unsaid(control.corrections)
 
     async def serve(self) -> None:
         loop = asyncio.get_running_loop()
@@ -272,6 +321,12 @@ class Server:
                     self.run_task = asyncio.create_task(
                         self.run(run_id, str(request.get("prompt") or ""), env, request.get("log"))
                     )
+                elif op == "hearing" and self.control is not None:
+                    self.control.hearing(str(request.get("text") or ""))
+                elif op == "say" and (said := str(request.get("text") or "").strip()):
+                    self.say(said)
+                elif op == "mic":
+                    self.set_mic(bool(request.get("on")), str(request.get("note") or ""))
                 elif op == "stop" and self.run_task is not None and not self.run_task.done():
                     self.run_task.cancel()
         finally:
