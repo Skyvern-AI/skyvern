@@ -243,7 +243,9 @@ describe("EmailInboxBlockForm", () => {
     Object.assign(mockNodes.get("email-1")!.data!, overrides);
     render(<EmailInboxBlockForm blockId="email-1" />);
 
-    const toggle = screen.getByRole("switch", { name: "Download Attachments" });
+    const toggle = screen.getByRole("switch", {
+      name: "Save attachments as files",
+    });
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(toggle);
 

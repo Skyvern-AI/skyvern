@@ -167,7 +167,34 @@ describe("integration action library and validation", () => {
             description: "",
             runsVia: "block:email_inbox",
             inputs: { properties: { email_client: { const: "gmail" } } },
-            outputs: { title: "Emails" },
+            outputs: {
+              properties: {
+                emails: {
+                  type: "array",
+                  title: "Emails",
+                  items: {
+                    title: "Email",
+                    properties: {
+                      subject: { title: "Subject" },
+                      attachments: {
+                        type: "array",
+                        title: "Attachments",
+                        items: {
+                          title: "Attachment",
+                          properties: {
+                            path: { title: "Saved file path" },
+                            parts: {
+                              type: "array",
+                              items: { properties: { size: {} } },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
           },
           {
             id: "send_email",
@@ -207,8 +234,24 @@ describe("integration action library and validation", () => {
     )
       throw new Error("wrong node type");
     expect(
-      outputRowsForKey("inbox_output", inbox, outputCatalog)[0]?.label,
-    ).toBe("Emails");
+      outputRowsForKey("inbox_output", inbox, outputCatalog).map((row) => [
+        row.key,
+        row.label,
+      ]),
+    ).toEqual([
+      ["inbox_output.emails[0].subject", "First email: Subject"],
+      [
+        "inbox_output.emails[0].attachments[0].path",
+        "First email, first attachment: Saved file path",
+      ],
+      [
+        "inbox_output.emails[0].attachments[0].parts",
+        "First email, first attachment: Parts (list)",
+      ],
+      ["inbox_output.emails[0].attachments", "First email: Attachments (list)"],
+      ["inbox_output.emails", "Emails (list)"],
+      ["inbox_output", "Whole output"],
+    ]);
     expect(
       outputRowsForKey(
         "send_output",
