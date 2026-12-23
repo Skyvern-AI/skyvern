@@ -308,13 +308,15 @@ For a CSV, Skyvern picks the delimiter from comma, tab, semicolon, pipe and colo
 
 Very large files can exceed the parser's time budget and fail the block. A CSV or Excel file also fails when it passes a parse limit, which by default is 250,000 rows, 5,000,000 cells, or 200 MiB of data once decoded. A worksheet's cells are counted from A1 to its last filled cell, and a zipped workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) counts its uncompressed size. The message names the limit the file passed, so split the file into smaller files, or remove unused rows and columns, and run it again. When a File Parser sits inside a loop, set **On block failure** (Advanced Settings) to *Skip to next iteration* so files that cannot be parsed are skipped and the rest of the list still runs.
 
+Skyvern reads large scanned pages in overlapping parts, so text near an edge can appear twice, once whole and once cut off. If the block can read only some of the pages, it still completes and names the missing pages on the first line of text and in the run's `errors` under `PAGES_NOT_READ`. With a **Data Schema**, only `errors` names those pages.
+
 | Field | Type | Description |
 |-------|------|-------------|
 | **File URL** | text | URL or parameter reference to the file |
 | **File Type** | select | **Auto detect**, **CSV**, **Excel**, **PDF**, **Image**, **DOCX** or **ZIP**. Auto detect reads the type from the URL's extension when it can. |
 | **Worksheet** | text | Excel only: the exact name of the worksheet to read. Leave it empty to read the first worksheet. The run fails if the workbook has no worksheet with that name. |
 | **Data Schema** | JSON | Schema for the extracted output. Enable the checkbox to reveal the editor. |
-| **Model** | selector | Which LLM model to use |
+| **Model** | selector | Which LLM model to use. Scanned pages and images need a model that can read pictures. |
 
 Additional fields in **Advanced Settings:**
 
@@ -745,7 +747,7 @@ Send an email notification, optionally with file attachments from previous block
 | **Body** | text | Email body. Supports [parameter references](/cloud/studio#inputs). |
 | **Format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
 | **Attach files this run downloaded** | switch | Attaches every file earlier blocks downloaded in this run. On by default for a new Send Email block, off for a new Gmail or Outlook **Send email** step. |
-| **Other files** | text | Comma-separated files or folders from this run, uploaded files or file URLs. All attachments together can be up to 25 MB with Gmail and 2 MB with Outlook. |
+| **Other files** | text | Comma-separated files or folders from this run, uploaded files or file URLs. All attachments together can be up to 25 MB with Gmail and Outlook. For Outlook, more than 2 MB needs [email organization turned on](/cloud/integrations#outlook) for the account. |
 
 The output holds `success`, `transport` (**Sent through**), `outcome` and, once the message was built, the rendered `to`, `subject` and attachment names in `attachments`; Gmail and Outlook add `cc` and `bcc`, `error_code` and `replayed`. The body is never in the output.
 
@@ -962,6 +964,6 @@ To change messages, [enable email organization](/cloud/integrations#outlook) on 
 | **Body** | text | Email body |
 | **Format** | select | Under **Optional**. `Text` (default) or `HTML`, as in [Send Email](#send-email). |
 | **Attach files this run downloaded** | switch | Under **Optional**. Off by default. |
-| **Other files** | text | Under **Optional**. Comma-separated files or folders from this run, uploaded files or file URLs, up to 2 MB in all. |
+| **Other files** | text | Under **Optional**. Comma-separated files or folders from this run, uploaded files or file URLs, up to 25 MB in all. More than 2 MB needs [email organization turned on](/cloud/integrations#outlook) for the account. |
 
 The output holds the same fields as [Send Email](#send-email) with Gmail, without a message ID. Which runs can send is on [Integrations](/cloud/integrations#outlook).
