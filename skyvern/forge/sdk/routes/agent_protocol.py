@@ -201,6 +201,7 @@ from skyvern.forge.sdk.services.data_schema_suggestion import (
 )
 from skyvern.forge.sdk.services.request_principal import (
     INTERACTIVE_HUMAN_AUTH_KINDS,
+    AuthKind,
     RequestPrincipal,
     get_request_principal,
     human_user_id,
@@ -7858,6 +7859,15 @@ async def get_api_keys(
         organization_id, OrganizationAuthTokenType.api.value
     )
     if org_auth_token:
+        if (
+            principal is not None
+            and principal.auth_kind == AuthKind.api_key
+            and principal.api_key_token_id != org_auth_token.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Only a signed-in person or the default API key itself can read the default API key",
+            )
         api_keys.append(org_auth_token)
     return GetOrganizationAPIKeysResponse(api_keys=api_keys)
 
