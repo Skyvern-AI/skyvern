@@ -1900,9 +1900,9 @@ async def test_gmail_send_builds_one_message_from_the_verified_account(
         pytest.param(
             {"credential_id": None, "credential_source": "nango", "connection_id": "conn_1"},
             {},
-            "configuration",
-            False,
-            id="connected-account-in-an-unsupported-run",
+            "reconnect",
+            True,
+            id="retired-account",
         ),
         pytest.param({"recipients": [], "cc": [""]}, {}, "no_recipients", False, id="no-recipients"),
         pytest.param(
@@ -1923,10 +1923,6 @@ async def test_gmail_send_refusals_make_no_token_or_provider_call(
 ) -> None:
     if connection:
         await gmail_env.set_connection(**connection)
-    if overrides.get("credential_source") == "nango":
-        async with gmail_env.database.Session() as session:
-            await session.execute(update(WorkflowRunModel).values(trigger_type="webhook"))
-            await session.commit()
 
     result = await _run_gmail(_gmail_block(**overrides))
 
@@ -1943,11 +1939,11 @@ async def test_gmail_send_refusals_make_no_token_or_provider_call(
 
 
 @pytest.mark.asyncio
-async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_send(gmail_env: GmailEnv) -> None:
+async def test_a_connected_gmail_id_in_credential_id_says_to_connect_it_directly(gmail_env: GmailEnv) -> None:
     result = await _run_gmail(_gmail_block(credential_id="ngc_abc"))
 
-    assert _outcome(result) == ("failed", "configuration", False)
-    assert "credential_source to nango" in (result.failure_reason or "")
+    assert _outcome(result) == ("failed", "reconnect", False)
+    assert "Connect the account directly" in (result.failure_reason or "")
     assert gmail_env.requests == []
 
 

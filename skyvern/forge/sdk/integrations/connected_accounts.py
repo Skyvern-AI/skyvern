@@ -26,12 +26,7 @@ from skyvern.schemas.workflows import (
 
 LOG = structlog.get_logger()
 
-ConnectionProvider = Literal["google", "microsoft", "nango"]
-
-# ponytail: org_connections lists only Connected Gmail among Nango accounts, so other blocks' Nango fields stay
-# outside the approval check; add a block type here once its owned Nango rows join org_connections.
-_LISTED_NANGO_BLOCK_TYPES = frozenset({BlockType.SEND_EMAIL, BlockType.EMAIL_INBOX})
-
+ConnectionProvider = Literal["google", "microsoft"]
 
 _Condition = dict[str, tuple[Any, Any]]
 
@@ -61,9 +56,6 @@ def _marked_fields(model: type[BaseModel]) -> tuple[_MarkedField, ...]:
             continue
         condition = extra.get(CONNECTED_ACCOUNT_CONDITION_MARK)
         condition = dict(condition) if isinstance(condition, dict) else {}
-        block_type = model.model_fields["block_type"].default
-        if condition.get("credential_source") == "nango" and block_type not in _LISTED_NANGO_BLOCK_TYPES:
-            continue
 
         def with_defaults(raw: dict[str, Any]) -> _Condition:
             return {
@@ -198,11 +190,6 @@ class OrgConnection:
             return True
         return self.provider == "google" and not self.personal
 
-    @property
-    def agent_step_usable(self) -> bool:
-        # A Nango hop token is minted only for a saved block, so the agent step never offers a Nango account (ADR 0033).
-        return self.provider != "nango"
-
     def choice(self) -> ConnectedAccountChoice:
         return ConnectedAccountChoice(
             connection_id=self.id, name=self.name, state=self.state, email_address=self.email_address
@@ -236,18 +223,6 @@ def _connection(
     )
 
 
-async def _no_connections() -> list[OrgConnection]:
-    return []
-
-
-async def _own_nango_connections(organization_id: str, user_id: str) -> list[OrgConnection]:
-    gmail, drive = await asyncio.gather(
-        app.AGENT_FUNCTION.own_connected_gmail_connections(organization_id, user_id),
-        app.AGENT_FUNCTION.own_connected_google_drive_connections(organization_id, user_id),
-    )
-    return [*gmail, *drive]
-
-
 class IncompleteConnectionRead(Exception):
     """A provider's rows could not be read. `connections` holds the providers that did load; only an id lookup may
     use them, because a name that looks unique among them can still match a row in the provider that failed."""
@@ -259,20 +234,16 @@ class IncompleteConnectionRead(Exception):
 
 
 async def org_connections(organization_id: str, user_id: str | None = None) -> list[OrgConnection]:
-    """Every connection `user_id` may see in the org, as one flat list. Nango connections are the user's own."""
+    """Every connection `user_id` may see in the org, as one flat list."""
     # Not integrations_for_org: it files accounts under catalog entries by scope, and this list must not.
-    own_nango: Awaitable[list[OrgConnection]] = (
-        _own_nango_connections(organization_id, user_id) if user_id else _no_connections()
-    )
     reads: list[Sequence[Any] | BaseException] = list(
         await asyncio.gather(
             google_oauth_service.get_visible_credentials_for_org(organization_id),
             microsoft_oauth_service.get_credentials_for_org(organization_id, user_id=user_id),
-            own_nango,
             return_exceptions=True,
         )
     )
-    providers: tuple[ConnectionProvider, ...] = ("google", "microsoft", "nango")
+    providers: tuple[ConnectionProvider, ...] = ("google", "microsoft")
     connections: list[OrgConnection] = []
     failure: BaseException | None = None
     failed: set[str] = set()
@@ -289,10 +260,7 @@ async def org_connections(organization_id: str, user_id: str | None = None) -> l
             failure = rows
             failed.add(provider)
             continue
-        if provider == "nango":
-            connections.extend(rows)
-        else:
-            connections.extend(_connection(row, provider) for row in rows if row.organization_id == organization_id)
+        connections.extend(_connection(row, provider) for row in rows if row.organization_id == organization_id)
     if failure is not None:
         raise IncompleteConnectionRead(connections, frozenset(failed)) from failure
     return connections
@@ -331,17 +299,6 @@ async def run_connection_ids(organization_id: str, workflow_run_id: str) -> set[
     return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
 
 
-async def agent_step_org_connections(organization_id: str, user_id: str | None) -> list[OrgConnection]:
-    """The connections an agent step may be offered. A Nango-only read failure hides nothing it could use."""
-    try:
-        connections = await org_connections(organization_id, user_id)
-    except IncompleteConnectionRead as incomplete:
-        if not incomplete.failed <= {"nango"}:
-            raise
-        connections = incomplete.connections
-    return [connection for connection in connections if connection.agent_step_usable]
-
-
 async def org_connections_by_id(organization_id: str, user_id: str | None = None) -> list[OrgConnection]:
     """For lookups by id only: when one provider cannot be read, the rows that did load still find their ids."""
     try:
@@ -350,15 +307,7 @@ async def org_connections_by_id(organization_id: str, user_id: str | None = None
         return incomplete.connections
 
 
-@dataclass(frozen=True)
-class UseHop:
-    """The account's provider token stays behind the hop: the block calls its hop path instead of using a token."""
-
-    credential_source: Literal["nango"] = "nango"
-
-
-AccountAccess = str | UseHop | None
-AccessFn = Callable[[str, str, list[str] | None], Awaitable[AccountAccess]]
+AccessFn = Callable[[str, str, list[str] | None], Awaitable[str | None]]
 # Each API's own backend is registered under the API's name.
 AccountApi = Literal["google", "microsoft"]
 
@@ -370,7 +319,7 @@ class AccountBackend:
     apis: frozenset[AccountApi]
 
 
-async def _google_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> AccountAccess:
+async def _google_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> str | None:
     # Without scopes there is no grant gate, so a missing permission comes back as Google's own error at call time.
     if required_scopes is None:
         return await app.AGENT_FUNCTION.get_google_sheets_credentials(
@@ -382,21 +331,15 @@ async def _google_access(organization_id: str, account_id: str, required_scopes:
     return credentials.token if credentials else None
 
 
-async def _microsoft_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> AccountAccess:
+async def _microsoft_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> str | None:
     return await app.AGENT_FUNCTION.get_microsoft_credentials(
         organization_id=organization_id, credential_id=account_id, required_scopes=required_scopes
     )
 
 
-async def _nango_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> AccountAccess:
-    return UseHop()
-
-
-# A Nango account's token never leaves the hop, so no block can call a provider API with it directly.
 ACCOUNT_BACKENDS: dict[str, AccountBackend] = {
     "google": AccountBackend(_google_access, frozenset({"google"})),
     "microsoft": AccountBackend(_microsoft_access, frozenset({"microsoft"})),
-    "nango": AccountBackend(_nango_access, frozenset()),
 }
 
 
@@ -420,7 +363,7 @@ async def resolve_account_access(
     required_scopes: list[str] | None = None,
     *,
     api: AccountApi,
-) -> AccountAccess:
+) -> str | None:
     """What a block needs to use the connected account `account_ref`, from the backend its provider names.
     A block that calls one provider's API passes `api`, so only an account whose token can call it resolves."""
     if [name for name, backend in ACCOUNT_BACKENDS.items() if api in backend.apis] == [api]:
@@ -442,7 +385,4 @@ async def resolve_account_token(
     organization_id: str, account_ref: str, required_scopes: list[str] | None = None, *, api: AccountApi
 ) -> str | None:
     access = await resolve_account_access(organization_id, account_ref, required_scopes, api=api)
-    if isinstance(access, UseHop):
-        LOG.warning("connected_account_needs_hop", organization_id=organization_id, api=api)
-        return None
     return access or None

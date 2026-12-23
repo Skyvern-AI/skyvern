@@ -12,7 +12,6 @@ import {
   type SendEmailNodeData,
 } from "../SendEmailNode/types";
 import {
-  actionAcceptsAccount,
   builtInBlockFor,
   fieldSchema,
   schemaType,
@@ -34,9 +33,7 @@ function isEmailAction(
     (entry.id === "gmail" || entry.id === "outlook") &&
     ((block?.nodeType === "emailInbox" &&
       block.data.emailClient === entry.id) ||
-      (block?.nodeType === "sendEmail" && block.data.transport === entry.id)) &&
-    action.inputs.properties?.credential_source?.const !== "nango" &&
-    actionAcceptsAccount(action, "native")
+      (block?.nodeType === "sendEmail" && block.data.transport === entry.id))
   );
 }
 

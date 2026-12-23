@@ -27,9 +27,6 @@ vi.mock("../../workflowEditorUtils", () => ({
 vi.mock("@/routes/workflows/editor/WorkflowScopeContext", () => ({
   useWorkflowScopeReadOnly: () => false,
 }));
-vi.mock("@/routes/workflows/components/CredentialSourceSelector", () => ({
-  CredentialSourceSelector: () => null,
-}));
 vi.mock("@/components/HelpTooltip", () => ({ HelpTooltip: () => null }));
 vi.mock("../TaskNode/ParametersMultiSelect", () => ({
   ParametersMultiSelect: () => null,

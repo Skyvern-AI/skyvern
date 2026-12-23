@@ -29,7 +29,6 @@ from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import (
     google_gmail_service,
     google_oauth_service,
-    oauth_consent,
     oauth_redirect_uri,
     org_auth_service,
 )
@@ -358,30 +357,6 @@ async def google_oauth_callback(
             credential.id,
             metadata={"sharing": "shared"} if credential.is_shared else None,
         )
-
-    if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
-        try:
-            reconnect_result = await app.AGENT_FUNCTION.finish_identity_reconnect(
-                organization_id=current_org.organization_id,
-                owner_user_id=current_user_id,
-                credential_id=credential.id,
-                credential_version=credential.modified_at,
-                state=request.state,
-                provider="google",
-                access_token=token_data.get("access_token")
-                if isinstance(token_data.get("access_token"), str)
-                else None,
-                id_token=token_data.get("id_token") if isinstance(token_data.get("id_token"), str) else None,
-            )
-        except Exception as exc:  # noqa: BLE001 - callback failures may contain provider tokens.
-            LOG.warning("Google account reconnect could not be completed", error_type=type(exc).__name__)
-            raise HTTPException(
-                status_code=503, detail="Account connected, but reconnect could not be completed."
-            ) from None
-        if reconnect_result is not True:
-            raise HTTPException(
-                status_code=409, detail="Account connected, but the saved account could not be reconnected."
-            )
 
     try:
         await app.AGENT_FUNCTION.on_integration_connected(

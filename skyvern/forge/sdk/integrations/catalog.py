@@ -18,11 +18,6 @@ from skyvern.forge.sdk.integrations.google import calendar as google_calendar
 from skyvern.forge.sdk.schemas.google_oauth import GOOGLE_GMAIL_SEND_SCOPE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
-from skyvern.forge.sdk.services.request_principal import (
-    get_request_principal,
-    human_user_id,
-    is_interactive_human,
-)
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.schemas.emails import INBOX_FILTER_FIELDS, ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
 from skyvern.schemas.workflows import (
@@ -56,8 +51,6 @@ IntegrationCategory = Literal[
 ]
 # Our own OAuth in this package. Cloud code adds its providers through AGENT_FUNCTION.get_cloud_oauth_providers().
 OAuthProvider = Literal["google", "microsoft"]
-CredentialBackend = Literal["native", "nango"]
-DriveHopOperation = Literal["get", "list", "download"]
 AccountsUnavailable = Literal["not_enabled", "read_failed"]
 IntegrationUnavailableReason = Literal["hipaa"]
 OAUTH_ACCOUNT_PROVIDERS: frozenset[str] = frozenset({"google", "microsoft"})
@@ -74,8 +67,6 @@ class IntegrationAccount(BaseModel):
     source: Literal["organization", "instance_default"] | None = None
     # Read by the page's status only; Gmail send also needs the account's recorded Google identity.
     gmail_send_ready: bool | None = Field(default=None, exclude=True)
-    # Only a failed sign-in on the current broker configuration is repairable in place.
-    sign_in_failed: bool = Field(default=False, exclude=True)
 
 
 _CATALOG_MODEL_CONFIG = ConfigDict(alias_generator=to_camel, populate_by_name=True, frozen=True)
@@ -92,10 +83,6 @@ class IntegrationAction(BaseModel):
     # Provider scope strings, compared against IntegrationAccount.scopes_granted.
     needs: list[str] = Field(default_factory=list)
     acts: bool = False
-    # None preserves the entry-level backend contract for existing actions. A declared list narrows this action.
-    credential_backends: list[CredentialBackend] | None = None
-    # Nonempty only when a broker-backed Drive action needs run-scoped access to these internal operations.
-    drive_hop_operations: list[DriveHopOperation] | None = None
     # "block:<BlockType value>", the existing block that runs the action, or "runner:<name>", our own code in
     # action_runners.ACTION_RUNNERS or a runner that cloud code supplies. Only the integration_action block calls one.
     runs_via: str
@@ -144,8 +131,6 @@ class IntegrationEntry(BaseModel):
     oauth_scope_profile: str | None = None
     required_scopes: list[str] | None = None
     capability_scopes: list[str] | None = None
-    credential_backend: Literal["nango"] | None = None
-    additional_credential_backends: list[Literal["nango"]] | None = None
     credential_form_id: str | None = None
     learn_more_url: str | None = None
     to: str | None = None
@@ -155,7 +140,6 @@ class IntegrationEntry(BaseModel):
     triggers: list[IntegrationTrigger] = Field(default_factory=list)
     accounts: list[IntegrationAccount] | None = None
     accounts_unavailable: AccountsUnavailable | None = None
-    native_accounts_unavailable: AccountsUnavailable | None = Field(default=None, exclude=True)
     # Set only on the page's list: the page shows the entry's managed connection as disabled, with this reason.
     unavailable_reason: IntegrationUnavailableReason | None = None
 
@@ -217,22 +201,6 @@ def entry_action(
                 if action.id == action_id:
                     return entry, action
     return None
-
-
-def entry_credential_backends(entry: IntegrationEntry) -> frozenset[CredentialBackend]:
-    backends: set[CredentialBackend] = {"native"} if entry.oauth_provider is not None else set()
-    if entry.credential_backend is not None:
-        backends.add(entry.credential_backend)
-    backends.update(entry.additional_credential_backends or [])
-    return frozenset(backends)
-
-
-def action_credential_backends(entry: IntegrationEntry, action: IntegrationAction) -> frozenset[CredentialBackend]:
-    return (
-        frozenset(action.credential_backends)
-        if action.credential_backends is not None
-        else entry_credential_backends(entry)
-    )
 
 
 def block_inputs(yaml_class: type[BlockYAML], fields: Sequence[str], **fixed: str) -> dict[str, Any]:
@@ -299,6 +267,9 @@ def _outlook_send_inputs() -> dict[str, Any]:
 _ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results", *INBOX_FILTER_FIELDS)
 
 
+_ORGANIZE_ACTION_IDS = frozenset({"label_email", "archive_email", "move_email", "mark_email_read"})
+
+
 def _organize_actions(email_client: Literal["gmail", "outlook"]) -> list[IntegrationAction]:
     outlook = email_client == "outlook"
     build = partial(_organize_action, email_client)
@@ -338,12 +309,15 @@ def _organize_action(
     email_client: str, action_id: str, action: EmailOrganizeAction, name: str, description: str
 ) -> IntegrationAction:
     outlook = email_client == "outlook"
-    fields = (*_ORGANIZE_FIELDS, "organize_label") if action in ORGANIZE_ACTIONS_WITH_LABEL else _ORGANIZE_FIELDS
     inputs = block_inputs(
         EmailInboxBlockYAML,
-        fields,
+        (
+            *_ORGANIZE_FIELDS,
+            *(("organize_label",) if action in ORGANIZE_ACTIONS_WITH_LABEL else ()),
+            *(() if outlook else ("trigger_email", "skip_known_senders")),
+        ),
         email_client=email_client,
-        credential_source="native" if outlook else "nango",
+        **({"credential_source": "native"} if outlook else {}),
         organize_action=action.value,
     )
     if action in ORGANIZE_ACTIONS_WITH_LABEL:
@@ -367,7 +341,7 @@ def _organize_action(
     return IntegrationAction(
         id=action_id,
         name=name,
-        description=description if outlook else f"{description} Works only with a Connected Gmail account.",
+        description=description,
         inputs=inputs,
         needs=["Mail.ReadWrite"] if outlook else [google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE],
         acts=True,
@@ -452,8 +426,6 @@ def _drive_folder_action(
     fields: tuple[str, ...],
     *,
     acts: bool,
-    credential_backends: list[CredentialBackend],
-    drive_hop_operations: list[DriveHopOperation] | None = None,
     **extra: dict[str, Any],
 ) -> IntegrationAction:
     properties: dict[str, Any] = {
@@ -466,8 +438,6 @@ def _drive_folder_action(
         inputs={"type": "object", "properties": properties | extra, "required": list(fields)},
         needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
         acts=acts,
-        credential_backends=credential_backends,
-        drive_hop_operations=drive_hop_operations,
         runs_via="runner:google_drive_folder",
     )
 
@@ -480,8 +450,6 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
         "List the files and folders directly inside a Google Drive folder, including one in a shared drive.",
         ("google_drive_folder_id",),
         acts=False,
-        credential_backends=["native", "nango"],
-        drive_hop_operations=["list"],
         max_results={"type": "integer", "minimum": 1, "maximum": 1000, "default": 100, "title": "Max results"},
     ),
     _drive_folder_action(
@@ -490,7 +458,6 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
         "Create a folder inside a Google Drive folder, including one in a shared drive.",
         ("parent_folder_id", "folder_name"),
         acts=True,
-        credential_backends=["native"],
     ),
     _drive_folder_action(
         "move_file",
@@ -498,7 +465,6 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
         "Move a file or folder into another Google Drive folder, within or between My Drive and shared drives.",
         ("file_id", "destination_folder_id"),
         acts=True,
-        credential_backends=["native"],
     ),
 )
 
@@ -548,7 +514,6 @@ DRIVE_CREATE_FILE_ACTION = IntegrationAction(
     },
     needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
     acts=True,
-    credential_backends=["native"],
     runs_via="runner:google_drive_folder",
     requires_workflow_integration_updates_enabled=True,
 )
@@ -596,7 +561,6 @@ DRIVE_FIND_ACTION = IntegrationAction(
         },
     },
     needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
-    credential_backends=["native"],
     runs_via="runner:google_drive_folder",
     requires_workflow_integration_updates_enabled=True,
 )
@@ -1073,7 +1037,6 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 ),
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=True,
-                credential_backends=["native"],
                 runs_via=_block(BlockType.FILE_UPLOAD),
             ),
             IntegrationAction(
@@ -1107,7 +1070,6 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 ),
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=True,
-                credential_backends=["native"],
                 runs_via=_block(BlockType.FILE_DOWNLOAD),
                 agent_step="saved_block_only",
             ),
@@ -1147,8 +1109,6 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 },
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=False,
-                credential_backends=["native", "nango"],
-                drive_hop_operations=["get", "list", "download"],
                 runs_via="runner:google_drive_download",
             ),
         ],
@@ -1291,17 +1251,6 @@ def lookup_action(
     return ("released" if action_released(found[1]) else "hidden"), found
 
 
-def drive_hop_action_ids(operation: DriveHopOperation | None = None) -> frozenset[str]:
-    drive = next(entry for entry in SKYVERN_INTEGRATIONS if entry.id == _GOOGLE_DRIVE_ENTRY_ID)
-    return frozenset(
-        action.id
-        for action in drive.actions
-        if action.drive_hop_operations and (operation is None or operation in action.drive_hop_operations)
-    )
-
-
-DRIVE_READ_ACTION_IDS = drive_hop_action_ids()
-
 AccountsById = dict[str, list[IntegrationAccount] | AccountsUnavailable]
 AccountSource = Callable[[str], Awaitable[AccountsById]]
 
@@ -1358,12 +1307,8 @@ def _entries_for_provider(provider: OAuthProvider) -> list[IntegrationEntry]:
 IntegrationState = Literal["connected", "needs_attention", "setup_incomplete", "available", "unavailable", "unknown"]
 
 
-def connect_via(entry: IntegrationEntry) -> Literal["broker", "native"] | None:
-    if entry.credential_backend == "nango":
-        return "broker"
-    if entry.oauth_provider is None:
-        return None
-    return "native"
+def connect_via(entry: IntegrationEntry) -> Literal["native"] | None:
+    return None if entry.oauth_provider is None else "native"
 
 
 def _account_state(entry: IntegrationEntry, account: IntegrationAccount) -> str:
@@ -1507,7 +1452,6 @@ def with_accounts(
     entry: IntegrationEntry,
     accounts: list[IntegrationAccount] | None,
     unavailable: AccountsUnavailable | None,
-    native_unavailable: AccountsUnavailable | None = None,
 ) -> IntegrationEntry:
     # One source being off must not hide the accounts another source found for the same entry.
     if accounts is not None and unavailable == "not_enabled":
@@ -1516,19 +1460,15 @@ def with_accounts(
         update={
             "accounts": accounts,
             "accounts_unavailable": unavailable,
-            "native_accounts_unavailable": native_unavailable,
         }
     )
 
 
 def integration_entries(
     email_forwarding_available: bool = True,
-    powerbi_available: bool = False,
-    gmail_available: bool = False,
-    gmail_native_organize_available: bool = False,
-    google_drive_available: bool = False,
+    gmail_organize_available: bool = False,
     hidden_ids: frozenset[str] = frozenset(),
-    powerbi_native_available: bool = False,
+    powerbi_available: bool = False,
     unavailable: Mapping[str, IntegrationUnavailableReason] | None = None,
 ) -> list[IntegrationEntry]:
     added_triggers = app.AGENT_FUNCTION.get_cloud_integration_triggers()
@@ -1592,80 +1532,17 @@ def integration_entries(
         for entry in entries
         if entry.id not in hidden_ids or entry.id in unavailable
     ]
-    if gmail_native_organize_available:
-        native_only = block_inputs(EmailInboxBlockYAML, ("trigger_email", "skip_known_senders"))["properties"]
+    if not gmail_organize_available:
         entries = [
             entry.model_copy(
-                update={
-                    "actions": [
-                        action.model_copy(
-                            update={
-                                "description": action.description.removesuffix(
-                                    " Works only with a Connected Gmail account."
-                                ),
-                                "inputs": {
-                                    **action.inputs,
-                                    "properties": {
-                                        **{
-                                            name: value
-                                            for name, value in action.inputs["properties"].items()
-                                            if name != "credential_source"
-                                        },
-                                        **native_only,
-                                    },
-                                },
-                                "credential_backends": ["native", "nango"],
-                            }
-                        )
-                        if action.id in {"label_email", "archive_email", "move_email", "mark_email_read"}
-                        else action
-                        for action in entry.actions
-                    ]
-                }
+                update={"actions": [action for action in entry.actions if action.id not in _ORGANIZE_ACTION_IDS]}
             )
             if entry.id == _GOOGLE_GMAIL_ENTRY_ID
             else entry
             for entry in entries
         ]
-    if gmail_available:
-        entries = [
-            entry.model_copy(update={"additional_credential_backends": ["nango"]})
-            if entry.id == _GOOGLE_GMAIL_ENTRY_ID
-            else entry
-            for entry in entries
-        ]
-    if google_drive_available:
-        entries = [
-            entry.model_copy(update={"additional_credential_backends": ["nango"]})
-            if entry.id == _GOOGLE_DRIVE_ENTRY_ID
-            else entry
-            for entry in entries
-        ]
-    if powerbi_native_available:
-        entries = [
-            entry.model_copy(
-                update={"status": "live", "additional_credential_backends": ["nango"] if powerbi_available else None}
-            )
-            if entry.id == "powerbi"
-            else entry
-            for entry in entries
-        ]
-    elif powerbi_available:
-        entries = [
-            entry.model_copy(
-                update={
-                    "status": "live",
-                    "oauth_provider": None,
-                    "oauth_scope_profile": None,
-                    "required_scopes": None,
-                    "capability_scopes": None,
-                    "credential_backend": "nango",
-                }
-            )
-            if entry.id == "powerbi"
-            else entry
-            for entry in entries
-        ]
+    if powerbi_available:
+        entries = [entry.model_copy(update={"status": "live"}) if entry.id == "powerbi" else entry for entry in entries]
     return sorted(entries, key=lambda entry: entry.position)
 
 
@@ -1679,12 +1556,10 @@ def runner_action(integration_id: str, action_id: str) -> tuple[IntegrationEntry
 
 
 def all_integration_entries() -> list[IntegrationEntry]:
-    """Every entry with every backend it can have, for lookups that must not depend on an org's availability gates."""
+    """Every entry with every action it can have, for lookups that must not depend on an org's availability gates."""
     return integration_entries(
         powerbi_available=True,
-        gmail_available=True,
-        gmail_native_organize_available=True,
-        google_drive_available=True,
+        gmail_organize_available=True,
     )
 
 
@@ -1700,28 +1575,11 @@ async def _unavailable_reasons(organization_id: str) -> dict[str, IntegrationUna
         return {}
 
 
-async def can_read_migrated_drive(organization_id: str, user_id: str | None) -> bool:
-    principal = get_request_principal()
-    if (
-        principal is None
-        or not is_interactive_human(principal)
-        or user_id is None
-        or human_user_id(principal, organization_id) != user_id
-    ):
-        return False
-    try:
-        await app.AGENT_FUNCTION.enforce_request_authorization(principal, "nango.read", always_enforce=True)
-    except HTTPException:
-        return False
-    return True
-
-
 async def integration_entries_for_org(
     organization_id: str,
     *,
     include_unavailable: bool = False,
     include_trigger_only: bool = False,
-    user_id: str | None = None,
 ) -> list[IntegrationEntry]:
     try:
         email_forwarding_available = await app.AGENT_FUNCTION.ensure_email_forwarding_available(
@@ -1743,46 +1601,18 @@ async def integration_entries_for_org(
         )
         email_forwarding_available = False
     try:
-        powerbi_available = await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
-    except Exception:
-        LOG.warning(
-            "Power BI availability check failed; leaving it unavailable in the integration catalog",
-            organization_id=organization_id,
-            exc_info=True,
-        )
-        powerbi_available = False
-    try:
-        gmail_available = await app.AGENT_FUNCTION.nango_gmail_catalog_available(organization_id)
-    except Exception:  # noqa: BLE001 - availability failures leave Gmail dark.
-        gmail_available = False
-    try:
-        gmail_native_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
+        gmail_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
     except Exception:  # noqa: BLE001 - unavailable permissions must not break the catalog.
-        gmail_native_organize_available = False
+        gmail_organize_available = False
     try:
-        google_drive_available = await app.AGENT_FUNCTION.nango_google_drive_catalog_available(organization_id)
-    except Exception:  # noqa: BLE001 - availability failures leave Drive's Nango option dark.
-        google_drive_available = False
-    migrated_drive_only = False
-    if user_id is not None and not google_drive_available and await can_read_migrated_drive(organization_id, user_id):
-        try:
-            migrated_drive_only = bool(
-                await app.AGENT_FUNCTION.own_connected_google_drive_connections(organization_id, user_id)
-            )
-        except Exception:  # noqa: BLE001 - account lookup failures cannot enable the backend.
-            migrated_drive_only = False
-    try:
-        powerbi_native_available = await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
-    except Exception:  # noqa: BLE001 - availability failures leave native Power BI dark.
-        powerbi_native_available = False
+        powerbi_available = await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
+    except Exception:  # noqa: BLE001 - availability failures leave Power BI dark.
+        powerbi_available = False
     entries = integration_entries(
         email_forwarding_available=email_forwarding_available,
-        powerbi_available=powerbi_available,
-        gmail_available=gmail_available,
-        gmail_native_organize_available=gmail_native_organize_available,
-        google_drive_available=google_drive_available or migrated_drive_only,
+        gmail_organize_available=gmail_organize_available,
         hidden_ids=await app.AGENT_FUNCTION.hidden_integration_ids(organization_id),
-        powerbi_native_available=powerbi_native_available,
+        powerbi_available=powerbi_available,
         unavailable=await _unavailable_reasons(organization_id) if include_unavailable else None,
     )
     # Neither the page nor Copilot's integration list has a use for an entry with nothing to connect yet;
@@ -1795,7 +1625,7 @@ def integration_is_live(integration_id: str) -> bool:
 
 
 async def integrations_for_org(organization_id: str, user_id: str | None = None) -> list[IntegrationEntry]:
-    entries_read = asyncio.ensure_future(integration_entries_for_org(organization_id, user_id=user_id))
+    entries_read = asyncio.ensure_future(integration_entries_for_org(organization_id))
 
     async def microsoft_reader() -> AccountsById:
         # The org's own catalog: an entry this org has live, such as native Power BI, gets its Microsoft accounts.
@@ -1814,29 +1644,20 @@ async def integrations_for_org(organization_id: str, user_id: str | None = None)
         app.AGENT_FUNCTION.get_cloud_integration_accounts(organization_id, user_id),
     )
     entries = await entries_read
-    entries_by_id = {entry.id: entry for entry in entries}
     accounts: dict[str, list[IntegrationAccount]] = {}
     unavailable: dict[str, AccountsUnavailable] = {}
-    native_unavailable: dict[str, AccountsUnavailable] = {}
-    for read_index, found in enumerate(reads):
+    for found in reads:
         for entry_id, value in found.items():
             if isinstance(value, list):
                 accounts.setdefault(entry_id, []).extend(value)
             else:
                 if unavailable.get(entry_id) != "read_failed":
                     unavailable[entry_id] = value
-                entry = entries_by_id.get(entry_id)
-                # The final read is Cloud's account map; a broker failure there does not make native state unknown.
-                if not (
-                    read_index == len(reads) - 1 and entry is not None and "nango" in entry_credential_backends(entry)
-                ):
-                    native_unavailable[entry_id] = value
     return [
         with_accounts(
             entry,
             accounts.get(entry.id),
             unavailable.get(entry.id),
-            native_unavailable.get(entry.id),
         )
         for entry in entries
     ]

@@ -15528,11 +15528,7 @@
                 "type": "null"
               }
             ],
-            "title": "Connection Id",
-            "x-skyvern-connected-account": true,
-            "x-skyvern-connected-account-when": {
-              "credential_source": "nango"
-            }
+            "title": "Connection Id"
           },
           "credential_id": {
             "anyOf": [
@@ -26096,7 +26092,7 @@
               "nango"
             ],
             "title": "Credential Source",
-            "description": "'nango' sends from the connected account named by connection_id instead of credential_id.",
+            "description": "'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
             "default": "native"
           },
           "connection_id": {
@@ -26108,12 +26104,7 @@
                 "type": "null"
               }
             ],
-            "title": "Connection Id",
-            "x-skyvern-connected-account": true,
-            "x-skyvern-connected-account-acts": true,
-            "x-skyvern-connected-account-when": {
-              "credential_source": "nango"
-            }
+            "title": "Connection Id"
           },
           "reply_to_message_id": {
             "anyOf": [

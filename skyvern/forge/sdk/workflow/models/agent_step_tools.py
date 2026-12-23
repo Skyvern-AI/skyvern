@@ -283,7 +283,6 @@ RUN_BLOCK_TYPES: dict[str, tuple[BlockType, BlockTool]] = {
 
 
 def offered_as_tool(action: IntegrationAction) -> bool:
-    # A step offers only native accounts (OrgConnection.agent_step_usable), so a runner never needs a hop token here.
     return action.agent_step == "tool" and action.runs_via.startswith(("block:", "runner:"))
 
 

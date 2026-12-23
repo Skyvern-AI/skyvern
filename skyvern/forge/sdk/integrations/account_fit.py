@@ -52,8 +52,8 @@ def _holds(provider: str, scopes_granted: Collection[str], scopes: Collection[st
 
 
 def _fit(provider: str, scopes_granted: Collection[str] | None, needs: Collection[str]) -> AccountFit:
-    # Nango accounts and rows that never recorded a grant report no scopes, so the provider answers at call time.
-    if not scopes_granted or provider == "nango":
+    # Rows that never recorded a grant report no scopes, so the provider answers at call time.
+    if not scopes_granted:
         return "unknown"
     fits = {_need_fit(provider, scopes_granted, need) for need in needs}
     if "no" in fits:

@@ -1449,15 +1449,10 @@ async def list_integrations_tool(ctx: RunContextWrapper, integration_id: str | N
     product, so a Sheets connection cannot read Gmail and binding it to a mail block
     fails at run time. A connection whose `state` is `active` can mint an access token.
     A connection whose `state` is `error` remains listed but cannot mint one until it
-    is authorized again; so does a broker row in any state other than `active`, such as
-    one whose sign-in failed or was never finished.
+    is authorized again.
 
     When the current request identifies one active, scope-compatible row, bind its
     exact `connection_id` as the native block's `credential_id` and continue.
-    A `provider` `nango` row is a broker account and reports no scopes. Under Gmail it
-    is a Connected Gmail account. Under Google Drive it is a Connected Google Drive
-    account, and currently only the `list_folder` and `download_from_drive` actions
-    support it. Use the row's `connection_id`, never its `credential_id`.
     Never require an opaque ID already present in this tool result to be repeated.
     If the requested account remains ambiguous or no compatible active row exists,
     use a grounded ordinary-language clarification instead.
@@ -1470,16 +1465,10 @@ async def list_integrations_tool(ctx: RunContextWrapper, integration_id: str | N
     one action: `integration_id` is the entry's `id`, `action_id` the action's `id`,
     `inputs` holds values for the names in the action's `inputs` schema, and
     `connection_id` is the account field. `needs` lists the scopes the account must
-    have granted, `credential_backends` lists whether native or broker accounts can
-    run the action, and `acts` is true when the action sends, writes or uploads. An
+    have granted, and `acts` is true when the action sends, writes or uploads. An
     action runs as the block type its `runs_via` names (`block:<type>`); that block
-    type can also be written directly instead of an `integration_action`. An
-    `integration_action` does not run for an entry whose `credential_backend` is
-    `nango` and that has no `oauth_provider`. Bind a broker row only when the chosen
-    action's `credential_backends` includes `nango`; a Gmail action whose input pins
-    `credential_source: nango` runs through the block type written directly. A
-    trigger's `source_kind` is the `source_kind` that
-    `create_webhook_trigger` takes.
+    type can also be written directly instead of an `integration_action`. A
+    trigger's `source_kind` is the `source_kind` that `create_webhook_trigger` takes.
     """
     ember_ctx = ctx.context
     arguments: dict[str, Any] = {"integration_id": integration_id}
@@ -1536,26 +1525,12 @@ async def request_connection_tool(
     With `connection_id`, the card reauthorizes that connection in place when `reconnect_in_place`
     is true: its id stays the same. Otherwise the user connects a new account, which gets a new id.
 
-    `action_id` names one of the entry's `actions`. For an action whose inputs pin `credential_source` to `nango`,
-    the card offers only Connected Gmail accounts and sign-in (`connected_gmail_only` is true) and never reconnects
-    a Google sign-in account in place; `status` is `not_offered` when Connected Gmail is not available to this
-    organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
-    later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
-    only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
+    `action_id` names one of the entry's `actions`.
     Outlook cards ask for `Mail.Read`, plus `Mail.Send` for `send_email` or `Mail.ReadWrite` for `label_email`,
     `archive_email`, `move_email` and `mark_email_read`. A later read request in the same turn keeps that access.
     The card can add permission to an Outlook account the user connected, keeping its id. The same four organize
     actions ask for Gmail modify access on a Google sign-in account. Any other action, Gmail `send_email` included,
-    gets the entry's own `required_scopes`. A test run Ember
-    starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
-    person owns.
-
-    For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
-    connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the
-    Drive actions that Connected Google Drive can run, and an earlier Drive card from this turn is withdrawn.
-
-    When `connected_gmail_limit` is present, the user already has their one Connected Gmail account and the card
-    cannot add another: say so, and never tell the user a second Gmail account is being added.
+    gets the entry's own `required_scopes`.
     """
     ember_ctx = ctx.context
     arguments: dict[str, Any] = {

@@ -174,18 +174,6 @@ class PowerBIQueryBlock(Block):
         except Exception:  # noqa: BLE001 - unverified run inputs must fail closed.
             return None
 
-    async def _powerbi_offered(self, organization_id: str) -> bool:
-        try:
-            return await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
-        except Exception:  # noqa: BLE001 - an unreadable gate keeps the generic unavailable message.
-            return False
-
-    async def _powerbi_plan_allows(self, organization_id: str) -> bool | None:
-        try:
-            return await app.AGENT_FUNCTION.powerbi_plan_allows(organization_id)
-        except Exception:  # noqa: BLE001 - an unknown plan keeps the existing message.
-            return None
-
     async def _failure(
         self,
         *,
@@ -341,7 +329,6 @@ class PowerBIQueryBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 connection_id=self.connection_id,
                 hop_token=hop_token,
-                credential_source=self.credential_source,
                 dataset_id=self.dataset_id,
                 query=self.query,
                 max_rows=self.max_rows,

@@ -230,7 +230,6 @@ import {
   providerBlockFromStoredEmail,
   storedEmailNodeFor,
 } from "./nodes/IntegrationActionNode/emailProviderBlocks";
-import { knownAccountBackends } from "./nodes/IntegrationActionNode/knownAccounts";
 import { validateIntegrationActionNode } from "./nodes/IntegrationActionNode/validate";
 import {
   POWERBI_QUERY_DEFAULT_MAX_ROWS,
@@ -7132,7 +7131,6 @@ function getWorkflowErrors(
         ...validateIntegrationActionNode(
           node,
           integrationCatalog,
-          knownAccountBackends(),
           integrationUpdatesEnabled,
         ),
       ),

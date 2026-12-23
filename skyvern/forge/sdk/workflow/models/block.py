@@ -104,7 +104,6 @@ from skyvern.constants import (
     AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT,
     BROWSER_DOWNLOADING_SUFFIX,
     EMBER_RUN_CREATOR,
-    EMBER_TEST_RUN_UNSUPPORTED_CODE,
     FILE_PARSE_STEP_TIMEOUT_SECONDS,
     FILE_PARSER_LLM_CALL_TIMEOUT_SECONDS,
     GET_DOWNLOADED_FILES_TIMEOUT,
@@ -240,7 +239,7 @@ from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.credential_site_policy import LoginSite, describe_release_scope
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
-from skyvern.forge.sdk.db.enums import PERSON_STARTED_TRIGGER_TYPES, TaskType, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.exceptions import NotFoundError
 from skyvern.forge.sdk.db.id import generate_action_id, generate_workflow_run_id
 from skyvern.forge.sdk.db.repositories.google_oauth import DISPATCH_ACCEPTED, DISPATCH_FAILED, GmailSendDispatch
@@ -260,7 +259,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
-from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status
@@ -445,16 +444,10 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import requested_timezone_id
 from skyvern.schemas.emails import (
-    CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON,
-    CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON,
-    CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON,
-    CONNECTED_ACCOUNT_RESAVE_REASON,
     EmailBodyFormat,
     EmailTransport,
-    GmailHopRefusal,
     GmailSendErrorCode,
     GmailSendOutcome,
-    is_connected_gmail_id,
 )
 from skyvern.schemas.runs import RunEngine, read_browser_type
 from skyvern.schemas.self_heal import HealClassification, HealSkipReason, HealStatus, OutputObligation
@@ -15282,25 +15275,7 @@ GMAIL_SEND_FAILURE_MESSAGES: dict[GmailSendErrorCode, str] = {
     GmailSendErrorCode.INTERNAL_ERROR: "The email could not be prepared. Nothing was sent.",
 }
 
-# The trigger kinds a connected account's capability may be prepared for; never for the rest. A child run carries
-# its chain root's kind, so admitting a kind admits that kind's children too.
-_CONNECTED_ACCOUNT_TRIGGER_TYPES = PERSON_STARTED_TRIGGER_TYPES | frozenset(
-    {WorkflowRunTriggerType.scheduled, WorkflowRunTriggerType.event}
-)
-
-
-async def _is_unsupported_connected_account_run(workflow_run_id: str, organization_id: str) -> bool:
-    """Whether this run's trigger kind can never hold the capability; an unreadable run reads as neither."""
-    try:
-        run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id, organization_id=organization_id)
-    except Exception:  # noqa: BLE001 - only the wording of a refusal depends on this.
-        return False
-    return run is not None and run.trigger_type not in _CONNECTED_ACCOUNT_TRIGGER_TYPES
-
-
-_CONNECTED_ACCOUNT_RECONNECT_MESSAGE = f"{CONNECT_ACCOUNT_DIRECTLY} Nothing was sent."
-
-_CONNECTED_ACCOUNT_RESAVE_MESSAGE = f"{CONNECTED_ACCOUNT_RESAVE_REASON} Nothing was sent."
+_RETIRED_ACCOUNT_MESSAGE = f"{CONNECT_ACCOUNT_DIRECTLY} Nothing was sent."
 
 _GMAIL_AUTHORIZATION_ERROR_CODES: dict[google_oauth_service.GmailSendAuthorizationStatus, GmailSendErrorCode] = {
     google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION: GmailSendErrorCode.CONFIGURATION,
@@ -15321,7 +15296,6 @@ class _GmailSendRefused(Exception):
         error_code: GmailSendErrorCode,
         failure_reason: str | None = None,
         render_failure: dict[str, Any] | None = None,
-        block_error_codes: list[str] | None = None,
         *,
         account_problem: bool | None = None,
     ) -> None:
@@ -15329,7 +15303,6 @@ class _GmailSendRefused(Exception):
         self.error_code = error_code
         self.failure_reason = failure_reason or GMAIL_SEND_FAILURE_MESSAGES[error_code]
         self.render_failure = render_failure
-        self.block_error_codes = block_error_codes
         # False for a refusal that shares an account code but that no change of account can fix.
         self.account_problem = error_code in _ACCOUNT_ERROR_CODES if account_problem is None else account_problem
 
@@ -15526,7 +15499,7 @@ class SendEmailBlock(Block):
     # credential_id; sender and the smtp_* settings are not used.
     transport: EmailTransport | None = None
     credential_id: str | None = None
-    # With nango, the message is sent from the connected account named by connection_id instead of credential_id.
+    # "nango" is a retired source that saved workflows still hold, with its account in connection_id. It cannot run.
     credential_source: Literal["native", "nango"] = "native"
     connection_id: str | None = None
     reply_to_message_id: str | None = None
@@ -15995,48 +15968,8 @@ class SendEmailBlock(Block):
         except Exception as exc:
             raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
 
-        is_connected_account = self.credential_source == "nango"
-        credential_id = ((self.connection_id if is_connected_account else self.credential_id) or "").strip()
-        if not credential_id or (
-            is_connected_account
-            and (len(credential_id) > 64 or any(marker in credential_id for marker in ("{{", "{%", "{#")))
-        ):
-            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
-        if is_connected_account and self.reply_to_message_id:
-            raise _GmailSendRefused(
-                GmailSendErrorCode.CONFIGURATION,
-                "Replying to a message needs a Google account connected on the Integrations page. Nothing was sent.",
-                account_problem=False,
-            )
-        if is_connected_account and not workflow_run_context.get_gmail_hop_token(self.label):
-            refusal = workflow_run_context.get_gmail_hop_refusal(self.label)
-            if refusal == GmailHopRefusal.reconnect:
-                raise _GmailSendRefused(GmailSendErrorCode.RECONNECT, _CONNECTED_ACCOUNT_RECONNECT_MESSAGE)
-            if refusal == GmailHopRefusal.resave_required:
-                raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, _CONNECTED_ACCOUNT_RESAVE_MESSAGE)
-            if refusal == GmailHopRefusal.owner_unconfirmed:
-                raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION,
-                    f"{CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON} Nothing was sent.",
-                    account_problem=False,
-                )
-            if refusal == GmailHopRefusal.ember_test_run:
-                raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION,
-                    f"{CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON} Nothing was sent.",
-                    block_error_codes=[EMBER_TEST_RUN_UNSUPPORTED_CODE],
-                    account_problem=False,
-                )
-            if refusal == GmailHopRefusal.run_not_supported or (
-                refusal is None and await _is_unsupported_connected_account_run(workflow_run_id, organization_id)
-            ):
-                raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION,
-                    "This Gmail account cannot send in a run started with an API key, or in a webhook, job recipe or "
-                    "directory submission run; use a natively connected Google account for those. For a scheduled run, "
-                    "open the schedule on the Schedules page and save it. Nothing was sent.",
-                    account_problem=False,
-                )
+        credential_id = (self.credential_id or "").strip()
+        if not credential_id:
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
         to = self._resolve_recipient_entries(self.recipients, workflow_run_context)
         cc = self._resolve_recipient_entries(self.cc, workflow_run_context)
@@ -16148,35 +16081,29 @@ class SendEmailBlock(Block):
                 workflow_run_context, workflow_run_id, organization_id, staging_dir
             )
 
-            # A connected account is authorized server-side, which also sets From to its verified address.
-            authorization = None
-            if not is_connected_account:
-                authorization = reply_authorization or await google_oauth_service.resolve_gmail_send_authorization(
-                    organization_id, credential_id
-                )
-                if (
-                    authorization.status != google_oauth_service.GmailSendAuthorizationStatus.READY
-                    or not authorization.access_token
-                    or not authorization.from_address
-                ):
-                    if is_connected_gmail_id(credential_id):
-                        raise _GmailSendRefused(
-                            GmailSendErrorCode.CONFIGURATION,
-                            f"{CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON} Nothing was sent.",
-                        )
-                    if authorization.status == google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION:
-                        raise _GmailSendRefused(
-                            GmailSendErrorCode.CONFIGURATION,
-                            await google_oauth_service.describe_credential_failure(
-                                organization_id,
-                                credential_id,
-                                visible_reason=GMAIL_SEND_FAILURE_MESSAGES[GmailSendErrorCode.CONFIGURATION],
-                            )
-                            + " Nothing was sent.",
-                        )
+            authorization = reply_authorization or await google_oauth_service.resolve_gmail_send_authorization(
+                organization_id, credential_id
+            )
+            if (
+                authorization.status != google_oauth_service.GmailSendAuthorizationStatus.READY
+                or not authorization.access_token
+                or not authorization.from_address
+            ):
+                if is_retired_account_id(credential_id):
+                    raise _GmailSendRefused(GmailSendErrorCode.RECONNECT, _RETIRED_ACCOUNT_MESSAGE)
+                if authorization.status == google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION:
                     raise _GmailSendRefused(
-                        _GMAIL_AUTHORIZATION_ERROR_CODES.get(authorization.status, GmailSendErrorCode.INTERNAL_ERROR)
+                        GmailSendErrorCode.CONFIGURATION,
+                        await google_oauth_service.describe_credential_failure(
+                            organization_id,
+                            credential_id,
+                            visible_reason=GMAIL_SEND_FAILURE_MESSAGES[GmailSendErrorCode.CONFIGURATION],
+                        )
+                        + " Nothing was sent.",
                     )
+                raise _GmailSendRefused(
+                    _GMAIL_AUTHORIZATION_ERROR_CODES.get(authorization.status, GmailSendErrorCode.INTERNAL_ERROR)
+                )
 
             body = self.body
             if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
@@ -16184,7 +16111,7 @@ class SendEmailBlock(Block):
             try:
                 mime_bytes, message = await asyncio.to_thread(
                     _build_gmail_message_bytes,
-                    from_address=authorization.from_address if authorization else None,
+                    from_address=authorization.from_address,
                     to=to,
                     cc=cc,
                     bcc=bcc,
@@ -16231,16 +16158,7 @@ class SendEmailBlock(Block):
 
         # From here the claim row is the record: a cancellation or crash leaves it unresolved, which reads as unknown.
         try:
-            if authorization is None:
-                result = await app.AGENT_FUNCTION.send_gmail_for_run(
-                    organization_id=organization_id,
-                    workflow_run_id=workflow_run_id,
-                    workflow_run_block_id=workflow_run_block_id,
-                    connection_id=credential_id,
-                    hop_token=workflow_run_context.get_gmail_hop_token(self.label),
-                    mime_bytes=mime_bytes,
-                )
-            elif thread_id:
+            if thread_id:
                 result = await send_raw_message(authorization.access_token or "", mime_bytes, thread_id=thread_id)
             else:
                 result = await send_raw_message(authorization.access_token or "", mime_bytes)
@@ -16441,12 +16359,13 @@ class SendEmailBlock(Block):
         replayed = False
         refusal_reason: str | None = None
         render_failure: dict[str, Any] | None = None
-        block_error_codes: list[str] | None = None
         sent: dict[str, str | list[str]] = {}
         account_problem = False
         try:
             if not organization_id:
                 raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, account_problem=False)
+            if self.credential_source == "nango":
+                raise _GmailSendRefused(GmailSendErrorCode.RECONNECT, _RETIRED_ACCOUNT_MESSAGE)
             send = self._send_via_outlook if self.transport == EmailTransport.OUTLOOK else self._send_via_gmail
             result, replayed = await send(
                 workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id, sent
@@ -16459,7 +16378,6 @@ class SendEmailBlock(Block):
             if self.transport == EmailTransport.OUTLOOK:
                 refusal_reason = refusal_reason.replace("Gmail", "Outlook").replace("Google", "Microsoft")
             render_failure = refusal.render_failure
-            block_error_codes = refusal.block_error_codes
         except _GmailSendStateUnreadable:
             result = GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
         except Exception as exc:
@@ -16473,9 +16391,6 @@ class SendEmailBlock(Block):
             result = GmailSendResult(GmailSendOutcome.FAILED, error_code=GmailSendErrorCode.INTERNAL_ERROR)
 
         accepted = result.outcome == GmailSendOutcome.ACCEPTED
-        # Reconnecting a connected account creates a new connection, so the block has to be pointed at it again.
-        if result.error_code == GmailSendErrorCode.RECONNECT and self.credential_source == "nango":
-            refusal_reason = refusal_reason or _CONNECTED_ACCOUNT_RECONNECT_MESSAGE
         LOG.info(
             "SendEmailBlock connected email send finished",
             workflow_run_id=workflow_run_id,
@@ -16526,7 +16441,6 @@ class SendEmailBlock(Block):
             status=BlockStatus.completed if accepted else BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
-            error_codes=block_error_codes,
         )
 
     async def execute(
@@ -16552,6 +16466,14 @@ class SendEmailBlock(Block):
         if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             return await self._execute_gmail(
                 workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id
+            )
+        if self.credential_source == "nango":
+            return await self._smtp_result(
+                workflow_run_context,
+                workflow_run_id,
+                workflow_run_block_id,
+                organization_id,
+                failure_reason=_RETIRED_ACCOUNT_MESSAGE,
             )
         await app.DATABASE.observer.update_workflow_run_block(
             workflow_run_block_id=workflow_run_block_id,

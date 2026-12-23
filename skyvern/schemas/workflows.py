@@ -1511,11 +1511,9 @@ class SendEmailBlockYAML(BlockYAML):
     )
     credential_source: Literal["native", "nango"] = Field(
         default="native",
-        description="'nango' sends from the connected account named by connection_id instead of credential_id.",
+        description="'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
     )
-    connection_id: str | None = Field(
-        default=None, json_schema_extra=_connected_account_field(acts=True, credential_source="nango")
-    )
+    connection_id: str | None = None
     reply_to_message_id: str | None = Field(
         default=None,
         description="Gmail message ID to reply to in its original thread; requires send and read permissions.",
@@ -1527,10 +1525,6 @@ class SendEmailBlockYAML(BlockYAML):
     def _validate_transport_fields(self) -> "SendEmailBlockYAML":
         if self.reply_to_message_id is not None and self.transport != EmailTransport.GMAIL:
             raise ValueError("reply_to_message_id is only supported with the gmail transport")
-        if self.credential_source == "nango" and self.transport != EmailTransport.GMAIL:
-            raise ValueError("credential_source 'nango' is only supported with the gmail transport")
-        if self.credential_source == "nango" and self.reply_to_message_id is not None:
-            raise ValueError("reply_to_message_id is not supported with credential_source 'nango'")
         if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             custom_smtp_text = (self.custom_smtp_host, self.custom_smtp_username, self.custom_smtp_password)
             if self.custom_smtp_port is not None or any(value and value.strip() for value in custom_smtp_text):
@@ -2200,9 +2194,7 @@ class EmailInboxBlockYAML(BlockYAML):
     block_type: Literal[BlockType.EMAIL_INBOX] = BlockType.EMAIL_INBOX  # type: ignore
     email_client: Literal["gmail", "outlook"]
     credential_source: Literal["native", "nango"] = "native"
-    connection_id: str | None = Field(
-        default=None, json_schema_extra=_connected_account_field(credential_source="nango")
-    )
+    connection_id: str | None = None
     credential_id: str | None = Field(
         default=None,
         json_schema_extra=_connected_account_field(
