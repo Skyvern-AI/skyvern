@@ -16060,6 +16060,14 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         '<div style="cursor:pointer;display:inline-block">'
         '<span role="img" aria-hidden="true" style="pointer-events:none">'
         '<svg width="16" height="16"><title>Remove</title><rect width="16" height="16"/></svg></span></div>'
+        # The page's name for an icon can sit on its focusable wrapper; a labelled card's name is not its icon's.
+        '<span tabindex="0" aria-label="more actions">'
+        '<img src="/dots.png" width="4" height="18" style="cursor:pointer"></span>'
+        '<div tabindex="0" aria-label="Invoice card">Invoice 12'
+        '<canvas width="16" height="16" style="cursor:pointer"></canvas></div>'
+        # A wrapper around a picture and a CSS-drawn close icon names neither.
+        '<span tabindex="0" aria-label="Photo chip"><img src="/p.png" width="16" height="16">'
+        '<i style="display:inline-block;width:14px;height:14px;background:#c00;cursor:pointer"></i></span>'
         "</body></html>"
     )
     async with _live_page(html) as page:
@@ -16068,6 +16076,8 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         assert "'Photo 44'" in r.content and "'Delete'" in r.content, r.content
         # An icon font's role=img span around its svg is one graphic, so the ref is the wrapper that takes the click.
         assert " div 'Remove'" in r.content, r.content
+        assert " img 'more actions'" in r.content and " canvas ''" in r.content, r.content
+        assert " i ''" in r.content, r.content
 
 
 @_skip_no_browser

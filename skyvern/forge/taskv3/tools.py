@@ -2970,6 +2970,34 @@ _WITH_POINTER_ROOTS_JS = (
     }
     return name;
   };
+  // Any visible drawing in `wrapper` outside `el`, whatever its cursor. The wrapper's fill or border is not an icon.
+  const drawsBeside = (wrapper, el) => {
+    for (let a = parentOf.call(el), inner = el; a; inner = a, a = parentOf.call(a)) {
+      if (/url\(/i.test(getComputedStyle(a).backgroundImage)
+          || paintsPseudo(a, '::before') || paintsPseudo(a, '::after')) return true;
+      for (let kid = firstElementChildOf.call(a); kid; kid = nextElementSiblingOf.call(kid)) {
+        if (kid === inner) continue;
+        if (graphicCounts.get(kid) > 0) return true;
+        const r = bcr.call(kid);
+        if (r.width > 0 && r.height > 0
+            && (paintsInk(kid) || (matches.call(kid, GRAPHIC_SELECTOR) && ownPaint(kid).visible))) return true;
+      }
+      if (a === wrapper) return false;
+    }
+    return false;
+  };
+  // The page can name an icon on the focusable wrapper drawn as that icon and holding nothing else. A wrapper with
+  // text, a control, another named part or a second icon is a card or toolbar, and its name is not the icon's.
+  const focusableWrapperName = (el) => {
+    for (let a = parentOf.call(el), i = 0; a && i < 64; a = parentOf.call(a), i++) {
+      if (hasTextDescendant.has(a) || hasListableDescendant.has(a) || hasNamedDescendant.has(a)) return '';
+      if (!(parseInt(getAttr.call(a, 'tabindex'), 10) >= 0)) continue;
+      const kind = iconKind(a, bcr.call(a));
+      if ((kind !== 'graphic' && kind !== 'css') || drawsBeside(a, el)) return '';
+      return String(getAttr.call(a, 'aria-label') || getAttr.call(a, 'title') || '');
+    }
+    return '';
+  };
   // A pointer can land on the label: its centre hit-tests to it. A point outside the viewport cannot be tested here,
   // and the click scrolls it in first, so it is not held against the label.
   const hitsItself = (l, r) => {
@@ -3099,8 +3127,9 @@ _WITH_POINTER_ROOTS_JS = (
           state.covered.add(el);
           continue;
         }
-        // An icon names itself through its graphic (an <img alt>, an <svg><title>). Read only as the icon's label:
-        // as a name it would move the icon out of the icon budget and into the 40 slots named roots share.
+        // An icon names itself through its graphic (an <img alt>, an <svg><title>), else through its focusable wrapper.
+        // Read only as the icon's label: as a name it would move the icon out of the icon budget and into the 40 slots
+        // named roots share.
         let graphicName = '';
         if (icon) {
           try {
@@ -3114,6 +3143,7 @@ _WITH_POINTER_ROOTS_JS = (
                 break;
               }
             }
+            if (!graphicName.trim()) graphicName = focusableWrapperName(el);
           } catch (e) { graphicName = ''; }
         }
         state.roots.set(el, (name || graphicName.trim()).replace(/\s+/g, ' ').slice(0, retain));

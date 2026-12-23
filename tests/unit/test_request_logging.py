@@ -618,6 +618,8 @@ def test_sanitize_headers_removes_attribution_and_signature_headers_but_keeps_or
             "Svix-Id": "msg_fake",
             "Svix-Timestamp": "1700000000",
             "Svix-Signature": "v1,fake-signature",
+            "X-Example-Signature-256": "sha256=fake",
+            "X-Example-Webhook-Secret": "fake-secret",
             "X-Request-ID": "request-id",
         }
     ) == {"X-Request-ID": "request-id"}
