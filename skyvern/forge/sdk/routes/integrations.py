@@ -11,6 +11,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     status_payload,
 )
 from skyvern.forge.sdk.routes.google_drive import google_drive_router
+from skyvern.forge.sdk.routes.google_gmail import google_gmail_router
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import org_auth_service
@@ -43,5 +44,6 @@ async def list_integration_accounts(
     return [payload for entry in entries if (payload := status_payload(entry)) is not None]
 
 
-base_router.include_router(google_drive_router, prefix="/integrations/google/drive", include_in_schema=False)
-legacy_base_router.include_router(google_drive_router, prefix="/integrations/google/drive", include_in_schema=False)
+for _router in (base_router, legacy_base_router):
+    _router.include_router(google_drive_router, prefix="/integrations/google/drive", include_in_schema=False)
+    _router.include_router(google_gmail_router, prefix="/integrations/google/gmail", include_in_schema=False)

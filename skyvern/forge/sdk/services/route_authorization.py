@@ -206,6 +206,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.google_drive.get_item": "google_drive.list",
     "skyvern.forge.sdk.routes.google_drive.list_files": "google_drive.list",
     "skyvern.forge.sdk.routes.google_drive.mint_drive_picker_token": "google_oauth.picker_token",
+    "skyvern.forge.sdk.routes.google_gmail.list_gmail_labels": "google_gmail.list",
     "skyvern.forge.sdk.routes.google_oauth.delete_google_oauth_client_config": "google_oauth.delete",
     "skyvern.forge.sdk.routes.google_oauth.delete_google_oauth_credential": "google_oauth.delete",
     "skyvern.forge.sdk.routes.google_oauth.get_google_oauth_client_config": "google_oauth.read",

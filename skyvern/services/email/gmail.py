@@ -70,18 +70,56 @@ _REJECTED_STATUS_ERROR_CODES = {
 }
 
 
+@dataclass(frozen=True)
+class GmailLabel:
+    id: str
+    name: str
+    is_system: bool
+
+
+# A folder field holds a system label's ID or another label's full name, as _resolve_label_id reads it.
+_PICKABLE_SYSTEM_LABELS = {
+    "INBOX": "Inbox",
+    "STARRED": "Starred",
+    "IMPORTANT": "Important",
+    "SENT": "Sent",
+    "SPAM": "Spam",
+    "TRASH": "Trash",
+}
+
+
+async def list_labels(client: httpx.AsyncClient, access_token: str) -> list[GmailLabel]:
+    payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
+    return [
+        GmailLabel(id=item["id"], name=item["name"], is_system=item.get("type") == "system")
+        for item in payload.get("labels") or []
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("name"), str)
+    ]
+
+
+async def list_label_choices(access_token: str, client: httpx.AsyncClient | None = None) -> list[tuple[str, str]]:
+    """The value a folder field stores and the name a person reads, for each label a step can use."""
+    if client is None:
+        async with httpx.AsyncClient(timeout=20.0) as owned_client:
+            labels = await list_labels(owned_client, access_token)
+    else:
+        labels = await list_labels(client, access_token)
+    ids = {label.id for label in labels}
+    # A person's label with a system label's name would resolve to the system label, so it is left out.
+    names = (label.name for label in labels if not label.is_system and not is_gmail_system_label(label.name))
+    return [
+        *((label_id, name) for label_id, name in _PICKABLE_SYSTEM_LABELS.items() if label_id in ids),
+        *((name, name) for name in sorted(names, key=str.casefold)),
+    ]
+
+
 async def _resolve_label_id(client: httpx.AsyncClient, access_token: str, label: str) -> str:
     normalized = label.strip() or "INBOX"
     if is_gmail_system_label(normalized):
         return normalized.upper()
-    payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
-    for item in payload.get("labels") or []:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name")
-        label_id = item.get("id")
-        if isinstance(name, str) and isinstance(label_id, str) and name.casefold() == normalized.casefold():
-            return label_id
+    for item in await list_labels(client, access_token):
+        if item.name.casefold() == normalized.casefold():
+            return item.id
     raise GmailAPIError(status=404, code="folder_not_found", message=f"Gmail folder not found: {label}")
 
 

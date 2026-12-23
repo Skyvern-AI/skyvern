@@ -64,12 +64,12 @@ class SendEmailBlockYaml(UniversalBaseModel):
 
     cc: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
     """
-    Cc recipients. Only with transport 'gmail'.
+    Addresses that get a copy. Gmail and Outlook only.
     """
 
     bcc: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
     """
-    Bcc recipients. Only with transport 'gmail'.
+    Addresses that get a copy the other recipients cannot see. Gmail and Outlook only.
     """
 
     if IS_PYDANTIC_V2:
