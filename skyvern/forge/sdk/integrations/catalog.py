@@ -1692,7 +1692,11 @@ async def can_read_migrated_drive(organization_id: str, user_id: str | None) -> 
 
 
 async def integration_entries_for_org(
-    organization_id: str, *, include_unavailable: bool = False, user_id: str | None = None
+    organization_id: str,
+    *,
+    include_unavailable: bool = False,
+    include_trigger_only: bool = False,
+    user_id: str | None = None,
 ) -> list[IntegrationEntry]:
     try:
         email_forwarding_available = await app.AGENT_FUNCTION.ensure_email_forwarding_available(
@@ -1758,7 +1762,7 @@ async def integration_entries_for_org(
     )
     # Neither the page nor Copilot's integration list has a use for an entry with nothing to connect yet;
     # Copilot reads every trigger through its trigger tools.
-    return [entry for entry in entries if entry.kind != "trigger"]
+    return [entry for entry in entries if include_trigger_only or entry.kind != "trigger"]
 
 
 def integration_is_live(integration_id: str) -> bool:
