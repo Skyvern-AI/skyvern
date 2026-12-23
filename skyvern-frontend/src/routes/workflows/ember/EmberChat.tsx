@@ -59,8 +59,6 @@ import {
   adoptHandedOffBrowser,
 } from "@/routes/workflows/hooks/useDebugSessionQuery";
 import { moveDebugBrowser } from "@/routes/workflows/studio/useSwitchDebugBrowser";
-import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import {
   ActionsApiResponse,
   type DebugSessionApiResponse,
@@ -393,7 +391,7 @@ import {
   DemonstrationModeDialog,
   type DemonstrationMode,
 } from "./DemonstrationModeDialog";
-import { canRecordMac } from "./macRecording";
+import { demonstrateTaskHint, useDemonstratesComputer } from "./macRecording";
 import {
   DemonstrationFileMarker,
   DemonstrationFileTray,
@@ -573,15 +571,18 @@ const RECOVERY_POLL_SUPERSEDE_READS = 4;
 const RECOVERY_IN_PROGRESS_MESSAGE =
   "The connection dropped, so Ember is checking whether this turn finished.";
 const TEST_END_TO_END_PROMPT = "Test this workflow end to end.";
-const DEMONSTRATION_START_MESSAGE =
-  "Show the agent what to do step-by-step as if you were doing it yourself in the browser on the right.";
-const DEMONSTRATION_DONE_MESSAGE =
-  "I've shown you the task in the browser. Build a workflow that does it.";
+const demonstrationStartText = (demonstratesComputer: boolean) =>
+  `Show the agent what to do step-by-step as if you were doing it yourself${demonstratesComputer ? "" : " in the browser on the right"}.`;
+const demonstrationDoneText = (demonstratesComputer: boolean) =>
+  `I've shown you the task${demonstratesComputer ? "" : " in the browser"}. Build a workflow that does it.`;
 // A display-only instruction from Ember's side; Done turns this same row into the user's sent message.
-const demonstrationStartMessage = (id: string): ChatMessage => ({
+const demonstrationStartMessage = (
+  id: string,
+  demonstratesComputer: boolean,
+): ChatMessage => ({
   id,
   sender: "ai",
-  content: DEMONSTRATION_START_MESSAGE,
+  content: demonstrationStartText(demonstratesComputer),
   kind: "status_notice",
 });
 const RESTART_CHOICE_ID = "restart";
@@ -1841,6 +1842,7 @@ function DemonstrationOfferCard({
   disabledReason: string;
   onStart: () => void;
 }) {
+  const demonstratesComputer = useDemonstratesComputer();
   return (
     <EmberCard>
       <CardHeader
@@ -1851,7 +1853,7 @@ function DemonstrationOfferCard({
           />
         }
         wrapTitle
-        title="Show Ember how in the browser"
+        title={demonstrateTaskHint(demonstratesComputer)}
       />
       <CardFooter className="flex items-center">
         <TooltipProvider>
@@ -1937,7 +1939,7 @@ export function EmberChat({
   const authoringMachine = useAuthoringMachine(workflowPermanentId);
   const preferredMachineId = authoringMachine?.id ?? null;
   const thisMacId = authoringMachine?.thisMac ? authoringMachine.id : null;
-  const desktopMachinesEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
+  const demonstratesComputer = useDemonstratesComputer();
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {
@@ -7754,11 +7756,12 @@ export function EmberChat({
         `demonstration-${crypto.randomUUID()}`;
       demonstrationMessageIdRef.current = messageId;
       const demonstrationItems = actions.map((action) => action.label);
+      const doneText = demonstrationDoneText(demonstratesComputer);
       setMessages((prev) => {
         const doneMessage: ChatMessage = {
           id: messageId,
           sender: "user",
-          content: DEMONSTRATION_DONE_MESSAGE,
+          content: doneText,
           kind: undefined,
           demonstrationItems,
         };
@@ -7779,7 +7782,7 @@ export function EmberChat({
       let sent = false;
       try {
         sent =
-          (await handleSendRef.current?.(DEMONSTRATION_DONE_MESSAGE, {
+          (await handleSendRef.current?.(doneText, {
             optimisticMessageId: messageId,
             attachments: files.slice(0, ATTACHMENT_COUNT_LIMIT),
           })) ?? false;
@@ -7793,7 +7796,10 @@ export function EmberChat({
               message.id === messageId
                 ? {
                     ...message,
-                    ...demonstrationStartMessage(messageId),
+                    ...demonstrationStartMessage(
+                      messageId,
+                      demonstratesComputer,
+                    ),
                     demonstrationItems: undefined,
                   }
                 : message,
@@ -7803,6 +7809,8 @@ export function EmberChat({
       }
       return sent;
     },
+    // The demonstration goes on in the browser, which a Computer start left closed.
+    onMacStartFailed: () => panesRef.current.openPane("browser"),
     onStartFailed: () => {
       noteDemonstrationStartFailed();
       const messageId = demonstrationMessageIdRef.current;
@@ -7834,9 +7842,13 @@ export function EmberChat({
     }
     const messageId = `demonstration-${crypto.randomUUID()}`;
     demonstrationMessageIdRef.current = messageId;
-    setMessages((prev) => [...prev, demonstrationStartMessage(messageId)]);
+    setMessages((prev) => [
+      ...prev,
+      demonstrationStartMessage(messageId, demonstratesComputer),
+    ]);
   }, [
     demonstrationRecorder.demonstrationId,
+    demonstratesComputer,
     isDemonstrating,
     isLoadingHistory,
     workflowPermanentId,
@@ -10679,6 +10691,7 @@ export function EmberChat({
     },
     [liveBrowserSessionId, workflowPermanentId],
   );
+  const recordMacOnStartRef = useRef(false);
   const handleStartDemonstration = useCallback(
     (options: StartDemonstrationOptions = {}) => {
       if (deferredDemonstrationTimer.current !== null) {
@@ -10722,19 +10735,26 @@ export function EmberChat({
       const panes = panesRef.current;
       // showPane keeps one pending request, so the Browser opens last to be the one a folded Doc layout expands.
       if (!panes.resolveLivePanes().includes("ember")) panes.openPane("ember");
-      panes.openPane("browser");
-      const live = panes.resolveLivePanes();
-      if (live.includes("editor") && !keepEditor) {
-        editorHiddenForDemonstrationRef.current = true;
-        panes.setOpenPanes(live.filter((id) => id !== "editor"));
+      // Recording the computer shows other apps, so the Browser stays as it is and Editor needn't make room for it.
+      if (!recordMacOnStartRef.current) {
+        panes.openPane("browser");
+        const live = panes.resolveLivePanes();
+        if (live.includes("editor") && !keepEditor) {
+          editorHiddenForDemonstrationRef.current = true;
+          panes.setOpenPanes(live.filter((id) => id !== "editor"));
+        }
       }
       const messageId = `demonstration-${crypto.randomUUID()}`;
       demonstrationMessageIdRef.current = messageId;
       // Done replaces this instruction with the sent message.
-      setMessages((prev) => [...prev, demonstrationStartMessage(messageId)]);
+      setMessages((prev) => [
+        ...prev,
+        demonstrationStartMessage(messageId, demonstratesComputer),
+      ]);
       startRecording({ insertion });
     },
     [
+      demonstratesComputer,
       demonstrationUnavailable,
       hasPendingQuestion,
       isDemonstrating,
@@ -10758,17 +10778,16 @@ export function EmberChat({
     options: StartDemonstrationOptions;
     browserSessionId: string;
   } | null>(null);
-  const recordMacOnStartRef = useRef(false);
   const requestStartDemonstration = useCallback(
     (options: StartDemonstrationOptions = {}) => {
       recordMacOnStartRef.current = false;
-      if (!desktopMachinesEnabled || !canRecordMac()) {
+      if (!demonstratesComputer) {
         handleStartDemonstration(options);
         return;
       }
       setDemonstrationModeChoice({ options, failed: false });
     },
-    [desktopMachinesEnabled, handleStartDemonstration],
+    [demonstratesComputer, handleStartDemonstration],
   );
   const chooseDemonstrationMode = (mode: DemonstrationMode | "cloud") => {
     if (
@@ -10886,13 +10905,13 @@ export function EmberChat({
     setRecordMac: setDemonstrationRecordsMac,
   } = demonstrationRecorder;
   useEffect(() => {
-    if (
-      recordMacOnStartRef.current &&
-      demonstrationPhase === "recording" &&
-      demonstrationMacAvailable
-    ) {
+    if (recordMacOnStartRef.current && demonstrationPhase === "recording") {
       recordMacOnStartRef.current = false;
-      setDemonstrationRecordsMac(true);
+      if (demonstrationMacAvailable) setDemonstrationRecordsMac(true);
+      else {
+        toast({ title: "Could not record this Mac" });
+        panesRef.current.openPane("browser");
+      }
     }
   }, [
     demonstrationMacAvailable,
@@ -12142,7 +12161,9 @@ export function EmberChat({
     !demonstrationNoteReady &&
     (demonstrationRecorder.busy || demonstrationNothingRecorded);
   const demonstrationSendButtonReason = demonstrationNothingRecorded
-    ? "Do something in the browser first"
+    ? demonstratesComputer
+      ? "Do something first"
+      : "Do something in the browser first"
     : null;
 
   // Saves for this agent alone ask no approval, so they have no receipt to sit under.
@@ -12452,7 +12473,9 @@ export function EmberChat({
     authoringUnavailableReason ??
     (demonstrationUnavailable
       ? "Run this server as one process to record demonstrations."
-      : "Demonstrate task is available when the browser is ready");
+      : demonstratesComputer
+        ? "Demonstrate task isn't ready yet"
+        : "Demonstrate task is available when the browser is ready");
   const startRecordTask = () => {
     if (refuseMutationDuringYamlCommit()) return;
     onRecordTask?.();
@@ -13941,11 +13964,11 @@ export function EmberChat({
                   <button
                     type="button"
                     disabled={demonstrationRecorder.busy}
-                    onClick={() =>
-                      demonstrationRecorder.setRecordMac(
-                        !demonstrationRecorder.macWanted,
-                      )
-                    }
+                    onClick={() => {
+                      const recordMac = !demonstrationRecorder.macWanted;
+                      demonstrationRecorder.setRecordMac(recordMac);
+                      if (!recordMac) panesRef.current.openPane("browser");
+                    }}
                     className="font-medium text-muted-foreground transition hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
                   >
                     {demonstrationRecorder.macWanted
@@ -14229,7 +14252,7 @@ export function EmberChat({
                       <span className="block">Demonstrate task</span>
                       <span className="block text-xs text-muted-foreground">
                         {composerDemonstrateDisabledReason ??
-                          "Show Ember how in the browser"}
+                          demonstrateTaskHint(demonstratesComputer)}
                       </span>
                     </span>
                   </DropdownMenuItem>

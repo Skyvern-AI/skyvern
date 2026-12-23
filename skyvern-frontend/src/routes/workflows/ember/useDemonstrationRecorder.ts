@@ -62,6 +62,7 @@ type UseDemonstrationRecorderOptions = {
   browserSessionId: string | null | undefined;
   onDone: (demonstration: DemonstrationDone) => boolean | Promise<boolean>;
   onStartFailed: () => void;
+  onMacStartFailed: () => void;
   deleteFile: (fileId: string) => Promise<unknown>;
 };
 
@@ -74,6 +75,7 @@ export function useDemonstrationRecorder({
   browserSessionId,
   onDone,
   onStartFailed,
+  onMacStartFailed,
   deleteFile,
 }: UseDemonstrationRecorderOptions) {
   const credentialGetter = useCredentialGetter();
@@ -137,6 +139,8 @@ export function useDemonstrationRecorder({
   onDoneRef.current = onDone;
   const onStartFailedRef = useRef(onStartFailed);
   onStartFailedRef.current = onStartFailed;
+  const onMacStartFailedRef = useRef(onMacStartFailed);
+  onMacStartFailedRef.current = onMacStartFailed;
   const deleteFileRef = useRef(deleteFile);
   deleteFileRef.current = deleteFile;
   const sessionRef = useRef({ workflowPermanentId, browserSessionId });
@@ -929,6 +933,7 @@ export function useDemonstrationRecorder({
         if (error instanceof MacStartCancelled) return;
         end();
         setMacWanted(false);
+        onMacStartFailedRef.current();
         toast({
           title: "Could not record this Mac",
           description: error instanceof Error ? error.message : undefined,
