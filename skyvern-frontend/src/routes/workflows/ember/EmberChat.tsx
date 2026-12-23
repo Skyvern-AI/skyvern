@@ -3913,19 +3913,21 @@ export function EmberChat({
     ],
   );
   const { scrollRef, isPinned, jumpToLatest, repin } =
-    useStickToBottom<HTMLDivElement>(followSignature, { enabled: isOpen });
+    useStickToBottom<HTMLDivElement>(followSignature, {
+      enabled:
+        isOpen && (!docked || Boolean(portalTarget)) && messages.length > 0,
+    });
 
   const adjustTextareaHeight = useCallback(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
 
+    textarea.style.height = "auto";
     if (!textarea.value) {
-      textarea.style.height = "40px";
       textarea.style.overflowY = "hidden";
       return;
     }
 
-    textarea.style.height = "auto";
     const newHeight = Math.min(textarea.scrollHeight, 150);
     textarea.style.height = `${newHeight}px`;
     textarea.style.overflowY = newHeight >= 150 ? "auto" : "hidden";
@@ -5625,6 +5627,8 @@ export function EmberChat({
         // Hydration bumps only when it replaces a chat that had an id, so a chat getting its first
         // id is not navigation. A user's selection always is, even from a chat with no id.
         if (selected) chatNavEpochRef.current += 1;
+        // The old chat may have been scrolled while this one loaded.
+        if (selected) repin();
         applyHistoryResponse(
           response.data,
           !isChatSwitch,
@@ -8788,8 +8792,9 @@ export function EmberChat({
       is_new_agent: isNewAgent,
     });
   }, [emptyChatShown, isNewAgent, startupPending, workflowPermanentId]);
-  // The empty chat's Chat card points at the message box: lit until the person types or leaves it.
+  // The empty chat's Chat card points at the message box: lit until the draft changes or the cursor leaves it.
   const [composerLit, setComposerLit] = useState(false);
+  useEffect(() => setComposerLit(false), [emptyChatShown, inputValue]);
   const startChatting = () => {
     captureEmberEvent(EMBER_EVENTS.emptyChatChatClicked, {
       is_new_agent: isNewAgent,
@@ -12409,6 +12414,26 @@ export function EmberChat({
         : isLoading
           ? "Wait for Ember to finish"
           : null;
+  const composerHint = labelledFinishButton
+    ? "Add context…"
+    : composerPlaceholder({
+        queuedPrompt: queuedPrompt
+          ? queuedPrompt.origin === "typed"
+            ? "add"
+            : "replace"
+          : null,
+        isLoading,
+        isWaitingForLiveBrowser,
+        isDemonstrating,
+        latestTurnIsAsk,
+        askPartChoices: !trayPart?.choices.length
+          ? "none"
+          : questionStepper.choices[trayPart.part_id] === undefined
+            ? "unpicked"
+            : "picked",
+        detailPrompt: questionStepper.detailPrompt,
+        skillsAvailable: skillPicker.available,
+      });
   const content = (
     <div
       className={
@@ -12502,7 +12527,7 @@ export function EmberChat({
       )}
 
       {/* Messages */}
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-16 flex-1">
         <div ref={scrollRef} className="h-full overflow-y-auto p-4">
           <div className="space-y-3">
             {emptyChat ? (
@@ -13408,7 +13433,7 @@ export function EmberChat({
       </div>
 
       {/* Input */}
-      <div className="border-t border-border p-3">
+      <div className="min-h-0 overflow-y-auto border-t border-border p-3">
         {pendingChipVisible || (autoAccept && emberChatId) ? (
           // One status strip: what Ember is doing, separate from the mode control above it.
           <div className="mb-2 flex items-center gap-2 border-t border-border/60 pt-1.5 text-[10.5px] text-muted-foreground">
@@ -13812,9 +13837,8 @@ export function EmberChat({
             (showQueuedStrip || hasVisibleAttentionTray) && "rounded-t-none",
             hasVisibleAttentionTray && "border-amber-500/50",
             demonstrationRecorder.phase === "recording" && "border-[#a16207]",
-            emptyChat &&
-              composerLit &&
-              "border-sky-400 ring-2 ring-sky-400/40 focus-within:border-sky-400 motion-safe:animate-switch-focus-pulse",
+            composerLit &&
+              "focus-within:border-sky-600 focus-within:ring-2 focus-within:ring-sky-400/40 motion-safe:focus-within:animate-switch-focus-pulse dark:focus-within:border-sky-400",
           )}
         >
           {isDemonstrating ? (
@@ -13984,7 +14008,7 @@ export function EmberChat({
           >
             <div
               className={cn(
-                "relative flex-1 overflow-hidden",
+                "relative grid flex-1 grid-cols-1 overflow-hidden",
                 labelledFinishButton ? "min-w-[6.5rem]" : "min-w-0",
               )}
             >
@@ -14010,37 +14034,22 @@ export function EmberChat({
                   />
                 </button>
               ) : null}
+              {/* A textarea does not grow with its placeholder, so this copy gives the cell the height that the hint needs. */}
+              {!inputValue ? (
+                <span
+                  aria-hidden
+                  className="invisible whitespace-pre-wrap break-words py-2 text-sm leading-6 [grid-area:1/1] max-md:text-base"
+                  style={{ textIndent: composerSkillIndent || undefined }}
+                >
+                  {composerHint}
+                </span>
+              ) : null}
               <textarea
                 ref={setTextareaRef}
                 data-testid="ember-composer"
-                placeholder={
-                  labelledFinishButton
-                    ? "Add context…"
-                    : composerPlaceholder({
-                        queuedPrompt: queuedPrompt
-                          ? queuedPrompt.origin === "typed"
-                            ? "add"
-                            : "replace"
-                          : null,
-                        isLoading,
-                        isWaitingForLiveBrowser,
-                        isDemonstrating,
-                        latestTurnIsAsk,
-                        askPartChoices: !trayPart?.choices.length
-                          ? "none"
-                          : questionStepper.choices[trayPart.part_id] ===
-                              undefined
-                            ? "unpicked"
-                            : "picked",
-                        detailPrompt: questionStepper.detailPrompt,
-                        skillsAvailable: skillPicker.available,
-                      })
-                }
+                placeholder={composerHint}
                 value={inputValue}
-                onChange={(e) => {
-                  setComposerLit(false);
-                  setInputValue(e.target.value);
-                }}
+                onChange={(e) => setInputValue(e.target.value)}
                 onFocus={() => setQuestionTrayCollapsed(false)}
                 onBlur={() => setComposerLit(false)}
                 onKeyDown={handleKeyPress}
@@ -14070,10 +14079,10 @@ export function EmberChat({
                   isDemonstrating && demonstrationRecorder.phase !== "recording"
                 }
                 rows={1}
-                className="block min-h-10 w-full resize-none border-0 bg-transparent py-2 text-sm leading-6 text-foreground placeholder:truncate placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 max-md:text-base"
+                className="block min-h-10 w-full resize-none border-0 bg-transparent py-2 text-sm leading-6 text-foreground [grid-area:1/1] placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 max-md:text-base"
                 style={{
                   minHeight: "40px",
-                  maxHeight: "150px",
+                  maxHeight: inputValue ? "150px" : undefined,
                   overflowY: "hidden",
                   textIndent: composerSkillIndent || undefined,
                 }}
