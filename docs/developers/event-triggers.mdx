@@ -162,6 +162,8 @@ Neither is in the **+ Trigger** menu. Ask Ember in the Studio chat for one; it a
 
 The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then turn the trigger on from its chip under **Starts when**. Only an organization admin sees **Turn on** and **Turn off** there; everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
 
+While the trigger is off and the credential holds the real secret, a correctly signed event is answered with `200` and the status `ignored`: no run starts, no delivery is stored, and the sender does not resend it later.
+
 The sender's own event ID makes a repeat idempotent: Stripe's `id` field, or the `webhook-id` header. Stripe re-sends an event with fields such as `pending_webhooks` changed, so a repeated Stripe event ID with a changed body answers `200` with the status `duplicate` rather than `409`. Each sender's timestamp must be within 300 seconds of Skyvern's clock.
 
 Mapping, the response codes below, the delivery log, replay and retention work the same as for a webhook trigger. A Stripe event arrives as the Stripe Event object, so map from `/data/object` and `/type`.
@@ -207,7 +209,7 @@ Map them like any event, for example `/run_id`, `/status`, `/failure_reason` or 
 | `401` | The signature is invalid, the timestamp is malformed, or it is outside the 300-second window. | Check the secret and system clock, then sign again. |
 | `400` | The event ID is invalid or the body is not a JSON object. | Correct the ID or body before retrying. |
 | `413` | The raw body exceeds 256 KB. | Send a smaller JSON object. |
-| `404` | The trigger is unknown or disabled. | Check the endpoint URL. Turn the trigger on from its chip under **Starts when**, or with the switch in its details. |
+| `404` | The trigger is unknown or disabled. A trigger signed by the sender answers `200` with the status `ignored` while it is off. | Check the endpoint URL. Turn the trigger on from its chip under **Starts when**, or with the switch in its details. |
 | `503` | The receiver is temporarily unable to accept the event. The `detail` is `encryption_unavailable` or `receiver_unavailable` (for example, it cannot check the owner’s role for a restricted credential). No delivery is stored. | Retry with the same event ID and body, and a fresh timestamp and signature. |
 
 If a request times out or you do not receive a response, retry with the **same event ID and exact same body**. This lets Skyvern return the existing delivery instead of creating a second one. Refresh the timestamp and signature on every attempt. Do not retry a `422` unchanged; use Studio replay after correcting the mapping.
