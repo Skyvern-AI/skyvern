@@ -9,6 +9,7 @@ import secrets
 import socket
 import struct
 from collections.abc import Callable, Mapping, Set
+from contextlib import suppress
 from typing import Any
 
 from skyvern.browser_extension.errors import BrowserExtensionBrokerError, ExtensionRequestError
@@ -22,6 +23,7 @@ BROKER_PROTOCOL_VERSION = 1
 BROKER_GENERATION = 2
 PREAUTH_FRAME_LIMIT = 8 * 1024
 CONTROL_FRAME_LIMIT = 64 * 1024
+CONTROL_SOCKET_SEND_BUFFER_BYTES = 1024 * 1024
 OPERATION_FRAME_LIMIT = 32 * 1024 * 1024
 MAX_ENCODED_CONTROL_FRAME_BYTES = _HEADER.size + CONTROL_FRAME_LIMIT
 MAX_ENCODED_OPERATION_FRAME_BYTES = _HEADER.size + OPERATION_FRAME_LIMIT
@@ -65,6 +67,12 @@ _SENSITIVE_KEYS = frozenset(
         "raw",
     }
 )
+
+
+def enlarge_send_buffer(sock: socket.socket) -> None:
+    # The macOS default of 8192 bytes can delay replies during event bursts. Linux already provides about 200 KB.
+    with suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CONTROL_SOCKET_SEND_BUFFER_BYTES)
 
 
 def new_nonce() -> str:

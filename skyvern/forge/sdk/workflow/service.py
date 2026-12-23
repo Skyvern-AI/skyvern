@@ -560,6 +560,7 @@ from skyvern.services.webhook_delivery import (
     log_workflow_webhook_delivery_finalized,
     refine_exhausted_webhook_delivery,
     status_code_from_exception,
+    workflow_webhook_payload_reducer,
 )
 from skyvern.services.workflow_schedule_service import pause_schedule_after_credits_exhausted
 from skyvern.services.workflow_script_service import (  # noqa: F401 -- re-exported; several tests import it from this module
@@ -20568,6 +20569,7 @@ class WorkflowService:
             execution_status=execution_status,
             execution_finished_at=execution_finished_at,
             legacy_keys_present="outputs" in payload_dict,
+            reduce_payload=workflow_webhook_payload_reducer(workflow_run.workflow_run_id, signing_api_key),
         )
 
     async def deliver_prepared_workflow_webhook(
@@ -20712,6 +20714,7 @@ class WorkflowService:
                 organization_id=webhook.organization_id,
                 run_id=webhook.workflow_run_id,
                 attempts=attempts,
+                reduce_payload=webhook.reduce_payload if settings.WEBHOOK_REDUCE_PAYLOAD_ON_413 else None,
             )
         except Exception as e:
             failure_reason = format_no_response_failure_reason(e)

@@ -42,6 +42,7 @@ from skyvern.schemas.emails import GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import join_phrases
+from skyvern.webeye.actions.key_names import TYPED_CHARACTER, key_writes_character, normalize_key_name
 
 LOG = structlog.get_logger()
 
@@ -528,12 +529,27 @@ class ObservedPage(BaseModel):
 # The fields ScoutedInteraction declares turn-ephemeral. Everything else on an
 # interaction crosses the turn boundary as captured: the turn boundary is not a
 # disclosure boundary, so there is no field roster here to keep in step with the record.
+# The one exception is a pressed character (``_without_typed_character``).
 # ``input_value`` is the private same-turn literal; the model sees ``input_id``, which does
 # cross. ``typed_value`` is absent because the record no longer has one — it was retired
 # with the literal, and is discarded when a legacy payload is migrated below.
 _TURN_EPHEMERAL_INTERACTION_FIELDS = frozenset({"input_value", "read_result_value", "selector_match_count"})
 # Held by chats persisted before the record exposed secret-safe input identities.
 _RETIRED_INTERACTION_FIELDS = frozenset({"typed_value"})
+
+
+# A Space on one of these presses the control and types nothing.
+_ROLES_PRESSED_BY_SPACE = ("button", "checkbox", "radio", "switch")
+
+
+def _without_typed_character(entry: dict[str, Any]) -> dict[str, Any]:
+    key = entry.get("key")
+    # The demonstration recorder sends no typed character: its Space is a press on a button or a checkbox.
+    if entry.get("actor") == "user" or not isinstance(key, str) or not key_writes_character(key):
+        return entry
+    if normalize_key_name(key) == " " and entry.get("role") in _ROLES_PRESSED_BY_SPACE:
+        return entry
+    return {**entry, "key": TYPED_CHARACTER}
 
 
 class PageObstructionSelectorCandidate(BaseModel):
@@ -676,10 +692,12 @@ class StructuredContext(BaseModel):
             return value
         dropped = _RETIRED_INTERACTION_FIELDS | _TURN_EPHEMERAL_INTERACTION_FIELDS
         return [
-            {
-                **({"executed_selector": entry["selector"]} if isinstance(entry.get("selector"), str) else {}),
-                **{key: item for key, item in entry.items() if key not in dropped and key != "selector"},
-            }
+            _without_typed_character(
+                {
+                    **({"executed_selector": entry["selector"]} if isinstance(entry.get("selector"), str) else {}),
+                    **{key: item for key, item in entry.items() if key not in dropped and key != "selector"},
+                }
+            )
             if isinstance(entry, dict)
             else entry
             for entry in value
@@ -846,7 +864,7 @@ def _carried_trajectory_from_scout_trajectory(
         inventory = (credential_field_inventory or {}).get(credential_id) if isinstance(credential_id, str) else None
         if inventory:
             entry["available_fields"] = sorted(inventory)
-        carried.append(entry)
+        carried.append(_without_typed_character(entry))
     return carried[-_MAX_CARRIED_INTERACTIONS:]
 
 
