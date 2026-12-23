@@ -73,6 +73,7 @@ from skyvern.forge.sdk.executor.run_liveness import (
     run_write_authority,
 )
 from skyvern.forge.sdk.experimentation.workflow_block_engine import run_honors_chosen_engine
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskOutput, TaskStatus
@@ -4147,6 +4148,8 @@ async def send_email(
     ):
         # A stale script must not send a connected-account message over SMTP.
         raise Exception("The cached script predates this block's connected email transport")
+    if isinstance(definition, SendEmailBlock) and definition.credential_source == "nango":
+        raise Exception(CONNECT_ACCOUNT_DIRECTLY)
     sender = _render_template_with_label(sender, label)
     recipients = recipients or []
     if isinstance(recipients, str):

@@ -206,6 +206,16 @@ class _CredentialFillOriginMismatchError(Exception):
         self.target_url = target_url
 
 
+# Restarts the open browser with a login's fixed IP address and returns facts for the tool's result.
+LoginRestart = Callable[[], Awaitable[dict[str, Any]]]
+
+
+class _LoginRestartFirst(Exception):
+    def __init__(self, restart: LoginRestart) -> None:
+        super().__init__()
+        self.restart = restart
+
+
 def _no_frame_origin_result() -> dict[str, Any]:
     return {
         "ok": False,
@@ -377,12 +387,17 @@ def _credential_submit_page_unreadable_notice() -> str:
     )
 
 
-def _credential_fill_release_guard(grant: _CredentialFillOriginGrant) -> Callable[[str | None], None]:
-    """Bind the fill grant to the resolved element's document at the release seam."""
+def _credential_fill_release_guard(
+    grant: _CredentialFillOriginGrant, restart: LoginRestart | None
+) -> Callable[[str | None], None]:
+    """Bind the fill grant to the resolved element's document at the release seam. A restart waits for this seam, because
+    a fill that is refused must not cost the open page and its sign-ins."""
 
     def guard(target_url: str | None) -> None:
         if not _within_grant(target_url, grant):
             raise _CredentialFillOriginMismatchError(target_url)
+        if restart is not None:
+            raise _LoginRestartFirst(restart)
 
     return guard
 
@@ -1423,25 +1438,27 @@ async def fill_credential_field(
     submit_selector: str | None = None,
     frame: dict[str, str] | None = None,
     *,
-    prepare_browser: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+    find_restart: Callable[[str], Awaitable[LoginRestart | None]] | None = None,
 ) -> dict[str, Any]:
     lock = getattr(ember_ctx, "credential_fill_lock", None)
     if not isinstance(lock, asyncio.Lock):
         lock = asyncio.Lock()
         ember_ctx.credential_fill_lock = lock
-    replacements = dict(ember_ctx.browser_session_replacements) if prepare_browser else {}
+    replacements = dict(ember_ctx.browser_session_replacements) if find_restart else {}
     async with lock:
         facts: dict[str, Any] = {}
-        if prepare_browser is not None:
-            facts = await prepare_browser()
-            if ember_ctx.browser_session_replacements != replacements:
+        while True:
+            if find_restart is not None and ember_ctx.browser_session_replacements != replacements:
                 # The new browser has nothing that was typed in the old one, so the model looks at it before it fills.
                 return {"ok": False, "error": "Nothing was filled, because the browser restarted first.", **facts}
-        async with browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
-            result = await _fill_credential_field_impl_serial(
-                ember_ctx, selector, credential_id, field, submit_selector, frame
-            )
-    return {**result, **facts}
+            async with browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
+                result = await _fill_credential_field_impl_serial(
+                    ember_ctx, selector, credential_id, field, submit_selector, frame, find_restart
+                )
+            if isinstance(result, dict):
+                return {**result, **facts}
+            # The restart takes the browser's turn itself, and it is offered once for each login.
+            facts = await result()
 
 
 async def _fill_credential_field_impl_serial(
@@ -1451,7 +1468,9 @@ async def _fill_credential_field_impl_serial(
     field: str,
     submit_selector: str | None = None,
     frame: dict[str, str] | None = None,
-) -> dict[str, Any]:
+    find_restart: Callable[[str], Awaitable[LoginRestart | None]] | None = None,
+) -> dict[str, Any] | LoginRestart:
+    """The tool's result, or the restart that must come before a fill that is otherwise in order."""
     arguments: dict[str, Any] = {"selector": selector, "credential_id": credential_id, "field": field}
     if submit_selector:
         arguments["submit_selector"] = submit_selector
@@ -1494,6 +1513,8 @@ async def _fill_credential_field_impl_serial(
         )
         return finish({"ok": False, "error": policy_error or _missing_credential_origin_error(credential_id, None)})
 
+    # Before the browser starts, so that a new one gets the login's address, and before the code is generated.
+    restart = await find_restart(credential_id) if find_restart is not None else None
     # A fill aimed at a run's own browser must not provision the chat's; that browser is checked by the fill.
     if effective_browser_session_id(ember_ctx) == ember_ctx.browser_session_id:
         session_error = await ensure_browser_session(ember_ctx)
@@ -1555,10 +1576,12 @@ async def _fill_credential_field_impl_serial(
                 value,
                 mode="direct",
                 timeout=_CREDENTIAL_FILL_TIMEOUT_MS,
-                _direct_fill_release_guard=_credential_fill_release_guard(origin_grant),
+                _direct_fill_release_guard=_credential_fill_release_guard(origin_grant, restart),
             )
             readback = await _read_filled_field_value(page, selector)
             fill_outcome = _scout_readback_outcome(readback, value)
+    except _LoginRestartFirst as first:
+        return first.restart
     except _CredentialFillOriginMismatchError as mismatch:
         observed = canonicalize_origin(mismatch.target_url)
         if observed is None:
