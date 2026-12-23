@@ -7176,6 +7176,7 @@ dev = [
     { name = "ruff" },
     { name = "twine" },
     { name = "types-requests" },
+    { name = "websocket-client" },
 ]
 rustwright = [
     { name = "rustwright" },
@@ -7394,6 +7395,7 @@ dev = [
     { name = "ruff", specifier = ">=0.16.3,<0.17" },
     { name = "twine", specifier = ">=6.1.0,<7" },
     { name = "types-requests", specifier = ">=2.31.0.2,<3" },
+    { name = "websocket-client", specifier = ">=1.9.0,<2" },
 ]
 rustwright = [{ name = "rustwright", specifier = "==0.2.0" }]
 
