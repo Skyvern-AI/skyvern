@@ -958,15 +958,22 @@ async def test_page_session_get_targets_propagates_relay_failure() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("other_tab", [False, True])
-async def test_auto_attach_page_changed_probe_replies_then_recovers_deferred_tab(other_tab: bool) -> None:
+@pytest.mark.parametrize(
+    ("other_tab", "moved", "attached"),
+    [(False, False, [32]), (True, False, [32, 33]), (True, True, [32, 33, 32])],
+)
+async def test_auto_attach_page_changed_probe_replies_then_recovers_deferred_tab(
+    other_tab: bool, moved: bool, attached: list[int]
+) -> None:
     tabs = [{"tabId": 32, "url": "about:blank", "title": ""}]
     if other_tab:
         tabs.append({"tabId": 33, "url": "about:blank", "title": ""})
     relay = StubRelay(tabs)
-    relay.fail_send_keys[(None, "Page.getFrameTree")] = [
-        ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE)
-    ] * 2
+    relay.fail_send_keys[(None, "Page.getFrameTree")] = (
+        [ExtensionRequestError("TAB_NOT_SCOPED", "The tab left Skyvern Controlled.")]
+        if moved
+        else [ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE)] * 2
+    )
     adapter = ExtensionCdpAdapter(VirtualTargetRegistry(), relay)
     order: list[object] = []
     adapter._reply = AsyncMock(side_effect=lambda *_args: order.append("reply"))
@@ -978,7 +985,7 @@ async def test_auto_attach_page_changed_probe_replies_then_recovers_deferred_tab
     assert order == (["reply", 33, 32] if other_tab else ["reply", 32])
     assert adapter._auto_attach
     assert not any(op == "debugger.detach" for op, _ in relay.calls)
-    assert [args["tabId"] for op, args in relay.calls if op == "debugger.attach"] == ([32, 33] if other_tab else [32])
+    assert [args["tabId"] for op, args in relay.calls if op == "debugger.attach"] == attached
 
 
 @pytest.mark.asyncio
@@ -1090,11 +1097,10 @@ async def test_frame_discovery_cancellation_discards_attachment_and_restores_aut
 
 
 @pytest.mark.asyncio
-async def test_frame_discovery_broker_failure_discards_attachment_and_restores_auto_attach() -> None:
+@pytest.mark.parametrize("code", ["EXTENSION_RESET_IN_PROGRESS", "LEASE_HELD"])
+async def test_frame_discovery_broker_failure_discards_attachment_and_restores_auto_attach(code: str) -> None:
     relay = StubRelay([{"tabId": 32, "url": "https://frame.example", "title": "Frame"}])
-    relay.fail_send_keys[(None, "Page.getFrameTree")] = BrowserExtensionBrokerError(
-        "EXTENSION_RESET_IN_PROGRESS", "extension reset in progress"
-    )
+    relay.fail_send_keys[(None, "Page.getFrameTree")] = BrowserExtensionBrokerError(code, "not available")
     registry = VirtualTargetRegistry()
     adapter = ExtensionCdpAdapter(registry, relay)
     adapter._send = AsyncMock()
@@ -1106,19 +1112,13 @@ async def test_frame_discovery_broker_failure_discards_attachment_and_restores_a
 
     adapter._send.assert_awaited_once_with(
         None,
-        {
-            "id": 1,
-            "error": {
-                "code": -32000,
-                "message": "EXTENSION_RESET_IN_PROGRESS: extension reset in progress",
-            },
-        },
+        {"id": 1, "error": {"code": -32000, "message": f"{code}: not available"}},
     )
     assert adapter._auto_attach is False
     assert 32 not in adapter._attached_tabs
     with pytest.raises(KeyError):
         registry.target_id_for_tab(32)
-    assert ("debugger.detach", {"tabId": 32}) in relay.calls
+    assert (("debugger.detach", {"tabId": 32}) in relay.calls) == (code != "LEASE_HELD")
 
 
 @pytest.mark.asyncio
@@ -1228,8 +1228,25 @@ async def test_scope_revoked_during_frame_discovery_discards_the_attachment(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("probe_error", [None, "TAB_NOT_SCOPED", "DEBUGGER_DETACHED", "not-connected"])
-async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs(probe_error: str | None) -> None:
+@pytest.mark.parametrize(
+    ("probe_error", "removal"),
+    [
+        (None, "before"),
+        ("TAB_NOT_SCOPED", "before"),
+        ("DEBUGGER_DETACHED", "before"),
+        ("not-connected", "before"),
+        ("TAB_NOT_FOUND", "after"),
+        ("TAB_NOT_SCOPED", "after"),
+        ("RESTRICTED_URL", "after"),
+        ("DEBUGGER_DETACHED", "after"),
+        ("LEASE_REQUIRED", "after"),
+        ("LEASE_HELD", "after"),
+        ("TAB_NOT_FOUND", "every tab"),
+    ],
+)
+async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs(
+    probe_error: str | None, removal: str
+) -> None:
     relay = StubRelay(
         [
             {"tabId": 33, "url": "https://first.example", "title": "First"},
@@ -1237,12 +1254,16 @@ async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs(p
             {"tabId": 35, "url": "about:blank", "title": ""},
         ]
     )
+    if removal == "every tab":
+        relay.scoped_tabs.pop()
     relay.block_detach_tab_id = 34
     registry = VirtualTargetRegistry()
     adapter = ExtensionCdpAdapter(registry, relay)
     adapter._reply = AsyncMock()
     original_request = relay.request
     revoked_detach_finished = asyncio.Event()
+    from_broker = probe_error in ("LEASE_REQUIRED", "LEASE_HELD")
+    error_type = BrowserExtensionBrokerError if from_broker else ExtensionRequestError
 
     async def request_with_scope_revocation(
         op: str, args: dict, timeout: float = 30.0, *, hold: EventHold | None = None
@@ -1252,9 +1273,10 @@ async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs(p
             if probe_error == "not-connected":
                 adapter._reset_connection_state()
                 raise BrowserExtensionNotConnectedError("Extension is not connected")
-            adapter._revoke_tab_scope(34)
+            if removal != "after":
+                adapter._revoke_tab_scope(33 if removal == "every tab" else 34)
             if probe_error:
-                raise ExtensionRequestError(probe_error, "Tab closed")
+                raise error_type(probe_error, "Tab closed")
         if op == "debugger.detach" and args["tabId"] == 34:
             revoked_detach_finished.set()
         return result
@@ -1263,19 +1285,27 @@ async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs(p
     attaching = asyncio.create_task(
         adapter._set_auto_attach(None, 1, {"autoAttach": True}, None)  # type: ignore[arg-type]
     )
+    if removal == "every tab":
+        with pytest.raises(ExtensionRequestError, match="Tab closed"):
+            await asyncio.wait_for(attaching, 1)
+        assert adapter._auto_attach is False
+        return
+    if probe_error and probe_error != "not-connected":
+        await asyncio.wait_for(attaching, 1)
+        if removal == "after":
+            await adapter.handle_extension_event("scope.tabRemoved", {"tabId": 34})
+        await asyncio.wait_for(asyncio.gather(*adapter._background_tasks, return_exceptions=True), 1)
+        assert adapter._attached_tabs == {33, 35}
+        assert "debugger.detach" not in [op for op, _ in relay.calls]
+        assert [tab for tab in (33, 34, 35) if registry.has_tab(tab)] == [33, 35]
+        return
+
     await asyncio.wait_for(relay.detach_started.wait(), 1)
-    if probe_error == "not-connected":
+    if probe_error:
         relay.release_detach.set()
         with pytest.raises(BrowserExtensionNotConnectedError):
             await asyncio.wait_for(attaching, 1)
         assert ("debugger.attach", {"tabId": 35}) not in relay.calls
-        return
-    if probe_error:
-        relay.release_detach.set()
-        await asyncio.wait_for(attaching, 1)
-        assert adapter._attached_tabs == {33, 35}
-        assert [args["tabId"] for op, args in relay.calls if op == "debugger.detach"] == [34]
-        assert [tab for tab in (33, 34, 35) if registry.has_tab(tab)] == [33, 35]
         return
 
     attaching.cancel()
@@ -1376,6 +1406,7 @@ _QUEUED = [
             ["child"],
             [
                 ("sibling", _CHECK),
+                ("sibling", _CHECK),
                 ("sibling", "Log.enable"),
                 ("paused", _CHECK),
                 ("paused", _SCRIPT),
@@ -1388,16 +1419,16 @@ _QUEUED = [
             3,
             ("paused", _CHECK),
             ["child", "paused"],
-            [("sibling", _CHECK), ("sibling", "Log.enable"), ("paused", _CHECK)],
+            [("sibling", _CHECK), ("sibling", _CHECK), ("sibling", "Log.enable"), ("paused", _CHECK)],
         ),
-        (0, 0, 1, ("sibling", _CHECK), ["child", "sibling", "paused"], [("sibling", _CHECK)]),
+        (0, 0, 1, ("sibling", _CHECK), ["child", "sibling", "paused"], [("sibling", _CHECK)] * 2),
         (
             0,
             0,
             3,
             ("sibling", "Log.enable"),
             ["child", "paused"],
-            [("sibling", _CHECK), ("sibling", "Log.enable")],
+            [("sibling", _CHECK), ("sibling", _CHECK), ("sibling", "Log.enable")],
         ),
         (0, 19.9, 3, None, [], _QUEUED),
         (0.1, 0, 3, None, ["child"], [("sibling", "Log.enable"), ("paused", _SCRIPT), ("paused", _RESUME)]),
@@ -1417,6 +1448,7 @@ async def test_session_command_routes_to_relay_and_preserves_session_id(
     now = 0.0
     monkeypatch.setattr(cdp_adapter_module, "monotonic", lambda: now)
     monkeypatch.setattr(cdp_adapter_module, "_SILENT_FRAMES_IN_A_ROW", silent_limit)
+    monkeypatch.setattr(cdp_adapter_module, "_RETRY_PAUSE_SECONDS", 0)
     adapter, relay, registry = adapter_server
     registry.register_tab(42, "https://example.com", "Example")
     session_id = registry.root_session_id(42)
@@ -1494,10 +1526,13 @@ async def test_session_command_routes_to_relay_and_preserves_session_id(
             await ws.send_json({"id": 25, "sessionId": session_id, "method": "Page.captureScreenshot"})
             assert (await ws.receive_json(timeout=2))["result"] == {"forwardedMethod": "Page.captureScreenshot"}
         relay.calls.clear()
+        lost_reply = ExtensionRequestError("INTERNAL", "Broker request timed out")
+        failures = {("sibling", _CHECK): [lost_reply] * (1 if unanswered else 2)}
         if unanswered:
-            relay.fail_send_keys[unanswered] = ExtensionRequestError(
-                "COMMAND_TIMEOUT", f"Chrome debugger command timed out: {unanswered[1]}"
+            failures.setdefault(unanswered, []).append(
+                ExtensionRequestError("COMMAND_TIMEOUT", f"Chrome debugger command timed out: {unanswered[1]}")
             )
+        relay.fail_send_keys.update(failures)
         now = 20.01
         relay.release_send[blocked].set()
         replies = [await asyncio.wait_for(ws.receive_json(), 2) for _ in range(10)]
