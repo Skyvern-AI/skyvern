@@ -688,7 +688,7 @@ describe("docSettingRowsSplit", () => {
 
   test("Send Email always asks for its recipients; an unset subject stays in Details", () => {
     expect(line(node("sendEmail", sendEmailNodeDefaultData))).toEqual([
-      ["Recipients", "Not set", true],
+      ["To", "Not set", true],
     ]);
   });
 });

@@ -2732,7 +2732,7 @@ describe("a step that was just added", () => {
   test.each([
     [
       "send_email",
-      "Recipients",
+      "To",
       { recipients: [], subject: "", body: "", file_attachments: [] },
     ],
     ["workflow_trigger", "Agent", { workflow_permanent_id: "" }],

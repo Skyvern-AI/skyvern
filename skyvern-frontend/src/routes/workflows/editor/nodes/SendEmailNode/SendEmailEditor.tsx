@@ -171,7 +171,7 @@ function SendEmailFields({
               htmlFor={`${blockId}-reply-to-message-id`}
               className="text-xs text-tertiary-foreground"
             >
-              Message to reply to
+              Reply to (message ID)
             </Label>
             <WorkflowBlockInput
               id={`${blockId}-reply-to-message-id`}
@@ -189,9 +189,7 @@ function SendEmailFields({
   const toField = (
     <div className="space-y-2">
       <div className="flex justify-between">
-        <Label className="text-xs text-tertiary-foreground">
-          {isConnectedEmail ? "To" : "Recipients"}
-        </Label>
+        <Label className="text-xs text-tertiary-foreground">To</Label>
         {isFirstWorkflowBlock ? (
           <div className="flex justify-end text-xs text-muted-foreground">
             Tip: Use the {"+"} button to add inputs!
@@ -573,7 +571,7 @@ function SmtpAdvancedSettings({
               </div>
               <div className="space-y-2">
                 <Label className="text-xs text-tertiary-foreground">
-                  SMTP Host
+                  SMTP host
                 </Label>
                 <WorkflowBlockInput
                   name="customSmtpHost"
@@ -587,7 +585,7 @@ function SmtpAdvancedSettings({
               <div className="space-y-2">
                 <div className="flex gap-2">
                   <Label className="text-xs text-tertiary-foreground">
-                    SMTP Port
+                    SMTP port
                   </Label>
                   <HelpTooltip content="Numeric only. Defaults to 587 if left blank." />
                 </div>
@@ -611,7 +609,7 @@ function SmtpAdvancedSettings({
               </div>
               <div className="space-y-2">
                 <Label className="text-xs text-tertiary-foreground">
-                  SMTP Username
+                  SMTP username
                 </Label>
                 <WorkflowBlockInput
                   name="customSmtpUsername"
@@ -625,7 +623,7 @@ function SmtpAdvancedSettings({
               <div className="space-y-2">
                 <div className="flex gap-2">
                   <Label className="text-xs text-tertiary-foreground">
-                    SMTP Password
+                    SMTP password
                   </Label>
                   <HelpTooltip content="Encrypted at rest on Skyvern Cloud and on self-hosted deployments with encryption keys configured; stored as-is otherwise. For Gmail, use an App Password. You can also reference a secret parameter." />
                 </div>

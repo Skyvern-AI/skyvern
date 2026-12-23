@@ -438,6 +438,7 @@ VISION_FALLBACK_PROMPT_NAMES = {
 # the text prompt block that workflows hand parsed file text to, and an email that a prompt reads.
 DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
     {
+        "email-filter-daily-summary",
         "extract-forwarding-identifier",
         "extract-information-from-file-text",
         "extract-text-from-image",

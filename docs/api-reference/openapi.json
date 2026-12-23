@@ -15534,7 +15534,8 @@
               "gmail",
               "outlook"
             ],
-            "title": "Email Client"
+            "title": "Inbox",
+            "description": "The mailbox to read: Gmail or Outlook."
           },
           "credential_source": {
             "type": "string",
@@ -15542,7 +15543,8 @@
               "native",
               "nango"
             ],
-            "title": "Credential Source",
+            "title": "Account type",
+            "description": "'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
             "default": "native"
           },
           "connection_id": {
@@ -15554,7 +15556,8 @@
                 "type": "null"
               }
             ],
-            "title": "Connection Id"
+            "title": "Retired account ID",
+            "description": "Used only by saved steps with a retired account."
           },
           "credential_id": {
             "anyOf": [
@@ -15565,7 +15568,8 @@
                 "type": "null"
               }
             ],
-            "title": "Credential Id",
+            "title": "Account",
+            "description": "ID of the connected Gmail or Outlook account.",
             "x-skyvern-connected-account": true,
             "x-skyvern-connected-account-acts": {
               "credential_source": "native",
@@ -15590,13 +15594,13 @@
                 "type": "null"
               }
             ],
-            "title": "Message Id",
+            "title": "Message ID",
             "description": "Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run."
           },
           "trigger_email": {
             "type": "boolean",
-            "title": "Trigger Email",
-            "description": "Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty.",
+            "title": "Use the email that started this agent",
+            "description": "Change only the email that started this run. Use it when the workflow's Gmail trigger uses the same account, and leave the sender, the subject and the number of days empty.",
             "default": false
           },
           "folder": {
@@ -15608,7 +15612,8 @@
                 "type": "null"
               }
             ],
-            "title": "Folder"
+            "title": "Label or folder",
+            "description": "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox."
           },
           "prompt": {
             "anyOf": [
@@ -15619,7 +15624,8 @@
                 "type": "null"
               }
             ],
-            "title": "Prompt"
+            "title": "Keep only emails that match (AI check)",
+            "description": "An AI model reads each email the filters find and keeps it if it fits. It adds time and cost and can be wrong; an email it cannot check is left out. Empty keeps all."
           },
           "sender": {
             "anyOf": [
@@ -15630,7 +15636,8 @@
                 "type": "null"
               }
             ],
-            "title": "Sender"
+            "title": "From",
+            "description": "Read only emails from this address. Outlook needs the full address; Gmail also finds part of it."
           },
           "subject": {
             "anyOf": [
@@ -15641,7 +15648,8 @@
                 "type": "null"
               }
             ],
-            "title": "Subject"
+            "title": "Subject contains",
+            "description": "Read only emails with this text in the subject."
           },
           "newer_than_days": {
             "anyOf": [
@@ -15652,22 +15660,25 @@
                 "type": "null"
               }
             ],
-            "title": "Newer Than Days"
+            "title": "Received in the last (days)",
+            "description": "Read only emails received in this many days. Gmail counts whole days."
           },
           "max_results": {
             "type": "integer",
-            "title": "Max Results",
+            "title": "Most emails to read",
+            "description": "1 to 100, newest first.",
             "default": 25
           },
           "include_body": {
             "type": "boolean",
-            "title": "Include Body",
+            "title": "Include the email text",
+            "description": "Return the text of each email. Without it, the AI check sees only the sender, subject and preview.",
             "default": true
           },
           "download_attachments": {
             "type": "boolean",
-            "title": "Download Attachments",
-            "description": "Download non-inline attachments from matched emails for downstream blocks.",
+            "title": "Save attachments as files",
+            "description": "Saved files can be uploaded or sent by a later step. Pictures inside the email text are skipped.",
             "default": false
           },
           "organize_action": {
@@ -15679,6 +15690,7 @@
                 "type": "null"
               }
             ],
+            "title": "Action",
             "description": "Add a Gmail label or Outlook category, archive, move or mark each matched email read. The account must allow Skyvern to organize email."
           },
           "organize_label": {
@@ -15691,12 +15703,12 @@
                 "type": "null"
               }
             ],
-            "title": "Organize Label",
-            "description": "For Gmail, enter an existing label. For Outlook, enter a category for label or a folder for move. Use literal text."
+            "title": "Label",
+            "description": "An existing Gmail label. For Outlook, a category to add or an existing folder to move to. It cannot come from an earlier step."
           },
           "unread_only": {
             "type": "boolean",
-            "title": "Unread Only",
+            "title": "Unread only",
             "description": "Read only unread emails. With Mark email read, the next run skips emails this run handled.",
             "default": false
           },
@@ -15709,12 +15721,12 @@
                 "type": "null"
               }
             ],
-            "title": "Skip Label",
-            "description": "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so add a time bound for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled."
+            "title": "Skip emails with this label or category",
+            "description": "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 250 at most, so add a time bound for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled."
           },
           "received_since_run_start": {
             "type": "boolean",
-            "title": "Received Since Run Start",
+            "title": "Only emails received after this run started",
             "description": "Read only emails received after this run started.",
             "default": false
           },
@@ -15727,8 +15739,8 @@
                 "type": "null"
               }
             ],
-            "title": "Received After",
-            "description": "Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. A time with no offset is UTC. With received_since_run_start too, the later time wins."
+            "title": "Received after",
+            "description": "Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. A time with no offset is UTC. If the step also reads only emails received after the run started, the later time wins."
           },
           "max_wait_seconds": {
             "anyOf": [
@@ -15740,12 +15752,12 @@
                 "type": "null"
               }
             ],
-            "title": "Max Wait Seconds",
-            "description": "Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it with received_since_run_start or received_after to skip older mail."
+            "title": "Wait up to (seconds)",
+            "description": "Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so also read only emails received after the run started, or after a set time, to skip older mail."
           },
           "skip_known_senders": {
             "type": "boolean",
-            "title": "Skip Known Senders",
+            "title": "Leave people you know alone",
             "description": "Never change an email from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail account connected on the Integrations page.",
             "default": false
           },
@@ -15756,7 +15768,7 @@
             },
             "type": "array",
             "maxItems": 1000,
-            "title": "Skip Senders",
+            "title": "Senders to leave alone",
             "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page."
           },
           "checked_label": {
@@ -15769,7 +15781,7 @@
                 "type": "null"
               }
             ],
-            "title": "Checked Label",
+            "title": "Label for checked emails",
             "description": "Existing Gmail label that marks every email this step has judged, so that each email is judged once. The step reads emails without this label, max_results at a time, up to 500 per run. It returns counts and one entry in emails for each email it labels. Each entry has id, matched, reason and rule. The reason is a few words or null if a rule decided or the model gave no reason. The rule is a code or null if the model decided. Entries never include the sender, subject or text. Needs received_after or newer_than_days, so that it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the Integrations page."
           },
           "parameter_keys": {
@@ -15784,7 +15796,8 @@
                 "type": "null"
               }
             ],
-            "title": "Parameter Keys"
+            "title": "Parameter bindings",
+            "description": "Keys of the parameters and earlier outputs this step uses."
           }
         },
         "type": "object",
@@ -25958,7 +25971,8 @@
                 "type": "null"
               }
             ],
-            "title": "Smtp Host Secret Parameter Key"
+            "title": "Skyvern SMTP host secret",
+            "description": "Name of the stored secret with the SMTP host. Leave empty to use Skyvern's own."
           },
           "smtp_port_secret_parameter_key": {
             "anyOf": [
@@ -25969,7 +25983,8 @@
                 "type": "null"
               }
             ],
-            "title": "Smtp Port Secret Parameter Key"
+            "title": "Skyvern SMTP port secret",
+            "description": "Name of the stored secret with the SMTP port. Leave empty to use Skyvern's own."
           },
           "smtp_username_secret_parameter_key": {
             "anyOf": [
@@ -25980,7 +25995,8 @@
                 "type": "null"
               }
             ],
-            "title": "Smtp Username Secret Parameter Key"
+            "title": "Skyvern SMTP username secret",
+            "description": "Name of the stored secret with the SMTP username. Leave empty to use Skyvern's own."
           },
           "smtp_password_secret_parameter_key": {
             "anyOf": [
@@ -25991,7 +26007,8 @@
                 "type": "null"
               }
             ],
-            "title": "Smtp Password Secret Parameter Key"
+            "title": "Skyvern SMTP password secret",
+            "description": "Name of the stored secret with the SMTP password. Leave empty to use Skyvern's own."
           },
           "custom_smtp_host": {
             "anyOf": [
@@ -26002,7 +26019,8 @@
                 "type": "null"
               }
             ],
-            "title": "Custom Smtp Host"
+            "title": "SMTP host",
+            "description": "Your own SMTP server, such as smtp.example.com. Leave empty to send with Skyvern's sender."
           },
           "custom_smtp_port": {
             "anyOf": [
@@ -26015,7 +26033,8 @@
                 "type": "null"
               }
             ],
-            "title": "Custom Smtp Port"
+            "title": "SMTP port",
+            "description": "Port of your SMTP server. Empty means 587; port 465 uses implicit TLS and the others STARTTLS."
           },
           "custom_smtp_username": {
             "anyOf": [
@@ -26026,7 +26045,8 @@
                 "type": "null"
               }
             ],
-            "title": "Custom Smtp Username"
+            "title": "SMTP username",
+            "description": "Sign-in name for your SMTP server."
           },
           "custom_smtp_password": {
             "anyOf": [
@@ -26037,7 +26057,8 @@
                 "type": "null"
               }
             ],
-            "title": "Custom Smtp Password"
+            "title": "SMTP password",
+            "description": "Password for your SMTP server, or a secret parameter."
           },
           "sender": {
             "type": "string",
@@ -26050,18 +26071,23 @@
               "type": "string"
             },
             "type": "array",
-            "title": "Recipients"
+            "title": "To",
+            "description": "Email addresses the email is sent to."
           },
           "subject": {
             "type": "string",
-            "title": "Subject"
+            "title": "Subject",
+            "description": "Subject line of the email. A reply keeps the original subject."
           },
           "body": {
             "type": "string",
-            "title": "Body"
+            "title": "Body",
+            "description": "Text of the email, or its HTML when the format is HTML."
           },
           "body_format": {
             "$ref": "#/components/schemas/EmailBodyFormat",
+            "title": "Format",
+            "description": "Text sends the body exactly as written; HTML sends a formatted email.",
             "default": "text"
           },
           "file_attachments": {
@@ -26088,6 +26114,7 @@
                 "type": "null"
               }
             ],
+            "title": "Send from",
             "description": "How the email is sent. Omit for SMTP. Connected email transports use credential_id and do not use sender or SMTP settings."
           },
           "credential_id": {
@@ -26099,7 +26126,7 @@
                 "type": "null"
               }
             ],
-            "title": "Credential Id",
+            "title": "Account",
             "description": "ID of a connected account with send permission.",
             "x-skyvern-connected-account": true,
             "x-skyvern-connected-account-acts": true,
@@ -26117,7 +26144,7 @@
               "native",
               "nango"
             ],
-            "title": "Credential Source",
+            "title": "Account type",
             "description": "'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
             "default": "native"
           },
@@ -26130,7 +26157,8 @@
                 "type": "null"
               }
             ],
-            "title": "Connection Id"
+            "title": "Retired account ID",
+            "description": "Used only by saved steps with a retired account."
           },
           "reply_to_message_id": {
             "anyOf": [
@@ -26141,8 +26169,8 @@
                 "type": "null"
               }
             ],
-            "title": "Reply To Message Id",
-            "description": "Gmail message ID to reply to in its original thread; requires send and read permissions."
+            "title": "Reply to (message ID)",
+            "description": "Gmail message ID to reply to in its original thread. The account needs send and read permission."
           },
           "cc": {
             "items": {
@@ -26150,7 +26178,7 @@
             },
             "type": "array",
             "title": "Cc",
-            "description": "Cc recipients. Only with transport 'gmail'."
+            "description": "Addresses that get a copy. Gmail and Outlook only."
           },
           "bcc": {
             "items": {
@@ -26158,7 +26186,7 @@
             },
             "type": "array",
             "title": "Bcc",
-            "description": "Bcc recipients. Only with transport 'gmail'."
+            "description": "Addresses that get a copy the other recipients cannot see. Gmail and Outlook only."
           }
         },
         "type": "object",

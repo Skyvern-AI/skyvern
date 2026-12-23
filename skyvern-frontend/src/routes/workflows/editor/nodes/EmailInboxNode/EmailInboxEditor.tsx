@@ -21,6 +21,8 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { GmailAccountSelector } from "@/routes/workflows/components/AccountSelectors";
+import { GmailLabelCombobox } from "@/routes/workflows/components/GmailLabelCombobox";
+import { refusedAsMoveSource } from "@/routes/workflows/components/gmailLabelRules";
 import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
@@ -81,16 +83,14 @@ function parsePositiveInteger(value: string, fallback: number): number {
 function FieldLabel({
   field,
   label,
-  fallback,
 }: {
   field: keyof (typeof helpTooltips)["email_inbox"];
   label: string;
-  fallback: string;
 }) {
   return (
     <div className="flex gap-2">
       <Label className="text-xs text-tertiary-foreground">{label}</Label>
-      <HelpTooltip content={helpTooltips["email_inbox"]?.[field] ?? fallback} />
+      <HelpTooltip content={helpTooltips["email_inbox"][field]} />
     </div>
   );
 }
@@ -122,6 +122,7 @@ function EmailInboxDataFields({
 }) {
   const isNango = data.credentialSource === "nango";
   const triggerEmail = usesTriggerEmail(data);
+  const folderLabel = data.emailClient === "outlook" ? "Folder" : "Label";
   return (
     <div className="space-y-3">
       {showTriggerEmail && data.emailClient === "gmail" && !isNango ? (
@@ -193,34 +194,45 @@ function EmailInboxDataFields({
       ) : null}
       {triggerEmail && data.organizeAction !== "move" ? null : (
         <div className="space-y-2">
-          <FieldLabel
-            field="folder"
-            label="Folder"
-            fallback="Gmail label e.g. INBOX / Outlook folder e.g. inbox."
-          />
-          <WorkflowBlockInputTextarea
-            name="folder"
-            nodeId={blockId}
-            onChange={(next) => update({ folder: next })}
-            value={data.folder}
-            placeholder="INBOX"
-            className="nopan text-xs"
-          />
+          <FieldLabel field="folder" label={folderLabel} />
+          {isNango || data.emailClient === "outlook" ? (
+            <WorkflowBlockInputTextarea
+              name="folder"
+              nodeId={blockId}
+              onChange={(next) => update({ folder: next })}
+              value={data.folder}
+              placeholder="Inbox"
+              className="nopan text-xs"
+            />
+          ) : (
+            <GmailLabelCombobox
+              name="folder"
+              ariaLabel={folderLabel}
+              nodeId={blockId}
+              credentialId={data.credentialId}
+              value={data.folder}
+              placeholder="Inbox"
+              allowTemplate={!data.organizeAction}
+              isHidden={
+                data.organizeAction === "move" ? refusedAsMoveSource : undefined
+              }
+              onChange={(next) => update({ folder: next })}
+            />
+          )}
         </div>
       )}
 
       <div className="space-y-2">
         <FieldLabel
           field="prompt"
-          label="Match prompt"
-          fallback="Describe which emails to keep. Leave blank to keep all."
+          label="Keep only emails that match (AI check)"
         />
         <WorkflowBlockInputTextarea
           name="prompt"
           nodeId={blockId}
           onChange={(next) => update({ prompt: next })}
           value={data.prompt}
-          placeholder="Describe which emails to keep. Leave blank to keep all."
+          placeholder="Emails with an invoice that is due this month"
           className="nopan text-xs"
         />
       </div>
@@ -243,11 +255,7 @@ function EmailInboxFilterFields({
       {searches ? (
         <>
           <div className="space-y-2">
-            <FieldLabel
-              field="sender"
-              label="Sender"
-              fallback="Only include emails from this sender."
-            />
+            <FieldLabel field="sender" label="From" />
             <WorkflowBlockInputTextarea
               name="sender"
               nodeId={blockId}
@@ -259,17 +267,13 @@ function EmailInboxFilterFields({
           </div>
 
           <div className="space-y-2">
-            <FieldLabel
-              field="subject"
-              label="Subject"
-              fallback="Only include emails matching this subject."
-            />
+            <FieldLabel field="subject" label="Subject contains" />
             <WorkflowBlockInputTextarea
               name="subject"
               nodeId={blockId}
               onChange={(next) => update({ subject: next })}
               value={data.subject}
-              placeholder="Subject contains..."
+              placeholder="Invoice"
               className="nopan text-xs"
             />
           </div>
@@ -277,8 +281,7 @@ function EmailInboxFilterFields({
           <div className="space-y-2">
             <FieldLabel
               field="newerThanDays"
-              label="Newer Than Days"
-              fallback="Only include emails newer than this many days."
+              label="Received in the last (days)"
             />
             <Input
               type="number"
@@ -301,11 +304,7 @@ function EmailInboxFilterFields({
       {filtersApply ? (
         <>
           <div className="flex items-center justify-between">
-            <FieldLabel
-              field="unreadOnly"
-              label="Unread only"
-              fallback="Read only unread emails."
-            />
+            <FieldLabel field="unreadOnly" label="Unread only" />
             <Switch
               aria-label="Unread only"
               checked={data.unreadOnly}
@@ -317,23 +316,34 @@ function EmailInboxFilterFields({
             <FieldLabel
               field="skipLabel"
               label={`Skip emails with this ${category}`}
-              fallback={`Skip emails that carry this ${category}.`}
             />
-            <WorkflowBlockInputTextarea
-              name="skipLabel"
-              nodeId={blockId}
-              onChange={(next) => update({ skipLabel: next })}
-              value={data.skipLabel}
-              placeholder={data.emailClient === "outlook" ? "Done" : "done"}
-              className="nopan text-xs"
-            />
+            {data.emailClient === "gmail" ? (
+              <GmailLabelCombobox
+                name="skipLabel"
+                ariaLabel="Skip emails with this label"
+                nodeId={blockId}
+                credentialId={data.credentialId}
+                value={data.skipLabel}
+                placeholder="done"
+                allowTemplate={!data.organizeAction}
+                onChange={(next) => update({ skipLabel: next })}
+              />
+            ) : (
+              <WorkflowBlockInputTextarea
+                name="skipLabel"
+                nodeId={blockId}
+                onChange={(next) => update({ skipLabel: next })}
+                value={data.skipLabel}
+                placeholder="Done"
+                className="nopan text-xs"
+              />
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-2">
             <FieldLabel
               field="receivedSinceRunStart"
               label="Only emails received after this run started"
-              fallback="Read only emails that arrived after this run started."
             />
             <Switch
               aria-label="Only emails received after this run started"
@@ -345,11 +355,7 @@ function EmailInboxFilterFields({
           </div>
 
           <div className="space-y-2">
-            <FieldLabel
-              field="receivedAfter"
-              label="Received after"
-              fallback="Read only emails received at or after this time."
-            />
+            <FieldLabel field="receivedAfter" label="Received after" />
             <WorkflowBlockInputTextarea
               name="receivedAfter"
               nodeId={blockId}
@@ -374,11 +380,7 @@ function EmailInboxFilterFields({
           </div>
 
           <div className="space-y-2">
-            <FieldLabel
-              field="maxWaitSeconds"
-              label="Wait up to (seconds)"
-              fallback="Wait for a matching email, checking every 15 seconds."
-            />
+            <FieldLabel field="maxWaitSeconds" label="Wait up to (seconds)" />
             <Input
               type="number"
               min={1}
@@ -414,7 +416,6 @@ function EmailInboxFilterFields({
           <FieldLabel
             field="skipKnownSenders"
             label="Leave people you know alone"
-            fallback="Never change an email from someone you have written to."
           />
           <Switch
             aria-label="Leave people you know alone"
@@ -425,11 +426,7 @@ function EmailInboxFilterFields({
       ) : null}
 
       <div className="space-y-2">
-        <FieldLabel
-          field="maxResults"
-          label="Max Results"
-          fallback="Maximum number of emails to return."
-        />
+        <FieldLabel field="maxResults" label="Most emails to read" />
         <Input
           type="number"
           min={1}
@@ -449,11 +446,7 @@ function EmailInboxFilterFields({
       {showReadOptions ? (
         <>
           <div className="flex items-center justify-between">
-            <FieldLabel
-              field="includeBody"
-              label="Include Body"
-              fallback="Include email body text in matching results."
-            />
+            <FieldLabel field="includeBody" label="Include the email text" />
             <Switch
               checked={data.includeBody}
               onCheckedChange={(checked) => update({ includeBody: checked })}
@@ -463,11 +456,10 @@ function EmailInboxFilterFields({
           <div className="flex items-center justify-between">
             <FieldLabel
               field="downloadAttachments"
-              label="Download Attachments"
-              fallback="Download non-inline attachments from matched emails for downstream blocks."
+              label="Save attachments as files"
             />
             <Switch
-              aria-label="Download Attachments"
+              aria-label="Save attachments as files"
               checked={data.downloadAttachments}
               onCheckedChange={(checked) =>
                 update({ downloadAttachments: checked })
@@ -547,11 +539,7 @@ function EmailInboxEditorBody({
         </div>
 
         <div className="space-y-2">
-          <FieldLabel
-            field="emailClient"
-            label="Inbox"
-            fallback="The email provider to read from."
-          />
+          <FieldLabel field="emailClient" label="Inbox" />
           <Select
             value={data.emailClient}
             onValueChange={(value) => updateEmailClient(value as EmailClient)}
@@ -572,7 +560,6 @@ function EmailInboxEditorBody({
             label={
               data.emailClient === "gmail" ? "Gmail account" : "Outlook account"
             }
-            fallback="The connected account used to read email."
           />
           {data.emailClient === "gmail" ? (
             <GmailAccountSelector

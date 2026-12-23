@@ -1476,34 +1476,70 @@ class SendEmailBlockYAML(BlockYAML):
     # On the platform path an omitted key is provisioned and a key that is set must name a
     # declared AWS secret. With custom_smtp_host these are never read, so any key resolves to
     # an inert placeholder.
-    smtp_host_secret_parameter_key: str | None = None
-    smtp_port_secret_parameter_key: str | None = None
-    smtp_username_secret_parameter_key: str | None = None
-    smtp_password_secret_parameter_key: str | None = None
-    custom_smtp_host: str | None = None
-    custom_smtp_port: int | None = Field(default=None, ge=1, le=65535)
-    custom_smtp_username: str | None = None
-    custom_smtp_password: str | None = None
+    smtp_host_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP host secret",
+        description="Name of the stored secret with the SMTP host. Leave empty to use Skyvern's own.",
+    )
+    smtp_port_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP port secret",
+        description="Name of the stored secret with the SMTP port. Leave empty to use Skyvern's own.",
+    )
+    smtp_username_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP username secret",
+        description="Name of the stored secret with the SMTP username. Leave empty to use Skyvern's own.",
+    )
+    smtp_password_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP password secret",
+        description="Name of the stored secret with the SMTP password. Leave empty to use Skyvern's own.",
+    )
+    custom_smtp_host: str | None = Field(
+        default=None,
+        title="SMTP host",
+        description="Your own SMTP server, such as smtp.example.com. Leave empty to send with Skyvern's sender.",
+    )
+    custom_smtp_port: int | None = Field(
+        default=None,
+        ge=1,
+        le=65535,
+        title="SMTP port",
+        description="Port of your SMTP server. Empty means 587; port 465 uses implicit TLS and the others STARTTLS.",
+    )
+    custom_smtp_username: str | None = Field(
+        default=None, title="SMTP username", description="Sign-in name for your SMTP server."
+    )
+    custom_smtp_password: str | None = Field(
+        default=None, title="SMTP password", description="Password for your SMTP server, or a secret parameter."
+    )
     sender: str = Field(
         default="",
         description="From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host "
         "from its own fixed address and ignores this field. Not used by connected email transports.",
     )
-    recipients: list[str]
-    subject: str
-    body: str
-    body_format: EmailBodyFormat = EmailBodyFormat.TEXT
+    recipients: list[str] = Field(title="To", description="Email addresses the email is sent to.")
+    subject: str = Field(title="Subject", description="Subject line of the email. A reply keeps the original subject.")
+    body: str = Field(title="Body", description="Text of the email, or its HTML when the format is HTML.")
+    body_format: EmailBodyFormat = Field(
+        default=EmailBodyFormat.TEXT,
+        title="Format",
+        description="Text sends the body exactly as written; HTML sends a formatted email.",
+    )
     file_attachments: list[str] | None = Field(
         default=None,
         description="Files to attach: a file or folder from this run, an uploaded file id, a file URL, or SKYVERN_DOWNLOAD_DIRECTORY for every file this run downloaded.",
     )
     transport: EmailTransport | None = Field(
         default=None,
+        title="Send from",
         description="How the email is sent. Omit for SMTP. Connected email transports use credential_id "
         "and do not use sender or SMTP settings.",
     )
     credential_id: str | None = Field(
         default=None,
+        title="Account",
         description="ID of a connected account with send permission.",
         json_schema_extra=_connected_account_field(
             acts=True, transport=(EmailTransport.GMAIL.value, EmailTransport.OUTLOOK.value), credential_source="native"
@@ -1511,15 +1547,25 @@ class SendEmailBlockYAML(BlockYAML):
     )
     credential_source: Literal["native", "nango"] = Field(
         default="native",
+        title="Account type",
         description="'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
     )
-    connection_id: str | None = None
+    connection_id: str | None = Field(
+        default=None, title="Retired account ID", description="Used only by saved steps with a retired account."
+    )
     reply_to_message_id: str | None = Field(
         default=None,
-        description="Gmail message ID to reply to in its original thread; requires send and read permissions.",
+        title="Reply to (message ID)",
+        description="Gmail message ID to reply to in its original thread. The account needs send and read permission.",
     )
-    cc: list[str] = Field(default_factory=list, description="Cc recipients. Only with transport 'gmail'.")
-    bcc: list[str] = Field(default_factory=list, description="Bcc recipients. Only with transport 'gmail'.")
+    cc: list[str] = Field(
+        default_factory=list, title="Cc", description="Addresses that get a copy. Gmail and Outlook only."
+    )
+    bcc: list[str] = Field(
+        default_factory=list,
+        title="Bcc",
+        description="Addresses that get a copy the other recipients cannot see. Gmail and Outlook only.",
+    )
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> "SendEmailBlockYAML":
@@ -2192,11 +2238,21 @@ class GoogleSheetsReadBlockYAML(BlockYAML):
 
 class EmailInboxBlockYAML(BlockYAML):
     block_type: Literal[BlockType.EMAIL_INBOX] = BlockType.EMAIL_INBOX  # type: ignore
-    email_client: Literal["gmail", "outlook"]
-    credential_source: Literal["native", "nango"] = "native"
-    connection_id: str | None = None
+    email_client: Literal["gmail", "outlook"] = Field(
+        title="Inbox", description="The mailbox to read: Gmail or Outlook."
+    )
+    credential_source: Literal["native", "nango"] = Field(
+        default="native",
+        title="Account type",
+        description="'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
+    )
+    connection_id: str | None = Field(
+        default=None, title="Retired account ID", description="Used only by saved steps with a retired account."
+    )
     credential_id: str | None = Field(
         default=None,
+        title="Account",
+        description="ID of the connected Gmail or Outlook account.",
         json_schema_extra=_connected_account_field(
             credential_source="native",
             acts={
@@ -2208,62 +2264,100 @@ class EmailInboxBlockYAML(BlockYAML):
     )
     message_id: str | None = Field(
         default=None,
+        title="Message ID",
         description="Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run.",
     )
     trigger_email: bool = Field(
         default=False,
-        description="Change only the email that started this run. Use on organize steps when the workflow's Gmail "
-        "trigger uses the same account, and leave sender, subject and newer_than_days empty.",
+        title="Use the email that started this agent",
+        description="Change only the email that started this run. Use it when the workflow's Gmail trigger uses the "
+        "same account, and leave the sender, the subject and the number of days empty.",
     )
-    folder: str | None = None
-    prompt: str | None = None
-    sender: str | None = None
-    subject: str | None = None
-    newer_than_days: int | None = None
-    max_results: int = 25
-    include_body: bool = True
+    folder: str | None = Field(
+        default=None,
+        title="Label or folder",
+        description="Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. "
+        "Empty means the inbox.",
+    )
+    prompt: str | None = Field(
+        default=None,
+        title="Keep only emails that match (AI check)",
+        description="An AI model reads each email the filters find and keeps it if it fits. It adds time and cost and "
+        "can be wrong; an email it cannot check is left out. Empty keeps all.",
+    )
+    sender: str | None = Field(
+        default=None,
+        title="From",
+        description="Read only emails from this address. Outlook needs the full address; Gmail also finds part of it.",
+    )
+    subject: str | None = Field(
+        default=None, title="Subject contains", description="Read only emails with this text in the subject."
+    )
+    newer_than_days: int | None = Field(
+        default=None,
+        title="Received in the last (days)",
+        description="Read only emails received in this many days. Gmail counts whole days.",
+    )
+    max_results: int = Field(default=25, title="Most emails to read", description="1 to 100, newest first.")
+    include_body: bool = Field(
+        default=True,
+        title="Include the email text",
+        description="Return the text of each email. Without it, the AI check sees only the sender, subject and preview.",
+    )
     download_attachments: bool = Field(
-        default=False, description="Download non-inline attachments from matched emails for downstream blocks."
+        default=False,
+        title="Save attachments as files",
+        description="Saved files can be uploaded or sent by a later step. Pictures inside the email text are skipped.",
     )
     organize_action: EmailOrganizeAction | None = Field(
         default=None,
+        title="Action",
         description="Add a Gmail label or Outlook category, archive, move or mark each matched email read. "
         "The account must allow Skyvern to organize email.",
     )
     organize_label: str | None = Field(
         default=None,
         max_length=256,
-        description="For Gmail, enter an existing label. For Outlook, enter a category for label or a folder for move. "
-        "Use literal text.",
+        title="Label",
+        description="An existing Gmail label. For Outlook, a category to add or an existing folder to move to. "
+        "It cannot come from an earlier step.",
     )
     unread_only: bool = Field(
         default=False,
+        title="Unread only",
         description="Read only unread emails. With Mark email read, the next run skips emails this run handled.",
     )
     skip_label: str | None = Field(
         default=None,
+        title="Skip emails with this label or category",
         description="Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a "
-        "skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so "
+        "skip label, Gmail checks the newest 100 emails and Outlook the newest 250 at most, so "
         "add a time bound for a folder with a backlog. If this step adds the label or category, the next run "
         "skips emails this run handled.",
     )
     received_since_run_start: bool = Field(
-        default=False, description="Read only emails received after this run started."
+        default=False,
+        title="Only emails received after this run started",
+        description="Read only emails received after this run started.",
     )
     received_after: str | None = Field(
         default=None,
+        title="Received after",
         description="Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. "
-        "A time with no offset is UTC. With received_since_run_start too, the later time wins.",
+        "A time with no offset is UTC. If the step also reads only emails received after the run started, "
+        "the later time wins.",
     )
     max_wait_seconds: int | None = Field(
         default=None,
         ge=1,
+        title="Wait up to (seconds)",
         description="Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if "
-        "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it "
-        "with received_since_run_start or received_after to skip older mail.",
+        "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so also "
+        "read only emails received after the run started, or after a set time, to skip older mail.",
     )
     skip_known_senders: bool = Field(
         default=False,
+        title="Leave people you know alone",
         description="Never change an email from the account's own company domain, from someone this Gmail account has "
         "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
         "Gmail account connected on the Integrations page.",
@@ -2271,12 +2365,14 @@ class EmailInboxBlockYAML(BlockYAML):
     skip_senders: list[Annotated[str, Field(max_length=320)]] = Field(
         default_factory=list,
         max_length=1000,
+        title="Senders to leave alone",
         description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
         "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
     )
     checked_label: str | None = Field(
         default=None,
         max_length=256,
+        title="Label for checked emails",
         description="Existing Gmail label that marks every email this step has judged, so that each email is judged "
         "once. The step reads emails without this label, max_results at a time, up to 500 per run. It returns counts "
         "and one entry in emails for each email it labels. Each entry has id, matched, reason and rule. The reason is "
@@ -2285,7 +2381,11 @@ class EmailInboxBlockYAML(BlockYAML):
         "it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the "
         "Integrations page.",
     )
-    parameter_keys: list[str] | None = None
+    parameter_keys: list[str] | None = Field(
+        default=None,
+        title="Parameter bindings",
+        description="Keys of the parameters and earlier outputs this step uses.",
+    )
 
     @field_validator("skip_senders")
     @classmethod

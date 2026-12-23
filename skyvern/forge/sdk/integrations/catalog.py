@@ -253,17 +253,6 @@ def _read_inbox_action(email_client: str, needs: list[str]) -> IntegrationAction
     )
 
 
-def _outlook_send_inputs() -> dict[str, Any]:
-    inputs = block_inputs(
-        SendEmailBlockYAML,
-        ("recipients", "subject", "body", "body_format", "file_attachments", "cc", "bcc"),
-        transport="outlook",
-    )
-    for field in ("cc", "bcc"):
-        inputs["properties"][field]["description"] = f"{field.capitalize()} recipients."
-    return inputs
-
-
 _ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results", *INBOX_FILTER_FIELDS)
 
 
@@ -322,14 +311,14 @@ def _organize_action(
     )
     if action in ORGANIZE_ACTIONS_WITH_LABEL:
         label = inputs["properties"]["organize_label"]
-        title = label["title"]
-        help_text = "Existing Gmail label name for organize_action label or move. Must be literal text."
+        title = "Label to add" if action == EmailOrganizeAction.LABEL else "Move to label"
+        help_text = "Pick an existing label; it cannot come from an earlier step."
         if outlook:
             title = "Category" if action == EmailOrganizeAction.LABEL else "Destination folder"
             help_text = (
                 "Enter the category name. Existing categories stay on the email."
                 if action == EmailOrganizeAction.LABEL
-                else "Enter an existing Outlook folder name, such as Receipts or Archive."
+                else "The name of an existing folder, such as Receipts or Archive. It cannot come from an earlier step."
             )
         inputs["properties"]["organize_label"] = {
             **label["anyOf"][0],
@@ -747,15 +736,48 @@ _EMAIL_OUTPUTS: dict[str, Any] = {
             "title": "Emails",
             "items": {
                 "type": "object",
+                "title": "Email",
                 "properties": {
                     "id": {"type": "string", "title": "Message ID"},
-                    "subject": {"type": "string", "title": "Subject"},
+                    "thread_id": {"type": ["string", "null"], "title": "Thread ID"},
+                    "date": {"type": ["string", "null"], "title": "Date"},
                     "from_email": {"type": "string", "title": "From"},
+                    "from_name": {"type": ["string", "null"], "title": "From name"},
+                    "to": {"type": "array", "title": "To", "items": {"type": "string"}},
+                    "cc": {"type": "array", "title": "Cc", "items": {"type": "string"}},
+                    "subject": {"type": "string", "title": "Subject"},
+                    "snippet": {"type": "string", "title": "Preview"},
                     "body_text": {"type": "string", "title": "Body"},
+                    "body_html": {"type": ["string", "null"], "title": "Body HTML"},
+                    "has_attachments": {"type": ["boolean", "null"], "title": "Has attachments"},
+                    "is_read": {"type": "boolean", "title": "Is read"},
+                    "web_link": {"type": ["string", "null"], "title": "Web link"},
+                    "attachments": {
+                        "type": "array",
+                        "title": "Attachments",
+                        "items": {
+                            "type": "object",
+                            "title": "Attachment",
+                            "properties": {
+                                "name": {"type": "string", "title": "Name"},
+                                "mime_type": {"type": ["string", "null"], "title": "MIME type"},
+                                "size": {"type": ["integer", "null"], "title": "Size"},
+                                "file_name": {"type": "string", "title": "Saved file name"},
+                                "file_path": {"type": "string", "title": "Saved file path"},
+                                "url": {"type": "string", "title": "Saved file link"},
+                                "download_error": {"type": "string", "title": "Download error"},
+                            },
+                        },
+                    },
                 },
             },
         },
         "matched_count": {"type": "integer", "title": "Matched count"},
+        "candidate_count": {"type": "integer", "title": "Candidate count"},
+        "folder": {"type": ["string", "null"], "title": "Folder"},
+        "downloaded_files": {"type": "array", "title": "Downloaded files", "items": {"type": "object"}},
+        "downloaded_file_urls": {"type": "array", "title": "Downloaded file links", "items": {"type": "string"}},
+        "skipped_messages": {"type": "array", "title": "Skipped messages", "items": {"type": "object"}},
     },
 }
 _SEND_OUTPUTS: dict[str, Any] = {
@@ -956,7 +978,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
         id="outlook",
         name="Outlook",
         category="Communication",
-        description="Find verification codes, read email and organize messages in Outlook.",
+        description="Read emails, including verification codes, send emails and organize messages in Outlook.",
         keywords=["email", "mail", "inbox", "2fa", "otp", "verification", "magic link", "microsoft office 365 o365"],
         status="live",
         kind="oauth",
@@ -971,7 +993,11 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 id="send_email",
                 name="Send email",
                 description="Send an email from the connected Outlook account.",
-                inputs=_outlook_send_inputs(),
+                inputs=block_inputs(
+                    SendEmailBlockYAML,
+                    ("recipients", "subject", "body", "body_format", "file_attachments", "cc", "bcc"),
+                    transport="outlook",
+                ),
                 needs=["Mail.Send"],
                 acts=True,
                 runs_via=_block(BlockType.SEND_EMAIL),

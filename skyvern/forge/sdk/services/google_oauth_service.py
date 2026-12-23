@@ -263,6 +263,14 @@ class GoogleCredentialChangedError(ValueError):
     pass
 
 
+class GoogleCredentialNotAccessibleError(ValueError):
+    """Raised when no credential with this id exists that the caller may use."""
+
+
+class GoogleCredentialNotActiveError(ValueError):
+    """Raised when the caller may use the credential but it has to be reconnected first."""
+
+
 class OrganizationClientConfigUnavailableError(RuntimeError):
     """Raised when a stored org OAuth client config exists (or cannot be ruled out) but cannot be loaded."""
 
