@@ -125,6 +125,7 @@ from skyvern.forge.sdk.ember.demonstration_recorder import (
     demonstration_time_limit_reached,
     finish_shielded,
     load_demonstration_record,
+    unfinished_computer_demonstration,
     validate_demonstration_for_replay,
     wait_for_demonstration_stop,
 )
@@ -5709,6 +5710,7 @@ async def ember_demonstration_record(
             demonstration_id=record_request.demonstration_id,
             insertion=record_request.insertion.model_dump() if record_request.insertion is not None else None,
             human_user_id=human_user_id(get_request_principal(), organization.organization_id),
+            computer=record_request.computer and ember_config.authoring_capability.desktop_machines,
             authorize_replace=authorize_replace,
         )
     except DemonstrationRejection as rejection:
@@ -5920,6 +5922,11 @@ async def ember_demonstration_active(
         organization_id=organization.organization_id,
         workflow_permanent_id=workflow_permanent_id,
         browser_session_id=browser_session_id,
+    ) or await unfinished_computer_demonstration(
+        cache,
+        organization_id=organization.organization_id,
+        workflow_permanent_id=workflow_permanent_id,
+        human_user_id=human_user_id(get_request_principal(), organization.organization_id),
     )
     if active is None:
         return None
@@ -5945,6 +5952,7 @@ async def ember_demonstration_active(
         insertion=(
             EmberDemonstrationInsertion.model_validate(record.insertion) if record.insertion is not None else None
         ),
+        computer=record.computer,
     )
 
 

@@ -335,11 +335,17 @@ async def _replay_events(
             await record_call("upload_attached_file", args, args, output)
             continue
 
+        # Notes and computer steps record no page, so the result URL comes from the next browser event.
+        next_event = next(
+            (later for later in events[index + 1 :] if later.get("kind") not in {"note", "desktop"}), None
+        )
+        if next_event is not None and next_event.get("reason") == "browser_closed":
+            # Where this action led is unknown, so it claims no page change.
+            next_event = event
         translated = _translate_action(
             ctx,
             event,
-            # Notes and computer steps record no page, so the result URL comes from the next browser event.
-            next((later for later in events[index + 1 :] if later.get("kind") not in {"note", "desktop"}), None),
+            next_event,
             final_url,
             typed_screens.get(index),
         )
@@ -721,6 +727,13 @@ def _gap_fact(event: dict[str, Any], reason: str) -> dict[str, str]:
             "content": NUDGE_SENTINEL
             + f"{step}: the element the next step acts on was seen hidden in an earlier sample of the page and is "
             "visible at that step; the recorder did not attribute the change to a recorded hover.",
+        }
+    if reason == "browser_closed":
+        return {
+            "role": "user",
+            "content": NUDGE_SENTINEL
+            + f"{step}: the recorder had no page in the editor's browser at this point, so anything the person did "
+            "in that browser before the next recorded browser step, if there is one, was not recorded.",
         }
     if reason == "reveal_check_skipped":
         return {

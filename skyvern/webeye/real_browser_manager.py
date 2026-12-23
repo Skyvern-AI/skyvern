@@ -2255,6 +2255,15 @@ class RealBrowserManager(BrowserManager):
             manager=self,
         )
 
+    def share_run_browser(self, from_workflow_run_id: str, to_workflow_run_id: str) -> None:
+        """Makes one run's open browser another's too, for nested runs on a machine that has a single browser. Runs
+        look only one parent up, so a browser opened two levels away would otherwise be opened twice."""
+        browser_state = self.get_for_workflow_run(from_workflow_run_id)
+        if browser_state is None or self.pages.get(to_workflow_run_id) is browser_state:
+            return
+        self.pages[to_workflow_run_id] = browser_state
+        app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, to_workflow_run_id)
+
     def get_for_workflow_run(
         self, workflow_run_id: str, parent_workflow_run_id: str | None = None
     ) -> BrowserState | None:

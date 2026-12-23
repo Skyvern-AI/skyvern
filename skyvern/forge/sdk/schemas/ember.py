@@ -875,6 +875,8 @@ class EmberDemonstrationRecordRequest(BaseModel):
     browser_session_id: str = Field(max_length=128)
     demonstration_id: str | None = Field(default=None, max_length=64)
     insertion: EmberDemonstrationInsertion | None = None
+    # The person shows their computer, so the recording must not end with the browser session.
+    computer: bool = False
 
 
 class EmberDemonstrationActiveResult(BaseModel):
@@ -885,6 +887,7 @@ class EmberDemonstrationActiveResult(BaseModel):
     can_fill_credentials: bool
     can_resume: bool
     insertion: EmberDemonstrationInsertion | None = None
+    computer: bool = False
 
 
 class EmberCredentialGenerateRequest(BaseModel):
