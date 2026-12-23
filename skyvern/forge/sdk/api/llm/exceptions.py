@@ -67,6 +67,14 @@ class USOnlyModelRequiredError(BaseLLMError, SkyvernHTTPException):
         )
 
 
+class VisionModelRequiredError(BaseLLMError):
+    def __init__(self) -> None:
+        super().__init__(
+            "This step requires a vision-capable model, and the selected model cannot read pictures. "
+            "Choose another model."
+        )
+
+
 class CustomLLMNeedsResaveError(BaseLLMError):
     def __init__(self, llm_key: str) -> None:
         self.llm_key = llm_key

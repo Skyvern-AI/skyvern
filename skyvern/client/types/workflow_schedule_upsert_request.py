@@ -29,6 +29,10 @@ class WorkflowScheduleUpsertRequest(UniversalBaseModel):
     parameters: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     name: typing.Optional[str] = None
     description: typing.Optional[str] = None
+    pause_on_credits_exhausted: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule.
+    """
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

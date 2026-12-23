@@ -21,7 +21,7 @@ from skyvern.forge.sdk.schemas.microsoft_oauth import (
     UpdateMicrosoftOAuthCredentialRequest,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.services import microsoft_oauth_service, oauth_consent, org_auth_service
+from skyvern.forge.sdk.services import microsoft_oauth_service, org_auth_service
 from skyvern.forge.sdk.services.microsoft_oauth_service import InvalidAppOriginError
 from skyvern.forge.sdk.services.request_principal import synthetic_user_id
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
@@ -186,15 +186,7 @@ async def microsoft_oauth_callback(
     scope_profile = microsoft_oauth_service.scope_profile_from_scopes(context.scopes_requested)
     if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
         current_user_id = _require_powerbi_user(current_org.organization_id, current_user_id)
-        if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
-            available = await app.AGENT_FUNCTION.powerbi_identity_reconnect_available(
-                organization_id=current_org.organization_id,
-                owner_user_id=current_user_id,
-                credential_id=context.credential_id,
-                state=request.state,
-            )
-        else:
-            available = await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id)
+        available = await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id)
         if not available:
             raise HTTPException(status_code=403, detail="Power BI connections are not currently available")
         if microsoft_oauth_service.has_required_scopes(context.scopes_requested, ["Mail.Read"]):
@@ -321,30 +313,6 @@ async def microsoft_oauth_callback(
             "microsoft_oauth_credential",
             credential.id,
         )
-
-    if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
-        try:
-            reconnect_result = await app.AGENT_FUNCTION.finish_identity_reconnect(
-                organization_id=current_org.organization_id,
-                owner_user_id=current_user_id,
-                credential_id=credential.id,
-                credential_version=credential.modified_at,
-                state=request.state,
-                provider="microsoft",
-                access_token=token_data.get("access_token")
-                if isinstance(token_data.get("access_token"), str)
-                else None,
-                id_token=token_data.get("id_token") if isinstance(token_data.get("id_token"), str) else None,
-            )
-        except Exception as exc:  # noqa: BLE001 - callback failures may contain provider tokens.
-            LOG.warning("Microsoft account reconnect could not be completed", error_type=type(exc).__name__)
-            raise HTTPException(
-                status_code=503, detail="Account connected, but reconnect could not be completed."
-            ) from None
-        if reconnect_result is not True:
-            raise HTTPException(
-                status_code=409, detail="Account connected, but the saved account could not be reconnected."
-            )
 
     try:
         await app.AGENT_FUNCTION.on_integration_connected(

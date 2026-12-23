@@ -49,6 +49,7 @@ _AUDITED_SCHEDULE_FIELDS = {
     "interval_seconds",
     "name",
     "parameters",
+    "pause_on_credits_exhausted",
     "run_at",
     "timezone",
 }
@@ -413,6 +414,7 @@ async def create_workflow_schedule(
             first_fire_at=first_fire_at,
             run_at=run_at,
             desktop_machine_id=body.desktop_machine_id,
+            pause_on_credits_exhausted=body.pause_on_credits_exhausted or False,
         )
     except ScheduleLimitExceededError as e:
         LOG.info(
@@ -692,6 +694,9 @@ async def update_workflow_schedule(
             first_fire_at=first_fire_at,
             run_at=run_at,
             desktop_machine_id=desktop_machine_id,
+            pause_on_credits_exhausted=_UNSET
+            if body.pause_on_credits_exhausted is None
+            else body.pause_on_credits_exhausted,
             # The grant above was checked against this target; refuse the write if another request changed it since.
             expected_desktop_machine_id=existing.desktop_machine_id,
         )
@@ -748,6 +753,9 @@ async def update_workflow_schedule(
                 first_fire_at=old_first_fire_at,
                 run_at=old_run_at,
                 desktop_machine_id=existing.desktop_machine_id,
+                pause_on_credits_exhausted=_UNSET
+                if body.pause_on_credits_exhausted is None
+                else existing.pause_on_credits_exhausted,
                 only_if_unchanged_from=schedule,
             )
             if rolled_back is None:

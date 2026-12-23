@@ -6449,13 +6449,34 @@ def test_publish_accepts_bom_prefixed_xlsx_across_streaming_threshold(tmp_path: 
     assert saved is not None and saved.read_bytes() == payload
 
 
-def test_publish_accepts_pdf_header_after_leading_newline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    ("payload", "saved"),
+    [
+        pytest.param(b"\n%PDF-1.7 report", True, id="newline"),
+        pytest.param(b"[BEGIN]\n%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", True, id="text_line"),
+        pytest.param(
+            b"--part\r\nContent-Type: application/pdf\r\n\r\n"
+            b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\r\n--part--\r\n",
+            True,
+            id="multipart_envelope",
+        ),
+        pytest.param(b"Export failed. A PDF starts with\n%PDF-1.7\n", False, id="text_error_quotes_header"),
+        pytest.param(b'{"error":"bad source: %PDF-1.4 1 0 obj"}', False, id="json_error_quotes_header_and_object"),
+    ],
+)
+def test_publish_pdf_with_bytes_before_header(tmp_path: Path, payload: bytes, saved: bool, streamed: bool) -> None:
+    """Catches a real PDF behind a text line being dropped, and an error body that quotes the header being saved."""
     interceptor = _make_interceptor(output_dir=str(tmp_path))
-    payload = b"\n%PDF-1.7 report"
+    threshold = len(payload) if streamed else len(payload) + 1
+    with _stream_limits(threshold=threshold, cap=len(payload) + 1):
+        result = interceptor.publish_download_bytes(payload, "report.pdf", "application/pdf")
 
-    saved = interceptor.publish_download_bytes(payload, "report.pdf", "application/pdf")
-
-    assert saved is not None and saved.read_bytes() == payload
+    if saved:
+        assert result is not None and result.read_bytes() == payload
+    else:
+        assert result is None
+        assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(

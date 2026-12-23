@@ -52,6 +52,7 @@ from skyvern.forge.sdk.api.files import (
     recover_download_extension,
     rename_file,
     resolve_run_download_id,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_primary_llm_api_handler,
@@ -72,6 +73,7 @@ from skyvern.forge.sdk.executor.run_liveness import (
     run_write_authority,
 )
 from skyvern.forge.sdk.experimentation.workflow_block_engine import run_honors_chosen_engine
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskOutput, TaskStatus
@@ -141,6 +143,7 @@ from skyvern.schemas.scripts import (
 )
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, FileDownloadTarget, FileStorageType, FileType
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.css_selector import build_action_summaries_with_timing
 from skyvern.utils.script_file_paths import SCRIPT_FILE_PATH_ERROR, normalize_script_file_path
 from skyvern.utils.templating import reject_jinja_transformations_on_variable
@@ -154,6 +157,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     download_filename_from_suffix,
 )
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat
+from skyvern.webeye.typed_logins import begin_block
 
 LOG = structlog.get_logger()
 jinja_sandbox_env = SandboxedEnvironment()
@@ -592,6 +596,7 @@ async def _create_workflow_block_run_and_task(
     context = skyvern_context.current()
     if not context or not context.workflow_run_id or not context.organization_id:
         return None, None, None
+    context.typing_block = None
     workflow_run_id = context.workflow_run_id
     organization_id = context.organization_id
 
@@ -782,6 +787,12 @@ async def _create_workflow_block_run_and_task(
 
         context.step_id = step_id
         context.task_id = task_id
+        if task_id:
+            with contained_effect("typed login block"):
+                start_url = url
+                if not start_url and (script_run := script_run_context_manager.get_run_context()):
+                    start_url = script_run.page.url
+                begin_block(context, task_id, block_type, start_url, scripted=True)
         # Set for archive accumulator DB rows. Overwritten at the start of each block,
         # so no explicit clear is needed between sequential blocks.
         context.workflow_run_block_id = workflow_run_block_id
@@ -2839,6 +2850,7 @@ async def download(
             _poll_start = _loop.time()
 
             while True:
+                await wait_for_pending_renames(local_download_dir)
                 _now = _loop.time()
                 _elapsed = _now - _poll_start
                 _local_files_now = current_attempt_local_files(local_download_dir)
@@ -2966,8 +2978,8 @@ async def download(
                     unnamed_path = file_path
                     if local_basename != desired_name:
                         file_path = rename_file(file_path, desired_name)
-                    # rename_file returns the old path when it fails, so only a rename that took effect records a receipt.
-                    if file_path != unnamed_path:
+                    # rename_file returns the old path when it fails, so that file gets no receipt.
+                    if file_path != unnamed_path or local_basename == desired_name:
                         await context.record_configured_download(str(file_path), download_run_id)
                     newly_downloaded_files.append(file_path)
 
@@ -4136,6 +4148,8 @@ async def send_email(
     ):
         # A stale script must not send a connected-account message over SMTP.
         raise Exception("The cached script predates this block's connected email transport")
+    if isinstance(definition, SendEmailBlock) and definition.credential_source == "nango":
+        raise Exception(CONNECT_ACCOUNT_DIRECTLY)
     sender = _render_template_with_label(sender, label)
     recipients = recipients or []
     if isinstance(recipients, str):

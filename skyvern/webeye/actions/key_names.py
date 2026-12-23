@@ -23,6 +23,63 @@ _KEY_ALIASES = {
     "alt": "Alt",
 }
 
+# What a log keeps of a key press that typed a character: that it typed one, not which one.
+TYPED_CHARACTER = "a character"
+
+# Lower case: clients also send spellings that the browser refuses, and a refused "cmd+v" stays readable in a log.
+_SHORTCUT_MODIFIERS = frozenset(
+    {
+        "control",
+        "controlleft",
+        "controlright",
+        "meta",
+        "metaleft",
+        "metaright",
+        "cmd",
+        "command",
+        "controlormeta",
+    }
+)
+
+# Alt types characters of its own: Option+a on macOS, and Control+Alt is AltGr on many keyboard layouts.
+_ALT_KEYS = frozenset({"alt", "altleft", "altright", "altgraph", "option"})
+
+# Only the keys that type nothing are listed, so an unknown name counts as a character.
+NON_TYPING_KEYS = _SHORTCUT_MODIFIERS | {
+    *_ALT_KEYS,
+    "enter",
+    "numpadenter",
+    "tab",
+    "escape",
+    "backspace",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "arrowup",
+    "arrowdown",
+    "arrowleft",
+    "arrowright",
+    "shift",
+    "shiftleft",
+    "shiftright",
+    "capslock",
+    "numlock",
+    "scrolllock",
+    "printscreen",
+    "pause",
+    "contextmenu",
+    "audiovolumemute",
+    "audiovolumedown",
+    "audiovolumeup",
+    "mediatracknext",
+    "mediatrackprevious",
+    "mediaplaypause",
+    *(f"f{number}" for number in range(1, 25)),
+}
+
 
 def normalize_key_name(key: str) -> str:
     """Map a loosely written key name (any case, common short forms) to the name Playwright accepts."""
@@ -47,3 +104,14 @@ def split_key_chord(chord: str) -> list[str]:
 
 def normalize_key_chord(chord: str) -> str:
     return "+".join(normalize_key_name(part) for part in split_key_chord(chord))
+
+
+def key_writes_character(chord: str) -> bool:
+    names = [normalize_key_name(part).lower() for part in split_key_chord(chord)]
+    for name in names:
+        if name in _SHORTCUT_MODIFIERS and _ALT_KEYS.isdisjoint(names):
+            # Without Alt, the browser types nothing while one of these is held; Shift alone still types.
+            return False
+        if name not in NON_TYPING_KEYS:
+            return True
+    return False

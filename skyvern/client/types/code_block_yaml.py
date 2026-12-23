@@ -26,11 +26,15 @@ class CodeBlockYaml(UniversalBaseModel):
     code: str
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = pydantic.Field(default=None)
     """
-    Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed
+    Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember
     """
 
     parameter_keys: typing.Optional[typing.List[str]] = None
-    prompt: typing.Optional[str] = None
+    prompt: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback
+    """
+
     steps: typing.Optional[typing.List[CodeBlockStepYaml]] = None
     data_schema: typing.Optional[CodeBlockYamlDataSchema] = pydantic.Field(default=None)
     """

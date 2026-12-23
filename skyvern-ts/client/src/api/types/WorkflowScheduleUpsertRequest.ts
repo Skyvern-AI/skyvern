@@ -13,4 +13,6 @@ export interface WorkflowScheduleUpsertRequest {
     parameters?: Record<string, unknown>;
     name?: string;
     description?: string;
+    /** Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule. */
+    pause_on_credits_exhausted?: boolean;
 }

@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -34,6 +35,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.executor import run_liveness
 from skyvern.forge.sdk.streaming import registries
 from skyvern.forge.sdk.workflow import service as workflow_service_module
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsSource, build_timezone_receipt
@@ -740,25 +742,41 @@ async def test_non_pbs_workflow_run_cache_hit_on_second_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_non_pbs_workflow_run_inherits_parent_browser() -> None:
-    """Non-PBS child runs must still inherit a healthy parent browser when no browser_session_id."""
+async def test_non_pbs_workflow_run_inherits_parent_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Non-PBS child runs must still inherit a healthy parent browser when no browser_session_id.
+
+    Catches a stored console log in which only the storing run's saved values are replaced."""
+    contexts = WorkflowContextManager()
+    monkeypatch.setattr(forge_app, "WORKFLOW_CONTEXT_MANAGER", contexts)
+    for run_id, password in (("wfr_parent", "door-parent-4417"), ("wfr_child", "Kx7ab1")):
+        context = await contexts.initialize_workflow_run_context(
+            MagicMock(), run_id, "Test", "w_1", "wpid_1", [], [], [], []
+        )
+        context.secrets["placeholder_ab12_password"] = password
+    console_log = tmp_path / "console.log"
+    console_log.write_text("session_door-parent-4417 sent\nKx7ab1 sent, boxKx7ab1s\n")
     manager = RealBrowserManager()
-    parent_state = MagicMock()
+    parent_state = MagicMock(browser_artifacts=BrowserArtifacts(browser_console_log_path=str(console_log)))
     parent_state.get_working_page = AsyncMock(return_value=MagicMock())
     manager.pages["wfr_parent"] = parent_state
 
-    workflow_run = make_workflow_run("wfr_child", parent_workflow_run_id="wfr_parent")
-
+    assert manager.get_for_workflow_run("wfr_parent") is parent_state
+    unshared_log = await manager.get_browser_console_log(parent_state, workflow_run_id="wfr_parent")
     result = await manager.get_or_create_for_workflow_run(
-        workflow_run=workflow_run,
+        workflow_run=make_workflow_run("wfr_child", parent_workflow_run_id="wfr_parent"),
         url=None,
         browser_session_id=None,
     )
+    child_log = await manager.get_browser_console_log(parent_state, workflow_run_id="wfr_child")
+    contexts.remove_workflow_run_context("wfr_child")
+    parent_log = await manager.get_browser_console_log(parent_state, workflow_run_id="wfr_parent")
 
     assert result is parent_state
     # Both entries should be synced
     assert manager.pages["wfr_child"] is parent_state
     assert manager.pages["wfr_parent"] is parent_state
+    assert unshared_log == console_log.read_bytes()
+    assert child_log == parent_log == b"session_[REDACTED_SECRET] sent\n[REDACTED_SECRET] sent, boxKx7ab1s\n"
 
 
 @pytest.mark.asyncio

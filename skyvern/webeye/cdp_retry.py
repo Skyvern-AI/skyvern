@@ -209,7 +209,7 @@ class _PinnedCdpRelay:
             _, pending = await asyncio.wait(directions, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.gather(*directions, return_exceptions=True)
         finally:
             await self._upstream.close()
             if self._server is not None:

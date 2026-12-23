@@ -104,6 +104,7 @@ import { RunRowActions } from "@/routes/runs/RunRowActions";
 import { parseStatusParam } from "@/routes/runs/statusFilterParam";
 import { WorkflowReliabilityPanel } from "./workflowRun/WorkflowReliabilityPanel";
 import { RunOutcomeRiskMarker } from "./workflowRun/RunOutcomeRiskMarker";
+import { neverStartedReason } from "./workflowRun/failureReasonFormat";
 import { useRunsHealSummaryBatchQuery } from "./hooks/useRunsHealSummaryBatchQuery";
 import {
   getFailureCategoryDisplay,
@@ -591,6 +592,7 @@ function WorkflowPage() {
           <div className="flex gap-2 max-md:[&>a]:h-11 max-md:[&>a]:flex-1 max-md:[&>button]:order-last max-md:[&>button]:size-11 max-md:[&>button]:shrink-0">
             {workflow && (
               <WorkflowActions
+                key={workflow.workflow_permanent_id}
                 workflow={workflow}
                 onSuccessfullyDeleted={() => navigate("/agents")}
                 analyticsPath={analyticsPath}
@@ -891,6 +893,10 @@ const REASON_STATUSES: ReadonlySet<Status> = new Set([
 const WIDE_ONLY = "hidden md:table-cell";
 
 function runReasonLabel(run: WorkflowRunApiResponse): string | null {
+  const reason = neverStartedReason(run);
+  if (reason) {
+    return reason;
+  }
   const primary = REASON_STATUSES.has(run.status)
     ? getPrimaryFailureCategory(run.failure_category)
     : null;

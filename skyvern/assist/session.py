@@ -31,6 +31,17 @@ def assist_home() -> Path:
     return Path(os.environ.get("SKYVERN_ASSIST_HOME") or Path.home() / ".skyvern-assist")
 
 
+def private_folder(name: str) -> Path:
+    """A folder in Assist's home that only this account can open; mkdir's mode skips the parents it makes."""
+    home = assist_home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = home / name
+    directory.mkdir(mode=0o700, exist_ok=True)
+    # Folders made by earlier versions are open to other accounts.
+    directory.chmod(0o700)
+    return directory
+
+
 @dataclass
 class Step:
     label: str
@@ -59,9 +70,9 @@ class Session:
     def start(cls, request: str, model: str, provider: str, log: bool = True) -> Session:
         session = cls(request, model, provider)
         if log:
-            directory = assist_home() / "sessions"
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            session.path = directory / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.jsonl"
+            session.path = (
+                private_folder("sessions") / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.jsonl"
+            )
             session.path.touch(mode=0o600)
         session.write("start", request=request, model=model, provider=provider)
         return session
@@ -208,8 +219,7 @@ def save_workflow(session: Session, http: httpx.Client | None = None) -> str:
 
 
 def write_local(session: Session, definition: str) -> Path:
-    directory = assist_home() / "workflows"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = private_folder("workflows")
     stem = session.path.stem if session.path is not None else datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = directory / f"{stem}.yaml"
     path.write_text(definition, encoding="utf-8")

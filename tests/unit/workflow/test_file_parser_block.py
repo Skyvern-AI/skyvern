@@ -8,7 +8,6 @@ token truncation, and error handling for DOCX files.
 from __future__ import annotations
 
 import asyncio
-import gc
 import gzip
 import json
 import math
@@ -17,14 +16,15 @@ import re
 import struct
 import tempfile
 import time
-import weakref
 import zipfile
 import zlib
 from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -59,9 +59,11 @@ from skyvern.forge.sdk.api.llm.exceptions import (
 )
 from skyvern.forge.sdk.utils.capped_subprocess import MEMORY_CAP_ENFORCED, CappedSubprocessError
 from skyvern.forge.sdk.utils.pdf_parser import (
+    RenderedPages,
     extract_pdf_file,
     extract_upright_pdf_words,
     render_pdf_pages_as_images,
+    render_pdf_pages_for_model,
     scrambled_text_layer_reason,
     validate_pdf_file,
 )
@@ -121,6 +123,10 @@ async def _execute_with_downloaded_file(
     workflow_run_context: WorkflowRunContext | MagicMock | None = None,
 ) -> BlockResult:
     workflow_run_context = workflow_run_context or _mock_workflow_run_context()
+    monkeypatch.setattr(block_module.app.DATABASE.observer, "update_workflow_run_block", AsyncMock())
+    monkeypatch.setattr(
+        block_module.app.DATABASE.workflow_runs, "create_or_update_workflow_run_output_parameter", AsyncMock()
+    )
     monkeypatch.setattr(
         FileParserBlock,
         "get_workflow_run_context",
@@ -135,6 +141,40 @@ async def _execute_with_downloaded_file(
         workflow_run_id="wr_test",
         workflow_run_block_id="wrb_test",
     )
+
+
+def _record_parser_inputs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[bytes]]]:
+    inputs: list[tuple[str, list[bytes]]] = []
+
+    async def handler(*, prompt: str, screenshots: list[bytes] | None = None, **kwargs: object) -> dict[str, str]:
+        inputs.append((prompt, screenshots or []))
+        if screenshots is None:
+            return {"title": "Sample"}
+        if screenshots == [b"bad"]:
+            raise ValueError("Unreadable picture")
+        return {"extracted_text": "" if screenshots == [b"blank"] else "Sample"}
+
+    monkeypatch.setattr(FileParserBlock, "_resolve_file_parser_handler", AsyncMock(return_value=handler))
+    monkeypatch.setattr(block_module.LLMAPIHandlerFactory, "get_override_llm_api_handler", lambda *a, **kw: handler)
+    return inputs
+
+
+def _mock_scan(path: Path, rendered: RenderedPages, monkeypatch: pytest.MonkeyPatch) -> FileParserBlock:
+    path.write_bytes(_build_letter_pdf(rendered.total_pages))
+    monkeypatch.setattr(block_module, "render_pdf_pages_for_model", lambda *a, **kw: rendered)
+    block = _make_file_parser_block(str(path), FileType.PDF)
+    block.force_ocr = True
+    return block
+
+
+async def _run_picture_file(
+    path: Path, file_type: FileType, monkeypatch: pytest.MonkeyPatch
+) -> tuple[BlockResult, list[tuple[str, list[bytes]]]]:
+    inputs = _record_parser_inputs(monkeypatch)
+    block = _make_file_parser_block(str(path), file_type)
+    result = await _execute_with_downloaded_file(block, path, monkeypatch)
+    assert result.success, result.failure_reason
+    return result, inputs
 
 
 def _create_docx(
@@ -223,6 +263,14 @@ class TestFileParserBlockAutoDetectExecution:
         path = tmp_path / "downloaded"
         path.write_bytes(b"synthetic")
         block = _make_file_parser_block("https://example.com/download", FileType.AUTO_DETECT)
+        pdf_path = tmp_path / "scan.pdf"
+        rendered = RenderedPages([b"left", b"bad", b"next"], [(1, 2), (1, 1)], 2)
+        _record_parser_inputs(monkeypatch)
+        with monkeypatch.context() as local:
+            local.setattr(settings, "FILE_PARSER_SERVICE_TARGET", "")
+            local_block = _mock_scan(pdf_path, rendered, local)
+            local_result = await _execute_with_downloaded_file(local_block, pdf_path, local)
+
         remote_parse = AsyncMock(
             return_value=block_module.IsolatedParserResult(
                 file_type="csv",
@@ -272,6 +320,22 @@ class TestFileParserBlockAutoDetectExecution:
         assert image_result.success is True
         assert image_result.output_parameter_value == {"value": "synthetic pages"}
         assert received_images == [[b"synthetic-page-1", b"synthetic-page-2"]]
+
+        remote_parse.return_value = block_module.IsolatedParserResult(
+            file_type="pdf",
+            detection_source="magic",
+            kind="images",
+            metadata={"total_pages": 2, "page_grids": [[1, 2], [1, 1]]},
+            images=rendered.pictures,
+        )
+        pdf_block = _make_file_parser_block(str(pdf_path), FileType.AUTO_DETECT)
+        pdf_block.force_ocr = True
+        remote_result = await _execute_with_downloaded_file(pdf_block, pdf_path, monkeypatch)
+        assert remote_result.success and local_result.success
+        assert remote_result.output_parameter_value == local_result.output_parameter_value
+        assert remote_result.failure_reason == local_result.failure_reason
+        assert remote_result.failure_reason and "Page 1 could only be read in part" in remote_result.failure_reason
+        assert remote_result.error_codes == local_result.error_codes == ["PAGES_NOT_READ"]
 
     @pytest.mark.parametrize(
         ("url_source", "numeric_url"),
@@ -416,8 +480,6 @@ class TestFileParserBlockAutoDetectExecution:
                 pdf_memory_bytes=512 * 1024 * 1024,
                 pdf_result_bytes=256 * 1024 * 1024,
                 timeout_seconds=30,
-                max_page_image_bytes=3_500_000,
-                max_page_image_edge_px=7_900,
                 max_table_rows=max_rows,
                 max_table_cells=max_cells,
                 max_table_decoded_bytes=64 * 1024,
@@ -1154,25 +1216,157 @@ class TestOcrPdfPages:
 
         assert result.index("first page body") < result.index("second page body")
 
-    async def test_failed_page_is_skipped_not_fatal(self) -> None:
-        """A per-page OCR failure is logged and skipped; the other pages still extract."""
+    @pytest.mark.parametrize(
+        "second",
+        [" ".join(f"AB-{i:04d}" for i in range(101, 221)), "", RuntimeError("provider"), None],
+        ids=["full", "empty", "error", "late"],
+    )
+    async def test_part_that_the_model_left_early_is_read_once_more(self, second: str | RuntimeError | None) -> None:
+        """The model stopped early in parts of a drawing, and a completed step missed a whole table."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
+        full = " ".join(f"AB-{i:04d}" for i in range(1, 121))
+        weak = "AB-0121 AB-0122"
+        pictures: list[bytes] = []
 
         async def fake_handler(**kwargs: Any) -> dict[str, str]:
             (image,) = kwargs["screenshots"]
-            if image == b"bad":
-                raise RuntimeError("vision model timeout")
-            return {"extracted_text": f"text for {image.decode()}"}
+            pictures.append(image)
+            if image == b"middle":
+                return {"extracted_text": full}
+            if pictures.count(image) == 1:
+                return {"extracted_text": weak}
+            if image == b"left":
+                return {"extracted_text": full}
+            if isinstance(second, RuntimeError):
+                raise second
+            if second is None:
+                await asyncio.Event().wait()
+            return {"extracted_text": second or ""}
 
         with pytest.MonkeyPatch.context() as mp:
-            handler = AsyncMock(side_effect=fake_handler)
-            self._patch_handler(mp, handler)
+            self._patch_handler(mp, AsyncMock(side_effect=fake_handler))
+            if second is None:
+                mp.setattr(block_module, "PDF_OCR_TOTAL_TIMEOUT_SECONDS", 0.5)
+            result = await block._ocr_pdf_pages([b"left", b"middle", b"right"], grids=[(1, 3)])
 
-            result = await block._ocr_pdf_pages([b"good-1", b"bad", b"good-3"])
+        assert sorted(pictures) == [b"left", b"left", b"middle", b"right", b"right"]
+        assert f"[Row 1, part 1]\n{full}\n\n" in result
+        expected = second if isinstance(second, str) and second else weak
+        assert result.endswith(f"[Row 1, part 3]\n{expected}")
 
-        assert handler.await_count == 3
-        assert "text for good-1" in result and "text for good-3" in result
-        assert "--- Page 2 ---" not in result
+    @pytest.mark.parametrize("with_schema", [False, True])
+    async def test_completed_block_names_an_unreadable_page_without_changing_the_schema(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_schema: bool
+    ) -> None:
+        """A completed parse used to hide a missing page from the next step."""
+        path = tmp_path / "scan.pdf"
+        rendered = RenderedPages([b"first", b"bad", b"last"], [(1, 1)] * 3, 3)
+        inputs = _record_parser_inputs(monkeypatch)
+        block = _mock_scan(path, rendered, monkeypatch)
+        if with_schema:
+            block.json_schema = {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        note = "This file has 3 pages. Page 2 could not be read."
+        assert result.success and result.status == BlockStatus.completed
+        assert result.failure_reason == note
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert all(note not in prompt for prompt, _ in inputs)
+        if with_schema:
+            assert result.output_parameter_value == {"title": "Sample"}
+            [extraction] = [prompt for prompt, pictures in inputs if not pictures]
+            assert "--- Page 3 ---" in extraction and "--- Page 2 ---" not in extraction
+        else:
+            assert result.output_parameter_value == {
+                "value": f"[{note}]\n\n--- Page 1 ---\nSample\n\n--- Page 3 ---\nSample"
+            }
+        (completed,) = _events(logs, COMPLETED_EVENT)
+        assert completed["limit"] == "ocr_page_failure"
+        assert completed["truncated"] and completed["truncation_source"] == "platform_cap"
+        assert completed["pages_included"] == 2 and completed["total_pages"] == 3
+
+    @pytest.mark.parametrize("left", [b"left", b"blank"])
+    async def test_failed_part_marks_the_page_as_incomplete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: bytes
+    ) -> None:
+        """A normal page marker would let a partially read page pass a completeness check."""
+        path = tmp_path / "drawing.pdf"
+        rendered = RenderedPages([left, b"bad"], [(1, 2)], 1)
+        _record_parser_inputs(monkeypatch)
+        block = _mock_scan(path, rendered, monkeypatch)
+
+        result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        assert result.success
+        assert result.failure_reason == "This file has 1 page. Page 1 could only be read in part."
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert isinstance(result.output_parameter_value, dict)
+        text = result.output_parameter_value["value"]
+        assert text.startswith(f"[{result.failure_reason}]\n\n--- Page 1 (read in part) ---\n")
+        assert "--- Page 1 ---" not in text
+        assert "[Row 1, part 2: this part could not be read.]" in text
+        if left == b"blank":
+            assert "[Row 1, part 1]" not in text
+        else:
+            assert "[Row 1, part 1]\nSample" in text
+
+    async def test_scanned_pdf_names_pages_beyond_the_render_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A scan longer than 50 pages used to appear complete after page 50."""
+        path = tmp_path / "scan.pdf"
+        rendered = RenderedPages([b"page"] * 50, [(1, 1)] * 50, 64)
+        _record_parser_inputs(monkeypatch)
+        block = _mock_scan(path, rendered, monkeypatch)
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        assert result.success
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert result.failure_reason and "Pages 51 to 64 could not be read" in result.failure_reason
+        assert isinstance(result.output_parameter_value, dict)
+        text = result.output_parameter_value["value"]
+        assert text.startswith(f"[{result.failure_reason}]\n\n--- Page 1 ---")
+        assert text.endswith("--- Page 50 ---\nSample")
+        (completed,) = _events(logs, COMPLETED_EVENT)
+        assert completed["limit"] == "ocr_page_limit"
+        assert completed["pages_included"] == 50 and completed["total_pages"] == 64
+
+    @pytest.mark.parametrize("isolated", [False, True])
+    async def test_pdf_text_layer_names_pages_past_the_token_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: bool
+    ) -> None:
+        """A text PDF used to lose its last pages without telling the reader."""
+        path = tmp_path / "text.pdf"
+        path.write_bytes(_build_letter_pdf(3, ("Sample",)))
+        block = _make_file_parser_block(str(path), FileType.PDF)
+        if isolated:
+            monkeypatch.setattr(settings, "FILE_PARSER_SERVICE_TARGET", "file-parser.test.svc:7820")
+            remote = block_module.IsolatedParserResult(
+                file_type="pdf",
+                detection_source="explicit",
+                kind="text",
+                metadata={"truncated": True, "total_pages": 3, "pages_included": 1},
+                content="Sample\n",
+            )
+            monkeypatch.setattr(block_module, "parse_file_remotely", AsyncMock(return_value=remote))
+        else:
+            monkeypatch.setattr(block_module, "extract_pdf_file", partial(extract_pdf_file, max_tokens=2))
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        assert result.success
+        assert result.failure_reason and "Pages 2 to 3 did not fit" in result.failure_reason
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert isinstance(result.output_parameter_value, dict)
+        assert result.output_parameter_value["value"].strip() == f"[{result.failure_reason}]\n\nSample"
+        if isolated:
+            (completed,) = _events(logs, COMPLETED_EVENT)
+            assert completed["total_pages"] == 3 and completed["pages_included"] == 1
 
     async def test_all_pages_failed_raises_without_the_provider_text(self) -> None:
         """A total OCR outage fails the pass instead of returning empty text, and names only the error type."""
@@ -1185,7 +1379,7 @@ class TestOcrPdfPages:
             handler = AsyncMock(side_effect=fake_handler)
             self._patch_handler(mp, handler)
 
-            with pytest.raises(RuntimeError, match=r"any of the PDF's 3 pages \(ValueError\)") as raised:
+            with pytest.raises(RuntimeError, match=r"any of the file's 3 pages \(ValueError\)") as raised:
                 await block._ocr_pdf_pages([b"p1", b"p2", b"p3"])
 
         assert "quoting the page" not in str(raised.value)
@@ -1306,9 +1500,9 @@ class TestOcrPdfPages:
         with pytest.MonkeyPatch.context() as mp:
             handler = AsyncMock(side_effect=fake_handler)
             self._patch_handler(mp, handler)
-            # Each page chunk counts as 10 tokens; a 15-token budget admits only the first page.
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.count_tokens", lambda text: 10)
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.MAX_FILE_PARSE_INPUT_TOKENS", 15)
+            mp.setattr(block_module, "count_tokens", len)
+            two_pages_without_separator = 2 * len("--- Page 1 ---\ncontent page-1")
+            mp.setattr(block_module, "MAX_FILE_PARSE_INPUT_TOKENS", two_pages_without_separator)
 
             result = await block._ocr_pdf_pages([b"page-1", b"page-2", b"page-3"])
 
@@ -1328,8 +1522,9 @@ class TestOcrPdfPages:
             self._patch_handler(mp, handler)
             mp.setattr("skyvern.forge.sdk.workflow.models.block.extract_pdf_file", lambda *a, **kw: "")
             mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.render_pdf_pages_as_images",
-                lambda *a, **kw: [b"A", b"B"],
+                block_module,
+                "render_pdf_pages_for_model",
+                lambda *a, **kw: RenderedPages([b"A", b"B"], [(1, 1), (1, 1)], 2),
             )
 
             result = await block._parse_pdf_file("/tmp/scan.pdf")
@@ -1521,10 +1716,7 @@ class TestScrambledTextLayerFallback:
             "skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt",
             MagicMock(return_value="prompt"),
         )
-        mp.setattr(
-            "skyvern.forge.sdk.workflow.models.block.render_pdf_pages_as_images",
-            lambda *a, **kw: [b"page-1"],
-        )
+        mp.setattr(block_module, "render_pdf_pages_for_model", lambda *a, **kw: RenderedPages([b"page-1"], [(1, 1)], 1))
 
     async def test_remapped_digits_route_to_ocr(self, tmp_path: Path) -> None:
         pdf_path = tmp_path / "invoice.pdf"
@@ -1997,15 +2189,12 @@ class TestParsingDoesNotBlockEventLoop:
         assert ticks > 0
 
     async def test_pdf_page_rendering_yields_to_event_loop(self) -> None:
-        """The scanned-PDF fallback renders every page to PNG before any LLM call."""
+        """Rendering scanned pages must leave the event loop free for heartbeats."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("skyvern.forge.sdk.workflow.models.block.extract_pdf_file", lambda *a, **kw: "")
-            mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.render_pdf_pages_as_images",
-                _blocking([]),
-            )
+            mp.setattr(block_module, "render_pdf_pages_for_model", _blocking(RenderedPages([], [], 0)))
             _, ticks = await _count_event_loop_ticks_during(block._parse_pdf_file("/tmp/scan.pdf"))
 
         assert ticks > 0
@@ -2616,8 +2805,9 @@ class TestFileParserTelemetryLogs:
             _assert_no_content_in_fields(warning, (secret_value, "Alice"))
         assert not _events(logs, SCHEMA_SUCCEEDED_EVENT)
 
+    @pytest.mark.parametrize("file_type", [FileType.CSV, FileType.PDF, FileType.IMAGE])
     async def test_truncated_run_emits_the_truncation_fields_on_the_log_line(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_type: FileType
     ) -> None:
         """A truncated run must SAY it was truncated, on the line Datadog actually receives.
 
@@ -2628,14 +2818,25 @@ class TestFileParserTelemetryLogs:
         of what both PRs exist to produce, invisible to either suite. Asserting on the emitted log
         line rather than on `_telemetry` is what makes that severed wiring fail here.
         """
-        path = tmp_path / "data.csv"
-        path.write_text("name,city\n" + "\n".join(f"person{i},city{i}" for i in range(200)) + "\n")
-        block = _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT)
+        responses = [{"name": "person0"}]
+        if file_type == FileType.PDF:
+            path = tmp_path / "data.pdf"
+            path.write_bytes(_build_letter_pdf(60, ("Sample",)))
+            block = _make_file_parser_block("https://example.com/export/data.pdf", FileType.PDF)
+        elif file_type == FileType.IMAGE:
+            path = tmp_path / "data.png"
+            Image.new("RGB", (850, 1100), "white").save(path)
+            block = _make_file_parser_block("https://example.com/export/data.png", FileType.IMAGE)
+            responses.insert(0, {"extracted_text": "word " * 200})
+        else:
+            path = tmp_path / "data.csv"
+            path.write_text("name,city\n" + "\n".join(f"person{i},city{i}" for i in range(200)) + "\n")
+            block = _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT)
         block.json_schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
         monkeypatch.setattr(block_module, "MAX_FILE_PARSE_INPUT_TOKENS", 50)
 
         with pytest.MonkeyPatch.context() as mp:
-            self._patch_extraction(mp, AsyncMock(return_value={"name": "person0"}))
+            self._patch_extraction(mp, AsyncMock(side_effect=responses))
             with structlog.testing.capture_logs() as logs:
                 result = await _execute_with_downloaded_file(block, path, monkeypatch)
 
@@ -2647,37 +2848,11 @@ class TestFileParserTelemetryLogs:
         assert completed["limit"] == "token_limit"
         assert completed["tokens_included"] == 50
         assert completed["token_limit"] == 50
-
-    async def test_a_limit_value_this_pr_never_emits_still_reaches_the_log_line(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """`ocr_page_failure` arrives with SKY-15830, so nothing here emits it yet.
-
-        It is asserted through the real log path anyway: if the value is dropped from
-        `TruncationLimit` at that rebase, or the telemetry stops reaching `parse completed`,
-        this fails rather than the value silently never appearing on a dashboard.
-        """
-        path = tmp_path / "data.csv"
-        path.write_text("name,city\nAlice,Paris\n")
-        block = _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT)
-
-        async def parse_and_mark(self: FileParserBlock, file_path: str) -> str:
-            self._telemetry.mark_platform_cap(
-                limit="ocr_page_failure", tokens_included=7, token_limit=99, pages_included=3
-            )
-            return "name,city\nAlice,Paris\n"
-
-        monkeypatch.setattr(FileParserBlock, "_parse_csv_file", parse_and_mark)
-
-        with structlog.testing.capture_logs() as logs:
-            result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is True
-        (completed,) = _events(logs, COMPLETED_EVENT)
-        assert completed["limit"] == "ocr_page_failure"
-        assert completed["truncation_source"] == "platform_cap"
-        assert completed["truncated"] is True
-        assert completed["pages_included"] == 3
+        if file_type in (FileType.PDF, FileType.IMAGE):
+            assert result.error_codes == ["PAGES_NOT_READ"]
+            assert result.failure_reason and "end of the text" in result.failure_reason
+        else:
+            assert result.error_codes == []
 
     async def _warning_for_schema(self, schema: dict[str, Any], response: Any) -> dict[str, Any]:
         """Drive the real extraction path and return the schema-validation WARNING it emitted."""
@@ -3380,115 +3555,88 @@ class TestScannedPdfOcrResolution:
 
     @staticmethod
     async def _ocr_image_sizes(pdf_path: Path) -> list[tuple[int, int]]:
-        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
-        handler = AsyncMock(return_value={"extracted_text": "Patient: SYNTHETIC"})
+        block = _make_file_parser_block(str(pdf_path), FileType.PDF)
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.LLMAPIHandlerFactory.get_override_llm_api_handler",
-                lambda *a, **kw: handler,
-            )
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", MagicMock(return_value="p"))
+            inputs = _record_parser_inputs(mp)
             text = await block._parse_pdf_file(str(pdf_path))
-        assert "SYNTHETIC" in text
-        return [Image.open(BytesIO(call.kwargs["screenshots"][0])).size for call in handler.await_args_list]
+        assert "Sample" in text
+        return [Image.open(BytesIO(picture)).size for _, (picture,) in inputs]
 
     async def test_scanned_pages_reach_ocr_at_300_dpi(self, tmp_path: Path) -> None:
         widths = await self._ocr_image_widths(self._scanned_letter_pdf(tmp_path / "fax.pdf"))
         assert widths == [2550]
 
-    async def test_a_page_over_the_image_byte_cap_sends_the_document_to_150_dpi(
+    async def test_only_the_oversized_scan_is_sent_as_a_scaled_jpeg(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        pdf_path = self._scanned_letter_pdf(tmp_path / "fax.pdf")
-        low, high = (len(render_pdf_pages_as_images(str(pdf_path), resolution=dpi)[0]) for dpi in (150, 300))
-        monkeypatch.setattr(block_module, "PDF_OCR_MAX_PAGE_IMAGE_BYTES", (low + high) // 2)
+        """A noisy scan used to reduce the resolution of every other page in the file."""
+        path = tmp_path / "scan.pdf"
+        noisy = Image.effect_noise((1700, 2200), 80)
+        self._scanned_letter_page().save(path, format="PDF", resolution=200.0, save_all=True, append_images=[noisy])
 
-        assert await self._ocr_image_widths(pdf_path) == [1275]
+        _, inputs = await _run_picture_file(path, FileType.PDF, monkeypatch)
+
+        (_, [ordinary]), (_, [large]) = inputs
+        with Image.open(BytesIO(ordinary)) as page:
+            assert page.format == "PNG" and page.width == 2550
+        with Image.open(BytesIO(large)) as page:
+            assert page.format == "JPEG" and max(page.size) <= 2576
+        assert len(large) <= 3_500_000
 
     async def test_an_a0_page_is_sent_within_the_openai_image_patch_limit(self, tmp_path: Path) -> None:
-        # 331 x 468 px at 10 dpi is an A0 page (33.1 x 46.8 in): 4,965 x 7,020 px at 150 dpi needs 34,320 32 px
-        # patches, and OpenAI rejects an image over 30,000 with a 400.
+        # An A0 page (33.1 x 46.8 in) is 4,965 x 7,020 px at 150 dpi. It needs 34,320 32 px patches, and OpenAI
+        # rejects an image over 30,000 with a 400.
         pdf_path = tmp_path / "a0.pdf"
-        Image.new("L", (331, 468), 255).save(pdf_path, format="PDF", resolution=10.0)
+        Image.new("L", (4965, 7020), 255).save(pdf_path, format="PDF", resolution=150.0)
 
-        [(width, height)] = await self._ocr_image_sizes(pdf_path)
-        assert 28_000 < math.ceil(width / 32) * math.ceil(height / 32) <= 30_000
+        sizes = await self._ocr_image_sizes(pdf_path)
+        assert len(sizes) == 9
+        assert all(math.ceil(width / 32) * math.ceil(height / 32) <= 30_000 for width, height in sizes)
 
-    async def test_a_page_over_the_image_pixel_cap_sends_the_document_to_150_dpi(self, tmp_path: Path) -> None:
-        # A 10 x 27 in page renders to about 3,000 x 8,100 px at 300 dpi, over the 7,900 px edge cap but small in bytes.
-        pdf_path = tmp_path / "tall.pdf"
-        Image.new("L", (100, 270), 255).save(pdf_path, format="PDF", resolution=10.0)
-
-        assert await self._ocr_image_widths(pdf_path) == [1500]
-
-    async def test_a_second_page_alone_over_the_byte_cap_sends_the_document_to_150_dpi(
+    async def test_large_scanned_sheet_reaches_the_model_in_six_parts(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        scanned = self._scanned_letter_pdf(tmp_path / "scanned.pdf")
-        blank = Image.new("L", (1700, 2200), 255)
-        pdf_path = tmp_path / "fax.pdf"
-        blank.save(pdf_path, format="PDF", resolution=200.0, save_all=True, append_images=[self._scanned_letter_page()])
-        low, high = (len(render_pdf_pages_as_images(str(scanned), resolution=dpi)[0]) for dpi in (150, 300))
-        blank_high = len(render_pdf_pages_as_images(str(pdf_path), resolution=300)[0])
-        assert blank_high < low
-        monkeypatch.setattr(block_module, "PDF_OCR_MAX_PAGE_IMAGE_BYTES", (low + high) // 2)
+        """Sending a whole large drawing to the model loses the small labels."""
+        path = tmp_path / "drawing.pdf"
+        sheet = Image.new("L", (6800, 4400), 255)
+        draw = ImageDraw.Draw(sheet)
+        for y in range(100, 4400, 400):
+            for x in range(100, 6800, 400):
+                draw.text((x, y), f"Section {x} {y}", fill=0)
+        sheet.save(path, format="PDF", resolution=200.0)
 
-        assert await self._ocr_image_widths(pdf_path) == [1275, 1275]
+        result, inputs = await _run_picture_file(path, FileType.PDF, monkeypatch)
 
-    async def test_the_higher_resolution_images_are_released_before_the_fallback_render(
+        assert len(inputs) == 6
+        part_prompt = block_module.prompt_engine.load_prompt("extract-text-from-image", part_of_page=True)
+        for prompt, (picture,) in inputs:
+            assert prompt == part_prompt
+            assert len(picture) <= 3_500_000
+            with Image.open(BytesIO(picture)) as image:
+                assert max(image.size) <= 2576
+        assert isinstance(result.output_parameter_value, dict)
+        text = result.output_parameter_value["value"]
+        assert text.startswith("--- Page 1 ---\n[This large page was cut into 6 overlapping parts: 2 rows of 3.")
+        assert re.findall(r"\[Row (\d+), part (\d+)\]\nSample", text) == [
+            (row, column) for row in "12" for column in "123"
+        ]
+
+    async def test_large_photo_reaches_the_model_as_one_jpeg(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class _PageImages(list):
-            pass
+        """A large phone photo used to exceed the provider's image size limit."""
+        path = tmp_path / "photo.jpg"
+        Image.effect_noise((4000, 3000), 80).save(path, quality=95)
+        assert path.stat().st_size > 7_000_000
 
-        wide = BytesIO()
-        Image.new("L", (8000, 1), 255).save(wide, format="PNG")
-        first_render: list[weakref.ref[_PageImages]] = []
-        released_before_fallback: list[bool] = []
+        result, inputs = await _run_picture_file(path, FileType.IMAGE, monkeypatch)
 
-        async def render(_self: FileParserBlock, _file_path: str, resolution: int, _budget: float) -> list[bytes]:
-            if resolution == 300:
-                images = _PageImages([wide.getvalue()])
-                first_render.append(weakref.ref(images))
-                return images
-            gc.collect()
-            released_before_fallback.append(first_render[0]() is None)
-            return []
-
-        monkeypatch.setattr(FileParserBlock, "_render_pdf_pages", render)
-        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
-
-        assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == []
-        assert released_before_fallback == [True]
-
-    async def test_the_fallback_render_child_and_its_wait_get_only_what_the_first_render_left(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        clock = [1000.0]
-        child_timeouts: list[float] = []
-        step_timeouts: list[float | None] = []
-
-        def capped_child(*_args: Any, timeout_seconds: float, **_kwargs: Any) -> tuple[list[bytes], int]:
-            child_timeouts.append(timeout_seconds)
-            if len(child_timeouts) == 1:
-                clock[0] += 200.0
-                raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
-            return [], 0
-
-        run_blocking_parse_step = block_module._run_blocking_parse_step
-
-        async def recording_step(*args: Any, step_timeout_seconds: float | None = None, **kwargs: Any) -> Any:
-            step_timeouts.append(step_timeout_seconds)
-            return await run_blocking_parse_step(*args, step_timeout_seconds=step_timeout_seconds, **kwargs)
-
-        monkeypatch.setattr(block_module, "monotonic", lambda: clock[0])
-        monkeypatch.setattr(pdf_parser_module, "run_in_capped_subprocess", capped_child)
-        monkeypatch.setattr(block_module, "_run_blocking_parse_step", recording_step)
-        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
-
-        assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == []
-        assert step_timeouts == [300.0, 100.0]
-        assert child_timeouts == [pytest.approx(300.0, abs=5), pytest.approx(100.0, abs=5)]
+        assert result.output_parameter_value == {"value": "Sample"}
+        [(prompt, [photo])] = inputs
+        assert prompt == block_module.prompt_engine.load_prompt("extract-text-from-image")
+        assert len(photo) <= 3_500_000
+        with Image.open(BytesIO(photo)) as image:
+            assert image.format == "JPEG" and max(image.size) <= 2576
 
     async def test_pages_too_large_at_300_dpi_are_read_at_150(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3499,57 +3647,28 @@ class TestScannedPdfOcrResolution:
 
         assert await self._ocr_image_widths(pdf_path) == [1275]
 
-    @pytest.mark.parametrize("over_cap_page", [False, True], ids=["child_failure", "page_over_image_cap"])
-    @pytest.mark.parametrize(("first_attempt_seconds", "fallback_budgets"), [(200.0, [100.0]), (300.0, [])])
+    @pytest.mark.parametrize(("elapsed", "budgets"), [(200.0, [300.0, 100.0]), (300.0, [300.0])])
     async def test_the_lower_resolution_retry_gets_only_what_the_first_render_left(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        first_attempt_seconds: float,
-        fallback_budgets: list[float],
-        over_cap_page: bool,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: float, budgets: list[float]
     ) -> None:
-        clock = [1000.0]
-        budgets: list[tuple[int, float]] = []
-        wide = BytesIO()
-        Image.new("L", (8000, 1), 255).save(wide, format="PNG")
+        """A fresh timeout for the retry lets a slow render exceed the block's time budget."""
+        now = 1000.0
+        child_timeouts: list[float] = []
 
-        def slow_then_too_large(*_args: Any, resolution: int, timeout_seconds: float, **_kwargs: Any) -> list[bytes]:
-            budgets.append((resolution, timeout_seconds))
-            if resolution == 300:
-                clock[0] += first_attempt_seconds
-                if over_cap_page:
-                    return [wide.getvalue()]
+        def capped_child(*args: object, timeout_seconds: float, **kwargs: object) -> RenderedPages:
+            nonlocal now
+            child_timeouts.append(timeout_seconds)
+            if len(child_timeouts) == 1:
+                now += elapsed
                 raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
-            return []
+            return RenderedPages([b"page"], [(1, 1)], 1)
 
-        monkeypatch.setattr(block_module, "monotonic", lambda: clock[0])
-        monkeypatch.setattr(block_module, "render_pdf_pages_as_images", slow_then_too_large)
-        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
-
-        if fallback_budgets:
-            assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == []
-        elif over_cap_page:
-            # With no time left for a second render, the 300 dpi images are used as they are.
-            assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == [wide.getvalue()]
+        monkeypatch.setattr(pdf_parser_module, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(pdf_parser_module, "run_in_capped_subprocess", capped_child)
+        path = str(tmp_path / "scan.pdf")
+        if elapsed < 300:
+            assert render_pdf_pages_for_model(path).pictures == [b"page"]
         else:
-            with pytest.raises(CappedSubprocessError):
-                await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf"))
-        assert budgets == [(300, 300.0)] + [(150, budget) for budget in fallback_budgets]
-
-    async def test_a_render_already_at_the_fallback_resolution_is_not_retried(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        resolutions: list[int] = []
-
-        def too_large(*_args: Any, resolution: int, **_kwargs: Any) -> list[bytes]:
-            resolutions.append(resolution)
-            raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
-
-        monkeypatch.setattr(block_module, "PDF_OCR_RENDER_RESOLUTION", 150)
-        monkeypatch.setattr(block_module, "render_pdf_pages_as_images", too_large)
-        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
-
-        with pytest.raises(CappedSubprocessError):
-            await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf"))
-        assert resolutions == [150]
+            with pytest.raises(CappedSubprocessError, match="page images over the result limit"):
+                render_pdf_pages_for_model(path)
+        assert child_timeouts == budgets

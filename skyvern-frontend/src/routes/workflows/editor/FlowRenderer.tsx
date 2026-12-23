@@ -90,24 +90,7 @@ import { useBlocker, useParams } from "react-router-dom";
 import {
   debuggableWorkflowBlockTypes,
   WorkflowApiResponse,
-  WorkflowEditorParameterTypes,
-  WorkflowParameterTypes,
 } from "../types/workflowTypes";
-import {
-  BitwardenCreditCardDataParameterYAML,
-  BitwardenLoginCredentialParameterYAML,
-  BitwardenSensitiveInformationParameterYAML,
-  ContextParameterYAML,
-  CredentialParameterYAML,
-  OnePasswordCredentialParameterYAML,
-  AzureVaultCredentialParameterYAML,
-  WorkflowParameterYAML,
-} from "../types/workflowYamlTypes";
-import {
-  BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-  BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-  BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-} from "./constants";
 import { edgeTypes } from "./edges";
 import {
   AppNode,
@@ -147,29 +130,18 @@ import { ZoomOutControl } from "./controls/ZoomOutControl";
 import { blockTypeFromNode } from "./nodes/blockTypeFromNode";
 import { OPEN_WORKFLOW_SETTINGS_EVENT } from "./nodes/StartNode/types";
 import { useLocateBlockStore } from "./runValidation/useLocateBlockStore";
-import {
-  ParametersState,
-  parameterIsSkyvernCredential,
-  parameterIsOnePasswordCredential,
-  parameterIsBitwardenCredential,
-  parameterIsAzureVaultCredential,
-} from "./types";
-import { skyvernCredentialToParameterYAML } from "./utils";
 import "./reactFlowOverrideStyles.css";
 import {
   blockDeleteTarget,
-  convertEchoParameters,
+  buildWorkflowSaveData,
   createNode,
   descendants,
   generateNodeLabel,
   getOrderedChildrenBlocks,
   getWorkflowBlocks,
-  getWorkflowSettings,
-  keepUneditedBlockFields,
   layout,
   removeJinjaReferenceFromNodes,
   removeKeyFromNodesParameterKeys,
-  upgradeWorkflowDefinitionToVersionTwo,
   getWorkflowErrors,
 } from "./workflowEditorUtils";
 import { summarizeWorkflowChanges } from "./workflowChangesSummary";
@@ -281,175 +253,6 @@ function canLayoutUnderLock(): boolean {
   return !isLockedByOther() || isEmberOnlyLock();
 }
 
-function convertToParametersYAML(
-  parameters: ParametersState,
-): Array<
-  | WorkflowParameterYAML
-  | BitwardenLoginCredentialParameterYAML
-  | ContextParameterYAML
-  | BitwardenSensitiveInformationParameterYAML
-  | BitwardenCreditCardDataParameterYAML
-  | OnePasswordCredentialParameterYAML
-  | AzureVaultCredentialParameterYAML
-  | CredentialParameterYAML
-> {
-  return parameters
-    .map(
-      (
-        parameter: ParametersState[number],
-      ):
-        | WorkflowParameterYAML
-        | BitwardenLoginCredentialParameterYAML
-        | ContextParameterYAML
-        | BitwardenSensitiveInformationParameterYAML
-        | BitwardenCreditCardDataParameterYAML
-        | OnePasswordCredentialParameterYAML
-        | AzureVaultCredentialParameterYAML
-        | CredentialParameterYAML
-        | undefined => {
-        if (parameter.parameterType === WorkflowEditorParameterTypes.Workflow) {
-          // Convert boolean default values to strings for backend
-          let defaultValue = parameter.defaultValue;
-          if (
-            parameter.dataType === "boolean" &&
-            typeof parameter.defaultValue === "boolean"
-          ) {
-            defaultValue = String(parameter.defaultValue);
-          }
-          if (
-            (parameter.dataType === "integer" ||
-              parameter.dataType === "float") &&
-            (typeof parameter.defaultValue === "number" ||
-              typeof parameter.defaultValue === "string")
-          ) {
-            defaultValue =
-              parameter.defaultValue === null
-                ? parameter.defaultValue
-                : String(parameter.defaultValue);
-          }
-
-          return {
-            parameter_type: WorkflowParameterTypes.Workflow,
-            key: parameter.key,
-            description: parameter.description || null,
-            workflow_parameter_type: parameter.dataType,
-            ...(parameter.defaultValue === null
-              ? {}
-              : { default_value: defaultValue }),
-            ...(parameter.sensitivity
-              ? { sensitivity: parameter.sensitivity }
-              : {}),
-          };
-        } else if (
-          parameter.parameterType === WorkflowEditorParameterTypes.Context
-        ) {
-          return {
-            parameter_type: WorkflowParameterTypes.Context,
-            key: parameter.key,
-            description: parameter.description || null,
-            source_parameter_key: parameter.sourceParameterKey,
-          };
-        } else if (
-          parameter.parameterType === WorkflowEditorParameterTypes.Secret
-        ) {
-          return {
-            parameter_type:
-              WorkflowParameterTypes.Bitwarden_Sensitive_Information,
-            key: parameter.key,
-            bitwarden_identity_key: parameter.identityKey,
-            bitwarden_identity_fields: parameter.identityFields,
-            description: parameter.description || null,
-            bitwarden_collection_id: parameter.collectionId,
-            bitwarden_client_id_aws_secret_key:
-              BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-            bitwarden_client_secret_aws_secret_key:
-              BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-            bitwarden_master_password_aws_secret_key:
-              BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-          };
-        } else if (
-          parameter.parameterType ===
-          WorkflowEditorParameterTypes.CreditCardData
-        ) {
-          return {
-            parameter_type: WorkflowParameterTypes.Bitwarden_Credit_Card_Data,
-            key: parameter.key,
-            description: parameter.description || null,
-            bitwarden_item_id: parameter.itemId,
-            bitwarden_collection_id: parameter.collectionId,
-            bitwarden_client_id_aws_secret_key:
-              BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-            bitwarden_client_secret_aws_secret_key:
-              BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-            bitwarden_master_password_aws_secret_key:
-              BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-          };
-        } else {
-          if (parameterIsBitwardenCredential(parameter)) {
-            return {
-              parameter_type: WorkflowParameterTypes.Bitwarden_Login_Credential,
-              key: parameter.key,
-              description: parameter.description || null,
-              bitwarden_collection_id: parameter.collectionId,
-              bitwarden_item_id: parameter.itemId,
-              url_parameter_key: parameter.urlParameterKey,
-              bitwarden_client_id_aws_secret_key:
-                BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-              bitwarden_client_secret_aws_secret_key:
-                BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-              bitwarden_master_password_aws_secret_key:
-                BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-            };
-          } else if (parameterIsSkyvernCredential(parameter)) {
-            return skyvernCredentialToParameterYAML(parameter);
-          } else if (parameterIsOnePasswordCredential(parameter)) {
-            return {
-              parameter_type: WorkflowParameterTypes.OnePassword,
-              key: parameter.key,
-              description: parameter.description || null,
-              vault_id: parameter.vaultId,
-              item_id: parameter.itemId,
-              totp_field_name: parameter.totpFieldName || null,
-            };
-          } else if (parameterIsAzureVaultCredential(parameter)) {
-            return {
-              parameter_type: WorkflowParameterTypes.Azure_Vault_Credential,
-              key: parameter.key,
-              description: parameter.description || null,
-              vault_name: parameter.vaultName,
-              username_key: parameter.usernameKey,
-              password_key: parameter.passwordKey,
-              totp_secret_key: parameter.totpSecretKey,
-            };
-          }
-        }
-        return undefined;
-      },
-    )
-    .filter(
-      (
-        param:
-          | WorkflowParameterYAML
-          | BitwardenLoginCredentialParameterYAML
-          | ContextParameterYAML
-          | BitwardenSensitiveInformationParameterYAML
-          | BitwardenCreditCardDataParameterYAML
-          | OnePasswordCredentialParameterYAML
-          | AzureVaultCredentialParameterYAML
-          | CredentialParameterYAML
-          | undefined,
-      ): param is
-        | WorkflowParameterYAML
-        | BitwardenLoginCredentialParameterYAML
-        | ContextParameterYAML
-        | BitwardenSensitiveInformationParameterYAML
-        | BitwardenCreditCardDataParameterYAML
-        | OnePasswordCredentialParameterYAML
-        | AzureVaultCredentialParameterYAML
-        | CredentialParameterYAML => param !== undefined,
-    );
-}
-
 type Props = {
   hideBackground?: boolean;
   showZoomControls?: boolean;
@@ -552,15 +355,16 @@ function FlowRenderer({
     (state) => state.workflowPermanentId,
   );
   const yamlActive = useWorkflowYamlEditorStore((state) => state.active);
+  const graphEditable = nodes.some(
+    (node) => node.type === "start" && !node.parentId && node.data.editable,
+  );
   const showDoc =
     embedded &&
     !readOnly &&
     docEnabled &&
     presentation === "doc" &&
     presentationWorkflowId === workflow.workflow_permanent_id &&
-    nodes.some(
-      (node) => node.type === "start" && !node.parentId && node.data.editable,
-    ) &&
+    graphEditable &&
     !yamlActive;
   useDocImageUploadScope(
     workflow.workflow_permanent_id,
@@ -1287,38 +1091,19 @@ function FlowRenderer({
     onDebuggableBlockCountChange?.(debuggable.length);
   }, [nodes, edges, onDebuggableBlockCountChange]);
 
-  const constructSaveData = useCallback((): WorkflowSaveData => {
-    const blocks = keepUneditedBlockFields(
-      getWorkflowBlocks(nodes, edges),
-      workflow,
-    );
-    const { blocks: upgradedBlocks, version: workflowDefinitionVersion } =
-      upgradeWorkflowDefinitionToVersionTwo(
-        blocks,
-        workflow.workflow_definition.version,
-      );
-    const settings = getWorkflowSettings(nodes);
-    const parametersInYAMLConvertibleJSON = convertToParametersYAML(parameters);
-    const echoParameters = convertEchoParameters(parameterBaseline);
-
-    return {
-      parameters: [...echoParameters, ...parametersInYAMLConvertibleJSON],
-      blocks: upgradedBlocks,
-      workflowDefinitionVersion,
-      title,
-      description,
-      settings,
-      workflow,
-    };
-  }, [
-    nodes,
-    edges,
-    parameters,
-    parameterBaseline,
-    title,
-    description,
-    workflow,
-  ]);
+  const constructSaveData = useCallback(
+    (): WorkflowSaveData =>
+      buildWorkflowSaveData({
+        nodes,
+        edges,
+        parameters,
+        parameterBaseline,
+        title,
+        description,
+        workflow,
+      }),
+    [nodes, edges, parameters, parameterBaseline, title, description, workflow],
+  );
 
   // Studio unsaved-changes baseline: freeze a clean snapshot at the
   // first user interaction after a load/save, so post-load canvas
@@ -2700,8 +2485,9 @@ function FlowRenderer({
     () => ({
       workflowId: workflow.workflow_permanent_id ?? null,
       readOnly,
+      locked: !graphEditable,
     }),
-    [workflow.workflow_permanent_id, readOnly],
+    [workflow.workflow_permanent_id, readOnly, graphEditable],
   );
 
   return (

@@ -61,6 +61,7 @@ from skyvern.forge.sdk.core.escaped_secrets import decoding_stages
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.services import credentials as credentials_module
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
+from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import _recorded_task_nav_error_codes
 from skyvern.forge.sdk.workflow.models.credential_release import (
@@ -87,6 +88,7 @@ from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     CODE_TOOL_NAME,
+    EFFECT_UNKNOWN_DATA_KEY,
     PICKED_OPTION_DATA_KEY,
     REQUEST_RECORD_DATA_KEY,
     SemanticCommitStats,
@@ -146,7 +148,7 @@ from skyvern.forge.taskv3.tools import (
     pending_marker,
 )
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_value_of_parameter_if_secret_with_task
-from skyvern.webeye.browser_factory import _add_suggested_extension
+from skyvern.webeye.browser_factory import set_download_file_listener
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
 from skyvern.webeye.real_browser_state import RealBrowserState
@@ -160,6 +162,7 @@ from tests.unit._frame_document_fakes import (
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.ember_test_helpers import page_with_unprobeable_vendor_embedder
 from tests.unit.scoped_asyncio import ScopedAsyncio
+from tests.unit.scoped_time import ScopedTime
 from tests.unit.test_taskv3_loop import _ScriptedCaller
 
 
@@ -4807,6 +4810,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "off_viewport_unreachable_unnamed",
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
+        "off_screen_marked_dropped",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",
@@ -10699,39 +10703,39 @@ async def _prime(tools: list[Any]) -> None:
 class _GeneratedNameDownloadPage(_DownloadFakePage):
     """A browser that owns its downloads: the file lands under a generated id while the page named it."""
 
-    def __init__(self, downloads_dir: Path) -> None:
+    def __init__(self, downloads_dir: Path, page_name: str) -> None:
         super().__init__(downloads_dir)
-        self._download_listeners: list[Any] = []
-        self.context = MagicMock(spec=BrowserContext)
-
-    def on(self, event: str, callback: Any) -> None:
-        if event == "download":
-            self._download_listeners.append(callback)
-        super().on(event, callback)
-
-    def remove_listener(self, event: str, callback: Any) -> None:
-        if event == "download":
-            self._download_listeners.remove(callback)
+        self._page_name = page_name
+        self.context = MagicMock(spec=BrowserContext, pages=[self])
+        set_download_file_listener(self.context, use_website_name=True)
 
     async def click(self, selector: str, timeout: int | None = None) -> None:
+        stored = self._downloads_dir / "c5cf4832"
+        stored.write_bytes(b"x" * 46)
         download = SimpleNamespace(
-            suggested_filename="dl1_receipt.txt", path=AsyncMock(return_value=str(self._downloads_dir / "c5cf4832"))
+            suggested_filename=self._page_name, url="https://example.test/d", path=AsyncMock(return_value=stored)
         )
-        for listener in self._download_listeners:
-            listener(download)
-        (self._downloads_dir / "c5cf4832.txt").write_bytes(b"x" * 46)
+        self.events.fire("download", download)
         await super().click(selector, timeout=timeout)
 
 
 @pytest.mark.asyncio
-async def test_a_download_saved_under_a_generated_id_is_reported_by_the_pages_name(tmp_path: Path) -> None:
-    page = _GeneratedNameDownloadPage(tmp_path)
-    watch = DownloadFailureWatch(_fixed_page_provider(page))
-    tools = build_browser_tools(_fixed_page_provider(page), downloads_dir=str(tmp_path), download_failures=watch)
+@pytest.mark.parametrize(
+    ("page_name", "line"),
+    [
+        ("dl1_receipt.txt", "Downloaded: dl1_receipt.txt (46 B)"),
+        ("report%2F2025.txt", "Downloaded: report%2F2025.txt, saved as c5cf4832.txt (46 B)"),
+    ],
+)
+async def test_a_download_saved_under_a_generated_id_is_reported_by_the_pages_name(
+    tmp_path: Path, page_name: str, line: str
+) -> None:
+    """Catches a download line without the page's own name, by which the agent matches a file to the request."""
+    page = _GeneratedNameDownloadPage(tmp_path, page_name)
+    tools = build_browser_tools(_fixed_page_provider(page), downloads_dir=str(tmp_path))
     result = await _tool(tools, "click").handler({"selector": "#dl"})
-    watch.close()
 
-    assert "Downloaded: dl1_receipt.txt (46 B)" in result.content, result.content
+    assert line in result.content, result.content
 
 
 def _request_record_lines(result: ToolResult) -> str:
@@ -11085,7 +11089,7 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
         pytest.param("local", "statement.pdf", False, id="prior-local-partial-and-new-file-during-504"),
         pytest.param("local", "report.csv.zip", False, id="new-zip-polled-before-old-partial-finishes"),
         pytest.param("local", None, True, id="prior-zip-is-not-new-on-poll"),
-        pytest.param("local-guid", None, False, id="old-completed-guid-gains-pdf-extension"),
+        pytest.param("local-guid", None, False, id="old-completed-guid-gains-the-website-name"),
     ],
 )
 async def test_a_download_stored_only_in_the_browser_session_is_reported(
@@ -11102,9 +11106,9 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     partial = f"{old_report}.crdownload"
     completed = [earlier]
     downloading = [partial] if prior_partial == "session" else []
-    adds_pdf_extension = prior_partial == "local-guid"
+    gains_website_name = prior_partial == "local-guid"
     is_local = prior_partial in ("local", "local-guid")
-    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if adds_pdf_extension else "report.csv")
+    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if gains_website_name else "report.csv")
     local_partial = tmp_path / f"{local_report.name}.crdownload"
     download_baseline = [earlier, partial, old_report] if downloading else [earlier]
     if is_local:
@@ -11133,12 +11137,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
 
     async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
         poll_answers.append(await arrived())
-        if adds_pdf_extension:
-            _add_suggested_extension(
-                {"method": "Browser.downloadProgress", "params": {"guid": local_report.name, "state": "completed"}},
-                {local_report.name: "report.pdf"},
-                tmp_path,
-            )
+        if gains_website_name:
+            publish_unique_download(local_report, tmp_path, "report.pdf")
             poll_answers.append(await arrived())
         else:
             local_partial.rename(local_report)
@@ -11166,7 +11166,7 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
         downloads_dir=str(tmp_path),
         download_failures=watch,
         download_wait=AsyncMock(),
-        download_until=download_until if poll_before_rename or adds_pdf_extension else None,
+        download_until=download_until if poll_before_rename or gains_website_name else None,
         download_baseline=download_baseline,
         uses_cell_downloads=lambda: False,
     )
@@ -11183,8 +11183,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     assert "earlier.pdf" not in result.content
     if poll_before_rename:
         assert poll_answers == [bool(new_file)]
-    if adds_pdf_extension:
-        assert local_report.with_suffix(".pdf").read_bytes() == b"previous block"
+    if gains_website_name:
+        assert (tmp_path / "report.pdf").read_bytes() == b"previous block"
         assert poll_answers == [False, False]
 
 
@@ -16060,6 +16060,14 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         '<div style="cursor:pointer;display:inline-block">'
         '<span role="img" aria-hidden="true" style="pointer-events:none">'
         '<svg width="16" height="16"><title>Remove</title><rect width="16" height="16"/></svg></span></div>'
+        # The page's name for an icon can sit on its focusable wrapper; a labelled card's name is not its icon's.
+        '<span tabindex="0" aria-label="more actions">'
+        '<img src="/dots.png" width="4" height="18" style="cursor:pointer"></span>'
+        '<div tabindex="0" aria-label="Invoice card">Invoice 12'
+        '<canvas width="16" height="16" style="cursor:pointer"></canvas></div>'
+        # A wrapper around a picture and a CSS-drawn close icon names neither.
+        '<span tabindex="0" aria-label="Photo chip"><img src="/p.png" width="16" height="16">'
+        '<i style="display:inline-block;width:14px;height:14px;background:#c00;cursor:pointer"></i></span>'
         "</body></html>"
     )
     async with _live_page(html) as page:
@@ -16068,6 +16076,8 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         assert "'Photo 44'" in r.content and "'Delete'" in r.content, r.content
         # An icon font's role=img span around its svg is one graphic, so the ref is the wrapper that takes the click.
         assert " div 'Remove'" in r.content, r.content
+        assert " img 'more actions'" in r.content and " canvas ''" in r.content, r.content
+        assert " i ''" in r.content, r.content
 
 
 @_skip_no_browser
@@ -44449,11 +44459,39 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         '<button style="position:absolute;left:-9999px">Off</button>'
         '<button style="visibility:hidden">Vis1</button><button style="visibility:hidden">Vis2</button>'
         '<div style="display:none"><button>Z1</button><button>Z2</button><a href="#z">Z3</a></div>'
-        "</body></html>"
+        '<div style="width:100px;overflow:hidden"><div style="display:flex;width:300px"><div style="width:100px"></div>'
+        '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p></div>'
+        "</div></div></body></html>"
+    )
+    # Beside a marked, clipped pane: a marked but visible button, a pointer card the pane's 40 labels must not crowd
+    # out of the pointer-root cap, a marked list a scroll container inside the clip can bring into view, a fixed
+    # button and an open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own
+    # content.
+    beside = (
+        '<html><body><button aria-hidden="true">Marked</button>'
+        '<div style="cursor:pointer" onclick="0"><button>Buy</button><span style="cursor:pointer">Plan</span></div>'
+        '<div aria-hidden="true" style="height:60px;overflow:hidden"><div style="height:100%;overflow:auto">'
+        '<div style="height:400px"></div><button>Low</button></div></div>'
+        '<div style="width:100px;overflow:hidden;position:relative"><div style="display:flex;width:300px">'
+        '<div style="width:100px"></div>'
+        '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p>'
+        '<div id="pop" popover="manual" style="position:absolute;inset:60px auto auto 300px"><button>Popped</button></div>'
+        + "".join(
+            f'<input type="checkbox" id="o{i}"><label for="o{i}" style="cursor:pointer">Opt {i}</label>'
+            for i in range(40)
+        )
+        + '<button style="position:fixed;left:300px;top:10px">Float</button></div>'
+        '<div aria-hidden="true" style="width:100px;height:40px;overflow:auto"><div style="height:200px"></div>'
+        "<button>Deep</button><p>Deep pane</p></div>"
+        '</div></div><script>document.getElementById("pop").showPopover()</script></body></html>'
     )
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
+    async with _content_page(beside) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        r2 = await _tool(tools, "observe").handler({})
+        text = await _tool(tools, "get_html").handler({"format": "text"})
 
     assert r.status == "ok" and r.data is not None, r.content
     summary = r.data["summary"]
@@ -44465,6 +44503,17 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
     }, summary
     assert summary["hidden_dropped"] == 6, summary
     assert "note: the page has 6 control(s) that are present but not visible" in r.content, r.content
+    assert summary["off_screen_marked_dropped"] == 2, summary
+    assert r2.status == "ok" and r2.data is not None, r2.content
+    assert r2.data["summary"]["off_screen_marked_dropped"] == 43, r2.data["summary"]
+    assert "43 more controls are in the page" in r2.content, r2.content
+    refs = [line for line in (r.content + "\n" + r2.content).splitlines() if line.startswith("ref=")]
+    assert not [line for line in refs if any(w in line for w in ("Pay", "Card", "Opt ", "Deep"))], refs
+    shown = ("Marked", "Plan", "Low", "Float", "Popped")
+    assert [name for name in shown if not any(f"'{name}'" in line for line in refs)] == [], r2.content
+    assert text.status == "ok", text.content
+    assert [w for w in ("Card pane", "Pay", "Opt 1", "Deep") if w in text.content] == [], text.content
+    assert [w for w in ("Marked", "Low", "Float", "Popped") if w not in text.content] == [], text.content
 
 
 @_skip_no_browser
@@ -45988,6 +46037,7 @@ async def test_observe_names_an_icon_by_a_contenteditable_field_beside_it() -> N
         assert len(icons) == 2, r.content
         for expected in ("Alpha Contact", "Beta Contact"):
             assert sum(f"field={expected!r}" in line for line in icons) == 1, r.content
+            assert f"div/contenteditable {expected!r}" in r.content, r.content
         assert r.data["summary"]["duplicate_digest_lines"] == 0, r.data
 
 
@@ -48786,11 +48836,101 @@ async def test_type_into_a_slow_hidden_editor_proxy_does_not_time_out_or_claim_n
     assert surface.replace(" ", " ") == text
 
 
-def test_typing_timeout_grows_with_the_text_but_stays_bounded() -> None:
-    short = taskv3_tools._typing_timeout_ms("x" * 10)
-    assert short > taskv3_tools._ACTION_TIMEOUT_MS
-    assert taskv3_tools._typing_timeout_ms("x" * 400) > short
-    assert taskv3_tools._typing_timeout_ms("x" * 4000) == taskv3_tools._TYPING_TIMEOUT_CAP_MS
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "length", "driver_state", "limit_ms", "reply"),
+    [
+        ('<textarea id="t"></textarea>', 400, "", 114_750, "holds 120 of the text's 400 characters."),
+        (
+            '<textarea id="t"></textarea>',
+            4_000,
+            "",
+            120_000,
+            "holds 1048 of the text's 4000 characters and is still changing.",
+        ),
+        ('<textarea id="t"></textarea>', 122, "", 45_250, "holds 120 of the text's 122 characters."),
+        (
+            '<textarea id="t" oninput="this.value = this.value.toUpperCase()"></textarea>',
+            400,
+            "",
+            114_750,
+            f"holds a different value ('{'X' * 80}…').",
+        ),
+        ('<input id="t" type="password">', 400, "", 114_750, "holds a different value."),
+        ('<label id="t">PIN <input type="password" value="1"></label>', 0, "", 15_000, "holds a different value."),
+        (
+            '<textarea id="t"></textarea>',
+            100,
+            "element is not visible",
+            39_750,
+            "until it stopped changing; the driver last reported: element is not visible)",
+        ),
+        ('<textarea id="t"></textarea>', 100, "fill action done", 39_750, "typed into #t (the write ran out of time"),
+        (
+            '<input id="t" value="1" oninput="this.value = \'\'; this.disabled = true">',
+            0,
+            "element is not enabled",
+            15_000,
+            "until it stopped changing; the driver last reported: element is not enabled)",
+        ),
+        (
+            '<textarea id="t" oninput="this.disabled = true"></textarea>',
+            100,
+            "element is not enabled",
+            39_750,
+            "holds 99 of the text's 100 characters. The driver last reported: element is not enabled.",
+        ),
+    ],
+)
+async def test_type_waits_for_a_slow_field_after_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, field: str, length: int, driver_state: str, limit_ms: int, reply: str
+) -> None:
+    """A 15 s limit cut long answers off, the next call typed over a slow field, and a finished write was an error."""
+    fills: list[tuple[str, int]] = []
+    clock = ScopedTime()
+    # The browser stops after 120 characters. Only the longest text goes on, for longer than the wait.
+    arrived = itertools.count(88, 16) if length == 4_000 else itertools.chain([88, 104], itertools.repeat(120))
+    text = f"{'x' * 120} {'x' * 4_000}"[:length]
+
+    async def browser_types_on(seconds: float = 0) -> None:
+        clock.now += seconds
+        if not fills:
+            return
+        await page.eval_on_selector(
+            "#t",
+            """(target, value) => {
+                const field = target.control || target;
+                if (field.value.length < value.length) field.value = value;
+                field.dispatchEvent(new Event('input'));
+            }""",
+            fills[0][0][: next(arrived)],
+        )
+
+    async def slow_fill(_page: Page, _selector: str, value: str, *, timeout: int) -> None:
+        fills.append((value, timeout))
+        await browser_types_on()
+        raise _PlaywrightTimeout(
+            f'Page.fill: Timeout {timeout}ms exceeded.\nCall log:\n  - waiting for locator("#t")\n    - {driver_state}\n'
+        )
+
+    monkeypatch.setattr(input_dispatch, "fill", slow_fill)
+    monkeypatch.setattr(taskv3_tools, "asyncio", ScopedAsyncio(sleep=browser_types_on))
+    monkeypatch.setattr(taskv3_tools, "time", clock)
+    async with _content_page(field) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        result = await _tool(tools, "type").handler({"selector": "#t", "text": text, "clear": True})
+        held = await page.eval_on_selector("#t", "target => (target.control || target).value")
+
+    assert [limit for _, limit in fills] == [limit_ms]
+    outcome = ("ok", None) if held == text else ("error", "text_not_held")
+    assert (result.status, result.error_class) == outcome, result.content
+    assert not result.entry_unconfirmed
+    assert reply in result.content
+    # The rest of the text would land in the field of the next call.
+    assert bool((result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY)) == reply.endswith("still changing.")
+    assert "Timeout" not in result.content
+    assert "Call log" not in result.content
 
 
 @_skip_no_browser

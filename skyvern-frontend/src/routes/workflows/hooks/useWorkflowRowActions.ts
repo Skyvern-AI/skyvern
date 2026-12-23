@@ -3,9 +3,9 @@ import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AxiosError } from "axios";
-import { stringify as convertToYAML } from "yaml";
 import { useNodeCollapseStore } from "../editor/collapse/useNodeCollapseStore";
 import { convert } from "../editor/workflowEditorUtils";
+import { toBackendYaml } from "../importWorkflowYaml";
 import { useCreateWorkflowMutation } from "./useCreateWorkflowMutation";
 import { WorkflowApiResponse } from "../types/workflowTypes";
 import { WorkflowCreateYAMLRequest } from "../types/workflowYamlTypes";
@@ -188,7 +188,7 @@ function useWorkflowRowActions(workflow: WorkflowApiResponse) {
     const contents =
       type === "json"
         ? JSON.stringify(request, null, 2)
-        : convertToYAML(request);
+        : toBackendYaml(request);
     downloadFile(fileName, contents);
     toastBlankedHeaders(blankedHeaderNames, "export");
   }

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -19,10 +18,8 @@ from litellm.main import responses_api_bridge_check
 from litellm.types.llms.openai import ChatCompletionTextObject
 from litellm.utils import peek_reasoning_summary_aliases
 
-from skyvern.forge.sdk.api.llm.utils import is_anthropic_model
+from skyvern.forge.sdk.api.llm.utils import GPT_ROUTE_PREFIXES, gpt_cache_model, is_anthropic_model
 
-_GPT_ROUTE_PREFIXES = ("openai/responses/", "azure/responses/", "openai/", "azure/")
-_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?:-|$)")
 _EXPLICIT_BREAKPOINT = {"mode": "explicit"}
 # LiteLLM runs each fallback with the primary's kwargs, so a hop that does not reset these would
 # send the primary's credentials, endpoint and service tier to its own provider. A dict hop may set
@@ -89,21 +86,9 @@ class ExplicitCacheEnvelope:
         )
 
 
-def _gpt_cache_model(model: str) -> str | None:
-    normalized = model.lower()
-    for prefix in _GPT_ROUTE_PREFIXES:
-        if normalized.startswith(prefix):
-            normalized = normalized.removeprefix(prefix)
-            break
-    version = _GPT_VERSION.match(normalized)
-    if version is None or (int(version[1]), int(version[2] or 0)) < (5, 6):
-        return None
-    return normalized
-
-
 def responses_route_model(model: str) -> str:
     """Drop LiteLLM's ``responses/`` route marker, which only its chat bridge strips before the request."""
-    for prefix in _GPT_ROUTE_PREFIXES:
+    for prefix in GPT_ROUTE_PREFIXES:
         if prefix.endswith("/responses/") and model.startswith(prefix):
             return prefix.removesuffix("responses/") + model.removeprefix(prefix)
     return model
@@ -132,7 +117,7 @@ def _chain_sends_responses(base: dict[str, Any], fallbacks: list[str | dict[str,
     if any(isinstance(hop, dict) and not hop.keys() <= _ROUTER_HOP_KEYS for hop in fallbacks):
         return False
     hops = [base, *({**base, **({"model": hop} if isinstance(hop, str) else hop)} for hop in fallbacks)]
-    return all(_gpt_cache_model(hop["model"]) and _hop_sends_responses(hop) for hop in hops)
+    return all(gpt_cache_model(hop["model"]) and _hop_sends_responses(hop) for hop in hops)
 
 
 def _chain_shares_reasoning(base: dict[str, Any], fallbacks: list[str | dict[str, Any]]) -> bool:
@@ -154,7 +139,7 @@ def _reasoning_origin(item: object) -> str | None:
 def is_replayable_reasoning(item: object) -> bool:
     """GPT reasoning the explicit cache envelope sends back to the model that returned it."""
     origin = _reasoning_origin(item)
-    return origin is not None and _gpt_cache_model(origin) is not None
+    return origin is not None and gpt_cache_model(origin) is not None
 
 
 def _attach_reasoning(items: list[TResponseInputItem], messages: list[Any], model: str) -> None:
@@ -264,7 +249,7 @@ def build_explicit_cache_envelope(
         return None
     if not system_instructions.cache_namespace or not system_instructions.stable_prefix:
         return None
-    normalized_model = _gpt_cache_model(model)
+    normalized_model = gpt_cache_model(model)
     if normalized_model is None:
         return None
     if model_settings.extra_body is not None and not isinstance(model_settings.extra_body, dict):

@@ -29,7 +29,7 @@ import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTexta
 import { Badge } from "@/components/ui/badge";
 import CloudContext from "@/store/CloudContext";
 
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { GmailAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { type EmailTransport } from "@/routes/workflows/types/workflowTypes";
 
 import {
@@ -75,10 +75,10 @@ function SendEmailEditorBody({
 // The Gmail trigger passes the whole email as the `email` input; `id` is its Gmail message ID.
 const TRIGGER_EMAIL_ID = "{{ email.id }}";
 
-// An Outlook send is one Microsoft Graph request capped at 4 MB, carrying the message (attachments already
-// base64-encoded) base64-encoded again, so about 2 MB of attachments fit.
+// Microsoft lets an app upload bigger attachments only with its mail write permission, which Integrations calls
+// email organization.
 const connectedAttachmentsHelp = (transport: EmailTransport) =>
-  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to ${transport === "outlook" ? 2 : 25} MB in all.`;
+  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to 25 MB in all.${transport === "outlook" ? " More than 2 MB needs email organization enabled for the account on Integrations." : ""}`;
 
 const PLATFORM_SMTP_SECRET_FIELDS = [
   ["smtpHostSecretParameterKey", "smtp_host"],
@@ -118,7 +118,6 @@ function SendEmailFields({
     transport,
     credentialId,
     credentialSource,
-    connectionId,
     replyToMessageId,
     cc,
     bcc,
@@ -458,32 +457,21 @@ function SendEmailFields({
             </Label>
             <HelpTooltip content="The email is sent from this account. Only accounts connected for sending on the Integrations page are listed." />
           </div>
-          <CredentialSourceSelector
-            provider="gmail"
+          <GmailAccountSelector
             purpose={data.replyToMessageId ? "reply" : "send"}
             nodeId={blockId}
             credentialId={credentialId}
             credentialSource={credentialSource ?? "native"}
-            connectionId={connectionId ?? ""}
             disabled={!editable}
-            onChange={(source, id) =>
-              update(
-                source === "native"
-                  ? {
-                      credentialSource: "native",
-                      connectionId: "",
-                      credentialId: id,
-                      ...(id &&
-                        credentialId &&
-                        id !== credentialId && { replyToMessageId: "" }),
-                    }
-                  : {
-                      credentialSource: "nango",
-                      connectionId: id,
-                      credentialId: "",
-                      replyToMessageId: "",
-                    },
-              )
+            onChange={(id) =>
+              update({
+                credentialSource: "native",
+                connectionId: "",
+                credentialId: id,
+                ...(id &&
+                  credentialId &&
+                  id !== credentialId && { replyToMessageId: "" }),
+              })
             }
           />
         </div>

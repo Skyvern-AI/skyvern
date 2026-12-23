@@ -1,6 +1,6 @@
 import {
+  useWorkflowFieldsReadOnly,
   useWorkflowScopeId,
-  useWorkflowScopeReadOnly,
 } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { useDeferredLockedEdit } from "@/hooks/useDeferredLockedEdit";
 import CodeMirror, { EditorView, type Extension } from "@uiw/react-codemirror";
@@ -98,7 +98,7 @@ function CodeEditorImpl({
   // undefined.
   const safeValue = value ?? "";
   const workflowId = useWorkflowScopeId();
-  const scopeReadOnly = useWorkflowScopeReadOnly();
+  const scopeReadOnly = useWorkflowFieldsReadOnly();
   const {
     value: internalValue,
     onChange: handleChange,

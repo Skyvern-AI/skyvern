@@ -444,10 +444,11 @@ Skyvern can drive a Chrome on your machine, with its cookies, sign-ins and exten
 ### Let Cloud runs use your Chrome
 
 ```bash
-skyvern browser serve --use-local-profile --tunnel --api-key "$SKYVERN_API_KEY"
+export SKYVERN_API_KEY="your-api-key"
+skyvern browser serve --use-local-profile --tunnel
 ```
 
-This starts Chrome, copies the logins from your local Chrome profile, and opens an ngrok tunnel (install and authenticate [ngrok](https://ngrok.com/download) first). Pass the printed **CDP URL** (`wss://…/devtools/browser/…`) as `browser_address`, and send your `--api-key` value as `x-api-key` in `cdp_connect_headers`:
+This starts Chrome, copies the logins from your local Chrome profile, and opens an ngrok tunnel (install and authenticate [ngrok](https://ngrok.com/download) first). Pass the printed **CDP URL** (`wss://…/devtools/browser/…`) as `browser_address`, and send the same API key as `x-api-key` in `cdp_connect_headers`:
 
 ```bash
 curl -X POST "https://api.skyvern.com/v1/run/tasks" \

@@ -267,6 +267,7 @@ class BuildTestPacketRun(BaseModel):
     browser: BuildTestPacketRunBrowser | None = None
     execution_source: dict[str, Any] | None = None
     browser_start: dict[str, Any] | None = None
+    fixed_ip: str | None = None
     loop_inputs: LoopInputs | LoopInputsUnavailable | None = None
     credits_used: int | None = None
 

@@ -60,6 +60,7 @@ from skyvern.schemas.proxy_pinning import ProxyObservabilityField, RedactedProxy
 from skyvern.schemas.runs import GeoTarget
 from skyvern.utils import secret_scrub
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, clear_session_scrub_values
+from skyvern.utils.strings import escape_page_attribute, escape_page_text
 
 _FAKE_CREDENTIAL = "fake-pa55w0rd-7x9"
 _REDACTED = "****"
@@ -615,7 +616,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
     workflow_mask: bool,
 ) -> None:
     workflow_value = 'synthetic-workflow-credential<& /"\\\n'
-    runtime_value = "synthetic-runtime-credential"
+    runtime_value = "synthetic-runtime-credential's"
     monkeypatch.setattr(settings, "ENABLE_SECRET_ARTIFACT_REDACTION", global_mask)
     manager = workflow_context_manager_factory(
         workflow_run_id="wr_diagnostic",
@@ -629,10 +630,15 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
     _register_credential(_FAKE_CREDENTIAL)
     model = _DiagnosticModel(detail=runtime_value, number=483920)
     opaque = _RenderedDiagnostic(runtime_value)
-    variants = secret_scrub.encoded_secret_variants(workflow_value)
+    variants = [
+        escape_page_text(workflow_value),
+        escape_page_attribute(workflow_value),
+        *secret_scrub.encoded_secret_variants(workflow_value),
+    ]
     response = {
         f"key:{workflow_value}": {"models": [model]},
         "forms": variants,
+        "literal": repr(f'"{runtime_value}"'),
         "numbers": [483920, 483920.0, Decimal("483920"), 587],
         "short": "q7",
         "safe": [42, 1.25, True, False, None],
@@ -673,7 +679,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
     emitted = registered_log_stream.getvalue()
     for output in (emitted, persisted):
         assert "synthetic-workflow-credential" not in output
-        assert runtime_value not in output
+        assert "synthetic-runtime-credential" not in output
         assert _FAKE_CREDENTIAL not in output
         assert "JORDAN" not in output and "010-0123" not in output
         assert "changed after capture" not in output

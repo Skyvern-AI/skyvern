@@ -14,6 +14,7 @@ import hashlib
 import html
 import inspect
 import io
+import itertools
 import json
 import keyword
 import os
@@ -82,6 +83,7 @@ from jinja2.visitor import NodeTransformer
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from opentelemetry import trace as otel_trace
+from PIL import UnidentifiedImageError
 from playwright.async_api import BrowserContext, CDPSession, Download
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Frame, Locator, Page
@@ -102,7 +104,6 @@ from skyvern.constants import (
     AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT,
     BROWSER_DOWNLOADING_SUFFIX,
     EMBER_RUN_CREATOR,
-    EMBER_TEST_RUN_UNSUPPORTED_CODE,
     FILE_PARSE_STEP_TIMEOUT_SECONDS,
     FILE_PARSER_LLM_CALL_TIMEOUT_SECONDS,
     GET_DOWNLOADED_FILES_TIMEOUT,
@@ -110,12 +111,7 @@ from skyvern.constants import (
     MAX_PDF_OCR_PAGES,
     MAX_UPLOAD_FILE_COUNT,
     NAVIGATION_MAX_RETRY_TIME,
-    PDF_OCR_FALLBACK_RENDER_RESOLUTION,
-    PDF_OCR_MAX_PAGE_IMAGE_BYTES,
-    PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX,
-    PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
     PDF_OCR_PAGE_CONCURRENCY,
-    PDF_OCR_RENDER_RESOLUTION,
     PDF_OCR_TOTAL_TIMEOUT_SECONDS,
     PROXY_TRANSPORT_NAV_ERRORS,
     SAVE_DOWNLOADED_FILES_TIMEOUT,
@@ -213,6 +209,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     InvalidLLMResponseType,
     LLMProviderErrorRetryableTask,
     USOnlyModelRequiredError,
+    VisionModelRequiredError,
     cause_type_name,
 )
 from skyvern.forge.sdk.api.llm.schema_validator import (
@@ -242,7 +239,7 @@ from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.credential_site_policy import LoginSite, describe_release_scope
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
-from skyvern.forge.sdk.db.enums import PERSON_STARTED_TRIGGER_TYPES, TaskType, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.exceptions import NotFoundError
 from skyvern.forge.sdk.db.id import generate_action_id, generate_workflow_run_id
 from skyvern.forge.sdk.db.repositories.google_oauth import DISPATCH_ACCEPTED, DISPATCH_FAILED, GmailSendDispatch
@@ -262,7 +259,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
-from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status
@@ -278,10 +275,12 @@ from skyvern.forge.sdk.utils.capped_subprocess import (
     hit_resource_limit,
     run_in_capped_subprocess,
 )
+from skyvern.forge.sdk.utils.model_pictures import MAX_REQUEST_PICTURE_BYTES, image_file_pictures, parts_to_read_again
 from skyvern.forge.sdk.utils.pdf_parser import (
     PdfExtractStats,
     extract_pdf_file,
-    render_pdf_pages_as_images,
+    pages_not_read_note,
+    render_pdf_pages_for_model,
     scrambled_text_layer_reason,
     validate_pdf_file,
 )
@@ -382,8 +381,10 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     is_element_handle,
     json_safe_recorder_output,
     navigation_observation_from_exception,
+    observe_visibility_wait,
     page_shows_sign_in_form,
     user_code_line_from_exception,
+    visibility_wait_superseded,
 )
 from skyvern.forge.sdk.workflow.models.code_block_recording import (
     CodeBlockActionRecording,
@@ -443,16 +444,10 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import requested_timezone_id
 from skyvern.schemas.emails import (
-    CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON,
-    CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON,
-    CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON,
-    CONNECTED_ACCOUNT_RESAVE_REASON,
     EmailBodyFormat,
     EmailTransport,
-    GmailHopRefusal,
     GmailSendErrorCode,
     GmailSendOutcome,
-    is_connected_gmail_id,
 )
 from skyvern.schemas.runs import RunEngine, read_browser_type
 from skyvern.schemas.self_heal import HealClassification, HealSkipReason, HealStatus, OutputObligation
@@ -485,6 +480,9 @@ from skyvern.schemas.workflows import (
 from skyvern.services import otp_email, otp_service, planner_levers
 from skyvern.services.email.gmail import GMAIL_MAX_MESSAGE_BYTES, GmailSendResult, send_raw_message
 from skyvern.services.email.gmail_client import GMAIL_API_BASE, GMAIL_RATE_LIMIT_REASONS, GmailAPIError, get_json
+from skyvern.services.email.outlook import OutlookDraftFailed
+from skyvern.services.email.outlook import create_draft_with_attachments as create_outlook_draft
+from skyvern.services.email.outlook import send_draft as send_outlook_draft
 from skyvern.services.email.outlook import send_raw_message as send_outlook_message
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
 from skyvern.utils.contained_effects import contained_effect
@@ -509,10 +507,12 @@ from skyvern.utils.url_validators import (
     prepend_scheme_and_validate_url,
     redact_url_for_display,
     resolve_fetch_host_ips,
+    validate_fetch_url,
 )
 from skyvern.webeye import dialog_handler
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus, GotoUrlAction, KeypressAction, WebAction
+from skyvern.webeye.actions.key_names import NON_TYPING_KEYS, split_key_chord
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_driver_errors import is_driver_error
 from skyvern.webeye.browser_engine import is_any_engine_error
@@ -556,6 +556,7 @@ from skyvern.webeye.navigation import (
     navigate_with_retry,
     record_task_nav_error_code,
     redact_url_secrets,
+    revalidate_redirect_chain,
 )
 from skyvern.webeye.playwright_input import playwright_input_defaults_for_page
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
@@ -2396,15 +2397,22 @@ class Block(BaseModel, abc.ABC):
         current_index: int | None = None,
         **kwargs: dict,
     ) -> BlockResult:
-        result = await self._execute_to_block_result(
-            workflow_run_id,
-            parent_workflow_run_block_id,
-            organization_id,
-            browser_session_id,
-            current_value,
-            current_index,
-            **kwargs,
-        )
+        if (context := skyvern_context.current()) is not None:
+            previous_typing_block = context.typing_block
+            context.typing_block = None
+        try:
+            result = await self._execute_to_block_result(
+                workflow_run_id,
+                parent_workflow_run_block_id,
+                organization_id,
+                browser_session_id,
+                current_value,
+                current_index,
+                **kwargs,
+            )
+        finally:
+            if context is not None:
+                context.typing_block = previous_typing_block
         self.record_result_outcome(workflow_run_id, result)
         return result
 
@@ -2528,6 +2536,26 @@ class Block(BaseModel, abc.ABC):
                     success=False,
                     failure_reason=None,
                     status=BlockStatus.skipped if observed_status == BlockStatus.completed else observed_status,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                    can_continue_after_failure=False,
+                )
+            refusal_reason = await _block_refusal_reason(organization_id)
+            if refusal_reason:
+                LOG.info(
+                    "Refusing block execution",
+                    workflow_run_id=workflow_run_id,
+                    block_label=self.label,
+                    block_type=self.block_type,
+                    refusal_reason=refusal_reason,
+                )
+                await self._invalidate_stale_output_on_failure(
+                    workflow_run_id, current_index, include_missing_value_guard=True
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=refusal_reason,
+                    status=BlockStatus.terminated,
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
                     can_continue_after_failure=False,
@@ -2708,6 +2736,16 @@ def running_after_browser_loss(workflow_run_id: str) -> Iterator[None]:
 
 def _runs_after_browser_loss(workflow_run_id: str) -> bool:
     return _finally_after_browser_loss_run_id.get() == workflow_run_id
+
+
+async def _block_refusal_reason(organization_id: str | None) -> str | None:
+    # Anything but a reason lets the block run: a check that breaks must not stop every organization's runs.
+    try:
+        reason = await app.AGENT_FUNCTION.block_refusal_reason(organization_id)
+    except Exception:
+        LOG.warning("Block refusal check failed; executing the block", organization_id=organization_id, exc_info=True)
+        return None
+    return reason if isinstance(reason, str) else None
 
 
 def _run_lost_its_browser(workflow_run_id: str) -> bool:
@@ -6221,29 +6259,6 @@ _EXECUTED_CALL_DESCRIPTION_MAX_CHARS = 160
 _WITHHELD_CALL_DESCRIPTION = "(description withheld)"
 _WITHHELD_KEY = "(key withheld)"
 _DRIVE_CREDENTIAL_UNAVAILABLE_REASON = "Google Drive credential is not connected or is missing required scopes."
-_NON_TYPING_KEYS = frozenset(
-    {
-        "Enter",
-        "Tab",
-        "Escape",
-        "Backspace",
-        "Delete",
-        "Home",
-        "End",
-        "PageUp",
-        "PageDown",
-        "ArrowUp",
-        "ArrowDown",
-        "ArrowLeft",
-        "ArrowRight",
-        "Shift",
-        "Control",
-        "Alt",
-        "Meta",
-        "ControlOrMeta",
-        *(f"F{number}" for number in range(1, 13)),
-    }
-)
 
 
 def _withhold_typed_keys(action: Action, description: str) -> str:
@@ -6251,7 +6266,7 @@ def _withhold_typed_keys(action: Action, description: str) -> str:
     if not isinstance(action, KeypressAction):
         return description
     for key in action.keys:
-        if any(part not in _NON_TYPING_KEYS for part in key.split("+")):
+        if any(part.lower() not in NON_TYPING_KEYS for part in split_key_chord(key)):
             return (
                 description.removesuffix(key) + _WITHHELD_KEY
                 if description.endswith(key)
@@ -7918,6 +7933,8 @@ def _bind_code_block_open_page(
         resolved = resolve_open_page_href(url, page.url)
         if urlsplit(resolved).scheme not in ("http", "https"):
             raise ValueError(f"open_page can only open an http(s) URL, not {url!r}.")
+        if settings.ENABLE_URL_VALIDATION:
+            resolved = await asyncio.to_thread(validate_fetch_url, resolved)
         open_tabs = await open_page_tab_count(_raw_code_block_page(page), browser_state)
         if open_page_cap_reached(open_tabs):
             raise RuntimeError(open_page_cap_error(open_tabs))
@@ -7928,7 +7945,9 @@ def _bind_code_block_open_page(
         else:
             opened = await page.context.new_page()
         try:
-            await opened.goto(resolved)
+            response = await opened.goto(resolved)
+            if settings.ENABLE_URL_VALIDATION:
+                await revalidate_redirect_chain(response, validate_fetch_url)
         except BaseException:
             with contextlib.suppress(Exception):
                 await opened.close()
@@ -11802,6 +11821,12 @@ async def wrapper({default_args}):
                                 workflow_run_block_id=workflow_run_block_id,
                                 organization_id=organization_id,
                             )
+                            if secure_failure.visibility_wait_observation is not None:
+                                # Only the block row carries it, as on the inline runner.
+                                failure_output = {
+                                    **failure_output,
+                                    "visibility_wait_observation": asdict(secure_failure.visibility_wait_observation),
+                                }
                             return await self.build_block_result(
                                 success=False,
                                 failure_reason=_with_fallback_note(secure_failure_reason, note),
@@ -12223,6 +12248,8 @@ async def wrapper({default_args}):
                 )
             failing_line = user_code_line_from_exception(e)
             failing_tab = recording_page.failing_tab(e)
+            # Read before the diagnostic calls below, which the recorder also counts as calls after the wait.
+            wait_superseded = visibility_wait_superseded(e)
             declared_error = self._extract_declared_error(e, workflow_run_context)
             if declared_error is not None:
                 await recorder.persist(recorder.recorded_actions())
@@ -12391,6 +12418,9 @@ async def wrapper({default_args}):
                 # CancelledError is a BaseException on the supported Python (>=3.11) and is not caught
                 # here, so cancellation still propagates while every other failure stays fail-open.
                 LOG.debug("codeblock.locator_probe failed open; original failure preserved", exc_info=True)
+            # Asked first: on a page with a slow selector the reads below can keep it past its time limit.
+            inline_sign_in_form_visible = await page_shows_sign_in_form(failing_tab or page)
+            inline_visibility_wait_observation = await observe_visibility_wait(e, superseded=wait_superseded)
             recorded = recorder.recorded_actions()
             if recorder.last_recorded_exception() is not e:
                 # The exception did not come from a recorded page call; add a synthetic failure row.
@@ -12477,12 +12507,18 @@ async def wrapper({default_args}):
                     organization_id=organization_id,
                 )
                 block_row_output = download_aware_failure_output or failure_output
-                if code_failure is not None or inline_navigation_observation is not None:
+                if (
+                    code_failure is not None
+                    or inline_navigation_observation is not None
+                    or inline_visibility_wait_observation is not None
+                ):
                     # Only the block row carries these, for the run view and the run's errors list: what later
                     # blocks and loop outputs read stays the recorded value above.
                     block_row_output = dict(block_row_output or build_block_failure_output(failure_reason, []))
                     if inline_navigation_observation is not None:
                         block_row_output["navigation_observation"] = asdict(inline_navigation_observation)
+                    if inline_visibility_wait_observation is not None:
+                        block_row_output["visibility_wait_observation"] = asdict(inline_visibility_wait_observation)
                     if code_failure is not None:
                         block_row_output["code_failure"] = code_failure
                 return await self.build_block_result(
@@ -12508,7 +12544,7 @@ async def wrapper({default_args}):
                 is_first_resolution=not secure_resolution_started,
                 classification=legacy_classification,
                 failed_nav_error_code=inline_nav_code,
-                sign_in_form_visible=await page_shows_sign_in_form(failing_tab or page),
+                sign_in_form_visible=inline_sign_in_form_visible,
                 recorder=recorder,
                 workflow_run_context=workflow_run_context,
                 workflow_run_id=workflow_run_id,
@@ -15192,9 +15228,9 @@ def _send_via_custom_smtp(
 
 
 GMAIL_MAX_ATTACHMENT_TOTAL_MB = 25
-OUTLOOK_MAX_ATTACHMENT_TOTAL_MB = 2
+OUTLOOK_MAX_ATTACHMENT_TOTAL_MB = 25
 # Microsoft Graph refuses a write request over 4 MB, and sendMail base64-encodes the whole message, whose attachments
-# are already base64-encoded inside it, so about 2.2 MB of attachments fit.
+# are already base64-encoded inside it, so about 2.2 MB of attachments fit. A bigger email goes through a draft.
 OUTLOOK_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 _SMTP_ACCEPTED_OUTPUT = {"transport": EmailTransport.SMTP.value, "outcome": GmailSendOutcome.ACCEPTED.value}
 _SMTP_FAILED_OUTPUT = {"transport": EmailTransport.SMTP.value, "outcome": GmailSendOutcome.FAILED.value}
@@ -15239,25 +15275,7 @@ GMAIL_SEND_FAILURE_MESSAGES: dict[GmailSendErrorCode, str] = {
     GmailSendErrorCode.INTERNAL_ERROR: "The email could not be prepared. Nothing was sent.",
 }
 
-# The trigger kinds a connected account's capability may be prepared for; never for the rest. A child run carries
-# its chain root's kind, so admitting a kind admits that kind's children too.
-_CONNECTED_ACCOUNT_TRIGGER_TYPES = PERSON_STARTED_TRIGGER_TYPES | frozenset(
-    {WorkflowRunTriggerType.scheduled, WorkflowRunTriggerType.event}
-)
-
-
-async def _is_unsupported_connected_account_run(workflow_run_id: str, organization_id: str) -> bool:
-    """Whether this run's trigger kind can never hold the capability; an unreadable run reads as neither."""
-    try:
-        run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id, organization_id=organization_id)
-    except Exception:  # noqa: BLE001 - only the wording of a refusal depends on this.
-        return False
-    return run is not None and run.trigger_type not in _CONNECTED_ACCOUNT_TRIGGER_TYPES
-
-
-_CONNECTED_ACCOUNT_RECONNECT_MESSAGE = f"{CONNECT_ACCOUNT_DIRECTLY} Nothing was sent."
-
-_CONNECTED_ACCOUNT_RESAVE_MESSAGE = f"{CONNECTED_ACCOUNT_RESAVE_REASON} Nothing was sent."
+_RETIRED_ACCOUNT_MESSAGE = f"{CONNECT_ACCOUNT_DIRECTLY} Nothing was sent."
 
 _GMAIL_AUTHORIZATION_ERROR_CODES: dict[google_oauth_service.GmailSendAuthorizationStatus, GmailSendErrorCode] = {
     google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION: GmailSendErrorCode.CONFIGURATION,
@@ -15278,7 +15296,6 @@ class _GmailSendRefused(Exception):
         error_code: GmailSendErrorCode,
         failure_reason: str | None = None,
         render_failure: dict[str, Any] | None = None,
-        block_error_codes: list[str] | None = None,
         *,
         account_problem: bool | None = None,
     ) -> None:
@@ -15286,7 +15303,6 @@ class _GmailSendRefused(Exception):
         self.error_code = error_code
         self.failure_reason = failure_reason or GMAIL_SEND_FAILURE_MESSAGES[error_code]
         self.render_failure = render_failure
-        self.block_error_codes = block_error_codes
         # False for a refusal that shares an account code but that no change of account can fix.
         self.account_problem = error_code in _ACCOUNT_ERROR_CODES if account_problem is None else account_problem
 
@@ -15483,7 +15499,7 @@ class SendEmailBlock(Block):
     # credential_id; sender and the smtp_* settings are not used.
     transport: EmailTransport | None = None
     credential_id: str | None = None
-    # With nango, the message is sent from the connected account named by connection_id instead of credential_id.
+    # "nango" is a retired source that saved workflows still hold, with its account in connection_id. It cannot run.
     credential_source: Literal["native", "nango"] = "native"
     connection_id: str | None = None
     reply_to_message_id: str | None = None
@@ -15952,48 +15968,8 @@ class SendEmailBlock(Block):
         except Exception as exc:
             raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
 
-        is_connected_account = self.credential_source == "nango"
-        credential_id = ((self.connection_id if is_connected_account else self.credential_id) or "").strip()
-        if not credential_id or (
-            is_connected_account
-            and (len(credential_id) > 64 or any(marker in credential_id for marker in ("{{", "{%", "{#")))
-        ):
-            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
-        if is_connected_account and self.reply_to_message_id:
-            raise _GmailSendRefused(
-                GmailSendErrorCode.CONFIGURATION,
-                "Replying to a message needs a Google account connected on the Integrations page. Nothing was sent.",
-                account_problem=False,
-            )
-        if is_connected_account and not workflow_run_context.get_gmail_hop_token(self.label):
-            refusal = workflow_run_context.get_gmail_hop_refusal(self.label)
-            if refusal == GmailHopRefusal.reconnect:
-                raise _GmailSendRefused(GmailSendErrorCode.RECONNECT, _CONNECTED_ACCOUNT_RECONNECT_MESSAGE)
-            if refusal == GmailHopRefusal.resave_required:
-                raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, _CONNECTED_ACCOUNT_RESAVE_MESSAGE)
-            if refusal == GmailHopRefusal.owner_unconfirmed:
-                raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION,
-                    f"{CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON} Nothing was sent.",
-                    account_problem=False,
-                )
-            if refusal == GmailHopRefusal.ember_test_run:
-                raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION,
-                    f"{CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON} Nothing was sent.",
-                    block_error_codes=[EMBER_TEST_RUN_UNSUPPORTED_CODE],
-                    account_problem=False,
-                )
-            if refusal == GmailHopRefusal.run_not_supported or (
-                refusal is None and await _is_unsupported_connected_account_run(workflow_run_id, organization_id)
-            ):
-                raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION,
-                    "This Gmail account cannot send in a run started with an API key, or in a webhook, job recipe or "
-                    "directory submission run; use a natively connected Google account for those. For a scheduled run, "
-                    "open the schedule on the Schedules page and save it. Nothing was sent.",
-                    account_problem=False,
-                )
+        credential_id = (self.credential_id or "").strip()
+        if not credential_id:
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
         to = self._resolve_recipient_entries(self.recipients, workflow_run_context)
         cc = self._resolve_recipient_entries(self.cc, workflow_run_context)
@@ -16105,35 +16081,29 @@ class SendEmailBlock(Block):
                 workflow_run_context, workflow_run_id, organization_id, staging_dir
             )
 
-            # A connected account is authorized server-side, which also sets From to its verified address.
-            authorization = None
-            if not is_connected_account:
-                authorization = reply_authorization or await google_oauth_service.resolve_gmail_send_authorization(
-                    organization_id, credential_id
-                )
-                if (
-                    authorization.status != google_oauth_service.GmailSendAuthorizationStatus.READY
-                    or not authorization.access_token
-                    or not authorization.from_address
-                ):
-                    if is_connected_gmail_id(credential_id):
-                        raise _GmailSendRefused(
-                            GmailSendErrorCode.CONFIGURATION,
-                            f"{CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON} Nothing was sent.",
-                        )
-                    if authorization.status == google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION:
-                        raise _GmailSendRefused(
-                            GmailSendErrorCode.CONFIGURATION,
-                            await google_oauth_service.describe_credential_failure(
-                                organization_id,
-                                credential_id,
-                                visible_reason=GMAIL_SEND_FAILURE_MESSAGES[GmailSendErrorCode.CONFIGURATION],
-                            )
-                            + " Nothing was sent.",
-                        )
+            authorization = reply_authorization or await google_oauth_service.resolve_gmail_send_authorization(
+                organization_id, credential_id
+            )
+            if (
+                authorization.status != google_oauth_service.GmailSendAuthorizationStatus.READY
+                or not authorization.access_token
+                or not authorization.from_address
+            ):
+                if is_retired_account_id(credential_id):
+                    raise _GmailSendRefused(GmailSendErrorCode.RECONNECT, _RETIRED_ACCOUNT_MESSAGE)
+                if authorization.status == google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION:
                     raise _GmailSendRefused(
-                        _GMAIL_AUTHORIZATION_ERROR_CODES.get(authorization.status, GmailSendErrorCode.INTERNAL_ERROR)
+                        GmailSendErrorCode.CONFIGURATION,
+                        await google_oauth_service.describe_credential_failure(
+                            organization_id,
+                            credential_id,
+                            visible_reason=GMAIL_SEND_FAILURE_MESSAGES[GmailSendErrorCode.CONFIGURATION],
+                        )
+                        + " Nothing was sent.",
                     )
+                raise _GmailSendRefused(
+                    _GMAIL_AUTHORIZATION_ERROR_CODES.get(authorization.status, GmailSendErrorCode.INTERNAL_ERROR)
+                )
 
             body = self.body
             if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
@@ -16141,7 +16111,7 @@ class SendEmailBlock(Block):
             try:
                 mime_bytes, message = await asyncio.to_thread(
                     _build_gmail_message_bytes,
-                    from_address=authorization.from_address if authorization else None,
+                    from_address=authorization.from_address,
                     to=to,
                     cc=cc,
                     bcc=bcc,
@@ -16188,16 +16158,7 @@ class SendEmailBlock(Block):
 
         # From here the claim row is the record: a cancellation or crash leaves it unresolved, which reads as unknown.
         try:
-            if authorization is None:
-                result = await app.AGENT_FUNCTION.send_gmail_for_run(
-                    organization_id=organization_id,
-                    workflow_run_id=workflow_run_id,
-                    workflow_run_block_id=workflow_run_block_id,
-                    connection_id=credential_id,
-                    hop_token=workflow_run_context.get_gmail_hop_token(self.label),
-                    mime_bytes=mime_bytes,
-                )
-            elif thread_id:
+            if thread_id:
                 result = await send_raw_message(authorization.access_token or "", mime_bytes, thread_id=thread_id)
             else:
                 result = await send_raw_message(authorization.access_token or "", mime_bytes)
@@ -16305,8 +16266,26 @@ class SendEmailBlock(Block):
             except ValueError:
                 raise _GmailSendRefused(GmailSendErrorCode.INVALID_HEADER) from None
         sent.update(_sent_message_fields(message, self.secret_redactor(workflow_run_context), copies=True))
-        if (len(mime_bytes) + 2) // 3 * 4 > OUTLOOK_MAX_REQUEST_BYTES:
-            raise _attachments_too_large(EmailTransport.OUTLOOK)
+        needs_draft = (len(mime_bytes) + 2) // 3 * 4 > OUTLOOK_MAX_REQUEST_BYTES
+        if needs_draft:
+            try:
+                access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
+                    organization_id=organization_id,
+                    credential_id=credential_id,
+                    required_scopes=["Mail.Send", "Mail.ReadWrite"],
+                    scope_profile="outlook_mail",
+                    force_refresh=True,
+                    workflow_run_id=workflow_run_id,
+                )
+            except microsoft_oauth_service.MicrosoftSendRunRefused as exc:
+                raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, str(exc), account_problem=False) from None
+            if not access_token:
+                raise _GmailSendRefused(
+                    GmailSendErrorCode.MISSING_SCOPE,
+                    "Outlook needs one more permission to send more than about 2 MB of attachments. On the Integrations "
+                    "page, choose Enable email organization for this account, then run the workflow again. "
+                    "Nothing was sent.",
+                )
 
         if existing is None:
             claim = await _gmail_send_state(
@@ -16335,19 +16314,39 @@ class SendEmailBlock(Block):
             return GmailSendResult(
                 outcome, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN if outcome == GmailSendOutcome.UNKNOWN else None
             ), True
+
+        async def record(result: GmailSendResult) -> None:
+            try:
+                await repository.finalize_outlook_send_dispatch(
+                    dispatch_id=dispatch_id,
+                    status=result.outcome.value,
+                    error_code=result.error_code,
+                    provider_status=result.provider_status,
+                )
+            except Exception as exc:
+                LOG.warning("SendEmailBlock failed to record Outlook send outcome", error_type=type(exc).__name__)
+
+        draft_id: str | None = None
+        if needs_draft:
+            not_sent = GmailSendResult(GmailSendOutcome.FAILED, error_code=GmailSendErrorCode.INTERNAL_ERROR)
+            try:
+                draft_id = await create_outlook_draft(access_token, message)
+            except asyncio.CancelledError:
+                await asyncio.shield(record(not_sent))
+                raise
+            except Exception as exc:
+                result = exc.result if isinstance(exc, OutlookDraftFailed) else not_sent
+                await record(result)
+                return result, False
         try:
-            result = await send_outlook_message(access_token, mime_bytes)
+            result = (
+                await send_outlook_draft(access_token, draft_id)
+                if draft_id is not None
+                else await send_outlook_message(access_token, mime_bytes)
+            )
         except Exception:
             result = GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
-        try:
-            await repository.finalize_outlook_send_dispatch(
-                dispatch_id=dispatch_id,
-                status=result.outcome.value,
-                error_code=result.error_code,
-                provider_status=result.provider_status,
-            )
-        except Exception as exc:
-            LOG.warning("SendEmailBlock failed to record Outlook send outcome", error_type=type(exc).__name__)
+        await record(result)
         return result, False
 
     async def _execute_gmail(
@@ -16360,12 +16359,13 @@ class SendEmailBlock(Block):
         replayed = False
         refusal_reason: str | None = None
         render_failure: dict[str, Any] | None = None
-        block_error_codes: list[str] | None = None
         sent: dict[str, str | list[str]] = {}
         account_problem = False
         try:
             if not organization_id:
                 raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, account_problem=False)
+            if self.credential_source == "nango":
+                raise _GmailSendRefused(GmailSendErrorCode.RECONNECT, _RETIRED_ACCOUNT_MESSAGE)
             send = self._send_via_outlook if self.transport == EmailTransport.OUTLOOK else self._send_via_gmail
             result, replayed = await send(
                 workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id, sent
@@ -16378,7 +16378,6 @@ class SendEmailBlock(Block):
             if self.transport == EmailTransport.OUTLOOK:
                 refusal_reason = refusal_reason.replace("Gmail", "Outlook").replace("Google", "Microsoft")
             render_failure = refusal.render_failure
-            block_error_codes = refusal.block_error_codes
         except _GmailSendStateUnreadable:
             result = GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
         except Exception as exc:
@@ -16392,9 +16391,6 @@ class SendEmailBlock(Block):
             result = GmailSendResult(GmailSendOutcome.FAILED, error_code=GmailSendErrorCode.INTERNAL_ERROR)
 
         accepted = result.outcome == GmailSendOutcome.ACCEPTED
-        # Reconnecting a connected account creates a new connection, so the block has to be pointed at it again.
-        if result.error_code == GmailSendErrorCode.RECONNECT and self.credential_source == "nango":
-            refusal_reason = refusal_reason or _CONNECTED_ACCOUNT_RECONNECT_MESSAGE
         LOG.info(
             "SendEmailBlock connected email send finished",
             workflow_run_id=workflow_run_id,
@@ -16445,7 +16441,6 @@ class SendEmailBlock(Block):
             status=BlockStatus.completed if accepted else BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
-            error_codes=block_error_codes,
         )
 
     async def execute(
@@ -16471,6 +16466,14 @@ class SendEmailBlock(Block):
         if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             return await self._execute_gmail(
                 workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id
+            )
+        if self.credential_source == "nango":
+            return await self._smtp_result(
+                workflow_run_context,
+                workflow_run_id,
+                workflow_run_block_id,
+                organization_id,
+                failure_reason=_RETIRED_ACCOUNT_MESSAGE,
             )
         await app.DATABASE.observer.update_workflow_run_block(
             workflow_run_block_id=workflow_run_block_id,
@@ -16609,7 +16612,6 @@ async def _run_blocking_parse_step(
     func: Callable[..., _ParseStepResult],
     *args: Any,
     executor: Executor | None = None,
-    step_timeout_seconds: float | None = None,
     **kwargs: Any,
 ) -> _ParseStepResult:
     """Run a blocking file-parse step in a worker thread under a wall-clock ceiling.
@@ -16624,20 +16626,18 @@ async def _run_blocking_parse_step(
         if executor is None
         else asyncio.get_running_loop().run_in_executor(executor, partial(copy_context().run, func, *args, **kwargs))
     )
-    if step_timeout_seconds is None:
-        step_timeout_seconds = FILE_PARSE_STEP_TIMEOUT_SECONDS
     try:
         # With an executor, time spent queued behind its busy workers counts against the ceiling too.
-        return await asyncio.wait_for(work, timeout=step_timeout_seconds)
+        return await asyncio.wait_for(work, timeout=FILE_PARSE_STEP_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         LOG.warning(
             "File parse step exceeded its time budget",
             step=step,
             file_url=_log_safe_url(file_url),
-            timeout_seconds=step_timeout_seconds,
+            timeout_seconds=FILE_PARSE_STEP_TIMEOUT_SECONDS,
         )
         raise FileParseTimeout(
-            file_url=_log_safe_url(file_url) or file_url, step=step, timeout_seconds=step_timeout_seconds
+            file_url=_log_safe_url(file_url) or file_url, step=step, timeout_seconds=FILE_PARSE_STEP_TIMEOUT_SECONDS
         )
 
 
@@ -16676,12 +16676,6 @@ def _run_excel_child(func: Callable[..., dict[str, Any]], *args: Any, max_result
                 code="parse_unavailable",
             ) from exc
         raise ParserFailure(f"Excel parsing stopped: the parser process {exc}.", code="parse_failed") from exc
-
-
-def _page_image_over_ocr_caps(png: bytes) -> bool:
-    # A PNG's IHDR chunk holds the width and height at bytes 16 to 24.
-    width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
-    return len(png) > PDF_OCR_MAX_PAGE_IMAGE_BYTES or max(width, height) > PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX
 
 
 PDF_EMPTY_TEXT_LAYER_REASON = "PDF text extraction returned empty content"
@@ -16846,6 +16840,7 @@ class FileParserBlock(Block):
     schema_validation_max_attempts: ClassVar[int] = SCHEMA_VALIDATION_MAX_ATTEMPTS
     ocr_validation_max_attempts: ClassVar[int] = SCHEMA_VALIDATION_MAX_ATTEMPTS
     _telemetry: FileParserTelemetry = PrivateAttr(default_factory=FileParserTelemetry)
+    _page_note: str | None = PrivateAttr(default=None)
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset({"file_url", "worksheet"})
 
@@ -17225,43 +17220,46 @@ class FileParserBlock(Block):
         workflow_run_block_id: str | None = None,
         organization_id: str | None = None,
     ) -> str:
-        """Parse PDF file and return extracted text.
-
-        Uses the shared PDF parsing utility that tries pypdf first, then falls back to
-        pdfplumber if pypdf fails. When the text layer cannot be trusted — it is empty
-        (scanned or image-based PDF), its glyphs are scrambled by a broken embedded font,
-        or the block asks for OCR outright — renders pages as images and sends them to a
-        vision LLM for OCR instead.
-        """
+        """Use the text layer unless it is empty, scrambled or the block requests OCR."""
         extracted_text = ""
         ocr_reason: str | None = None
         if self.force_ocr:
             ocr_reason = "the block is configured to always OCR PDFs"
         else:
             try:
-                extracted_text, ocr_reason = await read_pdf_text_layer(self.file_url, file_path)
+                stats = PdfExtractStats()
+                extracted_text, ocr_reason = await read_pdf_text_layer(self.file_url, file_path, stats=stats)
             except PDFParsingError as e:
                 raise InvalidFileType(file_url=self.file_url, file_type=self.file_type, error=str(e))
 
             if ocr_reason is None:
+                if stats.truncated:
+                    self._page_note = pages_not_read_note(
+                        stats.page_count, first_page_over_token_limit=stats.pages_included + 1
+                    )
                 return extracted_text
 
-        # Render pages as images and OCR each page in its own vision-LLM call. A single
-        # call covering every page collapses a multi-page document down to the first page
-        # or two.
         LOG.info(
             "Falling back to vision LLM OCR for the PDF text layer",
             file_url=_log_safe_url(self.file_url),
             ocr_reason=ocr_reason,
         )
         try:
-            page_images = await self._render_pdf_pages_for_ocr(file_path)
-            if not page_images:
+            rendered = await _run_blocking_parse_step(
+                "PDF page rendering",
+                self.file_url,
+                render_pdf_pages_for_model,
+                file_path,
+                file_identifier=self.file_url,
+            )
+            if not rendered.pictures:
                 return extracted_text
             return await self._ocr_pdf_pages(
-                page_images,
+                rendered.pictures,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
+                grids=rendered.grids,
+                total_pages=rendered.total_pages,
             )
         except Exception:
             LOG.exception(
@@ -17269,58 +17267,6 @@ class FileParserBlock(Block):
                 file_url=_log_safe_url(self.file_url),
             )
             raise
-
-    async def _render_pdf_pages_for_ocr(self, file_path: str) -> list[bytes]:
-        # Both resolutions share one step budget, so a slow failed first render cannot double the step's time.
-        started_at = monotonic()
-        has_fallback = PDF_OCR_FALLBACK_RENDER_RESOLUTION < PDF_OCR_RENDER_RESOLUTION
-        try:
-            page_images = await self._render_pdf_pages(
-                file_path, PDF_OCR_RENDER_RESOLUTION, FILE_PARSE_STEP_TIMEOUT_SECONDS
-            )
-        except CappedSubprocessError as exc:
-            # A timeout has used the step's budget and no_headroom reserves the same memory at any resolution; the
-            # other failures (page images over the result cap, PageImagesTooLarge as kind error, out of memory) are
-            # what the lower resolution avoids.
-            remaining_seconds = FILE_PARSE_STEP_TIMEOUT_SECONDS - (monotonic() - started_at)
-            if not has_fallback or exc.kind in ("timeout", "no_headroom") or remaining_seconds <= 0:
-                raise
-            failure_kind: str = exc.kind
-        else:
-            # The provider refuses a page image over its byte or pixel limit and the page is then skipped, so one such
-            # page sends the whole document to the lower resolution. A fallback still over a cap is used as it is.
-            if not has_fallback or not any(_page_image_over_ocr_caps(image) for image in page_images):
-                return page_images
-            remaining_seconds = FILE_PARSE_STEP_TIMEOUT_SECONDS - (monotonic() - started_at)
-            if remaining_seconds <= 0:
-                return page_images
-            # These images are discarded either way; held during the second render, they would shrink its child's
-            # memory headroom by their size.
-            del page_images
-            failure_kind = "page_image_over_cap"
-        LOG.warning(
-            "PDF pages could not be rendered for OCR at the higher resolution, rendering them at the lower one",
-            file_url=_log_safe_url(self.file_url),
-            failure_kind=failure_kind,
-            resolution=PDF_OCR_RENDER_RESOLUTION,
-            fallback_resolution=PDF_OCR_FALLBACK_RENDER_RESOLUTION,
-            remaining_seconds=round(remaining_seconds, 1),
-        )
-        return await self._render_pdf_pages(file_path, PDF_OCR_FALLBACK_RENDER_RESOLUTION, remaining_seconds)
-
-    async def _render_pdf_pages(self, file_path: str, resolution: int, budget_seconds: float) -> list[bytes]:
-        return await _run_blocking_parse_step(
-            "PDF page rendering",
-            self.file_url,
-            render_pdf_pages_as_images,
-            file_path,
-            step_timeout_seconds=budget_seconds,
-            file_identifier=self.file_url,
-            max_pages=MAX_PDF_OCR_PAGES,
-            resolution=resolution,
-            timeout_seconds=budget_seconds,
-            max_page_pixels=PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
-        )
 
     async def _resolve_file_parser_handler(
         self, prompt_type: str, distinct_id: str | None, organization_id: str | None
@@ -17346,18 +17292,19 @@ class FileParserBlock(Block):
         page_images: list[bytes],
         workflow_run_block_id: str | None = None,
         organization_id: str | None = None,
+        grids: list[tuple[int, int]] | None = None,
+        total_pages: int | None = None,
     ) -> str:
-        """OCR each rendered PDF page in its own vision-LLM call and concatenate.
-
-        Per-page transcription avoids the single-call collapse where a multi-page
-        document is summarized down to its first page(s). Pages are transcribed with
-        bounded concurrency, reassembled in page order with page markers, and
-        truncated at a page boundary once MAX_FILE_PARSE_INPUT_TOKENS is reached.
-        """
+        """Transcribe each picture separately to keep the model from summarizing a multi-page document."""
         if self.ocr_validation_max_attempts <= 0:
             raise ValueError("OCR validation max attempts must be greater than 0.")
 
-        llm_prompt = prompt_engine.load_prompt("extract-text-from-image")
+        if grids is None:
+            grids = [(1, 1)] * len(page_images)
+        if total_pages is None:
+            total_pages = len(grids)
+        whole_prompt = prompt_engine.load_prompt("extract-text-from-image")
+        part_prompt = prompt_engine.load_prompt("extract-text-from-image", part_of_page=True)
         default_handler = await self._resolve_file_parser_handler(
             "extract-text-from-image", workflow_run_block_id, organization_id
         )
@@ -17367,86 +17314,114 @@ class FileParserBlock(Block):
         llm_key = handler_llm_key(llm_api_handler)
         semaphore = asyncio.Semaphore(PDF_OCR_PAGE_CONCURRENCY)
 
-        async def _ocr_page(page_image: bytes) -> str:
-            async with semaphore:
-                prompt_for_attempt = llm_prompt
-                for attempt in range(self.ocr_validation_max_attempts):
-                    try:
-                        # OCR transcription intentionally skips system_prompt; it still applies
-                        # to the downstream extract-information-from-file-text call.
-                        async with _file_parser_llm_deadline("PDF page OCR", self.file_url, llm_key=llm_key):
-                            llm_response = await llm_api_handler(
-                                prompt=prompt_for_attempt,
-                                prompt_name="extract-text-from-image",
-                                screenshots=[page_image],
-                                # Schema validation must inspect the raw parsed root; dict coercion can hide bad OCR JSON.
-                                force_dict=False,
-                                workflow_run_block_id=workflow_run_block_id,
-                                organization_id=organization_id,
-                            )
-                    except (InvalidLLMResponseFormat, InvalidLLMResponseType) as e:
-                        failure_reason = _llm_response_format_failure_reason(e)
-                        will_retry = attempt + 1 < self.ocr_validation_max_attempts
-                        LOG.warning(
-                            "FileParserBlock PDF OCR LLM response failed response-format validation",
-                            file_url=_log_safe_url(self.file_url),
-                            attempt=attempt + 1,
-                            max_attempts=self.ocr_validation_max_attempts,
-                            will_retry=will_retry,
-                            error_type=type(e).__name__,
+        async def _ocr_picture(page_image: bytes, llm_prompt: str) -> str:
+            prompt_for_attempt = llm_prompt
+            for attempt in range(self.ocr_validation_max_attempts):
+                try:
+                    # OCR transcription intentionally skips system_prompt; it still applies
+                    # to the downstream extract-information-from-file-text call.
+                    async with _file_parser_llm_deadline("page OCR", self.file_url, llm_key=llm_key):
+                        llm_response = await llm_api_handler(
+                            prompt=prompt_for_attempt,
+                            prompt_name="extract-text-from-image",
+                            screenshots=[page_image],
+                            # Schema validation must inspect the raw parsed root; dict coercion can hide bad OCR JSON.
+                            force_dict=False,
+                            workflow_run_block_id=workflow_run_block_id,
+                            organization_id=organization_id,
                         )
-                        if not will_retry:
-                            raise _OcrPageValidationError(failure_reason) from e
-                        prompt_for_attempt = self._build_ocr_validation_retry_prompt(llm_prompt, failure_reason)
-                        continue
-
-                    ocr_failure_reason = self._validate_ocr_llm_response(llm_response)
-                    if not ocr_failure_reason:
-                        return llm_response.get("extracted_text", "") or ""
-
+                except (InvalidLLMResponseFormat, InvalidLLMResponseType) as e:
+                    failure_reason = _llm_response_format_failure_reason(e)
                     will_retry = attempt + 1 < self.ocr_validation_max_attempts
                     LOG.warning(
-                        "FileParserBlock PDF OCR LLM response failed schema validation",
+                        "FileParserBlock PDF OCR LLM response failed response-format validation",
                         file_url=_log_safe_url(self.file_url),
                         attempt=attempt + 1,
                         max_attempts=self.ocr_validation_max_attempts,
                         will_retry=will_retry,
-                        failure_reason=ocr_failure_reason,
+                        error_type=type(e).__name__,
                     )
                     if not will_retry:
-                        raise _OcrPageValidationError(ocr_failure_reason)
-                    prompt_for_attempt = self._build_ocr_validation_retry_prompt(llm_prompt, ocr_failure_reason)
-                raise RuntimeError("OCR retry loop exhausted without returning or raising.")
+                        raise _OcrPageValidationError(failure_reason) from e
+                    prompt_for_attempt = self._build_ocr_validation_retry_prompt(llm_prompt, failure_reason)
+                    continue
 
-        try:
-            async with asyncio.timeout(PDF_OCR_TOTAL_TIMEOUT_SECONDS) as ocr_deadline:
-                page_results = await asyncio.gather(
-                    *(_ocr_page(page_image) for page_image in page_images),
-                    return_exceptions=True,
+                ocr_failure_reason = self._validate_ocr_llm_response(llm_response)
+                if not ocr_failure_reason:
+                    return llm_response.get("extracted_text", "") or ""
+
+                will_retry = attempt + 1 < self.ocr_validation_max_attempts
+                LOG.warning(
+                    "FileParserBlock PDF OCR LLM response failed schema validation",
+                    file_url=_log_safe_url(self.file_url),
+                    attempt=attempt + 1,
+                    max_attempts=self.ocr_validation_max_attempts,
+                    will_retry=will_retry,
+                    failure_reason=ocr_failure_reason,
                 )
+                if not will_retry:
+                    raise _OcrPageValidationError(ocr_failure_reason)
+                prompt_for_attempt = self._build_ocr_validation_retry_prompt(llm_prompt, ocr_failure_reason)
+            raise RuntimeError("OCR retry loop exhausted without returning or raising.")
+
+        async def _ocr_page(pictures: list[bytes]) -> list[str | BaseException]:
+            prompt = part_prompt if len(pictures) > 1 else whole_prompt
+            async with semaphore:
+                return await asyncio.gather(
+                    *(_ocr_picture(picture, prompt) for picture in pictures), return_exceptions=True
+                )
+
+        async def _read_part_again(picture: bytes, texts: list[str | BaseException], index: int) -> None:
+            second = await _ocr_picture(picture, part_prompt)
+            first = texts[index]
+            if isinstance(first, str) and len(set(second.split())) > len(set(first.split())):
+                texts[index] = second
+
+        async def _read_parts_again(pictures: list[bytes], texts: list[str | BaseException], columns: int) -> None:
+            indexes = parts_to_read_again(texts, columns)
+            if not indexes:
+                return
+            LOG.info(
+                "Reading parts of a large page again, because their text lacks words that a neighbouring part shows",
+                file_url=_log_safe_url(self.file_url),
+                parts=len(indexes),
+                parts_of_page=len(pictures),
+            )
+            async with semaphore:
+                await asyncio.gather(
+                    *(_read_part_again(pictures[i], texts, i) for i in indexes), return_exceptions=True
+                )
+
+        rest = iter(page_images)
+        pages = [list(itertools.islice(rest, rows * columns)) for rows, columns in grids]
+        deadline = asyncio.get_running_loop().time() + PDF_OCR_TOTAL_TIMEOUT_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline) as ocr_deadline:
+                page_results = await asyncio.gather(*(_ocr_page(pictures) for pictures in pages))
         except TimeoutError:
             if not ocr_deadline.expired():
                 raise
             LOG.warning(
                 "File parser PDF OCR exceeded its time budget",
                 timeout_seconds=PDF_OCR_TOTAL_TIMEOUT_SECONDS,
-                pages=len(page_images),
+                pages=len(grids),
                 file_url=_log_safe_url(self.file_url),
                 llm_key=llm_key,
             )
             raise _FileParserLLMTimeout(
-                f"The model did not transcribe the PDF's {len(page_images)} pages within "
+                f"The model did not transcribe the file's {len(grids)} pages within "
                 f"{PDF_OCR_TOTAL_TIMEOUT_SECONDS} seconds."
             ) from None
 
+        results = [result for page in page_results for result in page]
         # A page the model never answered would silently drop its text from the extraction, so it fails the block.
-        for result in page_results:
-            if isinstance(result, (_FileParserLLMTimeout, USOnlyModelRequiredError)):
+        for result in results:
+            if isinstance(result, (_FileParserLLMTimeout, USOnlyModelRequiredError, VisionModelRequiredError)):
                 raise result
         # A total OCR outage must fail the block, not record an empty success — match the
         # prior single-call path, which propagated OCR errors. Partial failures are skipped below.
-        errors = [r for r in page_results if isinstance(r, BaseException)]
-        if errors and len(errors) == len(page_results):
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors and len(errors) == len(results):
             # Cancellation and other control-flow exceptions must propagate as they are, not as a failed block.
             control_flow = [e for e in errors if not isinstance(e, Exception)]
             if control_flow:
@@ -17454,51 +17429,105 @@ class FileParserBlock(Block):
             # The provider's error text can quote the page and would reach the failure log and traceback. The
             # failure classifier reads this reason, so a rate limit is named in words it matches.
             raise RuntimeError(
-                f"The model could not transcribe any of the PDF's {len(page_results)} pages "
+                f"The model could not transcribe any of the file's {len(grids)} pages "
                 f"({_content_free_ocr_error(errors[0])})."
             ) from None
 
-        page_chunks: list[str] = []
-        current_tokens = 0
-        for page_number, result in enumerate(page_results, start=1):
-            if isinstance(result, BaseException):
-                LOG.warning(
-                    "Failed to OCR a PDF page via vision LLM, skipping it",
-                    file_url=_log_safe_url(self.file_url),
-                    page_number=page_number,
-                    # The provider's error text can quote the page, so only its type is logged.
-                    error_type=type(result).__name__,
+        # The first readings are a complete result, so a second reading may only use the time that is left.
+        try:
+            async with asyncio.timeout_at(deadline):
+                await asyncio.gather(
+                    *(
+                        _read_parts_again(pictures, texts, columns)
+                        for pictures, texts, (_, columns) in zip(pages, page_results, grids, strict=True)
+                    )
                 )
+        except TimeoutError:
+            LOG.warning(
+                "Kept the first reading of a large page, because the file's time budget ended",
+                timeout_seconds=PDF_OCR_TOTAL_TIMEOUT_SECONDS,
+                file_url=_log_safe_url(self.file_url),
+                llm_key=llm_key,
+            )
+
+        page_chunks: list[str] = []
+        failed: list[int] = []
+        read_in_part: list[int] = []
+        first_page_over_token_limit = None
+        current_tokens = 0
+        for page_number, ((rows, columns), page) in enumerate(zip(grids, page_results, strict=True), start=1):
+            failures = 0
+            for part, result in enumerate(page, start=1):
+                if isinstance(result, BaseException):
+                    failures += 1
+                    LOG.warning(
+                        "Failed to OCR a PDF page via vision LLM, skipping it",
+                        file_url=_log_safe_url(self.file_url),
+                        page_number=page_number,
+                        part=part,
+                        parts=len(page),
+                        # The provider's error text can quote the page, so only its type is logged.
+                        error_type=type(result).__name__,
+                    )
+            if first_page_over_token_limit is not None:
                 continue
-            page_text = result.strip()
-            if not page_text:
+            if failures == len(page):
+                failed.append(page_number)
                 continue
-            chunk = f"--- Page {page_number} ---\n{page_text}"
+            parts: list[str] = []
+            for index, result in enumerate(page):
+                row, column = divmod(index, columns)
+                label = f"Row {row + 1}, part {column + 1}"
+                if isinstance(result, BaseException):
+                    parts.append(f"[{label}: this part could not be read.]")
+                elif text := result.strip():
+                    parts.append(f"[{label}]\n{text}" if len(page) > 1 else text)
+            if not parts:
+                continue
+            marker = f"--- Page {page_number}{' (read in part)' if failures else ''} ---"
+            if len(page) > 1:
+                marker += (
+                    f"\n[This large page was cut into {len(page)} overlapping parts: "
+                    f"{rows} {'row' if rows == 1 else 'rows'} of {columns}. "
+                    "Text near an edge can appear twice, once whole and once cut off.]\n"
+                )
+            chunk = ("\n\n" if page_chunks else "") + marker + "\n" + "\n\n".join(parts)
             chunk_tokens = count_tokens(chunk)
             if current_tokens + chunk_tokens > MAX_FILE_PARSE_INPUT_TOKENS:
+                first_page_over_token_limit = page_number
                 LOG.warning(
                     "PDF OCR text exceeds token limit, truncating at page boundary",
                     file_url=_log_safe_url(self.file_url),
                     pages_included=len(page_chunks),
-                    pages_rendered=len(page_results),
+                    pages_rendered=len(grids),
                     max_tokens=MAX_FILE_PARSE_INPUT_TOKENS,
                 )
-                # total_pages is left unknown: the render step caps at MAX_PDF_OCR_PAGES and does not
-                # report the document's page count, so len(page_results) would be the rendered count.
-                # SKY-15830 supplies the real total and marks the render cap itself (D7-review, option B).
-                self._telemetry.mark_platform_cap(
-                    limit="token_limit",
-                    tokens_included=current_tokens,
-                    token_limit=MAX_FILE_PARSE_INPUT_TOKENS,
-                    # Pages whose content is in the produced text (D3-fields-amend). A page that
-                    # rendered but transcribed to nothing was not included.
-                    pages_included=len(page_chunks),
-                )
-                break
+                continue
+            if failures:
+                read_in_part.append(page_number)
             current_tokens += chunk_tokens
             page_chunks.append(chunk)
 
-        return "\n\n".join(page_chunks)
+        self._page_note = pages_not_read_note(
+            total_pages,
+            failed=failed,
+            read_in_part=read_in_part,
+            first_page_over_token_limit=first_page_over_token_limit,
+            pages_rendered=len(grids),
+        )
+        if self._page_note:
+            if first_page_over_token_limit is not None:
+                limit: TruncationLimit = "token_limit"
+            else:
+                limit = "ocr_page_failure" if failed or read_in_part else "ocr_page_limit"
+            self._telemetry.mark_platform_cap(
+                limit=limit,
+                tokens_included=current_tokens,
+                token_limit=MAX_FILE_PARSE_INPUT_TOKENS,
+                pages_included=len(page_chunks),
+                total_pages=total_pages,
+            )
+        return "".join(page_chunks)
 
     async def _parse_image_file(
         self,
@@ -17506,11 +17535,27 @@ class FileParserBlock(Block):
         workflow_run_block_id: str | None = None,
         organization_id: str | None = None,
     ) -> str:
-        """Parse image file using vision LLM for OCR."""
-        with open(file_path, "rb") as file:
-            image_bytes = file.read()
+        try:
+            pictures, grids = await _run_blocking_parse_step(
+                "image preparation", self.file_url, image_file_pictures, file_path
+            )
+        except UnidentifiedImageError:
+            pictures, grids = [await asyncio.to_thread(Path(file_path).read_bytes)], [(1, 1)]
+        return await self._ocr_image_pictures(pictures, grids, workflow_run_block_id, organization_id)
+
+    async def _ocr_image_pictures(
+        self,
+        pictures: list[bytes],
+        grids: list[tuple[int, int]],
+        workflow_run_block_id: str | None,
+        organization_id: str | None,
+    ) -> str:
+        if len(pictures) > len(grids) or sum(map(len, pictures)) > MAX_REQUEST_PICTURE_BYTES:
+            return await self._ocr_pdf_pages(
+                pictures, workflow_run_block_id, organization_id, grids=grids, total_pages=len(grids)
+            )
         return await self._ocr_image_bytes(
-            image_bytes,
+            pictures if len(pictures) > 1 else pictures[0],
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
@@ -17900,6 +17945,9 @@ class FileParserBlock(Block):
             content_tokens=len(tokens),
             max_tokens=MAX_FILE_PARSE_INPUT_TOKENS,
         )
+        if self.file_type in (FileType.PDF, FileType.IMAGE):
+            left_out = "The end of the text was left out: it is longer than this step can read with a Data Schema."
+            self._page_note = f"{self._page_note} {left_out}" if self._page_note else left_out
         return decode_tokens(tokens[:MAX_FILE_PARSE_INPUT_TOKENS])
 
     async def _extract_with_ai(
@@ -18102,6 +18150,7 @@ class FileParserBlock(Block):
     ) -> BlockResult:
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         self._telemetry = FileParserTelemetry(configured_file_type=self.file_type)
+        self._page_note = None
 
         if (
             self.file_url
@@ -18259,29 +18308,37 @@ class FileParserBlock(Block):
                 self.file_type = FileType(isolated_result.file_type)
                 self._telemetry.file_type_detected = self.file_type
                 self._telemetry.detection_source = cast(DetectionSource, isolated_result.detection_source)
-                self._telemetry.total_pages = isolated_result.metadata.get("total_pages")
-                if isolated_result.metadata.get("truncated"):
+                metadata = isolated_result.metadata
+                self._telemetry.total_pages = metadata.get("total_pages")
+                if metadata.get("truncated"):
                     content = isolated_result.content if isinstance(isolated_result.content, str) else ""
                     self._telemetry.mark_platform_cap(
                         limit="token_limit",
                         tokens_included=count_tokens(content),
                         token_limit=MAX_FILE_PARSE_INPUT_TOKENS,
+                        pages_included=metadata.get("pages_included"),
+                        total_pages=metadata.get("total_pages"),
                     )
+                    if "pages_included" in metadata:
+                        self._page_note = pages_not_read_note(
+                            metadata["total_pages"], first_page_over_token_limit=metadata["pages_included"] + 1
+                        )
                 if isolated_result.kind == "files":
                     parsed_data = isolated_result.files or []
                 elif isolated_result.kind == "images":
                     images = isolated_result.images or []
+                    grids = [(rows, columns) for rows, columns in metadata.get("page_grids") or [(1, 1)] * len(images)]
                     if self.file_type == FileType.PDF:
                         parsed_data = await self._ocr_pdf_pages(
                             images,
                             workflow_run_block_id=workflow_run_block_id,
                             organization_id=organization_id,
+                            grids=grids,
+                            total_pages=metadata.get("total_pages"),
                         )
                     elif self.file_type == FileType.IMAGE and images:
-                        parsed_data = await self._ocr_image_bytes(
-                            images if len(images) > 1 else images[0],
-                            workflow_run_block_id=workflow_run_block_id,
-                            organization_id=organization_id,
+                        parsed_data = await self._ocr_image_pictures(
+                            images, grids, workflow_run_block_id, organization_id
                         )
                     else:
                         raise ValueError("Isolated parser returned an invalid image result")
@@ -18354,14 +18411,16 @@ class FileParserBlock(Block):
                     f"Failed to extract data with AI: {str(e)}",
                 )
         else:
-            # Return raw parsed data
             final_data = parsed_data
+            if self._page_note and isinstance(parsed_data, str):
+                final_data = f"[{self._page_note}]\n\n{parsed_data}"
 
         # Record the parsed data
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, final_data)
         result = await self.build_block_result(
             success=True,
-            failure_reason=None,
+            failure_reason=self._page_note,
+            error_codes=["PAGES_NOT_READ"] if self._page_note else None,
             output_parameter_value=final_data,
             status=BlockStatus.completed,
             workflow_run_block_id=workflow_run_block_id,
@@ -18852,15 +18911,16 @@ class HumanInteractionBlock(BaseTaskBlock):
 
         sender = app.AGENT_FUNCTION.platform_email_sender(self.sender)
         try:
-            await email.send(
-                body=body,
-                sender=sender.address,
-                record_copy=sender.record_copy,
-                subject=subject,
-                recipients=self.recipients,
-                body_format=self.body_format,
-                html_footer=html_footer,
-            )
+            if self.recipients:
+                await email.send(
+                    body=body,
+                    sender=sender.address,
+                    record_copy=sender.record_copy,
+                    subject=subject,
+                    recipients=self.recipients,
+                    body_format=self.body_format,
+                    html_footer=html_footer,
+                )
 
             email_success = True
             email_failure_reason = None

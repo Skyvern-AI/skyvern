@@ -442,21 +442,6 @@ async def test_strategy_aware_input_keeps_long_prefix_and_tail_under_one_deadlin
 
 
 @pytest.mark.asyncio
-async def test_input_sequentially_keeps_legacy_strategy_timeout_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
-    locator = MagicMock()
-    locator.fill = AsyncMock()
-    type_text = AsyncMock()
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "type_text", type_text)
-    timeout_scope = MagicMock(side_effect=AssertionError("legacy input must not gain an aggregate deadline"))
-    monkeypatch.setattr(handler_utils.asyncio, "timeout", timeout_scope)
-
-    await handler_utils.input_sequentially(locator, "Noor", timeout=4321)
-
-    timeout_scope.assert_not_called()
-    type_text.assert_awaited_once_with(locator.page, locator, "Noor")
-
-
-@pytest.mark.asyncio
 async def test_strategy_aware_input_appends_without_atomic_fill(monkeypatch: pytest.MonkeyPatch) -> None:
     locator = MagicMock()
     locator.fill = AsyncMock()

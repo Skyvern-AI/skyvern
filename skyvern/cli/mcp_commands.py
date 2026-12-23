@@ -14,6 +14,7 @@ from urllib.parse import urlparse, urlunparse
 import structlog
 import typer
 import yaml
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
@@ -57,6 +58,16 @@ mcp_app.add_typer(profile_app, name="profile")
 LOG = structlog.get_logger(__name__)
 
 _MANUAL_SOURCE_NAME = "Manual entry"
+_CLAUDE_DESKTOP = "Claude Desktop"
+_CODEX = "Codex"
+_OPENCODE = "OpenCode"
+# The header in the docs' entry for Claude Desktop. mcp-remote fills it in from the `env` of the entry.
+_KEY_FROM_ENV = "x-api-key:${SKYVERN_API_KEY}"
+# These fields name the server and the key.
+_MAIN_FIELDS = {"url", "headers", "http_headers", "command", "args", "env", "environment"}
+# These fields do not. The last two are the tool lists of Codex, Hermes, and OpenClaw.
+_SIDE_FIELDS = {"type", "transport", "oauth_resource", "tools", "toolFilter"}
+_MCP_PATH_RE = re.compile(r"/mcp(/x/[^/]+)?/?$")
 _DEFAULT_BASE_URL = "https://api.skyvern.com"
 _PROFILE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -143,9 +154,8 @@ def _normalize_base_url(base_url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise typer.BadParameter("Base URL must start with http:// or https://")
 
-    path = parsed.path.rstrip("/")
-    if path.endswith("/mcp"):
-        path = path[: -len("/mcp")]
+    # "/mcp/x/<scope>" is the same server with a smaller set of tools.
+    path = _MCP_PATH_RE.sub("", parsed.path.rstrip("/"))
 
     return urlunparse((parsed.scheme, parsed.netloc, path, "", "", "")).rstrip("/")
 
@@ -253,14 +263,10 @@ def _prompt_for_manual_source() -> MCPProfile:
     return _build_profile(_MANUAL_SOURCE_NAME, api_key, base_url)
 
 
-def _extract_entry_base_url(entry: dict) -> str:
-    location = _entry_location(entry).strip()
-    if not location:
-        return ""
-
+def _server_base_url(address: object) -> str:
     try:
-        return _normalize_base_url(location)
-    except typer.BadParameter:
+        return _normalize_base_url(str(address))
+    except (typer.BadParameter, ValueError):
         return ""
 
 
@@ -344,10 +350,10 @@ def _switch_target_specs() -> list[SwitchTargetSpec]:
     specs = [
         SwitchTargetSpec("Claude Code (global)", _claude_code_global_config_path),
         SwitchTargetSpec("Claude Code (project)", _claude_code_project_config_path),
-        SwitchTargetSpec("Claude Desktop", _claude_desktop_config_path),
+        SwitchTargetSpec(_CLAUDE_DESKTOP, _claude_desktop_config_path),
         SwitchTargetSpec("Cursor", _cursor_config_path),
         SwitchTargetSpec("Windsurf", _windsurf_config_path),
-        SwitchTargetSpec("Codex", _codex_config_path, config_format=_CONFIG_FORMAT_CODEX),
+        SwitchTargetSpec(_CODEX, _codex_config_path, config_format=_CONFIG_FORMAT_CODEX),
         SwitchTargetSpec(
             "OpenClaw",
             _openclaw_config_path,
@@ -355,7 +361,7 @@ def _switch_target_specs() -> list[SwitchTargetSpec]:
             entry_path=["mcp", "servers"],
         ),
         SwitchTargetSpec(
-            "OpenCode",
+            _OPENCODE,
             _opencode_config_path,
             config_format=_CONFIG_FORMAT_OPENCODE,
             entry_path=["mcp"],
@@ -383,69 +389,76 @@ def _switch_target_specs() -> list[SwitchTargetSpec]:
     return specs
 
 
-def _entry_kind(entry: dict | None) -> str:
-    if entry is None:
-        return "unsupported"
+def _read_entry(entry: dict | None, app: str = "") -> tuple[str, str, str]:
+    """Kind, server address, and API key of an entry in a form that `skyvern setup`, the docs, or the web app write.
 
-    entry_type = entry.get("type")
+    Any other entry is "unsupported": the switch leaves it as it is and offers no key from it.
+    """
+    unsupported = "unsupported", "", ""
+    entry = entry or {}
+    headers_field = "http_headers" if app == _CODEX else "headers"
+    env_field = "environment" if app == _OPENCODE else "env"
+    headers, env = entry.get(headers_field, {}), entry.get(env_field, {})
+    command, args = entry.get("command"), entry.get("args", [])
+    if not (isinstance(headers, dict) and isinstance(env, dict) and isinstance(args, list)):
+        return unsupported
 
-    if entry_type == "local":
-        return "local stdio"
+    words = command if isinstance(command, list) else [command, *args]
+    program = Path(str(words[0])).stem if words else ""
+    # Other numbers, switches, and lists are settings that an app adds. They stay.
+    fields = {name for name, value in entry.items() if name in _MAIN_FIELDS or isinstance(value, (str, dict))}
+    fields -= _SIDE_FIELDS
 
-    if entry_type in {"http", "remote"}:
-        return "remote http"
-
-    command = entry.get("command", "")
-    if isinstance(command, list):
-        command_name = Path(str(command[0])).name if command else ""
+    if fields in ({"url"}, {"url", headers_field}):
+        if not headers.keys() <= {"x-api-key", "X-Skyvern-Scope"}:
+            return unsupported
+        kind, address, api_key = "remote http", entry["url"], headers.get("x-api-key", "")
+    elif not fields <= {"command", "args", env_field}:
+        return unsupported
+    elif words[1:5] == ["-m", "skyvern", "run", "mcp"] or [program, *words[1:3]] == ["skyvern", "run", "mcp"]:
+        kind, address, api_key = "local stdio", env.get("SKYVERN_BASE_URL", ""), env.get("SKYVERN_API_KEY", "")
+    elif program == "npx" and isinstance(command, str):
+        package, address, option, header, *rest = [*(args[1:] if args[:1] == ["-y"] else args), "", "", "", ""]
+        if (
+            not re.fullmatch(r"mcp-remote(@[^@\s]+)?", str(package))
+            or option != "--header"
+            or not str(header).startswith("x-api-key:")
+            or any(str(word).startswith("--header") for word in rest)
+        ):
+            return unsupported
+        kind, api_key = "mcp-remote bridge", header.removeprefix("x-api-key:")
+        if app == _CLAUDE_DESKTOP and header == _KEY_FROM_ENV:
+            # An older version of the switch changed only `env`: then the key is for the server that `env` names.
+            same_server = _server_base_url(env.get("SKYVERN_BASE_URL", address)) == _server_base_url(address)
+            api_key = env.get("SKYVERN_API_KEY") if same_server else ""
     else:
-        command_name = Path(command).name if command else ""
-    args = entry.get("args", [])
-    if command_name == "npx" and isinstance(args, list) and args and args[0] == "mcp-remote":
-        return "mcp-remote bridge"
+        return unsupported
 
-    if entry.get("type") == "http" or "url" in entry or isinstance(entry.get("http_headers"), dict):
-        return "remote http"
-
-    if isinstance(entry.get("env"), dict) or isinstance(entry.get("environment"), dict):
-        return "local stdio"
-
-    if "url" in entry or isinstance(entry.get("http_headers"), dict):
-        return "remote http"
-
-    return "unsupported"
+    # Apps fill in a reference such as ${NAME} from different environments, so its value is not known here.
+    if any(not isinstance(value, str) or re.search(r"[${]", value) for value in (address, api_key)):
+        return unsupported
+    if kind != "local stdio" and not _server_base_url(address):
+        return unsupported
+    return kind, address.strip(), api_key.strip()
 
 
-def _extract_entry_api_key(entry: dict) -> str:
-    headers = entry.get("headers", {})
-    if isinstance(headers, dict):
-        api_key = headers.get("x-api-key")
-        if isinstance(api_key, str):
-            return api_key
+def _entry_kind(entry: dict | None, app: str = "") -> str:
+    return _read_entry(entry, app)[0]
 
-    http_headers = entry.get("http_headers", {})
-    if isinstance(http_headers, dict):
-        api_key = http_headers.get("x-api-key")
-        if isinstance(api_key, str):
-            return api_key
 
-    if entry.get("type") == "local":
-        env = entry.get("environment") or entry.get("env", {})
-    else:
-        env = entry.get("env", {})
-
-    if isinstance(env, dict):
-        api_key = env.get("SKYVERN_API_KEY")
-        if isinstance(api_key, str):
-            return api_key
-
-    args = entry.get("args", [])
-    if isinstance(args, list):
-        for arg in args:
-            if isinstance(arg, str) and arg.startswith("x-api-key:"):
-                return arg[len("x-api-key:") :]
-
-    return ""
+def _new_entry_command(target: SwitchTarget) -> str:
+    """The line that replaces the entry of this app by one that we write."""
+    if target.name == _CODEX:
+        return f"codex mcp add {target.entry_key} --url {_profile_to_mcp_url(_DEFAULT_BASE_URL)}"
+    if target.name == "OpenClaw":
+        # Setup keeps the other fields of an OpenClaw entry.
+        return f"openclaw mcp unset {target.entry_key} && skyvern setup openclaw"
+    app = {
+        "Claude Code (global)": "claude-code --global",
+        "Claude Code (project)": "claude-code --project",
+        _CLAUDE_DESKTOP: "claude",
+    }.get(target.name, target.name.split(" ")[0].lower())
+    return f"skyvern setup {app}"
 
 
 def _append_profile_choice(
@@ -476,12 +489,11 @@ def _append_profile_choice(
 
 
 def _profile_from_target(target: SwitchTarget) -> MCPProfile | None:
-    if target.entry is None:
-        return None
-
-    api_key = _extract_entry_api_key(target.entry).strip()
-    base_url = _extract_entry_base_url(target.entry)
-    if not api_key or not base_url:
+    kind, address, api_key = _read_entry(target.entry, target.name)
+    base_url = _server_base_url(address)
+    # `skyvern setup --url` accepts any path, and no base URL leads back to such an address.
+    leads_back = kind == "local stdio" or _MCP_PATH_RE.search(address)
+    if not api_key or not base_url or not leads_back:
         return None
 
     return MCPProfile(name=f"{target.name} current", api_key=api_key, base_url=base_url)
@@ -541,7 +553,7 @@ def _select_profile(profile_name: str | None, discovered: list[SwitchTarget]) ->
             str(index),
             choice.label,
             ", ".join(choice.sources),
-            choice.profile.base_url,
+            escape(choice.profile.base_url),
             _mask_key(choice.profile.api_key),
         )
 
@@ -567,24 +579,6 @@ def _select_profile(profile_name: str | None, discovered: list[SwitchTarget]) ->
         return _prompt_for_manual_source()
 
     return choices[int(selected) - 1].profile
-
-
-def _entry_location(entry: dict) -> str:
-    kind = _entry_kind(entry)
-    if kind == "local stdio":
-        env = entry.get("environment")
-        if env is None:
-            env = entry.get("env", {})
-        if isinstance(env, dict):
-            return str(env.get("SKYVERN_BASE_URL", ""))
-
-    if kind == "remote http":
-        return str(entry.get("url", ""))
-    if kind == "mcp-remote bridge":
-        args = entry.get("args", [])
-        if isinstance(args, list) and len(args) > 1 and isinstance(args[1], str):
-            return args[1]
-    return ""
 
 
 def _nested_mapping_path_exists(config: dict, path: list[str]) -> bool:
@@ -680,12 +674,20 @@ def _print_discovery_results(discovered: list[SwitchTarget], missing: list[tuple
                 status = "[yellow]Config found, no Skyvern entry[/yellow]"
                 current = "-"
             else:
-                status = f"[green]{_entry_kind(target.entry)}[/green]"
-                location = _entry_location(target.entry)
-                current = f"{_mask_key(_extract_entry_api_key(target.entry))} {location}".strip()
+                kind, address, api_key = _read_entry(target.entry, target.name)
+                status = f"[{'yellow' if kind == 'unsupported' else 'green'}]{kind}[/]"
+                current = "-" if kind == "unsupported" else f"{_mask_key(api_key)} {escape(address)}".strip()
             table.add_row(target.name, str(target.config_path), status, current)
 
         console.print(table)
+        for target in discovered:
+            if target.entry is not None and _entry_kind(target.entry, target.name) == "unsupported":
+                console.print(
+                    f"{target.name}: this entry is not in a form that Skyvern writes, so it stays as it is. "
+                    f"To replace it, run: {_new_entry_command(target)}",
+                    markup=False,
+                    soft_wrap=True,
+                )
 
     if missing:
         missing_names = ", ".join(f"{name} ({path})" for name, path in missing)
@@ -693,9 +695,7 @@ def _print_discovery_results(discovered: list[SwitchTarget], missing: list[tuple
 
 
 def _select_targets(discovered: list[SwitchTarget]) -> list[SwitchTarget]:
-    selectable = [
-        target for target in discovered if target.entry is not None and _entry_kind(target.entry) != "unsupported"
-    ]
+    selectable = [target for target in discovered if _entry_kind(target.entry, target.name) != "unsupported"]
     if not selectable:
         console.print(
             "[red]No switchable Skyvern MCP entries were found. Add a Skyvern MCP entry for the client first, "
@@ -713,7 +713,7 @@ def _select_targets(discovered: list[SwitchTarget]) -> list[SwitchTarget]:
     table.add_column("Transport")
 
     for index, target in enumerate(selectable, start=1):
-        table.add_row(str(index), target.name, str(target.config_path), _entry_kind(target.entry))
+        table.add_row(str(index), target.name, str(target.config_path), _entry_kind(target.entry, target.name))
 
     console.print("\n[bold]Switchable Skyvern configs[/bold]")
     console.print(table)
@@ -750,25 +750,25 @@ def _patch_entry_with_profile(
     profile: MCPProfile,
     *,
     config_format: str = _CONFIG_FORMAT_JSON,
+    app: str = "",
 ) -> dict:
     patched = copy.deepcopy(entry)
-    kind = _entry_kind(entry)
+    kind, address, _ = _read_entry(entry, app)
+    same_server = _server_base_url(address) == profile.base_url
+    target_url = address if same_server else _profile_to_mcp_url(profile.base_url)
 
     if kind == "local stdio":
-        env = dict(patched.get("environment") or patched.get("env") or {})
-        env["SKYVERN_API_KEY"] = profile.api_key
-        env["SKYVERN_BASE_URL"] = profile.base_url
-        if "environment" in patched or config_format == _CONFIG_FORMAT_OPENCODE:
-            patched["environment"] = env
-            patched.pop("env", None)
-            if config_format == _CONFIG_FORMAT_OPENCODE:
-                patched["type"] = "local"
-        else:
-            patched["env"] = env
+        env_field = "environment" if config_format == _CONFIG_FORMAT_OPENCODE else "env"
+        patched[env_field] = {
+            **patched.get(env_field, {}),
+            "SKYVERN_API_KEY": profile.api_key,
+            "SKYVERN_BASE_URL": profile.base_url,
+        }
+        if config_format == _CONFIG_FORMAT_OPENCODE:
+            patched["type"] = "local"
         return patched
 
     if kind == "remote http":
-        target_url = _profile_to_mcp_url(profile.base_url)
         if config_format == _CONFIG_FORMAT_OPENCODE:
             headers = dict(patched.get("headers") or {})
             headers["x-api-key"] = profile.api_key
@@ -779,7 +779,7 @@ def _patch_entry_with_profile(
             return patched
         if config_format == _CONFIG_FORMAT_JSON5:
             return _normalize_openclaw_remote_entry(patched, api_key=profile.api_key, url=target_url)
-        if config_format == _CONFIG_FORMAT_CODEX or "http_headers" in patched:
+        if config_format == _CONFIG_FORMAT_CODEX:
             headers = dict(patched.get("http_headers") or {})
             headers["x-api-key"] = profile.api_key
             patched["http_headers"] = headers
@@ -795,33 +795,14 @@ def _patch_entry_with_profile(
         return patched
 
     if kind == "mcp-remote bridge":
-        args = list(patched.get("args") or [])
-        target_url = _profile_to_mcp_url(profile.base_url)
-        if not args or args[0] != "mcp-remote":
-            raise ValueError("Unsupported mcp-remote entry format.")
-
-        if len(args) == 1:
-            args.append(target_url)
+        args = patched["args"]
+        header = args.index("--header") + 1
+        args[header - 2] = target_url
+        if args[header] == _KEY_FROM_ENV:
+            patched["env"]["SKYVERN_API_KEY"] = profile.api_key
+            patched["env"].pop("SKYVERN_BASE_URL", None)
         else:
-            args[1] = target_url
-
-        cleaned_args: list[object] = []
-        skip_next = False
-        for index, arg in enumerate(args):
-            if skip_next:
-                skip_next = False
-                continue
-            if arg == "--header" and index + 1 < len(args):
-                next_arg = args[index + 1]
-                if isinstance(next_arg, str) and next_arg.startswith("x-api-key:"):
-                    skip_next = True
-                    continue
-            if isinstance(arg, str) and arg.startswith("x-api-key:"):
-                continue
-            cleaned_args.append(arg)
-
-        cleaned_args.extend(["--header", f"x-api-key:{profile.api_key}"])
-        patched["args"] = cleaned_args
+            args[header] = f"x-api-key:{profile.api_key}"
         return patched
 
     raise ValueError(f"Unsupported Skyvern MCP entry format: {kind}")
@@ -883,7 +864,7 @@ def _apply_profile_to_target(
     if not isinstance(current, dict):
         raise ValueError(f"{target.name} does not have a valid Skyvern MCP entry.")
 
-    patched = _patch_entry_with_profile(current, profile, config_format=target.config_format)
+    patched = _patch_entry_with_profile(current, profile, config_format=target.config_format, app=target.name)
     if patched == current:
         return False, None
 
@@ -971,8 +952,8 @@ def switch_command(
     console.print(
         f"\n[bold]Selected source:[/bold] {profile.name}\n"
         f"[dim]API key:[/dim] {_mask_key(profile.api_key)}\n"
-        f"[dim]Base URL:[/dim] {profile.base_url}\n"
-        f"[dim]Remote MCP URL:[/dim] {_profile_to_mcp_url(profile.base_url)}\n"
+        f"[dim]Base URL:[/dim] {escape(profile.base_url)}\n"
+        f"[dim]Remote MCP URL:[/dim] {escape(_profile_to_mcp_url(profile.base_url))}\n"
         "[dim]Local stdio configs keep the base URL in SKYVERN_BASE_URL.[/dim]"
     )
 

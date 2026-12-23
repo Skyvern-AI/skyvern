@@ -130,7 +130,6 @@ export default defineConfig(({ mode }) => {
       alias: {
         "@": path.resolve(__dirname, "./src"),
         "@cloud": path.resolve(__dirname, "./cloud"),
-        "@eval": path.resolve(__dirname, "./eval"),
       },
     },
 

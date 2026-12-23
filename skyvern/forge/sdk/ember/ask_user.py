@@ -943,8 +943,7 @@ async def ask_user(ctx: EmberContext, arguments: AskUserArguments, tool_call_id:
         if not ctx.client_supports_account_question_part:
             # An older client shows only the choice text, so the user could not see which account a pick approves.
             return {"ok": False, "status": "unsupported", "error": "This chat's client cannot display accounts."}
-        # Only org-wide Google rows: the resolved question is shared chat history, and Microsoft and Connected Gmail
-        # rows belong to one user.
+        # Only org-wide Google rows: the resolved question is shared chat history, and Microsoft rows are personal.
         google_rows = await _google_account_rows(ctx.organization_id)
         if google_rows is None:
             return {"ok": False, "status": "lookup_failed", "error": "The connected Google accounts could not be read."}

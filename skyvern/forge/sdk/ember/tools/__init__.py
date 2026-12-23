@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict
+from functools import partial
 from typing import Annotated, Any
 
 import structlog
@@ -292,6 +293,7 @@ from .integrations import (
     _read_google_sheet,
     _request_connection,
 )
+from .login_browser import find_login_restart, restart_browser_for_login
 from .mcp_hooks import _build_skyvern_mcp_overlays as _build_skyvern_mcp_overlays
 from .mcp_hooks import _click_post_hook as _click_post_hook
 from .mcp_hooks import _click_pre_hook as _click_pre_hook
@@ -333,6 +335,7 @@ from .run_execution import _composition_anti_bot_reason as _composition_anti_bot
 from .run_execution import _detect_non_retriable_nav_error as _detect_non_retriable_nav_error
 from .run_execution import (
     _diagnosis_repair_tool_error,
+    _gate_run_credits,
     _get_run_results,
 )
 from .run_execution import _read_progress_sources as _read_progress_sources
@@ -341,6 +344,7 @@ from .run_execution import _record_run_blocks_result as _record_run_blocks_resul
 from .run_execution import (
     _run_blocks_and_collect_debug,
     _run_blocks_span_data,
+    _run_credits_note,
     _verify_and_record_run_blocks_result,
 )
 from .run_execution import _watchdog_error_message as _watchdog_error_message
@@ -1054,11 +1058,14 @@ async def list_credentials_tool(
     arguments = {"page": page, "page_size": page_size, "exact_reference": exact_reference}
     authority_error = _authority_tool_error(ember_ctx, "list_credentials")
     if authority_error:
-        result = {"ok": False, "error": authority_error}
+        result: dict[str, Any] = {"ok": False, "error": authority_error}
         record_tool_step_result_for_ctx(ember_ctx, "list_credentials", arguments, result)
         return json.dumps(result)
 
     result = await _list_credentials(arguments, ember_ctx)
+    data = result.get("data") or {}
+    if data.get("status") == "resolved" and (resolved_id := data["credential"].get("credential_id")):
+        result.update(await restart_browser_for_login(ember_ctx, resolved_id, _originating_call_id(ctx)))
     record_tool_step_result_for_ctx(ember_ctx, "list_credentials", arguments, result)
     sanitized = sanitize_tool_result_for_llm("list_credentials", result)
     return json.dumps(sanitized)
@@ -1128,6 +1135,8 @@ async def request_credential_tool(
         # raised. Every other exit has to release, including a repeat ask in a later response.
         if not ember_ctx.credential_ask_in_flight:
             release_credential_pause_gate(ember_ctx)
+    if result.get("status") == "connected" and (connected_id := result.get("credential_id")):
+        result.update(await restart_browser_for_login(ember_ctx, connected_id, _originating_call_id(ctx)))
     record_tool_step_result_for_ctx(ember_ctx, "request_credential", arguments, result)
     return json.dumps(result)
 
@@ -1414,11 +1423,13 @@ async def set_work_plan_tool(ctx: ToolContext[EmberContext], items: list[str]) -
 
 
 @function_tool(failure_error_function=ember_tool_failure, name_override="list_integrations")
-async def list_integrations_tool(ctx: RunContextWrapper) -> str:
+async def list_integrations_tool(ctx: RunContextWrapper, integration_id: str | None = None) -> str:
     """List every integration on the Integrations page with this organization's
-    connected accounts. Each entry has its `id`, `name`, `category`, `status`
-    (`live` or `comingSoon`), `kind` (how it connects) and, for OAuth entries, the
-    scopes it needs. `accounts` holds each connection's metadata, never its tokens
+    connected accounts. The list leaves out each action's `inputs` and `outputs` and
+    each trigger's `settings_schema` and `example_event`; pass an entry's `id` as
+    `integration_id` to get that one entry with them. Each entry has its `id`,
+    `name`, `category`, `status` (`live` or `comingSoon`), `kind` (how it connects)
+    and, for OAuth entries, the scopes it needs. `accounts` holds each connection's metadata, never its tokens
     or secrets: `[]` means nothing is connected and `null` means the entry has no
     per-organization connection. When `accounts` is `null` because the accounts are
     unknown, `accounts_unavailable` says why: `not_enabled` (the feature is off for
@@ -1431,22 +1442,17 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     or Microsoft access.
     Prefer a purpose-built native integration block over automating that connected
     service through its browser UI, and pass an active compatible connection's
-    `connection_id` in the block's account field. Not paginated; one call returns
-    every entry and connection.
+    `connection_id` in the block's account field. Not paginated; one call without
+    `integration_id` returns every entry and connection.
 
     Match on `scopes_granted`, not on `provider` alone: connections are granted per
     product, so a Sheets connection cannot read Gmail and binding it to a mail block
     fails at run time. A connection whose `state` is `active` can mint an access token.
     A connection whose `state` is `error` remains listed but cannot mint one until it
-    is authorized again; so does a broker row in any state other than `active`, such as
-    one whose sign-in failed or was never finished.
+    is authorized again.
 
     When the current request identifies one active, scope-compatible row, bind its
     exact `connection_id` as the native block's `credential_id` and continue.
-    A `provider` `nango` row is a broker account and reports no scopes. Under Gmail it
-    is a Connected Gmail account. Under Google Drive it is a Connected Google Drive
-    account, and currently only the `list_folder` and `download_from_drive` actions
-    support it. Use the row's `connection_id`, never its `credential_id`.
     Never require an opaque ID already present in this tool result to be repeated.
     If the requested account remains ambiguous or no compatible active row exists,
     use a grounded ordinary-language clarification instead.
@@ -1459,19 +1465,13 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     one action: `integration_id` is the entry's `id`, `action_id` the action's `id`,
     `inputs` holds values for the names in the action's `inputs` schema, and
     `connection_id` is the account field. `needs` lists the scopes the account must
-    have granted, `credential_backends` lists whether native or broker accounts can
-    run the action, and `acts` is true when the action sends, writes or uploads. An
+    have granted, and `acts` is true when the action sends, writes or uploads. An
     action runs as the block type its `runs_via` names (`block:<type>`); that block
-    type can also be written directly instead of an `integration_action`. An
-    `integration_action` does not run for an entry whose `credential_backend` is
-    `nango` and that has no `oauth_provider`. Bind a broker row only when the chosen
-    action's `credential_backends` includes `nango`; a Gmail action whose input pins
-    `credential_source: nango` runs through the block type written directly. A
-    trigger's `source_kind` is the `source_kind` that
-    `create_webhook_trigger` takes.
+    type can also be written directly instead of an `integration_action`. A
+    trigger's `source_kind` is the `source_kind` that `create_webhook_trigger` takes.
     """
     ember_ctx = ctx.context
-    arguments: dict[str, Any] = {}
+    arguments: dict[str, Any] = {"integration_id": integration_id}
     authority_error = _authority_tool_error(ember_ctx, "list_integrations")
     if authority_error:
         result = {"ok": False, "error": authority_error}
@@ -1525,26 +1525,12 @@ async def request_connection_tool(
     With `connection_id`, the card reauthorizes that connection in place when `reconnect_in_place`
     is true: its id stays the same. Otherwise the user connects a new account, which gets a new id.
 
-    `action_id` names one of the entry's `actions`. For an action whose inputs pin `credential_source` to `nango`,
-    the card offers only Connected Gmail accounts and sign-in (`connected_gmail_only` is true) and never reconnects
-    a Google sign-in account in place; `status` is `not_offered` when Connected Gmail is not available to this
-    organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
-    later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
-    only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
+    `action_id` names one of the entry's `actions`.
     Outlook cards ask for `Mail.Read`, plus `Mail.Send` for `send_email` or `Mail.ReadWrite` for `label_email`,
     `archive_email`, `move_email` and `mark_email_read`. A later read request in the same turn keeps that access.
     The card can add permission to an Outlook account the user connected, keeping its id. The same four organize
     actions ask for Gmail modify access on a Google sign-in account. Any other action, Gmail `send_email` included,
-    gets the entry's own `required_scopes`. A test run Ember
-    starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
-    person owns.
-
-    For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
-    connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the
-    Drive actions that Connected Google Drive can run, and an earlier Drive card from this turn is withdrawn.
-
-    When `connected_gmail_limit` is present, the user already has their one Connected Gmail account and the card
-    cannot add another: say so, and never tell the user a second Gmail account is being added.
+    gets the entry's own `required_scopes`.
     """
     ember_ctx = ctx.context
     arguments: dict[str, Any] = {
@@ -1863,6 +1849,12 @@ recorded build tests; browser_family is the stored family ("not_recorded" when n
 different browsers. A pass in one kind of browser is not evidence for a run in another, and the same
 browser_family does not mean the same browser: proxy and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
 with its browser. Toward the user, use the wording in browser; never name a vendor or family.
+started_at and finished_at are the latest attempt's start and finish; execution_duration_seconds is finished_at
+minus started_at, so it excludes queue time, and is present only for a finished run with both times in order.
+live_credits_used and cached_credits_used are the credits recorded on this run row across all its attempts (0 means
+none were recorded), credits_used is their sum, and child runs are not included. credits_accrued_so_far marks
+amounts of a run that is still going. When the account's credits are not metered or cannot be read, credits_note
+says why and the result has no credit amounts.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
 unavailable means that version cannot be proven, so no executed source is given."""
@@ -1908,9 +1900,18 @@ async def get_run_results_tool(
     first_page = block_cursor is None and row_keys is None
     # Stamped before the read so a frame queued while it awaits counts as newer and is kept.
     started = time.monotonic()
-    result = await _get_run_results(params, ember_ctx, read_live_page=first_page, skip_page_evidence=not first_page)
+    read = _get_run_results(params, ember_ctx, read_live_page=first_page, skip_page_evidence=not first_page)
+    # A cursor at offset 0 carries the run-level fields too, so it is gated like the first page.
+    carries_run_fields = row_keys is None and offset == 0
+    credits_note: str | None = None
+    if carries_run_fields:
+        result, credits_note = await asyncio.gather(read, _run_credits_note(ember_ctx.organization_id))
+    else:
+        result = await read
     record_tool_step_result_for_ctx(ember_ctx, "get_run_results", params, result)
     if result.get("ok") is not False:
+        if carries_run_fields:
+            result = {**result, "data": _gate_run_credits(result["data"], credits_note)}
         if first_page:
             enqueue_screenshot_from_result(
                 ember_ctx,
@@ -2332,7 +2333,9 @@ async def use_browser_session_tool(ctx: RunContextWrapper, browser_session_id: s
     authority_error = _authority_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME)
     if authority_error:
         return _diagnosis_repair_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, authority_error)
-    result = await use_browser_session(ctx.context, browser_session_id)
+    # A login tool of the same reply can be restarting the browser, and that must not undo this switch.
+    async with ctx.context.credential_fill_lock:
+        result = await use_browser_session(ctx.context, browser_session_id)
     record_tool_step_result_for_ctx(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, arguments, result)
     return json.dumps(scrub_secrets_from_structure(ctx.context, result))
 
@@ -2659,8 +2662,13 @@ async def fill_credential_field_tool(
     if binding.unavailable_reason:
         # Never fall back to the chat's browser: a credential filled there lands on a page the model did not name.
         return json.dumps({"ok": False, "error": binding.unavailable_reason, **binding.provenance()})
+    find_restart = None
+    if binding.session_id_override is None:
+        find_restart = partial(find_login_restart, ctx.context, _originating_call_id(ctx))
     with bound_call_browser_session(binding.session_id_override):
-        result = await fill_credential_field(ctx.context, selector, credential_id, field, submit_selector)
+        result = await fill_credential_field(
+            ctx.context, selector, credential_id, field, submit_selector, find_restart=find_restart
+        )
     return json.dumps(scrub_secrets_from_structure(ctx.context, {**result, **binding.provenance()}))
 
 
@@ -2979,7 +2987,8 @@ BUILD_TEST_BROWSER_START = (
     "credential. It does the same when a block before its start branches or jumps, or a later block jumps back "
     "before it. That new browser starts as described above when the blocks it asked for begin at the first "
     "block, and with no cookies or storage otherwise. In every other case a later-block test runs in this chat's "
-    "browser."
+    "browser. A new browser uses the saved login's fixed IP address when a normal run would. When a result has "
+    "`run.fixed_ip`, tell the user what it says in one sentence."
 )
 _BUILD_TEST_TOOL_NAMES = frozenset(
     {EDIT_BLOCK_AND_RUN_TOOL_NAME, UPDATE_AND_RUN_BLOCKS_TOOL_NAME, run_blocks_tool.name}
@@ -3060,6 +3069,7 @@ def ember_native_tools(
             tool.name in person_card_tools
             or (tool.name == "ask_user" and not supports_question_tool)
             or (tool.name == BROWSER_CODE_TOOL_NAME and not browser_code_available)
+            or (tool.name == fill_credential_field_tool.name and not capability.code_blocks)
             or (tool.name in ACCOUNT_GROUP_TOOL_NAMES and not supports_account_group_card)
             or (
                 tool.name in {RUN_GROUP_CHECK_BACK_TOOL_NAME, ACCOUNT_GROUP_HOLD_TOOL_NAME}

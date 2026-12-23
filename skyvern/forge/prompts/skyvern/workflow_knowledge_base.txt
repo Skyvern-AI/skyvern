@@ -1010,7 +1010,7 @@ Use Cases:
 - Use a connected service without automating its web page
 
 Notes:
-- The catalog lists each action's inputs and outputs. An action that needs a connected account fails the block without one.
+- The integration's own catalog entry lists each action's inputs and outputs. An action that needs a connected account fails the block without one.
 - google_sheets_read and google_sheets_write cover the Google Sheets actions; prefer them when one fits.
 
 ** POWER BI QUERY BLOCK (powerbi_query) **
@@ -1136,7 +1136,7 @@ error_code_mapping:
   "no_results": "The search returned no matching records"
   "license_expired": "The license status shows Expired"
 
-In a code block, `raise ErrorCode("no_results", "<reason>")` with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason. An unlisted code or any other exception ends it failed.
+In a code block, `raise ErrorCode("no_results", "<reason>")` with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason. An unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a `prompt` does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember.
 
 Retry Configuration:
 max_retries: 3  # Block will retry up to 3 times on failure

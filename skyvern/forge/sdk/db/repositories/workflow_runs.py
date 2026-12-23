@@ -2576,6 +2576,15 @@ class WorkflowRunsRepository(BaseRepository):
             ),
             else_=None,
         )
+        # Runs from before we recorded start and end times have neither timestamp.
+        # A missing start time alone does not mean the run never started.
+        never_started_reason = case(
+            (
+                and_(WorkflowRunModel.started_at.is_(None), WorkflowRunModel.finished_at.is_not(None)),
+                WorkflowRunModel.failure_reason,
+            ),
+            else_=None,
+        ).label("failure_reason")
         query = (
             select(
                 TaskRunModel.task_run_id.label("task_run_id"),
@@ -2592,6 +2601,7 @@ class WorkflowRunsRepository(BaseRepository):
                 WorkflowRunModel.trigger_type.label("trigger_type"),
                 created_by_expr.label("created_by"),
                 ember_requested_by.label("requested_by"),
+                never_started_reason,
                 workflow_deleted_expr,
             )
             .select_from(TaskRunModel)
@@ -2705,6 +2715,7 @@ class WorkflowRunsRepository(BaseRepository):
                 WorkflowRunModel.trigger_type.label("trigger_type"),
                 workflow_run_created_by.label("created_by"),
                 ember_requested_by.label("requested_by"),
+                never_started_reason,
                 self._workflow_deleted_expr(
                     WorkflowRunModel.workflow_permanent_id,
                     WorkflowRunModel.organization_id,
@@ -3456,7 +3467,9 @@ class WorkflowRunsRepository(BaseRepository):
             return convert_to_workflow_run(workflow_run)
 
     @db_operation("get_blocking_sequential_workflow_run")
-    async def get_blocking_sequential_workflow_run(self, workflow_run_id: str) -> WorkflowRun | None:
+    async def get_blocking_sequential_workflow_run(
+        self, workflow_run_id: str, *, sequential_key: str | None = None
+    ) -> WorkflowRun | None:
         # Sequential-execution gate: returns the earliest-queued run that shares this run's
         # sequential identity and is still in flight (queued/running/paused) and was queued
         # before it, or None when this run is clear to start. A direct scan over all
@@ -3465,11 +3478,13 @@ class WorkflowRunsRepository(BaseRepository):
         # Ordering uses queued_at, not created_at: it is stamped at enqueue (before Temporal
         # submission) so it reflects submit order. The no-double-start guarantee rests on the
         # strict total order over (queued_at, workflow_run_id) below, not on any lock.
+        # ``sequential_key`` asks the same question as if the run held that key.
         async with self.Session() as session:
             run = (await session.scalars(select(WorkflowRunModel).filter_by(workflow_run_id=workflow_run_id))).first()
             if run is None:
                 return None
 
+            run_sequential_key = sequential_key or run.sequential_key
             self_forced = False
             if run.browser_session_id and not run.debug_session_id:
                 try:
@@ -3527,11 +3542,11 @@ class WorkflowRunsRepository(BaseRepository):
                             ),
                         )
                     )
-                elif run.sequential_key:
+                elif run_sequential_key:
                     lanes.append(
                         and_(
                             WorkflowRunModel.workflow_permanent_id == run.workflow_permanent_id,
-                            WorkflowRunModel.sequential_key == run.sequential_key,
+                            WorkflowRunModel.sequential_key == run_sequential_key,
                             or_(
                                 WorkflowRunModel.browser_session_id.is_(None),
                                 WorkflowRunModel.sequential_credential_id.isnot(None),
@@ -3543,10 +3558,10 @@ class WorkflowRunsRepository(BaseRepository):
                 lane_queries = [query.filter_by(browser_session_id=run.browser_session_id)]
             elif run.browser_address:
                 lane_queries = [query.filter_by(browser_address=run.browser_address)]
-            elif run.sequential_key:
+            elif run_sequential_key:
                 keyed = query.filter_by(
                     workflow_permanent_id=run.workflow_permanent_id,
-                    sequential_key=run.sequential_key,
+                    sequential_key=run_sequential_key,
                 )
                 # A non-forced run splits the existing lane into index-eligible candidates.
                 lane_queries = [keyed] if self_forced else list(_noncredential_lane_variants(keyed))

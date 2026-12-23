@@ -35,7 +35,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.db.models import ArtifactModel
 from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
-from skyvern.forge.sdk.experimentation.har_file_encryption import har_file_encryption_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
@@ -346,6 +345,8 @@ class ArtifactManager:
 
         if data is not None:
             data = await scrub_run_bytes(artifact_type, data, workflow_run_id=workflow_run_id)
+            if artifact_type == ArtifactType.HAR and settings.SKYVERN_ENCRYPT_HAR_FILES:
+                data = await asyncio.to_thread(seal_har, data, organization_id=organization_id, uri=uri)
             file_size = len(data)
 
         if file_size is None:
@@ -1005,6 +1006,13 @@ class ArtifactManager:
                     artifact_data.data,
                     workflow_run_id=artifact_data.artifact_model.workflow_run_id,
                 )
+                if artifact_type == ArtifactType.HAR and settings.SKYVERN_ENCRYPT_HAR_FILES:
+                    artifact_data.data = await asyncio.to_thread(
+                        seal_har,
+                        artifact_data.data,
+                        organization_id=artifact_data.artifact_model.organization_id,
+                        uri=artifact_data.artifact_model.uri,
+                    )
                 artifact_data.artifact_model.file_size = len(artifact_data.data)
 
         # Extract models for bulk insert
@@ -2092,8 +2100,8 @@ class ArtifactManager:
     async def _flush_step_archive_unbundled(self, accumulator: StepArchiveAccumulator) -> None:
         """Persist each accumulated entry as its own storage object + ArtifactModel row.
 
-        No STEP_ARCHIVE parent — the ZIP doesn't exist in this mode. Storage
-        PUTs are sequenced; the member count per step is small (typically < 20).
+        No parent archive row and no ZIP. Storage PUTs are sequenced;
+        the member count per step is small (typically < 20).
         """
         await self._scrub_pending_stored_copies(accumulator)
         step = accumulator.step
@@ -2145,7 +2153,7 @@ class ArtifactManager:
         workflow_run_block_id: str | None = None,
         run_id: str | None = None,
     ) -> None:
-        """Build and upload a task-level cleanup archive (HAR, console log, trace, final screenshot).
+        """Store the browser console log as its own file. Bundle the HAR and trace in one archive when enabled.
 
         entries maps filename → (ArtifactType, raw_bytes).
         """
@@ -2186,6 +2194,21 @@ class ArtifactManager:
                 )
             return
 
+        console_log = StepArchiveAccumulator(
+            step=step,
+            workflow_run_id=resolved_workflow_run_id,
+            workflow_run_block_id=resolved_workflow_run_block_id,
+            run_id=resolved_run_id,
+        )
+        for filename, (artifact_type, data) in entries.items():
+            if artifact_type == ArtifactType.BROWSER_CONSOLE_LOG:
+                console_log.entries[filename] = await scrub_run_bytes(artifact_type, data, resolved_workflow_run_id)
+                console_log.member_types.append((artifact_type, filename, generate_artifact_id()))
+        try:
+            await self._flush_step_archive_unbundled(console_log)
+        except Exception:
+            LOG.error("Failed to store the browser console log", step_id=step.step_id, exc_info=True)
+
         archive_artifact_id = generate_artifact_id()
         archive_uri = app.STORAGE.build_uri(
             organization_id=step.organization_id,
@@ -2212,24 +2235,21 @@ class ArtifactManager:
         zip_entries = {
             filename: await scrub_run_bytes(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
             for filename, (artifact_type, data) in entries.items()
+            if artifact_type != ArtifactType.BROWSER_CONSOLE_LOG
         }
-        has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
-        sealing = has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and await har_file_encryption_enabled()
-        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and not sealing:
-            LOG.warning(
-                "HAR stored unsealed: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
-            )
-        if sealing:
+        if settings.SKYVERN_ENCRYPT_HAR_FILES:
             for filename, (artifact_type, _) in entries.items():
-                if artifact_type == ArtifactType.HAR:
-                    try:
-                        zip_entries[filename] = await asyncio.to_thread(
-                            seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
-                        )
-                    except Exception:
-                        # Never store a HAR in the clear once sealing is on; keep the rest of the archive.
-                        LOG.error("Failed to seal HAR; dropping it from the task archive", exc_info=True)
-                        del zip_entries[filename]
+                if artifact_type != ArtifactType.HAR:
+                    continue
+                try:
+                    zip_entries[filename] = await asyncio.to_thread(
+                        seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
+                    )
+                except Exception:
+                    LOG.exception("Failed to seal HAR; dropping it from the task archive")
+                    del zip_entries[filename]
+        if not zip_entries:
+            return
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)
         await app.STORAGE.store_artifact(archive_artifact, zip_bytes)
 

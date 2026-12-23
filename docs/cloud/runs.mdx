@@ -298,11 +298,11 @@ In an Outlook account, the search uses the permission to read mail (`Mail.Read`)
 ### What Skyvern reads in your mailbox
 
 - A submission reads email only for a directory marked **Email code**.
-- It reads a Gmail account only when the account is shared with your organization. A newly connected account is personal. To share it, the admin who connected the account opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
+- It reads a Gmail account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts. To share a personal account, the person who connected it opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
 - With a Gmail account that is not shared, Skyvern leaves out the directories that confirm by email.
 - The search covers every Gmail account that is shared with your organization, not only the account that you picked.
 - The search also covers every Outlook account that is connected to your organization, whoever connected it.
-- The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory@yourcompany.com`. Skyvern reads each of these emails, in any language.
+- The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory.code@yourcompany.com`. Skyvern reads each of these emails, in any language.
 - Skyvern's language model providers may process this content only to find the code or the link and to use it on the directory's page. Skyvern does not use Gmail data to develop, improve or train AI models.
 - Skyvern saves the code or the link that it finds.
 - It does not send, change or delete email.
@@ -318,9 +318,9 @@ How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](
 
 ### Accounts at directories
 
-Where a directory needs an account, Skyvern creates one at the first submission and signs in to it at later ones. It registers the account with your connected email address and a tag for the directory, for example `name+directory@yourcompany.com`.
+Where a directory needs an account, Skyvern creates one at the first submission and signs in to it at later ones. It registers the account with your connected email address and a tag for the directory and the product, for example `name+directory.code@yourcompany.com`.
 
-Skyvern saves the sign-in on the **Credentials** page, in the folder **SEO directory accounts**. The sign-in belongs to your organization, so later submissions from your organization to that directory use the same account. Members who can open that folder see the sign-in's name and its address under **Username/Email**. Nobody sees a saved password.
+Skyvern saves the sign-in on the **Credentials** page, in the folder **SEO directory accounts**. The sign-in belongs to your organization. Later submissions of the same product to that directory use the same account. Another product gets its own account. Members who can open that folder see the sign-in's name and its address under **Username/Email**. Nobody sees a saved password.
 
 To sign in yourself, use that address and the directory's own sign-in or password reset. The directory's email arrives in the mailbox of that address.
 

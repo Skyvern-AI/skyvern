@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
+from skyvern.utils.strings import page_tree_forms
 
 # ponytail: one regex alternation, so cost grows with the number of values; a token index if runs need more.
 MAX_REDACTED_VALUES_PER_RUN = 100
@@ -150,7 +151,7 @@ def _value_patterns(value: str) -> set[str]:
         json.dumps(value, ensure_ascii=False)[1:-1],
         html.escape(value, quote=True),
     }
-    patterns = {_literal(encoding) for encoding in encodings}
+    patterns = {_literal(encoding) for encoding in page_tree_forms(encodings)}
     patterns.update(_phone_patterns(value))
     patterns.update(_date_patterns(value))
     patterns.update(_name_word_patterns(value))

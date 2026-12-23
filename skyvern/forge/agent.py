@@ -136,6 +136,7 @@ from skyvern.forge.sdk.api.files import (
     rename_file,
     resolve_run_download_id,
     wait_for_download_finished,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
@@ -160,7 +161,11 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
 )
 from skyvern.forge.sdk.api.llm.ui_tars_llm_caller import UITarsLLMCaller
 from skyvern.forge.sdk.api.llm.us_only import require_us_only_route, run_us_only_llm_key
-from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata, uses_only_anthropic_models
+from skyvern.forge.sdk.api.llm.utils import (
+    llm_response_log_metadata,
+    takes_openai_cache_marks,
+    uses_only_anthropic_models,
+)
 from skyvern.forge.sdk.api.llm.vertex_cache_manager import get_cache_manager
 from skyvern.forge.sdk.api.real_gcp import get_gcs_client
 from skyvern.forge.sdk.artifact.manager import BulkArtifactCreationRequest
@@ -493,6 +498,7 @@ from skyvern.webeye.scraper.scraper import (
     page_is_http_survivor,
     redact_input_values_in_element_trees,
 )
+from skyvern.webeye.typed_logins import begin_block
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.page import (
     OTP_INPUT_PRIVACY_JS,
@@ -2665,6 +2671,7 @@ class ForgeAgent:
         context = skyvern_context.current()
         download_run_id = resolve_run_download_id(context, fallback_run_id=task.workflow_run_id) or task.workflow_run_id
         workflow_download_directory = get_path_for_workflow_download_directory(download_run_id)
+        await wait_for_pending_renames(workflow_download_directory)
         list_files_after = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
         registered_cell_downloads: dict[str, Artifact] = {}
         if task.browser_session_id:
@@ -2766,6 +2773,12 @@ class ForgeAgent:
         cell_copy_names: set[str] | None = None
         for file in files_to_rename:
             cell_artifact = registered_cell_downloads.get(file)
+            source_name = Path(file).name
+            original_filename = (
+                context.download_suffix_applied_files.get(source_name, (source_name, ""))[0]
+                if context and cell_artifact is None
+                else source_name
+            )
             cell_copy = None
             file_data = None
             if cell_artifact is not None:
@@ -2805,12 +2818,6 @@ class ForgeAgent:
                     continue
                 local_file_name = file.split("/")[-1]
                 if validate_claimed_type:
-                    applied_download = (
-                        context.download_suffix_applied_files.get(local_file_name)
-                        if context and cell_artifact is None
-                        else None
-                    )
-                    original_filename = applied_download[0] if applied_download else local_file_name
                     rejection_reason = _payload_contradiction_reason(
                         file_data, "", original_filename, allow_typed_extensionless_html=True
                     )
@@ -2870,6 +2877,14 @@ class ForgeAgent:
                 if candidate_checksum in run_dir_checksums:
                     continue
                 run_dir_checksums.add(candidate_checksum)
+                held_path = Path(workflow_download_directory, local_file_name)
+                # An earlier step keeps its file: this one may share it only with equal bytes and no rename to follow.
+                if held_path.is_file() and (
+                    (str(held_path) in list_files_before and (download_suffix or randomize_if_missing))
+                    or calculate_sha256_for_file(str(held_path)) != candidate_checksum
+                ):
+                    held_names = {Path(path).name for path in list_files_in_directory(workflow_download_directory)}
+                    local_file_name = unique_download_filename(local_file_name, held_path.suffix, held_names)
                 with open(os.path.join(workflow_download_directory, local_file_name), "wb") as f:
                     f.write(file_data)
 
@@ -2883,8 +2898,7 @@ class ForgeAgent:
                 )
                 continue
 
-            applied_download = context.download_suffix_applied_files.get(local_basename) if context else None
-            file_extension = Path(applied_download[0] if applied_download else local_basename).suffix
+            file_extension = Path(original_filename).suffix
             if not file_extension:
                 file_extension = recover_download_extension(
                     os.path.join(workflow_download_directory, local_file_name), download_suffix
@@ -2911,7 +2925,7 @@ class ForgeAgent:
                     download_suffix,
                     file_extension,
                     existing_names,
-                    original_filename=applied_download[0] if applied_download else local_basename,
+                    original_filename=original_filename,
                 )
                 # finalize_* keys avoid the forge_log processor, which overwrites bare task_id/
                 # workflow_run_id with the ambient context's values; under a stale/shared context those
@@ -2932,8 +2946,8 @@ class ForgeAgent:
                 unnamed_path = recorded_path
                 if local_basename != desired_name:
                     recorded_path = rename_file(recorded_path, desired_name)
-                # rename_file returns the old path when it fails, so only a rename that took effect records a receipt.
-                if context is not None and recorded_path != unnamed_path:
+                # rename_file returns the old path when it fails, so that file gets no receipt.
+                if context is not None and (recorded_path != unnamed_path or local_basename == desired_name):
                     await context.record_configured_download(recorded_path, download_run_id)
                 if recorded_into is not None:
                     recorded_into.append(recorded_path)
@@ -4026,6 +4040,7 @@ class ForgeAgent:
                     # browser-session download re-fetched, twice; with none new this returns the recorded result.
                     recorded_now: list[str] = []
                     before = [*(download_baseline_files or []), *staged_paths, *recorded_files]
+                    await wait_for_pending_renames(workflow_download_directory)
                     sizes = _local_sizes()
                     heads = _local_heads(before)
                     later = await self._finalize_downloaded_files_for_task(
@@ -4064,8 +4079,9 @@ class ForgeAgent:
                     should_cancel=_should_cancel,
                 ):
                     return None
-                # Either wait can return inside its first poll interval without having checked; a cancel that
-                # landed meanwhile must not be finalized into a `completed` result.
+                await wait_for_pending_renames(workflow_download_directory)
+                # Each wait can return without having checked; a cancel that landed meanwhile must not be
+                # finalized into a `completed` result.
                 if await _should_cancel():
                     return None
                 recorded_now = []
@@ -5503,6 +5519,12 @@ class ForgeAgent:
         context.step_retry_index = step.retry_index
         context.task_id = task.task_id
         context.engine = engine
+        begin_block(
+            context,
+            task.task_id,
+            BlockType.CODE if workflow_owned_recovery else task_block.block_type if task_block else None,
+            task.url,
+        )
         context.navigation_goal = task.navigation_goal
         context.navigation_payload = task.navigation_payload
         if download_baseline_files is None:
@@ -10455,18 +10477,19 @@ class ForgeAgent:
         handler_for_key = LLMAPIHandlerFactory.get_override_llm_api_handler(
             task.llm_key, default=get_org_aware_primary_llm_api_handler()
         )
-        # A bound LLMCaller.call exposes no llm_key and never adds the Anthropic marker, so it stays off.
+        # A bound LLMCaller.call exposes no llm_key and never adds a cache mark, so it stays off.
         handler_llm_key = getattr(handler_for_key, "llm_key", None)
         effective_llm_key = task.llm_key or handler_llm_key
-        uses_anthropic_handler = (
-            isinstance(handler_llm_key, str)
-            and LLMConfigRegistry.is_registered(handler_llm_key)
-            and uses_only_anthropic_models(LLMConfigRegistry.get_config(handler_llm_key))
-        )
+        handler_marks_cached_prompt = False
+        if isinstance(handler_llm_key, str) and LLMConfigRegistry.is_registered(handler_llm_key):
+            handler_config = LLMConfigRegistry.get_config(handler_llm_key)
+            handler_marks_cached_prompt = uses_only_anthropic_models(handler_config) or takes_openai_cache_marks(
+                handler_config
+            )
         cache_enabled = (
             prompt_caching_settings.get(EXTRACT_ACTION_PROMPT_NAME)
             or prompt_caching_settings.get(EXTRACT_ACTION_TEMPLATE)
-            or (template == EXTRACT_ACTION_TEMPLATE and uses_anthropic_handler)
+            or (template == EXTRACT_ACTION_TEMPLATE and handler_marks_cached_prompt)
         )
         LOG.debug(
             "Extract-action prompt caching evaluation",

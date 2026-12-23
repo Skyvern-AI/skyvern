@@ -207,6 +207,7 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
             "workflow_deleted": False,
             "script_run": False,
             "trigger_type": "mcp" if run_type == RunType.workflow_run else None,
+            "failure_reason": None,
         }
         for run_type in run_types
     ]
@@ -379,6 +380,7 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
             "trigger_type": "mcp",
             "created_by": None,
             "requested_by": None,
+            "failure_reason": None,
             "attempt": 2,
             "retry_pending": pending,
             "next_attempt_at": next_attempt_at.isoformat() if pending and next_attempt_at else None,

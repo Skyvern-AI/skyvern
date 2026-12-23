@@ -271,15 +271,18 @@ describe("docCustomSettings", () => {
     );
     expect(rows).toEqual([
       [
-        ["Credential source", "Connected Gmail"],
+        ["Credential source", "Retired Gmail account"],
         ["Connection ID", "•••••••• (hidden)"],
       ],
       [
-        ["Credential source", "Connected Gmail"],
+        ["Credential source", "Retired Gmail account"],
         ["Connection ID", "•••••••• (hidden)"],
       ],
-      [["Connection ID", "•••••••• (hidden)"]],
-      [["Credential source", "Native Power BI connection"]],
+      [
+        ["Credential source", "Retired Power BI connection"],
+        ["Connection ID", "•••••••• (hidden)"],
+      ],
+      [],
     ]);
     expect(
       JSON.stringify(steps.map((step) => docCustomSettings(step))),

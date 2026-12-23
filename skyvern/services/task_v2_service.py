@@ -1978,6 +1978,7 @@ async def _set_up_workflow_context(
         None,
         workflow,
         mask_secrets=getattr(workflow, "mask_secrets", False),
+        parent_workflow_run_id=parent_workflow_run_id,
     )
     # The generated workflow has no inputs to mark, so a block's inner run scrubs what its parent run scrubs.
     context.redacted_values |= app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(parent_workflow_run_id)

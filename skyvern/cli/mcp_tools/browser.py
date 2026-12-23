@@ -81,6 +81,7 @@ from skyvern.cli.core.js_dispatch import (
     unwrap_caller_js_error,
     without_navigation_recovery,
 )
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.cli.core.page_change import is_page_change_error
 from skyvern.cli.core.perception_telemetry import PerceptionSnapshotCategory, track_perception_snapshot
 from skyvern.cli.core.session_manager import ObserveV2State, get_observe_v2_state, is_stateless_http_mode
@@ -100,7 +101,7 @@ from skyvern.schemas.run_blocks import CredentialType
 from skyvern.utils.typed_value_policy import typed_text_looks_secret
 from skyvern.utils.url_validators import redacted_url_origin, strip_query_params, validate_fetch_url
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
-from skyvern.webeye.actions.key_names import normalize_key_chord
+from skyvern.webeye.actions.key_names import key_writes_character, normalize_key_chord, split_key_chord
 from skyvern.webeye.browser_health import BrowserOperation, frame_kind_of
 from skyvern.webeye.navigation import reported_nav_error_code
 from skyvern.webeye.utils.page import SkyvernFrame
@@ -132,7 +133,6 @@ from ._element_state import (
     make_direct_action_error,
     resolve_action_timeout_ms,
 )
-from ._localhost import is_localhost_url
 from ._read_retry import retry_read_on_page_change
 from ._session import (
     BrowserNotAvailableError,
@@ -243,7 +243,7 @@ def _replayable_select_value(value: str | None) -> bool:
 
 
 def _replayable_press_key(key: str) -> bool:
-    return len(key.rsplit("+", 1)[-1]) > 1
+    return len(split_key_chord(key)[-1]) > 1 and not key_writes_character(key)
 
 
 def _record_trajectory_entry(

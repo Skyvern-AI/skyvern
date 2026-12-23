@@ -13,7 +13,6 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.elements import BindParameter
 
 from skyvern.exceptions import DownloadFileMaxSizeExceeded
@@ -1812,14 +1811,6 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "org", "account", "search", {"name_contains": "invoice"}
     )
     assert output["items"][0]["id"] == "file_1"
-    with pytest.raises(action_runners.ActionRunFailed, match="not available"):
-        await action_runners.run_google_drive_folder_action(
-            "org",
-            "broker",
-            "search",
-            {"name_contains": "invoice"},
-            action_runners.ActionRunContext("run", "block", "token", True),
-        )
     searching.clear()
     resource_key_headers.clear()
 
@@ -1886,63 +1877,6 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
             resource_key="bad!",
         )
     assert bad_resource_key.value.status_code == 400
-
-    async def nango_ids(_organization_id: str, connection_ids: set[str]) -> set[str]:
-        return {connection_id for connection_id in connection_ids if connection_id == "connected-drive"}
-
-    async def nango_item(**kwargs: Any) -> dict[str, Any]:
-        return {"id": kwargs["item"], "name": "from-nango", "mimeType": "application/pdf"}
-
-    async def nango_files(**_kwargs: Any) -> google_drive_service.DriveFilesPage:
-        return google_drive_service.DriveFilesPage(
-            files=[{"id": "nango-file", "name": "from-nango", "is_folder": False}],
-            next_page_token="nango-next",
-        )
-
-    monkeypatch.setattr(app.AGENT_FUNCTION, "nango_connection_ids", nango_ids)
-    monkeypatch.setattr(app.AGENT_FUNCTION, "get_nango_google_drive_item", nango_item)
-    monkeypatch.setattr(app.AGENT_FUNCTION, "list_nango_google_drive_files", nango_files)
-    monkeypatch.setattr(
-        drive_routes,
-        "get_request_principal",
-        lambda: SimpleNamespace(organization_id="org"),
-    )
-    nango_item_response = await drive_routes.get_item(
-        item_id="nango-file", credential_id="connected-drive", current_org=SimpleNamespace(organization_id="org")
-    )
-    nango_list_response = await drive_routes.list_files(
-        credential_id="connected-drive", current_org=SimpleNamespace(organization_id="org")
-    )
-    assert nango_item_response.model_dump() == {
-        "id": "nango-file",
-        "name": "from-nango",
-        "is_folder": False,
-        "web_view_link": None,
-    }
-    assert nango_list_response.model_dump(exclude_unset=True) == {
-        "files": [{"id": "nango-file", "name": "from-nango"}],
-        "next_page_token": "all:nango-next",
-        "incomplete_search": False,
-    }
-
-    async def database_unavailable(*_args: Any, **_kwargs: Any) -> set[str]:
-        raise SQLAlchemyError("database unavailable")
-
-    monkeypatch.setattr(app.AGENT_FUNCTION, "nango_connection_ids", database_unavailable)
-    for route_call in (
-        drive_routes.get_item(
-            item_id="folder_1", credential_id="account", current_org=SimpleNamespace(organization_id="org")
-        ),
-        drive_routes.list_files(credential_id="account", current_org=SimpleNamespace(organization_id="org")),
-    ):
-        with pytest.raises(HTTPException) as exc_info:
-            await route_call
-        assert (exc_info.value.status_code, exc_info.value.detail, exc_info.value.headers) == (
-            503,
-            "Database unavailable",
-            {"Cache-Control": "no-store"},
-        )
-    monkeypatch.setattr(app.AGENT_FUNCTION, "nango_connection_ids", nango_ids)
 
     # A folder download must follow pages, skip subfolders unless requested, deduplicate, and report failures.
     from skyvern.forge.sdk.integrations import action_runners
@@ -2012,7 +1946,7 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "org",
         "ops@example.com",
         "list_folder",
-        {"google_drive_folder_id": "root", "_nango_drive": False},
+        {"google_drive_folder_id": "root"},
     )
     native_download = await drive_download.download_selected_items(
         organization_id="org",
@@ -2033,88 +1967,6 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
     assert {file["id"] for file in native_folder_download["files"]} == {"a"}
     assert native_folder_download["errors"] == [{"item": "bad", "error": "forbidden"}]
     assert native_references == ["ops@example.com", "Work Drive", "Work Drive"]
-
-    async def nango_download(**kwargs: Any) -> str:
-        return await download(file_id=kwargs["file_id"], output_dir=kwargs["output_dir"])
-
-    monkeypatch.setattr(app.AGENT_FUNCTION, "get_google_drive_item_for_run", nango_item)
-    monkeypatch.setattr(app.AGENT_FUNCTION, "download_google_drive_file_for_run", nango_download)
-    nango_downloaded = await drive_download.download_selected_items(
-        organization_id="org",
-        connection_id="connected-drive",
-        references=["nango-file"],
-        recursive=False,
-        output_dir=str(tmp_path),
-        workflow_run_id="wr",
-        workflow_run_block_id="wrb",
-        hop_token="hop",
-        nango_drive=True,
-    )
-    assert {file["id"] for file in nango_downloaded["files"]} == {"nango-file"}
-    assert native_references == ["ops@example.com", "Work Drive", "Work Drive"]
-
-    async def nango_recursive_item(**kwargs: Any) -> dict[str, Any]:
-        item_id = google_drive_service.extract_item_reference(kwargs["item"]).file_id
-        if item_id == "child":
-            raise AssertionError("listed children must not be fetched again")
-        return {
-            "id": item_id,
-            "mimeType": google_drive_service.GOOGLE_FOLDER_MIME_TYPE if item_id == "nango-root" else "application/pdf",
-        }
-
-    async def nango_recursive_list(**kwargs: Any) -> dict[str, Any]:
-        if (kwargs["folder"], kwargs["selection_grant"], kwargs["resource_key"]) != ("nango-root", None, "root-key"):
-            raise google_drive_service.GoogleDriveAPIError(status=404, code="not_found", message="not found")
-        return {"files": [listed("child", grant="child-grant", resource_key="child-key")]}
-
-    async def nango_recursive_download(**kwargs: Any) -> str:
-        if (kwargs["file_id"], kwargs["selection_grant"], kwargs["resource_key"]) != (
-            "child",
-            "child-grant",
-            "child-key",
-        ):
-            raise google_drive_service.GoogleDriveAPIError(status=404, code="not_found", message="not found")
-        return await download(file_id=kwargs["file_id"], output_dir=kwargs["output_dir"])
-
-    monkeypatch.setattr(app.AGENT_FUNCTION, "get_google_drive_item_for_run", nango_recursive_item)
-    monkeypatch.setattr(app.AGENT_FUNCTION, "list_google_drive_folder_for_run", nango_recursive_list)
-    monkeypatch.setattr(app.AGENT_FUNCTION, "download_google_drive_file_for_run", nango_recursive_download)
-    nango_recursive = await drive_download.download_selected_items(
-        organization_id="org",
-        connection_id="connected-drive",
-        references=["https://drive.google.com/drive/folders/nango-root?resourcekey=root-key"],
-        recursive=True,
-        output_dir=str(tmp_path),
-        workflow_run_id="wr",
-        workflow_run_block_id="wrb",
-        hop_token="hop",
-        nango_drive=True,
-    )
-    assert {file["id"] for file in nango_recursive["files"]} == {"child"}
-    assert nango_recursive["errors"] == []
-
-    with monkeypatch.context() as disconnected:
-        disconnected.setattr(
-            drive_download,
-            "download_selected_items",
-            AsyncMock(return_value={"files": [], "errors": [{"item": "child", "error": "connection_not_restorable"}]}),
-        )
-        with pytest.raises(action_runners.ActionRunFailed) as refusal:
-            await drive_download.run_drive_download(
-                "org",
-                "connected-drive",
-                "download",
-                {"items": ["child"]},
-                action_runners.ActionRunContext("run", "block", "token", True),
-            )
-        assert (
-            refusal.value.reason
-            == "Connect the account directly on the Integrations page, then ensure it is selected again in your workflow."
-        )
-        assert (
-            refusal.value.output is not None
-            and refusal.value.output["errors"][0]["error"] == "connection_not_restorable"
-        )
 
     for recursive, expected in ((False, {"a"}), (True, {"a", "c"})):
         result = await drive_download.download_selected_items(
@@ -2923,7 +2775,6 @@ async def test_authorize_route_starts_a_new_gmail_or_drive_connection_with_googl
     case = {
         "scope_profile": "gmail",
         "credential_id": None,
-        "connected": True,
         "native_scopes": None,
         "user_id": "user_1",
         "native_list_fails": False,
@@ -2935,8 +2786,6 @@ async def test_authorize_route_starts_a_new_gmail_or_drive_connection_with_googl
         )
     )
     monkeypatch.setattr(google_oauth_routes.google_oauth_service, "start_authorization", start_mock)
-    for available in ("nango_gmail_catalog_available", "nango_google_drive_catalog_available"):
-        monkeypatch.setattr(app.AGENT_FUNCTION, available, AsyncMock(return_value=case["connected"]))
     sheets = SimpleNamespace(scopes_requested=list(google_oauth_service.GOOGLE_SHEETS_SCOPES), scopes_granted=[])
     visible = [sheets]
     if case["native_scopes"]:
@@ -4524,6 +4373,8 @@ async def test_google_oauth_callback_allows_matching_or_legacy_client(
             "credential_id": "goac_1",
             "is_claim": False,
             "consent_client_id": context_client_id,
+            "share": False,
+            "default_name": None,
         }
     ]
 
@@ -5279,6 +5130,28 @@ async def test_google_oauth_callback_consumes_state_and_rejects_replay(
         redirect_uri="https://x/cb",
         initiator_id="user_initiator",
     )
+
+    codes = {"code"}
+
+    async def exchange_once(code: str, **_: Any) -> dict[str, str]:
+        codes.remove(code)
+        return {"refresh_token": "rt", "scope": "https://www.googleapis.com/auth/spreadsheets"}
+
+    monkeypatch.setattr(google_oauth_service, "exchange_code_for_tokens", exchange_once)
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(
+            google_oauth_service.app.AGENT_FUNCTION,
+            "can_share_google_credentials",
+            AsyncMock(side_effect=HTTPException(status_code=503)),
+        )
+        with pytest.raises(HTTPException) as lookup:
+            await google_oauth_routes.google_oauth_callback(
+                CreateGoogleOAuthCallbackRequest(code="code", state=start.state),
+                current_org=SimpleNamespace(organization_id="org_1"),
+                current_user_id="user_initiator",
+            )
+        assert lookup.value.status_code == 503
+        assert codes == {"code"}
 
     response = await google_oauth_routes.google_oauth_callback(
         CreateGoogleOAuthCallbackRequest(code="code", state=start.state),

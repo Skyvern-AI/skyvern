@@ -405,7 +405,7 @@ async def test_press_key_only_records_named_keys(monkeypatch: pytest.MonkeyPatch
     _patch_browser_page(monkeypatch, session_id="pbs_press_variants")
 
     character_results = [
-        await mcp_browser.skyvern_press_key(key=key, selector="#otp") for key in ("1", "2", "3", "Shift+1")
+        await mcp_browser.skyvern_press_key(key=key, selector="#otp") for key in ("1", "2", "3", "Shift+1", "KeyH")
     ]
 
     assert all(result["ok"] is True for result in character_results)

@@ -61,12 +61,12 @@ def _fake_app(
             get_browser_console_log=AsyncMock(return_value=browser_log),
         ),
         ARTIFACT_MANAGER=SimpleNamespace(
-            create_artifact=AsyncMock(return_value="artifact_1"),
             create_task_archive=AsyncMock(return_value="archive_1"),
         ),
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             secret_redaction_enabled_for_run=Mock(return_value=redaction_enabled),
-            get_secret_values_for_run=Mock(return_value={SECRET}),
+            get_secret_values_for_run=Mock(side_effect=lambda run_id: {SECRET} if run_id == WORKFLOW_RUN_ID else set()),
+            saved_credential_values_for_run=Mock(return_value=set()),
             runtime_secret_values_for_artifacts=Mock(return_value=set(runtime_secret_values or set())),
         ),
         AGENT_FUNCTION=SimpleNamespace(on_run_har_captured=AsyncMock(side_effect=_capture_har)),
@@ -80,52 +80,6 @@ def _workflow_objects() -> tuple[SimpleNamespace, SimpleNamespace, SimpleNamespa
     workflow = SimpleNamespace(workflow_id="wf_1")
     workflow_run = SimpleNamespace(workflow_run_id=WORKFLOW_RUN_ID, organization_id="org_1", browser_session_id=None)
     return browser_state, last_step, workflow, workflow_run
-
-
-@pytest.mark.asyncio
-async def test_persist_browser_console_log_redacts_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_app = _fake_app(browser_log=f"console leaked {SECRET}".encode())
-    monkeypatch.setattr(workflow_service_module, "app", fake_app)
-
-    browser_state, last_step, workflow, workflow_run = _workflow_objects()
-    service = WorkflowService()
-
-    await service.persist_browser_console_log(browser_state, last_step, workflow, workflow_run)
-
-    fake_app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run.assert_called_once_with(WORKFLOW_RUN_ID)
-    fake_app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts.assert_not_called()
-    fake_app.ARTIFACT_MANAGER.create_artifact.assert_awaited_once()
-    artifact_kwargs = fake_app.ARTIFACT_MANAGER.create_artifact.await_args.kwargs
-    stored_data = artifact_kwargs["data"]
-
-    assert artifact_kwargs["artifact_type"] == ArtifactType.BROWSER_CONSOLE_LOG
-    assert REDACTED_SECRET_PLACEHOLDER.encode() in stored_data
-    assert SECRET.encode() not in stored_data
-
-
-@pytest.mark.asyncio
-async def test_persist_browser_console_log_redacts_runtime_secret_when_not_opted_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_app = _fake_app(
-        browser_log=f"console leaked {RUNTIME_SECRET}".encode(),
-        redaction_enabled=False,
-        runtime_secret_values={RUNTIME_SECRET},
-    )
-    monkeypatch.setattr(workflow_service_module, "app", fake_app)
-
-    browser_state, last_step, workflow, workflow_run = _workflow_objects()
-    service = WorkflowService()
-
-    await service.persist_browser_console_log(browser_state, last_step, workflow, workflow_run)
-
-    fake_app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run.assert_not_called()
-    fake_app.ARTIFACT_MANAGER.create_artifact.assert_awaited_once()
-    artifact_kwargs = fake_app.ARTIFACT_MANAGER.create_artifact.await_args.kwargs
-    stored_data = artifact_kwargs["data"]
-
-    assert REDACTED_SECRET_PLACEHOLDER.encode() in stored_data
-    assert RUNTIME_SECRET.encode() not in stored_data
 
 
 @pytest.mark.asyncio
@@ -284,6 +238,7 @@ def test_task_artifact_gate_floors_runtime_secret_for_har_and_console(
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             artifact_redaction_enabled=Mock(return_value=False),
             get_secret_values_for_run=_ungated_secret_lookup_only,
+            saved_credential_values_for_run=Mock(return_value=set()),
             runtime_secret_values_for_artifacts=Mock(return_value={_SHORT_RUNTIME_CODE}),
         )
     )

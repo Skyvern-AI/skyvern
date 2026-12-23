@@ -1,6 +1,6 @@
 import asyncio
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +20,7 @@ from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 GMAIL_API_BASE = gmail_client.GMAIL_API_BASE
 GmailAPIError = gmail_client.GmailAPIError
 LOG = structlog.get_logger()
+PrivateRecipientLookup = Callable[[], Awaitable[str | None]]
 
 _OTP_QUERY_TERMS = (
     '(verification OR verify OR code OR passcode OR otp OR 2fa OR one-time OR password OR "sign in" OR "sign-in" '
@@ -53,11 +54,12 @@ class GmailMessageCandidate:
 
 @dataclass
 class GmailOTPSearchCounts:
-    """What one search listed. Counts only: a Spam message that fails the sender check is counted, never read."""
+    """What one search listed. Counts only. A Spam message that fails both checks is counted, never read."""
 
     inbox_listed: int = 0
     spam_listed: int = 0
     sender_check_passed: int = 0
+    private_recipient_matched: int = 0
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,11 @@ def _sender_check_passes(message: dict[str, Any] | None, site: str) -> bool | No
     return _google_sender_check_names_site(headers if isinstance(headers, list) else [], site)
 
 
+async def _is_private_recipient(address: str, lookup: PrivateRecipientLookup | None) -> bool:
+    saved = await lookup() if lookup else None
+    return bool(saved and saved.isascii() and address.isascii() and saved.lower() == address.lower())
+
+
 def _externalized_text_parts(payload: dict[str, Any]) -> list[tuple[str, int | None, str]]:
     externalized_parts: list[tuple[str, int | None, str]] = []
     raw_body = payload.get("body")
@@ -191,23 +198,31 @@ async def _extract_body_texts(
     payload: dict[str, Any],
     log_otp_failures: bool,
     strip_quotes: bool = False,
+    reply_marker: re.Pattern[str] | None = None,
 ) -> _BodyExtraction:
     render = addressed_body_text if strip_quotes else gmail_client.body_text
+
+    def trim(text: str, alternative: bool) -> str:
+        return reply_marker.split(text, maxsplit=1)[0] if alternative and reply_marker else text
+
     if strip_quotes:
+        parts = payload["parts"]
         texts = [
-            render(decoded, part["mimeType"].casefold())
-            for part in _message_body_parts(payload)
+            trim(render(decoded, part["mimeType"].casefold()), part["alternative"])
+            for part in parts
             if (decoded := _decode(part.get("body", {}).get("data")))
         ]
+        externalized = [(ref, part["alternative"]) for part in parts for ref in _externalized_text_parts(part)]
     else:
         texts = list(_payload_text(payload))
+        externalized = [(ref, False) for ref in _externalized_text_parts(payload)]
     fetched = 0
     failed = 0
     skipped = 0
     attempts = 0
     # Shared per-message budget so the assembled content stays bounded for the parse prompt.
     remaining = _MAX_EXTERNALIZED_TEXT_PART_BYTES
-    for attachment_id, size, mime_type in _externalized_text_parts(payload):
+    for (attachment_id, size, mime_type), alternative in externalized:
         if size is not None and size > remaining:
             skipped += 1
             continue
@@ -263,7 +278,7 @@ async def _extract_body_texts(
         if not decoded:
             failed += 1
             continue
-        texts.append(render(decoded, mime_type))
+        texts.append(trim(render(decoded, mime_type), alternative))
         fetched += 1
         remaining -= len(decoded)
     return _BodyExtraction(
@@ -318,10 +333,12 @@ async def search_recent_otp_messages(
     client: httpx.AsyncClient | None = None,
     excluded_message_ids: Collection[str] | None = None,
     spam_sender_site: str | None = None,
+    get_private_recipient: PrivateRecipientLookup | None = None,
     counts: GmailOTPSearchCounts | None = None,
 ) -> list[GmailMessageCandidate]:
     """With ``spam_sender_site`` (the run's registrable domain), a plus address is also searched in Spam, and a Spam
-    message is read only after Google's own sender check names that site. ``counts`` receives what was listed."""
+    message is normally read only after Google's own sender check names that site. An exact match for this run's
+    private recipient skips the sender check. ``counts`` receives what was listed."""
     counts = counts if counts is not None else GmailOTPSearchCounts()
     query = _build_query(totp_identifier, created_after=created_after)
     if query is None:
@@ -331,7 +348,7 @@ async def search_recent_otp_messages(
     spam_site = spam_sender_site if _is_plus_address(totp_identifier) else None
 
     async def _get_message(
-        client_: httpx.AsyncClient, message_id: str, params: dict[str, str]
+        client_: httpx.AsyncClient, message_id: str, params: dict[str, str | list[str]]
     ) -> dict[str, Any] | None:
         """The message, or None when Gmail refuses it as too large."""
         try:
@@ -358,24 +375,38 @@ async def search_recent_otp_messages(
             },
         )
         candidates_: list[GmailMessageCandidate] = []
-        for ref in (payload.get("messages") or [])[:max_results]:
+        refs = (payload.get("messages") or [])[:max_results]
+        private = bool(site and refs) and await _is_private_recipient(totp_identifier.strip(), get_private_recipient)
+        for ref in refs:
             message_id = ref.get("id") if isinstance(ref, dict) else None
             if not isinstance(message_id, str):
                 continue
             if message_id in excluded_ids:
                 continue
             if site:
+                names = ["Authentication-Results"]
+                if private:
+                    names.extend(["To", "Delivered-To"])
                 metadata = await _get_message(
-                    client_, message_id, {"format": "metadata", "metadataHeaders": "Authentication-Results"}
+                    client_,
+                    message_id,
+                    {"format": "metadata", "metadataHeaders": names, "fields": "internalDate,payload/headers"},
                 )
-                passed = _sender_check_passes(metadata, site)
-                if passed is None:
+                if metadata is None:
                     continue
+                sent = _internal_date(metadata)
+                if cutoff and sent and sent < cutoff:
+                    continue
+                matched = private and _matches_recipient(metadata, totp_identifier.strip())
+                passed = not matched and _sender_check_passes(metadata, site)
                 # Counted after the check returns, so a check that raises or times out is not counted as a refusal.
                 counts.spam_listed += 1
-                if not passed:
+                if matched:
+                    counts.private_recipient_matched += 1
+                elif passed:
+                    counts.sender_check_passed += 1
+                else:
                     continue
-                counts.sender_check_passed += 1
             else:
                 counts.inbox_listed += 1
             message = await _get_message(client_, message_id, {"format": "full"})
@@ -435,6 +466,7 @@ async def search_recent_otp_messages(
             spam_searched=spam_site is not None,
             spam_messages=counts.spam_listed,
             sender_check_passed=counts.sender_check_passed,
+            private_recipient_matched=counts.private_recipient_matched,
         )
     return sorted(candidates, key=lambda item: item.internal_date or datetime.min.replace(tzinfo=UTC), reverse=True)
 
@@ -465,15 +497,24 @@ def _addressed_to(headers: list[dict[str, str]], address: str) -> bool:
     return False
 
 
-def _message_body_parts(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _matches_recipient(metadata: dict[str, Any], address: str) -> bool:
+    payload = metadata.get("payload")
+    headers = payload.get("headers") if isinstance(payload, dict) else None
+    try:
+        return isinstance(headers, list) and _addressed_to(headers, address)
+    except ValueError:
+        return False
+
+
+def _message_body_parts(payload: dict[str, Any], alternative: bool = False) -> Iterator[dict[str, Any]]:
     mime_type = (payload.get("mimeType") or "").casefold()
     if payload.get("filename") or mime_type == "message/rfc822":
         return
     if mime_type in {"text/plain", "text/html"}:
-        yield payload
+        yield {**payload, "alternative": alternative}
         return
     for part in payload.get("parts") or []:
-        yield from _message_body_parts(part)
+        yield from _message_body_parts(part, alternative or mime_type == "multipart/alternative")
 
 
 async def list_messages_to_address(
@@ -540,6 +581,7 @@ async def list_messages_to_address(
             payload={"parts": parts},
             log_otp_failures=False,
             strip_quotes=True,
+            reply_marker=reply_marker,
         )
         expected_parts = sum(
             bool(body.get("data") or body.get("attachmentId") or body.get("size"))
@@ -552,8 +594,6 @@ async def list_messages_to_address(
         ):
             result.incomplete = True
         texts = extraction.texts
-        if reply_marker is not None and (payload.get("mimeType") or "").casefold() == "multipart/alternative":
-            texts = tuple(reply_marker.split(text, maxsplit=1)[0] for text in texts)
         result.add(
             AddressedMessage(
                 received_at=received,

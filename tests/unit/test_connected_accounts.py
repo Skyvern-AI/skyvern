@@ -15,8 +15,6 @@ from skyvern.forge.sdk.integrations.catalog import (
 )
 from skyvern.forge.sdk.integrations.connected_accounts import (
     AccountApi,
-    AccountBackend,
-    IncompleteConnectionRead,
     OrgConnection,
 )
 from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
@@ -33,22 +31,19 @@ from skyvern.schemas.workflows import BlockType
 _ACCOUNTS = [
     OrgConnection("goac_1", "google", "Work", "ops@example.com", "active", ()),
     OrgConnection("msac_1", "microsoft", "work", None, "active", ()),
-    OrgConnection("acct_fake", "fake", "Fake Sheet", None, "active", ()),  # type: ignore[arg-type]
 ]
 
 
 @pytest.fixture(autouse=True)
 def backends(monkeypatch: pytest.MonkeyPatch) -> None:
-    def stub(provider: str, apis: frozenset[AccountApi]) -> None:
+    def stub(provider: AccountApi) -> None:
         async def access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> str:
             return f"{provider}:{account_id}"
 
-        monkeypatch.setitem(connected_accounts.ACCOUNT_BACKENDS, provider, AccountBackend(access, apis))
+        monkeypatch.setitem(connected_accounts.ACCOUNT_BACKENDS, provider, access)
 
-    stub("google", frozenset({"google"}))
-    stub("microsoft", frozenset({"microsoft"}))
-    # A new backend whose tokens call Google's API, registered with no change to any block.
-    stub("fake", frozenset({"google"}))
+    stub("google")
+    stub("microsoft")
 
     async def accounts(organization_id: str, user_id: str | None = None) -> list[OrgConnection]:
         return _ACCOUNTS
@@ -61,8 +56,7 @@ def backends(monkeypatch: pytest.MonkeyPatch) -> None:
     ("reference", "token"),
     [
         ("goac_1", "google:goac_1"),
-        ("acct_fake", "fake:acct_fake"),
-        # Anything but a known id that can call Google goes to Google's own hook, which resolves names itself.
+        # Google's own hook resolves every reference, names included.
         (" Work ", "google: Work "),
         ("msac_1", "google:msac_1"),
     ],
@@ -85,35 +79,15 @@ async def test_a_pinned_caller_uses_the_requested_api(monkeypatch: pytest.Monkey
     for reference in ("ngc_1", " ngc_1 "):
         access = await _google_sheets_access("o_1", reference)
         assert access.access_token is None
-        assert access.failure_reason == "This account cannot be used for Google Sheets yet. Pick another account."
+        assert "Connect the account directly" in (access.failure_reason or "")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "reference", "token"),
-    [
-        (IncompleteConnectionRead([_ACCOUNTS[2]], frozenset({"google"})), "acct_fake", "fake:acct_fake"),
-        (RuntimeError("account list unavailable"), "goac_1", "google:goac_1"),
-    ],
-)
-async def test_an_account_read_failure_still_routes_the_ids_that_loaded(
-    monkeypatch: pytest.MonkeyPatch, failure: Exception, reference: str, token: str
-) -> None:
-    async def failing(organization_id: str, user_id: str | None = None) -> list[OrgConnection]:
-        raise failure
-
-    monkeypatch.setattr(connected_accounts, "org_connections", failing)
-
-    assert (await _google_sheets_access("o_1", reference)).access_token == token
-
-
-def test_account_fit_and_gmail_placement_respect_scopes_and_nango_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_account_fit_and_gmail_placement_respect_scopes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
     _, read = entry_action(SKYVERN_INTEGRATIONS, "gmail", "read_inbox")
     _, send = entry_action(SKYVERN_INTEGRATIONS, "gmail", "send_email")
     _, outlook_read = entry_action(SKYVERN_INTEGRATIONS, "outlook", "read_inbox")
     reader = IntegrationAccount(provider="google", state="active", scopes_granted=[GOOGLE_GMAIL_READONLY_SCOPE])
-    nango = IntegrationAccount(provider="nango", state="active")
     outlook = IntegrationAccount(
         provider="microsoft", state="active", scopes_granted=["https://graph.microsoft.com/Mail.ReadWrite"]
     )
@@ -128,7 +102,7 @@ def test_account_fit_and_gmail_placement_respect_scopes_and_nango_is_unknown(mon
     assert has_required_scopes(["https://mail.google.com/"], [GOOGLE_GMAIL_MODIFY_SCOPE])
     assert has_required_scopes([GOOGLE_GMAIL_MODIFY_SCOPE], [GOOGLE_GMAIL_MODIFY_SCOPE])
     assert not has_required_scopes([GOOGLE_GMAIL_READONLY_SCOPE], [GOOGLE_GMAIL_MODIFY_SCOPE])
-    assert account_fit(nango, send) == account_fit(unrecorded, send) == "unknown"
+    assert account_fit(unrecorded, send) == "unknown"
     gmail, _ = entry_action(SKYVERN_INTEGRATIONS, "gmail", "read_inbox")
     now = datetime(2026, 1, 1, tzinfo=UTC)
     for scope in ("https://www.googleapis.com/auth/gmail.modify", "https://mail.google.com/"):

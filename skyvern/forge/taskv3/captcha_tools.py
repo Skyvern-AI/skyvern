@@ -22,8 +22,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any
@@ -83,16 +84,20 @@ class CaptchaToolCounts:
 
 _PAGE_UNAVAILABLE = "browser page unavailable; cannot attempt a captcha solve right now"
 
-# observe gives no ref to an image, so an ambiguous image_selector doubles as discovery: the refusal lists the
-# matches with a selector for each, and the model picks the captcha. Bounded so a page of thumbnails stays short.
+# observe gives no ref to an image. Discovery and selector ambiguity return bounded lists of addresses
+# so the model can select the captcha itself.
 _MAX_LISTED_IMAGES = 12
+_VISIBLE_IMAGE_LIST_TIMEOUT_SECONDS = 1.0
+# A conservative static asset cue: no arbitrary directories, escaped characters, or ID-shaped filenames.
+_STATIC_IMAGE_PATH = re.compile(r"/?(?:static/)?[a-z]{1,12}(?:-[a-z]{1,8})?\.(?:png|jpe?g|gif|webp|svg|avif|ico)")
+_IMAGE_DATA_TYPE = re.compile(r"data:image/(?:png|jpeg|gif|webp|svg\+xml|avif|x-icon)")
 # A listed image is addressed by a token for the element handle the listing captured, not by its position: images
 # added or removed between the listing and the read must not shift the address onto a different image.
 _LISTED_IMAGE_RE = re.compile(r"^\s*image=(\d+)\s*$")
 _DESCRIBE_ELEMENT_JS = """el => {
   const r = el.getBoundingClientRect();
   return {tag: el.tagName.toLowerCase(), src: el.getAttribute('src') || '', alt: el.getAttribute('alt') || '',
-          w: Math.round(r.width), h: Math.round(r.height)};
+          w: Math.round(r.width), h: Math.round(r.height), left: Math.round(r.left), top: Math.round(r.top)};
 }"""
 _GUIDANCE = (
     "\n- If you click submit and the page does not advance (the same form is still shown), or you see a "
@@ -121,6 +126,10 @@ _ABSENT = (
 )
 
 # Google documents a reCAPTCHA response as valid for two minutes and for a single verification.
+_TOKEN_WRITTEN_UNCONFIRMED = (
+    "a reCAPTCHA token was written into the page, but the page was not rechecked afterwards: whether the site "
+    "accepted it is unconfirmed, and the challenge may still be showing. Re-observe the page."
+)
 _RECAPTCHA_RESPONSE_LIFETIME = (
     " The page's reCAPTCHA response field holds a value. Google documents responses as expiring 2 minutes "
     "after issuance and usable for one server-side verification. This observation does not establish issuance time, "
@@ -160,12 +169,35 @@ async def _recaptcha_response_present(page: Any) -> bool | None:
         return None
 
 
-async def _describe_element(locator: Any) -> str:
+async def _describe_element(locator: Any, *, visible_listing: bool = False) -> str:
     info = await locator.evaluate(_DESCRIBE_ELEMENT_JS)
-    # The path only: a query string can carry tokens the model has no use for.
+    description = f"<{info['tag']}> {info['w']}x{info['h']}px"
+    alt = str(info["alt"])[:40]
+    if alt or not visible_listing:
+        description += f" alt={json.dumps(alt, ensure_ascii=False)}"
     src = str(info["src"])
-    src_path = src.split(";", 1)[0].split(",", 1)[0] if src.startswith("data:") else urlsplit(src).path[:80]
-    return f'<{info["tag"]}> {info["w"]}x{info["h"]}px alt="{str(info["alt"])[:40]}" src="{src_path}"'
+    cue = ""
+    if src.startswith("data:"):
+        # Report only the allowlisted image media type, never its parameters or body.
+        media_type = re.split("[;,]", src, maxsplit=1)[0]
+        if _IMAGE_DATA_TYPE.fullmatch(media_type):
+            cue = media_type
+    elif src:
+        with contextlib.suppress(ValueError):
+            url = urlsplit(src)
+            if url.scheme in {"", "http", "https"} and url.username is None and _STATIC_IMAGE_PATH.fullmatch(url.path):
+                cue = url.path
+    if cue:
+        description += f' src="{cue}"'
+    elif src:
+        description += f" [source withheld; viewport ({info['left']}, {info['top']}) CSS px]"
+    return description
+
+
+async def _release_image_handles(handles: Iterable[Any]) -> None:
+    for handle in handles:
+        with contextlib.suppress(Exception):
+            await handle.dispose()
 
 
 def build_captcha_tools(
@@ -196,8 +228,100 @@ def build_captcha_tools(
             error_class="ambiguous_selector",
         )
 
-    async def _read_image_text(page: Any, selector: str, recording: _EnterRecording) -> ToolResult:
+    async def _publish_image_listing(
+        page: Any, acquired: list[Any], candidates: list[tuple[Any, str]], *, incomplete: bool
+    ) -> list[str]:
         nonlocal next_image_token
+        selected = {id(handle) for handle, _ in candidates}
+        releasing = [handle for handle in acquired if id(handle) not in selected]
+        try:
+            await _release_image_handles(releasing)
+            if incomplete and not candidates:
+                return []
+            # Once retirement starts, none of the old tokens can safely be addressed.
+            releasing = [handle for _, handle in listed_images.values()]
+            listed_images.clear()
+            await _release_image_handles(releasing)
+        except BaseException:
+            await _release_image_handles([*releasing, *(handle for handle, _ in candidates)])
+            raise
+
+        rows = []
+        for handle, description in candidates:
+            listed_images[next_image_token] = (page, handle)
+            rows.append(f"- image={next_image_token}: {description}")
+            next_image_token += 1
+        return rows
+
+    async def _visible_image_listing(page: Any) -> tuple[str, bool]:
+        pending: list[Any] = []
+        candidates: list[tuple[Any, str]] = []
+        visible_counts: dict[str, int] = {}
+        listed_counts: dict[str, int] = {}
+        incomplete = False
+        try:
+            async with asyncio.timeout(_VISIBLE_IMAGE_LIST_TIMEOUT_SECONDS):
+                visible = {tag: page.locator(f"{tag}:visible") for tag in CAPTCHA_IMAGE_TAGS}
+                for tag, locator in visible.items():
+                    visible_counts[tag] = await locator.count()
+                remaining = _MAX_LISTED_IMAGES
+                types_left = sum(count > 0 for count in visible_counts.values())
+                for tag, locator in visible.items():
+                    count = visible_counts[tag]
+                    if not count:
+                        continue
+                    types_left -= 1
+                    limit = min(count, remaining - types_left)
+                    listed_counts[tag] = 0
+                    for index in range(limit):
+                        matches = await locator.nth(index).element_handles()
+                        if not matches:
+                            continue
+                        pending.extend(matches)
+                        handle = matches[0]
+                        box = await handle.bounding_box()
+                        if box is not None and await handle.is_visible():
+                            candidates.append((handle, await _describe_element(handle, visible_listing=True)))
+                            listed_counts[tag] += 1
+                    remaining -= listed_counts[tag]
+
+        except Exception:
+            incomplete = True
+        except BaseException:
+            await _release_image_handles(pending)
+            raise
+
+        notes = [f"<{tag}> visible snapshot: {count}." for tag, count in visible_counts.items()]
+        notes.extend(
+            f"<{tag}>: listed {found} of {visible_counts[tag]} observed visible."
+            for tag, found in listed_counts.items()
+            if found < visible_counts[tag]
+        )
+        rows = await _publish_image_listing(page, pending, candidates, incomplete=incomplete)
+        if rows:
+            heading = "Visible candidate discovery was incomplete. " if incomplete else ""
+            heading += "Visible image candidates (pass the target's image=N to read it):\n"
+            return heading + "\n".join(rows + notes), incomplete
+        if incomplete:
+            return (
+                "\n".join(
+                    [
+                        "Visible candidate discovery was incomplete and found no usable candidates; re-observe the page.",
+                        *notes,
+                    ]
+                ),
+                True,
+            )
+        return "\n".join(["No visible image candidates were listed.", *notes]), False
+
+    async def _hidden_image_result(page: Any) -> ToolResult:
+        summary, _ = await _visible_image_listing(page)
+        return ToolResult.error(
+            "The selected image is not visible. " + summary,
+            error_class="image_not_visible",
+        )
+
+    async def _read_image_text(page: Any, selector: str, recording: _EnterRecording) -> ToolResult:
         if listed := _LISTED_IMAGE_RE.match(selector):
             entry = listed_images.get(int(listed.group(1)))
             if entry is None:
@@ -226,7 +350,7 @@ def build_captcha_tools(
                     f"{selector!r} is a <{tag}>, not an image; pick the captcha image from the listing.",
                     error_class="other",
                 )
-            return await _read_target(page, handle, recording)
+            return await _read_target(page, handle, recording, listed=True)
         if REF_SELECTOR_RE.match(selector):
             return ToolResult.error(
                 "image_selector takes a CSS selector or a listed image=N; an observe ref names a control, not an "
@@ -241,6 +365,24 @@ def build_captcha_tools(
             if invalid := _invalid_selector_result(selector, exc):
                 return invalid
             raise
+        # Bare img is the advertised discovery request. Read directly when the page has only one
+        # matching img, it is visible, and no other visible image type competes with it.
+        if selector == "img":
+            singleton_visible = await locator.first.is_visible() if count == 1 else None
+            other_visible = await page.locator("svg:visible, canvas:visible").count() if singleton_visible else None
+            if not singleton_visible or other_visible:
+                summary, incomplete = await _visible_image_listing(page)
+                facts = f"img selector matched {count} element{'s' if count != 1 else ''}."
+                if singleton_visible is not None:
+                    facts += f" The sole match was {'visible' if singleton_visible else 'not visible'} when checked."
+                if other_visible is not None:
+                    facts += (
+                        f" The competing SVG/canvas selector matched {other_visible} visible elements when checked."
+                    )
+                return ToolResult.ok(
+                    facts + "\n" + summary,
+                    ok_class="image_discovery_incomplete" if incomplete else "image_candidates_listed",
+                )
         if count == 0:
             return ToolResult.error(f"no element for image_selector {selector!r}", error_class="stale_selector")
         # Refused before any handle exists, so a gallery or infinite-scroll page costs one count, not a handle each.
@@ -250,28 +392,27 @@ def build_captcha_tools(
             # One snapshot of every match: re-resolving the locator per index could skip or repeat an image that was
             # inserted or removed mid-listing.
             matched = await locator.element_handles()
-            # Released: a superseded listing's handles, or this snapshot if the page grew past the bound after the
-            # count. Handles pin browser-side objects until navigation.
-            released = [handle for _, handle in listed_images.values()]
-            listed_images.clear()
             if len(matched) > _MAX_LISTED_IMAGES:
-                released += matched
-            for stale in released:
-                try:
-                    await stale.dispose()
-                except Exception:
-                    pass
-            if len(matched) > _MAX_LISTED_IMAGES:
+                await _publish_image_listing(page, matched, [], incomplete=True)
                 return _too_many(selector, len(matched))
-            rows = []
-            for handle in matched:
-                listed_images[next_image_token] = (page, handle)
-                rows.append(f"- image={next_image_token}: {await _describe_element(handle)}")
-                next_image_token += 1
-            count = len(matched)
+            candidates = []
+            incomplete = False
+            try:
+                for handle in matched:
+                    candidates.append((handle, await _describe_element(handle)))
+            except Exception:
+                incomplete = True
+            except BaseException:
+                await _release_image_handles(matched)
+                raise
+            rows = await _publish_image_listing(page, matched, candidates, incomplete=incomplete)
+            summary = f"image_selector {selector!r} matches {len(matched)} elements (a 0x0 one is not rendered)."
+            if incomplete:
+                summary += " Candidate discovery was incomplete."
+            if rows:
+                summary += " Call again with image_selector set to the captcha image's `image=N`:\n" + "\n".join(rows)
             return ToolResult.error(
-                f"image_selector {selector!r} matches {count} elements (a 0x0 one is not rendered). Call again "
-                "with image_selector set to the captcha image's `image=N`:\n" + "\n".join(rows),
+                summary,
                 error_class="ambiguous_selector",
             )
         target = await resolve_captcha_image(locator.first)
@@ -281,9 +422,15 @@ def build_captcha_tools(
                 "captcha image itself.",
                 error_class="other",
             )
-        return await _read_target(page, target, recording)
+        handles = await target.element_handles()
+        if not handles:
+            return ToolResult.error("the selected image is no longer on the page.", error_class="stale_selector")
+        try:
+            return await _read_target(page, handles[0], recording, listed=False)
+        finally:
+            await _release_image_handles(handles)
 
-    async def _read_target(page: Any, target: Any, recording: _EnterRecording) -> ToolResult:
+    async def _read_target(page: Any, target: Any, recording: _EnterRecording, *, listed: bool) -> ToolResult:
         nonlocal image_failures, image_reads
         if not await app.AGENT_FUNCTION.image_captcha_ocr_enabled(organization_id=organization_id, url=page.url):
             return ToolResult.error(
@@ -297,6 +444,13 @@ def build_captcha_tools(
                 "image_selector again -- report the captcha as blocking or try another approach.",
                 ok_class="attempts_exhausted",
             )
+        if not await target.is_visible():
+            if not await target.evaluate("el => el.isConnected"):
+                return ToolResult.error(
+                    "the selected image is no longer on the page.",
+                    error_class="stale_ref" if listed else "stale_selector",
+                )
+            return await _hidden_image_result(page)
         image_reads += 1
         record = recording(
             app.AGENT_FUNCTION.challenge_solve_recording("v3", page=page, task=task, organization_id=organization_id)
@@ -472,6 +626,12 @@ def build_captcha_tools(
             # A real solve is progress; clear the failure streak so a later genuine captcha isn't disabled.
             failed_attempts = 0
             lifetime = _RECAPTCHA_RESPONSE_LIFETIME if response_present else ""
+            if outcome.arm == "token" and outcome.page_state == "not_rechecked":
+                # Writing a token is a change on our side only, so the result must not claim the site accepted it.
+                return ToolResult.ok(
+                    _TOKEN_WRITTEN_UNCONFIRMED + lifetime + recorded,
+                    ok_class="solved",
+                )
             return ToolResult.ok(
                 "captcha solved; re-observe the page and continue (e.g. retry submit)." + lifetime + recorded,
                 ok_class="solved",

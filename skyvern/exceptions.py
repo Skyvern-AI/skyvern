@@ -154,6 +154,13 @@ class SkyvernHTTPException(SkyvernException):
         super().__init__(message)
 
 
+class WorkflowRunCreditsExhausted(SkyvernHTTPException):
+    """The billing check refused a run's start because the organization's credits are used up."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=HTTPStatus.PAYMENT_REQUIRED)
+
+
 class WorkflowPinnedByRunGroup(SkyvernHTTPException):
     def __init__(self, workflow_id: str) -> None:
         super().__init__(
@@ -391,10 +398,19 @@ class CardNumberInputMismatch(SkyvernException):
         )
 
 
+SecretReadbackResult = Literal["stayed_empty", "changed_value", "not_confirmed"]
+
+_SECRET_READBACK_RESULT_TEXT: dict[SecretReadbackResult, str] = {
+    "stayed_empty": "the field stayed empty after the saved value was entered",
+    "changed_value": "the field changed the saved value",
+    "not_confirmed": "the field could not be read to confirm the saved value",
+}
+
+
 class SecretInputMismatch(SkyvernException):
-    def __init__(self) -> None:
+    def __init__(self, readback_result: SecretReadbackResult) -> None:
         # No secret material in the message: not the value, its length, or its character classes.
-        super().__init__("Secret input read-back mismatch after re-entry.")
+        super().__init__(f"Secret input read-back mismatch: {_SECRET_READBACK_RESULT_TEXT[readback_result]}.")
 
 
 class FreeTextInputMismatch(SkyvernException):

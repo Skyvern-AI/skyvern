@@ -20,7 +20,7 @@ import structlog
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
-from skyvern.cli.mcp_tools._localhost import is_localhost_url
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge import app
@@ -77,6 +77,7 @@ DEMONSTRATION_OWNER_REFRESH_SECONDS = 5
 DEMONSTRATION_OWNER_LIVE_SECONDS = 20
 DEMONSTRATION_MAX_SECONDS = 30 * 60
 DEMONSTRATION_REPLAY_LEASE = timedelta(minutes=5)
+DEMONSTRATION_RESTART_LEASE = timedelta(minutes=5)
 # Each action is its own item, so this holds about 25 full recordings at once.
 _PROCESS_DEMONSTRATION_CACHE = ProcessLocalCache(maxsize=25 * DEMONSTRATION_MAX_EVENTS)
 
@@ -139,6 +140,10 @@ class DemonstrationRecord:
     human_user_id: str | None = None
     # Another member sent a note, upload or browser control, so the replayed turn is not only the starter's request.
     steered_by_another: bool = False
+    # The page the old browser showed, for the recorder that resumes in the new browser.
+    reopen_url: str | None = None
+    # The recording is stopped while its browser restarts; until then another recording cannot discard it.
+    restarting_until: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +152,7 @@ class DemonstrationClaim:
     owner: str
     resumed: bool
     control_cursor: int
+    reopen_url: str | None = None
 
 
 class DemonstrationRejection(Exception):
@@ -212,6 +218,8 @@ def encode_demonstration_record(record: DemonstrationRecord) -> str:
             "value_chars": record.value_chars,
             "human_user_id": record.human_user_id,
             "steered_by_another": record.steered_by_another,
+            "reopen_url": record.reopen_url,
+            "restarting_until": record.restarting_until.isoformat() if record.restarting_until else None,
         },
         separators=(",", ":"),
     )
@@ -270,6 +278,8 @@ def decode_demonstration_record(raw: Any) -> DemonstrationRecord | None:
         recording_started_at=_decode_timestamp(data.get("recording_started_at")),
         human_user_id=data.get("human_user_id") if isinstance(data.get("human_user_id"), str) else None,
         steered_by_another=data.get("steered_by_another") is True,
+        reopen_url=data.get("reopen_url") if isinstance(data.get("reopen_url"), str) else None,
+        restarting_until=_decode_timestamp(data.get("restarting_until")),
     )
 
 
@@ -302,6 +312,12 @@ def demonstration_owner_is_live(record: DemonstrationRecord, now: datetime | Non
     if record.owner is None or record.owner_seen_at is None:
         return False
     return (now or datetime.now(UTC)) - record.owner_seen_at < timedelta(seconds=DEMONSTRATION_OWNER_LIVE_SECONDS)
+
+
+def demonstration_holds_browser(record: DemonstrationRecord) -> bool:
+    if record.status == "stopped":
+        return record.restarting_until is not None and datetime.now(UTC) < record.restarting_until
+    return record.status in {"recording", "stopping"} and demonstration_owner_is_live(record)
 
 
 def demonstration_limit_reached(record: DemonstrationRecord) -> bool:
@@ -417,6 +433,8 @@ async def claim_demonstration_recording(
                 record.owner_seen_at = datetime.now(UTC)
                 record.stop_reason = None
                 record.final_url = None
+                reopen_url, record.reopen_url = record.reopen_url, None
+                record.restarting_until = None
                 # Someone else resuming the recording adds their own actions to the starter's demonstration.
                 record.steered_by_another = record.steered_by_another or human_user_id != record.human_user_id
                 await cache.set(
@@ -430,16 +448,16 @@ async def claim_demonstration_recording(
                 owner=owner,
                 resumed=True,
                 control_cursor=len(controls),
+                reopen_url=reopen_url,
             )
 
         if isinstance(indexed_id, str) and indexed_id:
             async with cache.get_lock(demonstration_lock_key(organization_id, indexed_id)):
                 indexed = await load_demonstration_record(cache, organization_id, indexed_id)
-                if (
-                    indexed is not None
-                    and indexed.status in {"recording", "stopping"}
-                    and demonstration_owner_is_live(indexed)
-                ):
+                if indexed is not None and indexed.browser_session_id != browser_session_id:
+                    # It moved to another browser, and this browser's index still names it.
+                    indexed = None
+                if indexed is not None and demonstration_holds_browser(indexed):
                     raise DemonstrationRejection(
                         HTTPStatus.CONFLICT, "Another demonstration is recording on this browser"
                     )
@@ -490,6 +508,48 @@ async def claim_demonstration_recording(
     )
 
 
+async def move_demonstration_to_browser(
+    cache: BaseCache,
+    *,
+    organization_id: str,
+    demonstration_id: str,
+    browser_session_id: str,
+    reopen_url: str | None,
+) -> None:
+    browser_key = demonstration_browser_key(organization_id, browser_session_id)
+    async with (
+        cache.get_lock(f"{browser_key}:lock"),
+        cache.get_lock(demonstration_lock_key(organization_id, demonstration_id)),
+    ):
+        if await cache.get(browser_key):
+            raise DemonstrationRejection(HTTPStatus.CONFLICT, "Another demonstration is recording on this browser")
+        record = await load_demonstration_record(cache, organization_id, demonstration_id)
+        if record is None or record.status != "stopped":
+            raise DemonstrationRejection(HTTPStatus.CONFLICT, "The recording is no longer stopped.")
+        record.browser_session_id = browser_session_id
+        record.reopen_url = reopen_url
+        await cache.set(
+            demonstration_record_key(organization_id, demonstration_id),
+            encode_demonstration_record(record),
+            ex=DEMONSTRATION_TTL,
+        )
+        await cache.set(browser_key, demonstration_id, ex=DEMONSTRATION_TTL)
+
+
+async def wait_for_demonstration_stop(
+    cache: BaseCache, organization_id: str, demonstration_id: str
+) -> DemonstrationRecord | None:
+    """The record once its recorder committed the stop, else None."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        record = await load_demonstration_record(cache, organization_id, demonstration_id)
+        # A dead recorder never commits; Done's preflight settles the record instead of waiting here.
+        if record is None or record.status != "stopping" or not demonstration_owner_is_live(record):
+            break
+        await asyncio.sleep(0.1)
+    return record if record is not None and record.status == "stopped" else None
+
+
 async def append_demonstration_control(
     cache: BaseCache,
     *,
@@ -497,6 +557,7 @@ async def append_demonstration_control(
     request: EmberDemonstrationControlRequest,
     file_id: str | None = None,
     requester_user_id: str | None = None,
+    restarting: bool = False,
 ) -> int:
     record_key = demonstration_record_key(organization_id, request.demonstration_id)
     controls_key = demonstration_controls_key(organization_id, request.demonstration_id)
@@ -510,9 +571,13 @@ async def append_demonstration_control(
         if (file_id is not None or request.action in {"note", "desktop"}) and record.status != "recording":
             raise DemonstrationRejection(HTTPStatus.CONFLICT, "Demonstration is not recording")
         if request.action == "stop":
-            if record.status == "recording":
+            recording = record.status == "recording"
+            if recording:
                 record.status = "stopping"
                 record.stop_reason = request.stop_reason or "stopped"
+            if restarting:
+                record.restarting_until = datetime.now(UTC) + DEMONSTRATION_RESTART_LEASE
+            if recording or restarting:
                 await cache.set(record_key, encode_demonstration_record(record), ex=DEMONSTRATION_TTL)
             return 0
         if request.action == "cancel":
@@ -710,6 +775,7 @@ class DemonstrationRecorder:
         self.owner = claim.owner
         self.resumed = claim.resumed
         self.control_cursor = claim.control_cursor
+        self.reopen_url = claim.reopen_url
         self.stream = stream
         self.tap: PageTap | None = None
         self.page: Page | None = None
@@ -779,6 +845,8 @@ class DemonstrationRecorder:
                     "can_record_desktop": self.recording_ctx.authoring_capability.desktop_machines,
                 }
             )
+            if self.reopen_url:
+                await self._run_control_with_owner_heartbeat(self._navigate({"url": self.reopen_url, "reopened": True}))
             while True:
                 record = await load_demonstration_record(self.cache, self.organization_id, self.demonstration_id)
                 if record is None or record.owner != self.owner:
@@ -1165,6 +1233,8 @@ class DemonstrationRecorder:
             "source_url": source_url,
             "frame": {"is_main": True, "name": ""},
         }
+        if entry.get("reopened"):
+            event["reopened"] = True
         event["label"] = _event_label(event)
         seq = await self._append_event(event)
         if seq is not None:
@@ -1662,7 +1732,10 @@ def _target_label(packet: Any, max_name: int = 200) -> str:
     name = safe_label(role_name.get("accessible_name"))[:max_name].rstrip()
     if name:
         return f'"{name}"'
-    return f"an unlabeled {safe_label(role_name.get('role')) or 'item'}"
+    role = safe_label(role_name.get("role")) or "item"
+    if isinstance(packet, dict) and packet.get("name_withheld") is True:
+        return f"{role} (name withheld)"
+    return f"an unlabeled {role}"
 
 
 def _event_label(event: dict[str, Any]) -> str:

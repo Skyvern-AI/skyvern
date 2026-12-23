@@ -2,7 +2,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { PageSlotsProvider } from "@/store/PageSlots";
-import { CredentialSourceSelector } from "./CredentialSourceSelector";
+import {
+  GmailAccountSelector,
+  PowerBIAccountSelector,
+} from "./AccountSelectors";
 import { GoogleOAuthCredentialSelector } from "./GoogleOAuthCredentialSelector";
 import { GOOGLE_GMAIL_MODIFY_SCOPE } from "@/util/googleScopes";
 
@@ -78,23 +81,21 @@ it.each([false, true])(
   (disabled) => {
     const onChange = vi.fn();
     const saved = {
-      provider: "gmail" as const,
       nodeId: "email",
       credentialId: "goac_send",
       credentialSource: "native" as const,
-      connectionId: "",
       disabled,
       onChange,
     };
     const { rerender } = render(
-      <CredentialSourceSelector {...saved} purpose="send" />,
+      <GmailAccountSelector {...saved} purpose="send" />,
     );
     expect(onChange).not.toHaveBeenCalled();
-    rerender(<CredentialSourceSelector {...saved} purpose="reply" />);
+    rerender(<GmailAccountSelector {...saved} purpose="reply" />);
     if (disabled) expect(onChange).not.toHaveBeenCalled();
-    else expect(onChange).toHaveBeenCalledWith("native", "");
+    else expect(onChange).toHaveBeenCalledWith("");
     rerender(
-      <CredentialSourceSelector
+      <GmailAccountSelector
         {...saved}
         credentialId={disabled ? "goac_send" : ""}
         purpose="reply"
@@ -105,7 +106,7 @@ it.each([false, true])(
     );
     expect(screen.queryByText(/cannot send email/)).toBeNull();
     rerender(
-      <CredentialSourceSelector
+      <GmailAccountSelector
         {...saved}
         credentialId="goac_synthetic"
         purpose="organize"
@@ -115,11 +116,7 @@ it.each([false, true])(
       /allow email organization/i,
     );
     rerender(
-      <CredentialSourceSelector
-        {...saved}
-        credentialId=""
-        purpose="organize"
-      />,
+      <GmailAccountSelector {...saved} credentialId="" purpose="organize" />,
     );
     expect(screen.queryByText(/allow email organization/i)).toBeNull();
     if (!disabled) {
@@ -134,10 +131,6 @@ it.each([false, true])(
           onChange={(id) => changes.push(`native:${id}`)}
           requiredScopes={[GOOGLE_GMAIL_MODIFY_SCOPE]}
           ariaLabel="Gmail account"
-          additionalAccounts={{
-            options: [{ id: "connected", label: "Connected account" }],
-            onSelect: (id) => changes.push(`connected:${id}`),
-          }}
         />
       );
       const view = render(selector());
@@ -148,21 +141,16 @@ it.each([false, true])(
       fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
       expect(screen.queryByText("Modify account")).toBeNull();
       expect(screen.queryByText("Full mail account")).toBeNull();
-      fireEvent.click(screen.getByText("Connected account"));
-      expect(changes).toEqual(["connected:connected"]);
+      expect(changes).toEqual([]);
       organize.enabled = true;
       view.rerender(selector());
       expect(changes).toContain("native:goac_modify");
-      fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
       expect(screen.getByText("Modify account")).toBeTruthy();
       expect(screen.getByText("Full mail account")).toBeTruthy();
-      expect(screen.getByText("Connected account")).toBeTruthy();
     }
   },
 );
 const props = {
-  provider: "powerbi" as const,
-  connectionId: "test",
   disabled: false,
   onChange: vi.fn(),
 };
@@ -179,15 +167,14 @@ it.each([
       const [credentialId, setCredentialId] = useState<string>(savedId);
       return (
         <>
-          <CredentialSourceSelector
+          <GmailAccountSelector
             {...props}
-            provider="gmail"
             purpose={purpose}
             nodeId="email"
             credentialId={credentialId}
             credentialSource="native"
-            onChange={(source, id) => {
-              onChange(source, id);
+            onChange={(id) => {
+              onChange(id);
               setCredentialId(id);
             }}
           />
@@ -205,37 +192,37 @@ it.each([
     expect(screen.getAllByText("SYNTHETIC_MODIFY").length).toBeGreaterThan(0);
     expect(screen.getAllByText("SYNTHETIC_FULL").length).toBeGreaterThan(0);
     fireEvent.click(screen.getByText("SYNTHETIC_REPLY"));
-    expect(onChange).toHaveBeenCalledWith("native", "goac_reply");
+    expect(onChange).toHaveBeenCalledWith("goac_reply");
   },
 );
 
-it("does not expose native Power BI controls without a Cloud slot", () => {
-  render(<CredentialSourceSelector {...props} credentialSource="native" />);
-  expect(screen.getByRole("status").textContent).toContain(
-    "No native fallback",
+it("offers no Power BI account without a Cloud slot", () => {
+  render(
+    <PowerBIAccountSelector
+      {...props}
+      connectionId="test"
+      credentialSource="native"
+    />,
   );
-  expect(document.body.textContent).not.toMatch(/nango/i);
-});
-
-it("does not mount native controls for a Nango ID without a Cloud slot", () => {
-  render(<CredentialSourceSelector {...props} credentialSource="nango" />);
-  expect(screen.getByRole("status").textContent).toContain(
-    "No native fallback",
-  );
+  expect(screen.getByRole("status").textContent).toContain("unavailable");
 });
 
 it("injects the Cloud source and ID pair through PageSlots", () => {
   render(
     <PageSlotsProvider
       value={{
-        brokerCredentialSelector: (value) => (
+        powerBICredentialSelector: (value) => (
           <span>
             {value.credentialSource}:{value.connectionId}
           </span>
         ),
       }}
     >
-      <CredentialSourceSelector {...props} credentialSource="nango" />
+      <PowerBIAccountSelector
+        {...props}
+        connectionId="test"
+        credentialSource="nango"
+      />
     </PageSlotsProvider>,
   );
   expect(screen.getByText("nango:test")).toBeTruthy();
@@ -246,9 +233,8 @@ it.each([false, true])(
   (disabled) => {
     const onChange = vi.fn();
     render(
-      <CredentialSourceSelector
+      <GmailAccountSelector
         {...props}
-        provider="gmail"
         nodeId="email"
         credentialId=""
         credentialSource="nango"
@@ -266,10 +252,7 @@ it.each([false, true])(
       fireEvent.click(
         screen.getByText("Synthetic account (SYNTHETIC_EMAIL_LABEL)"),
       );
-      expect(onChange).toHaveBeenCalledExactlyOnceWith(
-        "native",
-        "goac_synthetic",
-      );
+      expect(onChange).toHaveBeenCalledExactlyOnceWith("goac_synthetic");
     }
   },
 );

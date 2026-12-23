@@ -92,6 +92,7 @@ from skyvern.exceptions import (
     WorkflowNotFound,
     WorkflowNotFoundForWorkflowRun,
     WorkflowRetryAttemptLookupError,
+    WorkflowRunCreditsExhausted,
     WorkflowRunNotFound,
     WorkflowRunParameterPersistenceError,
     get_user_facing_exception_message,
@@ -406,6 +407,7 @@ from skyvern.forge.sdk.workflow.private_settings import (
     resolve_totp_identifier,
     resolve_totp_verification_url,
     resolve_webhook_callback_url,
+    workflow_for_reader,
 )
 from skyvern.forge.sdk.workflow.reached_download_target import (
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
@@ -484,7 +486,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_session_timeouts import REUSE_MIN_REMAINING_LIFETIME_SECONDS, lived_full_lifetime
 from skyvern.schemas.browser_settings import BrowserSettings, requested_timezone_id
-from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, SKIP_KNOWN_SENDERS_REASON, sets_inbox_filter
+from skyvern.schemas.emails import sets_inbox_filter
 from skyvern.schemas.proxy_pinning import (
     derive_proxy_session_id,
     fixed_ip_fits_location,
@@ -519,6 +521,7 @@ from skyvern.schemas.workflows import (
     CredentialParameterYAML,
     EmailInboxBlockYAML,
     FileDownloadTarget,
+    LoginBlockYAML,
     WorkflowCreateYAMLRequest,
     WorkflowDefinitionYAML,
     WorkflowParameterYAML,
@@ -558,7 +561,9 @@ from skyvern.services.webhook_delivery import (
     log_workflow_webhook_delivery_finalized,
     refine_exhausted_webhook_delivery,
     status_code_from_exception,
+    workflow_webhook_payload_reducer,
 )
+from skyvern.services.workflow_schedule_service import pause_schedule_after_credits_exhausted
 from skyvern.services.workflow_script_service import (  # noqa: F401 -- re-exported; several tests import it from this module
     BLOCK_TYPES_THAT_SHOULD_BE_CACHED,
     create_script_version_from_review,
@@ -2304,19 +2309,13 @@ def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
             f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
         )
 
-    nango = block.inputs.get("credential_source") == "nango"
-    if block.inputs.get("skip_known_senders") and (nango or (block.connection_id or "").strip().startswith("ngc_")):
-        refuse(SKIP_KNOWN_SENDERS_REASON)
-    if nango:
-        refuse(INBOX_FILTERS_NEED_NATIVE_REASON)
+    inputs = block.action_inputs()
     pinned = {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
     # The block's own check first: its messages name the fix, where the action schema's name only the rule.
-    if reason := _broken_inbox_rule(
-        {**pinned, **block.inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}
-    ):
+    if reason := _broken_inbox_rule({**pinned, **inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}):
         refuse(reason)
     try:
-        validate_action_inputs(action, block.inputs)
+        validate_action_inputs(action, inputs)
     except IntegrationActionError as e:
         refuse(str(e))
 
@@ -2475,11 +2474,7 @@ async def _validate_powerbi_workflow_save(
     workflow_permanent_id: str | None = None,
 ) -> None:
     try:
-        powerbi_live = (
-            await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
-            or await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
-            or await app.AGENT_FUNCTION.migrated_powerbi_workflow_available(organization_id)
-        )
+        powerbi_live = await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
     except Exception:  # noqa: BLE001 - fail closed when checking nested Power BI workflow sources.
         powerbi_live = False
 
@@ -2497,7 +2492,6 @@ async def _validate_powerbi_workflow_save(
     root_key = workflow_permanent_id
     definitions: dict[str | None, WorkflowDefinition] = {root_key: workflow_definition}
     direct_connection_ids: list[str] = []
-    nango_connection_ids: list[str] = []
     credential_sources: set[str] = set()
 
     async def collect_workflows(definition: WorkflowDefinition, depth: int = 0) -> None:
@@ -2510,9 +2504,6 @@ async def _validate_powerbi_workflow_save(
                 error_code="unsafe_query_input_source",
             )
         direct_connection_ids.extend(block.connection_id for block in powerbi_blocks)
-        nango_connection_ids.extend(
-            block.connection_id for block in powerbi_blocks if block.credential_source == "nango"
-        )
         credential_sources.update(block.credential_source for block in powerbi_blocks)
         if not powerbi_live or depth >= WorkflowTriggerBlock.MAX_TRIGGER_DEPTH:
             return
@@ -2545,12 +2536,11 @@ async def _validate_powerbi_workflow_save(
             status_code=HTTPStatus.BAD_REQUEST,
             error_code="invalid_powerbi_connection_id",
         )
+    # A step still on the retired source is refused at run, so a workflow that holds one keeps saving.
+    if "native" not in credential_sources:
+        return
     try:
-        await app.AGENT_FUNCTION.ensure_powerbi_queries_available(
-            organization_id,
-            credential_sources=frozenset(credential_sources),
-            connection_ids=tuple(dict.fromkeys(nango_connection_ids)),
-        )
+        await app.AGENT_FUNCTION.ensure_powerbi_queries_available(organization_id)
     except NotImplementedError as exc:
         raise SkyvernHTTPException(
             "Power BI queries are not supported in this runtime.",
@@ -5761,6 +5751,9 @@ class WorkflowService:
             if reject_empty_workflow and not workflow.workflow_definition.blocks:
                 raise WorkflowHasNoBlocks(workflow_permanent_id=workflow_permanent_id)
             workflow_id = workflow.workflow_id
+            # The new run is compared with the version as its owner saved it; everything else uses the reader's view.
+            saved_workflow = workflow
+            workflow = workflow_for_reader(workflow, organization.organization_id)
             if parent_workflow_run_id is not None and workflow_request.otp_request_id is None:
                 parent_workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
                     parent_workflow_run_id,
@@ -5894,7 +5887,7 @@ class WorkflowService:
             if refuse_unusable_parameters_before_create:
                 # The caller is waiting on this request for the 400 either way; checking first means a run that
                 # could never start is not also written and recorded as failed.
-                prevalidated_workflow_parameters = await self.get_workflow_parameters(workflow_id=workflow.workflow_id)
+                prevalidated_workflow_parameters = await self._run_inputs(workflow, organization)
                 try:
                     await self._refuse_unusable_request_parameters(
                         workflow=workflow,
@@ -5946,7 +5939,7 @@ class WorkflowService:
                 ignore_inherited_workflow_system_prompt=ignore_inherited_workflow_system_prompt,
                 copilot_session_id=resolved_ember_session_id,
                 requested_by=resolved_requested_by,
-                workflow=workflow,
+                workflow=saved_workflow,
                 block_scoped=block_scoped,
                 created_by=created_by,
                 enroll_child_in_retries=enroll_child_in_retries,
@@ -6075,7 +6068,7 @@ class WorkflowService:
             all_workflow_parameters = (
                 prevalidated_workflow_parameters
                 if prevalidated_workflow_parameters is not None
-                else await self.get_workflow_parameters(workflow_id=workflow.workflow_id)
+                else await self._run_inputs(workflow, organization)
             )
             try:
                 request_parameters = self._resolve_request_parameter_values(
@@ -6252,7 +6245,32 @@ class WorkflowService:
                     )
                     workflow_run.mark_row_write_unconfirmed()
 
+            if (request_data := workflow_request.data) and any(
+                isinstance(parameter, CredentialParameter)
+                and not (parameter.credential_ids or parameter.fallback_credential_ids)
+                and parameter.credential_id not in declared_parameter_keys
+                and request_data.get(parameter.key) not in (None, "", parameter.credential_id)
+                for parameter in workflow.workflow_definition.parameters
+            ):
+                LOG.info(
+                    "Workflow run request named a login other than the workflow's fixed one",
+                    organization_id=organization.organization_id,
+                    workflow_permanent_id=workflow.workflow_permanent_id,
+                )
+
             return workflow_run
+
+    async def _run_inputs(self, workflow: Workflow, organization: Organization) -> list[WorkflowParameter]:
+        """The saved inputs, with the defaults that `workflow_for_reader` left for the account that starts the run."""
+        parameters = await self.get_workflow_parameters(workflow_id=workflow.workflow_id)
+        if workflow.organization_id == organization.organization_id:
+            return parameters
+        defaults = {
+            parameter.key: parameter.default_value
+            for parameter in workflow.workflow_definition.parameters
+            if isinstance(parameter, WorkflowParameter)
+        }
+        return [parameter.model_copy(update={"default_value": defaults.get(parameter.key)}) for parameter in parameters]
 
     @staticmethod
     def _format_parameter_persistence_error(error: SQLAlchemyError) -> str:
@@ -6615,8 +6633,9 @@ class WorkflowService:
                 parameter_values=parameter_values,
                 allow_missing_browser_profile_key=allow_missing_browser_profile_key,
             )
-            if own_browser_profile_id:
-                if await self._managed_browser_profile_has_content(
+            # Where a run would create its own empty profile here, read_only still answers own_memory, without an id.
+            if own_browser_profile_id or (read_only and engine_enabled):
+                if own_browser_profile_id and await self._managed_browser_profile_has_content(
                     browser_profile_id=own_browser_profile_id, organization_id=organization_id
                 ):
                     return own_browser_profile_id, BrowserSeedSource.own_memory, own_browser_profile_id
@@ -6844,27 +6863,95 @@ class WorkflowService:
         workflow: Workflow,
         workflow_run: WorkflowRun,
         parameter_values: dict[str, Any],
-        seed_profile_id: str | None,
     ) -> str | None:
-        """The proxy session run setup would pin for this seed, writing nothing; None when it pins nothing or
-        the lookup fails, since setup's own pin is best-effort."""
+        """Preview the pin a normal run would take at setup or its first Login step without writing anything."""
         try:
-            pin = await self._resolve_run_proxy_pin(
-                workflow=workflow,
-                workflow_run=workflow_run,
-                parameter_values=parameter_values,
-                seed_profile_id=seed_profile_id,
-                organization_id=workflow_run.organization_id,
-                read_only=True,
-            )
-        except Exception:
+            proxy_session_id: str | None = None
+            if await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run):
+                seed_profile_id, seed_source, _ = await self._resolve_run_seed(
+                    workflow=workflow,
+                    workflow_run=workflow_run,
+                    parameter_values=parameter_values,
+                    explicit_request_browser_profile_id=None,
+                    engine_enabled=True,
+                    read_only=True,
+                )
+                workflow_run = workflow_run.model_copy(update={"browser_seed_source": seed_source})
+                setup_pin = await self._resolve_run_proxy_pin(
+                    workflow=workflow,
+                    workflow_run=workflow_run,
+                    parameter_values=parameter_values,
+                    seed_profile_id=seed_profile_id,
+                    organization_id=workflow_run.organization_id,
+                    read_only=True,
+                )
+                proxy_session_id = setup_pin[0] if setup_pin else None
+            login_block = next((b for b in workflow.workflow_definition.blocks if isinstance(b, LoginBlock)), None)
+            if proxy_session_id is None and login_block and not await self._login_step_keeps_run_seed(workflow_run):
+                values = dict(parameter_values)
+                for parameter in login_block.parameters:
+                    if isinstance(parameter, CredentialParameter) and not parameter.credential_ids:
+                        values[parameter.key] = resolve_credential_parameter_binding(parameter, parameter_values)
+                login_pin = await self._resolve_login_block_proxy_pin(
+                    block=login_block,
+                    workflow_run=workflow_run,
+                    workflow_run_id=workflow_run.workflow_run_id,
+                    organization_id=workflow_run.organization_id,
+                    run_parameter_values=values,
+                    read_only=True,
+                )
+                proxy_session_id = login_pin[0] if login_pin else None
+        except Exception as exc:
+            # A template error can name an input value of the run, so only its type is logged.
             LOG.warning(
                 "Failed to preview credential dedicated IP pin",
                 workflow_permanent_id=workflow.workflow_permanent_id,
-                exc_info=True,
+                error_type=type(exc).__name__,
             )
             return None
-        return pin[0] if pin else None
+        # A self-hosted server has no header for a fixed address, so its normal runs never use one.
+        if not app.AGENT_FUNCTION.build_proxy_session_extra_http_headers(proxy_session_id):
+            return None
+        return proxy_session_id
+
+    async def preview_login_proxy_pin(
+        self, *, workflow: Workflow, workflow_run: WorkflowRun, credential_id: str
+    ) -> str | None:
+        """Preview a normal run, adding a stand-in Login step only for a login the draft doesn't bind."""
+        try:
+            values = self._profile_key_render_values(workflow, WorkflowRequestBody())
+            # A credential_id can name an input, which then holds the login.
+            logins = {
+                parameter.key: values.get(parameter.credential_id, parameter.credential_id)
+                for parameter in workflow.workflow_definition.parameters
+                if isinstance(parameter, CredentialParameter) and not parameter.credential_ids
+            }
+            for block in workflow.workflow_definition.blocks:
+                if isinstance(block, LoginBlock) and credential_id in await self._resolve_login_block_credential_ids(
+                    block,
+                    workflow_run.workflow_run_id,
+                    workflow_run.organization_id,
+                    workflow.workflow_permanent_id,
+                    run_parameter_values=values | logins,
+                    read_only=True,
+                ):
+                    break
+            else:
+                definition = convert_workflow_definition(
+                    workflow_definition_yaml=WorkflowDefinitionYAML(
+                        # Its own id as the key, because an input with the same key would replace the login.
+                        parameters=[CredentialParameterYAML(key=credential_id, credential_id=credential_id)],
+                        blocks=[LoginBlockYAML(label="login", parameter_keys=[credential_id])],
+                    ),
+                    workflow_id=workflow.workflow_id,
+                )
+                workflow = workflow.model_copy(update={"workflow_definition": definition})
+            return await self.preview_run_proxy_pin(
+                workflow=workflow, workflow_run=workflow_run, parameter_values=values
+            )
+        except Exception as exc:
+            LOG.warning("Failed to preview login dedicated IP pin", error_type=type(exc).__name__)
+            return None
 
     async def _maybe_pin_credential_profile_ip(
         self,
@@ -9845,6 +9932,13 @@ class WorkflowService:
             )
             if failed_run is None:
                 return await self.get_workflow_run(workflow_run_id=workflow_run_id, organization_id=organization_id)
+            if isinstance(error, WorkflowRunCreditsExhausted) and attempt_number == 1:
+                with contained_effect(
+                    "pause of a schedule out of credits",
+                    workflow_run_id=workflow_run_id,
+                    workflow_schedule_id=workflow_run.workflow_schedule_id,
+                ):
+                    await pause_schedule_after_credits_exhausted(workflow_run)
             workflow_run = failed_run
             await self.clean_up_workflow(
                 workflow=workflow,
@@ -13002,15 +13096,7 @@ class WorkflowService:
             )
             return block.url
 
-    async def _prepare_login_block_browser_profile(
-        self,
-        *,
-        block: BlockTypeVar,
-        workflow_run: WorkflowRun,
-        workflow_run_id: str,
-        organization_id: str,
-        browser_session_id: str | None,
-    ) -> WorkflowRun:
+    async def _login_step_keeps_run_seed(self, workflow_run: WorkflowRun) -> bool:
         # An explicit per-run override wins over the login block's credential profile. Short-circuit
         # BEFORE the credential proxy-pin so an override profile is never loaded through the credential's
         # IP-bound proxy, and never clobbered mid-run (retries key on browser_seed_source == override).
@@ -13020,7 +13106,7 @@ class WorkflowService:
             workflow_run.browser_seed_source == BrowserSeedSource.override
             and await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run)
         ):
-            return workflow_run
+            return True
 
         # A start_fresh_browser run boots empty and reads no saved memory by contract, so the mid-run
         # login-block must not load the credential's profile. Keyed on the persisted request flag, not
@@ -13028,7 +13114,7 @@ class WorkflowService:
         # where the mid-run load is designed). The field is new, so this holds flag-off too — no legacy
         # run sets it.
         if workflow_run.start_fresh_browser:
-            return workflow_run
+            return True
 
         # Engine era: the seed decision is settled at setup. A run already seeded from a real
         # non-credential source (own memory or an explicit pick) must NOT run the mid-run credential
@@ -13038,6 +13124,19 @@ class WorkflowService:
             BrowserSeedSource.own_memory,
             BrowserSeedSource.picked,
         ) and await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run):
+            return True
+        return False
+
+    async def _prepare_login_block_browser_profile(
+        self,
+        *,
+        block: BlockTypeVar,
+        workflow_run: WorkflowRun,
+        workflow_run_id: str,
+        organization_id: str,
+        browser_session_id: str | None,
+    ) -> WorkflowRun:
+        if await self._login_step_keeps_run_seed(workflow_run):
             return workflow_run
 
         await self._apply_login_block_credential_proxy_pin(
@@ -13467,31 +13566,30 @@ class WorkflowService:
             )
         return parameter.credential_id
 
-    async def _apply_login_block_credential_proxy_pin(
+    async def _resolve_login_block_proxy_pin(
         self,
         *,
         block: Block,
         workflow_run: WorkflowRun,
         workflow_run_id: str,
-        organization_id: str | None,
-    ) -> None:
-        if not organization_id:
-            return
-        headers = dict(workflow_run.extra_http_headers or {})
-        if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(headers):
-            return
+        organization_id: str,
+        run_parameter_values: dict[str, Any] | None = None,
+        read_only: bool = False,
+    ) -> tuple[str, ProxyLocationInput, str] | None:
+        if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(workflow_run.extra_http_headers):
+            return None
         if not fixed_ip_fits_location(workflow_run.proxy_location):
-            return
+            return None
 
         credential_ids = await self._resolve_login_block_credential_ids(
             block=block,
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
             workflow_permanent_id=getattr(workflow_run, "workflow_permanent_id", None),
+            run_parameter_values=run_parameter_values,
+            read_only=read_only,
         )
         for credential_id in credential_ids:
-            if not organization_id:
-                continue
             try:
                 db_cred = await app.DATABASE.credentials.get_credential(
                     credential_id=credential_id,
@@ -13515,7 +13613,7 @@ class WorkflowService:
                                 browser_profile_id=browser_profile_id,
                                 workflow_run_id=workflow_run_id,
                             )
-                            return
+                            return None
                         proxy_session_id = profile.proxy_session_id
                         proxy_location = profile.proxy_location or ProxyLocation.RESIDENTIAL_ISP
                         LOG.info(
@@ -13525,23 +13623,7 @@ class WorkflowService:
                             workflow_run_id=workflow_run_id,
                         )
                 if proxy_session_id:
-                    proxy_location_update: ProxyLocationInput | None = None
-                    if workflow_run.proxy_location is None:
-                        proxy_location_update = proxy_location or ProxyLocation.RESIDENTIAL_ISP
-                    if not await self._persist_proxy_pin_headers(
-                        workflow_run=workflow_run,
-                        headers=headers,
-                        proxy_session_id=proxy_session_id,
-                        proxy_location_update=proxy_location_update,
-                    ):
-                        return
-                    LOG.info(
-                        "Applied LoginBlock credential proxy pin to workflow run",
-                        credential_id=credential_id,
-                        workflow_run_id=workflow_run_id,
-                        proxy_location=str(workflow_run.proxy_location),
-                    )
-                    return
+                    return proxy_session_id, proxy_location or ProxyLocation.RESIDENTIAL_ISP, credential_id
             except Exception:
                 LOG.error(
                     "Failed to apply LoginBlock credential proxy pin",
@@ -13549,6 +13631,48 @@ class WorkflowService:
                     workflow_run_id=workflow_run_id,
                     exc_info=True,
                 )
+        return None
+
+    async def _apply_login_block_credential_proxy_pin(
+        self,
+        *,
+        block: Block,
+        workflow_run: WorkflowRun,
+        workflow_run_id: str,
+        organization_id: str | None,
+    ) -> None:
+        if not organization_id:
+            return
+        pin = await self._resolve_login_block_proxy_pin(
+            block=block,
+            workflow_run=workflow_run,
+            workflow_run_id=workflow_run_id,
+            organization_id=organization_id,
+        )
+        if pin is None:
+            return
+        proxy_session_id, proxy_location, credential_id = pin
+        try:
+            if not await self._persist_proxy_pin_headers(
+                workflow_run=workflow_run,
+                headers=dict(workflow_run.extra_http_headers or {}),
+                proxy_session_id=proxy_session_id,
+                proxy_location_update=proxy_location if workflow_run.proxy_location is None else None,
+            ):
+                return
+            LOG.info(
+                "Applied LoginBlock credential proxy pin to workflow run",
+                credential_id=credential_id,
+                workflow_run_id=workflow_run_id,
+                proxy_location=str(workflow_run.proxy_location),
+            )
+        except Exception:
+            LOG.error(
+                "Failed to apply LoginBlock credential proxy pin",
+                credential_id=credential_id,
+                workflow_run_id=workflow_run_id,
+                exc_info=True,
+            )
 
     async def _persist_proxy_pin_headers(
         self,
@@ -14563,7 +14687,7 @@ class WorkflowService:
         if not workflow:
             raise WorkflowNotFoundForWorkflowRun(workflow_run_id=workflow_run_id)
 
-        return workflow
+        return workflow_for_reader(workflow, organization_id) if organization_id else workflow
 
     async def get_block_outputs_for_debug_session(
         self,
@@ -19086,6 +19210,7 @@ class WorkflowService:
                     "failure_category": attempt_row.failure_category,
                     "queued_at": datetime.fromisoformat(snapshot["queued_at"]) if snapshot.get("queued_at") else None,
                     "browser_session_id": snapshot.get("browser_session_id", attempt_row.pinned_browser_session_id),
+                    "browser_profile_id": attempt_row.browser_profile_id,
                     "started_at": historical_attempt.started_at,
                     "finished_at": historical_attempt.finished_at,
                     "credits_used": snapshot.get("credits_used") or 0,
@@ -20460,8 +20585,9 @@ class WorkflowService:
             step_count=workflow_run_status_response.total_steps,
         )
         payload_dict: dict = json.loads(workflow_run_status_response.model_dump_json())
-        workflow_run_response_dict = json.loads(workflow_run_response.model_dump_json())
-        payload_dict.update(workflow_run_response_dict)
+        # A field that this answer was built without would replace the status answer's value with an empty default.
+        not_built = payload_dict.keys() - workflow_run_response.model_fields_set
+        payload_dict.update(json.loads(workflow_run_response.model_dump_json(exclude=not_built)))
         signed_data = generate_skyvern_webhook_signature(
             payload=payload_dict,
             api_key=signing_api_key,
@@ -20483,6 +20609,8 @@ class WorkflowService:
             headers=signed_data.headers,
             execution_status=execution_status,
             execution_finished_at=execution_finished_at,
+            legacy_keys_present="outputs" in payload_dict,
+            reduce_payload=workflow_webhook_payload_reducer(workflow_run.workflow_run_id, signing_api_key),
         )
 
     async def deliver_prepared_workflow_webhook(
@@ -20607,13 +20735,16 @@ class WorkflowService:
                     exc_info=True,
                 )
 
+        # Not sampled: the size of every delivery is what shows an org nearing its receiver's body limit.
         LOG.info(
             "Sending webhook run status to webhook callback url",
-            sampling=True,
             workflow_id=webhook.workflow_id,
             workflow_run_id=webhook.workflow_run_id,
+            organization_id=webhook.organization_id,
             webhook_callback_url=webhook.webhook_callback_url,
             webhook_timestamp=webhook.headers.get("x-skyvern-timestamp"),
+            payload_bytes=len(webhook.signed_payload.encode("utf-8")),
+            legacy_keys_present=webhook.legacy_keys_present,
         )
         try:
             resp = await deliver_webhook_with_retries(
@@ -20624,6 +20755,7 @@ class WorkflowService:
                 organization_id=webhook.organization_id,
                 run_id=webhook.workflow_run_id,
                 attempts=attempts,
+                reduce_payload=webhook.reduce_payload if settings.WEBHOOK_REDUCE_PAYLOAD_ON_413 else None,
             )
         except Exception as e:
             failure_reason = format_no_response_failure_reason(e)
@@ -21031,33 +21163,6 @@ class WorkflowService:
         if upload_keys:
             await app.ARTIFACT_MANAGER.wait_for_upload_aiotasks(list(upload_keys))
 
-    async def persist_browser_console_log(
-        self,
-        browser_state: BrowserState,
-        last_step: Step,
-        workflow: Workflow,
-        workflow_run: WorkflowRun,
-    ) -> None:
-        browser_log = await app.BROWSER_MANAGER.get_browser_console_log(
-            workflow_id=workflow.workflow_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-            browser_state=browser_state,
-        )
-        if app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(workflow_run.workflow_run_id):
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(workflow_run.workflow_run_id)
-            browser_log = await asyncio.to_thread(redact_console_log_bytes, browser_log, secret_values)
-        else:
-            runtime_secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-            if runtime_secret_values:
-                browser_log = await asyncio.to_thread(redact_console_log_bytes, browser_log, runtime_secret_values)
-        LOG.debug("Persisting browser log", browser_log_size=len(browser_log))
-        if browser_log:
-            await app.ARTIFACT_MANAGER.create_artifact(
-                step=last_step,
-                artifact_type=ArtifactType.BROWSER_CONSOLE_LOG,
-                data=browser_log,
-            )
-
     async def persist_tracing_data(
         self, browser_state: BrowserState, last_step: Step, workflow_run: WorkflowRun
     ) -> None:
@@ -21100,7 +21205,7 @@ class WorkflowService:
         browser_session_id: str | None = None,
         attempt_number: int | None = None,
     ) -> HarEvidence:
-        """Bundle HAR, browser console log, and trace into a single task archive ZIP."""
+        """Store the browser console log, HAR, and trace of a finished run."""
         task_archive_entries: dict[str, tuple[ArtifactType, bytes]] = {}
 
         browser_log = await app.BROWSER_MANAGER.get_browser_console_log(
@@ -21129,7 +21234,12 @@ class WorkflowService:
             browser_state=browser_state,
         )
         if should_redact:
-            har_data = await asyncio.to_thread(redact_har_bytes, har_data, secret_values)
+            saved_values = (
+                app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(workflow_run.workflow_run_id)
+                if redaction_enabled or settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS
+                else set()
+            )
+            har_data = await asyncio.to_thread(redact_har_bytes, har_data, secret_values, saved_values=saved_values)
         if settings.SKYVERN_SUBMISSION_SIGNAL_SHADOW:
             submission_shadow.schedule_submission_signal_shadow(
                 har_data=har_data,

@@ -753,7 +753,7 @@ class Settings(BaseSettings):
     # The acting model declares whether a run is a job application, and only a yes delivers the application defaults.
     # Force-on term only: runs are randomized per run by the flag of the same name (APPLICATION_CONTEXT_FLAG).
     TASK_V3_APPLICATION_CONTEXT: bool = False
-    # Tool-result and justify-hold wording aimed at runs that stop when they could continue. Force-on term only:
+    # A solve_captcha result line aimed at runs that stop when they could continue. Force-on term only:
     # runs are randomized per run by the flag of the same name (GPT6_MIGRATION_FLAG).
     TASK_V3_GPT6_MIGRATION: bool = False
     # A check_incomplete solve_captcha result also says when every measured captcha-vendor frame is off screen.
@@ -1114,6 +1114,10 @@ class Settings(BaseSettings):
     ENABLE_CODE_BLOCK: bool | None = None
 
     TASK_BLOCKED_SITE_FALLBACK_URL: str = "https://www.google.com"
+
+    # When a receiver answers a workflow run webhook with 413, resend it with the largest block outputs replaced by a
+    # marker. Set false to fail such a delivery without the resend.
+    WEBHOOK_REDUCE_PAYLOAD_ON_413: bool = True
 
     SKYVERN_APP_URL: str = "http://localhost:8080"
     # SkyvernClient Settings

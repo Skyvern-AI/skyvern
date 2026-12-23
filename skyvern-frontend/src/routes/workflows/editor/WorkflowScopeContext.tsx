@@ -8,6 +8,8 @@ type WorkflowScopeValue = {
   // otherwise persist to the editor's stores while the user is only
   // reviewing a workflow version.
   readOnly: boolean;
+  // True while the steps refuse changes, as those of a locked template do.
+  locked?: boolean;
 };
 
 export const WorkflowScopeContext = createContext<WorkflowScopeValue>({
@@ -21,4 +23,11 @@ export function useWorkflowScopeId(): string | null {
 
 export function useWorkflowScopeReadOnly(): boolean {
   return useContext(WorkflowScopeContext).readOnly;
+}
+
+// For fields that keep typed text of their own: text that a locked step refuses
+// would stay on the screen and look saved once the lock opens.
+export function useWorkflowFieldsReadOnly(): boolean {
+  const { readOnly, locked = false } = useContext(WorkflowScopeContext);
+  return readOnly || locked;
 }

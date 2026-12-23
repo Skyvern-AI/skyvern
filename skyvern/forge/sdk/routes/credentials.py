@@ -52,6 +52,7 @@ from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, Path,
 from onepassword.client import Client as OnePasswordClient
 from onepassword.errors import DesktopSessionExpiredException, RateLimitExceededException
 from onepassword.types import Item
+from pydantic import AnyHttpUrl, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.config import settings
@@ -282,6 +283,20 @@ async def _should_redact_org_credential_secrets(organization_id: str) -> bool:
     return await app.AGENT_FUNCTION.should_redact_organization_credential_secrets(
         get_request_principal(), organization_id
     )
+
+
+def _require_https_credential_service(config: CustomCredentialServiceConfig) -> None:
+    if not settings.ENABLE_URL_VALIDATION:
+        return
+    try:
+        is_https = AnyHttpUrl(config.api_base_url).scheme == "https"
+    except ValidationError:
+        is_https = False
+    if not is_https:
+        raise HTTPException(
+            status_code=400,
+            detail="The API base URL of the credential service must start with https://",
+        )
 
 
 async def _restore_redacted_custom_credential_secret(
@@ -697,7 +712,7 @@ async def send_totp_code(
     # We assume the user is sending the code directly when the length of code is less than or equal to 10
     if len(content) > 10:
         try:
-            otp_value = await parse_otp_login(content, curr_org.organization_id)
+            otp_value = await parse_otp_login(content[: settings.TOTP_RAW_CONTENT_MAX_LENGTH], curr_org.organization_id)
         except InsufficientCreditsForOTPParse:
             otp_value = None
             otp_parse_skipped_for_insufficient_credits = True
@@ -878,9 +893,13 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
+            filed = {normalize_identifier(code.totp_identifier) for code in page}
+            # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
+            searched = {normalize_identifier(totp_identifier)} if totp_identifier and "@" in totp_identifier else set()
             credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-                {normalize_identifier(code.totp_identifier) for code in page}, curr_org.organization_id
+                filed | searched, curr_org.organization_id
             )
+            searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
             credential_ids = set().union(*credential_ids_by_identifier.values())
             allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
                 principal, "credential.use", credential_ids
@@ -889,10 +908,13 @@ async def get_totp_codes(
                 code
                 for code in page
                 if (
-                    (linked_ids := credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier))) is None
-                    and (code.workflow_id or code.workflow_run_id or code.task_id)
+                    linked_ids <= allowed_credential_ids
+                    if (
+                        linked_ids := searched_ids
+                        | credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier), set())
+                    )
+                    else code.workflow_id or code.workflow_run_id or code.task_id
                 )
-                or (linked_ids is not None and linked_ids <= allowed_credential_ids)
             ]
 
         codes.extend(page)
@@ -3914,9 +3936,6 @@ async def update_onepassword_token(
 ) -> CreateOnePasswordTokenResponse:
     """
     Create or update a OnePassword service account token for the current organization.
-
-    This endpoint ensures only one valid OnePassword token exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         await asyncio.wait_for(_validate_onepassword_service_account_token(data.token), timeout=10.0)
@@ -3947,14 +3966,7 @@ async def update_onepassword_token(
         ) from e
 
     try:
-        # Invalidate any existing valid OnePassword tokens for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.onepassword_service_account,
-        )
-
-        # Create the new token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.onepassword_service_account,
             token=data.token,
@@ -4268,9 +4280,6 @@ async def update_azure_client_secret_credential(
 ) -> AzureClientSecretCredentialResponse:
     """
     Create or update an Azure Client Secret Credential for the current organization.
-
-    This endpoint ensures only one valid Azure Client Secret Credential exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         credential = request.credential
@@ -4288,14 +4297,7 @@ async def update_azure_client_secret_credential(
                 raise HTTPException(status_code=409, detail="Azure tenant or client changed; enter the secret again")
             credential = credential.model_copy(update={"client_secret": existing.credential.client_secret})
 
-        # Invalidate any existing valid Azure Client Secret Credential for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.azure_client_secret_credential,
-        )
-
-        # Create the new Azure token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.azure_client_secret_credential,
             token=credential,
@@ -4416,27 +4418,15 @@ async def update_custom_credential_service_config(
 ) -> CustomCredentialServiceConfigResponse:
     """
     Create or update a custom credential service configuration for the current organization.
-
-    This endpoint ensures only one valid custom credential service configuration exists per organization.
-    If a valid configuration already exists, it will be invalidated before creating the new one.
     """
     try:
+        _require_https_credential_service(request.config)
         config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
 
-        # Invalidate any existing valid custom credential service configuration for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.custom_credential_service,
-        )
-
-        # Store the configuration as JSON in the token field
-        config_json = json.dumps(config.model_dump())
-
-        # Create the new configuration
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.custom_credential_service,
-            token=config_json,
+            token=json.dumps(config.model_dump()),
         )
 
         LOG.info(
@@ -4489,6 +4479,7 @@ async def test_custom_credential_service_connection(
     to verify the service is reachable and the token is valid.
     Uses the shared URL validator for scheme/host validation (respects ALLOWED_HOSTS / BLOCKED_HOSTS).
     """
+    _require_https_credential_service(request.config)
     config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
     api_base_url = config.api_base_url
     api_token = config.api_token

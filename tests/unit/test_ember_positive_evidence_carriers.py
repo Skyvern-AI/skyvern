@@ -1470,6 +1470,8 @@ async def test_origin_registry_recovers_when_a_later_terminal_read_finds_the_han
         workflow_definition_sha256=None,
         credits_used=0,
         cached_credits_used=0,
+        started_at=None,
+        finished_at=None,
     )
     workflow = SimpleNamespace(
         workflow_id="wf_origin",

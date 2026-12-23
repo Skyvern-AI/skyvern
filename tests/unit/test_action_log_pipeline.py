@@ -169,7 +169,10 @@ def test_action_log_ingest_accepts_duplicate_delivery_but_readback_is_unique(
     client, _, create_artifact = _route_client(monkeypatch)
     now = datetime.now(timezone.utc)
     later = _event(1, occurred_at=now)
-    earlier = _event(2, occurred_at=now - timedelta(seconds=1))
+    # An older client still sends the character that a key press typed, and older logs still hold it.
+    earlier = _event(2, occurred_at=now - timedelta(seconds=1)).model_copy(
+        update={"tool": "skyvern_press_key", "value": "h"}
+    )
 
     response = client.post(
         f"/v1/browser_sessions/{SESSION_ID}/action_logs",
@@ -180,10 +183,11 @@ def test_action_log_ingest_accepts_duplicate_delivery_but_readback_is_unique(
 
     assert response.status_code == 200, response.text
     assert response.json() == {"accepted": 3}
-    assert [call.kwargs["event"].event_id for call in create_artifact.await_args_list] == [
-        later.event_id,
-        later.event_id,
-        earlier.event_id,
+    stored = [call.kwargs["event"] for call in create_artifact.await_args_list]
+    assert [(event.event_id, event.value) for event in stored] == [
+        (later.event_id, None),
+        (later.event_id, None),
+        (earlier.event_id, "a character"),
     ]
 
     now = datetime.now(timezone.utc)
@@ -216,9 +220,9 @@ def test_action_log_ingest_accepts_duplicate_delivery_but_readback_is_unique(
     readback = client.get(f"/v1/browser_sessions/{SESSION_ID}/action_logs?page_size=3")
 
     assert readback.status_code == 200, readback.text
-    assert [event["event_id"] for event in readback.json()["events"]] == [
-        str(earlier.event_id),
-        str(later.event_id),
+    assert [(event["event_id"], event["value"]) for event in readback.json()["events"]] == [
+        (str(earlier.event_id), "a character"),
+        (str(later.event_id), None),
     ]
 
 

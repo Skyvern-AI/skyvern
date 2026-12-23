@@ -28,6 +28,7 @@ from skyvern.core.script_generations.skyvern_page_ai import SkyvernPageAi
 from skyvern.errors.errors import UserDefinedError, filter_to_user_defined_codes
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    BlockedHost,
     BrowserSessionSwitchNotAllowed,
     IllegitCompleteScriptTermination,
     MissingBrowserState,
@@ -56,6 +57,7 @@ from skyvern.services.otp_service import MAGIC_LINK_ANCHOR_GRACE, poll_otp_value
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.webeye import certificate_retry
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
     Action,
@@ -79,9 +81,15 @@ from skyvern.webeye.actions.responses import ActionFailure, ActionResult, Action
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
-from skyvern.webeye.navigation import default_navigation_settle, navigate_with_retry, redact_url_secrets
+from skyvern.webeye.navigation import (
+    default_navigation_settle,
+    navigate_with_retry,
+    redact_url_secrets,
+    revalidate_redirect_chain,
+)
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
+from skyvern.webeye.typed_logins import record_typed_login
 from skyvern.webeye.utils.challenge_solve_record import calling_solve_client
 from skyvern.webeye.utils.page import SkyvernFrame
 
@@ -1141,6 +1149,9 @@ class ScriptSkyvernPage(SkyvernPage):
         if not totp_code:
             totp_code = await self.get_actual_value(raw_value, totp_identifier, totp_url)
 
+        if digit_index == 0 and totp_code:
+            record_typed_login(self._working_frame or self.page, totp_code)
+
         # Return the specific digit
         if digit_index < len(totp_code):
             return ResolvedSensitiveValue(totp_code[digit_index])
@@ -1181,7 +1192,9 @@ class ScriptSkyvernPage(SkyvernPage):
                 )
                 break
             try:
-                await self.page.goto(url, timeout=timeout, **kwargs)
+                response = await certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs)
+                if settings.ENABLE_URL_VALIDATION:
+                    await revalidate_redirect_chain(response, validate_fetch_url, self.page.goto)
                 await _get_scraped_page(self)._browser_state.record_navigation_result(None, url=url)
                 if is_script_mode:
                     LOG.debug("Page loaded")
@@ -1189,7 +1202,9 @@ class ScriptSkyvernPage(SkyvernPage):
             except Exception as e:
                 last_error = e
                 if (
-                    attempt >= max_retries - 1
+                    isinstance(e, BlockedHost)
+                    or certificate_retry.refused_alike(self.page)
+                    or attempt >= max_retries - 1
                     or get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None
                 ):
                     break

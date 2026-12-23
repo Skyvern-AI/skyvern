@@ -155,6 +155,7 @@ from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
 from skyvern.webeye.actions.handler import single_target_click
+from skyvern.webeye.typed_logins import begin_block
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -226,8 +227,6 @@ class _RunState:
     credential_keys: list[str]
     ignore_workflow_system_prompt: bool
     connected_accounts: list[OrgConnection] = field(default_factory=list)
-    # The owner has a Nango Gmail account, which only a saved block can use (ADR 0033 point 8).
-    saved_block_gmail: bool = False
     # Catalog actions offered as tools, by tool name, each with the accounts that may run it.
     actions: dict[str, tuple[IntegrationEntry, IntegrationAction, list[OrgConnection]]] = field(default_factory=dict)
     workflow_system_prompt: str | None = None
@@ -1201,6 +1200,7 @@ async def _run_page(state: _RunState) -> AsyncIterator[ScriptSkyvernPage]:
         step.step_id,
         state.workflow_run_block_id,
     )
+    begin_block(context, task.task_id, BlockType.AGENT_STEP, None, scripted=True)
     try:
         if state.page is not None:
             page, state.page = state.page, None
@@ -1297,28 +1297,17 @@ def _tools(state: _RunState) -> list[FunctionTool]:
 _INTEGRATION_ACTION_TOOL = BlockTool(IntegrationActionBlockYAML, ("integration_id", "action_id", "inputs"))
 
 
-def _withheld_note(withheld: list[str], saved_block_gmail: bool = False) -> str:
+def _withheld_note(withheld: list[str]) -> str:
     """Tells the model which listed tools this run does not offer, and why."""
     catalog = {**CATALOG_ACTION_TOOLS, **SAVED_BLOCK_ONLY_TOOLS}
     withheld = [name for name in withheld if name not in catalog or action_released(catalog[name][1])]
     saved_only = [name for name in withheld if name in SAVED_BLOCK_ONLY_TOOLS]
-    nango_gmail = [
-        name
-        for name in withheld
-        if saved_block_gmail and name in CATALOG_ACTION_TOOLS and CATALOG_ACTION_TOOLS[name][0].id == "gmail"
-    ]
-    others = [name for name in withheld if name not in saved_only and name not in nango_gmail]
+    others = [name for name in withheld if name not in saved_only]
     note = "".join(
         f"\n\n{name} runs only as a saved {entry.name}: {action.name} block placed before or after this step, not "
         "from this step."
         for name in saved_only
         for entry, action in [SAVED_BLOCK_ONLY_TOOLS[name]]
-    )
-    note += "".join(
-        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which only a "
-        f"saved {entry.name}: {action.name} block can use, and no other account has the permission it needs."
-        for name in nango_gmail
-        for entry, action in [CATALOG_ACTION_TOOLS[name]]
     )
     if others:
         note += (
@@ -1744,7 +1733,7 @@ _MAX_PARENT_RUN_HOPS = 2 * WorkflowTriggerBlock.MAX_TRIGGER_DEPTH
 
 
 async def _connected_accounts(organization_id: str | None, workflow_run_id: str) -> list[OrgConnection]:
-    """The active accounts the run's owner may use, Nango ones included although only a saved block can use those."""
+    """The active accounts the run's owner may use."""
     if organization_id is None:
         return []
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
@@ -1951,11 +1940,8 @@ async def run_agent_step(
         _offers(state, name) and settable_connected_account_fields(tool.yaml_class, tool.fields)
         for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
     ):
-        accounts = await _connected_accounts(organization_id, workflow_run_id)
         # Every block tool's connected-account argument chooses from these.
-        state.connected_accounts = [account for account in accounts if account.agent_step_usable]
-        # The owner's Nango accounts are their connected Gmail (own_connected_gmail_connections).
-        state.saved_block_gmail = any(account.provider == "nango" for account in accounts)
+        state.connected_accounts = await _connected_accounts(organization_id, workflow_run_id)
         # A listed block type that reads an account with its other fields at their defaults cannot run without one.
         withheld = [
             name
@@ -1994,7 +1980,7 @@ async def run_agent_step(
             f"\n\nStep started at (UTC): {datetime.now(UTC).isoformat(timespec='seconds')}"
             + (f"\n\n{block.workflow_system_prompt}" if block.workflow_system_prompt else "")
             + (f"\n\n{state.skill_list}" if state.skill_list else "")
-            + _withheld_note(withheld, state.saved_block_gmail),
+            + _withheld_note(withheld),
             cache_namespace=workflow_run_block_id,
         ),
         tools=tools,

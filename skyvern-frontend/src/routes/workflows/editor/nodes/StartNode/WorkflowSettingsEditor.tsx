@@ -59,6 +59,7 @@ import {
   useBrowserTypeOptionsQuery,
 } from "@/routes/workflows/utils";
 import { useResetProfileMutation } from "@/routes/workflows/hooks/useResetProfileMutation";
+import { CallbackUrlWarning } from "@/routes/workflows/components/CallbackUrlWarning";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { updateWorkflowBrowserSessionReuse } from "@/store/WorkflowSettingsStore";
@@ -95,6 +96,12 @@ const SEQUENTIAL_KEY_TOOLTIP =
 
 const BROWSER_PROFILE_KEY_TOOLTIP =
   "Template for separating saved browser profiles. Use + to insert an agent input, or type a static key. Runs that render the same value reuse the same saved profile, unless they sign in with different saved credentials.";
+
+const REUSE_BROWSER_SESSION_TOOLTIP =
+  "Consecutive runs of this workflow continue in one live browser — cookies, tabs, and logged-in state carry over. If the browser dies, the next run starts a fresh one from the saved profile. Turning this on also saves the browser profile. Without credentials, a profile key, or a sequential key, all runs share one browser and its signed-in state — treat the workflow as single-account.";
+
+const REUSE_BROWSER_SESSION_PICKED_PROFILE_TOOLTIP =
+  "Consecutive runs of this workflow continue in one live browser — cookies, tabs, and logged-in state carry over. If the browser dies, the next run starts a fresh one from the profile picked in Starting Browser Profile. That profile can be updated when the live browser closes. Without credentials, a profile key, or a sequential key, all runs share one browser and its signed-in state — treat the workflow as single-account.";
 
 const PIN_SAVED_SESSION_IP_TOOLTIP =
   "Pin this workflow's saved sessions to a consistent proxy IP across runs, so restored logins are not invalidated by IP changes. Requires the Residential (ISP) proxy location. With a Browser Profile Key, each saved profile keeps its own IP.";
@@ -237,17 +244,19 @@ function WorkflowSettingsEditorBody({
   const nodes = useNodes<AppNode>();
   const readOnly = useWorkflowScopeReadOnly();
   const storeLocked = useWorkflowYamlEditorStore(selectEditorMutationLocked);
-  const mutationLocked = storeLocked || forceLocked;
+  const mutationLocked = storeLocked || forceLocked || !data.editable;
   const knownErrorCodes = useMemo(() => collectKnownErrorCodes(nodes), [nodes]);
   const edges = useEdges();
   const update = useUpdate<StartNode["data"]>({
     id: blockId,
-    editable: true,
+    editable: data.editable,
   });
   const browserMemoryEnabled = useFeatureFlag("browser_memory_v1");
   const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
   const { data: browserTypeOptions } = useBrowserTypeOptionsQuery();
   const persistBrowserSessionEnabled = data.persistBrowserSession;
+  const startsFromPickedProfile =
+    !browserMemoryEnabled && Boolean(data.browserProfileId);
   const credentialGetter = useCredentialGetter();
   const scopeReadOnly = useWorkflowScopeReadOnly();
   const { data: availableModels } = useQuery<ModelsResponse>({
@@ -311,7 +320,7 @@ function WorkflowSettingsEditorBody({
         <SettingsFields locked={mutationLocked} className="mb-2">
           <CuratorSettings
             workflowPermanentId={workflowPermanentId}
-            readOnly={readOnly || !data.editable || mutationLocked}
+            readOnly={readOnly || mutationLocked}
           />
         </SettingsFields>
       )}
@@ -520,7 +529,13 @@ function WorkflowSettingsEditorBody({
               <div className="flex-1 space-y-1">
                 <div className="flex items-center gap-2">
                   <Label>Reuse browser session</Label>
-                  <HelpTooltip content="Consecutive runs of this workflow continue in one live browser — cookies, tabs, and logged-in state carry over. If the browser dies, the next run starts a fresh one from the saved profile. Turning this on also saves the browser profile. Without credentials, a profile key, or a sequential key, all runs share one browser and its signed-in state — treat the workflow as single-account." />
+                  <HelpTooltip
+                    content={
+                      startsFromPickedProfile
+                        ? REUSE_BROWSER_SESSION_PICKED_PROFILE_TOOLTIP
+                        : REUSE_BROWSER_SESSION_TOOLTIP
+                    }
+                  />
                 </div>
                 <p className="text-xs text-muted-foreground">
                   Consecutive runs continue in the same live browser.
@@ -554,6 +569,24 @@ function WorkflowSettingsEditorBody({
                     })
                   }
                 />
+              </div>
+            )}
+            {startsFromPickedProfile && persistBrowserSessionEnabled && (
+              <div className="flex flex-col items-start gap-2">
+                <p className="text-left text-xs text-amber-700 dark:text-amber-300">
+                  {data.reuseBrowserSession
+                    ? "A new live browser starts from the profile picked in Starting Browser Profile, not from the saved profile. The picked profile can be updated when the live browser closes."
+                    : "Not in effect. Runs start from the profile picked in Starting Browser Profile, and that profile is not updated."}
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="nopan"
+                  onClick={() => update({ browserProfileId: null })}
+                >
+                  Clear Starting Browser Profile
+                </Button>
               </div>
             )}
             {browserMemoryEnabled && (
@@ -605,13 +638,6 @@ function WorkflowSettingsEditorBody({
                       <p className="text-xs text-amber-700 dark:text-amber-300">
                         Overlapping runs with the same rendered key can
                         overwrite the same saved profile.
-                      </p>
-                    )}
-                    {data.browserProfileId && (
-                      <p className="text-xs text-amber-700 dark:text-amber-300">
-                        Starting Browser Profile bypasses saved-session loading
-                        and write-back. Leave it empty when separating saved
-                        profiles.
                       </p>
                     )}
                   </div>
@@ -760,6 +786,10 @@ function WorkflowSettingsEditorBody({
                 setLocalWebhookUrl(event.target.value);
                 update({ webhookCallbackUrl: event.target.value });
               }}
+            />
+            <CallbackUrlWarning
+              url={localWebhookUrl}
+              followersAbove={Boolean(workflowPermanentId)}
             />
           </div>
         </SettingsGroup>

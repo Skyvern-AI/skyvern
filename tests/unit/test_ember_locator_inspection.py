@@ -962,6 +962,8 @@ async def test_prior_run_result_uses_its_exact_failed_row_and_workflow_for_typed
         workflow_definition_sha256=None,
         credits_used=0,
         cached_credits_used=0,
+        started_at=None,
+        finished_at=None,
     )
     now = datetime.now(UTC)
     block = WorkflowRunBlock(

@@ -86,7 +86,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.curl_converter import curl_to_http_request_block_params
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.core.run_submission_gate import OPENAPI_SHED_RESPONSE, run_submission_slot
-from skyvern.forge.sdk.core.security import generate_skyvern_signature
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
     OrganizationAuthTokenType,
@@ -243,6 +242,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     viewer_saved_workflow,
     workflow_run_status_for_reads,
 )
+from skyvern.forge.sdk.workflow.private_settings import workflow_for_reader
 from skyvern.forge.sdk.workflow.retry_policy import is_retry_pending
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_for_api
 from skyvern.forge.sdk.workflow.service import (
@@ -1949,7 +1949,7 @@ async def update_workflow_legacy(
             workflow_permanent_id=workflow_id,
             organization_id=current_org.organization_id,
         )
-        raise FailedToUpdateWorkflow(workflow_id, f"<{type(e).__name__}: {str(e)}>")
+        raise FailedToUpdateWorkflow(workflow_id, "An unexpected error occurred") from e
     if changed_fields:
         await app.AGENT_FUNCTION.on_workflow_updated_by_user(current_org.organization_id, user_id, workflow)
         await app.AGENT_FUNCTION.record_audit_event(
@@ -2058,7 +2058,7 @@ async def update_workflow(
             organization_id=current_org.organization_id,
             workflow_permanent_id=workflow_id,
         )
-        raise FailedToUpdateWorkflow(workflow_id, f"<{type(e).__name__}: {str(e)}>")
+        raise FailedToUpdateWorkflow(workflow_id, "An unexpected error occurred") from e
     if changed_fields:
         await app.AGENT_FUNCTION.on_workflow_updated_by_user(current_org.organization_id, user_id, workflow)
         await app.AGENT_FUNCTION.record_audit_event(
@@ -4559,51 +4559,6 @@ async def run_block(
 
 
 ################# Legacy Endpoints #################
-@legacy_base_router.post(
-    "/webhook",
-    tags=["server"],
-    openapi_extra={
-        "x-fern-sdk-method-name": "webhook",
-    },
-    include_in_schema=False,
-)
-@legacy_base_router.post("/webhook/", include_in_schema=False)
-async def webhook(
-    request: Request,
-    x_skyvern_signature: Annotated[str | None, Header()] = None,
-    x_skyvern_timestamp: Annotated[str | None, Header()] = None,
-) -> Response:
-    analytics.capture("skyvern-oss-agent-webhook-received")
-    payload = await request.body()
-
-    if not x_skyvern_signature or not x_skyvern_timestamp:
-        LOG.error(
-            "Webhook signature or timestamp missing",
-            x_skyvern_signature=x_skyvern_signature,
-            x_skyvern_timestamp=x_skyvern_timestamp,
-            payload_length=len(payload),
-        )
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail="Missing webhook signature or timestamp",
-        )
-
-    generated_signature = generate_skyvern_signature(
-        payload.decode("utf-8"),
-        settings.SKYVERN_API_KEY,
-    )
-
-    LOG.info(
-        "Webhook received",
-        x_skyvern_signature=x_skyvern_signature,
-        x_skyvern_timestamp=x_skyvern_timestamp,
-        payload_length=len(payload),
-        generated_signature=generated_signature,
-        valid_signature=x_skyvern_signature == generated_signature,
-    )
-    return Response(content="webhook validation", status_code=200)
-
-
 @legacy_base_router.get(
     "/heartbeat",
     tags=["server"],
@@ -5489,6 +5444,25 @@ async def _redact_workflow_run_list(runs: list[WorkflowRun], organization_id: st
         return await redact_workflow_run_artifact_rows(runs, organization_id)
 
 
+class _RunListFailureReason(BaseModel):
+    workflow_run_id: str
+    failure_reason: str | None
+
+
+async def _redact_run_list_reasons(items: list[TaskRunListItem], organization_id: str) -> None:
+    items_with_reasons = [item for item in items if item.failure_reason]
+    if not items_with_reasons:
+        return
+    reasons = [
+        _RunListFailureReason(workflow_run_id=item.run_id, failure_reason=item.failure_reason)
+        for item in items_with_reasons
+    ]
+    with browser_session_artifact_read(get_request_principal()):
+        redacted = await redact_workflow_run_artifact_rows(reasons, organization_id)
+    for item, row in zip(items_with_reasons, redacted, strict=True):
+        item.failure_reason = row.failure_reason
+
+
 # What a caller without run read access sees in a list of WorkflowRun rows: status and metadata. Any other field,
 # including one added later, is reset to its default, so run inputs, settings and failure text stay with run readers.
 WORKFLOW_RUN_LIST_METADATA_FIELDS = frozenset(
@@ -5939,6 +5913,7 @@ async def get_runs_v2(
             search_detail=_RUNS_LIST_SEARCH_TIMEOUT_DETAIL,
         ) from exc
     items = [TaskRunListItem.model_validate(row) for row in rows]
+    await _redact_run_list_reasons(items, current_org.organization_id)
     workflow_run_ids = [row["run_id"] for row in rows if row["task_run_type"] == RunType.workflow_run.value]
     latest_attempts = await app.DATABASE.workflow_run_attempts.get_latest_attempt_summaries_for_runs(workflow_run_ids)
     response_items = []
@@ -6114,6 +6089,7 @@ async def get_artifacts(
     }
     artifacts = await app.DATABASE.artifacts.get_artifacts_by_entity_id(
         organization_id=current_org.organization_id,
+        include_legacy_null_org=False,
         **params,  # type: ignore[arg-type]
     )
     await _authorize_artifact_list(artifacts)
@@ -7170,8 +7146,7 @@ async def get_workflows(
             search_key=effective_search or "",
             statuses=effective_statuses,
         )
-        await _redact_inaccessible_workflow_credential_ids(workflows)
-        return [mask_workflow_for_api(workflow) for workflow in workflows]
+        return await _workflows_for_reader(workflows, current_org.organization_id)
 
     if only_saved_tasks and only_workflows:
         raise HTTPException(
@@ -7216,8 +7191,13 @@ async def get_workflows(
                 tags=tags,
             ),
         )
-    await _redact_inaccessible_workflow_credential_ids(workflows)
-    return [mask_workflow_for_api(workflow) for workflow in workflows]
+    return await _workflows_for_reader(workflows, current_org.organization_id)
+
+
+async def _workflows_for_reader(workflows: Sequence[Workflow], organization_id: str | None) -> list[Workflow]:
+    visible = [workflow_for_reader(workflow, organization_id) for workflow in workflows]
+    await _redact_inaccessible_workflow_credential_ids(visible)
+    return [mask_workflow_for_api(workflow) for workflow in visible]
 
 
 async def _redact_inaccessible_workflow_credential_ids(workflows: Sequence[Workflow]) -> None:
@@ -7348,8 +7328,7 @@ async def get_workflow_templates() -> list[Workflow]:
         statuses=[WorkflowStatus.published, WorkflowStatus.draft],
     )
 
-    await _redact_inaccessible_workflow_credential_ids(workflows)
-    return [mask_workflow_for_api(workflow) for workflow in workflows]
+    return await _workflows_for_reader(workflows, None)
 
 
 @legacy_base_router.get(
@@ -7438,8 +7417,8 @@ async def get_workflow(
         # On a failed lookup the field stays omitted, so the UI leaves Delete to the server's check.
         if original_creators is not None:
             workflow.set_original_created_by(original_creators.get(workflow_permanent_id))
-    await _redact_inaccessible_workflow_credential_ids([workflow])
-    return mask_workflow_for_api(workflow)
+    [visible] = await _workflows_for_reader([workflow], current_org.organization_id)
+    return visible
 
 
 @legacy_base_router.get(
@@ -7477,8 +7456,7 @@ async def get_workflow_versions(
         workflow_permanent_id=workflow_permanent_id,
         organization_id=None if template else current_org.organization_id,
     )
-    await _redact_inaccessible_workflow_credential_ids(workflows)
-    return [mask_workflow_for_api(workflow) for workflow in workflows]
+    return await _workflows_for_reader(workflows, current_org.organization_id)
 
 
 @base_router.post(

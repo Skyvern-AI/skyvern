@@ -25,7 +25,7 @@ from skyvern.exceptions import (
     CredentialUseRefused,
 )
 from skyvern.forge import app as forge_app
-from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.agent_functions import AgentFunction, EmberOrganizationUsage
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
@@ -188,6 +188,7 @@ from tests.unit.ember_test_helpers import (
     count_record_and_send,
     failed_second_factor_run,
     handback_ctx,
+    harness_run,
     historical_code_version,
     inert_approval_workflow,
     install_get_run_results_harness,
@@ -864,23 +865,117 @@ async def test_pre_code_browser_acquisition_reaches_the_test_result_and_display(
     assert _AcquisitionRefused.__name__ not in disclosed
 
 
+_RUN_STARTED_AT = datetime(2026, 4, 21, 12, 0, 5)
+_RUN_FINISHED_AT = datetime(2026, 4, 21, 12, 1, 47, 700_000)
+_RUN_TIMES = {
+    "queued_at": datetime(2026, 4, 21, 11, 59),
+    "started_at": _RUN_STARTED_AT,
+    "finished_at": _RUN_FINISHED_AT,
+}
+_UNTRACKED_NOTE = "Credit usage is not tracked for this account."
+_RUN_AMOUNT_KEYS = {"live_credits_used", "cached_credits_used", "credits_used"}
+
+
 @pytest.mark.asyncio
-async def test_a_finished_run_hands_its_recorded_live_and_cached_credits_to_the_packet(
+@pytest.mark.parametrize(
+    ("case", "status", "times", "credits", "usage", "arguments"),
+    [
+        ("metered", "completed", _RUN_TIMES, (40, 15), None, {}),
+        ("zero", "completed", _RUN_TIMES, (0, 0), None, {}),
+        ("running", "running", _RUN_TIMES, (40, 15), None, {}),
+        ("missing_finish", "completed", {**_RUN_TIMES, "finished_at": None}, (40, 15), None, {}),
+        (
+            "inverted",
+            "completed",
+            {**_RUN_TIMES, "finished_at": _RUN_STARTED_AT - timedelta(seconds=1)},
+            (40, 15),
+            None,
+            {},
+        ),
+        ("note", "completed", _RUN_TIMES, (40, 15), EmberOrganizationUsage(credits_note=_UNTRACKED_NOTE), {}),
+        ("raises", "completed", _RUN_TIMES, (40, 15), RuntimeError("billing down"), {}),
+        ("times_out", "completed", _RUN_TIMES, (40, 15), None, {}),
+        (
+            "cursor_zero",
+            "completed",
+            _RUN_TIMES,
+            (40, 15),
+            EmberOrganizationUsage(credits_note=_UNTRACKED_NOTE),
+            {"block_cursor": "wr-1:0"},
+        ),
+        ("other_workflow", "completed", _RUN_TIMES, (40, 15), None, {"workflow_run_id": "wr-other"}),
+    ],
+)
+async def test_the_first_run_results_page_reports_the_runs_duration_and_only_metered_credits(
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    status: str,
+    times: dict[str, datetime | None],
+    credits: tuple[int, int],
+    usage: EmberOrganizationUsage | Exception | None,
+    arguments: dict[str, str],
 ) -> None:
+    """Ember would state a wrong run duration, or credit amounts to an account whose credits are not metered."""
+    block = run_result_block_row("open_site", "completed", "https://fixture.test/")
+    block.created_at = HARNESS_RUN_CREATED_AT
+    block.parent_workflow_run_block_id = block.current_index = block.current_value = None
     install_get_run_results_harness(
         monkeypatch,
-        run_status="completed",
-        blocks=[run_result_block_row("open_site", "completed", "https://fixture.test/")],
-        run_credits=(40, 15),
+        run_status=status,
+        blocks=[block],
+        run_credits=credits,
+        run_times=times,
+        organization_usage=usage,
+        other_runs=[harness_run("wr-other", workflow_permanent_id="wpid-2", credits_used=40, **_RUN_TIMES)],
     )
+    monkeypatch.setattr(tools_module, "_authority_tool_error", lambda *_args: None)
+    ctx = make_ember_ctx(workflow_permanent_id="wpid-1")
+    if case == "times_out":
 
-    hydrated = await run_execution_module.hydrate_prior_run_packet(
-        make_ember_ctx(workflow_permanent_id="wpid-1"), workflow_run_id="wr-1"
+        async def never_answers(*, organization_id: str) -> EmberOrganizationUsage:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        monkeypatch.setattr(run_execution_module, "_RUN_CREDITS_NOTE_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(run_execution_module.app.AGENT_FUNCTION, "get_organization_usage_quota", never_answers)
+
+    raw = await tools_module.get_run_results_tool.on_invoke_tool(
+        SimpleNamespace(context=ctx, tool_name="get_run_results"), json.dumps({"workflow_run_id": "wr-1", **arguments})
     )
+    page = json.loads(raw)
 
-    assert hydrated is not None
-    assert hydrated["run"]["credits_used"] == 55
+    if case == "other_workflow":
+        assert page == {"ok": False, "error": "Workflow run not found for this workflow: wr-other"}
+        return
+    data = page["data"]
+    assert data["workflow_run_id"] == "wr-1"
+    assert data["started_at"] == "2026-04-21T12:00:05+00:00"
+    if case == "missing_finish":
+        assert "finished_at" not in data
+    if case in ("running", "missing_finish", "inverted"):
+        assert "execution_duration_seconds" not in data
+    else:
+        assert data["finished_at"] == "2026-04-21T12:01:47.700000+00:00"
+        assert data["execution_duration_seconds"] == 103
+    if case in ("note", "cursor_zero", "raises", "times_out"):
+        assert _RUN_AMOUNT_KEYS.isdisjoint(data)
+        assert "credits_accrued_so_far" not in data
+        expected_note = (
+            run_execution_module._QUOTA_UNREADABLE_NOTE if case in ("raises", "times_out") else _UNTRACKED_NOTE
+        )
+        assert data["credits_note"] == expected_note
+        return
+    assert "credits_note" not in data
+    assert (data["live_credits_used"], data["cached_credits_used"], data["credits_used"]) == (
+        credits[0],
+        credits[1],
+        credits[0] + credits[1],
+    )
+    assert data.get("credits_accrued_so_far") is (True if case == "running" else None)
+    if case == "metered":
+        hydrated = await run_execution_module.hydrate_prior_run_packet(ctx, workflow_run_id="wr-1")
+        assert hydrated is not None
+        assert hydrated["run"]["credits_used"] == 55
 
 
 def test_billing_credit_refusal_schema_requires_no_retry_or_new_identity() -> None:
@@ -2309,6 +2404,8 @@ async def test_failed_run_complete_fact_packet_reaches_ordinary_repair_input(
         workflow_definition_sha256=None,
         credits_used=0,
         cached_credits_used=0,
+        started_at=None,
+        finished_at=None,
     )
     block = SimpleNamespace(
         workflow_run_block_id="wrb_failed_complete_packet",

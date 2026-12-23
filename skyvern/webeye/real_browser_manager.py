@@ -55,6 +55,9 @@ from skyvern.forge.sdk.streaming.registries import (
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.browser_settings import BrowserSettingsSource, requested_timezone_id
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, read_browser_type
+from skyvern.utils.redacted_input_values import redacted_value_pattern_source
+from skyvern.utils.run_data_scrub import scrub_shared_console_log
+from skyvern.utils.secret_redaction import REDACTION_FAILED_STUB
 from skyvern.webeye.browser_acquisition_sample import (
     FALLBACK_TARGET_CLASSICAL_ENGINE,
     browser_acquisition_scope,
@@ -353,6 +356,7 @@ def _bind_browser_run(
     browser_session_id: str | None = None,
     acquire: bool = True,
 ) -> None:
+    app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, workflow_run_id)
     if acquire:
         browser_state.bind_runtime_event_context(
             BrowserRuntimeLogContext.for_run(
@@ -1404,6 +1408,7 @@ class RealBrowserManager(BrowserManager):
     def _adopt_run_resources(self, workflow_run_id: str, browser_state: BrowserState) -> None:
         if self.is_local_browser_state_retired(browser_state):
             return
+        app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, workflow_run_id)
         # Runs before the adopter's first await, so a superseded execution's claim either precedes it or loses.
         # A superseded execution touching the cache must not take ownership back from its registered successor.
         owner = run_owner(workflow_run_id)
@@ -2199,6 +2204,7 @@ class RealBrowserManager(BrowserManager):
         # subsequent parent blocks.
         if parent_workflow_run_id and not browser_session_id:
             self.pages[parent_workflow_run_id] = browser_state
+            app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, parent_workflow_run_id)
 
         # The URL here is only used when creating a new page, and not when using an existing page.
         # This will make sure browser_state.page is not None.
@@ -2427,7 +2433,24 @@ class RealBrowserManager(BrowserManager):
             )
             return b""
 
-        return await browser_state.browser_artifacts.read_browser_console_log()
+        browser_log = await browser_state.browser_artifacts.read_browser_console_log()
+        # Every run that used this browser wrote into this one file, and each of them stores it.
+        try:
+            contexts = app.WORKFLOW_CONTEXT_MANAGER
+            secret_values = contexts.shared_browser_secret_values(browser_state, workflow_run_id or None)
+            if not browser_log or not secret_values:
+                return browser_log
+            redacted_inputs = redacted_value_pattern_source(contexts.redacted_values_for_run(workflow_run_id or None))
+            return await asyncio.to_thread(scrub_shared_console_log, browser_log, secret_values, redacted_inputs)
+        except Exception:
+            # The values come from other runs too, and none of them may stop this run's cleanup.
+            LOG.warning(
+                "Console log scrub failed; withholding the log",
+                workflow_run_id=workflow_run_id or None,
+                task_id=task_id or None,
+                exc_info=True,
+            )
+            return REDACTION_FAILED_STUB
 
     async def close(self) -> None:
         LOG.info("Closing BrowserManager")

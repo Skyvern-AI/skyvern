@@ -24,10 +24,23 @@ from opentelemetry import metrics
 from playwright.async_api import CDPSession, Frame, Page
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
-from skyvern.exceptions import BlockedNavigationDestination, InvalidUrl, UnresolvableNavigationHost
+from skyvern.exceptions import (
+    BlockedNavigationDestination,
+    FailedToNavigateToUrl,
+    InvalidUrl,
+    UnresolvableNavigationHost,
+)
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import auth, credentials_from_websocket, require_client_id
+from skyvern.forge.sdk.routes.streaming.page_moves import (
+    HistoryLoadWatch,
+    finish_history_move,
+    is_navigation_target_loss,
+    open_address,
+    settle_landings,
+    start_history_move,
+)
 from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
@@ -48,9 +61,8 @@ from skyvern.forge.sdk.streaming.user_control import mark_user_control, release_
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
-from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
+from skyvern.webeye.browser_errors import is_context_lost_message
 from skyvern.webeye.browser_state import BrowserState
-from skyvern.webeye.navigation import revalidate_redirect_chain, validate_navigation_destination
 
 LOG = structlog.get_logger()
 
@@ -97,15 +109,8 @@ _MAX_VK_CODE = 0xFE
 # Matches the length Skyvern's own InvalidUrl exception documents as its supported max.
 _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
-_NAVIGATION_RESET_TIMEOUT_MS = 5_000
-# Also ends the wait for a history move whose load never ends.
-_HISTORY_LOAD_WAIT_SECONDS = 30.0
-# A history move that sets no frame of the session loading moved a frame of another process, or nothing.
-_HISTORY_NO_LOAD_SECONDS = 2.0
-_HISTORY_SESSION_CHECK_SECONDS = 1.0
 # The client shows a loading sign from each navigation it sends until this or a navigate-error.
 _NAVIGATE_DONE = {"kind": "navigate-done"}
-_TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
 _PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent", "insertText"})
 _MAX_IN_FLIGHT_INPUT_DISPATCHES = 32
 _MAX_FILE_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -335,13 +340,15 @@ class ActivePageCdpInputSession:
         if self.cdp_session is None:
             self.page = None
             return
-        session = self.cdp_session
+        session, page = self.cdp_session, self.page
         self.cdp_session = None
         self.page = None
         try:
             await session.detach()
         except Exception:
             pass
+        # The browser has answered only now if a step was under way, and its page may have to be left.
+        await settle_landings(page)
 
 
 async def _close_input_session_and_release_browser_state(
@@ -748,22 +755,6 @@ def _validate_cdp_dispatch(
     return None
 
 
-async def _reset_page_after_navigation_failure(
-    page: object,
-    log_id_key: str,
-    log_id_value: str,
-) -> None:
-    try:
-        await page.goto("about:blank", timeout=_NAVIGATION_RESET_TIMEOUT_MS)  # type: ignore[attr-defined]
-    except Exception:
-        LOG.exception("CDP input: failed to reset page after navigation failure", **{log_id_key: log_id_value})
-        raise
-
-
-def _is_navigation_target_loss(error: BaseException) -> bool:
-    return type(error).__name__ in _TARGET_CLOSED_ERROR_TYPES or is_target_closed_message(str(error))
-
-
 async def _dispatch_navigate_event(
     page: object,
     msg: dict,
@@ -797,9 +788,7 @@ async def _dispatch_navigate_event(
         return
 
     try:
-        # Fail closed before any request reaches the remote browser -- the same choke point
-        # every real page.goto in the codebase funnels through (see navigate_with_retry).
-        await asyncio.to_thread(validate_navigation_destination, url)
+        await open_address(page, url)  # type: ignore[arg-type]
     except UnresolvableNavigationHost as error:
         # The guard refuses a host it cannot resolve, but the target having no address record is
         # the target's state, not a policy refusal: report it as a failed navigation, and keep the
@@ -811,37 +800,13 @@ async def _dispatch_navigate_event(
         LOG.info("CDP input: navigate blocked", **{log_id_key: log_id_value}, reason=error.reason)
         await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
         return
-
-    try:
-        response = await page.goto(url)  # type: ignore[attr-defined]
-    except Exception as error:
-        if _is_navigation_target_loss(error):
-            raise
+    except FailedToNavigateToUrl as error:
         LOG.warning(
             "CDP input: navigation failed",
             **{log_id_key: log_id_value},
-            error_type=type(error).__name__,
+            error_type=type(error.__cause__).__name__,
         )
-        # A timeout does not cancel Chrome's in-flight navigation. Supersede it before preserving
-        # input so a late redirect cannot commit after a one-time page.url validation.
-        await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
         await websocket.send_json({"kind": "navigate-error", "reason": "failed"})
-        return
-
-    try:
-        # page.goto follows redirects at the network layer, so a validated public entry point
-        # can still land on an internal host -- re-check the followed chain (SKY-13112 pattern).
-        await revalidate_redirect_chain(response, validate_navigation_destination)
-    # The browser already fetched every hop here, so a hop our resolver cannot answer for is a
-    # split-horizon view of a live host rather than a dead one: refused on the same terms.
-    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
-        LOG.info(
-            "CDP input: navigate blocked via redirect",
-            **{log_id_key: log_id_value},
-            reason=error.error_message,
-        )
-        await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
-        await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
         return
 
     await websocket.send_json(_NAVIGATE_DONE)
@@ -850,210 +815,73 @@ async def _dispatch_navigate_event(
 _HISTORY_EVENT_OFFSETS = {"goBackEvent": -1, "goForwardEvent": 1, "reloadEvent": 0}
 
 
-class _HistoryLoadWatch:
-    """Tells when a back, forward or reload ends. Create it before the command so no page event is missed."""
+async def _send_history_error(
+    error: FailedToNavigateToUrl,
+    kind: str,
+    log_id_key: str,
+    log_id_value: str,
+    websocket: WebSocket,
+) -> None:
+    LOG.info(
+        "CDP input: history navigation refused",
+        **{log_id_key: log_id_value},
+        kind=kind,
+        reason=error.error_message,
+    )
+    # An entry whose host no longer has an address record is a dead target, not a policy refusal,
+    # and neither one may close the channel: the user still has the rest of their history.
+    blocked = isinstance(error, BlockedNavigationDestination)
+    await websocket.send_json({"kind": "navigate-error", "reason": "blocked" if blocked else "failed"})
 
-    def __init__(self, cdp_session: CDPSession, main_frame_id: str | None) -> None:
-        self._cdp_session = cdp_session
-        self._main_frame_id = main_frame_id
-        self._new_document = False
-        self._main_frame_moves = False
-        self._main_frame_loading = False
-        self._inner_frames_loading: set[str] = set()
-        self._inner_frame_loaded = False
-        self._command_answered = False
-        self.saw_a_frame_move = False
-        self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._listeners = (
-            ("Page.frameStartedNavigating", self._on_move_start),
-            ("Page.frameStartedLoading", self._on_loading_start),
-            ("Page.frameStoppedLoading", self._on_loading_stop),
-            ("Page.frameNavigated", self._on_frame_navigated),
-            ("Page.navigatedWithinDocument", self._on_same_document_move),
-            ("Page.loadEventFired", self._on_load),
+
+async def _report_history_load_end(
+    watch: HistoryLoadWatch,
+    kind: str,
+    log_id_key: str,
+    log_id_value: str,
+    websocket: WebSocket,
+) -> None:
+    try:
+        await finish_history_move(watch)
+    except FailedToNavigateToUrl as error:
+        with contextlib.suppress(Exception):
+            await _send_history_error(error, kind, log_id_key, log_id_value, websocket)
+    except Exception:
+        LOG.warning(
+            "CDP input: failed to finish history navigation; closing input channel",
+            **{log_id_key: log_id_value},
+            kind=kind,
+            exc_info=True,
         )
-        for event, listener in self._listeners:
-            cdp_session.on(event, listener)
-
-    def close(self) -> None:
-        for event, listener in self._listeners:
-            with contextlib.suppress(Exception):
-                self._cdp_session.remove_listener(event, listener)
-
-    def _end(self) -> None:
-        if not self.ended.done():
-            self.ended.set_result(None)
-
-    def _is_main_frame(self, frame_id: object) -> bool:
-        return self._main_frame_id is None or frame_id == self._main_frame_id
-
-    def command_answered(self) -> None:
-        # The browser names the frame that a move sets loading before it answers the command. Only from here can
-        # an inner frame that is done mean that the move was inside that frame.
-        self._command_answered = True
-        self._end_if_only_inner_frames_moved()
-
-    async def session_answers(self) -> bool:
-        """False once the session is closed, as when the input moved to another tab: no page event comes then."""
-        try:
-            await asyncio.wait_for(
-                self._cdp_session.send("Page.getNavigationHistory", {}), _HISTORY_SESSION_CHECK_SECONDS
-            )
-        except TimeoutError:
-            return True
-        except Exception:
-            return False
-        return True
-
-    def _end_if_only_inner_frames_moved(self) -> None:
-        if (
-            self._command_answered
-            and self._inner_frame_loaded
-            and not self._inner_frames_loading
-            and not self._main_frame_moves
-        ):
-            self._end()
-
-    def _on_move_start(self, params: dict) -> None:
-        frame_id = params.get("frameId")
-        self.saw_a_frame_move = True
-        if self._is_main_frame(frame_id):
-            self._main_frame_moves = True
-        elif isinstance(frame_id, str):
-            self._inner_frames_loading.add(frame_id)
-
-    def _on_loading_start(self, params: dict) -> None:
-        self._on_move_start(params)
-        if self._is_main_frame(params.get("frameId")):
-            self._main_frame_loading = True
-
-    def _on_loading_stop(self, params: dict) -> None:
-        frame_id = params.get("frameId")
-        if self._is_main_frame(frame_id):
-            # A load that ends with no new document got no page, as with a download or an answer with no content.
-            if self._main_frame_loading and not self._new_document:
-                self._end()
-        elif frame_id in self._inner_frames_loading:
-            self._inner_frames_loading.discard(frame_id)
-            self._inner_frame_loaded = True
-            self._end_if_only_inner_frames_moved()
-
-    def _on_frame_navigated(self, params: dict) -> None:
-        frame = params.get("frame")
-        if not isinstance(frame, dict) or frame.get("parentId"):
-            return
-        self.saw_a_frame_move = True
-        self._main_frame_moves = True
-        if params.get("type") == "BackForwardCacheRestore":
-            # A page that comes back whole from the back/forward cache fires no load event.
-            self._end()
-        else:
-            self._new_document = True
-
-    def _on_same_document_move(self, params: dict) -> None:
-        # An inner frame of the page being left can change its own address while the main document still loads.
-        if self._main_frame_id is not None and params.get("frameId") != self._main_frame_id:
-            return
-        # A move between two entries of one document loads nothing. After a new document it is the page's own
-        # history call, and the load event is still to come.
-        if not self._new_document:
-            self._end()
-
-    def _on_load(self, params: dict) -> None:
-        # Before the new document this can only be the load event of the page being left.
-        if self._new_document:
-            self._end()
-
-
-async def _main_frame_id(cdp_session: CDPSession) -> str | None:
-    frame_tree = await cdp_session.send("Page.getFrameTree", {})
-    try:
-        frame_id = frame_tree["frameTree"]["frame"]["id"]
-    except (KeyError, TypeError):
-        return None
-    return frame_id if isinstance(frame_id, str) else None
-
-
-async def _report_history_load_end(watch: _HistoryLoadWatch, websocket: WebSocket) -> None:
-    loop = asyncio.get_running_loop()
-    started_at = loop.time()
-    try:
-        while not watch.ended.done():
-            waited = loop.time() - started_at
-            if waited >= _HISTORY_LOAD_WAIT_SECONDS or (
-                waited >= _HISTORY_NO_LOAD_SECONDS and not watch.saw_a_frame_move
-            ):
-                break
-            await asyncio.wait({watch.ended}, timeout=_HISTORY_SESSION_CHECK_SECONDS)
-            if not watch.ended.done() and not await watch.session_answers():
-                break
-    finally:
-        watch.close()
-    with contextlib.suppress(Exception):
-        await websocket.send_json(_NAVIGATE_DONE)
+        await _close_ws_safely(websocket, code=4411, reason="dispatch_failed")
+    else:
+        with contextlib.suppress(Exception):
+            await websocket.send_json(_NAVIGATE_DONE)
 
 
 async def _dispatch_history_event(
     cdp_session: CDPSession,
+    page: object,
     kind: str,
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
 ) -> asyncio.Task[None] | None:
     """Returns the task that reports the end of the load; the caller keeps it until it is done."""
-    history = await cdp_session.send("Page.getNavigationHistory", {})
-    entries = history.get("entries") or [] if isinstance(history, dict) else []
-    current_index = history.get("currentIndex") if isinstance(history, dict) else None
-    if not isinstance(current_index, int):
-        await websocket.send_json(_NAVIGATE_DONE)
+    try:
+        watch = await start_history_move(cdp_session, page, _HISTORY_EVENT_OFFSETS[kind])  # type: ignore[arg-type]
+    except FailedToNavigateToUrl as error:
+        await _send_history_error(error, kind, log_id_key, log_id_value, websocket)
         return None
 
-    target_index = current_index + _HISTORY_EVENT_OFFSETS[kind]
-    if not 0 <= target_index < len(entries):
+    if watch is None:
         # Nothing in that direction. A real browser greys the button out rather than erroring,
         # and the frontend mirrors that from canGoBack/canGoForward.
         await websocket.send_json(_NAVIGATE_DONE)
         return None
 
-    entry = entries[target_index]
-    url = entry.get("url")
-    entry_id = entry.get("id")
-    if not isinstance(url, str) or not isinstance(entry_id, int):
-        await websocket.send_json(_NAVIGATE_DONE)
-        return None
-
-    try:
-        # A destination blocked mid-redirect leaves its entry in the back stack -- the navigate
-        # guard resets the page, not the history -- so replaying an entry unvalidated would
-        # reopen exactly the SSRF that _dispatch_navigate_event closes.
-        await asyncio.to_thread(validate_navigation_destination, url)
-    # An entry whose host no longer has an address record is a dead target, not a policy refusal,
-    # and neither one may close the channel: the user still has the rest of their history.
-    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
-        dead_target = isinstance(error, UnresolvableNavigationHost)
-        LOG.info(
-            "CDP input: history navigation refused",
-            **{log_id_key: log_id_value},
-            kind=kind,
-            reason=error.error_message,
-        )
-        await websocket.send_json({"kind": "navigate-error", "reason": "failed" if dead_target else "blocked"})
-        return None
-
-    watch = _HistoryLoadWatch(cdp_session, await _main_frame_id(cdp_session))
-    try:
-        # A CDP session gets page events only after it turns the Page domain on.
-        await cdp_session.send("Page.enable", {})
-        if kind == "reloadEvent":
-            await cdp_session.send("Page.reload", {})
-        else:
-            await cdp_session.send("Page.navigateToHistoryEntry", {"entryId": entry_id})
-    except BaseException:
-        watch.close()
-        raise
-    watch.command_answered()
     # Off the receive loop: unlike a typed address, the user keeps the page while it loads.
-    return asyncio.create_task(_report_history_load_end(watch, websocket))
+    return asyncio.create_task(_report_history_load_end(watch, kind, log_id_key, log_id_value, websocket))
 
 
 async def _dispatch_file_upload_event(page: object, msg: dict, websocket: WebSocket) -> None:
@@ -1177,7 +1005,7 @@ async def _evaluate_console_expression(cdp_session: CDPSession, expression: str)
     except TimeoutError:
         return "timeout", f"No result after {_CONSOLE_EVALUATE_TIMEOUT_MS // 1000} seconds."
     except Exception as error:
-        if _is_navigation_target_loss(error) or is_context_lost_message(str(error)):
+        if is_navigation_target_loss(error) or is_context_lost_message(str(error)):
             return "navigated", "The page navigated before the code finished."
         # Chrome reports a script it stopped at `timeout` as a bare protocol "Internal error".
         if time.monotonic() - started >= _CONSOLE_EVALUATE_TIMEOUT_MS / 1000:
@@ -1285,7 +1113,7 @@ async def _dispatch_event(
         return None
 
     if kind in _HISTORY_EVENT_OFFSETS:
-        return await _dispatch_history_event(cdp_session, kind, log_id_key, log_id_value, websocket)
+        return await _dispatch_history_event(cdp_session, page, kind, log_id_key, log_id_value, websocket)
 
     dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
     if dispatch is None:
@@ -1433,7 +1261,7 @@ async def _run_input_loop(
             finally:
                 _input_dispatch_seconds.record(time.monotonic() - dispatch_started, attributes)
         except Exception as error:
-            if _is_navigation_target_loss(error):
+            if is_navigation_target_loss(error):
                 LOG.debug(
                     "CDP input: dropped event for detached pipelined session",
                     **{log_id_key: log_id_value},

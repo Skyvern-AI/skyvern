@@ -132,6 +132,8 @@ CONNECTED_ACCOUNT_CONDITION_MARK = "x-skyvern-connected-account-when"
 # when every use acts; a condition of its own when the block acts only under those sibling values, a use on top of
 # the read condition.
 CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
+# Marks a setting whose value is the id of a saved credential. The mark's value is the credential type it must be.
+CREDENTIAL_SCHEMA_MARK = "x-skyvern-credential"
 
 
 def _connected_account_field(
@@ -1330,12 +1332,12 @@ class CodeBlockYAML(BlockYAML):
     code: str
     error_code_mapping: dict[str, str] | None = Field(
         default=None,
-        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed',
+        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember',
     )
     parameter_keys: list[str] | None = None
     prompt: str | None = Field(
         default=None,
-        description="Plain-language goal of this code block, shown as the block's Goal in the editor",
+        description="Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback",
     )
     steps: list[CodeBlockStepYAML] | None = Field(
         default=None,
@@ -1509,11 +1511,9 @@ class SendEmailBlockYAML(BlockYAML):
     )
     credential_source: Literal["native", "nango"] = Field(
         default="native",
-        description="'nango' sends from the connected account named by connection_id instead of credential_id.",
+        description="'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
     )
-    connection_id: str | None = Field(
-        default=None, json_schema_extra=_connected_account_field(acts=True, credential_source="nango")
-    )
+    connection_id: str | None = None
     reply_to_message_id: str | None = Field(
         default=None,
         description="Gmail message ID to reply to in its original thread; requires send and read permissions.",
@@ -1525,10 +1525,6 @@ class SendEmailBlockYAML(BlockYAML):
     def _validate_transport_fields(self) -> "SendEmailBlockYAML":
         if self.reply_to_message_id is not None and self.transport != EmailTransport.GMAIL:
             raise ValueError("reply_to_message_id is only supported with the gmail transport")
-        if self.credential_source == "nango" and self.transport != EmailTransport.GMAIL:
-            raise ValueError("credential_source 'nango' is only supported with the gmail transport")
-        if self.credential_source == "nango" and self.reply_to_message_id is not None:
-            raise ValueError("reply_to_message_id is not supported with credential_source 'nango'")
         if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             custom_smtp_text = (self.custom_smtp_host, self.custom_smtp_username, self.custom_smtp_password)
             if self.custom_smtp_port is not None or any(value and value.strip() for value in custom_smtp_text):
@@ -2198,9 +2194,7 @@ class EmailInboxBlockYAML(BlockYAML):
     block_type: Literal[BlockType.EMAIL_INBOX] = BlockType.EMAIL_INBOX  # type: ignore
     email_client: Literal["gmail", "outlook"]
     credential_source: Literal["native", "nango"] = "native"
-    connection_id: str | None = Field(
-        default=None, json_schema_extra=_connected_account_field(credential_source="nango")
-    )
+    connection_id: str | None = None
     credential_id: str | None = Field(
         default=None,
         json_schema_extra=_connected_account_field(
@@ -2444,7 +2438,7 @@ class PowerBIQueryBlockYAML(BlockYAML):
         description="Power BI connection ID for this user.",
         json_schema_extra=_connected_account_field(credential_source="native"),
     )
-    credential_source: Literal["nango", "native"] = "nango"
+    credential_source: Literal["nango", "native"] = "native"
     dataset_id: str = Field(min_length=1)
     query: str = Field(min_length=1, description="A single read-only DAX query.")
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)

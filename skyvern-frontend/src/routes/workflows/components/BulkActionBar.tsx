@@ -20,7 +20,10 @@ import {
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
-import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
+import {
+  dropLegacyEnginesFromYaml,
+  toBackendYaml,
+} from "../importWorkflowYaml";
 import { bulkResultToast } from "@/util/bulkResultToast";
 import {
   BULK_CONCURRENCY_LIMIT,
@@ -37,7 +40,6 @@ import {
 } from "@radix-ui/react-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { strToU8, zipSync } from "fflate";
-import { stringify as convertToYAML } from "yaml";
 import {
   blankedHeadersNote,
   convertForDuplicate,
@@ -152,9 +154,9 @@ function BulkActionBar({
         selectedWorkflows.map((workflow) => async () => {
           const duplicate = convertForDuplicate(workflow);
           const yaml = legacyEnginesDisabled
-            ? dropLegacyEnginesFromYaml(convertToYAML(duplicate.request))
+            ? dropLegacyEnginesFromYaml(toBackendYaml(duplicate.request))
             : {
-                yaml: convertToYAML(duplicate.request),
+                yaml: toBackendYaml(duplicate.request),
                 strippedLegacyEngines: false,
               };
           const response = await client.post("/workflows", yaml.yaml, {
@@ -297,7 +299,7 @@ function BulkActionBar({
       const contents =
         type === "json"
           ? JSON.stringify(request, null, 2)
-          : convertToYAML(request);
+          : toBackendYaml(request);
       downloadFile(`${safeTitle}.${type}`, contents);
       toastBlankedHeaders(blankedHeaderNames, "export");
       return;
@@ -314,7 +316,7 @@ function BulkActionBar({
       const contents =
         type === "json"
           ? JSON.stringify(exported.request, null, 2)
-          : convertToYAML(exported.request);
+          : toBackendYaml(exported.request);
       entries[uniqueFileName(usedNames, workflow.title, type)] =
         strToU8(contents);
     }

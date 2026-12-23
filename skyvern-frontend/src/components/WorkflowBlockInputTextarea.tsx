@@ -8,8 +8,8 @@ import { WorkflowBlockParameterSelect } from "@/routes/workflows/editor/nodes/Wo
 import { useRef, useState } from "react";
 import { useParameterAutocomplete } from "@/hooks/useParameterAutocomplete";
 import {
+  useWorkflowFieldsReadOnly,
   useWorkflowScopeId,
-  useWorkflowScopeReadOnly,
 } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { ParameterAutocompleteDropdown } from "./ParameterAutocompleteDropdown";
 import { ParameterGhostText } from "./ParameterGhostText";
@@ -49,7 +49,7 @@ function WorkflowBlockInputTextarea(props: Props) {
   } = props;
   const workflowId = useWorkflowScopeId();
   const field = props.name ?? props.id ?? props["aria-label"];
-  const scopeReadOnly = useWorkflowScopeReadOnly();
+  const scopeReadOnly = useWorkflowFieldsReadOnly();
   const deferKey =
     field && !scopeReadOnly && !props.readOnly
       ? JSON.stringify([workflowId, nodeId, field])

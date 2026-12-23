@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { GmailAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
@@ -497,7 +497,6 @@ function EmailInboxEditorBody({
 }) {
   const { editable } = data;
   const readOnly = useWorkflowScopeReadOnly();
-  const isNango = data.credentialSource === "nango";
   const update = useUpdate<EmailInboxNodeData>({ id: blockId, editable });
   const nodes = useNodes<AppNode>();
   const edges = useEdges();
@@ -576,32 +575,20 @@ function EmailInboxEditorBody({
             fallback="The connected account used to read email."
           />
           {data.emailClient === "gmail" ? (
-            <CredentialSourceSelector
-              provider="gmail"
+            <GmailAccountSelector
               purpose={data.organizeAction ? "organize" : "read"}
               nodeId={blockId}
               credentialId={data.credentialId}
               credentialSource={data.credentialSource ?? "native"}
-              connectionId={data.connectionId ?? ""}
               disabled={!editable || readOnly}
-              onChange={(credentialSource, id) => {
-                if (credentialSource === "native") {
-                  updateCredentialId(id, {
-                    ...(data.credentialSource === "nango" || data.connectionId
-                      ? { credentialSource: "native", connectionId: "" }
-                      : {}),
-                    ...(id !== data.credentialId ? clearMessageId : {}),
-                  });
-                } else {
-                  update({
-                    credentialSource,
-                    connectionId: id,
-                    credentialId: "",
-                    ...leaveNativeGmail,
-                    ...clearedInboxFilters(data),
-                  });
-                }
-              }}
+              onChange={(id) =>
+                updateCredentialId(id, {
+                  ...(data.credentialSource === "nango" || data.connectionId
+                    ? { credentialSource: "native", connectionId: "" }
+                    : {}),
+                  ...(id !== data.credentialId ? clearMessageId : {}),
+                })
+              }
             />
           ) : (
             <MicrosoftOAuthCredentialSelector
@@ -668,13 +655,6 @@ function EmailInboxEditorBody({
               </div>
             ) : null}
           </>
-        ) : null}
-        {isNango ? (
-          <p className="text-xs text-muted-foreground">
-            This Gmail account reads only in runs that belong to its owner. Runs
-            started by an API key or a webhook are unsupported. Folder, sender,
-            and subject must be literal. Reads return at most 100 messages.
-          </p>
         ) : null}
       </div>
 

@@ -775,8 +775,8 @@ def is_proxy_transport_navigation_error(error_message: str) -> bool:
     """Whether the proxy hop itself refused the navigation, before the target was contacted.
 
     Narrower than ``is_egress_attributable_navigation_error``, which also answers for a name that did
-    not resolve and for an untrusted certificate issuer. Callers that redraw a proxy to recover want
-    this one: those two are not cleared by another draw.
+    not resolve and for an untrusted certificate issuer. A different exit can present a different
+    certificate even when the proxy hop itself succeeded.
     """
     return any(pattern in error_message for pattern in PROXY_TRANSPORT_NAV_ERRORS)
 

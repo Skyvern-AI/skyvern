@@ -173,11 +173,11 @@ def _prepend_scheme(url: str, *, field_name: str = "url") -> str:
     if not parsed_url.scheme:
         url = f"https://{url}"
 
-    return collapse_duplicate_www_prefix(url)
+    return url
 
 
 def prepend_scheme_and_validate_url(url: str, *, field_name: str = "url") -> str:
-    url = _prepend_scheme(url, field_name=field_name)
+    url = collapse_duplicate_www_prefix(_prepend_scheme(url, field_name=field_name))
     if not url:
         return url
 
@@ -521,7 +521,7 @@ WebhookUrl = Annotated[str, AfterValidator(_validate_webhook_field_url)]
 
 def validate_fetch_url_with_resolved_ips(url: str) -> tuple[str, tuple[str, ...]]:
     try:
-        url = _prepend_scheme(url=url)
+        url = collapse_duplicate_www_prefix(_prepend_scheme(url=url))
         v = AnyHttpUrl(url=url)
     except InvalidUrl as e:
         _raise_if_best_effort_fetch_host_is_blocked(url)

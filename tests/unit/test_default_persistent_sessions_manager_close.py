@@ -115,6 +115,9 @@ async def test_close_session_skips_in_memory_export_for_mismatched_org(
         organization_id="org_owner",
     )
 
+    assert await manager.get_browser_state("pbs_foreign", "org_requester") is None
+    assert await manager.get_browser_state("pbs_foreign", "org_owner") is browser_state
+
     with (
         patch.object(manager_mod, "app", SimpleNamespace(STORAGE=storage)),
         patch.object(manager_mod, "persist_session_cookies", new=AsyncMock()) as persist_session_cookies,

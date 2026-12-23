@@ -31,26 +31,40 @@ def _context_manager_with(run_ids: list[str]) -> WorkflowContextManager:
 
 
 def test_remove_workflow_run_context_evicts_and_is_idempotent() -> None:
+    # The non-PBS sharing predicate reads has_workflow_run_context as its run-liveness signal: True only while the
+    # run's context is registered in THIS process, flipping to False once cleanup removes it.
     manager = _context_manager_with(["wr_1"])
+    assert manager.has_workflow_run_context("wr_1") is True
+    assert manager.has_workflow_run_context("wr_absent") is False
 
     manager.remove_workflow_run_context("wr_1")
     assert "wr_1" not in manager.workflow_run_contexts
+    assert manager.has_workflow_run_context("wr_1") is False
 
     # Removing an unknown / already-removed run must not raise.
     manager.remove_workflow_run_context("wr_1")
     manager.remove_workflow_run_context("wr_never_seen")
 
 
-def test_has_workflow_run_context_tracks_process_local_liveness() -> None:
-    # The non-PBS sharing predicate reads this as its run-liveness signal: True only while the run's
-    # context is registered in THIS process, flipping to False once cleanup removes it.
-    manager = _context_manager_with(["wr_live"])
+@pytest.mark.asyncio
+async def test_a_started_runs_saved_values_stay_with_its_parent_after_eviction() -> None:
+    """Catches a password that a started run typed staying in the network log that is stored with its parent."""
+    manager = WorkflowContextManager()
+    for run_id, parent_id in (("wr_parent", None), ("wr_started", "wr_parent"), ("wr_inner", "wr_started")):
+        context = await manager.initialize_workflow_run_context(
+            MagicMock(), run_id, "Test", "w_1", "wpid_1", [], [], [], [], parent_workflow_run_id=parent_id
+        )
+        # A run can load a credential, or make a one-time code, at any time while it executes.
+        context.secrets["placeholder_ab12_password"] = f"door-{run_id}"
+    context.runtime_otp_values.add("618204")
 
-    assert manager.has_workflow_run_context("wr_live") is True
-    assert manager.has_workflow_run_context("wr_absent") is False
+    manager.remove_workflow_run_context("wr_inner")
+    manager.remove_workflow_run_context("wr_started")
 
-    manager.remove_workflow_run_context("wr_live")
-    assert manager.has_workflow_run_context("wr_live") is False
+    values = {"door-wr_parent", "door-wr_started", "door-wr_inner", "618204"}
+    assert manager.saved_credential_values_for_run("wr_parent") == values
+    manager.remove_workflow_run_context("wr_parent")
+    assert manager.saved_credential_values_for_run("wr_parent") == values
 
 
 @pytest.mark.asyncio

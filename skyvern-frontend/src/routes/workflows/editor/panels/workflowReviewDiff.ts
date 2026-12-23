@@ -254,12 +254,12 @@ function redactSecrets(key: string, value: unknown): unknown {
 // The app never names the service behind connected accounts, so a stored source reads as its account picker's term and
 // a connection id is hidden.
 const GMAIL_SOURCE_TEXT: Record<string, string> = {
-  nango: "Connected Gmail",
+  nango: "Retired Gmail account",
   native: "Google account",
 };
 const POWER_BI_SOURCE_TEXT: Record<string, string> = {
-  nango: "Power BI connection",
-  native: "Native Power BI connection",
+  nango: "Retired Power BI connection",
+  native: "Power BI connection",
 };
 
 // An integration action's connection id is typed by the user, so it stays visible.

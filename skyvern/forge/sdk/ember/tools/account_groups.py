@@ -55,6 +55,7 @@ from skyvern.forge.sdk.ember.tools.credentials import (
 )
 from skyvern.forge.sdk.ember.tools.mcp_hooks import PENDING_PROPOSAL_FACT, _chat_has_pending_proposal
 from skyvern.forge.sdk.ember.tools.run_execution import (
+    _QUOTA_UNREADABLE_NOTE,
     _RUN_RESULTS_DETAIL_CHAR_BUDGET,
     _RUN_RESULTS_PAGE_CHAR_BUDGET,
     RUN_RESULTS_MAX_ROW_KEYS,
@@ -247,8 +248,6 @@ _SINGLE_RUN_NOTE = "The run is not tied to this turn and keeps going after it en
 _SINGLE_RUN_UNCONFIRMED = (
     "Starting the run raised an error after its run id was created, so the run may or may not exist."
 )
-
-_QUOTA_UNREADABLE_NOTE = "The account's credits could not be read just now, so no credit numbers are shown."
 
 _STATUS_NOTE = (
     "Runs execute one after another. Pending and in-progress rows have no result yet; "

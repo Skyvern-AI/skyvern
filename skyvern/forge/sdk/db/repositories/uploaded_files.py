@@ -133,6 +133,20 @@ class UploadedFilesRepository(BaseRepository):
             result = await session.execute(stmt)
             return [UploadedFile.model_validate(row) for row in result.scalars().all()]
 
+    @db_operation("get_attachable_uploaded_file_ids")
+    async def get_attachable_uploaded_file_ids(self, file_ids: list[str], organization_id: str) -> set[str]:
+        async with self.Session() as session:
+            return set(
+                await session.scalars(
+                    select(UploadedFileModel.file_id).where(
+                        UploadedFileModel.file_id.in_(file_ids),
+                        UploadedFileModel.organization_id == organization_id,
+                        UploadedFileModel.deleted_at.is_(None),
+                        UploadedFileModel.run_id.is_(None),
+                    )
+                )
+            )
+
     @db_operation("get_uploaded_files_for_run")
     async def get_uploaded_files_for_run(self, run_id: str) -> list[UploadedFile]:
         async with self.Session() as session:

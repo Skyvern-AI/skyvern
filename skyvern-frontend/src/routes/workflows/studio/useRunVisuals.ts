@@ -13,6 +13,7 @@ import {
   WorkflowRunStatusApiResponseWithWorkflow,
 } from "@/api/types";
 
+import { statusIsAFailureType } from "@/routes/tasks/types";
 import {
   isAction,
   isObserverThought,
@@ -178,15 +179,19 @@ export function useRunVisuals(workflowRunId: string | undefined): RunVisuals {
         activeItem,
         activeIteration,
       );
-      const blockType =
-        findTimelineBlock(timeline ?? [], screenshotBlockId)?.block_type ??
-        activeItem.block_type ??
-        null;
-      return {
+      const block = findTimelineBlock(timeline ?? [], screenshotBlockId);
+      const selection: HeroSelection = {
         kind: "block",
         workflowRunBlockId: screenshotBlockId,
-        blockType,
+        blockType: block?.block_type ?? activeItem.block_type ?? null,
       };
+      if (block?.status && statusIsAFailureType({ status: block.status })) {
+        selection.failed = true;
+        selection.newestActionScreenshotId =
+          block.actions?.find((action) => action.screenshot_artifact_id)
+            ?.screenshot_artifact_id ?? null;
+      }
+      return selection;
     }
     if (isObserverThought(activeItem)) {
       return { kind: "thought", thoughtId: activeItem.thought_id };

@@ -6,7 +6,10 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { apiPathPrefix } from "@/util/env";
 import { normalizeUtcTimestamp } from "@/util/timeFormat";
 
-import { selectBlockScreenshot } from "../../workflowRun/blockScreenshot";
+import {
+  isBlockScreenshot,
+  selectBlockScreenshot,
+} from "../../workflowRun/blockScreenshot";
 import type { HeroSelection } from "./HeroScreenshot";
 
 const POST_RUN_FALLBACK_FETCHES = 6;
@@ -74,17 +77,20 @@ export function useHeroScreenshot(
   const action = selection?.kind === "action" ? selection : null;
   const block = selection?.kind === "block" ? selection : null;
   const thought = selection?.kind === "thought" ? selection : null;
+  const artifactId = block?.failed
+    ? block.newestActionScreenshotId
+    : action?.artifactId;
 
   const { data: artifactById, isLoading: loadingArtifact } =
     useQuery<ArtifactApiResponse>({
-      queryKey: ["artifact", action?.artifactId],
+      queryKey: ["artifact", artifactId],
       queryFn: async () => {
         const client = await getClient(credentialGetter, "sans-api-v1");
         return client
-          .get(`/artifacts/${action!.artifactId}`)
+          .get(`/artifacts/${artifactId}`)
           .then((response) => response.data);
       },
-      enabled: Boolean(action?.artifactId),
+      enabled: Boolean(artifactId),
       refetchOnWindowFocus: false,
       staleTime: Infinity,
       retry: 1,
@@ -212,6 +218,20 @@ export function useHeroScreenshot(
         atFailureShot(actionShots, fallbackArtifacts) ??
         fallbackScreenshot ??
         llmShots(fallbackArtifacts)[0];
+    }
+  } else if (block?.failed) {
+    // The first LLM screenshot predates the block's actions. Wait for both sources before showing the newest capture.
+    if (!loadingBlock && !loadingArtifact) {
+      const shots = (blockArtifacts ?? []).filter(isBlockScreenshot);
+      if (
+        artifactById &&
+        !artifactById.archived &&
+        !shots.some((shot) => shot.artifact_id === artifactById.artifact_id)
+      ) {
+        shots.push(artifactById);
+      }
+      shots.sort((a, b) => createdAtMs(b) - createdAtMs(a));
+      [screenshot, fallbackScreenshot] = shots;
     }
   } else if (block) {
     screenshot = selectBlockScreenshot(
