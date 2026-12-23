@@ -698,6 +698,9 @@ def test_model_call_cost_preserves_actual_bedrock_profile_and_provider(
     pricing_model: str | None,
     expected_cost: float | None,
 ) -> None:
+    # Simulate both catalog misses to exercise the existing LiteLLM provider fallback.
+    monkeypatch.setattr("llm_prices.Provider.rows", lambda self: iter(()))
+    monkeypatch.setattr(model_telemetry_module.ModelCallTelemetry, "_genai_cost", lambda *args: None)
     price = MagicMock(return_value=(0.12, 0.03))
     monkeypatch.setattr(model_telemetry_module.litellm, "cost_per_token", price)
     telemetry = model_telemetry_module.ModelCallTelemetry(model_call_index=1, input_tokens=100_001, output_tokens=10)
@@ -722,6 +725,9 @@ def test_model_call_cost_preserves_actual_bedrock_profile_and_provider(
 async def test_stream_cost_uses_bedrock_chunk_profile_without_hidden_model_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Simulate both catalog misses to exercise the existing LiteLLM provider fallback.
+    monkeypatch.setattr("llm_prices.Provider.rows", lambda self: iter(()))
+    monkeypatch.setattr(model_telemetry_module.ModelCallTelemetry, "_genai_cost", lambda *args: None)
     price = MagicMock(return_value=(0.12, 0.03))
     monkeypatch.setattr(model_telemetry_module.litellm, "cost_per_token", price)
     chunks = _stream_chunks()

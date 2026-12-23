@@ -94,6 +94,192 @@ def _install_genai_prices_stub(monkeypatch: pytest.MonkeyPatch, calc_price: Any)
     return usages
 
 
+@pytest.mark.parametrize(
+    ("tier", "prompt", "cached", "expected"),
+    [
+        ("flex", 100_000, 0, 0.112),
+        ("priority", 100_000, 0, 0.4032),
+        # The long-prompt threshold includes cached tokens, billed separately.
+        ("flex", 250_000, 100_000, 0.358),
+    ],
+)
+def test_gemini_served_tier_matches_ember_ledger(
+    monkeypatch: pytest.MonkeyPatch, tier: str, prompt: int, cached: int, expected: float
+) -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import _model_call_telemetry_scope
+    from skyvern.forge.sdk.ember.cost_telemetry import ember_cost_scope
+
+    _install_genai_prices_stub(monkeypatch, lambda *a, **kw: SimpleNamespace(total_price=0.224))
+    model = "gemini-3.1-pro-preview"
+    attrs: dict[str, Any] = {}
+    with ember_cost_scope() as ledger, _model_call_telemetry_scope(1, model=model) as telemetry:
+        telemetry.served_provider = "gemini"
+        telemetry.service_tier = tier
+        telemetry.input_tokens = prompt
+        telemetry.cache_read_tokens = cached
+        telemetry.output_tokens = 2_000
+        tracing_setup._attach_cost_attr(attrs, telemetry, model)
+
+    assert attrs["operation.cost"] == pytest.approx(expected)
+    assert ledger.snapshot()["known_cost_usd"] == pytest.approx(expected)
+    assert ledger.snapshot()["pricing_sources"] == ["llm_prices_estimate"]
+
+
+def test_gemini_unknown_tier_price_is_not_replaced_with_standard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry
+
+    _install_genai_prices_stub(monkeypatch, lambda *a, **kw: SimpleNamespace(total_price=0.224))
+    telemetry = ModelCallTelemetry(
+        model_call_index=1, input_tokens=10, output_tokens=1, served_provider="gemini", service_tier="flex"
+    )
+    attrs: dict[str, Any] = {}
+    tracing_setup._attach_cost_attr(attrs, telemetry, "unlisted-model")
+    assert "operation.cost" not in attrs
+
+    telemetry.reported_cost = 0.0
+    tracing_setup._attach_cost_attr(attrs, telemetry, "gemini-3.1-pro-preview")
+    assert attrs["operation.cost"] == 0.0
+
+
+def test_vertex_does_not_use_direct_gemini_prices() -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry, _model_call_cost
+
+    telemetry = ModelCallTelemetry(
+        model_call_index=1, input_tokens=100_000, output_tokens=2_000, served_provider="vertex_ai", service_tier="flex"
+    )
+    assert _model_call_cost(telemetry, "gemini/gemini-3.1-pro-preview") is None
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "tier", "expected"),
+    [
+        ("openai", "gpt-5.4", "default", 0.00265),
+        ("anthropic", "claude-sonnet-4-6", None, 0.00315),
+        ("bedrock", "us.anthropic.claude-haiku-5-5", None, 0.0001155),
+        ("bedrock", "global.anthropic.claude-haiku-5-5", None, 0.000105),
+        ("openrouter", "openai/gpt-4o", None, 0.0026),
+        ("groq", "openai/gpt-oss-120b", None, 0.000156),
+        ("together_ai", "deepseek-ai/DeepSeek-V4-Pro-0813", None, 0.0013596),
+        ("mistral", "mistral-large-4", None, 0.000721),
+        ("deepseek", "deepseek-flash", None, 0.000312),
+        ("cohere", "command-r-plus-08-2024", None, 0.0026),
+        ("perplexity", "perplexity/sonar", None, 0.000275),
+        ("fireworks_ai", "accounts/fireworks/models/ember-1", None, 0.00315),
+        ("xai", "grok-4.7", None, 0.00206),
+    ],
+)
+def test_served_catalog_price_precedes_other_estimators(
+    monkeypatch: pytest.MonkeyPatch, provider: str, model: str, tier: str | None, expected: float
+) -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import _model_call_telemetry_scope
+    from skyvern.forge.sdk.ember.cost_telemetry import ember_cost_scope
+
+    usages = _install_genai_prices_stub(monkeypatch, lambda *a, **kw: SimpleNamespace(total_price=42.0))
+    attrs: dict[str, Any] = {}
+    with ember_cost_scope() as ledger, _model_call_telemetry_scope(1, model=model) as telemetry:
+        telemetry.served_provider = provider
+        telemetry.service_tier = tier
+        telemetry.capture({"input_tokens": 1_000, "output_tokens": 10})
+        tracing_setup._attach_cost_attr(attrs, telemetry, model)
+    assert not usages
+    assert attrs["operation.cost"] == pytest.approx(expected)
+    assert ledger.snapshot()["known_cost_usd"] == pytest.approx(expected)
+    assert ledger.snapshot()["pricing_sources"] == ["llm_prices_estimate"]
+
+
+def test_catalog_price_handles_cached_input_and_preserves_explicit_charge() -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry, _model_call_cost
+
+    model = "anthropic/claude-sonnet-4-6"
+    telemetry = ModelCallTelemetry(model_call_index=1, input_tokens=1_000, cache_read_tokens=200, output_tokens=10)
+    assert _model_call_cost(telemetry, model) == pytest.approx(0.00261)
+    telemetry.reported_cost = 0.0
+    assert _model_call_cost(telemetry, model) == 0.0
+    assert telemetry.cost_source == "provider_reported"
+
+
+@pytest.mark.parametrize(
+    ("provider", "tier", "cached"),
+    [
+        ("unknown-gateway", "default", 0),
+        ("vertex_ai", "default", 0),
+        ("azure", "default", 0),
+        ("openai", None, 0),
+        ("openai", "unlisted", 0),
+        ("openai", "default", 101),
+    ],
+)
+def test_catalog_does_not_guess_host_tier_or_invalid_usage(provider: str, tier: str | None, cached: int) -> None:
+    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry, _model_call_cost
+
+    telemetry = ModelCallTelemetry(
+        model_call_index=1,
+        input_tokens=100,
+        output_tokens=1,
+        served_provider=provider,
+        service_tier=tier,
+        cache_read_tokens=cached,
+    )
+    attrs: dict[str, Any] = {}
+    tracing_setup._attach_cost_attr(attrs, telemetry, "openai/gpt-5.4")
+    assert "operation.cost" not in attrs
+    assert _model_call_cost(telemetry, "openai/gpt-5.4") is None
+
+
+@pytest.mark.parametrize(
+    ("returned_host", "returned_model", "owned", "expected", "source"),
+    [
+        ("cohere", "command-a", True, 0.0026, "genai_prices_estimate"),
+        ("cohere", "command-a", False, 0.75, "litellm_estimate"),
+        ("openai", "command-a", True, 0.75, "litellm_estimate"),
+        ("cohere", "command-a-latest", True, 0.75, "litellm_estimate"),
+    ],
+)
+def test_catalog_miss_only_accepts_matching_genai_price(
+    monkeypatch: pytest.MonkeyPatch, returned_host: str, returned_model: str, owned: bool, expected: float, source: str
+) -> None:
+    from skyvern.forge.sdk.api.llm import agents_model
+    from skyvern.forge.sdk.ember.cost_telemetry import ember_cost_scope
+
+    row = SimpleNamespace(id=returned_model)
+    calls: list[tuple[str, str]] = []
+
+    def calc_price(usage: Any, *, model_ref: str, provider_id: str) -> Any:
+        calls.append((provider_id, model_ref))
+        return SimpleNamespace(
+            provider=SimpleNamespace(id=returned_host, models=[row] if owned else []),
+            model=row,
+            model_price=SimpleNamespace(input_mtok=2.5, output_mtok=10),
+            total_price=0.0026,
+        )
+
+    _install_genai_prices_stub(monkeypatch, calc_price)
+    monkeypatch.setattr(agents_model.litellm, "cost_per_token", lambda **kw: (0.5, 0.25))
+    attrs: dict[str, Any] = {}
+    with (
+        ember_cost_scope() as ledger,
+        agents_model._model_call_telemetry_scope(1, model="cohere/command-a") as telemetry,
+    ):
+        telemetry.served_provider = "cohere"
+        telemetry.capture({"input_tokens": 1_000, "output_tokens": 10})
+        tracing_setup._attach_cost_attr(attrs, telemetry, "cohere/command-a")
+    assert calls == [("cohere", "command-a")] * 2
+    assert attrs["operation.cost"] == pytest.approx(expected)
+    assert ledger.snapshot()["known_cost_usd"] == pytest.approx(expected)
+    assert ledger.snapshot()["pricing_sources"] == [source]
+
+
+def test_legacy_span_uses_catalog_and_preserves_reported_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    usages = _install_genai_prices_stub(monkeypatch, lambda *a, **kw: SimpleNamespace(total_price=42.0))
+    attrs: dict[str, Any] = {}
+    usage = {"input_tokens": 1_000, "output_tokens": 10, "cache_read_input_tokens": 200}
+    tracing_setup._attach_legacy_cost_attr(attrs, usage, "anthropic/claude-sonnet-4-6")
+    assert attrs["operation.cost"] == pytest.approx(0.00261)
+    tracing_setup._attach_legacy_cost_attr(attrs, {**usage, "cost": 0.0}, None)
+    assert attrs["operation.cost"] == 0.0
+    assert not usages
+
+
 def test_attach_cost_attr_uses_litellm_prefix_as_provider_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

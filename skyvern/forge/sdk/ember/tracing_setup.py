@@ -175,39 +175,31 @@ def current_model_call_telemetry() -> ModelCallTelemetry | None:
 
 
 def _attach_legacy_cost_attr(attrs: dict[str, Any], usage: Any, model: str | None) -> None:
-    """Stamp ``operation.cost`` (USD) on a GenerationSpanData span.
-
-    Matches the attribute Logfire's native ``instrument_openai`` / ``instrument_anthropic``
-    integrations emit (via ``genai_prices``). Logfire's AI Agents dashboard keys cost
-    off this attribute. Silent on any failure so telemetry cannot break the copilot path.
-    """
-    if not model or usage is None:
+    """Normalize third-party GenerationSpanData through the same pricing path."""
+    if usage is None:
         return
-    input_tokens = _usage_field(usage, "input_tokens", "prompt_tokens")
-    output_tokens = _usage_field(usage, "output_tokens", "completion_tokens")
-    if not isinstance(input_tokens, (int, float)) or not isinstance(output_tokens, (int, float)):
-        return
-    # OpenAI reports cached prompt tokens nested under input_tokens_details; pull
-    # them out so cost reflects the cache discount instead of full input pricing.
-    cached = _usage_field(
-        _usage_field(usage, "input_tokens_details", "prompt_tokens_details"),
-        "cached_tokens",
-    )
-    if cached is None:
-        cached = _usage_field(usage, "cache_read_input_tokens")
-    cache_read = int(cached) if isinstance(cached, (int, float)) and cached > 0 else None
     try:
-        from genai_prices import Usage, calc_price
+        from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry
 
-        price_usage = Usage(
-            input_tokens=int(input_tokens),
-            output_tokens=int(output_tokens),
-            cache_read_tokens=cache_read,
-        )
-        price = _calculate_price(calc_price, price_usage, model)
-    except Exception:
+        telemetry = ModelCallTelemetry(model_call_index=0)
+        telemetry.capture(usage)
+        provider = _usage_field(usage, "served_provider", "custom_llm_provider", "provider")
+        tier = _usage_field(usage, "service_tier")
+        if isinstance(provider, str):
+            telemetry.served_provider = provider
+        if isinstance(tier, str):
+            telemetry.service_tier = tier
+        if telemetry.cache_read_tokens is None:
+            cached = _usage_field(usage, "cache_read_input_tokens")
+            if type(cached) is int:
+                telemetry.cache_read_tokens = cached
+        if telemetry.cache_write_tokens is None:
+            writes = _usage_field(usage, "cache_creation_input_tokens", "cache_write_tokens")
+            if type(writes) is int:
+                telemetry.cache_write_tokens = writes
+        _attach_cost_attr(attrs, telemetry, model)
+    except (ImportError, ValueError, TypeError, AttributeError, ArithmeticError):
         return
-    attrs["operation.cost"] = float(price.total_price)
 
 
 def _attach_cost_attr(
@@ -215,7 +207,27 @@ def _attach_cost_attr(
     telemetry: ModelCallTelemetry,
     model: str | None,
 ) -> None:
-    if model is None or telemetry.input_tokens is None or telemetry.output_tokens is None:
+    if telemetry.reported_cost is not None:
+        attrs["operation.cost"] = telemetry.reported_cost
+        return
+    if model is None:
+        return
+    from llm_prices import Provider
+
+    prefix, separator, _ = model.partition("/")
+    if (
+        telemetry.served_provider
+        or telemetry.service_tier not in {None, "standard", "default"}
+        or (separator and Provider.parse(prefix) is not None and not telemetry.cache_write_tokens)
+    ):
+        # The runtime and trace must agree for requests with a known host.
+        cost = _model_call_cost(telemetry, model)
+        if cost is not None:
+            attrs["operation.cost"] = cost
+        return
+    # Preserve the original model-only lookup for unqualified span data and
+    # legacy cache writes without the TTL split required by the catalog.
+    if telemetry.input_tokens is None or telemetry.output_tokens is None:
         return
     try:
         from genai_prices import Usage, calc_price

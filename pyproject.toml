@@ -100,6 +100,7 @@ server = [
     "openai>=1.68.2",
     # The server imports Copilot at startup, and Copilot uses names added after 0.14 (run error handlers).
     "openai-agents>=0.19.4,<0.20",
+    "llm-prices>=1.13.2,<2",
     "python-dotenv==1.2.2",
     "sqlalchemy[mypy]>=2.0.29,<3",
     "aiohttp>=3.14.3,<4",
@@ -179,6 +180,7 @@ cloud = [
     "browser-use-sdk>=3.11.0,<4",
     "anchorbrowser>=0.11,<0.12",
     "openai-agents>=0.19.4,<0.20",
+    "llm-prices>=1.13.2,<2",
     "stripe>=15.5.0,<16",
     "temporalio[opentelemetry]>=1.6.0,<2",
     "temporalio>=1.6.0,<2",
