@@ -1,5 +1,10 @@
 import { createElement, type ComponentType } from "react";
-import { EnvelopeClosedIcon } from "@radix-ui/react-icons";
+import {
+  ArchiveIcon,
+  EnvelopeClosedIcon,
+  FileTextIcon,
+  Link2Icon,
+} from "@radix-ui/react-icons";
 import { GoogleSheetsIcon } from "@/components/icons/GoogleSheetsIcon";
 import { GmailIcon } from "@/components/icons/GmailIcon";
 import { OutlookIcon } from "@/components/icons/OutlookIcon";
@@ -41,6 +46,9 @@ const INTEGRATION_LOGOS: Readonly<Record<string, IntegrationLogo>> = {
   bitwarden: BitwardenIcon,
   azure_key_vault: AzureKeyVaultIcon,
   powerbi: PowerBIIcon,
+  webhook: Link2Icon,
+  fax: FileTextIcon,
+  sftp: ArchiveIcon,
 };
 
 const FILE_LOGOS: Record<string, IntegrationLogo> = {};

@@ -22,7 +22,7 @@ An event trigger starts a workflow when an external system sends a signed HTTP r
 
 [Build in Studio](/cloud/studio#triggers) shows where triggers appear and how to open one.
 
-Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
+Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. In Studio, only an Admin can turn on, turn off, change or delete a Gmail trigger or a [trigger signed by the sender](#triggers-signed-by-the-sender). The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
 
 ## Map the event body
 
@@ -168,9 +168,9 @@ Stripe allows 16 webhook endpoints per account, and each trigger created this wa
 
 ### Register the webhook yourself
 
-This works for Standard Webhooks senders, and for Stripe without a connected account. Ember answers with the receiver URL to register with the sender.
+This works for Standard Webhooks senders, and for Stripe without a connected account. Ember answers with the receiver URL to register with the sender. The same URL is the **Endpoint** in the trigger's **Setup** tab, next to the name of the credential below.
 
-The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then turn the trigger on from its chip under **Starts when**. Only an organization admin sees **Turn on** and **Turn off** there; everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
+The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then click the trigger under **Starts when**, in the **Doc** view or on the **Start** node in the **Visual** view, and select **Turn on**. Ember's card for the trigger has the same button. Only an organization admin sees **Turn on** and **Turn off**; under **Starts when** everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
 
 ### How events are handled
 
@@ -221,7 +221,7 @@ Map them like any event, for example `/run_id`, `/status`, `/failure_reason` or 
 | `401` | The signature is invalid, the timestamp is malformed, or it is outside the 300-second window. | Check the secret and system clock, then sign again. |
 | `400` | The event ID is invalid or the body is not a JSON object. | Correct the ID or body before retrying. |
 | `413` | The raw body exceeds 256 KB. | Send a smaller JSON object. |
-| `404` | The trigger is unknown or disabled. A trigger signed by the sender answers `200` with the status `ignored` while it is off. | Check the endpoint URL. Turn the trigger on from its chip under **Starts when**, or with the switch in its details. |
+| `404` | The trigger is unknown or disabled. A trigger signed by the sender answers `200` with the status `ignored` while it is off. | Check the endpoint URL. Turn the trigger on under **Starts when**, or with the switch in its details. |
 | `503` | The receiver is temporarily unable to accept the event. The `detail` is `encryption_unavailable` or `receiver_unavailable` (for example, it cannot check the owner’s role for a restricted credential). No delivery is stored. | Retry with the same event ID and body, and a fresh timestamp and signature. |
 
 If a request times out or you do not receive a response, retry with the **same event ID and exact same body**. This lets Skyvern return the existing delivery instead of creating a second one. Refresh the timestamp and signature on every attempt. Do not retry a `422` unchanged; use Studio replay after correcting the mapping.
@@ -230,7 +230,7 @@ Accepted deliveries are dispatched concurrently, so their runs can start in a di
 
 ## Delivery log and replay
 
-Under **Starts when**, select the trigger's chip, then **Edit** or **View**, then **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
+Under **Starts when**, select the trigger, then **Edit** or **View**, then **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
 
 ## Retention and secret rotation
 
