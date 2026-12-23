@@ -95,6 +95,8 @@ class BrowserManager(Protocol):
 
     def acquiring_session_runnable(self, runnable_id: str | None) -> AbstractAsyncContextManager[None]: ...
 
+    def share_run_browser(self, from_workflow_run_id: str, to_workflow_run_id: str) -> None: ...
+
     def live_session_runnable_ids(self) -> set[str]:
         """Runnables holding a persistent session in this process — leased, or mid-acquisition — i.e.
         still running here. An implementation that tracks none reports none and is never protected."""

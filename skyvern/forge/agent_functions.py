@@ -318,6 +318,14 @@ _SVG_CONVERSION_LOCKS: TTLCache[str, asyncio.Lock] = TTLCache(
 )
 
 
+@dataclass(frozen=True)
+class RunDesktop:
+    """The desktop machine a run works on, and how long a run queued for that machine waits before it fails."""
+
+    machine_id: str
+    queue_wait_minutes: int
+
+
 @dataclass
 class TOTPVerificationResponse:
     """Normalized response shape for the TOTP verification seam.
@@ -2856,6 +2864,27 @@ class AgentFunction:
 
     async def is_run_desktop_targeted(self, *, organization_id: str, workflow_run_id: str) -> bool:
         return False
+
+    async def get_run_desktop(self, *, organization_id: str, workflow_run_id: str) -> RunDesktop | None:
+        """The desktop machine this process runs the workflow run on; None for a run on any other browser."""
+        return None
+
+    def share_run_desktop(
+        self, *, organization_id: str, workflow_run_id: str, child_workflow_run_id: str
+    ) -> AbstractContextManager[None]:
+        """While open, a child run its parent waits on uses the parent's machine and the one browser open there."""
+        return nullcontext()
+
+    async def create_child_run_on_desktop(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow: Workflow,
+        create: Callable[[str], Awaitable[_T]],
+    ) -> _T:
+        """Cloud binds a new run id to the parent's machine, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
 
     async def start_desktop_targeted_workflow_run(
         self,

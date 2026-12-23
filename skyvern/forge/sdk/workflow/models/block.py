@@ -23707,6 +23707,12 @@ class WorkflowTriggerBlock(Block):
         if not organization:
             return await _fail(f"Organization {organization_id} not found")
 
+        run_desktop = await app.AGENT_FUNCTION.get_run_desktop(
+            organization_id=organization_id, workflow_run_id=workflow_run_id
+        )
+        if run_desktop is not None and self.browser_session_id:
+            return await _fail("A run on a machine can't start another workflow in a browser session")
+
         # 4. Resolve browser session
         # Browser session priority:
         # 1. Explicit browser_session_id configured on the block
@@ -23727,6 +23733,9 @@ class WorkflowTriggerBlock(Block):
         child_workflow_run_id: str | None = None
         if self.browser_session_id:
             resolved_browser_session_id = self.browser_session_id
+        elif run_desktop is not None:
+            # A machine has one browser: a child the parent waits on uses it, and any other child opens it on its turn.
+            resolved_browser_session_id = None
         elif self.use_parent_browser_session and browser_session_id:
             resolved_browser_session_id = browser_session_id
         elif self.use_parent_browser_session:
@@ -23839,7 +23848,7 @@ class WorkflowTriggerBlock(Block):
                             resolved_workflow_id=resolved_target_workflow_id,
                             # A child sharing the parent's browser runs in the parent's engine, so it
                             # must not inherit the target workflow's browser_type (which it would never use).
-                            shares_parent_browser=self.use_parent_browser_session,
+                            shares_parent_browser=self.use_parent_browser_session or run_desktop is not None,
                             # The fresh server-owned session provisioned above was seeded to the target
                             # workflow's engine, so persist that engine on the child run for fidelity even
                             # though it carries a browser_session_id. None for caller-supplied/parent-shared.
@@ -23874,15 +23883,24 @@ class WorkflowTriggerBlock(Block):
                     )
 
                     try:
-                        # The opt-out flag is persisted on the child's workflow_run row at
-                        # spawn time (setup_workflow_run above), so execute_workflow reads
-                        # it from the DB. This works identically for sync and async triggers.
-                        final_run = await app.WORKFLOW_SERVICE.execute_workflow(
-                            workflow_run_id=triggered_run_id,
-                            api_key=None,
-                            organization=organization,
-                            browser_session_id=resolved_browser_session_id,
-                        )
+                        with (
+                            app.AGENT_FUNCTION.share_run_desktop(
+                                organization_id=organization_id,
+                                workflow_run_id=workflow_run_id,
+                                child_workflow_run_id=triggered_run_id,
+                            )
+                            if run_desktop is not None
+                            else contextlib.nullcontext()
+                        ):
+                            # The opt-out flag is persisted on the child's workflow_run row at
+                            # spawn time (setup_workflow_run above), so execute_workflow reads
+                            # it from the DB. This works identically for sync and async triggers.
+                            final_run = await app.WORKFLOW_SERVICE.execute_workflow(
+                                workflow_run_id=triggered_run_id,
+                                api_key=None,
+                                organization=organization,
+                                browser_session_id=resolved_browser_session_id,
+                            )
                         success = final_run.status == WorkflowRunStatus.completed
                         output_data = {
                             "workflow_run_id": triggered_run_id,
@@ -23985,7 +24003,8 @@ class WorkflowTriggerBlock(Block):
                         trigger_type=async_inherited_trigger_type,
                     )
                 ):
-                    triggered_workflow_run = await run_workflow(
+                    start_child = partial(
+                        run_workflow,
                         workflow_id=resolved_workflow_permanent_id,
                         organization=organization,
                         workflow_request=workflow_request,
@@ -23996,6 +24015,17 @@ class WorkflowTriggerBlock(Block):
                         trigger_type=async_inherited_trigger_type,
                         enroll_child_in_retries=enroll_child_in_retries,
                     )
+                    if run_desktop is None:
+                        triggered_workflow_run = await start_child()
+                    else:
+                        triggered_workflow_run = await app.AGENT_FUNCTION.create_child_run_on_desktop(
+                            organization_id=organization_id,
+                            desktop_machine_id=run_desktop.machine_id,
+                            workflow=await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
+                                resolved_workflow_permanent_id, organization_id=organization_id
+                            ),
+                            create=lambda child_run_id: start_child(workflow_run_id=child_run_id),
+                        )
             except Exception as e:
                 error_msg = get_user_facing_exception_message(e)
                 return await _fail(f"Failed to dispatch triggered workflow: {error_msg}")
@@ -24013,6 +24043,11 @@ class WorkflowTriggerBlock(Block):
                 "workflow_permanent_id": resolved_workflow_permanent_id,
                 "status": "queued",
             }
+            if run_desktop is not None:
+                output_data["note"] = (
+                    "Queued for the same machine, after this run ends. It fails if the machine isn't free within"
+                    f" {run_desktop.queue_wait_minutes} minutes from now."
+                )
             success = True
 
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output_data)

@@ -719,15 +719,22 @@ def partition_reuse_bound_key_by_timezone(reuse_bound_key: str, timezone_id: str
 
 def block_machine_misfit(block: BlockTypeVar) -> str | None:
     """The kind of step a desktop machine can't run, such as "a Task V2 step", or None when it can run it."""
-    # A child run creates its browser under a run id no machine targets, and a computer-use engine would act on the
+    # A Task V2 run creates its browser under a run id no machine targets, and a computer-use engine would act on the
     # machine's desktop rather than its browser.
     if isinstance(block, TaskV2Block):
         return "a Task V2 step"
-    if isinstance(block, WorkflowTriggerBlock):
-        return "a step that starts another workflow"
+    if isinstance(block, WorkflowTriggerBlock) and block.browser_session_id:
+        return "a step that starts another workflow in a browser session"
     if isinstance(block, BaseTaskBlock) and not isinstance(block, ComputerUseBlock) and block.engine in CUA_ENGINES:
         return "a browser step that uses a computer use engine"
     return None
+
+
+def block_machine_session_misfit(block: BlockTypeVar) -> str | None:
+    """Like block_machine_misfit, for a run in a browser session a machine hosts, whose desktop no child run shares."""
+    if isinstance(block, WorkflowTriggerBlock):
+        return "a step that starts another workflow"
+    return block_machine_misfit(block)
 
 
 def block_fits_machine(block: BlockTypeVar) -> bool:
@@ -9908,7 +9915,12 @@ class WorkflowService:
                     organization_id=organization_id,
                     browser_session_id=browser_session_id,
                     misfit=next(
-                        (m for block in get_all_blocks(blocks) if (m := block_machine_misfit(block)) is not None), None
+                        (
+                            m
+                            for block in get_all_blocks(blocks)
+                            if (m := block_machine_session_misfit(block)) is not None
+                        ),
+                        None,
                     ),
                 )
             desktop_targeted = await app.AGENT_FUNCTION.before_run_target_dispatch(
