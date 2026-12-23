@@ -8,6 +8,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import threading
@@ -158,6 +159,7 @@ REFUSALS = {
     "paused": "The person took control, so nothing was sent. Take a new screenshot before you go on.",
     "after_confirm": "Nothing was sent: an action that follows confirm_action must wait for its answer. Call it "
     "again in your next turn if the person allowed it.",
+    "spoke": "Nothing was sent: the person said something new, which follows these results. Go by that.",
     "confirm_pending": "Nothing was sent: a confirmation is still waiting for the person's answer.",
     "under_panel": "Nothing was sent: that point is under Skyvern's status panel at the top of the screen, which "
     "screenshots leave out. Reach the target another way, such as the keyboard or scrolling it elsewhere.",
@@ -181,6 +183,11 @@ CORRECTION_TEXT = (
     "as a correction or addition to the request and follow it from here."
 )
 LISTEN_SECONDS = 15
+# Said alone, these act at once instead of going to the model.
+STOP_WORDS = frozenset({"stop", "stop it", "stop skyvern", "cancel"})
+WAIT_WORDS = frozenset({"wait", "pause", "hold on", "hang on", "one second"})
+NO_WORDS = frozenset({"no", "nope", "no thanks", "don't", "dont", "skip", "skip it"})
+YES_WORDS = frozenset({"yes", "yeah", "yep", "ok", "okay", "sure", "allow", "allow it", "go ahead", "do it"})
 
 STOPPING_ERRORS = {
     "accessibility_denied": "The helper has no Accessibility permission, so it cannot send input. Grant it in "
@@ -324,6 +331,10 @@ class Timing:
         return "\n".join(lines)
 
 
+def plain_words(said: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", "", said.lower()).split())
+
+
 class Control:
     """Pause, resume and stop for one run, fed by helper events and lines typed in the terminal."""
 
@@ -343,6 +354,9 @@ class Control:
         self.background: set[asyncio.Task[Any]] = set()
         self.stdin_closed = False
         self.corrections: list[str] = []
+        # Whether a confirm is on the panel, and what a press of the panel's mic does (None without a mic to control).
+        self.asking = False
+        self.on_mic: Callable[[], None] | None = None
         self.session: Session | None = None
         self.interactive = True
         # Seconds spent waiting on the person (pauses and confirms), kept out of the overhead figure.
@@ -409,11 +423,12 @@ class Control:
             self.status("Working…", "running")
             self.running.set()
 
-    def resume(self, tell_helper: bool) -> None:
+    def resume(self, tell_helper: bool, quiet: bool = True) -> None:
         if not self.paused or self.stopped:
             return
         self.paused = None
-        self.quiet_until = time.monotonic() + TERMINAL_QUIET_SECONDS
+        if quiet:
+            self.quiet_until = time.monotonic() + TERMINAL_QUIET_SECONDS
         if tell_helper:
             self.spawn("resume")
         self.out("▶  Resumed.")
@@ -442,6 +457,8 @@ class Control:
                 self.stop(f"the helper exited (code {message.get('code')})")
         elif event == "voice":
             self.on_voice(message)
+        elif event == "mic" and self.on_mic is not None:
+            self.on_mic()
 
     def on_voice(self, message: dict[str, Any]) -> None:
         """Push-to-talk while the run is going: what the person says goes to the model on its next turn."""
@@ -456,14 +473,43 @@ class Control:
             if not said:
                 self.out("🎙  Didn't catch that.")
                 return
-            if self.stopped:
-                return
-            self.corrections.append(said)
-            self.out(f"🎙  You said: {said}")
-            self.status(f"Heard: {said}", "paused" if self.paused else "running")
-            # Speaking to the agent after taking over means handing back control with new directions.
-            if self.paused and self.paused not in ("the screen locked", SCREEN_ASLEEP):
-                self.resume(tell_helper=True)
+            self.heard(said)
+
+    def hearing(self, text: str) -> None:
+        """Show what the person is saying, while they say it."""
+        if text and not self.stopped and not self.asking:
+            self.status(f"🎙 {text}", self.panel_state())
+
+    def panel_state(self) -> str:
+        return "paused" if self.paused and self.paused != PERSON_ACTIVE else "running"
+
+    def heard(self, said: str) -> None:
+        """What the person said while the run is going. Input the model planned before it heard this is refused."""
+        if self.stopped:
+            return
+        self.out(f"🎙  You said: {said}")
+        words = plain_words(said)
+        if words in STOP_WORDS:
+            self.stop("you said stop")
+            return
+        if self.asking:
+            # Only a click allows a step: the microphone also hears other people. Anything but a yes turns it down.
+            if words not in YES_WORDS:
+                self.corrections.append(said)
+                self.spawn("dismiss")
+            return
+        if words in WAIT_WORDS:
+            if self.paused == PERSON_ACTIVE:
+                self.paused = None
+            self.pause("you asked it to wait")
+            self.spawn("pause")
+            return
+        self.corrections.append(said)
+        # Speaking to the agent after taking over means handing back control with new directions.
+        if self.paused and self.paused not in ("the screen locked", SCREEN_ASLEEP):
+            # Nothing was typed or clicked to resume, so the person's next input should pause again at once.
+            self.resume(tell_helper=True, quiet=False)
+        self.status(f"Heard: {said}", self.panel_state())
 
     def take_corrections(self) -> str | None:
         if not self.corrections:
@@ -527,6 +573,8 @@ class Control:
 
     async def confirm(self, action: str, always_ask: bool = False) -> bool:
         assert self.helper is not None
+        if self.corrections:
+            return False
         if self.auto_approve and not always_ask:
             self.out(f"   ✅ auto-approved: {action}")
             if self.session is not None:
@@ -541,6 +589,7 @@ class Control:
     async def ask_to_allow(self, action: str) -> bool:
         assert self.helper is not None
         self.status(f"Allow? {action}", "confirm")
+        self.asking = True
         try:
             reply = await self.until_stopped(self.helper.request("confirm", text=action))
             allowed = bool(reply and reply.get("allowed"))
@@ -553,6 +602,10 @@ class Control:
                 allowed = (line or "").strip().lower() in ("y", "yes")
         except HelperGone:
             allowed = False
+        finally:
+            self.asking = False
+        # A click on Allow can land just after the person said something else.
+        allowed = allowed and not self.corrections
         self.out(f"   {'✅ allowed' if allowed else '🚫 not allowed'}: {action}")
         if self.session is not None:
             self.session.confirm(action, allowed)
@@ -659,6 +712,8 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
             raise ToolError(REFUSALS["after_confirm"])
         if self.handed_over:
             raise ToolError(REFUSALS["handed_over"])
+        if self.control.corrections:
+            raise ToolError(REFUSALS["spoke"])
         if self.frame_pauses != self.control.pauses or self.control.paused:
             raise ToolError(REFUSALS["paused"])
 
@@ -1150,6 +1205,8 @@ class Options:
     agent_desktop: str | None = None
     # Called with a warning just before a pick's run is requested: a stop from then on may leave that run going.
     on_starting: Callable[[str], None] | None = None
+    # Gets the run's Control once its helper is up, so the menu bar app can pass on what the person says.
+    on_control: Callable[[Control], None] | None = None
 
 
 async def run_assist(
@@ -1403,6 +1460,10 @@ async def add_frame_after_turn(message: Any, response: Any, desk: AssistDesk, ui
         return
 
 
+def refused_any(response: Any) -> bool:
+    return any(isinstance(result, dict) and result.get("is_error") for result in response.get("content") or [])
+
+
 async def run_anthropic_loop(
     request: str,
     first: Any,
@@ -1419,7 +1480,7 @@ async def run_anthropic_loop(
     ui: UiDesk | None = None,
 ) -> Outcome:
     first_blocks = [{"type": "text", "text": first}] if isinstance(first, str) else list(first)
-    conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": request}, *first_blocks]}]
+    opening: list[Any] = [{"role": "user", "content": [{"type": "text", "text": request}, *first_blocks]}]
     extra: dict[str, Any] = {}
     if options.effort:
         extra["output_config"] = {"effort": options.effort}
@@ -1427,24 +1488,49 @@ async def run_anthropic_loop(
         extra["thinking"] = ADAPTIVE_DROP_BLOCK
         extra["betas"] = [THINKING_BINDING_BETA]
     screenshots = Screenshots()
-    screenshots.add(conversation[0])
+    screenshots.add(opening[0])
     recorder = Recorder(options.record_replies) if options.record_replies else None
-    # Streaming gives the time to first token, and with run_tools_eagerly each action runs as soon as the model
-    # has finished writing it, while it writes the rest of the turn.
-    runner = client.beta.messages.tool_runner(
-        model=model,
-        max_tokens=MAX_TOKENS,
-        max_iterations=options.max_steps,
-        cache_control={"type": "ephemeral"},
-        system=system,
-        tools=[desk, confirm_tool(control, timing), *(extra_tools or [])],
-        messages=conversation,
-        stream=True,
-        run_tools_eagerly=not options.dry_run,
-        **extra,
-    )
+
+    def start(conversation: list[Any], steps: int) -> Any:
+        # Streaming gives the time to first token, and with run_tools_eagerly each action runs as soon as the model
+        # has finished writing it, while it writes the rest of the turn.
+        return client.beta.messages.tool_runner(
+            model=model,
+            max_tokens=MAX_TOKENS,
+            max_iterations=steps,
+            cache_control={"type": "ephemeral"},
+            system=system,
+            tools=[desk, confirm_tool(control, timing), *(extra_tools or [])],
+            messages=conversation,
+            stream=True,
+            run_tools_eagerly=not options.dry_run,
+            **extra,
+        )
+
+    runner = start(opening, options.max_steps)
     message: Any = None
     turns = 0
+
+    async def carry_on() -> bool:
+        """Go on with what the person said while the model wrote its closing answer, which ends the tool runner."""
+        nonlocal runner
+        if control.stopped or options.dry_run or message is None or message.stop_reason != "end_turn":
+            return False
+        if turns >= options.max_steps or not (correction := control.take_corrections()):
+            return False
+        history: list[Any] = []
+
+        def keep(params: Any) -> Any:
+            history.extend(params["messages"])
+            return params
+
+        runner.set_messages_params(keep)
+        await runner.close()
+        if message.content:
+            history.append({"role": "assistant", "content": message.content})
+        history.append({"role": "user", "content": [{"type": "text", "text": correction}]})
+        runner = start(history, options.max_steps - turns)
+        return True
 
     async def drive() -> Outcome | None:
         nonlocal message, turns
@@ -1492,16 +1578,21 @@ async def run_anthropic_loop(
             if control.stopped or not await control.wait_running():
                 break
             if response is not None:
+                correction = control.take_corrections()
                 await add_frame_after_turn(message, response, desk, ui)
+                if correction:
+                    # The runner sends this cached reply as the next user turn, so the words ride along with the
+                    # tool results. append_messages would clear that cache and run every tool call a second time.
+                    words: list[Any] = [{"type": "text", "text": correction}]
+                    if refused_any(response):
+                        words += await desk.frame_after_action()
+                    response["content"] = [*list(response["content"]), *words]
+                    screenshots.add(response)
                 for result in response.get("content") or []:
                     if isinstance(result, dict) and result.get("type") == "tool_result":
                         screenshots.add(result)
                 if options.clear_old_screenshots:
                     screenshots.drop_old()
-                if correction := control.take_corrections():
-                    # The runner sends this cached reply as the next user turn, so the words ride along with the
-                    # tool results. append_messages would clear that cache and run every tool call a second time.
-                    response["content"] = [*list(response["content"]), {"type": "text", "text": correction}]
             timing.end_turn()
             timing.start_turn()
         return None
@@ -1509,9 +1600,12 @@ async def run_anthropic_loop(
     timing.start_turn()
     try:
         # A stop (Esc twice, the panel, a typed stop) ends the run at once, also while the model is still thinking.
-        early = await control.until_stopped(drive())
-        if early is not None:
-            return early
+        while True:
+            early = await control.until_stopped(drive())
+            if early is not None:
+                return early
+            if not await carry_on():
+                break
     except (APIStatusError, APIConnectionError) as error:
         if recorder is not None:
             status = error.status_code if isinstance(error, APIStatusError) else None
@@ -1588,9 +1682,13 @@ async def assist(
     else:
         helper.on_event = control.on_event
     control.helper = helper
+    if options.on_control is not None:
+        options.on_control(control)
     stream = stdin if stdin is not None else sys.stdin
     control.interactive = options.interactive if options.interactive is not None else stream.isatty()
     control.auto_approve = options.auto_approve
+    if not control.interactive:
+        control.quiet_until = 0.0
     if control.interactive:
         threading.Thread(target=read_terminal, args=(asyncio.get_running_loop(), control, stream), daemon=True).start()
     outcome = Outcome("error", "The run did not start.", "")
