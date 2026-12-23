@@ -9823,7 +9823,6 @@ class WorkflowService:
             )
             return workflow_run
 
-        has_conditionals = workflow_script_service.workflow_has_conditionals(workflow)
         enterprise_gated_features = _collect_enterprise_gated_workflow_features(workflow, block_labels=block_labels)
         if enterprise_gated_features:
             try:
@@ -10562,16 +10561,16 @@ class WorkflowService:
 
             async def execute_workflow_blocks() -> None:
                 nonlocal workflow_run, blocks_to_update
-                # Check if there's a related workflow script that should be used instead.
-                workflow_script, _, script_is_pinned = await workflow_script_service.get_workflow_script(
-                    workflow, workflow_run, block_labels
-                )
+                # Only a run that may execute a script reads its stored one; a platform pin is reachable only here.
+                workflow_script: Script | None = None
+                script_is_pinned = False
+                is_script_run = await self.should_run_script(workflow, workflow_run)
+                if is_script_run:
+                    workflow_script, _, script_is_pinned = await workflow_script_service.get_workflow_script(
+                        workflow, workflow_run, block_labels
+                    )
                 current_context = skyvern_context.current()
                 if current_context:
-                    if workflow_script:
-                        current_context.generate_script = False
-                    if workflow_run.code_gen:
-                        current_context.generate_script = True
                     # Assign the transient-UI capture arm at execution start — before any block
                     # capture, and for cached/code runs that never reach agent_step — using the run
                     # being executed, so an inline child workflow whose scoped context lacks full
@@ -10590,6 +10589,7 @@ class WorkflowService:
                     browser_profile_id=browser_profile_id,
                     block_labels=block_labels,
                     block_outputs=block_outputs,
+                    is_script_run=is_script_run,
                     script=workflow_script,
                     script_is_pinned=script_is_pinned,
                     **attempt_fence_kwargs,
@@ -10784,84 +10784,6 @@ class WorkflowService:
                         pre_finally_status = workflow_run.status
                         pre_finally_failure_reason = workflow_run.failure_reason
                         pre_finally_browser_persistence_status = pre_finally_status
-
-                        # Statuses that always skip script generation
-                        skip_statuses = {
-                            WorkflowRunStatus.canceled,
-                            WorkflowRunStatus.failed,
-                            WorkflowRunStatus.timed_out,
-                        }
-                        # When generate_script_on_terminal is enabled, allow terminated runs to generate scripts
-                        if not workflow.generate_script_on_terminal:
-                            skip_statuses.add(WorkflowRunStatus.terminated)
-
-                        if pre_finally_status not in skip_statuses:
-                            await self.generate_script_if_needed(
-                                workflow=workflow,
-                                workflow_run=workflow_run,
-                                block_labels=block_labels,
-                                blocks_to_update=blocks_to_update,
-                                finalize=True,  # Force regeneration to ensure field mappings have complete action data
-                                has_conditionals=has_conditionals,
-                            )
-                        else:
-                            LOG.info(
-                                "Skipping post-run script generation due to run status",
-                                workflow_run_id=workflow_run_id,
-                                workflow_permanent_id=workflow.workflow_permanent_id,
-                                pre_finally_status=pre_finally_status,
-                                blocks_to_update_count=len(blocks_to_update),
-                            )
-
-                        # Trigger AI Script Reviewer for adaptive caching workflows
-                        # Include terminated and failed runs — the reviewer filters to only
-                        # episodes where the AI fallback succeeded (actionable signal).
-                        # Skip canceled (user stopped) and timed_out (infrastructure issue)
-                        # Only trigger if the script was actually executed this run — reviewing based on
-                        # agent-only runs provides no signal about script quality and wastes LLM tokens.
-                        # Only trigger if this run used the latest script version — stale runs produce
-                        # episodes that may already be fixed in newer versions, and reviewing them creates
-                        # redundant/regressive versions.
-                        is_script_execution = await self.should_run_script(workflow, workflow_run)
-                        if (
-                            is_adaptive_caching(workflow, workflow_run)
-                            and is_script_execution
-                            and not await self._ran_a_block_on_v3(workflow_run)
-                            and pre_finally_status
-                            not in (
-                                WorkflowRunStatus.canceled,
-                                WorkflowRunStatus.timed_out,
-                            )
-                        ):
-                            should_trigger_reviewer = True
-                            current_ctx = skyvern_context.current()
-                            if current_ctx and current_ctx.script_id:
-                                latest_script = await app.DATABASE.scripts.get_latest_script_version(
-                                    script_id=current_ctx.script_id,
-                                    organization_id=workflow.organization_id,
-                                )
-                                if latest_script and latest_script.script_revision_id != current_ctx.script_revision_id:
-                                    should_trigger_reviewer = False
-                                    LOG.info(
-                                        "Skipping script reviewer - run used stale script version",
-                                        workflow_run_id=workflow_run.workflow_run_id,
-                                        used_revision=current_ctx.script_revision_id,
-                                        latest_revision=latest_script.script_revision_id,
-                                        latest_version=latest_script.version,
-                                    )
-                            if should_trigger_reviewer:
-                                asyncio.create_task(
-                                    self._trigger_script_reviewer(
-                                        workflow, workflow_run, pre_finally_status=pre_finally_status
-                                    ),
-                                    name=f"script_reviewer_{workflow_run.workflow_run_id}",
-                                )
-                        elif is_adaptive_caching(workflow, workflow_run):
-                            LOG.info(
-                                "Skipping script reviewer - script was not executed this run",
-                                workflow_run_id=workflow_run.workflow_run_id,
-                                run_with=workflow_run.run_with,
-                            )
 
                         await run_any_outcome_step()
                 except TimeoutError:
@@ -11228,6 +11150,7 @@ class WorkflowService:
         workflow: Workflow,
         workflow_run: WorkflowRun,
         organization: Organization,
+        is_script_run: bool,
         browser_session_id: str | None = None,
         browser_profile_id: str | None = None,
         block_labels: list[str] | None = None,
@@ -11250,8 +11173,6 @@ class WorkflowService:
         blocks_to_update: set[str] = set()
         in_process_script_execution_denied = False
         denied_cached_labels: frozenset[str] = frozenset()
-
-        is_script_run = await self.should_run_script(workflow, workflow_run)
 
         if any(block.block_type == BlockType.WEB_SEARCH for block in all_blocks) and not any(
             is_block_type_cacheable(block) for block in top_level_blocks
@@ -11299,8 +11220,6 @@ class WorkflowService:
             script = None
             script_is_pinned = False
             is_script_run = False
-            if current_context:
-                current_context.generate_script = False
 
         # A cached script can be superseded (e.g. a stale pin replaced by a platform static
         # script) — drop it here so the ensure_static_script path below re-creates the pin.
@@ -11572,29 +11491,11 @@ class WorkflowService:
             if ctx:
                 ctx.script_mode = True
 
-        # Detect empty-block scripts and ensure regeneration.
-        # When a WorkflowScript exists but has zero usable ScriptBlock records,
-        # the run correctly falls through to code_generation mode. However,
-        # generate_script was set to False (in execute_workflow) because the
-        # script exists. Override it to True so per-block generation fires
-        # and post-run finalize can regenerate the script.
-        if script and is_script_run and not script_blocks_by_label:
-            LOG.warning(
-                "Script exists but has zero usable blocks — will regenerate",
-                workflow_permanent_id=workflow.workflow_permanent_id,
-                workflow_run_id=workflow_run_id,
-                script_id=script.script_id,
-                script_revision_id=script.script_revision_id,
-            )
-            regen_ctx = skyvern_context.current()
-            if regen_ctx:
-                regen_ctx.generate_script = True
-
         # Single source-of-truth log for how this run will execute.
         # Three modes:
         #   "code"            — cached script loaded, executing code
-        #   "code_generation" — configured for code but no script yet,
-        #                       running as agent and will generate a script
+        #   "code_generation" — configured for code but no script loaded,
+        #                       running as agent
         #   "agent"           — not configured for code, pure agent run
         if script_mode_active:
             execution_mode = "code"
@@ -12234,14 +12135,6 @@ class WorkflowService:
                         block_executed_with_code=False,
                         block_label=block.label,
                     )
-                if attempt.fallback_episode_id and workflow_run_block_result:
-                    await self._enrich_fallback_episode_with_agent_actions(
-                        block=block,
-                        workflow_run_block_result=workflow_run_block_result,
-                        fallback_episode_id=attempt.fallback_episode_id,
-                        form_fields_for_episode=attempt.form_fields_for_episode,
-                        organization_id=organization_id,
-                    )
 
             await self._bank_login_block_credential_profile(
                 block=block,
@@ -12254,29 +12147,6 @@ class WorkflowService:
             # Extract branch metadata for conditional blocks
             if isinstance(block, ConditionalBlock) and workflow_run_block_result:
                 branch_metadata = cast(dict[str, Any] | None, workflow_run_block_result.output_parameter_value)
-
-                # Record conditional episode so the script reviewer can learn the
-                # expression→result mapping and potentially convert it to Python code.
-                # This fires both when the block requires_agent (first run) and when
-                # cached code failed and agent fallback re-ran the conditional
-                # (fallback_episode_id is set when the script path failed).
-                # A block that routed despite a failed branch evaluation is still
-                # `completed`, but that branch has no result for the reviewer to learn.
-                if (
-                    is_script_run
-                    and (block_requires_agent or attempt.fallback_episode_id)
-                    and workflow_run_block_result.status == BlockStatus.completed
-                    and branch_metadata
-                    and not branch_metadata.get("evaluation_error")
-                    and is_adaptive_caching(workflow, workflow_run)
-                ):
-                    await self._record_conditional_agent_episode(
-                        workflow=workflow,
-                        block=block,
-                        branch_metadata=branch_metadata,
-                        workflow_run_id=workflow_run_id,
-                        organization_id=organization_id,
-                    )
 
             if not workflow_run_block_result:
                 if attempt.script_exception is not None:
@@ -12326,9 +12196,6 @@ class WorkflowService:
                 **attempt_fence_kwargs,
                 _on_terminal_write=_on_terminal_write,
             )
-
-            # Generate pending script after block completes successfully
-            await self._generate_pending_script_for_block(workflow, workflow_run, workflow_run_block_result)
 
             return workflow_run, blocks_to_update, workflow_run_block_result, should_stop, branch_metadata
 
@@ -12701,20 +12568,6 @@ class WorkflowService:
                         )
                         # Reset the block result so AI fallback produces a fresh one
                         workflow_run_block_result = None
-
-                        # Record fallback episode for adaptive caching
-                        if is_adaptive_caching(workflow, workflow_run) and block.label:
-                            context = skyvern_context.current()
-                            fallback_episode_id, form_fields_for_episode = await self._record_fallback_episode(
-                                workflow_run=workflow_run,
-                                workflow=workflow,
-                                block=block,
-                                organization_id=organization_id,
-                                workflow_run_id=workflow_run_id,
-                                error_message=f"Script completed but block failed: {latest_block.failure_reason}",
-                                script_revision_id=context.script_revision_id if context else None,
-                                classify_result=context.last_classify_result if context else None,
-                            )
                 else:
                     block_exec_duration_ms = round((time.monotonic() - block_exec_start) * 1000, 1)
                     LOG.warning(
@@ -12738,19 +12591,6 @@ class WorkflowService:
                     exc_info=True,
                 )
                 block_executed_with_code = False
-
-                # Record fallback episode for the script reviewer (adaptive caching)
-                if is_adaptive_caching(workflow, workflow_run) and block.label:
-                    context = skyvern_context.current()
-                    fallback_episode_id, form_fields_for_episode = await self._record_fallback_episode(
-                        workflow_run=workflow_run,
-                        workflow=workflow,
-                        block=block,
-                        organization_id=organization_id,
-                        workflow_run_id=workflow_run_id,
-                        error_message=str(e),
-                        script_revision_id=context.script_revision_id if context else None,
-                    )
         return ScriptBlockAttempt(
             block_result=workflow_run_block_result,
             executed_with_code=block_executed_with_code,
@@ -18576,10 +18416,9 @@ class WorkflowService:
         output_parameters_by_id = {
             output_parameter.output_parameter_id: output_parameter for output_parameter in output_parameters
         }
-        if workflow is not None and any(
-            row.output_parameter_id not in output_parameters_by_id for row in workflow_run_output_parameters
-        ):
-            for parameter in workflow.workflow_definition.parameters:
+        if any(row.output_parameter_id not in output_parameters_by_id for row in workflow_run_output_parameters):
+            workflow = workflow or await app.DATABASE.workflows.get_workflow(workflow_id)
+            for parameter in workflow.workflow_definition.parameters if workflow else []:
                 if isinstance(parameter, OutputParameter):
                     output_parameters_by_id.setdefault(parameter.output_parameter_id, parameter)
 

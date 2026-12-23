@@ -235,7 +235,6 @@ async def test_execute_workflow_runs_finally_once_when_limit_passed_before_block
 
     mark_failed_if_not_final = AsyncMock(return_value=None)
     execute_workflow_blocks = AsyncMock()
-    generate_script_if_needed = AsyncMock()
     finalization_order: list[str] = []
 
     async def publish_runtime_secrets(**kwargs: object) -> bool:
@@ -261,7 +260,6 @@ async def test_execute_workflow_runs_finally_once_when_limit_passed_before_block
     monkeypatch.setattr(svc, "mark_workflow_run_as_timed_out", mark_workflow_run_as_timed_out)
     monkeypatch.setattr(svc, "mark_workflow_run_as_failed_if_not_final", mark_failed_if_not_final)
     monkeypatch.setattr(svc, "_execute_workflow_blocks", execute_workflow_blocks)
-    monkeypatch.setattr(svc, "generate_script_if_needed", generate_script_if_needed)
     monkeypatch.setattr(svc, "_update_workflow_run_status", write_status)
     monkeypatch.setattr(svc, "_execute_finally_block_if_configured", run_cleanup)
     monkeypatch.setattr(svc, "_finalize_workflow_run_status", finalize)
@@ -287,7 +285,6 @@ async def test_execute_workflow_runs_finally_once_when_limit_passed_before_block
         reason,
     )
     execute_workflow_blocks.assert_not_awaited()
-    generate_script_if_needed.assert_not_awaited()
     mark_failed_if_not_final.assert_not_awaited()
     assert finalization_order == ["publish", "cleanup"]
 
@@ -402,6 +399,7 @@ async def test_execute_workflow_runs_finally_once_after_slow_pre_block_script_lo
     monkeypatch.setattr(svc, "_update_workflow_run_status", write_status)
     monkeypatch.setattr(svc, "_finalize_workflow_run_status", finalize)
     monkeypatch.setattr(svc, "clean_up_workflow", clean_up_workflow)
+    monkeypatch.setattr(svc, "should_run_script", AsyncMock(return_value=True))
 
     result = await svc.execute_workflow(
         workflow_run_id="wr_1",
@@ -638,7 +636,6 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
         return later_attempt_exists
 
     svc = WorkflowService()
-    generate_script_if_needed = AsyncMock()
     finalize_workflow_run_status = AsyncMock(side_effect=finalize)
     clean_up_workflow = AsyncMock()
 
@@ -653,7 +650,6 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
     monkeypatch.setattr(svc, "_get_run_browser_profile", AsyncMock(return_value=None))
     monkeypatch.setattr(svc, "mark_workflow_run_as_timed_out", mark_workflow_run_as_timed_out)
     monkeypatch.setattr(svc, "_execute_workflow_blocks", AsyncMock(return_value=(running_run, set())))
-    monkeypatch.setattr(svc, "generate_script_if_needed", generate_script_if_needed)
     monkeypatch.setattr(svc, "should_run_script", AsyncMock(return_value=False))
     monkeypatch.setattr(svc, "_update_workflow_run_status", write_status)
     monkeypatch.setattr(svc, "_later_attempt_exists", later_attempt)
@@ -683,7 +679,6 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
     if timed_out_write == "lands_reopen_outlives_window":
         # The reopen committed, so finalize must see the running row and write timed_out again.
         assert finalized_from == [WorkflowRunStatus.running]
-    generate_script_if_needed.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -929,6 +924,7 @@ async def test_execute_workflow_preserves_escaped_failure_cause_before_terminal(
     monkeypatch.setattr(svc, "_execute_workflow_blocks", interrupted_blocks)
     monkeypatch.setattr(svc, "mark_workflow_run_as_failed_if_not_final", mark_failed_if_not_final)
     monkeypatch.setattr(svc, "clean_up_workflow", clean_up_workflow)
+    monkeypatch.setattr(svc, "should_run_script", AsyncMock(return_value=False))
     monkeypatch.setattr(service_module.LOG, "warning", failure_log)
 
     with pytest.raises(TimeoutError, match="blocks timed out"):
@@ -1099,6 +1095,7 @@ async def test_execute_workflow_skips_interrupted_finalize_for_cancellation(
     monkeypatch.setattr(svc, "_execute_workflow_blocks", AsyncMock(side_effect=asyncio.CancelledError()))
     monkeypatch.setattr(svc, "mark_workflow_run_as_failed_if_not_final", mark_failed_if_not_final)
     monkeypatch.setattr(svc, "clean_up_workflow", clean_up_workflow)
+    monkeypatch.setattr(svc, "should_run_script", AsyncMock(return_value=False))
 
     with pytest.raises(asyncio.CancelledError):
         await svc.execute_workflow(

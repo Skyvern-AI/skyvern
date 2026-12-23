@@ -59,7 +59,6 @@ from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.library.skyvern import Skyvern
 from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
 from skyvern.services import script_service
-from skyvern.services.script_reviewer_v3.skills.interact import _handler_live_get_dom
 from skyvern.utils.strings import escape_page_attribute
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.handler import ActionHandler
@@ -1176,57 +1175,6 @@ async def test_cached_fill_fallback_keeps_a_polled_otp_code(mock_scraped_page, m
     assert script_page._ai.ai_input_text.await_args.kwargs["value"] == "654321"
 
 
-@pytest.mark.asyncio
-async def test_ai_fill_fallback_redacts_the_card_number_its_placeholder_stands_for(
-    card_secret_run: dict[str, str], mock_scraped_page
-) -> None:
-    """The fallback receives a placeholder, but the number may already be on the page: the v3 mid-run reviewer
-    reads that page and the stored episode records it, so both must redact the resolved value."""
-    placeholder = card_secret_run["card_number"]
-    page = MagicMock(url="https://pay.example.com")
-    page.evaluate = AsyncMock(return_value='<input id="card" value="4111111111111111">')
-    page_ai = RealSkyvernPageAi(mock_scraped_page, page)
-    page_ai._refresh_scraped_page = AsyncMock()
-    page_ai._record_element_fallback_episode = AsyncMock()
-    reviewer_dom_reads: list[Any] = []
-
-    async def review_in_flight(failure_context: Any) -> Any:
-        reviewer_dom_reads.append(await _handler_live_get_dom({"selector": "#card"}, failure_context))
-        return SimpleNamespace(decision=SimpleNamespace(is_midrun_class_a=lambda: False))
-
-    module = "skyvern.core.script_generations.real_skyvern_page_ai"
-    with (
-        patch(f"{module}.is_v3_cohort", AsyncMock(return_value=True)),
-        patch(f"{module}.v3_review_in_flight", review_in_flight),
-        patch(f"{module}._get_element_id_by_selector", AsyncMock(return_value="CARD")),
-        patch(
-            f"{module}._resolve_assist_llm_handler",
-            AsyncMock(return_value=AsyncMock(return_value={"answer": placeholder})),
-        ),
-        patch(f"{module}.handle_input_text_action_direct", AsyncMock(return_value=[ActionSuccess()])),
-        skyvern_context.scoped(
-            SkyvernContext(
-                workflow_run_id=CARD_SECRET_RUN_ID,
-                workflow_permanent_id="wpid_card",
-                organization_id="o_card",
-                task_id="tsk_card",
-                step_id="stp_card",
-                code_version=2,
-            )
-        ),
-    ):
-        await page_ai.ai_input_text(
-            selector="#card",
-            value=placeholder,
-            intention="Fill the card number",
-            failed_selector="#card",
-            value_is_sensitive=True,
-        )
-
-    assert "4111111111111111" not in reviewer_dom_reads[0].data["html"]
-    assert page_ai._record_element_fallback_episode.await_args.kwargs["sensitive_value"] == "4111111111111111"
-
-
 # =============================================================================
 # Tests for fill_autocomplete() proactive upgrade when value=None + prompt
 # =============================================================================
@@ -1827,7 +1775,6 @@ async def test_input_text_rejects_raw_totp_markers_in_direct_mode(mock_scraped_p
 async def test_real_page_ai_rejects_raw_totp_placeholder_before_fallback() -> None:
     page_ai = RealSkyvernPageAi.__new__(RealSkyvernPageAi)
     page_ai.scraped_page = SimpleNamespace(_browser_state=None)
-    page_ai._maybe_run_v3_midrun = AsyncMock(return_value=(None, False))
 
     with (
         patch(
@@ -1847,8 +1794,6 @@ async def test_real_page_ai_rejects_raw_totp_placeholder_before_fallback() -> No
             intention="",
             failed_selector="#stale-otp",
         )
-
-    page_ai._maybe_run_v3_midrun.assert_not_awaited()
 
 
 # =============================================================================
@@ -3548,19 +3493,13 @@ class TestAiClickRunsRegisteredClickSetup:
     SkyvernActionFailed and falls back to the raw selector when one exists; any
     other nonempty result suppresses the physical click and returns the resolved
     selector. Only an empty setup result proceeds to the physical click.
-
-    SKY-14052: episode recording then splits on ``setup_performed``. A setup that
-    physically performed the action records a setup-aware episode; a true
-    desired-state no-op records nothing and discards any v3 parent row.
     """
 
     _MODULE = "skyvern.core.script_generations.real_skyvern_page_ai"
 
     def _build_page_ai(self):
         page_ai = RealSkyvernPageAi.__new__(RealSkyvernPageAi)
-        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=(None, False))
         page_ai._refresh_scraped_page = AsyncMock()
-        page_ai._record_element_fallback_episode = AsyncMock()
         page_ai.current_label = None
         scraped = MagicMock()
         scraped.build_element_tree.return_value = "tree"
@@ -3633,10 +3572,6 @@ class TestAiClickRunsRegisteredClickSetup:
 
         spies.fake_setup.assert_awaited_once()
         spies.handle_spy.assert_not_awaited()
-        # A suppressed (no-op) click is not a selector miss: it must not record a
-        # corrective fallback episode, or the reviewer would rewrite a click that
-        # deliberately did nothing.
-        page_ai._record_element_fallback_episode.assert_not_awaited()
         assert result == "xpath=//button[@id='x']"
 
     @pytest.mark.asyncio
@@ -3647,7 +3582,6 @@ class TestAiClickRunsRegisteredClickSetup:
 
         spies.fake_setup.assert_awaited_once()
         spies.handle_spy.assert_not_awaited()
-        page_ai._record_element_fallback_episode.assert_not_awaited()
         assert result == "xpath=//button[@id='x']"
 
     @pytest.mark.asyncio
@@ -3658,8 +3592,6 @@ class TestAiClickRunsRegisteredClickSetup:
 
         spies.fake_setup.assert_awaited_once()
         spies.handle_spy.assert_awaited_once()
-        # A real physical click on the AI-found element still records the fallback episode.
-        page_ai._record_element_fallback_episode.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_no_registered_setup_runs_physical_click_once(self):
@@ -3668,52 +3600,6 @@ class TestAiClickRunsRegisteredClickSetup:
             await page_ai.ai_click(selector="#btn", intention="submit")
 
         spies.handle_spy.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_performed_abort_from_setup_records_a_setup_aware_episode(self):
-        # SKY-14052: a setup branch that physically performed the click (a site-specific click
-        # transport, a checkbox/toggle state set) is a real selector miss, so the reviewer must
-        # get the episode -- flagged so it cannot repair the call into a raw selector click.
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(setup_result=[ActionAbort(setup_performed=True)], handle_result=[ActionSuccess()]) as spies:
-            result = await page_ai.ai_click(selector="#btn", intention="check the agreement box")
-
-        spies.handle_spy.assert_not_awaited()
-        page_ai._record_element_fallback_episode.assert_awaited_once()
-        assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is True
-        assert result == "xpath=//button[@id='x']"
-
-    @pytest.mark.asyncio
-    async def test_performed_success_from_setup_records_a_setup_aware_episode(self):
-        # The hCaptcha login setup performs the click and returns ActionSuccess.
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(
-            setup_result=[ActionSuccess(setup_performed=True)], handle_result=[ActionSuccess()]
-        ) as spies:
-            await page_ai.ai_click(selector="#btn", intention="sign in")
-
-        spies.handle_spy.assert_not_awaited()
-        page_ai._record_element_fallback_episode.assert_awaited_once()
-        assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is True
-
-    @pytest.mark.parametrize("handle_result", [[ActionAbort()], [ActionAbort(desired_state_reached=True)]])
-    @pytest.mark.asyncio
-    async def test_handle_click_action_desired_state_noop_discards_the_v3_parent_episode(self, handle_result):
-        # SKY-14052: handle_click_action's own ClickContext.desired_state guard can suppress the
-        # click with an ActionAbort the same way a registered per-site setup does, but it arrives
-        # via `handle_result`, not `setup_result` (no per-site setup is registered here). It must
-        # get the same no-op treatment: no corrective episode, and any v3 parent row discarded.
-        page_ai, _locator = self._build_page_ai()
-        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=("ep_1", False))
-        delete_spy = AsyncMock()
-        with self._patched(setup_result=None, handle_result=handle_result) as spies:
-            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
-                result = await page_ai.ai_click(selector="#btn", intention="toggle owner")
-
-        spies.handle_spy.assert_awaited_once()
-        page_ai._record_element_fallback_episode.assert_not_awaited()
-        delete_spy.assert_awaited_once_with(episode_id="ep_1", organization_id="org_1")
-        assert result == "xpath=//button[@id='x']"
 
     @pytest.mark.asyncio
     async def test_setup_failure_falls_back_to_selector(self):

@@ -61,7 +61,7 @@ from skyvern.webeye.actions.handler import (
     handle_upload_file_action,
 )
 from skyvern.webeye.actions.parse_actions import parse_actions
-from skyvern.webeye.actions.responses import ActionAbort, ActionResult
+from skyvern.webeye.actions.responses import ActionResult
 from skyvern.webeye.browser_state import raise_if_browser_connection_lost
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 
@@ -272,39 +272,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
         recoverable_marker_id: int | None = None,
         v3_parent_episode_id: str | None = None,
     ) -> str | None:
-        """Click an element using AI to locate it based on intention.
-
-        Args:
-            failed_selector: The original CSS selector that failed before falling
-                back to AI. Used to record an element-level fallback episode so
-                the script reviewer can fix the selector. Only set when called from
-                the ai='fallback' path in skyvern_page.py.
-            block_label: The cached block label (from SkyvernPage.current_label).
-            v3_parent_episode_id: pre-existing episode id from v3 mid-run Class B
-                fall-through. When set, this call updates that episode instead of
-                creating a duplicate.
-        """
-        # v3 mid-run hook: only on the original call (not on internal recursion).
-        # If v3 commits an in-flight fix (Class A), we short-circuit; if it
-        # gives up (Class B), the episode already exists and we propagate
-        # v3_parent_episode_id so the agent-fallback path updates it instead
-        # of creating a duplicate row.
-        if v3_parent_episode_id is None:
-            ep_id, class_a = await self._maybe_run_v3_midrun(
-                action_type="click",
-                failed_selector=failed_selector,
-                intention=intention,
-                value=None,
-                totp_identifier=None,
-                totp_url=None,
-                block_label=block_label,
-            )
-            if class_a:
-                # v3's live_try_click already advanced the page state.
-                return None
-            if ep_id is not None:
-                v3_parent_episode_id = ep_id
-
+        """Click an element using AI to locate it based on intention."""
         # Set when the failure must not be retried as a raw selector click: a setup already
         # performed the interaction (retrying would repeat side effects), or the handler refused
         # the click and asked to stop (skip_remaining_actions), e.g. to wait for explicit intent.
@@ -376,37 +344,8 @@ class RealSkyvernPageAi(SkyvernPageAi):
                     if result and result[-1].success is False:
                         raw_retry_unsafe = result[-1].setup_performed or result[-1].skip_remaining_actions
                         raise SkyvernActionFailed(result[-1].exception_message or "Click action returned success=False")
-                    if result and isinstance(result[-1], ActionAbort):
-                        # handle_click_action's own ClickContext.desired_state guard can suppress
-                        # the click the same way a registered setup does (e.g. control already in
-                        # the desired state). Route it through the same setup_result handling below
-                        # so it isn't recorded as an ordinary selector miss that would bake a raw
-                        # click and re-toggle the control.
-                        setup_result = result[-1]
                 xpath = action.get_xpath()
                 selector = f"xpath={xpath}" if xpath else selector
-
-                # Record element-level fallback episode for the script reviewer (code_v2 only).
-                # This fires when a cached script's selector failed (or was missing) and
-                # ai_click succeeded. The episode gives the reviewer the AI-found action data
-                # so it can write a proper selector. A setup that suppressed the click as a
-                # desired-state no-op has no selector failure to repair, and recording it would
-                # let the reviewer bake a raw click that re-toggles the control.
-                setup_performed = setup_result is not None and setup_result.setup_performed
-                if setup_result is None or setup_performed:
-                    await self._record_element_fallback_episode(
-                        context=context,
-                        action_type="click",
-                        failed_selector=failed_selector,
-                        intention=intention,
-                        action=action,
-                        block_label=block_label,
-                        recoverable_marker_id=recoverable_marker_id,
-                        v3_parent_episode_id=v3_parent_episode_id,
-                        setup_performed=setup_performed,
-                    )
-                else:
-                    await self._discard_v3_parent_episode(v3_parent_episode_id, context)
 
                 return selector
         except SkyvernActionFailed:
@@ -460,35 +399,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
     ) -> str:
         """Input text into an element using AI to determine the value."""
         self._raise_if_browser_connection_lost()
-        sensitive_value = value if value_is_sensitive else None
-        run_context = skyvern_context.current()
-        run_id = run_context.workflow_run_id if run_context else None
-        if sensitive_value and run_id and app.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text(run_id, sensitive_value):
-            # A card placeholder stands for the number or CVV, which the reviewer's model and stored records must not keep.
-            sensitive_value = str(get_actual_value_of_parameter_if_secret(run_id, sensitive_value))
-
-        # v3 mid-run hook — see ai_click for the contract.
-        # Never expose an unresolved TOTP value to a reviewer that can write its prompt value directly to the page.
-        if v3_parent_episode_id is None and not is_unresolved_totp_value(value):
-            ep_id, class_a = await self._maybe_run_v3_midrun(
-                action_type="fill",
-                failed_selector=failed_selector,
-                intention=intention,
-                # The reviewer redacts with this value and never types a sensitive one, so it gets the resolved card.
-                value=sensitive_value or value,
-                totp_identifier=totp_identifier,
-                totp_url=totp_url,
-                block_label=block_label,
-                value_is_sensitive=value_is_sensitive,
-            )
-            if class_a:
-                # v3 mid-run committed the fill on the live page. The
-                # caller relies on page state, not this return value; "" means
-                # no selector was resolved.
-                return ""
-            if ep_id is not None:
-                v3_parent_episode_id = ep_id
-
         context = skyvern_context.ensure_context()
         value = value or ""
         transformed_value = value
@@ -611,17 +521,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
             result = await handle_input_text_action_direct(action, self.page, self.scraped_page, task, step)
             if result and result[-1].success is False:
                 raise Exception(result[-1].exception_message)
-            await self._record_element_fallback_episode(
-                context=context,
-                action_type="fill",
-                failed_selector=failed_selector,
-                intention=intention,
-                action=action,
-                block_label=block_label,
-                recoverable_marker_id=recoverable_marker_id,
-                v3_parent_episode_id=v3_parent_episode_id,
-                sensitive_value=sensitive_value,
-            )
         else:
             if is_unresolved_totp_value(transformed_value):
                 raise NoTOTPSecretFound()
@@ -876,7 +775,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
                             url=current_url,
                         )
                         result = key
-                        await self._record_branch_hit(result)
                         self._store_classify_result(
                             result,
                             current_url=current_url,
@@ -906,7 +804,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         pattern=text_pattern,
                     )
                     result = key
-                    await self._record_branch_hit(result)
                     self._store_classify_result(
                         result,
                         current_url=current_url,
@@ -961,7 +858,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
             LOG.exception("page.classify: LLM classification failed")
             result = "UNKNOWN"
 
-        await self._record_branch_hit(result)
         self._store_classify_result(
             result,
             current_url=current_url,
@@ -1318,10 +1214,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
     ) -> None:
         """Drive an AI agent from the current page state toward ``navigation_goal``.
 
-        Records one fallback episode per invocation regardless of exit path; pops
-        any preceding classify metadata at entry so subsequent fallbacks cannot
-        inherit it.
-
         ``validate_first=True`` re-enables the legacy pre-act validate on
         iteration 0 for defensive callers that may invoke this when the page
         already satisfies the goal; the default (False) skips that validate
@@ -1332,10 +1224,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
         if not context or not context.organization_id:
             raise Exception("element_fallback requires an active context with organization_id")
 
-        # Consume-at-entry — exception-safe pop.
-        classify_meta: dict[str, Any] | None = context.last_classify_meta
-        context.last_classify_meta = None
-
         LOG.info(
             "page.element_fallback: starting from current page",
             navigation_goal=navigation_goal,
@@ -1344,88 +1232,44 @@ class RealSkyvernPageAi(SkyvernPageAi):
             workflow_run_id=context.workflow_run_id,
         )
 
-        page_url_at_entry = self.page.url
-        page_text_at_entry: str | None = None
-        try:
-            page_text_at_entry = (await self.page.inner_text("body"))[:1500]
-        except Exception:
-            pass
-
-        steps_taken: list[dict] = []
         completed = False
-        exception_summary: str | None = None
-        captured_exception: BaseException | None = None
-
-        try:
-            for step_num in range(max_steps):
-                # Skip iteration-0 validate; opt in via validate_first for defensive callers.
-                if step_num > 0 or validate_first:
-                    is_complete = await self.ai_validate(
-                        prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
-                    )
-                    if is_complete:
-                        LOG.info(
-                            "page.element_fallback: goal achieved",
-                            step_num=step_num,
-                            navigation_goal=navigation_goal,
-                        )
-                        completed = True
-                        break
-
-                LOG.info(
-                    "page.element_fallback: executing step",
-                    step_num=step_num,
-                    current_url=self.page.url,
+        for step_num in range(max_steps):
+            # Skip iteration-0 validate; opt in via validate_first for defensive callers.
+            if step_num > 0 or validate_first:
+                is_complete = await self.ai_validate(
+                    prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
                 )
+                if is_complete:
+                    LOG.info(
+                        "page.element_fallback: goal achieved",
+                        step_num=step_num,
+                        navigation_goal=navigation_goal,
+                    )
+                    completed = True
+                    break
 
-                context.current_step_actions = []
-                url_before = self.page.url
-                try:
-                    await self.ai_act(
-                        prompt=f"Take the next action to achieve this goal: {navigation_goal}",
-                    )
-                    actions_this_step = list(context.current_step_actions or [])
-                finally:
-                    context.current_step_actions = None
-                steps_taken.append(
-                    {
-                        "step": step_num,
-                        "url_before": url_before,
-                        "url_after": self.page.url,
-                        "actions": actions_this_step[:10],
-                    }
-                )
-            else:
-                # All max_steps acts ran without an early break — final validate
-                # so max_steps=1 can succeed when the lone act completed the goal.
-                if max_steps > 0:
-                    is_complete = await self.ai_validate(
-                        prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
-                    )
-                    if is_complete:
-                        LOG.info(
-                            "page.element_fallback: goal achieved",
-                            step_num=max_steps,
-                            navigation_goal=navigation_goal,
-                        )
-                        completed = True
-        except Exception as exc:
-            exception_summary = f"{type(exc).__name__}: {exc!s}"[:500]
-            captured_exception = exc
-        finally:
-            await self._persist_classify_unknown_episode(
-                context=context,
-                classify_meta=classify_meta,
-                page_url_at_entry=page_url_at_entry,
-                page_text_at_entry=page_text_at_entry,
-                steps_taken=steps_taken,
-                navigation_goal=navigation_goal,
-                completed=completed,
-                exception_summary=exception_summary,
+            LOG.info(
+                "page.element_fallback: executing step",
+                step_num=step_num,
+                current_url=self.page.url,
             )
-
-        if captured_exception is not None:
-            raise captured_exception
+            await self.ai_act(
+                prompt=f"Take the next action to achieve this goal: {navigation_goal}",
+            )
+        else:
+            # All max_steps acts ran without an early break — final validate
+            # so max_steps=1 can succeed when the lone act completed the goal.
+            if max_steps > 0:
+                is_complete = await self.ai_validate(
+                    prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
+                )
+                if is_complete:
+                    LOG.info(
+                        "page.element_fallback: goal achieved",
+                        step_num=max_steps,
+                        navigation_goal=navigation_goal,
+                    )
+                    completed = True
 
         if not completed:
             LOG.warning(

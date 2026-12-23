@@ -133,6 +133,7 @@ from skyvern.forge.sdk.db.utils import (
     convert_to_workflow_run,
     convert_to_workflow_run_output_parameter,
     convert_to_workflow_run_parameter,
+    load_workflow_definition,
     prefer_capped_columns,
     serialize_proxy_location,
 )
@@ -155,7 +156,6 @@ from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, Workf
 from skyvern.forge.sdk.workflow.models.workflow import (
     MIXED_RUN_DEFINITION_DIGEST,
     Workflow,
-    WorkflowDefinition,
     WorkflowRun,
     WorkflowRunOutputParameter,
     WorkflowRunParameter,
@@ -3304,7 +3304,11 @@ class WorkflowRunsRepository(BaseRepository):
                     workflow_definition = None
                     if workflow is not None:
                         try:
-                            workflow_definition = WorkflowDefinition.model_validate(workflow.workflow_definition)
+                            workflow_definition = load_workflow_definition(
+                                workflow.workflow_definition,
+                                workflow_id=workflow.workflow_id,
+                                created_at=workflow.created_at,
+                            )
                         except ValidationError:
                             pass
                     await clear_credential_selections_for_retry(

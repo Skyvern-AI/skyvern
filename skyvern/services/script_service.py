@@ -129,7 +129,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     OutputParameter,
     ParameterType,
 )
-from skyvern.forge.sdk.workflow.models.workflow import Workflow, is_adaptive_caching
+from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.page_derived_templates import loop_source_is_page_derived
 from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
 from skyvern.schemas.runs import RunEngine
@@ -144,7 +144,6 @@ from skyvern.schemas.scripts import (
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, FileDownloadTarget, FileStorageType, FileType
 from skyvern.utils.contained_effects import contained_effect
-from skyvern.utils.css_selector import build_action_summaries_with_timing
 from skyvern.utils.script_file_paths import SCRIPT_FILE_PATH_ERROR, normalize_script_file_path
 from skyvern.utils.templating import reject_jinja_transformations_on_variable
 from skyvern.utils.url_validators import validate_fetch_url
@@ -1698,79 +1697,6 @@ async def _fallback_to_ai_run(
                 )
             return BlockStatus.failed
 
-        # Record a fallback episode for adaptive caching (code_v2).
-        # This must happen BEFORE the AI step runs so we capture the page state
-        # at the moment of failure, not after the AI agent has modified the page.
-        # NOTE: This mirrors _record_fallback_episode() in workflow/service.py.
-        # The two implementations should be kept in sync if the episode schema changes.
-        fallback_episode_id: str | None = None
-        form_fields_snapshot: list | None = None
-        if workflow_permanent_id and is_adaptive_caching(workflow, workflow_run):
-            try:
-                # Capture page state at the moment of script failure
-                page_url = None
-                page_text_snapshot = None
-                working_page = None
-                try:
-                    # A diagnostic read: acquiring here would open a browser or take over one another run holds.
-                    browser_state = app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id=workflow_run_id)
-                    working_page = await browser_state.get_working_page() if browser_state else None
-                    if working_page:
-                        page_url = working_page.url
-                        page_text_snapshot = (await working_page.inner_text("body", timeout=5000))[:5000]
-                except Exception:
-                    LOG.debug("Failed to capture page state for fallback episode", exc_info=True)
-
-                # Extract structured form field metadata from the DOM
-                try:
-                    if working_page:
-                        form_fields_snapshot = await working_page.evaluate("""() => {
-                            const fields = [];
-                            for (const el of document.querySelectorAll('input, select, textarea')) {
-                                if (el.type === 'hidden') continue;
-                                const labelEl = el.closest('label')
-                                    || (el.id && document.querySelector('label[for="' + el.id + '"]'));
-                                const label = labelEl ? labelEl.textContent.trim().substring(0, 100) : '';
-                                const ariaLabel = el.getAttribute('aria-label') || '';
-                                const placeholder = el.getAttribute('placeholder') || '';
-                                if (!label && !ariaLabel && !placeholder && !el.name) continue;
-                                fields.push({
-                                    tag: el.tagName.toLowerCase(),
-                                    type: el.getAttribute('type') || el.tagName.toLowerCase(),
-                                    label: label,
-                                    name: el.getAttribute('name') || '',
-                                    required: el.required || el.getAttribute('aria-required') === 'true',
-                                    placeholder: placeholder,
-                                });
-                            }
-                            return fields.slice(0, 50);
-                        }""")
-                except Exception:
-                    LOG.debug("Failed to extract form field metadata for fallback episode", exc_info=True)
-
-                # _fallback_to_ai_run is only called for TaskBlock-style blocks (navigation,
-                # extraction, action, login, download), never for ConditionalBlock, so
-                # fallback_type is always "full_block" here.
-                episode = await app.DATABASE.scripts.create_fallback_episode(
-                    organization_id=organization_id,
-                    workflow_permanent_id=workflow_permanent_id,
-                    workflow_run_id=workflow_run_id,
-                    block_label=cache_key,
-                    fallback_type="full_block",
-                    script_revision_id=context.script_revision_id,
-                    classify_result=context.last_classify_result,
-                    error_message=str(error)[:2000] if error else None,
-                    page_url=page_url,
-                    page_text_snapshot=page_text_snapshot,
-                )
-                fallback_episode_id = episode.episode_id
-            except Exception:
-                LOG.warning(
-                    "Failed to record fallback episode in _fallback_to_ai_run",
-                    block_label=cache_key,
-                    exc_info=True,
-                )
-
         # 2. create a new step for ai run
         ai_step = await app.DATABASE.tasks.create_step(
             task_id=task_id,
@@ -1936,62 +1862,6 @@ async def _fallback_to_ai_run(
             LOG.warning("Failed to regenerate script block after AI fallback", error=str(e), exc_info=True)
             # Don't fail the entire fallback process if script regeneration fails
 
-        # Update fallback episode with AI execution results
-        if fallback_episode_id:
-            try:
-                # AI runs on the existing task and may retry across steps
-                # (agent.execute_step recurses on next_step). Exclude the
-                # script's pre-fallback step only — retry-chain actions are
-                # counted. None = unknown (fetch error).
-                agent_action_count: int | None = None
-                action_summaries: list[dict] | None = None
-                try:
-                    all_actions = await app.DATABASE.tasks.get_task_actions(
-                        task_id=task_id,
-                        organization_id=organization_id,
-                    )
-                    ai_actions = [a for a in all_actions if a.step_id != script_step_id]
-                    # Decision rows are verdicts, not agent interactions -- exclude them so a
-                    # click-free run still reads as zero agent actions here.
-                    countable_actions = [
-                        a for a in ai_actions if a.action_type not in (ActionType.COMPLETE, ActionType.TERMINATE)
-                    ]
-                    agent_action_count = len(countable_actions)
-                    action_summaries = build_action_summaries_with_timing(ai_actions)
-                except Exception:
-                    LOG.debug("Could not fetch actions for fallback episode", exc_info=True)
-
-                # Mirrors workflow/service.py's success predicate so the two
-                # episode writers label the same outcome identically.
-                fallback_succeeded = task.status == TaskStatus.completed
-                if fallback_succeeded and agent_action_count == 0:
-                    fallback_succeeded = False
-
-                agent_actions_summary: dict[str, Any] = {
-                    "block_status": str(task.status),
-                }
-                if form_fields_snapshot:
-                    agent_actions_summary["form_fields"] = form_fields_snapshot
-                if action_summaries is not None:
-                    agent_actions_summary["actions"] = action_summaries
-                if not fallback_succeeded:
-                    if task.failure_reason:
-                        agent_actions_summary["failure_reason"] = str(task.failure_reason)[:2000]
-                    elif task.status == TaskStatus.completed and agent_action_count == 0:
-                        agent_actions_summary["failure_reason"] = VERIFIER_SWAP_FAILURE_REASON
-
-                await app.DATABASE.scripts.update_fallback_episode(
-                    episode_id=fallback_episode_id,
-                    organization_id=organization_id,
-                    agent_actions=agent_actions_summary,
-                    fallback_succeeded=fallback_succeeded,
-                )
-            except Exception:
-                LOG.warning(
-                    "Failed to update fallback episode with agent actions",
-                    episode_id=fallback_episode_id,
-                    exc_info=True,
-                )
         return fallback_status
     except Exception as e:
         LOG.warning("Failed to fallback to AI run", cache_key=cache_key, exc_info=True)
