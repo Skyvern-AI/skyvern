@@ -730,6 +730,7 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
                 ("workflow_run_id", run_id),
                 ("status", status),
                 ("browser_family", run.get("browser_family")),
+                ("fixed_ip", run.get("fixed_ip")),
             )
             if isinstance(v, str) and v
         }

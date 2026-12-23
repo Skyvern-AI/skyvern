@@ -5988,6 +5988,8 @@ class _CredentialWorkflow(BaseModel):
     workflow_permanent_id: str = "wfp-1"
     workflow_definition: _CredentialWorkflowDefinition
     output_labels: set[str]
+    extra_http_headers: dict[str, str] | None = None
+    proxy_location: ProxyLocation | None = None
 
     def get_output_parameter(self, label: str) -> SimpleNamespace | None:
         return SimpleNamespace(label=label) if label in self.output_labels else None
@@ -6069,6 +6071,13 @@ class TestRunBlocksCredentialApproval:
             organizations=SimpleNamespace(get_organization=get_organization),
         )
 
+    @staticmethod
+    def _workflow_service() -> SimpleNamespace:
+        return SimpleNamespace(
+            get_workflow_parameters=AsyncMock(return_value=[]),
+            preview_run_proxy_pin=AsyncMock(return_value=None),
+        )
+
     @pytest.mark.asyncio
     async def test_run_blocks_threads_a_resumed_frontier_into_the_browser_that_holds_its_state(
         self, monkeypatch
@@ -6101,11 +6110,7 @@ class TestRunBlocksCredentialApproval:
         from skyvern.services import workflow_service as workflow_service_module
 
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
-        monkeypatch.setattr(
-            run_execution_module.app,
-            "WORKFLOW_SERVICE",
-            SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
-        )
+        monkeypatch.setattr(run_execution_module.app, "WORKFLOW_SERVICE", self._workflow_service())
         monkeypatch.setattr(workflow_service_module, "prepare_workflow", prepare_workflow)
         monkeypatch.setattr(run_execution_module, "acquire_build_test_browser_session", never_mint)
 
@@ -6148,11 +6153,7 @@ class TestRunBlocksCredentialApproval:
             raise AssertionError("a fresh session was minted instead of using the resumed browser")
 
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
-        monkeypatch.setattr(
-            run_execution_module.app,
-            "WORKFLOW_SERVICE",
-            SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
-        )
+        monkeypatch.setattr(run_execution_module.app, "WORKFLOW_SERVICE", self._workflow_service())
         monkeypatch.setattr(workflow_service_module, "prepare_workflow", prepare_workflow)
         monkeypatch.setattr(run_execution_module, "acquire_build_test_browser_session", never_mint)
 
@@ -6195,11 +6196,7 @@ class TestRunBlocksCredentialApproval:
             refused_at_submission=True,
         )
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
-        monkeypatch.setattr(
-            run_execution_module.app,
-            "WORKFLOW_SERVICE",
-            SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
-        )
+        monkeypatch.setattr(run_execution_module.app, "WORKFLOW_SERVICE", self._workflow_service())
         monkeypatch.setattr(workflow_service_module, "prepare_workflow", AsyncMock(side_effect=refused))
 
         ctx = _ctx(browser_session_id=None)
@@ -7011,9 +7008,7 @@ async def test_a_foreign_holder_stops_the_dispatch_before_any_workflow_run_is_pr
     monkeypatch.setattr(runtime_module, "_attach_current_browser_generation", AsyncMock())
     monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
     monkeypatch.setattr(
-        run_execution_module.app,
-        "WORKFLOW_SERVICE",
-        SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
+        run_execution_module.app, "WORKFLOW_SERVICE", TestRunBlocksCredentialApproval._workflow_service()
     )
     monkeypatch.setattr(workflow_service_module, "prepare_workflow", never_prepare)
 

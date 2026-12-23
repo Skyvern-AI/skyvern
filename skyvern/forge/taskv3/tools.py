@@ -2955,7 +2955,7 @@ _WITH_POINTER_ROOTS_JS = (
   } catch (e) {}
   // The visibility gates a pointer root must pass, shared by the scan and by a dropped control's label election.
   const rootable = (el, r) => r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible'
-    && !offCanvas(el, r) && painted(el, r) && !offRight(el, r);
+    && !offCanvas(el, r) && painted(el, r) && !offRight(el, r) && !(state.offscreen && state.offscreen(el));
   const nameOf = (el) => {
     let name = '';
     if (hasTextDescendant.has(el)) {
@@ -5824,6 +5824,191 @@ _SCROLL_SETTLE_JS = """async () => {
   }
 }"""
 
+# What makes a box the containing block of a fixed descendant, from its computed style.
+_FIXED_BLOCK_JS = r"""(cs) => [cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
+  || /paint|layout|strict|content/.test(cs.contain || '') || cs.contentVisibility === 'auto'
+  || /transform|translate|rotate|scale|perspective|filter/.test(cs.willChange || '')"""
+
+_CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/auto do not count, since a click's own
+  // auto-scroll reaches them. The rect is read only after the overflow test, because this runs per ancestor.
+  const clipsAway = (cs, ancestor, box, countClip) => {
+    // A caller whose box may be a positioned descendant passes countClip=false, so `clip` cannot drop it.
+    const axisClips = (v) => v === 'hidden' || (countClip && v === 'clip');
+    const clipX = axisClips(cs.overflowX);
+    const clipY = axisClips(cs.overflowY);
+    if (!clipX && !clipY) return false;
+    const ar = ancestor.getBoundingClientRect();
+    const bw = (v) => parseFloat(v) || 0;
+    // The clip edge is the padding box, not the border box getBoundingClientRect returns. `overflow-clip-margin`
+    // moves that edge only on an axis that is `clip`, since it has no effect under `hidden`.
+    const clipAxisX = !!countClip && cs.overflowX === 'clip';
+    const clipAxisY = !!countClip && cs.overflowY === 'clip';
+    const ocm = clipAxisX || clipAxisY ? cs.overflowClipMargin || '' : '';
+    const toBorderBox = ocm.indexOf('border-box') !== -1;
+    const toContentBox = ocm.indexOf('content-box') !== -1;
+    const mm = ocm.match(/(\d+(?:\.\d+)?)px/);
+    const m = mm ? parseFloat(mm[1]) : 0;
+    const inset = (axisIsClip, border, padding) => {
+      if (!axisIsClip) return bw(border);
+      if (toBorderBox) return 0;
+      return bw(border) + (toContentBox ? bw(padding) : 0);
+    };
+    const mx = clipAxisX ? m : 0;
+    const my = clipAxisY ? m : 0;
+    const edgeL = ar.left + inset(clipAxisX, cs.borderLeftWidth, cs.paddingLeft) - mx;
+    const edgeR = ar.right - inset(clipAxisX, cs.borderRightWidth, cs.paddingRight) + mx;
+    const edgeT = ar.top + inset(clipAxisY, cs.borderTopWidth, cs.paddingTop) - my;
+    const edgeB = ar.bottom - inset(clipAxisY, cs.borderBottomWidth, cs.paddingBottom) + my;
+    return (
+      (clipX && (box.right <= edgeL || box.left >= edgeR)) ||
+      (clipY && (box.bottom <= edgeT || box.top >= edgeB))
+    );
+  };
+"""
+
+# Every page reader's "not on screen" test: aria-hidden="true" or inert on the element or an ancestor, AND wholly
+# outside an ancestor's clip edge, since either alone also fits a scrolled list or a modal's backdrop. Never throws.
+_OFFSCREEN_MARKED_JS = (
+    r"""(() => {
+"""
+    + _CLIPS_AWAY_JS
+    + r"""
+  const getter = (proto, name) => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    return d && d.get ? d.get : function () { return this[name]; };
+  };
+  const slotOf = getter(Element.prototype, 'assignedSlot');
+  const parentOf = getter(Node.prototype, 'parentNode');
+  const typeOf = getter(Node.prototype, 'nodeType');
+  const hostOf = getter(ShadowRoot.prototype, 'host');
+  const attrOf = Element.prototype.getAttribute;
+  const hasAttr = Element.prototype.hasAttribute;
+  const rectsOf = Element.prototype.getClientRects;
+  const boxOf = Element.prototype.getBoundingClientRect;
+  const matches = Element.prototype.matches;
+  const up = (n) => {
+    const t = typeOf.call(n);
+    // An open modal or popover paints above the page, so nothing outside it clips it or speaks for it.
+    if (t === 1 && matches.call(n, ':modal,:popover-open')) return null;
+    return t === 1 ? slotOf.call(n) || parentOf.call(n) : t === 11 ? hostOf.call(n) : null;
+  };
+  const marks = new WeakMap();
+  const marked = (el) => {
+    const path = [];
+    let hit = false;
+    for (let n = el; n; n = up(n)) {
+      const known = marks.get(n);
+      if (known === true || known === false) { hit = known; break; }
+      path.push(n);
+      if (typeOf.call(n) === 1 && (hasAttr.call(n, 'inert')
+          || String(attrOf.call(n, 'aria-hidden') || '').toLowerCase() === 'true')) { hit = true; break; }
+    }
+    for (const n of path) marks.set(n, hit);
+    return hit;
+  };
+  const scrollWidthOf = getter(Element.prototype, 'scrollWidth');
+  const clientWidthOf = getter(Element.prototype, 'clientWidth');
+  const scrollHeightOf = getter(Element.prototype, 'scrollHeight');
+  const clientHeightOf = getter(Element.prototype, 'clientHeight');
+  const shadowOf = getter(Element.prototype, 'shadowRoot');
+  const fixedBlockOf = """
+    + _FIXED_BLOCK_JS
+    + r""";
+  const clipping = (v) => v === 'hidden' || v === 'clip';
+  const scrolling = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';
+  const styles = new WeakMap();
+  const styleOf = (n) => {
+    let s = styles.get(n);
+    if (s && s.cs) return s;
+    const cs = getComputedStyle(n);
+    const ox = cs.overflowX, oy = cs.overflowY;
+    s = { cs, position: cs.position, contents: cs.display === 'contents', clips: clipping(ox) || clipping(oy),
+      scrollX: scrolling(ox), scrollY: scrolling(oy), fixedBlock: null };
+    styles.set(n, s);
+    return s;
+  };
+  const fixedBlock = (s) => {
+    if (s.fixedBlock === null) s.fixedBlock = !!fixedBlockOf(s.cs);
+    return s.fixedBlock;
+  };
+  const verdicts = new WeakMap();
+  const offscreenMarked = (el) => {
+    try {
+      if (typeOf.call(el) !== 1 || !marked(el)) return false;
+      const known = verdicts.get(el);
+      if (known === true || known === false) return known;
+      let out = false;
+      // No client rects (display:contents, detached) is a zero box at the origin, which is not a position.
+      if (rectsOf.call(el).length) {
+        const r = boxOf.call(el);
+        const box = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        // Only ancestors on the containing-block chain clip a box: a fixed box escapes all up to one that contains
+        // fixed boxes, an absolute one all up to a positioned one.
+        let flow = styleOf(el).position;
+        for (let a = up(el), steps = 0; a && a !== document.body && a !== document.documentElement && steps < 40; a = up(a), steps++) {
+          if (typeOf.call(a) !== 1) continue;
+          const s = styleOf(a);
+          if (s.contents) continue;
+          if (flow === 'fixed' && !fixedBlock(s)) continue;
+          if (flow === 'absolute' && s.position === 'static' && !fixedBlock(s)) continue;
+          if (s.clips && clipsAway(s.cs, a, box, true)) { out = true; break; }
+          // A scroll container can bring the box anywhere in its own box on an axis it scrolls, so an outer clip
+          // on that axis is tested against the container instead.
+          if (s.scrollX || s.scrollY) {
+            if (s.rect === undefined) {
+              const sx = s.scrollX && scrollWidthOf.call(a) > clientWidthOf.call(a);
+              const sy = s.scrollY && scrollHeightOf.call(a) > clientHeightOf.call(a);
+              s.rect = sx || sy ? boxOf.call(a) : null;
+              s.sx = sx;
+              s.sy = sy;
+            }
+            if (s.rect && s.sx) { box.left = s.rect.left; box.right = s.rect.right; }
+            if (s.rect && s.sy) { box.top = s.rect.top; box.bottom = s.rect.bottom; }
+          }
+          flow = s.position;
+        }
+      }
+      verdicts.set(el, out);
+      return out;
+    } catch (e) {
+      return false;
+    }
+  };
+  offscreenMarked.marked = (el) => { try { return marked(el); } catch (e) { return false; } };
+  // Whether `n` can be the clip ancestor that flags a descendant, so a walk can skip subtrees below no such node.
+  const canClip = (n) => typeOf.call(n) === 1 && n !== document.body && n !== document.documentElement
+    && (!!shadowOf.call(n) || styleOf(n).clips);
+  offscreenMarked.canClip = (n) => { try { return canClip(n); } catch (e) { return true; } };
+  offscreenMarked.clipAbove = (el) => {
+    try {
+      for (let a = up(el), i = 0; a && i < 40; a = up(a), i++) if (canClip(a)) return true;
+      return false;
+    } catch (e) { return true; }
+  };
+  offscreenMarked.selector = '[aria-hidden="true" i],[inert]';
+  // Open shadow hosts whose shadow tree holds a mark, found once per instance.
+  let hosts = null;
+  offscreenMarked.markedHosts = () => {
+    if (hosts) return hosts;
+    hosts = [];
+    try {
+      const all = (root, sel) => (typeOf.call(root) === 9 ? Document : DocumentFragment).prototype.querySelectorAll.call(root, sel);
+      const scan = (root, depth) => {
+        for (const el of all(root, '*')) {
+          const sr = shadowOf.call(el);
+          if (!sr) continue;
+          if (all(sr, offscreenMarked.selector).length) hosts.push(el);
+          if (depth < 16) scan(sr, depth + 1);
+        }
+      };
+      scan(document, 0);
+    } catch (e) { /* a host this cannot list keeps its slotted text */ }
+    return hosts;
+  };
+  return offscreenMarked;
+})()"""
+)
+
 # Enumerate the same interactive controls observe() does, across open shadow roots, keeping only the
 # ones with pixels on screen (a visible box intersecting the viewport). Tag each with a transient
 # data-tv3-look index and return its CSS-px rect so the marks can be drawn on the screenshot. The
@@ -5841,6 +6026,9 @@ _LOOK_ENUM_JS = (
     + r""";
   const _shownText = """
     + _SHOWN_TEXT_JS
+    + r""";
+  const _offscreenMarked = """
+    + _OFFSCREEN_MARKED_JS
     + r""";
   // Interpolated from the Python pattern so the two spellings of "opaque" cannot drift apart.
   const _OPAQUE = /"""
@@ -5874,7 +6062,7 @@ _LOOK_ENUM_JS = (
           ? el.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true})
           : true;
       } catch (e) {}
-      if (!shown) continue;
+      if (!shown || _offscreenMarked(el)) continue;
       if (n >= """
     + str(_LOOK_MAX_MARKS)
     + r""") { truncated = true; break; }
@@ -7044,66 +7232,12 @@ _INTERACTIVE_HIT_SEL = (
 _PAINT_VISIBLE_JS = (
     _SCROLL_GEOMETRY_JS
     + r"""
-  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
+"""
+    + _CLIPS_AWAY_JS
+    + r"""  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
   // pointer-events:none is still seen even though clicks pass through it, so the paint scan
   // (layerShowsPaint) passes forPaint=true to keep such a child in view. Every other caller omits it
   // and keeps the interaction-strict default.
-  // The ONE definition of "this ancestor clips that box away", called by both readers of it: the
-  // visibility walk below, which asks it of a control's whole box, and the covered diagnosis, which
-  // asks it of the single point its verdict was made at. 'hidden' and 'clip' count; scroll/auto do
-  // not, because those stay reachable via the ordinary auto-scroll a click does on its own and
-  // treating them as clipped would wrongly drop a control that only needs that. 'clip' is the
-  // clearer of the two: it establishes no scroll container at all, so nothing can ever bring its
-  // outside content back, where 'hidden' is at least programmatically scrollable. The axes are
-  // independent:
-  // setting overflow-x:hidden alone computes overflow-y to 'auto' (the CSS interop rule for a
-  // hidden/visible pair), so a control merely scrolled out vertically must not be treated as
-  // X-clipped just because the container clips X. The ancestor's rect is read only AFTER the
-  // overflow test, because the visibility walk calls this per ancestor on its hot path and an
-  // unconditional getBoundingClientRect there is a layout read per step for nothing.
-  const clipsAway = (cs, ancestor, box, countClip) => {
-    // `countClip` is the caller's, not the rule's. The covered DIAGNOSIS counts `clip`, because it
-    // is asking whether a control can be recovered and `clip` establishes no scroll container at
-    // all. The visibility walk does NOT: it feeds control enumeration, the paint scan and the
-    // layer readings, and a rect test that mistakes a positioned descendant for a clipped one costs
-    // a real layer its dismiss button there. That flaw is older than `clip` and answers only NO, so
-    // the conservative reading is to leave that walk exactly as it was and pay for `clip` only
-    // where a wrong answer is caught by the hit-stack check the diagnosis makes anyway.
-    const axisClips = (v) => v === 'hidden' || (countClip && v === 'clip');
-    const clipX = axisClips(cs.overflowX);
-    const clipY = axisClips(cs.overflowY);
-    if (!clipX && !clipY) return false;
-    const ar = ancestor.getBoundingClientRect();
-    const bw = (v) => parseFloat(v) || 0;
-    // The clip edge is the PADDING box, not the border box getBoundingClientRect returns: on a
-    // bordered container a point in the border band is inside the rect and outside the edge the
-    // browser clips at. `overflow-clip-margin` re-bases that edge and grows it, but it has no
-    // effect under `hidden` -- so both ride PER AXIS with that axis being `clip`, or an
-    // `overflow-x:clip; overflow-y:hidden` element with a content-box margin would move the Y edge
-    // off the padding box where `hidden` actually clips.
-    const clipAxisX = !!countClip && cs.overflowX === 'clip';
-    const clipAxisY = !!countClip && cs.overflowY === 'clip';
-    const ocm = clipAxisX || clipAxisY ? cs.overflowClipMargin || '' : '';
-    const toBorderBox = ocm.indexOf('border-box') !== -1;
-    const toContentBox = ocm.indexOf('content-box') !== -1;
-    const mm = ocm.match(/(\d+(?:\.\d+)?)px/);
-    const m = mm ? parseFloat(mm[1]) : 0;
-    const inset = (axisIsClip, border, padding) => {
-      if (!axisIsClip) return bw(border);
-      if (toBorderBox) return 0;
-      return bw(border) + (toContentBox ? bw(padding) : 0);
-    };
-    const mx = clipAxisX ? m : 0;
-    const my = clipAxisY ? m : 0;
-    const edgeL = ar.left + inset(clipAxisX, cs.borderLeftWidth, cs.paddingLeft) - mx;
-    const edgeR = ar.right - inset(clipAxisX, cs.borderRightWidth, cs.paddingRight) + mx;
-    const edgeT = ar.top + inset(clipAxisY, cs.borderTopWidth, cs.paddingTop) - my;
-    const edgeB = ar.bottom - inset(clipAxisY, cs.borderBottomWidth, cs.paddingBottom) + my;
-    return (
-      (clipX && (box.right <= edgeL || box.left >= edgeR)) ||
-      (clipY && (box.bottom <= edgeT || box.top >= edgeB))
-    );
-  };
   const visible = (n, forPaint) => {
     const r = n.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
@@ -10983,7 +11117,11 @@ _SLOTTED_TEXT_JS = r"""(el, host, peerSelOf, width) => {
 
 # The test of what counts as a field (`_screen`, the phantom text-control drop). Needs _PROTO_GETTERS_JS, _normText,
 # _unseen, _composedParent, _visibleProxy and _offCanvas in scope.
-_FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
+_FIELD_SCREEN_JS = (
+    "  const _offscreenMarked = "
+    + _OFFSCREEN_MARKED_JS
+    + r""";
+  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
   // off-window columns on the page, so an off-canvas center inside one must not drop the control.
   const _hScrolledAncestor = (node) => {
     // Through the prototype getter: <input name="parentElement"> makes form.parentElement that input, a cycle
@@ -11107,6 +11245,7 @@ _FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): 
         s.why = 'zeroRect';
       }
     }
+    if (s.why === null && _offscreenMarked(el)) s.why = 'offScreenMarked';
     return s;
   };
   const _PHANTOM_TEXT_TYPES = /^(?:text|search|email|tel|url|number|password|date|datetime-local|month|week|time)$/;
@@ -11117,12 +11256,13 @@ _FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): 
     || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase())))
     && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed;
 """
+)
 
 # One element's rendered text: innerText where no form control is below, else child by child, and a closed dropdown
 # gives only its chosen option's text. `mark(control)` returns the marker written at a control's place, or null;
 # `omit` is a control left out whole.
 _TEXT_READER_JS = (
-    r"""(top, mark, omit) => {
+    r"""((offscreenMarked) => (top, mark, omit) => {
 """
     + _PROTO_GETTERS_JS
     + r"""
@@ -11140,15 +11280,44 @@ _TEXT_READER_JS = (
   const markOf = new Map();
   const onPath = new Set();
   const scoped = isControl(top);
+  const topOff = offscreenMarked(top);
+  if (topOff && scoped) return '';
+  const offscreen = new Set();
+  const visited = new Set();
+  const marks = offscreenMarked.marked(top) ? [top] : Array.from(qsa.call(top, offscreenMarked.selector));
+  // A slotted child is laid out inside its host's shadow tree, where a mark above its slot cannot be found from here.
+  if (marks[0] !== top) {
+    for (const host of offscreenMarked.markedHosts()) {
+      if (host !== top && !Node.prototype.contains.call(top, host)) continue;
+      for (let c = firstElementOf.call(host); c; c = nextElementOf.call(c)) marks.push(c);
+    }
+  }
+  // Past this many tests the rest is read as if unmarked, so a huge marked page stays inside the text read's deadline.
+  let tests = 20000;
+  descent: for (const m of marks) {
+    const stack = [m, offscreenMarked.clipAbove(m)];
+    while (stack.length) {
+      const under = stack.pop();
+      const el = stack.pop();
+      if (visited.has(el)) continue;
+      visited.add(el);
+      if (under && el !== top) {
+        if (--tests < 0) break descent;
+        if (offscreenMarked(el)) offscreen.add(el);
+      }
+      const next = under || offscreenMarked.canClip(el);
+      for (let c = firstElementOf.call(el); c; c = nextElementOf.call(c)) stack.push(c, next);
+    }
+  }
   const controls = Array.from(qsa.call(top, 'input,textarea,select'));
   if (scoped) controls.push(top);
-  for (const c of controls) {
-    const m = mark ? mark(c) : null;
+  for (const c of [...controls, ...offscreen]) {
+    const m = mark && !offscreen.has(c) ? mark(c) : null;
     if (m) markOf.set(c, m);
-    else if (c !== omit && !closedSelect(c)) continue;
+    else if (!offscreen.has(c) && c !== omit && !closedSelect(c)) continue;
     for (let p = _parentOf.call(c); p && !onPath.has(p); p = _parentOf.call(p)) onPath.add(p);
   }
-  if (!scoped && !onPath.has(top)) return top.innerText;
+  if (!scoped && !topOff && !onPath.has(top)) return top.innerText;
 
   const displayKind = (d) => ({
     block: d === 'table-caption' || !(d.startsWith('inline') || d.startsWith('table-') || d === 'contents' || d === 'none' || d.startsWith('ruby')),
@@ -11281,6 +11450,8 @@ _TEXT_READER_JS = (
     if (type === 3) { textNode(node); return; }
     if (type !== 1) return;
     const el = node;
+    // Only its own text goes: a fixed or absolute child can sit outside the clip that hides it.
+    if (offscreen.has(el)) { for (let c = firstElementOf.call(el); c; c = nextElementOf.call(c)) collect(c); return; }
     if (isControl(el)) { before = ' '; control(el); return; }
     const st = css(el);
     const d = st.display;
@@ -11341,6 +11512,7 @@ _TEXT_READER_JS = (
     lastSpace = false;
   };
   if (scoped) control(top);
+  else if (topOff) for (let c = firstElementOf.call(top); c; c = nextElementOf.call(c)) collect(c);
   else for (const c of kidsOf.call(top)) collect(c);
   for (const token of tokens) {
     const kind = token.kind;
@@ -11374,7 +11546,9 @@ _TEXT_READER_JS = (
     }
   }
   return out;
-}"""
+})("""
+    + _OFFSCREEN_MARKED_JS
+    + ")"
 )
 
 
@@ -12247,12 +12421,14 @@ async (__tv3TextArgs) => {
     + r""";
 """
     + _FIELD_SCREEN_JS
-    + r"""  const _screenListable = (el) => {
-    try { return _screen(el, false).why === null; } catch (e) { return false; }
+    + r"""  // A control dropped only as off screen still holds its pointer ancestors and labels, so its drop promotes none.
+  const _screenListable = (el) => {
+    try { const why = _screen(el, false).why; return why === null || why === 'offScreenMarked'; } catch (e) { return false; }
   };
   const _pointerState = """
     + _pointer_state_js("_RETAIN_WIDTH")
     + r""";
+  _pointerState.offscreen = _offscreenMarked;
   let pointerListed = 0;
   // Anchors listed beside the root that misses them (`extra`): a budget of their own, so none takes a root's place.
   let extraListed = 0;
@@ -12986,6 +13162,7 @@ async (__tv3TextArgs) => {
   let offViewportUnreachableUnnamed = 0;
   let offViewportUnnamedHostExempt = 0;
   let phantomDropped = 0;
+  let offScreenMarkedDropped = 0;
   let truncated = 0;
   let iconsTruncated = 0;
   let truncatedInComponents = 0;
@@ -13123,6 +13300,9 @@ async (__tv3TextArgs) => {
     }
     return false;
   };
+  const _fixedBlock = """
+    + _FIXED_BLOCK_JS
+    + r""";
   // Whether some scroll could bring box `b` of `node` into the viewport. Errs towards true: any
   // scroll container with overflow above the node counts, whichever way it scrolls. A fixed box does
   // not move with the ancestors above it unless one of them re-anchors it (any transform, filter,
@@ -13133,10 +13313,7 @@ async (__tv3TextArgs) => {
     for (let p = node; p; p = _layoutParentOf(p)) {
       const cs = window.getComputedStyle(p);
       if (pinned) {
-        const anchors = [cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
-          || /paint|layout|strict|content/.test(cs.contain || '') || cs.contentVisibility === 'auto'
-          || /transform|translate|rotate|scale|perspective|filter/.test(cs.willChange || '');
-        if (!anchors) continue;
+        if (!_fixedBlock(cs)) continue;
         pinned = false;
       }
       if (p !== node) {
@@ -13198,8 +13375,10 @@ async (__tv3TextArgs) => {
     if (screened.why === 'visibility') { hiddenDropped++; hiddenDroppedVisibility++; continue; }
     if (screened.why === 'pointer') { pointerDropped++; continue; }
     if (screened.why === 'zeroRect') { hiddenDropped++; hiddenDroppedZeroRect++; continue; }
+    // Counted only after the phantom and off-viewport drops below, whose more specific reason wins.
+    const offScreen = screened.why === 'offScreenMarked';
     const hidden = screened.hidden;
-    if (hidden) {
+    if (hidden && !offScreen) {
       if (hiddenKept >= 40) { dropped++; continue; }
       hiddenKept++;
     }
@@ -13265,6 +13444,7 @@ async (__tv3TextArgs) => {
         continue;
       }
     }
+    if (offScreen) { offScreenMarkedDropped++; continue; }
     // Main never listed these anchors, so one past its budget is not a cut the cap note reports.
     if (extraRoot && extraListed >= _POINTER_ROOT_CAP) continue;
     if (!extraRoot && pointerRoot && pointerListed + (_pointerState.held.has(el) ? pointerReserved : 0) >= _POINTER_ROOT_CAP) { pointerCapped++; continue; }
@@ -14193,7 +14373,7 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
@@ -15804,6 +15984,7 @@ _OBSERVE_SUMMED_KEYS = (
     "offViewportUnreachableUnnamed",
     "offViewportUnnamedHostExempt",
     "phantomDropped",
+    "offScreenMarkedDropped",
     "markersMinted",
     "markersReused",
     "modalOpen",
@@ -17540,6 +17721,9 @@ def build_browser_tools(
         )
         for e, body, near in zip(elements, bodies, near_suffixes, strict=True):
             lines.append(f"ref={e['ref']} {body}{near}")
+        off_screen_marked = int(data.get("offScreenMarkedDropped") or 0)
+        if off_screen_marked:
+            lines.append(f"{off_screen_marked} more controls are in the page but not shown on screen")
         icons_cut = int(data.get("iconsTruncated") or 0)
         if icons_cut:
             lines.append(
@@ -17571,6 +17755,7 @@ def build_browser_tools(
             "off_viewport_unreachable_unnamed": int(data.get("offViewportUnreachableUnnamed") or 0),
             "off_viewport_unnamed_host_exempt": int(data.get("offViewportUnnamedHostExempt") or 0),
             "phantom_dropped": phantom_dropped,
+            "off_screen_marked_dropped": off_screen_marked,
             "iframes_in_component_roots": iframe_info.get("inComponents") or 0,
             "undiscovered_roots": data.get("undiscoveredRoots") or 0,
             "listed_by_handle_only": sum(1 for e in elements if not e.get("selector")),
