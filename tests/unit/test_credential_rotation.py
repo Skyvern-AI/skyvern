@@ -2029,7 +2029,7 @@ async def test_retry_without_selections_never_loads_definition(
     event.listen(sqlite_engine.sync_engine, "before_cursor_execute", reject_definition_read)
     try:
         with patch.object(
-            workflow_runs_repository_module.WorkflowDefinition,
+            WorkflowDefinition,
             "model_validate",
             side_effect=AssertionError("Preparation parsed a definition without credential selections"),
         ):

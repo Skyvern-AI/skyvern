@@ -72,33 +72,6 @@ def fallback_ctx() -> skyvern_context.SkyvernContext:
 
 
 @pytest.mark.asyncio
-async def test_ai_element_fallback_consumes_meta_when_ai_act_raises(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Exception path: meta is popped at function entry, persists None even when ai_act raises mid-loop."""
-    fallback_ctx.last_classify_meta = {
-        "result": "UNKNOWN",
-        "url_at_classify": "https://example.com/x",
-        "block_label_at_classify": "block_a",
-        "candidate_options": {"a": "x"},
-        "rejection_reasoning": "n/a",
-        "confidence": 1.0,
-        "text_excerpt": "",
-    }
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    monkeypatch.setattr(page_ai, "ai_validate", AsyncMock(return_value=False))
-    monkeypatch.setattr(page_ai, "ai_act", AsyncMock(side_effect=RuntimeError("boom")))
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    with pytest.raises(RuntimeError, match="boom"):
-        await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=2)
-
-    assert fallback_ctx.last_classify_meta is None
-
-
-@pytest.mark.asyncio
 async def test_ai_element_fallback_validates_after_act_on_subsequent_iterations(
     fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:

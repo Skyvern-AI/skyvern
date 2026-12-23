@@ -4228,7 +4228,10 @@ async def test_a_post_run_elapsed_timeout_this_run_wrote_owns_the_diagnostic(
     async def parked(**_: Any) -> None:
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(svc, "generate_script_if_needed", parked)
+    if deadline == "expires":
+        # An exhausted budget runs the finally block in its 300s after-limit window instead.
+        workflow.workflow_definition.finally_block_label = "cleanup"
+        monkeypatch.setattr(svc, "_execute_finally_block_if_configured", parked)
     _patch_browser_cleanup(monkeypatch, svc, [])
     _patch_finalize(monkeypatch, svc, [], newer)
     cleanup = AsyncMock()

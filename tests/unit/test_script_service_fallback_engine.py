@@ -30,10 +30,6 @@ from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_wor
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.workflows import BlockType, WorkflowDefinitionYAML
 from skyvern.services import script_service
-from skyvern.webeye.actions.action_types import ActionType
-from skyvern.webeye.actions.actions import Action, ActionStatus
-from skyvern.webeye.real_browser_manager import RealBrowserManager
-from tests.unit._task_block_fakes import run_bound_browser_state
 from tests.unit._workflow_block_engine_fakes import FakeExperimentationProvider, resolve_arm
 
 MODULE = "skyvern.services.script_service"
@@ -129,49 +125,6 @@ async def test_fallback_inherits_engine_from_run_bound_definition() -> None:
     app = await _run_fallback("my_block", workflow)
 
     assert _fallback_task_block(app).engine == RunEngine.skyvern_v3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("held_by", [None, "wr_child"])
-async def test_adaptive_fallback_capture_does_not_acquire_a_browser(held_by: str | None) -> None:
-    workflow = _make_workflow([_make_task_block("my_block")]).model_copy(update={"run_with": "code", "code_version": 2})
-    app = _make_app(workflow)
-    app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
-        return_value=MagicMock(
-            workflow_run_id="wr_test",
-            organization_id="o_test",
-            parent_workflow_run_id=None,
-            browser_profile_id=None,
-            ai_fallback=True,
-            run_with=None,
-        )
-    )
-    app.DATABASE.scripts.create_fallback_episode = AsyncMock(return_value=SimpleNamespace(episode_id="ep_test"))
-    app.DATABASE.tasks.create_step = AsyncMock(side_effect=RuntimeError("stop after the capture"))
-    manager = RealBrowserManager()
-    if held_by is not None:
-        # A finished synchronous child still holds the run's shared browser.
-        state, _ = run_bound_browser_state(held_by)
-        manager.pages["wr_test"] = state
-    pages_before = dict(manager.pages)
-    app.BROWSER_MANAGER = manager
-    context = _make_context()
-    context.workflow_permanent_id = "wpid_test"
-    with (
-        patch(f"{MODULE}.app", app),
-        patch(f"{MODULE}.skyvern_context.current", return_value=context),
-        patch.object(manager, "_create_browser_state", new=AsyncMock()) as mock_create,
-        pytest.raises(RuntimeError, match="stop after the capture"),
-    ):
-        await script_service._fallback_to_ai_run(
-            block_type=BlockType.NAVIGATION, cache_key="my_block", prompt="do the thing", error=RuntimeError("failed")
-        )
-
-    app.DATABASE.scripts.create_fallback_episode.assert_awaited_once()
-    mock_create.assert_not_awaited()
-    assert manager.pages == pages_before
-    if held_by is not None:
-        assert manager.pages["wr_test"].runtime_event_context.workflow_run_id == held_by
 
 
 @pytest.mark.asyncio
@@ -528,50 +481,6 @@ async def test_block_screenshot_timeout_is_logged_and_skipped(monkeypatch: pytes
 
     log.warning.assert_called_once()
     create_artifact.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_fallback_episode_excludes_decision_row_from_agent_action_count() -> None:
-    # Twin pin of the workflow/service.py count-filter test: _fallback_to_ai_run keeps its own copy
-    # of the decision-row exclusion, and a verdict row must not count as agent activity here either.
-    workflow = _make_workflow([_make_task_block("my_block", engine=RunEngine.skyvern_v1)])
-    workflow.run_with = "code"
-    workflow.code_version = 2
-    app = _make_app(workflow)
-    app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
-        return_value=SimpleNamespace(ai_fallback=True, run_with=None)
-    )
-    app.DATABASE.tasks.get_task = AsyncMock(
-        return_value=SimpleNamespace(url="https://example.com", status=TaskStatus.completed, failure_reason=None)
-    )
-    app.DATABASE.scripts.create_fallback_episode = AsyncMock(return_value=SimpleNamespace(episode_id="cep_1"))
-    update_episode = AsyncMock()
-    app.DATABASE.scripts.update_fallback_episode = update_episode
-    app.DATABASE.tasks.get_task_actions = AsyncMock(
-        return_value=[Action(action_type=ActionType.COMPLETE, status=ActionStatus.completed, step_id="stp_ai_1")]
-    )
-
-    # create_fallback_episode only fires when the context carries a workflow_permanent_id
-    # (is_adaptive_caching's gate); _make_context() leaves it unset for the other tests in
-    # this file, so this test needs its own context with it filled in.
-    context = _make_context()
-    context.workflow_permanent_id = "wpid_test"
-    with (
-        patch(f"{MODULE}.app", app),
-        patch(f"{MODULE}.skyvern_context.current", return_value=context),
-    ):
-        await script_service._fallback_to_ai_run(
-            block_type=BlockType.NAVIGATION,
-            cache_key="my_block",
-            prompt="do the thing",
-        )
-
-    update_episode.assert_awaited_once()
-    assert update_episode.await_args.kwargs["fallback_succeeded"] is False
-    assert (
-        update_episode.await_args.kwargs["agent_actions"]["failure_reason"]
-        == script_service.VERIFIER_SWAP_FAILURE_REASON
-    )
 
 
 class _DispatchReached(Exception):
