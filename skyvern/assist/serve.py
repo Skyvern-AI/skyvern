@@ -182,6 +182,7 @@ class Server:
                 out_file.flush()
 
         outcome = Outcome("error", "The run did not start.", "")
+        starting: list[str] = []
         try:
             self.apply_env(env)
             out_file = open(log_path, "a", encoding="utf-8") if log_path else None  # noqa: SIM115, ASYNC230
@@ -198,6 +199,7 @@ class Server:
                 self.base_options,
                 interactive=False,
                 save_workflow=False,
+                on_starting=starting.append,
                 auto_approve=os.environ.get("SKYVERN_ASSIST_AUTO_APPROVE", "") in ("1", "true", "yes"),
                 ui_tree=self.base_options.ui_tree
                 and os.environ.get("SKYVERN_ASSIST_UI_TREE", "1") not in ("0", "false", "no"),
@@ -234,7 +236,11 @@ class Server:
                 out(outcome.latency_summary)
             if out_file is not None:
                 out_file.close()
-            self.send(event="ended", id=run_id, status=outcome.status, message=outcome.message)
+            # The app shows this even after Stop, which hides the message.
+            notice = ""
+            if starting and outcome.status != "error":
+                notice = outcome.message if outcome.status == "done" else starting[-1]
+            self.send(event="ended", id=run_id, status=outcome.status, message=outcome.message, notice=notice)
 
     async def serve(self) -> None:
         loop = asyncio.get_running_loop()

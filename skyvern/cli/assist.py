@@ -120,6 +120,7 @@ def assist_command(
             Options(
                 max_steps=max_steps,
                 max_width=max_width,
+                dry_run=dry_run,
                 session_log=session_log,
                 effort=effort,
                 clear_old_screenshots=not keep_screenshots,

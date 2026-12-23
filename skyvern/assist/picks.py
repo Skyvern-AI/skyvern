@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import os
+from collections.abc import Callable
 from typing import Any, Literal
 
 import httpx
@@ -79,7 +80,9 @@ async def open_skill(pick: Pick, account: SkyvernAccount) -> PickAnswer:
     return PickAnswer(request=SKILL_REQUEST.format(name=pick.name, words=words, files=skill_text(files)))
 
 
-async def open_workflow(pick: Pick, account: SkyvernAccount, dry_run: bool = False) -> PickAnswer:
+async def open_workflow(
+    pick: Pick, account: SkyvernAccount, dry_run: bool = False, starting: Callable[[], None] | None = None
+) -> PickAnswer:
     machine_id, _ = await account.resolve_target(THIS_COMPUTER)
     parameters: list[dict[str, Any]] = await account.parameters(pick.id)
     if pick.text:
@@ -99,11 +102,19 @@ async def open_workflow(pick: Pick, account: SkyvernAccount, dry_run: bool = Fal
     if dry_run:
         return PickAnswer(message=f"Dry run: {pick.name} was not started.")
     # The pick itself is the person's go-ahead, and nothing here came from the model, so there is no confirm.
+    if starting is not None:
+        starting()
     started = await account.start_run(pick.id, machine_id, {})
     return PickAnswer(message=f"Started {pick.name} on this computer. {started['link']}")
 
 
-async def open_pick(pick: Pick, http: httpx.AsyncClient | None, dry_run: bool = False) -> PickAnswer:
+async def open_pick(
+    pick: Pick,
+    http: httpx.AsyncClient | None,
+    dry_run: bool = False,
+    starting: Callable[[], None] | None = None,
+) -> PickAnswer:
+    """What the pick opens. `starting` is called just before the request that starts a run."""
     async with httpx.AsyncClient() as own_http:
         account = SkyvernAccount.from_env(http or own_http)
         if account is None:
@@ -111,6 +122,6 @@ async def open_pick(pick: Pick, http: httpx.AsyncClient | None, dry_run: bool = 
         try:
             if pick.kind == "skill":
                 return await open_skill(pick, account)
-            return await open_workflow(pick, account, dry_run)
+            return await open_workflow(pick, account, dry_run, starting)
         except (AttributeError, TypeError) as error:
             raise AccountError("Skyvern's answer wasn't in the expected shape.") from error
