@@ -219,10 +219,11 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     monkeypatch.setattr("skyvern.forge.sdk.artifact.manager.app.DATABASE.artifacts.bulk_create_artifacts", _bulk_create)
 
     await manager.flush_step_archive(turn.step_id)
+    har = b'{"log":{"entries":[]}}'
     await manager.create_task_archive(
         step=turn,
         entries={
-            "browser_console.log": (ArtifactType.BROWSER_CONSOLE_LOG, b"console line"),
+            TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har),
             "trace.zip": (ArtifactType.TRACE, b"PK trace"),
         },
         workflow_run_id="wr_archive",
@@ -234,11 +235,11 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     # Same bytes as building on the loop: member names, order and compress types are unchanged.
     assert [data for _, data in stored] == [
         build_zip({"llm_request_0.json": b"request", "scrape.html": page}),
-        build_zip({"browser_console.log": b"console line", "trace.zip": b"PK trace"}),
+        build_zip({TASK_ARCHIVE_HAR_MEMBER: har, "trace.zip": b"PK trace"}),
     ]
     with zipfile.ZipFile(io.BytesIO(stored[1][1])) as zf:
         assert [(info.filename, info.compress_type) for info in zf.infolist()] == [
-            ("browser_console.log", zipfile.ZIP_DEFLATED),
+            (TASK_ARCHIVE_HAR_MEMBER, zipfile.ZIP_DEFLATED),
             ("trace.zip", zipfile.ZIP_STORED),
         ]
 
@@ -247,7 +248,6 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     clock = 0.0
     monkeypatch.setattr(yaml_provider, "monotonic", lambda: clock)
     flags_path = tmp_path / "flags.yaml"
-    har = b'{"log":{"entries":[]}}'
     for revision, (document, expected_sealed) in enumerate(flag_updates):
         if document is None:
             monkeypatch.setattr(app, "EXPERIMENTATION_PROVIDER", NoOpExperimentationProvider())
