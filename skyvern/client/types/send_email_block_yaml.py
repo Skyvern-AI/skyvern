@@ -53,7 +53,7 @@ class SendEmailBlockYaml(UniversalBaseModel):
 
     credential_source: typing.Optional[SendEmailBlockYamlCredentialSource] = pydantic.Field(default=None)
     """
-    'nango' sends from the connected account named by connection_id instead of credential_id.
+    'nango' is retired: a saved step that holds it still opens, but fails when it runs.
     """
 
     connection_id: typing.Optional[str] = None

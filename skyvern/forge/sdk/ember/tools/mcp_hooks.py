@@ -2687,13 +2687,13 @@ async def _run_schedule_write(
     tool: Callable[..., Awaitable[dict[str, Any]]], ctx: AgentContext, args: dict[str, Any]
 ) -> dict[str, Any]:
     # Over HTTP the write would carry the chat user's API key and mark the schedule key-made, which refuses its runs
-    # Connected Gmail; run in-process, the schedule is recorded as the chat's signed-in person.
+    # personal accounts; run in-process, the schedule is recorded as the chat's signed-in person.
     # Circular import: schedule_writes imports the routes package, which imports the Copilot agent and these hooks.
     from skyvern.forge.sdk.ember.schedule_writes import ChatRequestScheduleWrites, validation_errors
 
     # Another member steered or answered this turn, or recorded or added to the demonstration it replays, so the write is
     # not the starter's own request: it goes over HTTP with the turn's key, key-made for an API key and ownerless for the
-    # dashboard's session key, so either way its runs get no Connected Gmail.
+    # dashboard's session key, so either way its runs get no personal accounts.
     # A context that cannot say whether it was steered is treated as steered.
     steered = not isinstance(ctx, EmberContext) or ctx.steered_by_another
     writes = None

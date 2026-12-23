@@ -486,7 +486,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_session_timeouts import REUSE_MIN_REMAINING_LIFETIME_SECONDS, lived_full_lifetime
 from skyvern.schemas.browser_settings import BrowserSettings, requested_timezone_id
-from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, SKIP_KNOWN_SENDERS_REASON, sets_inbox_filter
+from skyvern.schemas.emails import sets_inbox_filter
 from skyvern.schemas.proxy_pinning import (
     derive_proxy_session_id,
     fixed_ip_fits_location,
@@ -2309,19 +2309,13 @@ def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
             f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
         )
 
-    nango = block.inputs.get("credential_source") == "nango"
-    if block.inputs.get("skip_known_senders") and (nango or (block.connection_id or "").strip().startswith("ngc_")):
-        refuse(SKIP_KNOWN_SENDERS_REASON)
-    if nango:
-        refuse(INBOX_FILTERS_NEED_NATIVE_REASON)
+    inputs = block.action_inputs()
     pinned = {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
     # The block's own check first: its messages name the fix, where the action schema's name only the rule.
-    if reason := _broken_inbox_rule(
-        {**pinned, **block.inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}
-    ):
+    if reason := _broken_inbox_rule({**pinned, **inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}):
         refuse(reason)
     try:
-        validate_action_inputs(action, block.inputs)
+        validate_action_inputs(action, inputs)
     except IntegrationActionError as e:
         refuse(str(e))
 
@@ -2480,11 +2474,7 @@ async def _validate_powerbi_workflow_save(
     workflow_permanent_id: str | None = None,
 ) -> None:
     try:
-        powerbi_live = (
-            await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
-            or await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
-            or await app.AGENT_FUNCTION.migrated_powerbi_workflow_available(organization_id)
-        )
+        powerbi_live = await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
     except Exception:  # noqa: BLE001 - fail closed when checking nested Power BI workflow sources.
         powerbi_live = False
 
@@ -2502,7 +2492,6 @@ async def _validate_powerbi_workflow_save(
     root_key = workflow_permanent_id
     definitions: dict[str | None, WorkflowDefinition] = {root_key: workflow_definition}
     direct_connection_ids: list[str] = []
-    nango_connection_ids: list[str] = []
     credential_sources: set[str] = set()
 
     async def collect_workflows(definition: WorkflowDefinition, depth: int = 0) -> None:
@@ -2515,9 +2504,6 @@ async def _validate_powerbi_workflow_save(
                 error_code="unsafe_query_input_source",
             )
         direct_connection_ids.extend(block.connection_id for block in powerbi_blocks)
-        nango_connection_ids.extend(
-            block.connection_id for block in powerbi_blocks if block.credential_source == "nango"
-        )
         credential_sources.update(block.credential_source for block in powerbi_blocks)
         if not powerbi_live or depth >= WorkflowTriggerBlock.MAX_TRIGGER_DEPTH:
             return
@@ -2550,12 +2536,11 @@ async def _validate_powerbi_workflow_save(
             status_code=HTTPStatus.BAD_REQUEST,
             error_code="invalid_powerbi_connection_id",
         )
+    # A step still on the retired source is refused at run, so a workflow that holds one keeps saving.
+    if "native" not in credential_sources:
+        return
     try:
-        await app.AGENT_FUNCTION.ensure_powerbi_queries_available(
-            organization_id,
-            credential_sources=frozenset(credential_sources),
-            connection_ids=tuple(dict.fromkeys(nango_connection_ids)),
-        )
+        await app.AGENT_FUNCTION.ensure_powerbi_queries_available(organization_id)
     except NotImplementedError as exc:
         raise SkyvernHTTPException(
             "Power BI queries are not supported in this runtime.",

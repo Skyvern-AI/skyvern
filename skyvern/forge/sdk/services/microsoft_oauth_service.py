@@ -9,7 +9,6 @@ import secrets
 import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlparse
-from uuid import UUID
 
 import httpx
 import structlog
@@ -308,36 +307,6 @@ def identity_from_id_token(id_token: str | None) -> tuple[str | None, str | None
     )
 
 
-def validate_token_endpoint_identity(
-    id_token: str | None, client_id: str, *, nonce: str | None = None
-) -> tuple[str, str] | None:
-    """Validate claims only for an ID token received directly from the authenticated token endpoint."""
-    claims = _claims_from_id_token(id_token)
-    if not claims or not client_id or claims.get("aud") != client_id:
-        return None
-    tenant_id, object_id = identity_from_id_token(id_token)
-    if not tenant_id or not object_id:
-        return None
-    try:
-        tenant_uuid, object_uuid = UUID(tenant_id), UUID(object_id)
-    except ValueError:
-        return None
-    if not tenant_uuid.int or not object_uuid.int:
-        return None
-    tenant_id, object_id = str(tenant_uuid), str(object_uuid)
-    expiry = claims.get("exp")
-    if (
-        claims.get("iss")
-        not in {f"https://login.microsoftonline.com/{tenant_id}/v2.0", f"https://sts.windows.net/{tenant_id}/"}
-        or isinstance(expiry, bool)
-        or not isinstance(expiry, int)
-        or expiry <= datetime.datetime.now(datetime.UTC).timestamp()
-        or (nonce is not None and claims.get("nonce") != nonce)
-    ):
-        return None
-    return tenant_id, object_id
-
-
 def _validate_redirect_uri(redirect_uri: str) -> None:
     registered = settings.MICROSOFT_OAUTH_REDIRECT_URIS
     if not registered:
@@ -433,7 +402,6 @@ async def start_authorization(
     app_origin: str | None = None,
     credential_id: str | None = None,
     initiator_id: str | None = None,
-    reconnect_state: bool = False,
     oidc_nonce: str | None = None,
 ) -> MicrosoftAuthorizationStart:
     _require_encryption()
@@ -442,8 +410,6 @@ async def start_authorization(
         _validate_app_origin(app_origin)
 
     state = oauth_consent.generate_consent_state()
-    if reconnect_state:
-        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     code_verifier = secrets.token_urlsafe(64)
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)

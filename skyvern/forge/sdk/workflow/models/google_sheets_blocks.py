@@ -11,6 +11,7 @@ import structlog
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
 from skyvern.forge.sdk.services import google_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models._jinja import (
@@ -139,13 +140,10 @@ async def _google_sheets_access(organization_id: str, credential_id: str) -> Goo
     problems: reporting both as "reconnect" sends someone round the reconnect loop instead of at
     the wrong identifier.
     """
-    if credential_id.strip().startswith("ngc_"):
+    if is_retired_account_id(credential_id):
         credential_id = await app.AGENT_FUNCTION.resolve_google_credential_id(organization_id, credential_id)
-    if credential_id.strip().startswith("ngc_"):
-        return GoogleSheetsAccess(
-            access_token=None,
-            failure_reason="This account cannot be used for Google Sheets yet. Pick another account.",
-        )
+    if is_retired_account_id(credential_id):
+        return GoogleSheetsAccess(access_token=None, failure_reason=CONNECT_ACCOUNT_DIRECTLY)
     access_token = await resolve_account_token(organization_id, credential_id, api="google")
     if access_token:
         return GoogleSheetsAccess(access_token=access_token, failure_reason=None)

@@ -748,7 +748,6 @@ async def start_authorization(
     credential_id: str | None = None,
     initiator_id: str | None = None,
     set_account: bool = False,
-    reconnect_state: bool = False,
 ) -> GoogleAuthorizationStart:
     """Start the consent flow, build the authorize URL, and persist the PKCE verifier.
 
@@ -771,8 +770,6 @@ async def start_authorization(
 
     is_plain_reconnect = credential_id is not None and scope_profile is None
     state = oauth_consent.generate_consent_state()
-    if reconnect_state:
-        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     # Pre-generate the PKCE verifier so the pending row lands with the verifier
     # populated in a single DB write — a crash mid-flow can no longer leave a
