@@ -8848,6 +8848,13 @@ async def handle_sequential_click_for_dropdown(
         LOG.info("No new interactable elements found, exiting the sequential click logic")
         return None
 
+    if len(new_interactable_element_ids) == 1:
+        only_element = scraped_page_after_open.id_to_element_dict[new_interactable_element_ids[0]]
+        # A next page at the same address with a list and one link looks like a menu whose only entry is that link.
+        if only_element.get("tagName") == "a" and only_element.get("attributes", {}).get("href"):
+            LOG.info("The only new interactable element is a link, exiting the sequential click logic")
+            return None
+
     # Settle what the click revealed before spending an LLM call on it. This walk is DOM-only, and
     # a click that opened no menu returns below either way -- so running the goal check first could
     # not change that outcome, only the bill. The check itself is unchanged for menus that do open:
