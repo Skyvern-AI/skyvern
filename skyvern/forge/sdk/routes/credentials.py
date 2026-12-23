@@ -712,7 +712,7 @@ async def send_totp_code(
     # We assume the user is sending the code directly when the length of code is less than or equal to 10
     if len(content) > 10:
         try:
-            otp_value = await parse_otp_login(content, curr_org.organization_id)
+            otp_value = await parse_otp_login(content[: settings.TOTP_RAW_CONTENT_MAX_LENGTH], curr_org.organization_id)
         except InsufficientCreditsForOTPParse:
             otp_value = None
             otp_parse_skipped_for_insufficient_credits = True
