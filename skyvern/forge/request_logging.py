@@ -108,6 +108,7 @@ _SENSITIVE_ENDPOINTS = {
 _SENSITIVE_HEADER_NAME_PARTS = ("signature", "secret", "hmac")
 # Covers /events and every sender-specific receiver, such as /standard-webhook-events.
 SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
+_APP_EVENT_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/app-events/[^/]+$")
 _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
@@ -128,6 +129,7 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
     # Signed trigger events contain arbitrary caller-provided payloads.
     SIGNED_TRIGGER_RECEIVER_ENDPOINT,
+    _APP_EVENT_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.
     re.compile(r"^[^ ]+ /api/v1/skyplane(?:/.*)?$"),
     # Ember chat bodies can hold pasted credentials before the route's safety screen runs. Old paths stay listed
@@ -191,6 +193,7 @@ _RUN_PAYLOAD_ID_RE = re.compile(r"^[a-z]{1,5}_[0-9]+$")
 _RUN_PAYLOAD_ROOT = object()
 _STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
 _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
+    _APP_EVENT_RECEIVER_ENDPOINT,
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
     re.compile(
         r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
