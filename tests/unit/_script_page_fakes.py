@@ -18,7 +18,7 @@ class ScrapedPageStub:
 def build_navigation_page(
     page_type: type[SkyvernPage], scraped_page: ScrapedPageStub | SimpleNamespace, ai: AiStub | SkyvernPageAi
 ) -> tuple[SkyvernPage, MagicMock]:
-    raw_page = MagicMock(spec=["goto", "url", "title"])
+    raw_page = MagicMock(spec=["goto", "url", "title", "on", "remove_listener", "context"])
     raw_page.goto = AsyncMock()
     raw_page.url = "about:blank"
     raw_page.title = AsyncMock(return_value="")
