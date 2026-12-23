@@ -4044,8 +4044,17 @@ def _artifact_from_s3_fallback(artifact_id: str, fallback: S3ArtifactFallback) -
     description="Download the raw content of an artifact (supports bundled artifacts).",
     summary="Get artifact content",
     responses={
-        200: {"description": "Raw artifact content"},
-        206: {"description": "Partial artifact content (Range request)"},
+        200: {
+            "description": "Raw artifact content, sent with its own content type (such as image/png or text/plain)",
+            "content": {
+                "application/json": {"schema": {}},
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+        206: {
+            "description": "Partial artifact content (Range request)",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+        },
         403: {"description": "Invalid or expired artifact URL"},
         404: {"description": "Artifact not found or content unavailable"},
         416: {"description": "Range not satisfiable"},
