@@ -1102,8 +1102,8 @@ class Settings(BaseSettings):
 
     ENABLE_LOG_ARTIFACTS: bool = False
     ENABLE_SECRET_ARTIFACT_REDACTION: bool = True
-    # On by default: runs without Mask Secrets still have known secret values of 8+ characters scrubbed from
-    # stored text artifacts. Set false to turn that tier off; Mask Secrets runs are not affected.
+    # Runs without Mask Secrets have known secret values of 8+ characters, and shorter ones of saved credentials,
+    # scrubbed from stored text artifacts. Mask Secrets runs are not affected.
     ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS: bool = True
     # Every run's stored text artifacts have credential-shaped strings (JWTs, keyword-assigned and prefixed keys,
     # private keys) replaced, under ENABLE_SECRET_ARTIFACT_REDACTION. The model's input is not changed.

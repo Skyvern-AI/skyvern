@@ -3637,8 +3637,8 @@ class WorkflowContextManager:
 
     def saved_credential_values_for_run(self, workflow_run_id: str | None) -> set[str]:
         """The secret values of the saved credentials that the run and the runs it started loaded, and the one-time
-        codes, whatever their length and Mask Secrets. Only for a scrub that checks single fields: in running text a
-        short value would rewrite unrelated words and numbers."""
+        codes, whatever their length and Mask Secrets. Only for a scrub that checks where a value stands, such as
+        `saved_value_redactor`: a short value is also a part of unrelated words and numbers."""
         context = self.redaction_inputs_for_run(workflow_run_id)
         if context is None:
             return set()

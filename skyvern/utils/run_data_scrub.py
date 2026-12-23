@@ -2,9 +2,8 @@
 
 Tiers: with the run's Mask Secrets on, every secret value of the run; with it off and
 ``ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS`` on, the run's long secret values. When the run's settings
-cannot be read, the data is withheld rather than stored raw. Text artifacts then lose the values of the run's inputs
-marked redacted, whatever its Mask Secrets setting, and have credential-shaped strings replaced under
-``ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB``.
+cannot be read, the data is withheld rather than stored raw. Text artifacts then go through the scrubs of
+``stored_copy_scrub``.
 """
 
 import asyncio
@@ -30,7 +29,7 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
     WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
 )
-from skyvern.utils.redacted_input_values import scrub_redacted_values_from_bytes, unique_json_keys
+from skyvern.utils.redacted_input_values import scrub_redacted_values_from_bytes, scrub_text_bytes, unique_json_keys
 from skyvern.utils.secret_redaction import (
     MIN_UNANCHORED_SECRET_LENGTH,
     REDACTED_SECRET_PLACEHOLDER,
@@ -39,8 +38,10 @@ from skyvern.utils.secret_redaction import (
     redact_every_match,
     redact_har_bytes,
     redact_multi_field_totp_artifact_bytes,
+    redact_saved_values_from_json_bytes,
     redact_secrets_from_bytes,
     redact_secrets_from_json_bytes,
+    saved_value_redactor,
 )
 
 LOG = structlog.get_logger(__name__)
@@ -103,6 +104,11 @@ _CREDENTIAL_SHAPE_SCRUB_THREAD_BYTES = 32 * 1024
 
 class _WithholdData(Exception):
     pass
+
+
+def _is_json_document(kind: ArtifactType | None, data: bytes) -> bool:
+    # A JSON artifact's root can be a bare number or string (a scalar extraction result).
+    return kind in _JSON_TEXT_ARTIFACT_TYPES or _JSON_DOCUMENT_START_RE.match(data) is not None
 
 
 _RUNS_WARNED_MISSING_CONTEXT: TTLCache[str, bool] = TTLCache(maxsize=10_000, ttl=3600)
@@ -236,29 +242,6 @@ def _log_withheld(message: str, artifact_type: ArtifactType | None, data: bytes,
     )
 
 
-def credential_shape_scrub_inputs(kind: ArtifactType, workflow_run_id: str | None) -> frozenset[str] | None:
-    """The run's placeholder ids to keep, or None when the data is stored without the credential shape scrub."""
-    if (
-        kind not in REDACTABLE_TEXT_ARTIFACT_TYPES
-        or not settings.ENABLE_SECRET_ARTIFACT_REDACTION
-        or not settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB
-    ):
-        return None
-    return _placeholder_ids_for_run(_resolve_redaction_workflow_run_id(workflow_run_id))
-
-
-def scrub_credential_shape_bytes(kind: ArtifactType, data: bytes, placeholder_ids: frozenset[str] | None) -> bytes:
-    if placeholder_ids is None:
-        return data
-    started = time.thread_time()
-    try:
-        json_document = kind in _JSON_TEXT_ARTIFACT_TYPES or _JSON_DOCUMENT_START_RE.match(data) is not None
-        return redact_credential_shapes_from_bytes(data, json_document=json_document, placeholder_ids=placeholder_ids)
-    except Exception:
-        _log_withheld("Credential shape scrub failed; withholding artifact data", kind, data, started)
-        return REDACTION_FAILED_STUB
-
-
 def redacted_value_scrub_inputs(kind: ArtifactType | None, workflow_run_id: str | None) -> frozenset[str]:
     """The values of the run's inputs marked redacted, read apart from the secret lookups, which also hide values
     from the model. ``kind`` is None for a run text column."""
@@ -273,34 +256,83 @@ def redacted_value_scrub_inputs(kind: ArtifactType | None, workflow_run_id: str 
         return frozenset()
 
 
-def scrub_redacted_value_bytes(kind: ArtifactType, data: bytes, values: frozenset[str]) -> bytes:
-    if not values or data == REDACTION_FAILED_STUB:
+def _saved_value_scrub_inputs(workflow_run_id: str | None) -> frozenset[str]:
+    """The saved credential values of the run and of the runs it started."""
+    if not (
+        settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS
+        or app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled(workflow_run_id)
+    ):
+        return frozenset()
+    return frozenset(app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(workflow_run_id))
+
+
+def _redact_saved_values(data: bytes, values: frozenset[str], *, json_document: bool, html_document: bool) -> bytes:
+    if json_document and (scrubbed := redact_saved_values_from_json_bytes(data, values)) is not None:
+        return scrubbed
+    return scrub_text_bytes(data, saved_value_redactor(values), html_document=html_document)
+
+
+class StoredCopyScrub(NamedTuple):
+    kind: ArtifactType
+    redacted_values: frozenset[str]
+    # None when they could not be read: the data is withheld.
+    saved_values: frozenset[str] | None
+    placeholder_ids: frozenset[str]
+
+
+def stored_copy_scrub(kind: ArtifactType, workflow_run_id: str | None) -> StoredCopyScrub | None:
+    """What the scrubs of the stored copy need from the run, or None when the data is stored as is."""
+    if kind not in REDACTABLE_TEXT_ARTIFACT_TYPES or not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+        return None
+    run_id = _resolve_redaction_workflow_run_id(workflow_run_id)
+    saved_values: frozenset[str] | None = None
+    try:
+        saved_values = _saved_value_scrub_inputs(run_id)
+    except Exception:
+        LOG.warning("Saved credential lookup failed", artifact_type=kind, exc_info=True)
+    return StoredCopyScrub(
+        kind, redacted_value_scrub_inputs(kind, run_id), saved_values, _placeholder_ids_for_run(run_id)
+    )
+
+
+def _scrub_stored_copy(data: bytes, scrub: StoredCopyScrub) -> bytes:
+    if data == REDACTION_FAILED_STUB:
         return data
+    json_document = _is_json_document(scrub.kind, data)
+    html_document = scrub.kind in _HTML_ARTIFACT_TYPES
     started = time.thread_time()
     try:
-        json_document = kind in _JSON_TEXT_ARTIFACT_TYPES or _JSON_DOCUMENT_START_RE.match(data) is not None
-        return scrub_redacted_values_from_bytes(
-            data, values, json_document=json_document, html_document=kind in _HTML_ARTIFACT_TYPES
-        )
+        if scrub.saved_values is None:
+            raise _WithholdData
+        # Redacted inputs go first: an address has to be whole to match, and a short saved number can be part of it.
+        if scrub.redacted_values:
+            data = scrub_redacted_values_from_bytes(
+                data, scrub.redacted_values, json_document=json_document, html_document=html_document
+            )
+        # A saved value can be a part of a credential that nobody saved: replaced first, it would hide the rest from the
+        # scan.
+        if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB:
+            data = redact_credential_shapes_from_bytes(
+                data,
+                json_document=json_document,
+                placeholder_ids=scrub.placeholder_ids,
+                saved_values=scrub.saved_values,
+            )
+        # The known-value scrub before this one has not seen those of the runs that this run started.
+        if long_values := {value for value in scrub.saved_values if len(value) >= MIN_UNANCHORED_SECRET_LENGTH}:
+            data = _redact_text_bytes(data, scrub.kind, (long_values, scrub.placeholder_ids))
+        if scrub.saved_values:
+            data = _redact_saved_values(
+                data, scrub.saved_values, json_document=json_document, html_document=html_document
+            )
+        return data
     except Exception:
-        _log_withheld("Redacted input scrub failed; withholding artifact data", kind, data, started)
+        _log_withheld("Stored-copy scrub failed; withholding artifact data", scrub.kind, data, started)
         return REDACTION_FAILED_STUB
 
 
-def _scrub_stored_copy(
-    kind: ArtifactType, data: bytes, redacted_values: frozenset[str], placeholder_ids: frozenset[str] | None
-) -> bytes:
-    data = scrub_redacted_value_bytes(kind, data, redacted_values)
-    return scrub_credential_shape_bytes(kind, data, placeholder_ids)
-
-
-def scrub_stored_copies_of_entries(
-    entries: dict[str, bytes], pending: dict[str, tuple[ArtifactType, frozenset[str], frozenset[str] | None]]
-) -> dict[str, bytes]:
-    return {
-        filename: _scrub_stored_copy(kind, entries[filename], redacted_values, placeholder_ids)
-        for filename, (kind, redacted_values, placeholder_ids) in pending.items()
-    }
+def scrub_stored_copies_of_entries(entries: dict[str, bytes], pending: dict[str, StoredCopyScrub]) -> dict[str, bytes]:
+    return {filename: _scrub_stored_copy(entries[filename], scrub) for filename, scrub in pending.items()}
 
 
 def _text_redaction_inputs(
@@ -344,10 +376,7 @@ def _redact_text_bytes(
     data: bytes, artifact_type: ArtifactType | None, inputs: tuple[set[str], frozenset[str]]
 ) -> bytes:
     secret_values, placeholder_ids = inputs
-    # A JSON artifact's root can be a bare number or string (a scalar extraction result).
-    if secret_values and (
-        artifact_type in _JSON_TEXT_ARTIFACT_TYPES or _JSON_DOCUMENT_START_RE.match(data) is not None
-    ):
+    if secret_values and _is_json_document(artifact_type, data):
         scrubbed = redact_secrets_from_json_bytes(data, secret_values, placeholder_ids=placeholder_ids)
         if scrubbed is not None:
             return scrubbed
@@ -363,19 +392,14 @@ def scrub_run_bytes_sync(
 ) -> bytes:
     """Async callers use `scrub_run_bytes`, which moves the HAR and stored-copy scrubs off the event loop.
 
-    With `defer_stored_copy_scrubs`, the caller runs the redacted input and credential shape scrubs itself, later.
+    With `defer_stored_copy_scrubs`, the caller runs the scrubs of `stored_copy_scrub` itself, later.
     """
     if kind == ArtifactType.HAR:
         return _scrub_har(data, _har_redaction_inputs(workflow_run_id))
     data = _redact_known_secret_values(kind, data, workflow_run_id)
-    if defer_stored_copy_scrubs:
+    if defer_stored_copy_scrubs or (scrub := stored_copy_scrub(kind, workflow_run_id)) is None:
         return data
-    return _scrub_stored_copy(
-        kind,
-        data,
-        redacted_value_scrub_inputs(kind, workflow_run_id),
-        credential_shape_scrub_inputs(kind, workflow_run_id),
-    )
+    return _scrub_stored_copy(data, scrub)
 
 
 def _redact_known_secret_values(kind: ArtifactType, data: bytes, workflow_run_id: str | None) -> bytes:
@@ -400,20 +424,25 @@ async def scrub_run_bytes(kind: ArtifactType, data: bytes, workflow_run_id: str 
     if kind == ArtifactType.HAR:
         return await asyncio.to_thread(_scrub_har, data, _har_redaction_inputs(workflow_run_id))
     data = _redact_known_secret_values(kind, data, workflow_run_id)
-    redacted_values = redacted_value_scrub_inputs(kind, workflow_run_id)
-    placeholder_ids = credential_shape_scrub_inputs(kind, workflow_run_id)
+    scrub = stored_copy_scrub(kind, workflow_run_id)
+    if scrub is None:
+        return data
     # The scan holds the GIL inside each regex call, so the thread only lets the loop run between calls. Crafted input
-    # under this size was measured at 2.2 to 2.9 s of CPU per MB worst case, so it holds the loop under 0.1 s.
-    if (redacted_values or placeholder_ids is not None) and len(data) >= _CREDENTIAL_SHAPE_SCRUB_THREAD_BYTES:
-        return await asyncio.to_thread(_scrub_stored_copy, kind, data, redacted_values, placeholder_ids)
-    return _scrub_stored_copy(kind, data, redacted_values, placeholder_ids)
+    # under this size was measured at 2.2 to 2.9 s of CPU per MB worst case, so it holds the loop under 0.1 s, but the
+    # patterns of a long saved value can take longer than that to compile.
+    if scrub.saved_values or len(data) >= _CREDENTIAL_SHAPE_SCRUB_THREAD_BYTES:
+        return await asyncio.to_thread(_scrub_stored_copy, data, scrub)
+    return _scrub_stored_copy(data, scrub)
 
 
-def scrub_shared_console_log(data: bytes, secret_values: set[str], redacted_inputs: str | None) -> bytes:
+def scrub_shared_console_log(
+    data: bytes, secret_values: set[str], redacted_inputs: str | None, placeholder_ids: frozenset[str]
+) -> bytes:
     """For a log that several runs wrote into. The storing run's own scrub comes later."""
     text = redact_multi_field_totp_artifact_bytes(data).decode("utf-8", errors="replace")
     inputs = re.compile(redacted_inputs, re.IGNORECASE) if redacted_inputs else None
-    return redact_every_match(text, secret_values, inputs).encode()
+    kept_ids = placeholder_ids if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB else None
+    return redact_every_match(text, secret_values, inputs, kept_ids).encode()
 
 
 # Run text the repositories scrub on write, as `table.column`. Columns read back as a later block's input

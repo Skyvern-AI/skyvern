@@ -42,11 +42,11 @@ from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.services.artifact_reference_access import check_run_artifact_reference
 from skyvern.forge.sdk.services.request_reads import note_shared_artifact_links
 from skyvern.utils.run_data_scrub import (
-    credential_shape_scrub_inputs,
-    redacted_value_scrub_inputs,
+    StoredCopyScrub,
     scrub_run_bytes,
     scrub_run_bytes_sync,
     scrub_stored_copies_of_entries,
+    stored_copy_scrub,
 )
 
 if TYPE_CHECKING:
@@ -184,10 +184,8 @@ class StepArchiveAccumulator:
     # *after* bulk_create_artifacts() so the artifact row always exists first.
     pending_action_screenshot_updates: list[tuple[str, str, str]] = field(default_factory=list)
     # (organization_id, action_id, artifact_id)
-    # filename -> (artifact_type, placeholder ids) of entries whose credential shape scrub runs at flush, off the loop.
-    pending_stored_copy_scrubs: dict[str, tuple[ArtifactType, frozenset[str], frozenset[str] | None]] = field(
-        default_factory=dict
-    )
+    # Entries whose stored-copy scrubs run at flush, off the event loop.
+    pending_stored_copy_scrubs: dict[str, StoredCopyScrub] = field(default_factory=dict)
 
 
 def _configured_name(organization_id: str, run_id: str, checksum: str | None, source_path: str | None) -> str | None:
@@ -1766,12 +1764,11 @@ class ArtifactManager:
         acc.entries[filename] = scrub_run_bytes_sync(
             artifact_type, data, workflow_run_id=acc.workflow_run_id, defer_stored_copy_scrubs=True
         )
-        redacted_values = redacted_value_scrub_inputs(artifact_type, acc.workflow_run_id)
-        placeholder_ids = credential_shape_scrub_inputs(artifact_type, acc.workflow_run_id)
-        if placeholder_ids is None and not redacted_values:
+        scrub = stored_copy_scrub(artifact_type, acc.workflow_run_id)
+        if scrub is None:
             acc.pending_stored_copy_scrubs.pop(filename, None)
         else:
-            acc.pending_stored_copy_scrubs[filename] = (artifact_type, redacted_values, placeholder_ids)
+            acc.pending_stored_copy_scrubs[filename] = scrub
         # Deduplicate by filename — update in place if it already exists
         for i, (_, fn, existing_id) in enumerate(acc.member_types):
             if fn == filename:

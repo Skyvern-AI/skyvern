@@ -2441,7 +2441,10 @@ class RealBrowserManager(BrowserManager):
             if not browser_log or not secret_values:
                 return browser_log
             redacted_inputs = redacted_value_pattern_source(contexts.redacted_values_for_run(workflow_run_id or None))
-            return await asyncio.to_thread(scrub_shared_console_log, browser_log, secret_values, redacted_inputs)
+            placeholder_ids = contexts.registered_placeholder_ids_for_run(workflow_run_id or None)
+            return await asyncio.to_thread(
+                scrub_shared_console_log, browser_log, secret_values, redacted_inputs, placeholder_ids
+            )
         except Exception:
             # The values come from other runs too, and none of them may stop this run's cleanup.
             LOG.warning(
