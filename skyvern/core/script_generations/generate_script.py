@@ -632,13 +632,12 @@ def _reference_typed_values(
 
 
 def _escape_for_fstring_text(text: str) -> str:
-    """Escape ``{`` and ``}`` so they survive inside a ``FormattedStringText`` node.
+    """Escape *text* so that a double-quoted f-string evaluates to it, braces of Jinja2 templates included.
 
-    Jinja2 templates (e.g. ``{{param}}``) would otherwise be interpreted as
-    f-string expressions.  Doubling the braces turns them into literal braces
-    in the rendered f-string.
+    Line breaks stay as they are, for triple-quoted f-strings.
     """
-    return text.replace("{", "{{").replace("}", "}}")
+    lines = (json.dumps(line, ensure_ascii=False)[1:-1] for line in text.split("\n"))
+    return "\n".join(lines).replace("{", "{{").replace("}", "}}")
 
 
 def _build_parameterized_prompt_cst(

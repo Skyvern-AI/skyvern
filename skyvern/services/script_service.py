@@ -79,7 +79,7 @@ from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskOutput, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.block_notes import strip_inert_block_fields
-from skyvern.forge.sdk.workflow.code_block_safety import is_safe_script_code
+from skyvern.forge.sdk.workflow.code_block_safety import is_safe_script_code, validate_stored_script_source
 from skyvern.forge.sdk.workflow.context_manager import BlockMetadata, register_secret_derived_output
 from skyvern.forge.sdk.workflow.exceptions import (
     RENDER_FAILURE_OUTPUT_KEY,
@@ -514,7 +514,7 @@ def _validate_stored_script_sources(main_script_path: str) -> None:
         raise InsecureCodeDetected("stored script files are unavailable")
     for script_path in main_path.parent.rglob("*"):
         if script_path.is_file() and script_path.suffix.lower() == ".py":
-            is_safe_script_code(script_path.read_text(encoding="utf-8"))
+            validate_stored_script_source(script_path.read_text(encoding="utf-8"))
 
 
 async def _take_workflow_run_block_screenshot(

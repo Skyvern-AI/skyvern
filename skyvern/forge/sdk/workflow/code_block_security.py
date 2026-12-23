@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import re
+import textwrap
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
@@ -137,13 +138,14 @@ def rendering_introduced_security_errors(
     rendered under the same control flow with every value slot replaced by a numbered inert slot; None fails closed.
     Byte equality of the two renders is never a pass: a value equal to the marker produces identical text."""
     try:
-        rendered_tree = ast.parse(rendered_code)
+        # Read the code as both executors do: they remove a common indent first.
+        rendered_tree = ast.parse(textwrap.dedent(rendered_code))
     except SyntaxError:
         return []
     if authored_code is None:
         return [_error(label, _PARAMETER_CODE_REASON)]
     try:
-        authored_tree = ast.parse(authored_code)
+        authored_tree = ast.parse(textwrap.dedent(authored_code))
     except SyntaxError:
         return [_error(label, _PARAMETER_CODE_REASON)]
     violation = _first_slot_violation(authored_tree, rendered_tree)

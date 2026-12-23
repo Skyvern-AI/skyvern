@@ -307,6 +307,11 @@ from skyvern.forge.sdk.workflow.code_block_first_navigation import (
     names_before_goto,
     opens_with_navigation,
 )
+from skyvern.forge.sdk.workflow.code_block_page_operations import (
+    RoutePageMemberReads,
+    read_page_member,
+    writable_target,
+)
 from skyvern.forge.sdk.workflow.code_block_safety import BLOCKED_ATTRS as CODE_BLOCK_BLOCKED_ATTRS
 from skyvern.forge.sdk.workflow.code_block_safety import (
     SANDBOX_MODULES_GLOBAL,
@@ -323,6 +328,7 @@ from skyvern.forge.sdk.workflow.code_block_security import (
     INERT_SLOT_NAME,
     SlottedReference,
     is_inert_slot,
+    rendering_introduced_security_errors,
     slot_template,
 )
 from skyvern.forge.sdk.workflow.code_block_steps import analyze_code_actions, code_typed_values
@@ -6084,6 +6090,7 @@ _UNSUCCESSFUL_TERMINAL_BLOCK_STATUSES = frozenset(
 )
 
 
+# Keep this text fixed: block parameter values are not masked in it.
 def _ai_fallback_skip_note(reason: HealSkipReason) -> str:
     if reason == HealSkipReason.unclassifiable:
         explanation = "It starts only when a browser action fails, and this failure was not recognized as one."
@@ -7928,7 +7935,9 @@ def _bind_code_block_open_page(
             raise RuntimeError("open_page is only supported while the run browser is open.")
         if target_page is not page:
             raise RuntimeError("open_page requires the current CodeBlock page.")
-        if not isinstance(url, str) or not url.strip():
+        if issubclass(type(url), str):
+            url = str.__str__(url)
+        if type(url) is not str or not url.strip():
             raise ValueError("open_page url must be a non-empty URL string.")
         resolved = resolve_open_page_href(url, page.url)
         if urlsplit(resolved).scheme not in ("http", "https"):
@@ -8491,6 +8500,8 @@ async def wrapper({default_args}):
         if key not in __param_defaults and not __codeblock_sandbox_binding(key, value)
     }}
 """
+        safe_vars["@read"] = read_page_member
+        safe_vars["@writable"] = writable_target
         safe_vars["__capture_locals"] = locals
         safe_vars["__param_defaults"] = parameter_defaults
         # A name an import bound would otherwise reach the output as an unserializable placeholder.
@@ -8503,6 +8514,7 @@ async def wrapper({default_args}):
         )
         # Compile under a recognizable filename so tracebacks map back to user code lines.
         tree = import_binder.visit(ast.parse(full_code, filename=CODE_BLOCK_FILENAME))
+        tree = RoutePageMemberReads(tree, {*safe_vars, *safe_vars["__builtins__"]}).visit(tree)
         compiled_code = compile(ast.fix_missing_locations(tree), CODE_BLOCK_FILENAME, "exec")
         inline_exec_context = skyvern_context.current()
         LOG.info(
@@ -10892,12 +10904,11 @@ async def wrapper({default_args}):
             await recorder.finalize(success=False)
 
             async def persist_unhealed_failure() -> BlockResult:
-                scrubbed_note = scrub_failure_value(note, fallback=note) if note else None
-                result = await build_failure_result(scrubbed_note) if scrubbed_note else await build_failure_result()
+                result = await build_failure_result(note) if note else await build_failure_result()
                 # Match the builder's secret mask before scrubbing the base, which can fail closed.
                 # A prebuilt runner result can omit the note.
+                scrubbed_note = _redact_run_secrets(note)
                 if scrubbed_note:
-                    scrubbed_note = _redact_run_secrets(scrubbed_note)
                     base, _, last_line = (result.failure_reason or "").rpartition("\n")
                     if last_line == scrubbed_note:
                         result = replace(result, failure_reason=base)
@@ -11437,6 +11448,11 @@ async def wrapper({default_args}):
                     parameter_values[parameter.key] = secret_value if secret_value is not None else value
 
             try:
+                errors = rendering_introduced_security_errors(
+                    label=self.label, authored_code=authored_code, rendered_code=self.code
+                )
+                if errors:
+                    raise CodeBlockRunnerSelectionError(str(errors[0]))
                 use_codeblock_runner = await app.AGENT_FUNCTION.should_use_codeblock_runner(
                     workflow_run_id=workflow_run_id,
                     workflow_run_block_id=workflow_run_block_id,
@@ -11445,7 +11461,6 @@ async def wrapper({default_args}):
                     block_label=self.label,
                     browser_session_id=browser_session_id,
                     code=self.code,
-                    authored_code=authored_code,
                 )
             except CodeBlockRunnerSelectionError as selection_error:
                 if browser_deferred and (acquisition_failure := await acquire_deferred_browser()) is not None:
