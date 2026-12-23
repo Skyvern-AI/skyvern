@@ -18959,15 +18959,16 @@ class HumanInteractionBlock(BaseTaskBlock):
 
         sender = app.AGENT_FUNCTION.platform_email_sender(self.sender)
         try:
-            await email.send(
-                body=body,
-                sender=sender.address,
-                record_copy=sender.record_copy,
-                subject=subject,
-                recipients=self.recipients,
-                body_format=self.body_format,
-                html_footer=html_footer,
-            )
+            if self.recipients:
+                await email.send(
+                    body=body,
+                    sender=sender.address,
+                    record_copy=sender.record_copy,
+                    subject=subject,
+                    recipients=self.recipients,
+                    body_format=self.body_format,
+                    html_footer=html_footer,
+                )
 
             email_success = True
             email_failure_reason = None
