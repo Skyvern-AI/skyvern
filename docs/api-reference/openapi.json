@@ -2308,15 +2308,29 @@
         ],
         "responses": {
           "200": {
-            "description": "Raw artifact content",
+            "description": "Raw artifact content, sent with its own content type (such as image/png or text/plain)",
             "content": {
               "application/json": {
                 "schema": {}
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
               }
             }
           },
           "206": {
-            "description": "Partial artifact content (Range request)"
+            "description": "Partial artifact content (Range request)",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
           },
           "403": {
             "description": "Invalid or expired artifact URL"
