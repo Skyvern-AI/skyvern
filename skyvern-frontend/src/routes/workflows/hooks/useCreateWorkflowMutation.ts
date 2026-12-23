@@ -4,14 +4,16 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { getClient } from "@/api/AxiosClient";
 import { useNavigate } from "react-router-dom";
 import { useCallback, useRef } from "react";
-import { stringify as convertToYAML } from "yaml";
 import { WorkflowApiResponse } from "../types/workflowTypes";
 import { toast } from "@/components/ui/use-toast";
 import { OnboardingTelemetry } from "@/util/onboarding/OnboardingTelemetry";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
-import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
+import {
+  dropLegacyEnginesFromYaml,
+  toBackendYaml,
+} from "../importWorkflowYaml";
 import { workflowEditorPath } from "../studioNavigation";
 import axios from "axios";
 import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";
@@ -83,8 +85,8 @@ function useCreateWorkflowMutation({
       void ___;
       const client = await getClient(credentialGetter);
       const { yaml, strippedLegacyEngines } = legacyEnginesDisabled
-        ? dropLegacyEnginesFromYaml(convertToYAML(workflow))
-        : { yaml: convertToYAML(workflow), strippedLegacyEngines: false };
+        ? dropLegacyEnginesFromYaml(toBackendYaml(workflow))
+        : { yaml: toBackendYaml(workflow), strippedLegacyEngines: false };
       const response = await client.post<string, { data: WorkflowApiResponse }>(
         "/workflows",
         yaml,

@@ -23,7 +23,7 @@ function isJsonString(str: string): boolean {
 
 // The backend parses with PyYAML (YAML 1.1), which reads plain `yes`, `on`, `1:30` or `1_000` as a bool or an
 // int; a 1.1 dump quotes those strings.
-function toBackendYaml(value: unknown): string {
+export function toBackendYaml(value: unknown): string {
   return convertToYAML(value, { version: "1.1" });
 }
 
