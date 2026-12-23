@@ -54,12 +54,6 @@ const catalog: IntegrationCatalogEntryWithActions[] = [
     actions: [
       sendEmail(["gmail.send"]),
       { id: "read_inbox", name: "Read inbox", description: "", inputs: {} },
-      {
-        id: "archive_email",
-        name: "Archive email",
-        description: "",
-        inputs: { properties: { credential_source: { const: "nango" } } },
-      },
     ],
     triggers: [{ id: "new_email", name: "New email" }],
   },
@@ -67,7 +61,7 @@ const catalog: IntegrationCatalogEntryWithActions[] = [
     id: "powerbi",
     name: "Power BI",
     status: "live",
-    credentialBackend: "nango",
+    oauthProvider: "microsoft",
     actions: [sendEmail([])],
   },
   {
@@ -106,11 +100,6 @@ describe("integration action library and validation", () => {
       "Power BI: Send email",
     ]);
     expect(matchingAppActions(rows, "gmail inbox")).toHaveLength(1);
-    expect(rows[0]?.entry.actions?.map((action) => action.id)).toEqual([
-      "send_email",
-      "read_inbox",
-    ]);
-    expect(matchingAppActions(rows, "archive")).toEqual([]);
 
     // Every catalog action that runs a block, with its pinned inputs (skyvern/forge/sdk/integrations/catalog.py).
     const blockAction = (runsVia: string, pins: Record<string, string>) => ({
@@ -245,9 +234,7 @@ describe("integration action library and validation", () => {
       actionId: "send_email",
       inputs: { priority: "soon", headers: "{not json" },
     });
-    expect(
-      validateIntegrationActionNode(node, catalog, undefined, false),
-    ).toEqual([
+    expect(validateIntegrationActionNode(node, catalog, false)).toEqual([
       "send: Gmail account is required.",
       "send: To is required.",
       "send: Priority must be a number.",
@@ -260,16 +247,11 @@ describe("integration action library and validation", () => {
       connectionId: "goc_1",
       inputs: { to: "{{ trigger.email.from }}" },
     });
-    expect(
-      validateIntegrationActionNode(ok, catalog, undefined, false),
-    ).toEqual([]);
-    expect(
-      validateIntegrationActionNode(ok, undefined, undefined, false),
-    ).toEqual([]);
+    expect(validateIntegrationActionNode(ok, catalog, false)).toEqual([]);
+    expect(validateIntegrationActionNode(ok, undefined, false)).toEqual([]);
     expect(
       validateIntegrationActionNode(
         actionNode({ integrationId: "gmail" }),
-        undefined,
         undefined,
         false,
       ),
@@ -282,12 +264,10 @@ describe("integration action library and validation", () => {
       ...ok.data,
       inputs: { ...ok.data.inputs, priority: "{{ n }}" },
     });
-    expect(
-      validateIntegrationActionNode(templated, catalog, undefined, false),
-    ).toEqual(["send: Priority is not text, so it cannot use a template."]);
-    expect(
-      validateIntegrationActionNode(list, catalog, undefined, false),
-    ).toEqual([
+    expect(validateIntegrationActionNode(templated, catalog, false)).toEqual([
+      "send: Priority is not text, so it cannot use a template.",
+    ]);
+    expect(validateIntegrationActionNode(list, catalog, false)).toEqual([
       "send: Priority must be a whole number.",
       "send: Headers must be a JSON object.",
     ]);
@@ -325,7 +305,7 @@ describe("integration action library and validation", () => {
       storedEmailAction: storedSendAction,
     });
     expect(
-      validateIntegrationActionNode(storedSend, storedCatalog, undefined, true),
+      validateIntegrationActionNode(storedSend, storedCatalog, true),
     ).toEqual([]);
     expect(
       validateIntegrationActionNode(
@@ -334,7 +314,6 @@ describe("integration action library and validation", () => {
           data: { ...storedSend.data, storedAsEmailBlock: false },
         },
         storedCatalog,
-        undefined,
         true,
       ),
     ).toEqual(["send: Subject is required.", "send: Body is required."]);
@@ -348,53 +327,12 @@ describe("integration action library and validation", () => {
       ),
     ).toEqual([]);
 
-    const driveAction = (
-      id: string,
-      name: string,
-      credentialBackends: ("native" | "nango")[],
-    ) => ({ id, name, description: "", inputs: {}, credentialBackends });
-    const drive: IntegrationCatalogEntryWithActions[] = [
+    const downloadCatalog: IntegrationCatalogEntryWithActions[] = [
       {
         id: "google_drive",
         name: "Google Drive",
         status: "live",
         oauthProvider: "google",
-        actions: [
-          driveAction("list_folder", "List folder", ["native", "nango"]),
-          driveAction("create_folder", "Create subfolder", ["native"]),
-        ],
-      },
-    ];
-    // Backends come from the loaded accounts; an id the editor has not loaded is never inferred.
-    const accounts = new Map([
-      ["acct_broker", "nango" as const],
-      ["acct_native", "native" as const],
-    ]);
-    const driveErrors = (actionId: string, connectionId: string) =>
-      validateIntegrationActionNode(
-        actionNode({ integrationId: "google_drive", actionId, connectionId }),
-        drive,
-        accounts,
-        false,
-      );
-    expect(driveErrors("create_folder", "acct_broker")).toEqual([
-      "send: Connected Google Drive accounts do not support Create subfolder. Choose a native Google Drive account for this action.",
-    ]);
-    expect(driveErrors("list_folder", "acct_broker")).toEqual([]);
-    expect(driveErrors("create_folder", "acct_native")).toEqual([]);
-    expect(driveErrors("create_folder", "ngc_unknown")).toEqual([]);
-    expect(
-      validateIntegrationActionNode(
-        actionNode({ ...ok.data, connectionId: "acct_broker" }),
-        catalog,
-        accounts,
-        false,
-      ),
-    ).toEqual([]);
-
-    const downloadCatalog: IntegrationCatalogEntryWithActions[] = [
-      {
-        ...drive[0]!,
         actions: [
           {
             id: "download_from_drive",
@@ -415,15 +353,10 @@ describe("integration action library and validation", () => {
       inputs: { items: [] },
     });
     expect(
-      validateIntegrationActionNode(
-        download,
-        downloadCatalog,
-        undefined,
-        false,
-      ),
+      validateIntegrationActionNode(download, downloadCatalog, false),
     ).toEqual([]);
     expect(
-      validateIntegrationActionNode(download, downloadCatalog, accounts, true),
+      validateIntegrationActionNode(download, downloadCatalog, true),
     ).toEqual(["send: Items is required."]);
     expect(
       validateIntegrationActionNode(
@@ -432,7 +365,6 @@ describe("integration action library and validation", () => {
           data: { ...download.data, inputs: { items: ["file"] } },
         },
         downloadCatalog,
-        accounts,
         true,
       ),
     ).toEqual([]);
@@ -483,9 +415,9 @@ describe("integration action library and validation", () => {
       };
       expect(getWorkflowErrors([valid], "o_rich", true)).toEqual([]);
       expect(blockRunErrors([valid], "send", "o_rich", true)).toEqual([]);
-      expect(
-        validateIntegrationActionNode(valid, richCatalog, accounts, true),
-      ).toEqual([]);
+      expect(validateIntegrationActionNode(valid, richCatalog, true)).toEqual(
+        [],
+      );
     }
     const outlookCatalog: IntegrationCatalogEntryWithActions[] = [
       { ...catalog[0]!, actions: richCatalog[0]!.actions },
@@ -509,18 +441,13 @@ describe("integration action library and validation", () => {
         data: { ...outlookSend.data, inputs: { recipients: [], ...extra } },
       };
       expect(
-        validateIntegrationActionNode(valid, outlookCatalog, accounts, true),
+        validateIntegrationActionNode(valid, outlookCatalog, true),
       ).toEqual([]);
       expect(getWorkflowErrors([valid], "o_outlook", true)).toEqual([]);
       expect(blockRunErrors([valid], "send", "o_outlook", true)).toEqual([]);
     }
     expect(
-      validateIntegrationActionNode(
-        outlookSend,
-        outlookCatalog,
-        accounts,
-        true,
-      ),
+      validateIntegrationActionNode(outlookSend, outlookCatalog, true),
     ).toEqual(["send: Recipients is required."]);
     expect(
       validateIntegrationActionNode(
@@ -532,17 +459,11 @@ describe("integration action library and validation", () => {
           },
         },
         outlookCatalog,
-        accounts,
         true,
       ),
     ).toEqual(["send: Recipients is required."]);
     expect(
-      validateIntegrationActionNode(
-        outlookSend,
-        outlookCatalog,
-        accounts,
-        false,
-      ),
+      validateIntegrationActionNode(outlookSend, outlookCatalog, false),
     ).toEqual([]);
     const blanks = {
       ...rich,
@@ -569,7 +490,6 @@ describe("integration action library and validation", () => {
           },
         },
         richCatalog,
-        accounts,
         true,
       ),
     ).toEqual([]);

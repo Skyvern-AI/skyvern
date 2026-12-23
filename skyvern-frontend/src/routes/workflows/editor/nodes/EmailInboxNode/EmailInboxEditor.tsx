@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { GmailAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
@@ -575,32 +575,20 @@ function EmailInboxEditorBody({
             fallback="The connected account used to read email."
           />
           {data.emailClient === "gmail" ? (
-            <CredentialSourceSelector
-              provider="gmail"
+            <GmailAccountSelector
               purpose={data.organizeAction ? "organize" : "read"}
               nodeId={blockId}
               credentialId={data.credentialId}
               credentialSource={data.credentialSource ?? "native"}
-              connectionId={data.connectionId ?? ""}
               disabled={!editable || readOnly}
-              onChange={(credentialSource, id) => {
-                if (credentialSource === "native") {
-                  updateCredentialId(id, {
-                    ...(data.credentialSource === "nango" || data.connectionId
-                      ? { credentialSource: "native", connectionId: "" }
-                      : {}),
-                    ...(id !== data.credentialId ? clearMessageId : {}),
-                  });
-                } else {
-                  update({
-                    credentialSource,
-                    connectionId: id,
-                    credentialId: "",
-                    ...leaveNativeGmail,
-                    ...clearedInboxFilters(data),
-                  });
-                }
-              }}
+              onChange={(id) =>
+                updateCredentialId(id, {
+                  ...(data.credentialSource === "nango" || data.connectionId
+                    ? { credentialSource: "native", connectionId: "" }
+                    : {}),
+                  ...(id !== data.credentialId ? clearMessageId : {}),
+                })
+              }
             />
           ) : (
             <MicrosoftOAuthCredentialSelector

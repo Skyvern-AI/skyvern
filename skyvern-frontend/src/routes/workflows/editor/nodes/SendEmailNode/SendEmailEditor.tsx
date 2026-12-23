@@ -29,7 +29,7 @@ import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTexta
 import { Badge } from "@/components/ui/badge";
 import CloudContext from "@/store/CloudContext";
 
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { GmailAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { type EmailTransport } from "@/routes/workflows/types/workflowTypes";
 
 import {
@@ -118,7 +118,6 @@ function SendEmailFields({
     transport,
     credentialId,
     credentialSource,
-    connectionId,
     replyToMessageId,
     cc,
     bcc,
@@ -458,32 +457,21 @@ function SendEmailFields({
             </Label>
             <HelpTooltip content="The email is sent from this account. Only accounts connected for sending on the Integrations page are listed." />
           </div>
-          <CredentialSourceSelector
-            provider="gmail"
+          <GmailAccountSelector
             purpose={data.replyToMessageId ? "reply" : "send"}
             nodeId={blockId}
             credentialId={credentialId}
             credentialSource={credentialSource ?? "native"}
-            connectionId={connectionId ?? ""}
             disabled={!editable}
-            onChange={(source, id) =>
-              update(
-                source === "native"
-                  ? {
-                      credentialSource: "native",
-                      connectionId: "",
-                      credentialId: id,
-                      ...(id &&
-                        credentialId &&
-                        id !== credentialId && { replyToMessageId: "" }),
-                    }
-                  : {
-                      credentialSource: "nango",
-                      connectionId: id,
-                      credentialId: "",
-                      replyToMessageId: "",
-                    },
-              )
+            onChange={(id) =>
+              update({
+                credentialSource: "native",
+                connectionId: "",
+                credentialId: id,
+                ...(id &&
+                  credentialId &&
+                  id !== credentialId && { replyToMessageId: "" }),
+              })
             }
           />
         </div>

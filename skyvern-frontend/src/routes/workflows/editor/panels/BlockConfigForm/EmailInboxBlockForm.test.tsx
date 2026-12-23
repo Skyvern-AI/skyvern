@@ -101,7 +101,6 @@ vi.mock("../../nodes/TaskNode/ParametersMultiSelect", () => ({
 }));
 
 import { usePendingCommitsStore } from "@/store/PendingCommitsStore";
-import { PageSlotsProvider } from "@/store/PageSlots";
 
 import { emailInboxNodeDefaultData } from "../../nodes/EmailInboxNode/types";
 import { EmailInboxBlockForm } from "./EmailInboxBlockForm";
@@ -180,45 +179,6 @@ describe("EmailInboxBlockForm", () => {
       "email-1",
       expect.objectContaining({ messageId: "" }),
     );
-  });
-
-  test("switching to Nango clears the native credential through serialization", async () => {
-    mockNodes.set("email-1", {
-      id: "email-1",
-      type: "emailInbox",
-      data: { ...emailInboxNodeDefaultData, credentialId: "native_test" },
-    });
-    render(
-      <PageSlotsProvider
-        value={{
-          brokerCredentialSelector: ({ onChange }) => (
-            <button onClick={() => onChange("nango", "nc_synthetic")}>
-              Select synthetic Gmail
-            </button>
-          ),
-        }}
-      >
-        <EmailInboxBlockForm blockId="email-1" />
-      </PageSlotsProvider>,
-    );
-    fireEvent.click(screen.getByText("Select synthetic Gmail"));
-    expect(updateNodeData).toHaveBeenCalledWith("email-1", {
-      credentialSource: "nango",
-      connectionId: "nc_synthetic",
-      credentialId: "",
-    });
-    const node = mockNodes.get("email-1");
-    if (!node?.data) throw new Error("Expected email inbox node");
-    Object.assign(node.data, updateNodeData.mock.lastCall?.[1]);
-    const { getWorkflowBlocks } = await vi.importActual<
-      typeof import("../../workflowEditorUtils")
-    >("../../workflowEditorUtils");
-    const saved = parse(stringify(getWorkflowBlocks([node as never], [])[0]));
-    expect(saved).toMatchObject({
-      credential_source: "nango",
-      connection_id: "nc_synthetic",
-      credential_id: null,
-    });
   });
 
   test("selecting a native Gmail account clears a stale connected-account ID", () => {
