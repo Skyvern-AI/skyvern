@@ -66,7 +66,17 @@ SheetConnectionStatus = Literal["opened", "no_access", "token_unavailable", "err
 
 async def _list_integrations(params: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
     user_id = human_user_id(get_request_principal(), ctx.organization_id)
-    integrations = [ember_payload(entry) for entry in await integrations_for_org(ctx.organization_id, user_id=user_id)]
+    entries = await integrations_for_org(ctx.organization_id, user_id=user_id)
+    integration_id = params.get("integration_id")
+    if not integration_id:
+        integrations = [ember_payload(entry, schemas=False) for entry in entries]
+    else:
+        integrations = [ember_payload(entry) for entry in entries if entry.id == integration_id]
+        if not integrations:
+            return {
+                "ok": False,
+                "error": f"No integration has the id `{integration_id}`; call without `integration_id` to list them.",
+            }
     return {"ok": True, "data": {"integrations": integrations, "count": len(integrations)}}
 
 

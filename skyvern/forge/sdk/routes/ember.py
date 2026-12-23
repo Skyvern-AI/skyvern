@@ -159,7 +159,11 @@ from skyvern.forge.sdk.ember.recoverable_failure import (
     merge_failure_into_context,
 )
 from skyvern.forge.sdk.ember.repair_origin_run import RepairOriginRefusal, resolve_repair_origin_binding
-from skyvern.forge.sdk.ember.request_policy import raw_secret_safety_log_fields, screen_raw_secret_safety
+from skyvern.forge.sdk.ember.request_policy import (
+    UNSCREENED_MESSAGE_PLACEHOLDER,
+    raw_secret_safety_log_fields,
+    screen_raw_secret_safety,
+)
 from skyvern.forge.sdk.ember.review_gate import parse_execution_receipts, serialize_execution_receipts
 from skyvern.forge.sdk.ember.running_browser import selected_running_browser_id
 from skyvern.forge.sdk.ember.runtime import close_browser_session_quietly
@@ -400,7 +404,6 @@ def _bind_ember_session_id(chat_id: str | EmberChat | None) -> Iterator[None]:
 
 
 EMBER_CODE_MODE_OPT_OUT_EVENT = "copilot_code_mode_opt_out"
-UNSCREENED_MESSAGE_PLACEHOLDER = "[Message unavailable because safety screening did not complete]"
 EMBER_RECOVERABLE_FAILURE_TERMINAL_REASON = "copilot_recoverable_failure"
 USER_CANCELLED_TERMINAL_REASON = "user_cancelled"
 TEST_END_TO_END_TURN_MESSAGE = "Test this workflow end to end."
@@ -5000,7 +5003,7 @@ async def ember_question_response(
                 if safety.status == "blocked":
                     raise HTTPException(
                         status_code=503,
-                        detail="The safety screen is unavailable. Please retry your answer.",
+                        detail="Your answer was not sent because the check for pasted passwords did not finish. Please try again.",
                         headers=_ember_eval_cost_headers(ledger),
                     )
                 if safety.status == "detected":
@@ -5219,7 +5222,7 @@ async def ember_steer(
         if safety.status == "blocked":
             raise HTTPException(
                 status_code=503,
-                detail="The safety screen is unavailable. Please retry your message.",
+                detail="Your message was not sent because the check for pasted passwords did not finish. Please try again.",
                 headers=cost_headers,
             )
         screened = EmberSteerMessage(

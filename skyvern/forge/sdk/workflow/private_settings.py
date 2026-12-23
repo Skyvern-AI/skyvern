@@ -8,7 +8,11 @@ import structlog
 from pydantic import BaseModel, ValidationError
 
 from skyvern.exceptions import SkyvernHTTPException
-from skyvern.forge.sdk.db.id import CREDENTIAL_PREFIX
+from skyvern.forge.sdk.db.id import (
+    CREDENTIAL_PREFIX,
+    GOOGLE_OAUTH_CREDENTIAL_PREFIX,
+    MICROSOFT_OAUTH_CREDENTIAL_PREFIX,
+)
 from skyvern.forge.sdk.workflow.models.parameter import (
     ContextParameter,
     CredentialParameter,
@@ -55,9 +59,19 @@ _OWNER_DEFINITION_FIELDS = frozenset(
         "connection_id",
         "browser_session_id",
         "payload",
+        "aws_access_key_id",
+        "azure_client_id",
+        "azure_tenant_id",
+        "sftp_username",
+        "custom_smtp_host",
+        "custom_smtp_username",
         *BLOCK_IMAGE_FIELDS,
         *_STEP_SECRET_FIELDS,
     }
+)
+# An id has 15 digits or more; a shorter number belongs to a name, such as an input `cred_1`.
+_CREDENTIAL_ID = re.compile(
+    rf"(?:{CREDENTIAL_PREFIX}|{GOOGLE_OAUTH_CREDENTIAL_PREFIX}|{MICROSOFT_OAUTH_CREDENTIAL_PREFIX})_\d{{15,}}"
 )
 
 
@@ -197,16 +211,25 @@ def _clear_owner_fields(definition: "WorkflowDefinition", owner_values: list[obj
         if isinstance(model, WorkflowParameter) and is_sensitive_workflow_parameter(model):
             owner_values.append(model.key)
         fields = type(model).model_fields
-        for name in _OWNER_DEFINITION_FIELDS & fields.keys():
-            value = getattr(model, name)
+        values = {name: getattr(model, name) for name in _OWNER_DEFINITION_FIELDS & fields.keys()}
+        # A step secret that is not a `{{ reference }}` is masked later, and a copy with a mask cannot be saved.
+        kept = {
+            name
+            for name, value in values.items()
+            if isinstance(value, str)
+            and (is_full_template_reference(value) or (value in input_keys and name not in _STEP_SECRET_FIELDS))
+        }
+        # A mail step that loses its login still connects to its server, so the server goes together with a fixed login.
+        # A server that stays gets the reader's login: fine as long as we choose every agent of the gallery.
+        login = {name for name in ("custom_smtp_username", "custom_smtp_password") if values.get(name)}
+        if not login or login & kept:
+            kept.add("custom_smtp_host")
+        for name, value in values.items():
             if name == "payload":
                 setattr(model, name, _without_credential_ids(value))
                 continue
             owner_values.append(value)
-            # A step secret that is not a `{{ reference }}` is masked later, and a copy with a mask cannot be saved.
-            if isinstance(value, str) and (
-                is_full_template_reference(value) or (value in input_keys and name not in _STEP_SECRET_FIELDS)
-            ):
+            if name in kept:
                 continue
             if not fields[name].is_required():
                 setattr(model, name, None)
@@ -226,20 +249,22 @@ def _clear_owner_fields(definition: "WorkflowDefinition", owner_values: list[obj
         owner_inputs.update(named)
         owner_values += [source for key in named for source in sources[key]]
     for model in models:
-        if isinstance(model, WorkflowParameter) and model.key in owner_inputs and model.default_value not in (None, ""):
-            model.default_value = None
+        if isinstance(model, WorkflowParameter):
+            model.default_value = _without_credential_ids(model.default_value)
+            if model.key in owner_inputs and model.default_value != "":
+                model.default_value = None
 
 
-def _without_credential_ids(value: object) -> object:
+def _without_credential_ids(value: Any) -> Any:
     if isinstance(value, dict):
-        return {key: _without_credential_ids(item) for key, item in value.items() if not _is_credential_id(item)}
+        return {key: _without_credential_ids(item) for key, item in value.items() if not _holds_credential_id(item)}
     if isinstance(value, list):
-        return [_without_credential_ids(item) for item in value if not _is_credential_id(item)]
-    return value
+        return [_without_credential_ids(item) for item in value if not _holds_credential_id(item)]
+    return None if _holds_credential_id(value) else value
 
 
-def _is_credential_id(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(f"{CREDENTIAL_PREFIX}_")
+def _holds_credential_id(value: object) -> bool:
+    return isinstance(value, str) and bool(_CREDENTIAL_ID.search(value))
 
 
 def _names_input(value: object, key: str) -> bool:

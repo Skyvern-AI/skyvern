@@ -1008,7 +1008,20 @@ def _summarize_tool_output(output: str) -> str:
         code = data.get("code")
         if isinstance(code, str) and code:
             synopsis["code_chars_elided"] = len(code)
-        for key in ("overall_status", "workflow_run_id", "failure_reason", "url", "message"):
+        for key in (
+            "overall_status",
+            "workflow_run_id",
+            "started_at",
+            "finished_at",
+            "execution_duration_seconds",
+            "live_credits_used",
+            "cached_credits_used",
+            "credits_accrued_so_far",
+            "credits_note",
+            "failure_reason",
+            "url",
+            "message",
+        ):
             val = data.get(key)
             if val is None or val == "":
                 continue

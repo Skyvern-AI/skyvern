@@ -1010,7 +1010,7 @@ Use Cases:
 - Use a connected service without automating its web page
 
 Notes:
-- The catalog lists each action's inputs and outputs. An action that needs a connected account fails the block without one.
+- The integration's own catalog entry lists each action's inputs and outputs. An action that needs a connected account fails the block without one.
 - google_sheets_read and google_sheets_write cover the Google Sheets actions; prefer them when one fits.
 
 ** POWER BI QUERY BLOCK (powerbi_query) **

@@ -152,7 +152,7 @@ RawSecretSafetyFailureKind = Literal[
 RawSecretSafetyAnsweredBy = Literal["primary", "fallback", "none"]
 _RAW_SECRET_SAFETY_TEMPLATE = "ember-raw-secret-safety"
 EMBER_RAW_SECRET_SAFETY_PROMPT_NAME = "workflow-copilot-raw-secret-safety"
-_RAW_SECRET_SAFETY_UNAVAILABLE_TURN = "[INPUT_UNAVAILABLE_SAFETY_SCREEN_INCOMPLETE]"
+UNSCREENED_MESSAGE_PLACEHOLDER = "[Message not saved: the password check did not finish]"
 _REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
 
 
@@ -200,12 +200,13 @@ def _validate_raw_secret_safety_verdict(
         return "none"
     if not verdict.citations:
         return "contradictory_verdict"
-    if len(set(verdict.citations)) != len(verdict.citations) or any(not citation for citation in verdict.citations):
+    if len(set(verdict.citations)) != len(verdict.citations) or any(
+        not citation.strip() for citation in verdict.citations
+    ):
         return "contradictory_verdict"
     if any(
-        citation == _REDACTED_SECRET_PLACEHOLDER
-        or not _verify_raw_secret_evidence(citation, original_user_message)
-        or citation not in screened_user_message
+        citation not in screened_user_message
+        or (citation != _REDACTED_SECRET_PLACEHOLDER and citation not in original_user_message)
         for citation in verdict.citations
     ):
         return "invalid_citation"
@@ -220,7 +221,7 @@ def _screen_unavailable(
 ) -> _RawSecretSafetyScreen:
     return _RawSecretSafetyScreen(
         status="blocked",
-        canonical_user_message=_RAW_SECRET_SAFETY_UNAVAILABLE_TURN,
+        canonical_user_message=UNSCREENED_MESSAGE_PLACEHOLDER,
         handling="block",
         failure_kind=failure_kind,
         latency_ms=latency_ms,
@@ -261,7 +262,6 @@ async def _exonerate_saved_credential_citations(citations: list[str], organizati
     return [citation for citation in citations if citation not in credential_ids]
 
 
-_MIN_RAW_SECRET_EVIDENCE_CHARS = 4
 _RAW_SECRET_EVIDENCE_BEFORE_URI_VALUE_BOUNDARIES = "=?&#"
 _RAW_SECRET_EVIDENCE_AFTER_URI_VALUE_BOUNDARIES = "&#"
 _RAW_SECRET_EVIDENCE_SENTENCE_PUNCTUATION = ".,;:!?"
@@ -361,7 +361,7 @@ def _raw_secret_evidence_spans(
     opening_boundaries: str = _RAW_SECRET_EVIDENCE_OPENING_BOUNDARIES,
     closing_boundaries: str = _RAW_SECRET_EVIDENCE_CLOSING_BOUNDARIES,
 ) -> list[tuple[int, int]]:
-    if not evidence or len(evidence) < _MIN_RAW_SECRET_EVIDENCE_CHARS:
+    if not evidence:
         return []
     message = user_message or ""
     url_candidate_spans = tuple(
@@ -405,12 +405,17 @@ def _redact_cited_secrets(message: str, citations: list[str]) -> str:
     spans: list[tuple[int, int]] = []
     for citation in citations:
         strict = set(_raw_secret_evidence_spans(citation, message))
-        for start, end in _raw_secret_evidence_spans(
-            citation, message, _RAW_SECRET_REDACTION_OPENING_BOUNDARIES, _RAW_SECRET_REDACTION_CLOSING_BOUNDARIES
-        ):
+        copies = (
+            _raw_secret_evidence_spans(
+                citation, message, _RAW_SECRET_REDACTION_OPENING_BOUNDARIES, _RAW_SECRET_REDACTION_CLOSING_BOUNDARIES
+            )
+            if strict
+            else [match.span() for match in re.finditer(re.escape(citation), message)]
+        )
+        for start, end in copies:
             if (start, end) not in strict:
-                # Matched only beside a curly quote or colon, so it may be the end of a longer secret
-                # (Hunter2:Portal!); redacting the whole space-delimited token leaves no part of either.
+                # Attached to other text (pw:Portal!, Hunter2:Portal!), so it may be part of a longer secret;
+                # redacting the whole space-delimited token leaves no part of either.
                 while start > 0 and not message[start - 1].isspace():
                     start -= 1
                 while end < len(message) and not message[end].isspace():
@@ -558,8 +563,9 @@ async def screen_raw_secret_safety(
         return _screen_unavailable(failure_kind, latency_ms, answered_by, hedged)
 
     if verdict.state == "detected":
-        cited = await _exonerate_saved_credential_citations(verdict.citations, organization_id)
-        exonerated = len(verdict.citations) - len(cited)
+        still_present = [citation for citation in verdict.citations if citation != _REDACTED_SECRET_PLACEHOLDER]
+        cited = await _exonerate_saved_credential_citations(still_present, organization_id)
+        exonerated = len(still_present) - len(cited)
         if cited:
             return _RawSecretSafetyScreen(
                 status="detected",
@@ -636,8 +642,15 @@ US_ONLY_EMBER_UNAVAILABLE = (
     "Ember is not available for an organization that only uses US models. You can edit the agent in the editor"
 )
 SAFETY_SCREEN_UNAVAILABLE_QUESTION = (
-    "I couldn't finish safety screening on that message, so I never read it. "
-    "That's a problem on my side, not something wrong with what you sent — please send it again."
+    "Skyvern checks each message for pasted passwords before I read it, so they don't end up in this chat. "
+    "That check didn't finish, so I haven't read your message. Please send it again."
+)
+SELF_HOSTED_MODEL_UNAVAILABLE_QUESTION = (
+    "I couldn't read your message because the AI model on this Skyvern server isn't set up or isn't responding. "
+    "In the server's .env file, check that LLM_KEY names a model and that its provider and API key are set. "
+    "If you set EMBER_LITE_LLM_KEY, check that one too. "
+    "Then restart the server (with Docker Compose, run docker compose up -d) and send your message again. "
+    "Setup steps: https://www.skyvern.com/docs/developers/self-hosted/overview#set-up-an-llm-provider"
 )
 # The login fields run-context init resolves as required (`_resolve_required_parameter_value` in context_manager).
 _WHOLE_FIELD_INPUT_RE = re.compile(r"\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}\s*|([A-Za-z_]\w*)")
@@ -1620,10 +1633,6 @@ def _clean_list(values: list[Any]) -> list[str]:
 
 def _raw_secret_detected(text: str) -> bool:
     return any(pattern.search(text or "") for pattern in RAW_SECRET_PATTERNS) or contains_email_password_pair(text)
-
-
-def _verify_raw_secret_evidence(evidence: str | None, user_message: str) -> bool:
-    return bool(_raw_secret_evidence_spans(evidence, user_message))
 
 
 def _coerce_clarification_reason(value: Any) -> ClarificationReason:
@@ -5009,7 +5018,12 @@ async def build_request_policy_trust_floor(
     # Only an unavailable screen withholds the turn. A screen that ran and cited redacts what it cited,
     # and the turn otherwise runs as normal.
     safety_blocked = safety.status == "blocked"
-    blocked_reply = f"{US_ONLY_EMBER_UNAVAILABLE}." if run_us_only_llm_key() else SAFETY_SCREEN_UNAVAILABLE_QUESTION
+    if run_us_only_llm_key():
+        blocked_reply = f"{US_ONLY_EMBER_UNAVAILABLE}."
+    elif safety.failure_kind in ("missing_handler", "provider_error") and not settings.is_cloud_environment():
+        blocked_reply = SELF_HOSTED_MODEL_UNAVAILABLE_QUESTION
+    else:
+        blocked_reply = SAFETY_SCREEN_UNAVAILABLE_QUESTION
     policy = RequestPolicy(
         authoring_intent="author_now",
         credential_input_kind="raw_secret" if raw_secret_present else "none",

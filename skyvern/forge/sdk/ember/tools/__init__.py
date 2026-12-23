@@ -333,6 +333,7 @@ from .run_execution import _composition_anti_bot_reason as _composition_anti_bot
 from .run_execution import _detect_non_retriable_nav_error as _detect_non_retriable_nav_error
 from .run_execution import (
     _diagnosis_repair_tool_error,
+    _gate_run_credits,
     _get_run_results,
 )
 from .run_execution import _read_progress_sources as _read_progress_sources
@@ -341,6 +342,7 @@ from .run_execution import _record_run_blocks_result as _record_run_blocks_resul
 from .run_execution import (
     _run_blocks_and_collect_debug,
     _run_blocks_span_data,
+    _run_credits_note,
     _verify_and_record_run_blocks_result,
 )
 from .run_execution import _watchdog_error_message as _watchdog_error_message
@@ -1414,11 +1416,13 @@ async def set_work_plan_tool(ctx: ToolContext[EmberContext], items: list[str]) -
 
 
 @function_tool(failure_error_function=ember_tool_failure, name_override="list_integrations")
-async def list_integrations_tool(ctx: RunContextWrapper) -> str:
+async def list_integrations_tool(ctx: RunContextWrapper, integration_id: str | None = None) -> str:
     """List every integration on the Integrations page with this organization's
-    connected accounts. Each entry has its `id`, `name`, `category`, `status`
-    (`live` or `comingSoon`), `kind` (how it connects) and, for OAuth entries, the
-    scopes it needs. `accounts` holds each connection's metadata, never its tokens
+    connected accounts. The list leaves out each action's `inputs` and `outputs` and
+    each trigger's `settings_schema` and `example_event`; pass an entry's `id` as
+    `integration_id` to get that one entry with them. Each entry has its `id`,
+    `name`, `category`, `status` (`live` or `comingSoon`), `kind` (how it connects)
+    and, for OAuth entries, the scopes it needs. `accounts` holds each connection's metadata, never its tokens
     or secrets: `[]` means nothing is connected and `null` means the entry has no
     per-organization connection. When `accounts` is `null` because the accounts are
     unknown, `accounts_unavailable` says why: `not_enabled` (the feature is off for
@@ -1431,8 +1435,8 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     or Microsoft access.
     Prefer a purpose-built native integration block over automating that connected
     service through its browser UI, and pass an active compatible connection's
-    `connection_id` in the block's account field. Not paginated; one call returns
-    every entry and connection.
+    `connection_id` in the block's account field. Not paginated; one call without
+    `integration_id` returns every entry and connection.
 
     Match on `scopes_granted`, not on `provider` alone: connections are granted per
     product, so a Sheets connection cannot read Gmail and binding it to a mail block
@@ -1471,7 +1475,7 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     `create_webhook_trigger` takes.
     """
     ember_ctx = ctx.context
-    arguments: dict[str, Any] = {}
+    arguments: dict[str, Any] = {"integration_id": integration_id}
     authority_error = _authority_tool_error(ember_ctx, "list_integrations")
     if authority_error:
         result = {"ok": False, "error": authority_error}
@@ -1863,6 +1867,12 @@ recorded build tests; browser_family is the stored family ("not_recorded" when n
 different browsers. A pass in one kind of browser is not evidence for a run in another, and the same
 browser_family does not mean the same browser: proxy and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
 with its browser. Toward the user, use the wording in browser; never name a vendor or family.
+started_at and finished_at are the latest attempt's start and finish; execution_duration_seconds is finished_at
+minus started_at, so it excludes queue time, and is present only for a finished run with both times in order.
+live_credits_used and cached_credits_used are the credits recorded on this run row across all its attempts (0 means
+none were recorded), credits_used is their sum, and child runs are not included. credits_accrued_so_far marks
+amounts of a run that is still going. When the account's credits are not metered or cannot be read, credits_note
+says why and the result has no credit amounts.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
 unavailable means that version cannot be proven, so no executed source is given."""
@@ -1908,9 +1918,18 @@ async def get_run_results_tool(
     first_page = block_cursor is None and row_keys is None
     # Stamped before the read so a frame queued while it awaits counts as newer and is kept.
     started = time.monotonic()
-    result = await _get_run_results(params, ember_ctx, read_live_page=first_page, skip_page_evidence=not first_page)
+    read = _get_run_results(params, ember_ctx, read_live_page=first_page, skip_page_evidence=not first_page)
+    # A cursor at offset 0 carries the run-level fields too, so it is gated like the first page.
+    carries_run_fields = row_keys is None and offset == 0
+    credits_note: str | None = None
+    if carries_run_fields:
+        result, credits_note = await asyncio.gather(read, _run_credits_note(ember_ctx.organization_id))
+    else:
+        result = await read
     record_tool_step_result_for_ctx(ember_ctx, "get_run_results", params, result)
     if result.get("ok") is not False:
+        if carries_run_fields:
+            result = {**result, "data": _gate_run_credits(result["data"], credits_note)}
         if first_page:
             enqueue_screenshot_from_result(
                 ember_ctx,
