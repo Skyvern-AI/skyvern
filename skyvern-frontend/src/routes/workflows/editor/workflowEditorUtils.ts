@@ -5563,6 +5563,7 @@ function convertParametersToParameterYAML(
             bitwarden_collection_id: parameter.bitwarden_collection_id,
             bitwarden_item_id: parameter.bitwarden_item_id,
             url_parameter_key: parameter.url_parameter_key,
+            totp_identifier: parameter.totp_identifier,
             bitwarden_client_id_aws_secret_key:
               parameter.bitwarden_client_id_aws_secret_key,
             bitwarden_client_secret_aws_secret_key:
@@ -5655,6 +5656,8 @@ function convertParametersToParameterYAML(
             parameter_type: WorkflowParameterTypes.OnePassword,
             vault_id: parameter.vault_id,
             item_id: parameter.item_id,
+            totp_field_name: parameter.totp_field_name,
+            totp_identifier: parameter.totp_identifier,
           };
         }
         case WorkflowParameterTypes.Azure_Vault_Credential: {
@@ -5731,6 +5734,7 @@ function convertBlocksToBlockYAML(
       label: block.label,
       continue_on_failure: block.continue_on_failure,
       next_loop_on_failure: block.next_loop_on_failure,
+      model: blockModelOverride(block.model),
       next_block_label: block.next_block_label,
       ignore_workflow_system_prompt:
         block.ignore_workflow_system_prompt ?? false,
@@ -5747,6 +5751,7 @@ function convertBlocksToBlockYAML(
           data_extraction_goal: block.data_extraction_goal,
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
+          complete_verification: block.complete_verification,
           data_schema: block.data_schema,
           error_code_mapping: block.error_code_mapping,
           max_retries: block.max_retries,
@@ -5770,6 +5775,7 @@ function convertBlocksToBlockYAML(
           prompt: block.prompt,
           url: block.url,
           max_steps: block.max_steps,
+          max_iterations: block.max_iterations,
           totp_identifier: block.totp_identifier,
           totp_verification_url: block.totp_verification_url,
           disable_cache: block.disable_cache ?? false,
@@ -5783,6 +5789,8 @@ function convertBlocksToBlockYAML(
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
           error_code_mapping: block.error_code_mapping,
+          max_steps_per_run: block.max_steps_per_run,
+          without_page_information: block.without_page_information,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
           ...blockEngineYAML(block, effectiveDefaultEngine),
         };
@@ -5828,8 +5836,11 @@ function convertBlocksToBlockYAML(
           url: block.url,
           title: block.title,
           navigation_goal: block.navigation_goal,
+          selector: block.selector,
+          ai_fallback: block.ai_fallback,
           error_code_mapping: block.error_code_mapping,
           max_retries: block.max_retries,
+          max_steps_per_run: block.max_steps_per_run,
           complete_on_download: block.complete_on_download,
           download_suffix: block.download_suffix,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
@@ -5847,7 +5858,6 @@ function convertBlocksToBlockYAML(
           url: block.url,
           title: block.title,
           ...blockEngineYAML(block, effectiveDefaultEngine),
-          model: blockModelOverride(block.model),
           navigation_goal: block.navigation_goal,
           error_code_mapping: block.error_code_mapping,
           max_retries: block.max_retries,
@@ -5860,6 +5870,9 @@ function convertBlocksToBlockYAML(
           disable_cache: block.disable_cache ?? false,
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
+          complete_verification: block.complete_verification,
+          complete_criterion_is_untrusted:
+            block.complete_criterion_is_untrusted,
           include_action_history_in_verification:
             block.include_action_history_in_verification,
         };
@@ -5901,6 +5914,8 @@ function convertBlocksToBlockYAML(
           disable_cache: block.disable_cache ?? false,
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
+          complete_verification: block.complete_verification,
+          skip_saved_profile: block.skip_saved_profile,
           include_action_history_in_verification:
             block.include_action_history_in_verification,
           ...blockEngineYAML(block, effectiveDefaultEngine),
@@ -5919,7 +5934,6 @@ function convertBlocksToBlockYAML(
         const blockYaml: ComputerUseBlockYAML = {
           ...base,
           block_type: "computer_use",
-          model: blockModelOverride(block.model),
           navigation_goal: block.navigation_goal,
           engine: block.engine,
           max_retries: block.max_retries,
@@ -5946,7 +5960,6 @@ function convertBlocksToBlockYAML(
           prompt: block.prompt,
           data_schema: block.data_schema,
           max_turns: block.max_turns,
-          model: blockModelOverride(block.model),
           tools: block.tools ?? null,
           error_code_mapping: block.error_code_mapping ?? null,
           ...(block.approved_destinations && {
@@ -5988,6 +6001,7 @@ function convertBlocksToBlockYAML(
                 aws_access_key_id: block.aws_access_key_id ?? "",
                 aws_secret_access_key: block.aws_secret_access_key ?? "",
                 region_name: block.region_name ?? "",
+                endpoint_url: block.endpoint_url ?? null,
               }),
               ...(block.download_target === "azure" && {
                 azure_storage_account_name:
@@ -6121,6 +6135,7 @@ function convertBlocksToBlockYAML(
           aws_access_key_id: block.aws_access_key_id ?? "",
           aws_secret_access_key: block.aws_secret_access_key ?? "",
           region_name: block.region_name ?? "",
+          endpoint_url: block.endpoint_url ?? null,
           azure_storage_account_name: block.azure_storage_account_name ?? "",
           azure_storage_account_key: block.azure_storage_account_key ?? "",
           azure_tenant_id: block.azure_tenant_id ?? "",
@@ -6218,7 +6233,6 @@ function convertBlocksToBlockYAML(
         const blockYaml: WebSearchBlockYAML = {
           ...base,
           block_type: "web_search",
-          model: blockModelOverride(block.model),
           query: block.query,
           provider: block.provider,
           num_results: block.num_results,
@@ -6244,6 +6258,7 @@ function convertBlocksToBlockYAML(
           follow_redirects: block.follow_redirects,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
           download_filename: block.download_filename,
+          save_response_as_file: block.save_response_as_file,
           secret_response_paths: serializeSecretResponsePaths(
             block.secret_response_paths ?? [],
           ),
@@ -6445,6 +6460,11 @@ function convert(
       finally_block_label: workflow.workflow_definition.finally_block_label,
       workflow_system_prompt:
         workflow.workflow_definition.workflow_system_prompt,
+      // The editor's text view refuses these two keys, so an exported file leaves them out.
+      ...(options?.asNewWorkflow && {
+        completion_contract: workflow.workflow_definition.completion_contract,
+        browser_settings: workflow.workflow_definition.browser_settings,
+      }),
     },
     is_saved_task: workflow.is_saved_task,
     status: workflow.status,
