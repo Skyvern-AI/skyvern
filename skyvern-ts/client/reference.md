@@ -87,6 +87,8 @@ await client.getWorkflowVersions("workflow_permanent_id", {
 <dd>
 
 Download the raw content of an artifact (supports bundled artifacts).
+
+Returns the decoded value when the content is valid JSON, otherwise the raw content as a `Uint8Array`.
 </dd>
 </dl>
 </dd>
