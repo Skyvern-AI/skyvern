@@ -35,9 +35,9 @@ export interface SendEmailBlockYaml {
     connection_id?: string;
     /** Gmail message ID to reply to in its original thread; requires send and read permissions. */
     reply_to_message_id?: string;
-    /** Cc recipients. Only with transport 'gmail'. */
+    /** Addresses that get a copy. Gmail and Outlook only. */
     cc?: string[];
-    /** Bcc recipients. Only with transport 'gmail'. */
+    /** Addresses that get a copy the other recipients cannot see. Gmail and Outlook only. */
     bcc?: string[];
 }
 
