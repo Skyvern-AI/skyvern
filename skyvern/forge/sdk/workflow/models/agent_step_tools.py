@@ -347,6 +347,10 @@ FILES_DESCRIPTION = (
     "files: names of this run's files (see read_run_data) to hand to the browser agent; it receives their values and "
     "can upload them."
 )
+BROWSER_TASK_DATA_SCHEMA_DESCRIPTION = (
+    "An object is applied to the returned data as a JSON Schema. A string, even one containing JSON, or a list is only "
+    "text for the browser agent."
+)
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
 FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."
 FAIL_ERROR_CODE_DESCRIPTION = (
