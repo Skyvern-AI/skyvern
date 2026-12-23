@@ -57,12 +57,17 @@ def _never_reached_chrome(exc: ExtensionRequestError | BrowserExtensionBrokerErr
     return exc.code == "RESOURCE_LIMIT" or queued
 
 
-def _helper_may_be_sent_again(exc: ExtensionRequestError | BrowserExtensionBrokerError) -> bool:
-    # Chrome may have run the helper before its reply timed out.
-    # Each extra copy adds an observer and some idle listeners.
+def _may_be_sent_again(exc: ExtensionRequestError | BrowserExtensionBrokerError) -> bool:
+    # Chrome may have run the command before its reply was lost.
+    # A second page helper adds only an observer and some idle listeners.
     if exc.code == "COMMAND_TIMEOUT":
         return not _chrome_command_timed_out(exc)
     return exc.code == "RESOURCE_LIMIT" or (exc.code == "INTERNAL" and "timed out" in exc.message)
+
+
+def _is_lost_tab(exc: BrowserExtensionError) -> bool:
+    """The error can arrive before the scope event, or without one when the tab stays shared."""
+    return isinstance(exc, (ExtensionRequestError, BrowserExtensionBrokerError)) and exc.code in _LOST_TAB_CODES
 
 
 def _reports_unsent_commands(extension_version: object) -> bool:
@@ -96,8 +101,11 @@ _CHILD_AUTO_ATTACH_PARAMS = {
     "filter": [{"type": "iframe", "exclude": False}],
 }
 _UNSUPPORTED_CHILD_TARGET_TYPES = {"service_worker", "shared_worker", "worker"}
+_LOST_TAB_CODES = frozenset(
+    {"TAB_NOT_FOUND", "TAB_NOT_SCOPED", "RESTRICTED_URL", "DEBUGGER_DETACHED", "LEASE_REQUIRED", "LEASE_HELD"}
+)
 _FRAME_COMMAND_SECONDS = 20.0
-_SILENT_FRAMES_IN_A_ROW = 3
+_SILENT_FRAMES_IN_A_ROW = 10
 _SILENT_FRAME_PAUSE_SECONDS = 2.0
 _LONGEST_SILENT_FRAME_PAUSE_SECONDS = 20.0
 _QUEUE_TIMEOUT_PREFIX = "Chrome debugger command timed out before it could start: "
@@ -169,7 +177,7 @@ class _TabState:
         self.silent_frames: dict[str, float] = {}
         self.silent_in_a_row = 0
         self.silent_frame_turn = asyncio.Lock()
-        self.silent_frame_pause = _SILENT_FRAME_PAUSE_SECONDS
+        self.unchecked_frame_turn = asyncio.Lock()
         self.auto_attach: dict[str, dict[str, Any]] = {}
         self.documents: dict[str | None, int] = {}
 
@@ -571,7 +579,7 @@ class ExtensionCdpAdapter:
                     args, generation=generation, retry_is_current=helper_is_current
                 )
             except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
-                if not _helper_may_be_sent_again(exc) or not helper_is_current():
+                if not _may_be_sent_again(exc) or not helper_is_current():
                     raise
                 await asyncio.sleep(_RETRY_PAUSE_SECONDS)
                 if not helper_is_current():
@@ -615,7 +623,9 @@ class ExtensionCdpAdapter:
                 and (retry_is_current is None or retry_is_current())
             )
 
-        async with tab.setup_lock:
+        # A command whose target is gone fails at once, without a place in the line.
+        line: AbstractAsyncContextManager[None] = tab.setup_lock if setup_is_current() else nullcontext()
+        async with line:
             while True:
                 if not setup_is_current():
                     raise _CommandSuperseded("CDP_ERROR", "The command target is no longer available.")
@@ -643,16 +653,21 @@ class ExtensionCdpAdapter:
         silent_in_a_row = tab.silent_in_a_row
         answers = silent_in_a_row < _SILENT_FRAMES_IN_A_ROW
         if answers:
+            # The extension waits only 2 s for this command, and the frame already has these values.
+            check = {
+                "tabId": tab_id,
+                "sessionId": session_id,
+                "method": "Target.setAutoAttach",
+                "params": tab.auto_attach.get(session_id, dict(_CHILD_AUTO_ATTACH_PARAMS)),
+            }
             try:
-                # The extension waits only 2 s for this command, and the frame already has these values.
-                await self._request_debugger(
-                    {
-                        "tabId": tab_id,
-                        "sessionId": session_id,
-                        "method": "Target.setAutoAttach",
-                        "params": tab.auto_attach.get(session_id, dict(_CHILD_AUTO_ATTACH_PARAMS)),
-                    }
-                )
+                try:
+                    await self._request_debugger(check)
+                except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
+                    if _never_reached_chrome(exc) or not _may_be_sent_again(exc):
+                        raise
+                    await asyncio.sleep(_RETRY_PAUSE_SECONDS)
+                    await self._request_debugger(check)
             except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
                 if _never_reached_chrome(exc):
                     raise
@@ -684,6 +699,9 @@ class ExtensionCdpAdapter:
                 tab.silent_frames[args["sessionId"]] = now
                 tab.silent_in_a_row = 0
             tab.answered_at = now
+            if frame_setup and _chrome_command_timed_out(exc):
+                # Page reads can use the tab before the next silent frame does.
+                await asyncio.sleep(_RETRY_PAUSE_SECONDS)
             raise
         tab.answered_at = monotonic()
         return result
@@ -1010,6 +1028,8 @@ class ExtensionCdpAdapter:
 
         newly_attached: list[tuple[int, str, int]] = []
         deferred_tabs: list[tuple[dict, int]] = []
+        remaining_tabs: list[tuple[int, int]] = []
+        lost_tab_error: BrowserExtensionError | None = None
         connection_generation = self._connection_generation
         try:
             for tab in tabs:
@@ -1021,15 +1041,22 @@ class ExtensionCdpAdapter:
                     continue
                 try:
                     attached = await self._ensure_attached(tab, generation=generation)
-                except ExtensionRequestError as exc:
-                    if not _is_page_changed_cancellation(exc):
+                except BrowserExtensionError as exc:
+                    if _is_page_changed_cancellation(exc):
+                        remaining_tabs.append((tab_id, generation))
+                    elif _is_lost_tab(exc):
+                        lost_tab_error = exc
+                    else:
                         raise
                     deferred_tabs.append((tab, generation))
                     continue
                 if attached is not None:
+                    remaining_tabs.append((tab_id, generation))
                     target_id, is_new = attached
                     if is_new:
                         newly_attached.append((tab_id, target_id, generation))
+            if lost_tab_error is not None and not any(self._scope_is_current(*tab) for tab in remaining_tabs):
+                raise lost_tab_error
         except BaseException:
             self._auto_attach = previous_auto_attach
             for attached_tab_id, _, _ in reversed(newly_attached):
@@ -1443,12 +1470,19 @@ class ExtensionCdpAdapter:
         def is_pending() -> bool:
             return child_session_id in self._pending_child_sessions and self._scope_is_current(tab_id, generation)
 
-        silent = False
-        turn: AbstractAsyncContextManager[Any] = nullcontext()
-        while self._auto_attach:
+        pause = 0.0
+        turn: AbstractAsyncContextManager[None] = nullcontext()
+        while True:
             async with turn:
-                if silent and is_pending():
-                    await asyncio.sleep(tab.silent_frame_pause)
+                ask_at = monotonic() + pause
+                while (
+                    self._auto_attach
+                    and is_pending()
+                    and (monotonic() < ask_at or (pause and tab.unchecked_frame_turn.locked()))
+                ):
+                    await asyncio.sleep(_RETRY_PAUSE_SECONDS)
+                if not self._auto_attach:
+                    return
                 try:
                     await self._send_debugger_command(
                         {
@@ -1461,20 +1495,17 @@ class ExtensionCdpAdapter:
                         retry_is_current=is_pending,
                     )
                 except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
-                    if _chrome_command_timed_out(exc):
-                        if silent:
-                            tab.silent_frame_pause = min(
-                                2 * tab.silent_frame_pause, _LONGEST_SILENT_FRAME_PAUSE_SECONDS
-                            )
-                        silent = True
-                    elif not _never_reached_chrome(exc):
+                    if not _chrome_command_timed_out(exc) and not _never_reached_chrome(exc):
                         raise
+                    # A resume can hold the tab's queue for 24 s, and Chrome never runs a frame that is only detached.
+                    if child_session_id in tab.auto_attach:
+                        pause = min(2 * pause or _SILENT_FRAME_PAUSE_SECONDS, _LONGEST_SILENT_FRAME_PAUSE_SECONDS)
+                        turn = tab.silent_frame_turn
+                    else:
+                        # A frame that was refused without a check may be healthy, so it goes before the silent ones.
+                        turn = tab.unchecked_frame_turn
                 else:
-                    if silent:
-                        tab.silent_frame_pause = _SILENT_FRAME_PAUSE_SECONDS
                     return
-            # A resume can hold the tab's queue for 24 s, and Chrome never runs a frame that is only detached.
-            turn = tab.silent_frame_turn
 
     async def _replay_buffered_child_events(self, child_session_id: str) -> None:
         events = self._pending_child_events.get(child_session_id, [])
@@ -1692,6 +1723,8 @@ class ExtensionCdpAdapter:
                 except BrowserExtensionError as exc:
                     same_connection = connection_generation == self._connection_generation
                     scope_is_current = self._scope_is_current(tab_id, generation)
+                    # The extension detaches such a tab itself. A detach from here could end one that stays shared.
+                    preserve_attachment = _is_lost_tab(exc)
                     if debugger_attached and _is_page_changed_cancellation(exc):
                         preserve_attachment = True
                         if same_connection and scope_is_current:

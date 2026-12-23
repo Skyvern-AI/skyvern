@@ -1436,6 +1436,9 @@ class AgentFunction:
         """
         return {artifact.artifact_id for artifact in artifacts}
 
+    def forget_authorization_decisions(self) -> None:
+        """Drop cached permission decisions in the current context. OSS caches none."""
+
     async def role_allows(self, principal: RequestPrincipal | None, action: str) -> bool:
         """Whether an enforced role grant allows ``action``; deployments without roles allow everything."""
         return True

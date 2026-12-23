@@ -4513,6 +4513,56 @@ class WorkflowRunsRepository(BaseRepository):
             workflow_runs = (await session.scalars(query)).all()
             return [convert_to_workflow_run(run) for run in workflow_runs]
 
+    @db_operation("get_small_workflow_run_output_parameters")
+    async def get_small_workflow_run_output_parameters(
+        self, workflow_run_id: str, max_text_length: int
+    ) -> list[WorkflowRunOutputParameter] | None:
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            length: ColumnElement[int] = func.length(cast(model.value, Text))
+            if session.bind.dialect.name == "postgresql":
+                length = case((func.pg_column_size(model.value) > max_text_length, max_text_length + 1), else_=length)
+            total = (
+                select(func.coalesce(func.sum(length), 0).label("size"))
+                .where(model.workflow_run_id == workflow_run_id)
+                .subquery()
+            )
+            query = (
+                select(total.c.size, model)
+                .select_from(total)
+                .outerjoin(model, and_(model.workflow_run_id == workflow_run_id, total.c.size <= max_text_length))
+                .order_by(model.created_at)
+            )
+            rows = (await session.execute(query)).all()
+            if rows[0][0] > max_text_length:
+                return None
+            return [
+                convert_to_workflow_run_output_parameter(parameter, self.debug_enabled)
+                for _, parameter in rows
+                if parameter is not None
+            ]
+
+    @db_operation("stream_workflow_run_output_texts", expected_errors=(OSError,))
+    async def stream_workflow_run_output_texts(
+        self, workflow_run_id: str, receive: Callable[[str, datetime, str | None], Awaitable[None]]
+    ) -> None:
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            try:
+                rows = await session.stream(
+                    select(model.output_parameter_id, model.created_at, cast(model.value, Text))
+                    .where(model.workflow_run_id == workflow_run_id)
+                    .order_by(model.created_at)
+                    .execution_options(yield_per=1)
+                )
+                async for output_parameter_id, created_at, text in rows:
+                    await receive(output_parameter_id, created_at, text)
+                    del text
+            finally:
+                if session.bind.dialect.name == "postgresql":
+                    # A pooled Postgres connection keeps a receive buffer as large as its largest row.
+                    await session.invalidate()
+
     @db_operation("get_workflow_run_output_parameters")
     async def get_workflow_run_output_parameters(
         self, workflow_run_id: str, prefer_capped: bool = False

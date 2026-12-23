@@ -645,6 +645,9 @@ async def _get_response_body_str(response: Response) -> str | None:
     ``_MAX_RESPONSE_READ_BYTES`` to avoid buffering large payloads
     solely for logging purposes.
     """
+    if int(response.headers.get("content-length", "0")) > _MAX_RESPONSE_READ_BYTES:
+        return None
+
     response_body = b""
     async for chunk in response.body_iterator:
         response_body += chunk
