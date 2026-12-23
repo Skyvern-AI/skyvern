@@ -37778,15 +37778,17 @@ async def test_select_combobox_duplicate_rows_still_verifies_commit() -> None:
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_commits_suggestion_rendered_twice() -> None:
-    # RED-first (SKY-15388): the type()->select_combobox redirect must gain the same collapse -- typing
-    # the duplicated row's exact text should commit through the redirect, not refuse.
+@pytest.mark.parametrize("editable", ["false", "true"])
+async def test_type_commits_suggestion_rendered_twice(editable: str) -> None:
+    """A list that opens inside editable content is hidden from the pick, or two copies of one row refuse it."""
     async with _content_page(_duplicate_suggestion_html(_DUPLICATE_STREET_ROWS)) as page:
+        await page.evaluate("(on) => { document.body.contentEditable = on; }", editable)
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "type").handler({"selector": "#addr", "text": "123 Maple Court"})
         assert r.status == "ok", r.content
         value = await page.eval_on_selector("#addr", "el => el.value")
         assert value == "123 Maple Court", value
+        assert await page.evaluate("() => window.__clicked_row_index") == 0, r.content
 
 
 _DISTINCT_VALUE_SAME_TEXT_ROWS: list[tuple[str, str | None]] = [
@@ -51597,10 +51599,22 @@ async def test_a_delivered_code_typed_as_is_is_not_echoed_once_the_page_spaces_i
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_type_into_a_contenteditable_is_read_back() -> None:
+    """Typed text is taken for a suggestion, our attributes are submitted with it, or a menu that replaces it is lost."""
     async with _content_page(_FIELD_ENTRY_MATRIX_HTML) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#rich", "text": "Some notes"})
+        r = await _tool(tools, "type").handler({"selector": "#rich", "text": "Some notes\nMore notes"})
+        links = "<ul><li><a href='#a'>A link</a></li><li><a href='#b'>B link</a></li></ul>"
+        await page.evaluate("(html) => rich.insertAdjacentHTML('beforeend', html)", links)
+        await page.evaluate("() => { go.onclick = () => { rich.innerHTML = rich.innerHTML; }; }")
+        await _tool(tools, "click").handler({"selector": "#go"})
+        listed = await _tool(tools, "observe").handler({})
+        submitted = await page.evaluate("rich.innerHTML")
+        menu = "<ul role='listbox'><li role='option'>A link</li><li role='option'>B link</li></ul>"
+        await page.evaluate("(html) => { go.onclick = () => { rich.innerHTML = html; }; }", menu)
+        opened = await _tool(tools, "click").handler({"selector": "#go"})
     assert r.status == "ok" and r.ok_class is None and not r.entry_unconfirmed, r.content
+    assert "a 'A link'" in listed.content and "data-tv3" not in submitted, submitted
+    assert "opened a menu of 2" in opened.content, opened.content
 
 
 @_skip_no_browser

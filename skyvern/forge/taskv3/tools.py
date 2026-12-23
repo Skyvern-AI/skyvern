@@ -3194,6 +3194,22 @@ _WITH_POINTER_ROOTS_JS = (
 )
 
 
+# Whether an element sits inside a rich-text editor, or inside a component in one. What sits there is submitted by the
+# page as it stands, so the snapshots and observe write nothing on it.
+_IN_EDITOR_JS = r"""(el) => {
+  try {
+    if (el.ownerDocument.designMode === 'on') return true;
+    for (let n = el; n; ) {
+      const up = n.parentElement;
+      if (up !== null && up.closest('[contenteditable]:not([contenteditable="false" i])') !== null) return true;
+      const root = n.getRootNode();
+      n = root.nodeType === 11 ? root.host : null;
+    }
+    return false;
+  } catch (e) { return false; }
+}"""
+
+
 # Document-plus-shadow equivalents of the DOM query APIs. Every reaction/commit probe below judges
 # what a Playwright action just did, and Playwright's selector engine pierces open shadow roots — so
 # a document-only probe reports "not an option" / "menu closed" / "did not commit" about elements
@@ -3202,6 +3218,9 @@ _PIERCED_QUERY_JS = (
     r"""
   const _shadowRoots = """
     + _SHADOW_ROOTS_JS
+    + r""";
+  const inEditor = """
+    + _IN_EDITOR_JS
     + r""";
   // Walked once per invocation: a probe calls these helpers several times, and the roots cannot
   // change between those calls.
@@ -3483,12 +3502,24 @@ _PIERCED_QUERY_JS = (
   // in reaction". Inside a shadow root we write nothing at all: stamping there makes a component
   // watching its own root re-render, destroying the marks just made and leaving the finders reading
   // a static list as a reaction. The WeakSet is the best carrier that costs no mutation, at one
-  // disclosed price -- a component that re-creates its own content by cloning reads as all-new.
+  // disclosed price -- a component that re-creates its own content by cloning reads as all-new. Text inside
+  // an editor takes the WeakSet too, because the page submits it with whatever attributes it carries.
   // Absent (a navigation cleared window) means "no snapshot", never "everything is new".
   const preMark = (el, inShadow) => {
-    if (inShadow) window.__tv3_pre.add(el);
+    const edited = inEditor(el);
+    if (inShadow || edited) window.__tv3_pre.add(el);
     else el.setAttribute('data-tv3-pre', '1');
+    if (!edited) return;
+    const key = textKey(el);
+    const same = window.__tv3_pre_text.get(key);
+    if (same) same.push(el);
+    else window.__tv3_pre_text.set(key, [el]);
   };
+  const textKey = (el) => el.tagName + ' ' + (el.textContent || '').replace(/\s+/g, ' ').trim();
+  // An editor redraws its content as new nodes. One is a redraw when an element with its tag and text was there before
+  // and has left the page; while that element stays, the same text elsewhere is new.
+  const redrawn = (el) => window.__tv3_pre_text instanceof Map && inEditor(el)
+    && (window.__tv3_pre_text.get(textKey(el)) || []).some((was) => !was.isConnected);
   // instanceof, not truthiness: a page that pre-defines __tv3_pre as an accessor keeps its own
   // object through preReset, and a `has: () => false` impostor would make every element read as a
   // reaction -- defeating the one distinction this guard exists to draw.
@@ -3500,13 +3531,14 @@ _PIERCED_QUERY_JS = (
   const preReset = () => {
     pQSA('[data-tv3-pre]').forEach((e) => e.removeAttribute('data-tv3-pre'));
     window.__tv3_pre = new WeakSet();
+    window.__tv3_pre_text = new Map();
     focusReset();
   };
   // A third class beside pre-existing and typing-revealed: rows a list rendered in reaction to the
   // FOCUS click. They are options the widget offered, not a filter it applied to the typed value, so
   // a match among them is picked under the open->observe->pick contract, not the typeahead's.
   const focusMark = (el, inShadow) => {
-    if (inShadow) { if (window.__tv3_focus instanceof WeakSet) window.__tv3_focus.add(el); }
+    if (inShadow || inEditor(el)) { if (window.__tv3_focus instanceof WeakSet) window.__tv3_focus.add(el); }
     else el.setAttribute('data-tv3-focus', '1');
   };
   const focusHas = (el) => {
@@ -3960,6 +3992,16 @@ _FIND_SUGGESTION_BODY_JS = (
       openNarrowed = rec.list.querySelectorAll(rowSel).length < rec.rows;
     }
   } catch (e) { openNarrowed = false; }
+  // What an editable field holds is its value, however new the nodes are, unless a row or list declared inside the
+  // field, or the popup the field points at, holds it.
+  const fieldPopups = declaredTargets(field);
+  const ownText = (e) => {
+    if (!field || !e.isContentEditable || !pContains(field, e)) return false;
+    for (let a = e; a !== field; a = composedParentElement(a)) {
+      if (a.matches(rowSel + ',' + LIST_SEL + ',[role="menuitem"]') || fieldPopups.includes(a)) return false;
+    }
+    return true;
+  };
   const cands = [];
   const skippedEls = [];
   for (const el of pScopeAll()) {
@@ -4014,7 +4056,7 @@ _FIND_SUGGESTION_BODY_JS = (
         stemOnly = [...want].some((w) => haveStems.has(stem(w)));
       }
     }
-    if (score <= 0 && !stemOnly) continue;
+    if ((score <= 0 && !stemOnly) || ownText(el)) continue;
     // Last, so a skipped node is one that scored (a wrapper around a region included). The nav veto keeps anything
     // navigational (it would leave the form) from being clicked unless it is explicitly an option.
     const skip = admitRow(el, txt, {
@@ -10030,8 +10072,12 @@ _FIND_MENU_JS = (
       return getComputedStyle(el).cursor === 'pointer' && !(up && getComputedStyle(up).cursor === 'pointer');
     } catch (e) { return false; }
   };
+  // What the page declares outranks a text match. A target outside every editor is dropped, because a toolbar button
+  // can point at the whole editor.
+  const popups = declaredTargets(trigger).filter((p) => inEditor(p));
+  const pageDeclares = (el) => declaresOption(el) || popups.some((p) => pContains(p, el));
   for (const el of pScopeAll()) {
-    if (reuse !== 'any' && (preHas(el) || focusHas(el))) continue;
+    if (reuse !== 'any' && (preHas(el) || focusHas(el) || (redrawn(el) && !pageDeclares(el)))) continue;
     const tag = el.tagName;
     const box = rowBox(el);
     if (!box) {
@@ -12894,7 +12940,7 @@ async (__tv3TextArgs) => {
     // obtain one, and a throw from either is itself a refusal. An element outside the document is
     // also refused; we have nothing to gain by marking one.
     try { rootNow = Node.prototype.getRootNode.call(el); } catch (e) { return null; }
-    if (!rootNow || rootNow.nodeType === 11) return null;
+    if (!rootNow || rootNow.nodeType === 11 || inEditor(el)) return null;
     try { if (!Node.prototype.contains.call(document, el)) return null; } catch (e) { return null; }
     pageCodeEpoch++;
     el.setAttribute('data-tv3', m);
@@ -13109,6 +13155,9 @@ async (__tv3TextArgs) => {
     lastAnchor = { sel: sel, trail: [{ scope: host, ctrl: ctrl, target: el }].concat(hostTrail) };
     return sel;
   };
+  const inEditor = """
+    + _IN_EDITOR_JS
+    + r""";
   const _slottedTextOf = """
     + _SLOTTED_TEXT_JS
     + r""";
@@ -13459,19 +13508,21 @@ async (__tv3TextArgs) => {
     let bind = '';
     if (!selector) {
       // Observe never writes inside a shadow root: a mark there provokes the re-render that destroys
-      // it. A control no verified selector names is listed by its live handle alone, so a replaced
-      // node goes stale instead of being re-found.
-      if (host) {
+      // it. Nor inside an editor, whose content the page submits. A control no verified selector names is
+      // listed by its live handle alone, so a replaced node goes stale instead of being re-found.
+      const editorText = inEditor(el);
+      if (host || editorText) {
         anchorsMinted.length = 0;
         lastAnchor = null;
-        if (naturalWhy === 'duplicated' || naturalWhy === 'anonymous') selector = hostAnchored(el, host);
+        // Not in an editor: an edit moves another control into the position this names.
+        if (!editorText && (naturalWhy === 'duplicated' || naturalWhy === 'anonymous')) selector = hostAnchored(el, host);
         // A host marked during this attempt is accounted for whether or not the attempt produced a
         // selector: a marker nobody is bound to still has to be counted, and re-checked, after the walk.
         for (const a of anchorsMinted) { a.ctrls = []; mintedOn.push(a); anchorRecords.push(a); }
         if (selector) {
           for (const a of anchorRecords) { if (selector.indexOf(attr('data-tv3', a.m)) === 0) { a.ctrls.push({ el: el, rec: null }); anchorRecs.push(a); } }
         } else {
-          if (pointerRoot) { pointerDropped++; continue; }
+          if (pointerRoot && !editorText) { pointerDropped++; continue; }
           selector = '';
           bind = positionPath(el);
           if (!bind) { dropped++; continue; }
@@ -24451,13 +24502,18 @@ def build_browser_tools(
         except Exception:
             return False
 
+    async def _read_held_text(page: Any, selector: str, typed: str) -> str | None:
+        # `typed` with line breaks can only be compared with a read that keeps them.
+        read = await _read_typed_text(page.locator(selector).first) if "\n" in typed else None
+        return read[0] if read else await _read_field_value(page, selector)
+
     async def _entry_read_back(
         page: Any, selector: str, text: str, *, variant: str, echo: bool, before: str | None = None
     ) -> ToolResult:
         # The one exit for a write no other check read: a single read, and one re-read only on a mismatch, since a
         # page may finish formatting a beat after the write.
         record_entry_variant(variant)
-        held = await _read_field_value(page, selector)
+        held = await _read_held_text(page, selector, text)
         if held == text:
             return entry_outcome(selector, EntryMatch.SAME, shown=None)
         try:
@@ -24469,7 +24525,7 @@ def build_browser_tools(
         match = compare_text(text, held, before, exact=exact)
         if match is not None and match not in (EntryMatch.SAME, EntryMatch.REFORMATTED):
             await asyncio.sleep(0.15)
-            held = await _read_field_value(page, selector)
+            held = await _read_held_text(page, selector, text)
             match = compare_text(text, held, before, exact=exact)
         shown = _masked_echo(held) if held is not None and not exact else None
         result = entry_outcome(selector, match, shown=shown)
@@ -24533,6 +24589,7 @@ def build_browser_tools(
         one_time_code = await _is_one_time_code_field(page, selector, text)
         release_url = await _field_release_url(page, selector) if one_time_code else None
         collateral: list[list[str]] = []
+        lines_before = await _read_held_text(page, selector, text) if "\n" in text else None
         try:
             pick, pre_value, pre_own, reach = await _type_and_commit(
                 page, selector, text, rounds=3, focus_fallback=True, collateral=collateral
@@ -24570,7 +24627,7 @@ def build_browser_tools(
                 date_error, settled, _ = await _settle_date_group(
                     page, selector, text.strip(), date_group, echo=not text_is_secret
                 )
-                held = await _read_field_value(page, selector)
+                held = await _read_held_text(page, selector, text)
                 # A segment shows its value padded ("9" as "09"); the settle already compared the group by integer,
                 # and a confirmed segment there is the write landing.
                 landed = _typed_text_landed(held, text) or (
@@ -24776,7 +24833,7 @@ def build_browser_tools(
             # The settle above already read the group back against its own segment values.
             return ToolResult.ok(f"typed into {selector}")
         return await _entry_read_back(
-            page, selector, text, variant="text", echo=not text_is_secret, before=pre_value or None
+            page, selector, text, variant="text", echo=not text_is_secret, before=lines_before or pre_value or None
         )
 
     async def _anchor_typeable(page: Any, selector: str) -> bool:
