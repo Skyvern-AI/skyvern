@@ -7,6 +7,7 @@ import secrets
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import partial
+from time import monotonic
 from typing import Any, Literal, Protocol
 
 import structlog
@@ -46,6 +47,23 @@ def _is_page_changed_cancellation(exc: BaseException) -> bool:
     )
 
 
+def _chrome_command_timed_out(exc: ExtensionRequestError | BrowserExtensionBrokerError) -> bool:
+    return exc.code == "COMMAND_TIMEOUT" and exc.message.startswith("Chrome debugger command timed out: ")
+
+
+def _never_reached_chrome(exc: ExtensionRequestError | BrowserExtensionBrokerError) -> bool:
+    queued = exc.code == "COMMAND_TIMEOUT" and exc.message.startswith(_QUEUE_TIMEOUT_PREFIX)
+    return exc.code == "RESOURCE_LIMIT" or queued
+
+
+def _helper_may_be_sent_again(exc: ExtensionRequestError | BrowserExtensionBrokerError) -> bool:
+    # Chrome may have run the helper before its reply timed out.
+    # Each extra copy adds an observer and some idle listeners.
+    if exc.code == "COMMAND_TIMEOUT":
+        return not _chrome_command_timed_out(exc)
+    return exc.code == "RESOURCE_LIMIT" or (exc.code == "INTERNAL" and "timed out" in exc.message)
+
+
 def _reports_unsent_commands(extension_version: object) -> bool:
     """Builds before 0.2.10 use the while-running message for commands that never reached Chrome."""
     try:
@@ -77,8 +95,9 @@ _CHILD_AUTO_ATTACH_PARAMS = {
     "filter": [{"type": "iframe", "exclude": False}],
 }
 _UNSUPPORTED_CHILD_TARGET_TYPES = {"service_worker", "shared_worker", "worker"}
-_CHILD_AUTO_ATTACH_TIMEOUT_SECONDS = 3.0
-_CHILD_DETACH_TIMEOUT_SECONDS = 2.0
+_FRAME_COMMAND_SECONDS = 20.0
+_QUEUE_TIMEOUT_PREFIX = "Chrome debugger command timed out before it could start: "
+_RETRY_PAUSE_SECONDS = 0.5
 _NAVIGATION_METHODS = frozenset({"Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"})
 _NAVIGATION_EVENT_BUFFER_LIMIT = 2000
 _NAVIGATION_SENSITIVE_EVENT_BUFFER_LIMIT = 2000
@@ -106,19 +125,26 @@ _ROOT_TARGET_GATE_METHODS = {
     "Target.getTargets",
     "Target.setDiscoverTargets",
 }
-_COMMAND_STATE_KEYS = {
-    "Emulation.setFocusEmulationEnabled": "Emulation.setFocusEmulationEnabled",
-    "Emulation.setEmulatedMedia": "Emulation.setEmulatedMedia",
-    "Target.setAutoAttach": "Target.setAutoAttach",
-    "Page.setLifecycleEventsEnabled": "Page.setLifecycleEventsEnabled",
-    "Page.enable": "Page",
-    "Page.disable": "Page",
-    "Runtime.enable": "Runtime",
-    "Runtime.disable": "Runtime",
-    "Log.enable": "Log",
-    "Log.disable": "Log",
-    "Network.enable": "Network",
-    "Network.disable": "Network",
+_SETUP_METHODS = {
+    "Emulation.setEmulatedMedia",
+    "Emulation.setFocusEmulationEnabled",
+    "Fetch.enable",
+    "Fetch.disable",
+    "Log.enable",
+    "Log.disable",
+    "Network.enable",
+    "Network.disable",
+    "Network.getResponseBody",
+    "Page.addScriptToEvaluateOnNewDocument",
+    "Page.createIsolatedWorld",
+    "Page.enable",
+    "Page.disable",
+    "Page.getFrameTree",
+    "Page.setLifecycleEventsEnabled",
+    "Runtime.enable",
+    "Runtime.disable",
+    "Runtime.runIfWaitingForDebugger",
+    "Target.setAutoAttach",
 }
 
 
@@ -130,10 +156,17 @@ class TabReconnectEvent:
     new_target_id: str | None = None
 
 
-@dataclass
-class _CommandState:
-    latest: tuple[str, dict[str, Any]]
-    in_flight: int = 0
+class _TabState:
+    def __init__(self) -> None:
+        self.setup_lock = asyncio.Lock()
+        self.answered_at = 0.0
+        self.frame_timed_out_at = 0.0
+        self.expired_frames: set[str] = set()
+        self.documents: dict[str | None, int] = {}
+
+
+class _CommandSuperseded(ExtensionRequestError):
+    """The tab can disappear while a queued child is still pending."""
 
 
 class _ExtensionRelay(Protocol):
@@ -176,7 +209,7 @@ class ExtensionCdpAdapter:
         self._discover_targets = False
         self._attached_tabs: set[int] = set()
         self._unexposed_attached_tabs: set[int] = set()
-        self._command_states: dict[tuple[int, str | None, str], _CommandState] = {}
+        self._tab_states: dict[int, _TabState] = {}
         self._extension_version: object = None
         self._last_debugger_method: dict[int, str] = {}
         self._cancelled_mouse_presses: set[int] = set()
@@ -352,8 +385,29 @@ class ExtensionCdpAdapter:
             async with self._client_guard:
                 if self._client_ws is ws and ws not in self._closing_client_websockets:
                     self._client_ws = None
+                    attached_tabs = self._attached_tabs.copy()
                     self._reset_connection_state()
+                    # Chrome resumes paused frames when it detaches them from the debugger.
+                    if attached_tabs and self._relay.connected:
+                        for tab_id in attached_tabs:
+                            self._spawn(self._disable_auto_attach(tab_id), event="client.disconnect", tab_id=tab_id)
+                        # Start each request before a ready client can take the guard and suppress it.
+                        await asyncio.sleep(0)
         return ws
+
+    async def _disable_auto_attach(self, tab_id: int) -> None:
+        try:
+            await self._send_debugger_command(
+                {
+                    "tabId": tab_id,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True},
+                },
+                generation=None,
+                retry_is_current=lambda: self._client_ws is None,
+            )
+        except Exception as exc:  # noqa: BLE001 - Log only the error type during disconnect.
+            LOG.debug("browser_extension_auto_attach_disable_failed", error_type=type(exc).__name__)
 
     async def _handle_client_text(self, ws: web.WebSocketResponse, raw: str) -> None:
         try:
@@ -441,7 +495,9 @@ class ExtensionCdpAdapter:
 
         try:
             if is_navigation:
-                relay_result = await self._relay.request("debugger.send", args)
+                relay_result = await self._request_debugger(args)
+            elif is_page_change_bootstrap(method, params):
+                relay_result = await self._send_page_helper(args, generation=generation, is_current=session_is_current)
             else:
                 relay_result = await self._send_debugger_command(
                     args, generation=generation, retry_is_current=session_is_current
@@ -478,37 +534,135 @@ class ExtensionCdpAdapter:
             {"id": request_id, "sessionId": session_id, "result": relay_result.get("result", {})},
         )
 
+    async def _send_page_helper(
+        self, args: dict[str, Any], *, generation: int | None, is_current: Callable[[], bool]
+    ) -> dict[str, Any]:
+        tab_id = args["tabId"]
+        session_id = args.get("sessionId")
+        connection_generation = self._connection_generation
+        tab = self._tab_state(tab_id)
+        document = tab.documents.setdefault(session_id, 0)
+
+        def helper_is_current() -> bool:
+            return (
+                self._relay.connected
+                and self._connection_generation == connection_generation
+                and generation is not None
+                and self._scope_is_current(tab_id, generation)
+                and self._tab_states.get(tab_id) is tab
+                and tab.documents.get(session_id) == document
+                and is_current()
+            )
+
+        # Playwright keeps a failed helper installation for the life of the document.
+        attempt = 1
+        while True:
+            try:
+                return await self._send_debugger_command(
+                    args, generation=generation, retry_is_current=helper_is_current
+                )
+            except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
+                if not _helper_may_be_sent_again(exc) or not helper_is_current():
+                    raise
+                await asyncio.sleep(_RETRY_PAUSE_SECONDS)
+                if not helper_is_current():
+                    raise
+                attempt += 1
+                with contained_effect("browser_extension_page_helper_repeated"):
+                    LOG.info("browser_extension_page_helper_repeated", error_code=exc.code, attempt=attempt)
+
+    def _tab_state(self, tab_id: int) -> _TabState:
+        if tab_id not in self._tab_states:
+            self._tab_states[tab_id] = _TabState()
+        return self._tab_states[tab_id]
+
     async def _send_debugger_command(
         self,
         args: dict[str, Any],
         *,
         generation: int | None,
         retry_is_current: Callable[[], bool] | None = None,
-        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        tab_id = args["tabId"]
+        method = args["method"]
+        previous_method = self._last_debugger_method.get(tab_id)
+        self._last_debugger_method[tab_id] = method
+        exempt = is_page_change_exempt(method, args.get("params", {})) or (
+            method == "Input.insertText" and previous_method in ("Input.dispatchKeyEvent", "Input.insertText")
+        )
+        if method not in _SETUP_METHODS:
+            return await self._dispatch_debugger_command(
+                args, exempt=exempt, generation=generation, retry_is_current=retry_is_current
+            )
+
+        arrived_at = monotonic()
+        session_id = args.get("sessionId")
+        tab = self._tab_state(tab_id)
+
+        def setup_is_current() -> bool:
+            return (
+                self._tab_states.get(tab_id) is tab
+                and self._scope_is_current(tab_id, generation)
+                and (retry_is_current is None or retry_is_current())
+            )
+
+        async with tab.setup_lock:
+            while True:
+                if not setup_is_current():
+                    raise _CommandSuperseded("CDP_ERROR", "The command target is no longer available.")
+                waited = tab.frame_timed_out_at - arrived_at
+                # A queued resume must not outlive its frame's initialization script.
+                if session_id and waited > 0 and (waited >= _FRAME_COMMAND_SECONDS or session_id in tab.expired_frames):
+                    tab.expired_frames.add(session_id)
+                    raise ExtensionRequestError("COMMAND_TIMEOUT", f"{_QUEUE_TIMEOUT_PREFIX}{method}")
+                try:
+                    return await self._dispatch_debugger_command(
+                        args, exempt=exempt, generation=generation, retry_is_current=setup_is_current
+                    )
+                except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
+                    if not _never_reached_chrome(exc):
+                        raise
+                    await asyncio.sleep(_RETRY_PAUSE_SECONDS)
+
+    async def _request_debugger(self, args: dict[str, Any], *, hold: EventHold | None = None) -> dict[str, Any]:
+        tab = self._tab_state(args["tabId"])
+        sent_at = monotonic()
+        try:
+            result = await self._relay.request("debugger.send", args, hold=hold)
+        except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
+            if _never_reached_chrome(exc):
+                raise
+            now = monotonic()
+            # The extension runs one command per tab at a time, so a previous command can use up the timeout.
+            started_at = max(sent_at, tab.answered_at)
+            frame_setup = "sessionId" in args and args["method"] in _SETUP_METHODS
+            if frame_setup and _chrome_command_timed_out(exc) and now - started_at >= _FRAME_COMMAND_SECONDS:
+                tab.frame_timed_out_at = now
+                tab.expired_frames.clear()
+            tab.answered_at = now
+            raise
+        tab.answered_at = monotonic()
+        return result
+
+    async def _dispatch_debugger_command(
+        self,
+        args: dict[str, Any],
+        *,
+        exempt: bool,
+        generation: int | None,
+        retry_is_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         method = args["method"]
         params = args.get("params", {})
         tab_id = args["tabId"]
         connection_generation = self._connection_generation
-        state_name = _COMMAND_STATE_KEYS.get(method)
-        state_key = (tab_id, args.get("sessionId"), state_name) if state_name is not None else None
-        previous_method = self._last_debugger_method.get(tab_id)
-        self._last_debugger_method[tab_id] = method
-        exempt = is_page_change_exempt(method, params) or (
-            method == "Input.insertText" and previous_method in ("Input.dispatchKeyEvent", "Input.insertText")
-        )
         mouse_event = method == "Input.dispatchMouseEvent"
         if mouse_event and not exempt:
             self._cancelled_mouse_presses.discard(tab_id)
         hold = EventHold(tab_id) if exempt else None
-        command_state = None
-        if state_key is not None:
-            command_state = self._command_states.setdefault(state_key, _CommandState((method, params)))
-            command_state.latest = (method, params)
-            command_state.in_flight += 1
         try:
             try:
-                return await self._relay.request("debugger.send", args, timeout=timeout, hold=hold)
+                return await self._request_debugger(args, hold=hold)
             except ExtensionRequestError as exc:
                 if not _is_page_changed_cancellation(exc) or connection_generation != self._connection_generation:
                     raise
@@ -524,7 +678,6 @@ class ExtensionCdpAdapter:
                     or generation is None
                     or not self._scope_is_current(tab_id, generation)
                     or (retry_is_current is not None and not retry_is_current())
-                    or (command_state is not None and command_state.latest != (method, params))
                 ):
                     raise
                 message_kind = "before_start" if exc.message == PAGE_CHANGED_BEFORE_START_MESSAGE else "while_running"
@@ -532,7 +685,7 @@ class ExtensionCdpAdapter:
             try:
                 if hold is not None:
                     hold.activate()
-                result = await self._relay.request("debugger.send", args, timeout=timeout, hold=hold)
+                result = await self._request_debugger(args, hold=hold)
                 outcome = "success"
                 return result
             finally:
@@ -557,11 +710,6 @@ class ExtensionCdpAdapter:
         finally:
             if hold is not None:
                 hold.release()
-            if state_key is not None and command_state is not None:
-                command_state.in_flight -= 1
-                # Keep the latest request even after it finishes, until older commands can no longer retry.
-                if command_state.in_flight == 0 and self._command_states.get(state_key) is command_state:
-                    self._command_states.pop(state_key)
 
     async def _begin_navigation(self, tab_id: int) -> int:
         lock = self._navigation_locks.setdefault(tab_id, asyncio.Lock())
@@ -1046,6 +1194,12 @@ class ExtensionCdpAdapter:
         event_params = payload.get("params")
         if type(tab_id) is not int or not isinstance(method, str) or not isinstance(event_params, dict):
             return
+        # Navigation can delay delivery to Playwright, but the old document is already gone.
+        if method == "Runtime.executionContextsCleared" and not replaying_pending_event:
+            tab = self._tab_states.get(tab_id)
+            session_id = payload.get("sessionId")
+            if tab is not None and (session_id is None or isinstance(session_id, str)) and session_id in tab.documents:
+                tab.documents[session_id] += 1
         event_generation = self._connection_generation
         lock = self._navigation_locks.setdefault(tab_id, asyncio.Lock())
         async with lock:
@@ -1180,6 +1334,8 @@ class ExtensionCdpAdapter:
                 return
             await self._emit_to_sessions(method, event_params, outer_session_ids)
             self._registry.remove_child_session(child_session_id)
+            if tab_id in self._tab_states:
+                self._tab_states[tab_id].documents.pop(child_session_id, None)
             return
         await self._emit_to_sessions(method, event_params, outer_session_ids)
 
@@ -1202,7 +1358,6 @@ class ExtensionCdpAdapter:
                 },
                 generation=generation,
                 retry_is_current=lambda: child_session_id in self._pending_child_sessions,
-                timeout=_CHILD_AUTO_ATTACH_TIMEOUT_SECONDS,
             )
         except Exception as exc:
             LOG.debug(
@@ -1213,13 +1368,17 @@ class ExtensionCdpAdapter:
             )
             try:
                 await self._discard_buffered_child_events(tab_id, child_session_id)
-                await self._resume_and_detach_unserviceable_child(tab_id, child_session_id)
+                if not isinstance(exc, _CommandSuperseded):
+                    await self._resume_and_detach_unserviceable_child(
+                        tab_id, child_session_id, resume=event_params.get("waitingForDebugger") is not False
+                    )
             finally:
                 self._pending_child_sessions.discard(child_session_id)
             return
 
         if child_session_id not in self._pending_child_sessions or not self._auto_attach:
             await self._discard_buffered_child_events(tab_id, child_session_id)
+            await self._resume_and_detach_unserviceable_child(tab_id, child_session_id)
             self._pending_child_sessions.discard(child_session_id)
             return
         live_outer_session_ids = []
@@ -1264,9 +1423,12 @@ class ExtensionCdpAdapter:
                 continue
             buffered_child_session_ids.add(buffered_child_session_id)
         for buffered_child_session_id in buffered_child_session_ids:
-            await self._discard_buffered_child_events(tab_id, buffered_child_session_id)
-            self._pending_child_sessions.discard(buffered_child_session_id)
-            await self._resume_and_detach_unserviceable_child(tab_id, buffered_child_session_id)
+            self._pending_child_sessions.add(buffered_child_session_id)
+            try:
+                await self._discard_buffered_child_events(tab_id, buffered_child_session_id)
+                await self._resume_and_detach_unserviceable_child(tab_id, buffered_child_session_id)
+            finally:
+                self._pending_child_sessions.discard(buffered_child_session_id)
 
     async def _discard_unsupported_child(self, tab_id: int, child_session_id: str, target_info: dict) -> None:
         LOG.debug(
@@ -1279,33 +1441,40 @@ class ExtensionCdpAdapter:
         finally:
             self._pending_child_sessions.discard(child_session_id)
 
-    async def _resume_and_detach_unserviceable_child(self, tab_id: int, child_session_id: str) -> None:
+    async def _resume_and_detach_unserviceable_child(
+        self, tab_id: int, child_session_id: str, *, resume: bool = True
+    ) -> None:
+        if child_session_id not in self._pending_child_sessions:
+            return
+        if resume:
+            try:
+                await self._send_debugger_command(
+                    {
+                        "tabId": tab_id,
+                        "sessionId": child_session_id,
+                        "method": "Runtime.runIfWaitingForDebugger",
+                        "params": {},
+                    },
+                    generation=self._active_scope_generation(tab_id),
+                    retry_is_current=lambda: child_session_id in self._pending_child_sessions,
+                )
+            except _CommandSuperseded:
+                return
+            except Exception as exc:
+                LOG.debug(
+                    "browser_extension_child_resume_failed",
+                    method="Runtime.runIfWaitingForDebugger",
+                    error_type=type(exc).__name__,
+                )
+            if child_session_id not in self._pending_child_sessions:
+                return
         try:
-            await self._relay.request(
-                "debugger.send",
-                {
-                    "tabId": tab_id,
-                    "sessionId": child_session_id,
-                    "method": "Runtime.runIfWaitingForDebugger",
-                    "params": {},
-                },
-                timeout=_CHILD_DETACH_TIMEOUT_SECONDS,
-            )
-        except Exception as exc:
-            LOG.debug(
-                "browser_extension_child_resume_failed",
-                method="Runtime.runIfWaitingForDebugger",
-                error_type=type(exc).__name__,
-            )
-        try:
-            await self._relay.request(
-                "debugger.send",
+            await self._request_debugger(
                 {
                     "tabId": tab_id,
                     "method": "Target.detachFromTarget",
                     "params": {"sessionId": child_session_id},
                 },
-                timeout=_CHILD_DETACH_TIMEOUT_SECONDS,
             )
         except Exception as exc:
             LOG.debug(
@@ -1444,14 +1613,17 @@ class ExtensionCdpAdapter:
                     self._attached_tabs.add(tab_id)
                     self._unexposed_attached_tabs.discard(tab_id)
                     attachment_committed = True
-                except ExtensionRequestError as exc:
+                except BrowserExtensionError as exc:
+                    same_connection = connection_generation == self._connection_generation
+                    scope_is_current = self._scope_is_current(tab_id, generation)
                     if debugger_attached and _is_page_changed_cancellation(exc):
                         preserve_attachment = True
-                        if connection_generation == self._connection_generation and self._scope_is_current(
-                            tab_id, generation
-                        ):
+                        if same_connection and scope_is_current:
                             self._attached_tabs.add(tab_id)
                             self._unexposed_attached_tabs.add(tab_id)
+                    elif same_connection and not scope_is_current:
+                        cleanup_suppress_interrupts = False
+                        return None
                     raise
                 finally:
                     if (
@@ -1611,6 +1783,7 @@ class ExtensionCdpAdapter:
         await ws.close()
 
     def _forget_tab(self, tab_id: int) -> None:
+        self._tab_states.pop(tab_id, None)
         self._attached_tabs.discard(tab_id)
         self._unexposed_attached_tabs.discard(tab_id)
         self._opener_ids.pop(tab_id, None)
@@ -1642,8 +1815,11 @@ class ExtensionCdpAdapter:
             generation = self._begin_tab_scope(tab_id)
         return generation
 
-    def _scope_is_current(self, tab_id: int, generation: int) -> bool:
-        return self._scope_generations.get(tab_id) == generation and tab_id not in self._scope_tombstones
+    def _scope_is_current(self, tab_id: int, generation: int | None) -> bool:
+        if tab_id in self._scope_tombstones:
+            return False
+        # Disconnect cleanup has no generation, so a new announcement of the same tab does not end it.
+        return generation is None or self._scope_generations.get(tab_id) == generation
 
     def target_attachment_snapshot(self, target_id: str) -> bool:
         try:
@@ -1685,7 +1861,7 @@ class ExtensionCdpAdapter:
         self._pending_tab_reconnects.clear()
         self._attached_tabs.clear()
         self._unexposed_attached_tabs.clear()
-        self._command_states.clear()
+        self._tab_states.clear()
         self._last_debugger_method.clear()
         self._cancelled_mouse_presses.clear()
         self._attach_locks.clear()

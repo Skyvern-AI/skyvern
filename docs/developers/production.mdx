@@ -230,6 +230,7 @@ Delivery and the run are independent. Each attempt times out after 30 seconds. S
 | Response | Retried |
 |---|---|
 | Timeout, connection error, `5xx`, `403`, `408`, `425`, `429` | Yes |
+| `413` on an agent run | Sent again smaller, see [below](#when-your-endpoint-answers-413) |
 | Any other `4xx` | No, the attempt is final |
 
 For an agent run with a [retry policy](#retry-an-agent-run-automatically), the final webhook gets up to 15 of these 3-attempt deliveries. If every attempt fails, the run keeps its `status` and `output`. Nothing is lost.
@@ -252,6 +253,22 @@ curl "https://api.skyvern.com/v1/runs/tsk_v2_123" \
   -H "x-api-key: $SKYVERN_API_KEY"
 ```
 </CodeGroup>
+
+### When your endpoint answers 413
+
+If your endpoint answers an agent-run webhook with `413`, the payload is larger than it accepts. Skyvern sends the webhook again within the same 3 attempts, with the largest block outputs left out. In `output`, each one is replaced by a marker:
+
+```json
+{
+  "omitted": true,
+  "reason": "webhook_receiver_rejected_payload_size",
+  "output_key": "fetch_report_output",
+  "original_size_bytes": 8914247,
+  "retrieve": "GET /v1/runs/wr_123"
+}
+```
+
+Every other field and the smaller outputs arrive unchanged, and the request has a new signature and timestamp. Call `get_run` to read the full value of an omitted output. A payload your endpoint accepts is never changed. A replay does the same when your endpoint answers `413`.
 
 ### Replay a webhook
 
@@ -289,7 +306,7 @@ curl -X POST "https://api.skyvern.com/v1/runs/tsk_v2_123/retry_webhook" \
 ```
 </CodeGroup>
 
-A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, and `error`. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
+A replay makes one attempt and waits up to 60 seconds; a resend after a `413` on an agent run shares those 60 seconds. The response reports `status_code`, `latency_ms`, and `error`, which describe the last request sent. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry otherwise, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
 
 ### Retry an agent run automatically
 

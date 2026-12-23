@@ -1198,6 +1198,7 @@ class TestNewToolSummaries:
     def test_press_key_summary(self) -> None:
         result = {"ok": True, "data": {"key": "Enter"}}
         assert "Enter" in self._summarize("press_key", result)
+        assert self._summarize("press_key", {"ok": True, "data": {"key": "h"}}) == "Pressed a character"
 
 
 class TestObservationToolsSet:

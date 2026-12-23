@@ -516,6 +516,7 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye import dialog_handler
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus, GotoUrlAction, KeypressAction, WebAction
+from skyvern.webeye.actions.key_names import NON_TYPING_KEYS, split_key_chord
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_driver_errors import is_driver_error
 from skyvern.webeye.browser_engine import is_any_engine_error
@@ -6232,29 +6233,6 @@ _EXECUTED_CALL_DESCRIPTION_MAX_CHARS = 160
 _WITHHELD_CALL_DESCRIPTION = "(description withheld)"
 _WITHHELD_KEY = "(key withheld)"
 _DRIVE_CREDENTIAL_UNAVAILABLE_REASON = "Google Drive credential is not connected or is missing required scopes."
-_NON_TYPING_KEYS = frozenset(
-    {
-        "Enter",
-        "Tab",
-        "Escape",
-        "Backspace",
-        "Delete",
-        "Home",
-        "End",
-        "PageUp",
-        "PageDown",
-        "ArrowUp",
-        "ArrowDown",
-        "ArrowLeft",
-        "ArrowRight",
-        "Shift",
-        "Control",
-        "Alt",
-        "Meta",
-        "ControlOrMeta",
-        *(f"F{number}" for number in range(1, 13)),
-    }
-)
 
 
 def _withhold_typed_keys(action: Action, description: str) -> str:
@@ -6262,7 +6240,7 @@ def _withhold_typed_keys(action: Action, description: str) -> str:
     if not isinstance(action, KeypressAction):
         return description
     for key in action.keys:
-        if any(part not in _NON_TYPING_KEYS for part in key.split("+")):
+        if any(part.lower() not in NON_TYPING_KEYS for part in split_key_chord(key)):
             return (
                 description.removesuffix(key) + _WITHHELD_KEY
                 if description.endswith(key)

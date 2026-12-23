@@ -1103,7 +1103,7 @@ async def get_browser_session_action_logs(
             )
             continue
         try:
-            event = ActionLogEvent.model_validate_json(data)
+            event = sanitize_action_log_event(ActionLogEvent.model_validate_json(data))
             event_id = str(event.event_id)
             if event_id in seen_event_ids:
                 continue

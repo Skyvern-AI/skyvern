@@ -44,7 +44,7 @@ class StubRelay:
             BrowserExtensionBrokerError
             | BrowserExtensionNotConnectedError
             | ExtensionRequestError
-            | list[ExtensionRequestError]
+            | list[ExtensionRequestError | BrowserExtensionBrokerError]
             | asyncio.CancelledError,
         ] = {}
         self.send_started: dict[tuple[str | None, str], asyncio.Event] = {}
@@ -532,6 +532,20 @@ async def test_page_changed_read_has_two_identical_sends_and_one_response(
     assert relay.calls == [("debugger.send", args), ("debugger.send", args)]
 
 
+_UTILITY_HELPER = {
+    "expression": "(() => { const module = {};\nreturn new (module.exports.UtilityScript())(globalThis, false);\n})();",
+    "contextId": 1,
+}
+_INJECTED_HELPER = {
+    "expression": (
+        "(() => { const module = {};\n"
+        'return new (module.exports.InjectedScript())(globalThis, {"browserName":"chromium"});\n})();'
+    ),
+    "contextId": 0,
+}
+_QUEUE_TIMEOUT = "Chrome debugger command timed out before it could start: Runtime.evaluate"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "params", "code", "message", "attempts"),
@@ -559,26 +573,24 @@ async def test_page_changed_read_has_two_identical_sends_and_one_response(
         ("Input.insertText", {}, "RESTRICTED_URL", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 1),
         ("Runtime.callFunctionOn", {}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
         ("Runtime.evaluate", {"expression": "1"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
-        (
-            "Runtime.evaluate",
-            {
-                "expression": "(() => { const module = {};\nreturn new (module.exports.UtilityScript())(globalThis, false);\n})();",
-                "contextId": 1,
-            },
-            "COMMAND_TIMEOUT",
-            PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
-            2,
-        ),
-        (
-            "Runtime.evaluate",
-            {
-                "expression": '(() => { const module = {};\nreturn new (module.exports.InjectedScript())(globalThis, {"browserName":"chromium"});\n})();',
-                "contextId": 0,
-            },
-            "COMMAND_TIMEOUT",
-            PAGE_CHANGED_BEFORE_START_MESSAGE,
-            2,
-        ),
+        ("Runtime.evaluate", {"expression": "1", "contextId": 1}, "COMMAND_TIMEOUT", _QUEUE_TIMEOUT, 1),
+        ("Runtime.evaluate", {"expression": "1"}, "RESOURCE_LIMIT", "Too many requests.", 1),
+        *[
+            ("Runtime.evaluate", helper, code, message, attempts)
+            for helper in (_UTILITY_HELPER, _INJECTED_HELPER)
+            for code, message, attempts in (
+                ("COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 2),
+                ("COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 2),
+                ("COMMAND_TIMEOUT", _QUEUE_TIMEOUT, 2),
+                ("RESOURCE_LIMIT", "Too many requests.", 2),
+                ("INTERNAL", "extension request timed out: debugger.send", 2),
+                ("INTERNAL", "Unexpected error.", 1),
+                ("COMMAND_TIMEOUT", "Chrome debugger command timed out: Runtime.evaluate", 1),
+                ("CDP_ERROR", "Chrome rejected the CDP command.", 1),
+            )
+        ],
+        ("Runtime.evaluate", _UTILITY_HELPER, "COMMAND_TIMEOUT", _QUEUE_TIMEOUT, 6),
+        ("Runtime.evaluate", _INJECTED_HELPER, "COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 6),
         ("Runtime.runIfWaitingForDebugger", {}, "COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 1),
         ("Runtime.runIfWaitingForDebugger", {}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 2),
         ("Page.enable", {}, "RESTRICTED_URL", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
@@ -606,14 +618,28 @@ async def test_page_changed_read_has_two_identical_sends_and_one_response(
         ),
     ],
 )
-async def test_page_changed_retry_allowlist(method: str, params: dict, code: str, message: str, attempts: int) -> None:
+async def test_page_changed_retry_allowlist(
+    method: str, params: dict, code: str, message: str, attempts: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cdp_adapter_module, "_RETRY_PAUSE_SECONDS", 0)
     relay = StubRelay()
     registry = VirtualTargetRegistry()
     registry.register_tab(42, "about:blank", "")
     adapter = ExtensionCdpAdapter(registry, relay)
     adapter._send = AsyncMock()
     await adapter.handle_extension_event("extension.hello", {"extensionVersion": "0.2.10"})
-    relay.fail_send_keys[(None, method)] = ExtensionRequestError(code, message)
+
+    async def send_input(args: dict) -> None:
+        await adapter._send_debugger_command(
+            args, generation=adapter._active_scope_generation(42), retry_is_current=lambda: registry.has_tab(42)
+        )
+
+    if code == "RESOURCE_LIMIT":
+        relay.fail_send_keys[(None, method)] = BrowserExtensionBrokerError(code, message)
+    else:
+        relay.fail_send_keys[(None, method)] = [
+            ExtensionRequestError(code, message) for _ in range(max(1, attempts - 1))
+        ]
 
     await adapter._handle_client_text(
         None,  # type: ignore[arg-type]
@@ -630,15 +656,14 @@ async def test_page_changed_retry_allowlist(method: str, params: dict, code: str
             await adapter.handle_extension_event("extension.hello", version)
             relay.fail_next = ExtensionRequestError(code, message)
             with pytest.raises(ExtensionRequestError, match=message):
-                await adapter._send_debugger_command(
-                    {"tabId": 42, "method": method, "params": params}, generation=adapter._active_scope_generation(42)
-                )
+                await send_input({"tabId": 42, "method": method, "params": params})
+    elif attempts == 1:
+        assert response["error"] == {"code": -32000, "message": f"{code}: {message}"}
     else:
-        assert ("error" in response) is (attempts == 1)
+        assert response["result"] == {"forwardedMethod": method}
 
     if message != PAGE_CHANGED_BEFORE_START_MESSAGE or code != "COMMAND_TIMEOUT":
         return
-    generation = adapter._active_scope_generation(42)
     if method == "Input.dispatchMouseEvent" and params == {"type": "mousePressed"}:
         # Older builds cancel every queued event in the double-click.
         release = {"tabId": 42, "method": method, "params": {"type": "mouseReleased", "clickCount": 1}}
@@ -646,141 +671,210 @@ async def test_page_changed_retry_allowlist(method: str, params: dict, code: str
             relay.fail_next = ExtensionRequestError(code, message)
             args = {"tabId": 42, "method": method, "params": {"type": event, "clickCount": count}}
             with pytest.raises(ExtensionRequestError, match=message):
-                await adapter._send_debugger_command(args, generation=generation)
-        await adapter._send_debugger_command({"tabId": 42, "method": method, "params": params}, generation=generation)
+                await send_input(args)
+        await send_input({"tabId": 42, "method": method, "params": params})
         relay.fail_next = ExtensionRequestError(code, message)
-        await adapter._send_debugger_command(release, generation=generation)
+        await send_input(release)
         assert relay.calls[-2:] == [("debugger.send", release)] * 2
     if method == "Input.dispatchKeyEvent" and params["type"] == "keyUp":
         for text in ("é", "è"):
             relay.fail_next = ExtensionRequestError(code, message)
             args = {"tabId": 42, "method": "Input.insertText", "params": {"text": text}}
-            await adapter._send_debugger_command(args, generation=generation)
+            await send_input(args)
             assert relay.calls[-2:] == [("debugger.send", args)] * 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "params", "newer_method", "newer_params"),
+    ("method", "params", "failures", "newer_method", "newer_params"),
     [
         (
             "Target.setAutoAttach",
             {"autoAttach": True, "filter": [{"type": "iframe", "exclude": False}]},
+            [ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE)],
             "Target.setAutoAttach",
             {"autoAttach": False},
         ),
-        ("Page.setLifecycleEventsEnabled", {"enabled": True}, "Page.setLifecycleEventsEnabled", {"enabled": False}),
+        (
+            "Page.setLifecycleEventsEnabled",
+            {"enabled": True},
+            [ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE)],
+            "Page.setLifecycleEventsEnabled",
+            {"enabled": False},
+        ),
         (
             "Emulation.setFocusEmulationEnabled",
             {"enabled": True},
+            [ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE)],
             "Emulation.setFocusEmulationEnabled",
             {"enabled": False},
         ),
-        ("Emulation.setEmulatedMedia", {"media": "print"}, "Emulation.setEmulatedMedia", {"media": "screen"}),
-        ("Page.enable", {}, "Page.disable", {}),
-        ("Runtime.enable", {}, "Runtime.disable", {}),
-        ("Log.enable", {}, "Log.disable", {}),
-        ("Network.enable", {}, "Network.disable", {}),
+        (
+            "Emulation.setEmulatedMedia",
+            {"media": "print"},
+            [ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE)],
+            "Emulation.setEmulatedMedia",
+            {"media": "screen"},
+        ),
+        *[
+            (
+                f"{domain}.enable",
+                {},
+                [ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE)],
+                f"{domain}.disable",
+                {},
+            )
+            for domain in ("Page", "Runtime", "Log", "Network")
+        ],
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": "window.initialized = true;"},
+            [
+                BrowserExtensionBrokerError("RESOURCE_LIMIT", "Too many requests."),
+                ExtensionRequestError(
+                    "COMMAND_TIMEOUT",
+                    "Chrome debugger command timed out before it could start: Page.addScriptToEvaluateOnNewDocument",
+                ),
+            ],
+            "Runtime.runIfWaitingForDebugger",
+            {},
+        ),
+        (
+            "Runtime.runIfWaitingForDebugger",
+            {},
+            [
+                BrowserExtensionBrokerError("RESOURCE_LIMIT", "Too many requests."),
+                ExtensionRequestError(
+                    "COMMAND_TIMEOUT",
+                    "Chrome debugger command timed out before it could start: Runtime.runIfWaitingForDebugger",
+                ),
+            ],
+            "Runtime.enable",
+            {},
+        ),
+        (
+            "Network.enable",
+            {},
+            [BrowserExtensionBrokerError("RESOURCE_LIMIT", "Too many requests.")],
+            "Network.disable",
+            {},
+        ),
     ],
 )
-@pytest.mark.parametrize("identical", [False, True])
-@pytest.mark.parametrize("newer_in_flight", [False, True])
-async def test_page_changed_reissue_respects_latest_requested_state(
-    method: str, params: dict, newer_method: str, newer_params: dict, identical: bool, newer_in_flight: bool
+async def test_setup_command_keeps_its_place_while_it_is_sent_again(
+    adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    params: dict,
+    failures: list[ExtensionRequestError | BrowserExtensionBrokerError],
+    newer_method: str,
+    newer_params: dict,
 ) -> None:
-    if identical:
-        newer_method, newer_params = method, params
-    message = (
-        PAGE_CHANGED_BEFORE_START_MESSAGE if method.startswith("Emulation.") else PAGE_CHANGED_WHILE_RUNNING_MESSAGE
-    )
+    """A frame could start before its initialization script, and an old enable could undo a newer disable."""
+    monkeypatch.setattr(cdp_adapter_module, "_RETRY_PAUSE_SECONDS", 0)
+    adapter, relay, registry = adapter_server
+    registry.register_tab(42, "about:blank", "")
+    registry.register_child_session(42, "child", {"targetId": "frame", "type": "iframe"})
+    key = ("child", method)
+    relay.block_send_keys.add(key)
+    relay.fail_send_keys[key] = failures.copy()
+    first = {"sessionId": "child", "method": method, "params": params}
+    second = {"sessionId": "child", "method": newer_method, "params": newer_params}
+    older = ("debugger.send", {"tabId": 42, **first})
+    newer = ("debugger.send", {"tabId": 42, **second})
+
+    async with ClientSession() as client, client.ws_connect(adapter.cdp_ws_url) as ws:
+        await ws.send_json({"id": 1, **first})
+        await asyncio.wait_for(relay.send_started.setdefault(key, asyncio.Event()).wait(), 1)
+        await ws.send_json({"id": 2, **second})
+        await ws.send_json({"id": 3, "method": "Browser.getVersion"})
+        assert (await asyncio.wait_for(ws.receive_json(), 1))["id"] == 3
+        assert relay.calls == [older]
+
+        relay.release_send[key].set()
+        for request_id, sent_method in ((1, method), (2, newer_method)):
+            assert await asyncio.wait_for(ws.receive_json(), 1) == {
+                "id": request_id,
+                "sessionId": "child",
+                "result": {"forwardedMethod": sent_method},
+            }
+        assert relay.calls == [older] * (len(failures) + 1) + [newer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("invalidate", "method", "params", "during_pause"),
+    [
+        *[
+            (invalidate, method, params, during_pause)
+            for invalidate in ("scope", "session", "connection", "disconnect")
+            for method, params, during_pause in (
+                ("Page.getLayoutMetrics", {}, False),
+                ("Runtime.evaluate", _UTILITY_HELPER, False),
+                ("Runtime.evaluate", _UTILITY_HELPER, True),
+            )
+        ],
+        ("document", "Runtime.evaluate", _UTILITY_HELPER, False),
+        ("document", "Runtime.evaluate", _UTILITY_HELPER, True),
+        ("child-document", "Runtime.evaluate", _INJECTED_HELPER, True),
+        ("buffered-document", "Runtime.evaluate", _UTILITY_HELPER, False),
+        ("buffered-document", "Runtime.evaluate", _UTILITY_HELPER, True),
+    ],
+)
+async def test_page_changed_retry_requires_original_scope_session_and_connection(
+    invalidate: str, method: str, params: dict, during_pause: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cdp_adapter_module, "_RETRY_PAUSE_SECONDS", 0)
     relay = StubRelay()
     registry = VirtualTargetRegistry()
     registry.register_tab(42, "about:blank", "")
     adapter = ExtensionCdpAdapter(registry, relay)
-    adapter._send = AsyncMock()
-    key = (None, method)
-    relay.block_send_keys.add(key)
+    responses: list[dict] = []
+
+    async def record_response(_ws: object, response: dict) -> None:
+        responses.append(response)
+
+    adapter._send = record_response
     session_id = registry.root_session_id(42)
-    older = asyncio.create_task(
+    cleared: dict = {"tabId": 42, "method": "Runtime.executionContextsCleared", "params": {}}
+    if invalidate == "child-document":
+        session_id = "child-42"
+        registry.register_child_session(42, session_id, {"targetId": "frame-42", "type": "iframe"})
+        cleared["sessionId"] = session_id
+    key = (cleared.get("sessionId"), method)
+    relay.block_send_keys.add(key)
+    message = _QUEUE_TIMEOUT if during_pause else PAGE_CHANGED_BEFORE_START_MESSAGE
+    relay.fail_send_keys[key] = ExtensionRequestError("COMMAND_TIMEOUT", message)
+    command = asyncio.create_task(
         adapter._handle_client_text(
             None,  # type: ignore[arg-type]
             json.dumps({"id": 1, "sessionId": session_id, "method": method, "params": params}),
         )
     )
     await asyncio.wait_for(relay.send_started.setdefault(key, asyncio.Event()).wait(), 1)
-    release_older = relay.release_send.pop(key)
-    relay.send_started.pop(key)
-    relay.block_send_keys.remove(key)
-    newer_key = (None, newer_method)
-    if newer_in_flight:
-        relay.block_send_keys.add(newer_key)
-    newer = asyncio.create_task(
-        adapter._handle_client_text(
-            None,  # type: ignore[arg-type]
-            json.dumps({"id": 2, "sessionId": session_id, "method": newer_method, "params": newer_params}),
-        )
-    )
-    try:
-        if newer_in_flight:
-            await asyncio.wait_for(relay.send_started.setdefault(newer_key, asyncio.Event()).wait(), 1)
-        else:
-            await asyncio.wait_for(newer, 1)
-        relay.fail_send_keys[key] = ExtensionRequestError("COMMAND_TIMEOUT", message)
-        relay.block_send_keys.discard(newer_key)
-        release_older.set()
-        await asyncio.wait_for(older, 1)
-    finally:
-        if newer_in_flight:
-            relay.release_send[newer_key].set()
-        await asyncio.wait_for(newer, 1)
-
-    expected_commands = [(method, params), (newer_method, newer_params)]
-    if identical:
-        expected_commands.append((method, params))
-    assert [(args["method"], args["params"]) for op, args in relay.calls if op == "debugger.send"] == expected_commands
-    messages = [call.args[1] for call in adapter._send.await_args_list]
-    assert [m["id"] for m in messages] == ([1, 2] if newer_in_flight else [2, 1])
-    responses = {m["id"]: m for m in messages}
-    assert responses[2]["result"] == {"forwardedMethod": newer_method}
-    if identical:
-        assert responses[1]["result"] == {"forwardedMethod": method}
-    else:
-        assert responses[1]["error"] == {
-            "code": -32000,
-            "message": f"COMMAND_TIMEOUT: {message}",
-        }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("invalidate", ["scope", "session", "connection"])
-async def test_page_changed_retry_requires_original_scope_session_and_connection(invalidate: str) -> None:
-    relay = StubRelay()
-    registry = VirtualTargetRegistry()
-    registry.register_tab(42, "about:blank", "")
-    adapter = ExtensionCdpAdapter(registry, relay)
-    adapter._send = AsyncMock()
-    key = (None, "Page.getLayoutMetrics")
-    relay.block_send_keys.add(key)
-    relay.fail_send_keys[key] = ExtensionRequestError("COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE)
-    command = asyncio.create_task(
-        adapter._handle_client_text(
-            None,  # type: ignore[arg-type]
-            json.dumps({"id": 1, "sessionId": registry.root_session_id(42), "method": key[1]}),
-        )
-    )
-    await asyncio.wait_for(relay.send_started.setdefault(key, asyncio.Event()).wait(), 1)
+    if invalidate == "buffered-document":
+        await adapter._begin_navigation(42)
+    if during_pause:
+        relay.release_send[key].set()
+        await asyncio.sleep(0)  # Let the failed request reach its retry pause.
     if invalidate == "scope":
         adapter._revoke_tab_scope(42)
     elif invalidate == "session":
         registry.remove_tab(42)
-    else:
+    elif invalidate == "disconnect":
+        relay.connected = False
+    elif invalidate == "connection":
         adapter._connection_generation += 1
+    else:
+        await adapter.handle_extension_event("debugger.event", cleared)
+        if invalidate == "buffered-document":
+            assert adapter._navigation_events[42] == [cleared]
     relay.release_send[key].set()
     await asyncio.wait_for(command, 1)
 
-    assert len(relay.calls) == 1
-    adapter._send.assert_awaited_once()
-    assert "error" in adapter._send.call_args.args[1]
+    assert [args["method"] for _, args in relay.calls] == [method]
+    assert len(responses) == 1
+    assert responses[0]["error"]["message"] == f"COMMAND_TIMEOUT: {message}"
 
 
 @pytest.mark.asyncio
@@ -913,8 +1007,8 @@ async def test_unexposed_attachment_browser_close_releases_or_raw_reconnect_expo
         else:
             await ws.close()
             assert relay.released_tabs == []
-            relay.fail_next = ExtensionRequestError("CDP_ERROR", "already attached")
             async with client.ws_connect(adapter.cdp_ws_url) as reconnected:
+                relay.fail_next = ExtensionRequestError("CDP_ERROR", "already attached")
                 await reconnected.send_json(
                     {"id": 10, "method": "Target.setAutoAttach", "params": {"autoAttach": True}}
                 )
@@ -943,7 +1037,7 @@ async def test_child_auto_attach_reissues_while_only_pending_with_original_timeo
         assert "child-42" in adapter._pending_child_sessions
         with pytest.raises(KeyError):
             registry.resolve_session("child-42")
-        assert timeout == 3.0
+        assert timeout == 30.0
         return await original_request(op, args, timeout)
 
     relay.request = request_while_pending
@@ -1078,35 +1172,71 @@ async def test_create_target_survives_a_tab_added_event_that_lands_mid_attach(
 
 
 @pytest.mark.asyncio
-async def test_scope_revoked_during_frame_discovery_discards_the_attachment() -> None:
-    relay = StubRelay([{"tabId": 33, "url": "https://racy.example", "title": "Racy"}])
-    frame_key = (None, "Page.getFrameTree")
-    relay.block_send_keys.add(frame_key)
+@pytest.mark.parametrize("blocked", ["probe", "retrying-probe", "retrying-child"])
+async def test_scope_revoked_during_frame_discovery_discards_the_attachment(
+    monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    monkeypatch.setattr(cdp_adapter_module, "_RETRY_PAUSE_SECONDS", 0.01)
+    relay = StubRelay([{"tabId": 33, "url": "about:blank", "title": ""}])
     registry = VirtualTargetRegistry()
     adapter = ExtensionCdpAdapter(registry, relay)
-    generation = adapter._begin_tab_scope(33)
+    child = blocked == "retrying-child"
+    key = ("child", "Target.setAutoAttach") if child else (None, "Page.getFrameTree")
+    relay.block_send_keys.add(key)
+    started = relay.send_started.setdefault(key, asyncio.Event())
+    if blocked != "probe":
+        original_request = relay.request
 
-    attaching = asyncio.create_task(adapter._ensure_attached(relay.scoped_tabs[0], generation=generation))
-    await relay.send_started.setdefault(frame_key, asyncio.Event()).wait()
-    adapter._revoke_tab_scope(33)
-    relay.release_send.setdefault(frame_key, asyncio.Event()).set()
+        async def refuse_setup(op: str, args: dict, timeout: float = 30.0, *, hold: EventHold | None = None) -> dict:
+            if op == "debugger.send" and (args.get("sessionId"), args["method"]) == key:
+                relay.fail_send_keys[key] = BrowserExtensionBrokerError("RESOURCE_LIMIT", "Too many requests.")
+            return await original_request(op, args, timeout, hold=hold)
 
-    assert await attaching is None
+        relay.request = refuse_setup
+    if child:
+        registry.register_tab(33, "about:blank", "")
+        adapter._auto_attach = True
+        relay.block_attach_tab_id = 33
+
+    async with asyncio.timeout(1):
+        attaching = asyncio.create_task(adapter._ensure_attached(relay.scoped_tabs[0]))
+        if child:
+            await relay.attach_started.wait()
+            params = {"sessionId": "child", "targetInfo": {"type": "iframe", "targetId": "frame"}}
+            await adapter.handle_extension_event(
+                "debugger.event", {"tabId": 33, "method": "Target.attachedToTarget", "params": params}
+            )
+        await started.wait()
+        if child:
+            relay.release_attach.set()
+            started.clear()
+            relay.release_send[key].set()
+            await started.wait()
+        removing = asyncio.create_task(adapter.handle_extension_event("scope.tabRemoved", {"tabId": 33}))
+        if not child:
+            relay.release_send[key].set()
+        result, *_ = await asyncio.gather(attaching, removing, *adapter._background_tasks)
+
+    assert result is None
     assert 33 not in adapter._attached_tabs
+    assert not registry.has_tab(33)
     assert ("debugger.detach", {"tabId": 33}) in relay.calls
 
 
 @pytest.mark.asyncio
-async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs() -> None:
+@pytest.mark.parametrize("probe_error", [None, "TAB_NOT_SCOPED", "DEBUGGER_DETACHED", "not-connected"])
+async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs(probe_error: str | None) -> None:
     relay = StubRelay(
         [
             {"tabId": 33, "url": "https://first.example", "title": "First"},
             {"tabId": 34, "url": "https://revoked.example", "title": "Revoked"},
+            {"tabId": 35, "url": "about:blank", "title": ""},
         ]
     )
     relay.block_detach_tab_id = 34
     registry = VirtualTargetRegistry()
     adapter = ExtensionCdpAdapter(registry, relay)
+    adapter._reply = AsyncMock()
     original_request = relay.request
     revoked_detach_finished = asyncio.Event()
 
@@ -1115,7 +1245,12 @@ async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs()
     ) -> dict:
         result = await original_request(op, args, timeout)
         if op == "debugger.send" and args["tabId"] == 34 and args["method"] == "Page.getFrameTree":
+            if probe_error == "not-connected":
+                adapter._reset_connection_state()
+                raise BrowserExtensionNotConnectedError("Extension is not connected")
             adapter._revoke_tab_scope(34)
+            if probe_error:
+                raise ExtensionRequestError(probe_error, "Tab closed")
         if op == "debugger.detach" and args["tabId"] == 34:
             revoked_detach_finished.set()
         return result
@@ -1124,11 +1259,24 @@ async def test_auto_attach_scope_revocation_cancellation_rolls_back_prior_tabs()
     attaching = asyncio.create_task(
         adapter._set_auto_attach(None, 1, {"autoAttach": True}, None)  # type: ignore[arg-type]
     )
-    await relay.detach_started.wait()
+    await asyncio.wait_for(relay.detach_started.wait(), 1)
+    if probe_error == "not-connected":
+        relay.release_detach.set()
+        with pytest.raises(BrowserExtensionNotConnectedError):
+            await asyncio.wait_for(attaching, 1)
+        assert ("debugger.attach", {"tabId": 35}) not in relay.calls
+        return
+    if probe_error:
+        relay.release_detach.set()
+        await asyncio.wait_for(attaching, 1)
+        assert adapter._attached_tabs == {33, 35}
+        assert [args["tabId"] for op, args in relay.calls if op == "debugger.detach"] == [34]
+        assert [tab for tab in (33, 34, 35) if registry.has_tab(tab)] == [33, 35]
+        return
 
     attaching.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await attaching
+        await asyncio.wait_for(attaching, 1)
 
     relay.release_detach.set()
     await asyncio.wait_for(revoked_detach_finished.wait(), timeout=1)
@@ -1201,9 +1349,18 @@ async def test_tab_removal_tombstones_in_flight_background_attach() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queued_at", "screenshot_at", "expired"), [(0, 0, True), (0.01, 0, True), (0, 19.9, False), (0.1, 0, False)]
+)
 async def test_session_command_routes_to_relay_and_preserves_session_id(
     adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
+    monkeypatch: pytest.MonkeyPatch,
+    queued_at: float,
+    screenshot_at: float,
+    expired: bool,
 ) -> None:
+    now = 0.0
+    monkeypatch.setattr(cdp_adapter_module, "monotonic", lambda: now)
     adapter, relay, registry = adapter_server
     registry.register_tab(42, "https://example.com", "Example")
     session_id = registry.root_session_id(42)
@@ -1217,16 +1374,93 @@ async def test_session_command_routes_to_relay_and_preserves_session_id(
         await ws.send_json({"id": 6, "sessionId": "missing", "method": "Runtime.enable", "params": {}})
         missing = await receive_response(ws, 6)
 
-    assert relay.calls[-1] == (
-        "debugger.send",
-        {"tabId": 42, "method": "Runtime.evaluate", "params": {"expression": "1+1"}},
-    )
-    assert response == {"id": 5, "sessionId": session_id, "result": {"forwardedMethod": "Runtime.evaluate"}}
-    assert missing == {
-        "id": 6,
-        "sessionId": "missing",
-        "error": {"code": -32001, "message": "session not found"},
-    }
+        assert relay.calls[-1] == (
+            "debugger.send",
+            {"tabId": 42, "method": "Runtime.evaluate", "params": {"expression": "1+1"}},
+        )
+        assert response == {"id": 5, "sessionId": session_id, "result": {"forwardedMethod": "Runtime.evaluate"}}
+        assert missing == {
+            "id": 6,
+            "sessionId": "missing",
+            "error": {"code": -32001, "message": "session not found"},
+        }
+
+        for child in ("child", "sibling", "paused"):
+            registry.register_child_session(42, child, {"targetId": f"frame-{child}", "type": "iframe"})
+        blocked = ("child", "Page.enable")
+        relay.block_send_keys.add(blocked)
+        relay.fail_send_keys[blocked] = ExtensionRequestError(
+            "COMMAND_TIMEOUT", "Chrome debugger command timed out: Page.enable"
+        )
+        await ws.send_json({"id": 7, "sessionId": "child", "method": "Page.enable"})
+        await asyncio.wait_for(relay.send_started.setdefault(blocked, asyncio.Event()).wait(), 1)
+        immediate = [
+            (session_id, "Input.dispatchMouseEvent", {"type": "mousePressed"}),
+            (session_id, "Input.dispatchMouseEvent", {"type": "mouseReleased"}),
+            (session_id, "Page.navigate", {"url": "about:blank"}),
+            ("child", "Runtime.evaluate", {"expression": "1+1"}),
+            (session_id, "Runtime.callFunctionOn", {"functionDeclaration": "function() { return 1; }"}),
+            (session_id, "Runtime.evaluate", _UTILITY_HELPER),
+            (session_id, "Page.captureScreenshot", {}),
+            ("child", "Page.handleJavaScriptDialog", {"accept": True}),
+            (session_id, "Page.getLayoutMetrics", {}),
+        ]
+        for request_id, (target, method, params) in enumerate(immediate, 15):
+            await ws.send_json({"id": request_id, "sessionId": target, "method": method, "params": params})
+        for request_id, (target, method, _) in enumerate(immediate, 15):
+            assert await ws.receive_json(timeout=2) == {
+                "id": request_id,
+                "sessionId": target,
+                "result": {"forwardedMethod": method},
+            }
+        assert [
+            (args.get("sessionId", session_id), args["method"], args["params"]) for _, args in relay.calls[2:]
+        ] == immediate
+
+        now = queued_at
+        await ws.send_json({"id": 8, "sessionId": "child", "method": "Runtime.enable"})
+        await ws.send_json({"id": 9, "sessionId": "child", "method": "Log.enable"})
+        await ws.send_json({"id": 10, "sessionId": "sibling", "method": "Target.setAutoAttach"})
+        script = "Page.addScriptToEvaluateOnNewDocument"
+        resume = "Runtime.runIfWaitingForDebugger"
+        await ws.send_json({"id": 11, "sessionId": "paused", "method": script, "params": {"source": "1"}})
+        await ws.send_json({"id": 13, "method": "Browser.getVersion"})
+        assert (await ws.receive_json(timeout=2))["id"] == 13
+        now += 0.02
+        await ws.send_json({"id": 12, "sessionId": "paused", "method": resume})
+        network = ["Network.enable", "Fetch.enable", script, "Network.disable"]
+        for request_id, method in enumerate(network, 27):
+            params = {"source": "1", "runImmediately": True} if method == script else {}
+            await ws.send_json({"id": request_id, "sessionId": session_id, "method": method, "params": params})
+        await ws.send_json({"id": 24, "method": "Browser.getVersion"})
+        assert (await ws.receive_json(timeout=2))["id"] == 24
+        assert len(relay.calls) == 2 + len(immediate)
+        if screenshot_at:
+            now = screenshot_at
+            await ws.send_json({"id": 25, "sessionId": session_id, "method": "Page.captureScreenshot"})
+            assert (await ws.receive_json(timeout=2))["result"] == {"forwardedMethod": "Page.captureScreenshot"}
+        relay.calls.clear()
+        now = 20.01
+        relay.release_send[blocked].set()
+        replies = [await asyncio.wait_for(ws.receive_json(), 2) for _ in range(10)]
+        by_id = {reply["id"]: reply for reply in replies}
+        assert by_id[7]["error"]["message"] == "COMMAND_TIMEOUT: Chrome debugger command timed out: Page.enable"
+        frames = ["Runtime.enable", "Log.enable", "Target.setAutoAttach", script, resume]
+        assert [args["method"] for _, args in relay.calls] == (network if expired else frames + network)
+        for request_id, method in enumerate(network, 27):
+            assert by_id[request_id]["result"] == {"forwardedMethod": method}
+        for request_id, method in enumerate(frames, 8):
+            if expired:
+                assert by_id[request_id]["error"]["message"] == (
+                    f"COMMAND_TIMEOUT: Chrome debugger command timed out before it could start: {method}"
+                )
+            else:
+                assert by_id[request_id]["result"] == {"forwardedMethod": method}
+        await ws.send_json({"id": 26, "sessionId": "sibling", "method": "Target.setAutoAttach"})
+        assert (await receive_response(ws, 26))["result"] == {"forwardedMethod": "Target.setAutoAttach"}
+        await ws.send_json({"id": 31, "sessionId": "paused", "method": resume})
+        assert (await ws.receive_json(timeout=2))["result"] == {"forwardedMethod": resume}
+        assert relay.calls[-1][1]["sessionId"] == "paused"
 
 
 @pytest.mark.asyncio
@@ -2079,7 +2313,9 @@ async def test_overlapping_navigation_error_waits_for_earlier_response_before_fl
     navigation_count = 0
     original_request = relay.request
 
-    async def request_in_answer_order(op: str, args: dict, timeout: float = 30.0) -> dict:
+    async def request_in_answer_order(
+        op: str, args: dict, timeout: float = 30.0, *, hold: EventHold | None = None
+    ) -> dict:
         nonlocal navigation_count
         if op == "debugger.send" and args["method"] == "Page.navigate":
             navigation_count += 1
@@ -2156,7 +2392,9 @@ async def test_overlapping_navigation_responses_flush_interleaved_events_after_b
     navigation_count = 0
     original_request = relay.request
 
-    async def request_in_answer_order(op: str, args: dict, timeout: float = 30.0) -> dict:
+    async def request_in_answer_order(
+        op: str, args: dict, timeout: float = 30.0, *, hold: EventHold | None = None
+    ) -> dict:
         nonlocal navigation_count
         if op == "debugger.send" and args["method"] == "Page.navigate":
             navigation_count += 1
@@ -2235,7 +2473,9 @@ async def test_navigation_completion_does_not_flush_events_while_another_navigat
     navigation_count = 0
     original_request = relay.request
 
-    async def request_with_second_completion_first(op: str, args: dict, timeout: float = 30.0) -> dict:
+    async def request_with_second_completion_first(
+        op: str, args: dict, timeout: float = 30.0, *, hold: EventHold | None = None
+    ) -> dict:
         nonlocal navigation_count
         if op == "debugger.send" and args["method"] == "Page.navigate":
             navigation_count += 1
@@ -2532,19 +2772,28 @@ async def test_child_detach_during_post_registration_window_emits_and_unregister
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("probe", ["success", "failure", "queued", "auto-attach-off"])
 async def test_child_detach_before_probe_completes_is_swallowed_and_tombstones_initialization(
     adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
+    probe: str,
 ) -> None:
     adapter, relay, registry = adapter_server
     registry.register_tab(18, "https://example.com", "Example")
     child_session_id = "child-18"
     probe_key = (child_session_id, "Target.setAutoAttach")
-    relay.block_send_keys.add(probe_key)
+    blocked = ("sibling", "Page.enable") if probe == "queued" else probe_key
+    relay.block_send_keys.add(blocked)
+    if probe == "failure":
+        relay.fail_send_keys[probe_key] = ExtensionRequestError("CDP_ERROR", "Frame detached.")
 
     async with ClientSession() as client, client.ws_connect(adapter.cdp_ws_url) as ws:
         await ws.send_json({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": True}})
         await receive_response(ws, 1)
         await receive_event(ws, "Target.attachedToTarget")
+        if probe == "queued":
+            registry.register_child_session(18, "sibling", {"targetId": "sibling-frame", "type": "iframe"})
+            await ws.send_json({"id": 2, "sessionId": blocked[0], "method": blocked[1]})
+            await asyncio.wait_for(relay.send_started.setdefault(blocked, asyncio.Event()).wait(), 1)
 
         await adapter.handle_extension_event(
             "debugger.event",
@@ -2562,27 +2811,50 @@ async def test_child_detach_before_probe_completes_is_swallowed_and_tombstones_i
                         "canAccessOpener": False,
                         "browserContextId": "skyvern-default",
                     },
-                    "waitingForDebugger": False,
+                    "waitingForDebugger": probe == "auto-attach-off",
                 },
             },
         )
-        await asyncio.wait_for(relay.send_started.setdefault(probe_key, asyncio.Event()).wait(), 1)
+        if probe != "queued":
+            await asyncio.wait_for(relay.send_started.setdefault(probe_key, asyncio.Event()).wait(), 1)
+        assert child_session_id in adapter._pending_child_sessions
         initialization_task = next(task for task in adapter._background_tasks if not task.done())
 
-        await adapter.handle_extension_event(
-            "debugger.event",
-            {
-                "tabId": 18,
-                "method": "Target.detachedFromTarget",
-                "params": {"sessionId": child_session_id},
-            },
-        )
+        if probe == "auto-attach-off":
+            await ws.send_json({"id": 3, "method": "Target.setAutoAttach", "params": {"autoAttach": False}})
+            assert (await receive_response(ws, 3))["result"] == {}
+        else:
+            await adapter.handle_extension_event(
+                "debugger.event",
+                {
+                    "tabId": 18,
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": child_session_id},
+                },
+            )
         with pytest.raises(TimeoutError):
             await ws.receive_json(timeout=0.05)
 
-        relay.release_send[probe_key].set()
+        relay.release_send[blocked].set()
+        if probe == "queued":
+            assert (await asyncio.wait_for(receive_response(ws, 2), 1))["result"] == {"forwardedMethod": blocked[1]}
         await asyncio.wait_for(initialization_task, 1)
+        if probe == "queued":
+            assert all(args.get("sessionId") != child_session_id for _, args in relay.calls)
 
+    cleanup = [
+        args
+        for op, args in relay.calls
+        if op == "debugger.send" and args["method"] in {"Runtime.runIfWaitingForDebugger", "Target.detachFromTarget"}
+    ]
+    if probe == "auto-attach-off":
+        assert cleanup == [
+            {"tabId": 18, "sessionId": child_session_id, "method": "Runtime.runIfWaitingForDebugger", "params": {}},
+            {"tabId": 18, "method": "Target.detachFromTarget", "params": {"sessionId": child_session_id}},
+        ]
+    else:
+        assert cleanup == []
+    assert child_session_id not in adapter._pending_child_sessions
     with pytest.raises(KeyError):
         registry.resolve_session(child_session_id)
 
@@ -2659,8 +2931,10 @@ async def test_nested_child_attach_during_parent_probe_is_replayed_in_parent_fir
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
 async def test_nested_child_attach_is_detached_when_parent_probe_fails(
     adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
+    waiting: bool,
 ) -> None:
     adapter, relay, registry = adapter_server
     registry.register_tab(15, "https://parent.example", "Parent")
@@ -2692,7 +2966,7 @@ async def test_nested_child_attach_is_detached_when_parent_probe_fails(
                         "canAccessOpener": False,
                         "browserContextId": "skyvern-default",
                     },
-                    "waitingForDebugger": False,
+                    "waitingForDebugger": waiting,
                 },
             },
         )
@@ -2728,23 +3002,16 @@ async def test_nested_child_attach_is_detached_when_parent_probe_fails(
         with pytest.raises(KeyError):
             registry.resolve_session(grandchild_session_id)
 
-    assert (
-        "debugger.send",
-        {
-            "tabId": 15,
-            "sessionId": grandchild_session_id,
-            "method": "Runtime.runIfWaitingForDebugger",
-            "params": {},
-        },
-    ) in relay.calls
-    assert (
-        "debugger.send",
-        {
-            "tabId": 15,
-            "method": "Target.detachFromTarget",
-            "params": {"sessionId": grandchild_session_id},
-        },
-    ) in relay.calls
+    expected = [
+        {"tabId": 15, "sessionId": grandchild_session_id, "method": "Runtime.runIfWaitingForDebugger", "params": {}},
+        {"tabId": 15, "method": "Target.detachFromTarget", "params": {"sessionId": grandchild_session_id}},
+    ]
+    if waiting:
+        expected.append(
+            {"tabId": 15, "sessionId": parent_session_id, "method": "Runtime.runIfWaitingForDebugger", "params": {}}
+        )
+    expected.append({"tabId": 15, "method": "Target.detachFromTarget", "params": {"sessionId": parent_session_id}})
+    assert relay.calls[1:] == [("debugger.send", args) for args in expected]
 
 
 @pytest.mark.asyncio
@@ -2981,44 +3248,84 @@ async def test_child_auto_attach_failure_skips_session_and_navigation_lifecycle_
 
 
 @pytest.mark.asyncio
-async def test_slow_session_command_does_not_block_independent_session_command() -> None:
-    relay = StubRelay()
-    registry = VirtualTargetRegistry()
+async def test_slow_session_command_does_not_block_independent_session_command(
+    adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
+) -> None:
+    adapter, relay, registry = adapter_server
     registry.register_tab(16, "https://page.example", "Page")
     session_id = registry.root_session_id(16)
-    navigate_key = (None, "Page.navigate")
-    relay.block_send_keys.add(navigate_key)
-    adapter = ExtensionCdpAdapter(registry, relay)
-    await adapter.start()
-    try:
-        async with ClientSession() as client, client.ws_connect(adapter.cdp_ws_url) as ws:
-            await ws.send_json(
-                {
-                    "id": 1,
-                    "sessionId": session_id,
-                    "method": "Page.navigate",
-                    "params": {"url": "https://destination.example"},
-                }
-            )
-            await asyncio.wait_for(relay.send_started.setdefault(navigate_key, asyncio.Event()).wait(), 1)
+    registry.register_child_session(16, "child", {"targetId": "frame", "type": "iframe"})
 
-            await ws.send_json(
-                {
-                    "id": 2,
-                    "sessionId": session_id,
-                    "method": "Runtime.runIfWaitingForDebugger",
-                    "params": {},
-                }
-            )
-            fast_response = await receive_response(ws, 2)
-            assert fast_response["result"] == {"forwardedMethod": "Runtime.runIfWaitingForDebugger"}
+    navigate = (None, "Page.navigate")
+    blocked = ("child", "Page.enable")
+    relay.block_send_keys.update([navigate, blocked])
+    async with ClientSession() as client, client.ws_connect(adapter.cdp_ws_url) as ws:
 
-            relay.release_send.setdefault(navigate_key, asyncio.Event()).set()
-            navigate_response = await receive_response(ws, 1)
-            assert navigate_response["result"] == {"forwardedMethod": "Page.navigate"}
-    finally:
-        relay.release_send.setdefault(navigate_key, asyncio.Event()).set()
-        await adapter.stop()
+        async def send(request_id: int, session: str, method: str, **params: object) -> None:
+            await ws.send_json({"id": request_id, "sessionId": session, "method": method, "params": params})
+
+        await send(1, session_id, "Page.navigate", url="https://destination.example")
+        await asyncio.wait_for(relay.send_started.setdefault(navigate, asyncio.Event()).wait(), 1)
+        await send(2, session_id, "Runtime.runIfWaitingForDebugger")
+        fast = await asyncio.wait_for(receive_response(ws, 2), 1)
+        assert fast["result"] == {"forwardedMethod": "Runtime.runIfWaitingForDebugger"}
+        relay.release_send[navigate].set()
+        assert (await asyncio.wait_for(receive_response(ws, 1), 1))["result"] == {"forwardedMethod": "Page.navigate"}
+
+        for child in ("sibling", "detached"):
+            registry.register_child_session(16, child, {"targetId": f"frame-{child}", "type": "iframe"})
+        await send(3, "child", "Page.enable")
+        await asyncio.wait_for(relay.send_started.setdefault(blocked, asyncio.Event()).wait(), 1)
+        await send(4, session_id, "Runtime.enable")
+        cancelled = asyncio.create_task(
+            adapter._send_debugger_command(
+                {"tabId": 16, "method": "Log.enable"}, generation=1, retry_is_current=lambda: registry.has_tab(16)
+            )
+        )
+        await asyncio.sleep(0)
+        assert not cancelled.done()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(cancelled, 1)
+
+        relay.fail_send_keys[(None, "Input.insertText")] = ExtensionRequestError(
+            "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE
+        )
+        await send(10, session_id, "Input.dispatchKeyEvent", type="keyUp")
+        await send(5, "sibling", "Runtime.runIfWaitingForDebugger")
+        await send(11, session_id, "Input.insertText", text="a")
+        insertion = await asyncio.wait_for(receive_response(ws, 11), 1)
+        assert insertion["error"]["message"] == f"COMMAND_TIMEOUT: {PAGE_CHANGED_BEFORE_START_MESSAGE}"
+
+        await send(6, "detached", "Page.enable")
+        await send(7, session_id, "Network.getResponseBody")
+        await send(8, session_id, "Page.addScriptToEvaluateOnNewDocument", source="")
+        await send(9, session_id, "Page.getLayoutMetrics")
+        assert (await asyncio.wait_for(ws.receive_json(), 1))["result"] == {"forwardedMethod": "Page.getLayoutMetrics"}
+        detach = {"tabId": 16, "method": "Target.detachedFromTarget", "params": {"sessionId": "detached"}}
+        await asyncio.wait_for(adapter.handle_extension_event("debugger.event", detach), 1)
+        await asyncio.wait_for(receive_event(ws, "Target.detachedFromTarget"), 1)
+
+        expected = [
+            blocked,
+            (None, "Input.dispatchKeyEvent"),
+            (None, "Input.insertText"),
+            (None, "Page.getLayoutMetrics"),
+        ]
+        assert [(args.get("sessionId"), args["method"]) for _, args in relay.calls[2:]] == expected
+        relay.release_send[blocked].set()
+        replies = [await asyncio.wait_for(ws.receive_json(), 1) for _ in range(6)]
+        by_id = {reply["id"]: reply for reply in replies}
+        assert by_id[6]["error"]["message"].startswith("CDP_ERROR:")
+        queued = [
+            (None, "Runtime.enable"),
+            ("sibling", "Runtime.runIfWaitingForDebugger"),
+            (None, "Network.getResponseBody"),
+            (None, "Page.addScriptToEvaluateOnNewDocument"),
+        ]
+        assert [(args.get("sessionId"), args["method"]) for _, args in relay.calls[2:]] == expected + queued
+        for request_id, (_, method) in zip((3, 4, 5, 7, 8), [blocked, *queued], strict=True):
+            assert by_id[request_id]["result"] == {"forwardedMethod": method}
 
 
 @pytest.mark.asyncio
@@ -3073,19 +3380,19 @@ async def test_root_session_target_info_is_answered_locally_but_explicit_target_
         await ws.send_json({"id": 4, "sessionId": root_session_id, "method": "Runtime.evaluate", "params": {}})
         main_response = await receive_response(ws, 4)
 
-    assert local_response["result"]["targetInfo"]["targetId"] == "tab-13"
-    assert forwarded_response["result"] == {"forwardedMethod": "Target.getTargetInfo"}
-    assert main_response["result"] == {"forwardedMethod": "Runtime.evaluate"}
-    assert relay.calls == [
-        (
-            "debugger.send",
-            {"tabId": 13, "method": "Target.getTargetInfo", "params": {"targetId": "tab-13"}},
-        ),
-        (
-            "debugger.send",
-            {"tabId": 13, "method": "Runtime.evaluate", "params": {}},
-        ),
-    ]
+        assert local_response["result"]["targetInfo"]["targetId"] == "tab-13"
+        assert forwarded_response["result"] == {"forwardedMethod": "Target.getTargetInfo"}
+        assert main_response["result"] == {"forwardedMethod": "Runtime.evaluate"}
+        assert relay.calls == [
+            (
+                "debugger.send",
+                {"tabId": 13, "method": "Target.getTargetInfo", "params": {"targetId": "tab-13"}},
+            ),
+            (
+                "debugger.send",
+                {"tabId": 13, "method": "Runtime.evaluate", "params": {}},
+            ),
+        ]
 
 
 @pytest.mark.asyncio
@@ -3328,11 +3635,17 @@ async def test_unknown_root_and_extension_request_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", ["client", "reconnect", "extension"])
 async def test_second_client_rejected_and_disconnect_allows_future_client(
     adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
+    monkeypatch: pytest.MonkeyPatch,
+    disconnect: str,
 ) -> None:
-    adapter, _, registry = adapter_server
+    monkeypatch.setattr(cdp_adapter_module, "_RETRY_PAUSE_SECONDS", 0)
+    adapter, relay, registry = adapter_server
     registry.register_tab(20, "https://example.com", "Example")
+    adapter._attached_tabs.add(20)
+    registry.register_child_session(20, "child", {"targetId": "frame", "type": "iframe"})
 
     async with ClientSession() as client:
         first = await client.ws_connect(adapter.cdp_ws_url)
@@ -3340,12 +3653,50 @@ async def test_second_client_rejected_and_disconnect_allows_future_client(
         await second.receive(timeout=2)
         assert second.close_code == 4409
 
-        await adapter.on_extension_disconnect()
-        await first.receive(timeout=2)
-        assert first.close_code == 1001
+        key = ("child", "Page.enable")
+        relay.block_send_keys.add(key)
+        await first.send_json({"id": 1, "sessionId": "child", "method": "Page.enable"})
+        await asyncio.wait_for(relay.send_started.setdefault(key, asyncio.Event()).wait(), 1)
+        relay.calls.clear()
+        await first.send_json({"id": 2, "sessionId": "child", "method": "Runtime.enable"})
+        await first.send_json({"id": 3, "sessionId": "child", "method": "Runtime.runIfWaitingForDebugger"})
+        await first.send_json({"id": 4, "method": "Browser.getVersion"})
+        await receive_response(first, 4)
+        assert not relay.calls
+
+        if disconnect != "extension":
+            disable = (None, "Target.setAutoAttach")
+            relay.block_send_keys.add(disable)
+            relay.fail_send_keys[disable] = BrowserExtensionBrokerError("RESOURCE_LIMIT", "Too many requests.")
+            await first.close()
+            await asyncio.wait_for(relay.send_started.setdefault(disable, asyncio.Event()).wait(), 1)
+            assert relay.calls == [
+                (
+                    "debugger.send",
+                    {
+                        "tabId": 20,
+                        "method": "Target.setAutoAttach",
+                        "params": {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True},
+                    },
+                )
+            ]
+            if disconnect == "client":
+                adapter._resume_tab_scope(20)
+                relay.release_send[disable].set()
+                await asyncio.wait_for(asyncio.gather(*adapter._background_tasks), 1)
+                assert relay.calls == [relay.calls[0]] * 2
+        else:
+            await adapter.on_extension_disconnect()
+            await first.receive(timeout=2)
+            assert first.close_code == 1001
+            assert not relay.calls
         assert registry.list_page_targets() == []
 
         future = await client.ws_connect(adapter.cdp_ws_url)
+        if disconnect == "reconnect":
+            relay.release_send[disable].set()
+            await asyncio.wait_for(asyncio.gather(*adapter._background_tasks), 1)
+            assert len(relay.calls) == 1
         await future.send_json({"id": 1, "method": "Browser.getVersion", "params": {}})
         assert (await receive_response(future, 1))["result"]["protocolVersion"] == "1.3"
         await future.close()
@@ -3402,6 +3753,7 @@ async def test_browser_close_detaches_all_tabs_when_client_closes_after_reply(
     adapter, relay, registry = adapter_server
     registry.register_tab(22, "https://example.com", "Example")
     registry.register_tab(23, "https://other.example", "Other")
+    adapter._attached_tabs.update({22, 23})
     relay.block_detach_tab_id = 22
 
     async with ClientSession() as client:
@@ -3415,7 +3767,7 @@ async def test_browser_close_detaches_all_tabs_when_client_closes_after_reply(
         await asyncio.wait_for(close_task, 2)
 
     assert {args["tabId"] for op, args in relay.calls if op == "debugger.detach"} == {22, 23}
-    assert all(op != "tabs.remove" for op, _ in relay.calls)
+    assert all(op == "debugger.detach" for op, _ in relay.calls)
     assert set(relay.released_tabs) == {22, 23}
 
 

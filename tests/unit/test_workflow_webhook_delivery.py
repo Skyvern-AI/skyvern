@@ -2139,6 +2139,69 @@ async def test_final_delivery_projects_delivered_status(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receiver_limit_bytes", "resend_enabled", "expected_requests", "expected_status"),
+    [
+        (None, True, 1, WebhookDeliveryStatus.delivered),
+        (400_000, True, 2, WebhookDeliveryStatus.delivered),
+        (400_000, False, 1, WebhookDeliveryStatus.exhausted_customer_config),
+    ],
+    ids=["receiver-accepts-full-payload", "receiver-refuses-large-body", "resend-switched-off"],
+)
+async def test_webhook_refused_as_too_large_is_resent_with_its_largest_outputs_marked(
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    receiver_limit_bytes: int | None,
+    resend_enabled: bool,
+    expected_requests: int,
+    expected_status: WebhookDeliveryStatus,
+) -> None:
+    """A run whose webhook the receiver answers with 413 never reaches the customer, who gets no result for it."""
+    svc, build_response, update_run = webhook_service
+    outputs = {"fetch_output": {"rows": "x" * 300_000}, "summary_output": {"note": "y" * 400}}
+    # Parameters cannot be left out, and here they alone are over a quarter of the body.
+    parameters = {"records": "p" * 250_000}
+    build_response.return_value = _StatusResponse({"output": outputs, "outputs": outputs, "parameters": parameters})
+    monkeypatch.setattr(service_module, "generate_skyvern_webhook_signature", generate_skyvern_webhook_signature)
+    monkeypatch.setattr(settings, "WEBHOOK_REDUCE_PAYLOAD_ON_413", resend_enabled)
+    requests: list[tuple[str, dict[str, str]]] = []
+
+    async def receiver(*, payload: str, headers: dict[str, str], **_kwargs: Any) -> httpx.Response:
+        requests.append((payload, headers))
+        too_large = receiver_limit_bytes is not None and len(payload.encode("utf-8")) > receiver_limit_bytes
+        return _response(413 if too_large else 200)
+
+    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", receiver)
+
+    await svc.execute_workflow_webhook(_workflow_run(), claim_kind=None)
+
+    assert len(requests) == expected_requests
+    first = json.loads(requests[0][0])
+    assert first["output"] == outputs
+    assert first["outputs"] == outputs
+    projection = _delivery_projection_call(update_run)
+    assert projection is not None
+    assert projection.kwargs["webhook_delivery_status"] == expected_status
+    if expected_requests == 1:
+        return
+    body, headers = requests[1]
+    assert headers["x-skyvern-signature"] == hmac.new(b"api-key", body.encode("utf-8"), hashlib.sha256).hexdigest()
+    delivered = json.loads(body)
+    marker = {
+        "omitted": True,
+        "reason": "webhook_receiver_rejected_payload_size",
+        "output_key": "fetch_output",
+        "original_size_bytes": len(json.dumps(outputs["fetch_output"], separators=(",", ":"))),
+        "retrieve": "GET /v1/runs/wr_abc",
+    }
+    assert delivered["output"] == {"fetch_output": marker, "summary_output": outputs["summary_output"]}
+    assert delivered["outputs"] == delivered["output"]
+    assert {key: value for key, value in delivered.items() if key not in {"output", "outputs"}} == {
+        key: value for key, value in first.items() if key not in {"output", "outputs"}
+    }
+
+
+@pytest.mark.asyncio
 async def test_interim_delivery_does_not_project_final_status(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
     monkeypatch: pytest.MonkeyPatch,

@@ -1115,6 +1115,10 @@ class Settings(BaseSettings):
 
     TASK_BLOCKED_SITE_FALLBACK_URL: str = "https://www.google.com"
 
+    # When a receiver answers a workflow run webhook with 413, resend it with the largest block outputs replaced by a
+    # marker. Set false to fail such a delivery without the resend.
+    WEBHOOK_REDUCE_PAYLOAD_ON_413: bool = True
+
     SKYVERN_APP_URL: str = "http://localhost:8080"
     # SkyvernClient Settings
     SKYVERN_BASE_URL: str = "https://api.skyvern.com"
