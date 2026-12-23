@@ -492,7 +492,7 @@ Password credential input parameters expose plaintext fields such as
 readable by Python code inside the runner; they are not opaque handles. Use them
 only where needed, such as passing them directly to browser operations.
 
-Code in the block has full access to the run's browser. It can read the cookies
+Code in the block works in the run's browser. It can read the cookies
 and stored site data of every site the run is signed in to, and it can send
 requests to any address, for example through `page.evaluate`. Skyvern does not
 block this. When a block's code accesses cookies or stored site data, or sends
@@ -502,6 +502,26 @@ shows the same notice on a proposal before you accept it, the
 creating or updating an agent lists it under `code_block_warnings`. The notice
 never stops a save or a run. It reads the code's text, so code can be written to
 avoid it: review code you did not write before you save or run it.
+
+Skyvern refuses some page operations in a Code block. On Skyvern Cloud and on a
+self-hosted server alike, code can't open another browser, start a CDP session,
+or read or write a file by its path. The block fails with an error that says
+what is not supported. This table shows what to use instead.
+
+| Instead of | Use |
+|---|---|
+| `download.save_as(path)` | `name = await click_and_claim_download(page, selector)`. It clicks the element, saves the file with the run's downloaded files and returns its name. |
+| Reading a downloaded file by its path | `result = await read_document_text(name)`, with the name from `click_and_claim_download`. `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](#file-parser) block. |
+| `page.set_input_files(selector, path)` | `await attach_authorized_file(page, file, selector)`, where `file` is a `file_url` input or a download from `page.expect_download()`. |
+| `page.screenshot(path=path)` or `page.pdf(path=path)` | The same call without `path`, which returns the file's bytes. |
+| Sending a request with `page.context.request` | An [HTTP Request](#http-request) block, or `fetch()` in `page.evaluate`. |
+
+The full list for a self-hosted server is in
+[Calls that are not supported](/developers/self-hosted/overview#calls-that-are-not-supported).
+
+Use inputs as variables in the code. A `{{ }}` reference in the code can fill in a
+plain value only, such as text or a number. The block fails before it runs when the
+reference adds code.
 
 For one-time codes, use `await login_credential.otp()`, the supported pattern
 across both execution paths. Do not rely on `.totp` or the top-level `otp(...)`
