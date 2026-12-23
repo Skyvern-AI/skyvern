@@ -160,6 +160,7 @@ from tests.unit._frame_document_fakes import (
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.ember_test_helpers import page_with_unprobeable_vendor_embedder
 from tests.unit.scoped_asyncio import ScopedAsyncio
+from tests.unit.scoped_time import ScopedTime
 from tests.unit.test_taskv3_loop import _ScriptedCaller
 
 
@@ -48797,11 +48798,101 @@ async def test_type_into_a_slow_hidden_editor_proxy_does_not_time_out_or_claim_n
     assert surface.replace(" ", " ") == text
 
 
-def test_typing_timeout_grows_with_the_text_but_stays_bounded() -> None:
-    short = taskv3_tools._typing_timeout_ms("x" * 10)
-    assert short > taskv3_tools._ACTION_TIMEOUT_MS
-    assert taskv3_tools._typing_timeout_ms("x" * 400) > short
-    assert taskv3_tools._typing_timeout_ms("x" * 4000) == taskv3_tools._TYPING_TIMEOUT_CAP_MS
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "length", "driver_state", "limit_ms", "reply"),
+    [
+        ('<textarea id="t"></textarea>', 400, "", 114_750, "holds 120 of the text's 400 characters."),
+        (
+            '<textarea id="t"></textarea>',
+            4_000,
+            "",
+            120_000,
+            "holds 1048 of the text's 4000 characters and is still changing.",
+        ),
+        ('<textarea id="t"></textarea>', 122, "", 45_250, "holds 120 of the text's 122 characters."),
+        (
+            '<textarea id="t" oninput="this.value = this.value.toUpperCase()"></textarea>',
+            400,
+            "",
+            114_750,
+            f"holds a different value ('{'X' * 80}…').",
+        ),
+        ('<input id="t" type="password">', 400, "", 114_750, "holds a different value."),
+        ('<label id="t">PIN <input type="password" value="1"></label>', 0, "", 15_000, "holds a different value."),
+        (
+            '<textarea id="t"></textarea>',
+            100,
+            "element is not visible",
+            39_750,
+            "until it stopped changing; the driver last reported: element is not visible)",
+        ),
+        ('<textarea id="t"></textarea>', 100, "fill action done", 39_750, "typed into #t (the write ran out of time"),
+        (
+            '<input id="t" value="1" oninput="this.value = \'\'; this.disabled = true">',
+            0,
+            "element is not enabled",
+            15_000,
+            "until it stopped changing; the driver last reported: element is not enabled)",
+        ),
+        (
+            '<textarea id="t" oninput="this.disabled = true"></textarea>',
+            100,
+            "element is not enabled",
+            39_750,
+            "holds 99 of the text's 100 characters. The driver last reported: element is not enabled.",
+        ),
+    ],
+)
+async def test_type_waits_for_a_slow_field_after_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, field: str, length: int, driver_state: str, limit_ms: int, reply: str
+) -> None:
+    """A 15 s limit cut long answers off, the next call typed over a slow field, and a finished write was an error."""
+    fills: list[tuple[str, int]] = []
+    clock = ScopedTime()
+    # The browser stops after 120 characters. Only the longest text goes on, for longer than the wait.
+    arrived = itertools.count(88, 16) if length == 4_000 else itertools.chain([88, 104], itertools.repeat(120))
+    text = f"{'x' * 120} {'x' * 4_000}"[:length]
+
+    async def browser_types_on(seconds: float = 0) -> None:
+        clock.now += seconds
+        if not fills:
+            return
+        await page.eval_on_selector(
+            "#t",
+            """(target, value) => {
+                const field = target.control || target;
+                if (field.value.length < value.length) field.value = value;
+                field.dispatchEvent(new Event('input'));
+            }""",
+            fills[0][0][: next(arrived)],
+        )
+
+    async def slow_fill(_page: Page, _selector: str, value: str, *, timeout: int) -> None:
+        fills.append((value, timeout))
+        await browser_types_on()
+        raise _PlaywrightTimeout(
+            f'Page.fill: Timeout {timeout}ms exceeded.\nCall log:\n  - waiting for locator("#t")\n    - {driver_state}\n'
+        )
+
+    monkeypatch.setattr(input_dispatch, "fill", slow_fill)
+    monkeypatch.setattr(taskv3_tools, "asyncio", ScopedAsyncio(sleep=browser_types_on))
+    monkeypatch.setattr(taskv3_tools, "time", clock)
+    async with _content_page(field) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        result = await _tool(tools, "type").handler({"selector": "#t", "text": text, "clear": True})
+        held = await page.eval_on_selector("#t", "target => (target.control || target).value")
+
+    assert [limit for _, limit in fills] == [limit_ms]
+    outcome = ("ok", None) if held == text else ("error", "text_not_held")
+    assert (result.status, result.error_class) == outcome, result.content
+    assert not result.entry_unconfirmed
+    assert reply in result.content
+    # The rest of the text would land in the field of the next call.
+    assert bool((result.data or {}).get("stop_batch")) == reply.endswith("still changing.")
+    assert "Timeout" not in result.content
+    assert "Call log" not in result.content
 
 
 @_skip_no_browser
