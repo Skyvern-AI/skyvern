@@ -1148,6 +1148,8 @@ class Options:
     ui_tree: bool = True
     # The agent-desktop binary; None looks in SKYVERN_ASSIST_AGENT_DESKTOP, then PATH.
     agent_desktop: str | None = None
+    # Called with a warning just before a pick's run is requested: a stop from then on may leave that run going.
+    on_starting: Callable[[str], None] | None = None
 
 
 async def run_assist(
@@ -1536,14 +1538,24 @@ async def answer_pick(
 ) -> tuple[str | None, Outcome | None]:
     """The request for the model, or the outcome when the pick needs no model or ended early."""
     control.status(f"Opening {pick.name}")
+    warning = ""
+
+    def starting() -> None:
+        nonlocal warning
+        warning = f"{pick.name} may have started: check your runs."
+        if options.on_starting is not None:
+            options.on_starting(warning)
+
     try:
-        opened: PickAnswer | None = await control.until_stopped(open_pick(pick, http, dry_run=options.dry_run))
+        opened: PickAnswer | None = await control.until_stopped(open_pick(pick, http, options.dry_run, starting))
     except AccountError as error:
-        return None, Outcome("error", str(error), "")
+        # A 4xx means nothing started; after a timeout, a 5xx or an unreadable answer the run may exist.
+        refused = error.status is not None and error.status < 500
+        return None, Outcome("error", str(error) if refused else f"{error} {warning}".rstrip(), "")
     if opened is not None and opened.request is None:
         return None, Outcome("done", opened.message, "")
     if opened is None or control.stopped:
-        return None, Outcome("stopped", f"Stopped: {control.stopped}.", "")
+        return None, Outcome("stopped", f"Stopped: {control.stopped}. {warning}".rstrip(), "")
     if control.session is not None:
         control.session.request = opened.request or ""
         control.session.write("picked", pick=pick.kind, name=pick.name, request=opened.request)
