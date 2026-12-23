@@ -158,9 +158,21 @@ Two more trigger sources accept events a sender signs its own way, so a system t
 | Stripe event | `/api/v1/triggers/{trigger_id}/stripe-events` | `Stripe-Signature` |
 | Standard Webhooks event | `/api/v1/triggers/{trigger_id}/standard-webhook-events` | `webhook-id`, `webhook-timestamp` and `webhook-signature`, or the same `svix-*` headers, as Fathom, Clerk and Resend send |
 
-Neither is in the **+ Trigger** menu. Ask Ember in the Studio chat for one; it answers with the receiver URL to register with the sender.
+Neither is in the **+ Trigger** menu. Ask Ember in the Studio chat for one.
+
+### Let Skyvern register the Stripe webhook
+
+When Stripe is on your **Integrations** page, connect it there with a [restricted key](https://docs.stripe.com/keys/restricted-api-keys) that has **Write** access to **Webhook Endpoints**. Then ask Ember for a Stripe trigger on that account and say which event types should start the agent, such as `charge.succeeded`. Skyvern registers the webhook in Stripe and saves its signing secret as a new credential. The trigger is created turned off, so an organization admin only has to turn it on. Deleting the trigger removes the webhook from Stripe and deletes the credential.
+
+Stripe allows 16 webhook endpoints per account, and each trigger created this way uses one.
+
+### Register the webhook yourself
+
+This works for Standard Webhooks senders, and for Stripe without a connected account. Ember answers with the receiver URL to register with the sender.
 
 The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then turn the trigger on from its chip under **Starts when**. Only an organization admin sees **Turn on** and **Turn off** there; everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
+
+### How events are handled
 
 While the trigger is off and the credential holds the real secret, a correctly signed event is answered with `200` and the status `ignored`: no run starts, no delivery is stored, and the sender does not resend it later.
 

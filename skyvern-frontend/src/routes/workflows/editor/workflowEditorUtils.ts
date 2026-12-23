@@ -253,6 +253,7 @@ import {
   removeJinjaReferenceFromNodes,
   replaceJinjaReference,
   SKIP_KEYS_FOR_JINJA_CHECK,
+  stripPythonComments,
   transformStringFieldsInObject,
   type AffectedBlock,
 } from "./jinjaReferences";
@@ -6484,6 +6485,10 @@ function pendingGoalChangesOf(nodes: Array<AppNode>): Array<PendingGoalChange> {
   return changes;
 }
 
+function codeBlockHasCode(data: CodeBlockNodeData): boolean {
+  return stripPythonComments(data.code ?? "").trim().length > 0;
+}
+
 /** What the Goal field changes when its text becomes `value`, shared by the visual editor and the Doc. */
 function goalTextEditPatch(
   data: CodeBlockNodeData,
@@ -6492,32 +6497,35 @@ function goalTextEditPatch(
   if (value === (data.prompt ?? "")) {
     return null;
   }
-  const undoPatch = goalChangeUndoPatch(data);
-  if (undoPatch && value === (data.goalBeforeEdit?.prompt ?? "")) {
-    return undoPatch;
+  // Typed text arrives in bursts, so what matters is the Goal from before the first one.
+  const before = data.goalBeforeEdit ?? {
+    prompt: data.prompt,
+    userOwnedGoal: data.userOwnedGoal,
+    goalNeedsRegeneration: data.goalNeedsRegeneration,
+    codeEditedByHand: data.codeEditedByHand,
+  };
+  if (value === (before.prompt ?? "")) {
+    return { ...before, goalBeforeEdit: null };
   }
   const goalChangePending = goalChangeIsPending(data);
   if (value.trim().length > 0) {
+    // A first Goal describes the code that is already there; a changed one asks for different code.
+    const isFirstGoal =
+      (before.prompt ?? "").trim().length === 0 && codeBlockHasCode(data);
     return {
       prompt: value,
       userOwnedGoal: true,
-      goalNeedsRegeneration: true,
-      ...(!goalChangePending && {
-        goalBeforeEdit: {
-          prompt: data.prompt,
-          userOwnedGoal: data.userOwnedGoal,
-          goalNeedsRegeneration: data.goalNeedsRegeneration,
-        },
-      }),
+      goalNeedsRegeneration: !isFirstGoal,
+      ...(isFirstGoal &&
+        data.codeEditedByHand === true && { codeEditedByHand: false }),
+      ...(!goalChangePending && { goalBeforeEdit: before }),
     };
   }
   return {
     prompt: value,
     ...(data.userOwnedGoal === true && { userOwnedGoal: false }),
-    ...(goalChangePending && {
-      goalNeedsRegeneration: false,
-      goalBeforeEdit: null,
-    }),
+    ...(goalChangePending && { goalNeedsRegeneration: false }),
+    goalBeforeEdit: before,
   };
 }
 
@@ -7220,6 +7228,7 @@ export {
   goalTextEditPatch,
   goalChangeUndoPatch,
   keepCodeWithGoalPatch,
+  codeBlockHasCode,
   codeEditedNoticeIsShown,
   freshGoalSuggestion,
   codeEditedBlocksOf,

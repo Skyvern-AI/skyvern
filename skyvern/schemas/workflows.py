@@ -1335,7 +1335,7 @@ class CodeBlockYAML(BlockYAML):
     parameter_keys: list[str] | None = None
     prompt: str | None = Field(
         default=None,
-        description="Plain-language goal of this code block, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, AI takes over the page and tries to finish this goal; without a goal the block fails. Test runs from the editor or Ember never start AI fallback",
+        description="Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback",
     )
     steps: list[CodeBlockStepYAML] | None = Field(
         default=None,
