@@ -21123,33 +21123,6 @@ class WorkflowService:
         if upload_keys:
             await app.ARTIFACT_MANAGER.wait_for_upload_aiotasks(list(upload_keys))
 
-    async def persist_browser_console_log(
-        self,
-        browser_state: BrowserState,
-        last_step: Step,
-        workflow: Workflow,
-        workflow_run: WorkflowRun,
-    ) -> None:
-        browser_log = await app.BROWSER_MANAGER.get_browser_console_log(
-            workflow_id=workflow.workflow_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-            browser_state=browser_state,
-        )
-        if app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(workflow_run.workflow_run_id):
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(workflow_run.workflow_run_id)
-            browser_log = await asyncio.to_thread(redact_console_log_bytes, browser_log, secret_values)
-        else:
-            runtime_secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-            if runtime_secret_values:
-                browser_log = await asyncio.to_thread(redact_console_log_bytes, browser_log, runtime_secret_values)
-        LOG.debug("Persisting browser log", browser_log_size=len(browser_log))
-        if browser_log:
-            await app.ARTIFACT_MANAGER.create_artifact(
-                step=last_step,
-                artifact_type=ArtifactType.BROWSER_CONSOLE_LOG,
-                data=browser_log,
-            )
-
     async def persist_tracing_data(
         self, browser_state: BrowserState, last_step: Step, workflow_run: WorkflowRun
     ) -> None:
@@ -21192,7 +21165,7 @@ class WorkflowService:
         browser_session_id: str | None = None,
         attempt_number: int | None = None,
     ) -> HarEvidence:
-        """Bundle HAR, browser console log, and trace into a single task archive ZIP."""
+        """Store the browser console log, HAR, and trace of a finished run."""
         task_archive_entries: dict[str, tuple[ArtifactType, bytes]] = {}
 
         browser_log = await app.BROWSER_MANAGER.get_browser_console_log(

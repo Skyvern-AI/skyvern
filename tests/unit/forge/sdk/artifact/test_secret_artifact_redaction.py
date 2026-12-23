@@ -1415,6 +1415,39 @@ async def test_create_artifact_redacts_registered_bare_task_secret(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_trace", [False, True])
+async def test_create_task_archive_stores_redacted_console_log_separately(
+    artifact_redaction_setup: _FakeStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    include_trace: bool,
+) -> None:
+    """Catch an unscrubbed console log, a log without its row, or a second copy left in the task archive."""
+    monkeypatch.setattr(artifact_manager_module, "_bundling_enabled", lambda: True)
+    rows: list[ArtifactModel] = []
+
+    async def collect_rows(models: list[ArtifactModel]) -> None:
+        rows.extend(models)
+
+    monkeypatch.setattr(artifact_manager_module.app.DATABASE.artifacts, "bulk_create_artifacts", collect_rows)
+    entries = {"browser_console.log": (ArtifactType.BROWSER_CONSOLE_LOG, b"login failed for secret-value")}
+    if include_trace:
+        entries["trace.zip"] = (ArtifactType.TRACE, b"PK trace")
+
+    await ArtifactManager().create_task_archive(
+        step=create_fake_step(TEST_STEP_ID), entries=entries, workflow_run_id="wr_redact"
+    )
+
+    (_, stored_log), *archives = artifact_redaction_setup.stored
+    assert stored_log == f"login failed for {REDACTED_SECRET_PLACEHOLDER}".encode()
+    archive_members = [zipfile.ZipFile(io.BytesIO(data)).namelist() for _, data in archives]
+    assert archive_members == ([["trace.zip"]] if include_trace else [])
+    expected_rows = [(ArtifactType.BROWSER_CONSOLE_LOG, None, len(stored_log))]
+    if include_trace:
+        expected_rows += [(ArtifactType.TASK_ARCHIVE, None, None), (ArtifactType.TRACE, "trace.zip", None)]
+    assert [(row.artifact_type, row.bundle_key, row.file_size) for row in rows] == expected_rows
+
+
+@pytest.mark.asyncio
 async def test_create_artifact_redacts_using_artifact_workflow_run_id_without_context(
     monkeypatch: pytest.MonkeyPatch,
     workflow_context_manager_factory: Callable[..., WorkflowContextManager],
