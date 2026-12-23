@@ -104,8 +104,10 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/drive/list",
     "POST /api/v1/internal/drive/download",
 }
+# Webhook senders each name their own signature header, so no list of exact names can be complete.
+_SENSITIVE_HEADER_NAME_PARTS = ("signature", "secret", "hmac")
 # Covers /events and every sender-specific receiver, such as /standard-webhook-events.
-_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
+SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
 _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
@@ -125,7 +127,7 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
     re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
     # Signed trigger events contain arbitrary caller-provided payloads.
-    _SIGNED_TRIGGER_RECEIVER_ENDPOINT,
+    SIGNED_TRIGGER_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.
     re.compile(r"^[^ ]+ /api/v1/skyplane(?:/.*)?$"),
     # Ember chat bodies can hold pasted credentials before the route's safety screen runs. Old paths stay listed
@@ -493,7 +495,8 @@ def integration_platform_from_user_agent(user_agent: str | None) -> str | None:
 def _sanitize_headers(headers: typing.Mapping[str, str]) -> dict[str, str]:
     sanitized: dict[str, str] = {}
     for key, value in headers.items():
-        if key.lower() in SENSITIVE_HEADERS:
+        name = key.lower()
+        if name in SENSITIVE_HEADERS or any(part in name for part in _SENSITIVE_HEADER_NAME_PARTS):
             continue
         sanitized[key] = value
     return sanitized
@@ -559,7 +562,7 @@ def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = N
 def _route_owns_request_body(request: Request) -> bool:
     endpoint = f"{request.method.upper()} {request.url.path.rstrip('/')}"
     if (
-        _SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
+        SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
         or _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT.fullmatch(endpoint)
         or endpoint == _STRIPE_WEBHOOK_ENDPOINT
         or any(pattern.fullmatch(endpoint) for pattern in _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS)

@@ -1662,7 +1662,10 @@ def _target_label(packet: Any, max_name: int = 200) -> str:
     name = safe_label(role_name.get("accessible_name"))[:max_name].rstrip()
     if name:
         return f'"{name}"'
-    return f"an unlabeled {safe_label(role_name.get('role')) or 'item'}"
+    role = safe_label(role_name.get("role")) or "item"
+    if isinstance(packet, dict) and packet.get("name_withheld") is True:
+        return f"{role} (name withheld)"
+    return f"an unlabeled {role}"
 
 
 def _event_label(event: dict[str, Any]) -> str:
