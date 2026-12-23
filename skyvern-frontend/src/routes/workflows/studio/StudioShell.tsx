@@ -90,6 +90,7 @@ import {
   StudioShellContext,
   StudioWorkflowDeletedContext,
 } from "./StudioShellContext";
+import { StudioRunNotice } from "./StudioRunNotice";
 import { StudioStageLauncher } from "./StudioStageLauncher";
 import { useStudioOnboardingTour } from "./useStudioOnboardingTour";
 import { StudioTopBar } from "./StudioTopBar";
@@ -1199,6 +1200,7 @@ function StudioStage(props: StudioWorkspaceProps) {
               <StudioTopBar />
             </div>
           )}
+          {embedded ? null : <StudioRunNotice />}
           <div className="flex min-h-0 min-w-0 flex-1">
             {/* Panes keep a fixed DOM order (stable mounts for the canvas, chat and
               stream slots); the CSS order carries the layout order instead, so
