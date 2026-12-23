@@ -16,7 +16,8 @@ export type CodeBlockNodeData = NodeBaseData & {
   goalNeedsRegeneration: boolean | null;
   codeEditedByHand: boolean | null;
   totpVerificationUrl: string | null;
-  // Editor-only: the Goal as it was before the pending change, so Undo can restore it. Never saved.
+  // Editor-only: the Goal as it was before the person began editing it, so Undo can restore it and a
+  // first Goal can be told from a changed one. Never saved.
   goalBeforeEdit?: GoalBeforeEdit | null;
 };
 
@@ -24,6 +25,7 @@ export type GoalBeforeEdit = {
   prompt: string | null;
   userOwnedGoal: boolean | null;
   goalNeedsRegeneration: boolean | null;
+  codeEditedByHand: boolean | null;
 };
 
 export type CodeBlockNode = Node<CodeBlockNodeData, "codeBlock">;
