@@ -290,18 +290,16 @@ One credit is $0.001. Credits are charged for what the browser and the AI do:
 
 | Usage | Credits |
 |---|---|
-| Action (a click, a keystroke, an extraction) | 30 ($0.03) |
-| Cached action, replayed from code without the AI | 15 ($0.015) |
-| Browser uptime | 200 per hour ($0.20) |
-| One-time code read from an email or text message | 10 ($0.01) |
-| Agent block tool call, including reads of the run's data (not counting `finish`) | 30 ($0.03) |
-| Text Prompt or PDF Fill block | 30 ($0.03) per block |
+| Action (a click, a keystroke, an extraction), including one replayed from cached code | 15 ($0.015) |
+| Browser uptime | 180 per hour ($0.18) |
+| Agent block tool call, including reads of the run's data (not counting `finish`) | 15 ($0.015) |
+| Text Prompt or PDF Fill block | 15 ($0.015) per block |
 
 A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
 
-A Code block that performs no browser actions is charged one cached action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
+A Code block that performs no browser actions is charged one action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
 
-Under **Credit Usage** you see credits used and remaining for the current period, your daily burn rate, and when your balance will run out at that rate. Expand **Usage Breakdown** to split usage into **Regular Actions**, **Cached Actions**, **Browser Uptime** and **OTP Parses**.
+Under **Credit Usage** you see credits used and remaining for the current period, your daily burn rate, and when your balance will run out at that rate. Expand **Usage Breakdown** to split usage into **Actions** and **Browser Uptime**.
 
 <Tip>
 Specific prompts use fewer actions. "Extract the monthly price from the pricing table on /pricing" goes straight there; "Find information about pricing" makes the AI explore.
