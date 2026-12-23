@@ -11559,6 +11559,35 @@ def _find_similar_url_in_text(candidate_url: str, text: str) -> str | None:
     return matched
 
 
+def _complete_cut_url(url: str, text: str) -> str:
+    """Return the whole URL from ``text`` when ``url`` is only its beginning."""
+    start = url.rstrip("?&")
+    decoded_start = urllib.parse.unquote(start)
+    if not start.startswith(("http://", "https://")) or (decoded_start != start and decoded_start in text):
+        return url
+    places = [word.partition(start) for word in re.split(r"[\s\"<>\\`|]+", text) if start in word]
+    # In the query of another link, what follows can belong to that link.
+    missing_ends = {"" if "?" in before else end.rstrip(".,:;!?*)]}'_~") for before, _, end in places}
+    if not missing_ends or "" in missing_ends:
+        return url
+    missing_end = next(iter(missing_ends))
+    name, value = r"[\w.~%-]+=", r"[\w.~%=+/:@-]*"
+    # A longer path names another file, so a copy without a query gets a whole query or nothing.
+    # A period or colon and one capitalized word can be the next sentence, glued to a whole link.
+    first = r"(?![.:][A-Z][a-z]*$)" if "?" in start else rf"\?{name}"
+    if (
+        len(missing_ends) == 1
+        and "://" not in missing_end
+        and re.fullmatch(rf"{first}{value}(?:&{name}{value})*", missing_end, re.ASCII)
+    ):
+        return start + missing_end
+    LOG.warning(
+        "LLM-returned file_url is only the beginning of a user-provided URL and is not completed",
+        possible_ends=len(missing_ends),
+    )
+    return url
+
+
 async def _wait_for_upload_processing(page: Page, engine_selection: BrowserEngineSelection | None = None) -> None:
     """Wait for page readiness signals after a file upload.
 
@@ -11610,13 +11639,13 @@ async def handle_upload_file_action(
     # ************************************************************************************************************** #
     file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
     decoded_url = urllib.parse.unquote(file_url)
+    user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
     if (
         file_url not in str(task.navigation_payload)
         and file_url not in str(task.navigation_goal)
         and decoded_url not in str(task.navigation_payload)
         and decoded_url not in str(task.navigation_goal)
     ):
-        user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
         recovered_url = _find_similar_url_in_text(file_url, user_sources) or _find_similar_url_in_text(
             decoded_url, user_sources
         )
@@ -11634,6 +11663,15 @@ async def handle_upload_file_action(
                 file_url=action.file_url,
             )
             return [ActionFailure(ImaginaryFileUrl(action.file_url))]
+
+    whole_url = _complete_cut_url(file_url, user_sources)
+    if whole_url != file_url:
+        LOG.warning(
+            "LLM-returned file_url lacks the end of a user-provided URL; using the whole URL",
+            action=action,
+            missing_chars=len(whole_url) - len(file_url),
+        )
+        file_url = whole_url
 
     dom = DomUtil(scraped_page=scraped_page, page=page)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)

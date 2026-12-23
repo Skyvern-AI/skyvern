@@ -899,6 +899,7 @@ class DemonstrationRecorder:
                     raise
                 LOG.warning("ember_demonstration_browser_attach_failed", exc_info=True)
                 browser_context = None
+                self.page = self.event_page = None
             if browser_context is None and not self.computer:
                 return
             await self.stream.send(

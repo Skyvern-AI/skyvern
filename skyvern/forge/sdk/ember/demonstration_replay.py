@@ -339,9 +339,6 @@ async def _replay_events(
         next_event = next(
             (later for later in events[index + 1 :] if later.get("kind") not in {"note", "desktop"}), None
         )
-        if next_event is not None and next_event.get("reason") == "browser_closed":
-            # Where this action led is unknown, so it claims no page change.
-            next_event = event
         translated = _translate_action(
             ctx,
             event,
@@ -557,7 +554,8 @@ def _translate_action(
     packet = packet if isinstance(packet, dict) else None
     source_url = _safe_model_visible_url(_event_source_url(event))
     result_url = _safe_model_visible_url(_event_source_url(next_event)) if next_event is not None else ""
-    if not result_url:
+    # A browser lost right after an action leaves unknown where that action led.
+    if not result_url and not (next_event is not None and next_event.get("reason") == "browser_closed"):
         result_url = _safe_model_visible_url(final_url)
     readback: str | None = None
     if kind == "click" and selector:
@@ -614,15 +612,14 @@ def _translate_action(
             ctx.request_policy.project_demonstration_navigation(url)
     else:
         return None
+    browser_context: dict[str, Any] = {"url": result_url, "title": ""}
+    if result_url:
+        browser_context["url_changed"] = source_url != result_url
     action = DemonstratedAction(
         selector=selector,
         source_url=source_url,
         packet=packet,
-        synthesized_result={
-            "ok": True,
-            "data": data,
-            "browser_context": {"url": result_url, "title": "", "url_changed": source_url != result_url},
-        },
+        synthesized_result={"ok": True, "data": data, "browser_context": browser_context},
         readback=readback,
         target_packet=event.get("target_packet") if kind == "drag" else None,
     )

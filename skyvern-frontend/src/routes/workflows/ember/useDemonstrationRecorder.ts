@@ -720,8 +720,8 @@ export function useDemonstrationRecorder({
     if (
       sameWorkflow &&
       computerRef.current &&
-      !macOffRef.current &&
-      (id || streamControllerRef.current)
+      // A paused recording can still resume on the new browser.
+      (streamControllerRef.current ? !macOffRef.current : id)
     ) {
       if (restarted) {
         setBrowserLost(true);
