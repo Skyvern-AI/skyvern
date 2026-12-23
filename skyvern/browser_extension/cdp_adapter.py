@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 from collections.abc import Callable, Coroutine
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
@@ -96,6 +97,9 @@ _CHILD_AUTO_ATTACH_PARAMS = {
 }
 _UNSUPPORTED_CHILD_TARGET_TYPES = {"service_worker", "shared_worker", "worker"}
 _FRAME_COMMAND_SECONDS = 20.0
+_SILENT_FRAMES_IN_A_ROW = 3
+_SILENT_FRAME_PAUSE_SECONDS = 2.0
+_LONGEST_SILENT_FRAME_PAUSE_SECONDS = 20.0
 _QUEUE_TIMEOUT_PREFIX = "Chrome debugger command timed out before it could start: "
 _RETRY_PAUSE_SECONDS = 0.5
 _NAVIGATION_METHODS = frozenset({"Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"})
@@ -161,7 +165,12 @@ class _TabState:
         self.setup_lock = asyncio.Lock()
         self.answered_at = 0.0
         self.frame_timed_out_at = 0.0
-        self.expired_frames: set[str] = set()
+        self.answering_frames: set[str] = set()
+        self.silent_frames: dict[str, float] = {}
+        self.silent_in_a_row = 0
+        self.silent_frame_turn = asyncio.Lock()
+        self.silent_frame_pause = _SILENT_FRAME_PAUSE_SECONDS
+        self.auto_attach: dict[str, dict[str, Any]] = {}
         self.documents: dict[str | None, int] = {}
 
 
@@ -612,20 +621,53 @@ class ExtensionCdpAdapter:
                     raise _CommandSuperseded("CDP_ERROR", "The command target is no longer available.")
                 waited = tab.frame_timed_out_at - arrived_at
                 # A queued resume must not outlive its frame's initialization script.
-                if session_id and waited > 0 and (waited >= _FRAME_COMMAND_SECONDS or session_id in tab.expired_frames):
-                    tab.expired_frames.add(session_id)
+                if session_id and arrived_at < tab.silent_frames.get(session_id, 0.0):
                     raise ExtensionRequestError("COMMAND_TIMEOUT", f"{_QUEUE_TIMEOUT_PREFIX}{method}")
                 try:
+                    if session_id and waited >= _FRAME_COMMAND_SECONDS and session_id not in tab.answering_frames:
+                        await self._check_frame_answers(tab_id, session_id)
+                        continue
                     return await self._dispatch_debugger_command(
                         args, exempt=exempt, generation=generation, retry_is_current=setup_is_current
                     )
                 except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
                     if not _never_reached_chrome(exc):
+                        if session_id and waited >= _FRAME_COMMAND_SECONDS and _chrome_command_timed_out(exc):
+                            # A crashed frame answers only the check.
+                            tab.silent_in_a_row = _SILENT_FRAMES_IN_A_ROW
                         raise
                     await asyncio.sleep(_RETRY_PAUSE_SECONDS)
 
+    async def _check_frame_answers(self, tab_id: int, session_id: str) -> None:
+        tab = self._tab_state(tab_id)
+        silent_in_a_row = tab.silent_in_a_row
+        answers = silent_in_a_row < _SILENT_FRAMES_IN_A_ROW
+        if answers:
+            try:
+                # The extension waits only 2 s for this command, and the frame already has these values.
+                await self._request_debugger(
+                    {
+                        "tabId": tab_id,
+                        "sessionId": session_id,
+                        "method": "Target.setAutoAttach",
+                        "params": tab.auto_attach.get(session_id, dict(_CHILD_AUTO_ATTACH_PARAMS)),
+                    }
+                )
+            except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
+                if _never_reached_chrome(exc):
+                    raise
+                answers = not _chrome_command_timed_out(exc)
+        if answers:
+            tab.silent_in_a_row = 0
+            tab.answering_frames.add(session_id)
+        else:
+            tab.silent_in_a_row = silent_in_a_row + 1
+            tab.silent_frames[session_id] = monotonic()
+
     async def _request_debugger(self, args: dict[str, Any], *, hold: EventHold | None = None) -> dict[str, Any]:
         tab = self._tab_state(args["tabId"])
+        if "sessionId" in args and args["method"] == "Target.setAutoAttach":
+            tab.auto_attach[args["sessionId"]] = args["params"]
         sent_at = monotonic()
         try:
             result = await self._relay.request("debugger.send", args, hold=hold)
@@ -638,7 +680,9 @@ class ExtensionCdpAdapter:
             frame_setup = "sessionId" in args and args["method"] in _SETUP_METHODS
             if frame_setup and _chrome_command_timed_out(exc) and now - started_at >= _FRAME_COMMAND_SECONDS:
                 tab.frame_timed_out_at = now
-                tab.expired_frames.clear()
+                tab.answering_frames.clear()
+                tab.silent_frames[args["sessionId"]] = now
+                tab.silent_in_a_row = 0
             tab.answered_at = now
             raise
         tab.answered_at = monotonic()
@@ -1321,6 +1365,10 @@ class ExtensionCdpAdapter:
             child_session_id = event_params.get("sessionId")
             if not isinstance(child_session_id, str):
                 return
+            if tab_id in self._tab_states:
+                tab = self._tab_states[tab_id]
+                for frames in (tab.documents, tab.silent_frames, tab.auto_attach):
+                    frames.pop(child_session_id, None)
             if child_session_id in self._pending_child_sessions:
                 self._pending_child_sessions.discard(child_session_id)
                 self._spawn(
@@ -1334,8 +1382,6 @@ class ExtensionCdpAdapter:
                 return
             await self._emit_to_sessions(method, event_params, outer_session_ids)
             self._registry.remove_child_session(child_session_id)
-            if tab_id in self._tab_states:
-                self._tab_states[tab_id].documents.pop(child_session_id, None)
             return
         await self._emit_to_sessions(method, event_params, outer_session_ids)
 
@@ -1347,18 +1393,8 @@ class ExtensionCdpAdapter:
         event_params: dict,
         outer_session_ids: list[str],
     ) -> None:
-        generation = self._active_scope_generation(tab_id)
         try:
-            await self._send_debugger_command(
-                {
-                    "tabId": tab_id,
-                    "sessionId": child_session_id,
-                    "method": "Target.setAutoAttach",
-                    "params": dict(_CHILD_AUTO_ATTACH_PARAMS),
-                },
-                generation=generation,
-                retry_is_current=lambda: child_session_id in self._pending_child_sessions,
-            )
+            await self._wait_until_child_answers(tab_id, child_session_id)
         except Exception as exc:
             LOG.debug(
                 "browser_extension_child_auto_attach_failed",
@@ -1399,6 +1435,46 @@ class ExtensionCdpAdapter:
         await self._emit_to_sessions("Target.attachedToTarget", event_params, live_outer_session_ids)
         await self._replay_buffered_child_events(child_session_id)
         self._pending_child_sessions.discard(child_session_id)
+
+    async def _wait_until_child_answers(self, tab_id: int, child_session_id: str) -> None:
+        generation = self._active_scope_generation(tab_id)
+        tab = self._tab_state(tab_id)
+
+        def is_pending() -> bool:
+            return child_session_id in self._pending_child_sessions and self._scope_is_current(tab_id, generation)
+
+        silent = False
+        turn: AbstractAsyncContextManager[Any] = nullcontext()
+        while self._auto_attach:
+            async with turn:
+                if silent and is_pending():
+                    await asyncio.sleep(tab.silent_frame_pause)
+                try:
+                    await self._send_debugger_command(
+                        {
+                            "tabId": tab_id,
+                            "sessionId": child_session_id,
+                            "method": "Target.setAutoAttach",
+                            "params": dict(_CHILD_AUTO_ATTACH_PARAMS),
+                        },
+                        generation=generation,
+                        retry_is_current=is_pending,
+                    )
+                except (ExtensionRequestError, BrowserExtensionBrokerError) as exc:
+                    if _chrome_command_timed_out(exc):
+                        if silent:
+                            tab.silent_frame_pause = min(
+                                2 * tab.silent_frame_pause, _LONGEST_SILENT_FRAME_PAUSE_SECONDS
+                            )
+                        silent = True
+                    elif not _never_reached_chrome(exc):
+                        raise
+                else:
+                    if silent:
+                        tab.silent_frame_pause = _SILENT_FRAME_PAUSE_SECONDS
+                    return
+            # A resume can hold the tab's queue for 24 s, and Chrome never runs a frame that is only detached.
+            turn = tab.silent_frame_turn
 
     async def _replay_buffered_child_events(self, child_session_id: str) -> None:
         events = self._pending_child_events.get(child_session_id, [])
