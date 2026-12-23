@@ -7,11 +7,21 @@ export type BrowserPaneView = "live" | "recording" | "screenshots";
 
 export type LiveSurface = "debug" | "run" | "selected" | "starting";
 
-export const BROWSER_STARTING = {
+const BROWSER_STARTING = {
   title: "Starting the browser",
   detail: "Getting your run's browser ready…",
   pending: true,
 };
+
+const COMPUTER_STARTING = {
+  title: "Connecting to the computer",
+  detail: "The run starts in a moment…",
+  pending: true,
+};
+
+export function runStarting(computer: boolean) {
+  return computer ? COMPUTER_STARTING : BROWSER_STARTING;
+}
 
 type ResolveBrowserPaneViewArgs = {
   intent: BrowserPaneViewIntent;
@@ -57,10 +67,13 @@ type ResolveLiveSurfaceArgs = {
 
 // A queued run is waiting for its turn, not starting a browser, and a run that
 // already names a browser is past that step.
-export function runStartupPlaceholder(run: {
-  status: Status;
-  browser_session_id?: string | null;
-}): { title: string; detail: string; pending: boolean } {
+export function runStartupPlaceholder(
+  run: {
+    status: Status;
+    browser_session_id?: string | null;
+  },
+  computer = false,
+): { title: string; detail: string; pending: boolean } {
   if (run.status === Status.Queued) {
     return {
       title: "Run queued",
@@ -68,14 +81,14 @@ export function runStartupPlaceholder(run: {
       pending: true,
     };
   }
-  if (run.browser_session_id) {
+  if (run.browser_session_id && !computer) {
     return {
       title: "Browser ready",
       detail: "The run starts in a moment…",
       pending: false,
     };
   }
-  return BROWSER_STARTING;
+  return runStarting(computer);
 }
 
 // A pill is offered only once there is something behind it, running or not:

@@ -234,7 +234,7 @@ import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
 import { getInitialParameters } from "./utils";
 import { EmberChat, type WorkflowUpdateOptions } from "../ember/EmberChat";
 import { useStudioRunId } from "../studio/useStudioRunId";
-import { SYSTEM_RUN_FOCUS_PARAM } from "../studio/panes";
+import { inDesktopApp, SYSTEM_RUN_FOCUS_PARAM } from "../studio/panes";
 import { emberRunId } from "./emberRunId";
 import {
   shouldOpenEmberPaneForHandoff,
@@ -1152,8 +1152,14 @@ function Workspace({
 
   useBrowserLoadingFlag(shouldFetchDebugSession, readyBrowserSessionId);
 
+  // The desktop app keeps this browser out of sight, and it renews itself.
+  const debugBrowserHidden = inDesktopApp() && !studioPanes.includes("browser");
   useEffect(() => {
-    if (!liveBrowserSession || liveBrowserSession.completed_at) {
+    if (
+      !liveBrowserSession ||
+      liveBrowserSession.completed_at ||
+      debugBrowserHidden
+    ) {
       debugSessionExpiryWarningKeyRef.current = null;
       return;
     }
@@ -1194,7 +1200,7 @@ function Workspace({
       title: "Browser session expiring soon",
       description: `This debug browser expires in ${remainingTime}. Skyvern renews it automatically while this view is open, but may open a replacement browser if this lease can no longer be renewed.`,
     });
-  }, [liveBrowserSession, liveBrowserSessionNowMs]);
+  }, [liveBrowserSession, liveBrowserSessionNowMs, debugBrowserHidden]);
 
   const hasLoopBlock = nodes.some((node) => node.type === "loop");
   const hasHttpBlock = nodes.some((node) => node.type === "http_request");
