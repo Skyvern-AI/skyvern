@@ -79,6 +79,7 @@ from skyvern.forge.taskv3.loop import (
     LoopOutcome,
     SemanticCommitStats,
     SubmitWatch,
+    ToolResult,
     ToolSpec,
     TurnEnd,
     TurnStart,
@@ -113,6 +114,7 @@ from skyvern.forge.taskv3.tools import (
     apply_request_record,
     build_browser_tools,
     driver_error_detail,
+    read_page_passively,
 )
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
@@ -947,7 +949,27 @@ async def run_task_v3_agent_loop(
     # After the data, never in the system prompt: the data and the task's own instructions outrank the default.
     if defaults_text:
         user_prompt += f"\n\n{defaults_text}"
+    opening_read: ToolResult | None = None
+    observe_tool = next((tool for tool in tools if tool.name == "observe"), None)
     try:
+        if starting_page is not None and starting_page.status is not None and observe_tool is not None:
+            # With the status alone the model ends the run on the number or reloads the page, which restarts a check.
+            # The model has not decided to touch the page yet, so this read must not change it.
+            read_started_at = time.monotonic()
+            try:
+                async with asyncio.timeout(_deadline_remaining()):
+                    opening_read = await read_page_passively(observe_tool)
+            except Exception as exc:
+                # A timeout too: the model is told the read failed and can read the page itself.
+                LOG.warning("taskv3 could not read an error start before the first turn", exc_info=True)
+                opening_read = ToolResult.error(f"observe could not read this page: {type(exc).__name__}")
+            LOG.info(
+                "taskv3 opening read",
+                outcome=opening_read.status,
+                duration_seconds=time.monotonic() - read_started_at,
+                result_chars=len(opening_read.content),
+                navigation_status=starting_page.status,
+            )
         outcome = await run_agent_tool_loop(
             llm_caller=llm_caller,
             same_layer_type_hold=settings.TASK_V3_SAME_LAYER_TYPE_HOLD,
@@ -982,6 +1004,7 @@ async def run_task_v3_agent_loop(
             late_request_lines=None if request_record is None else request_record.late_lines,
             verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
+            opening_read=opening_read,
             initial_navigation_status=initial_navigation_status,
             initial_target_document_check=initial_target_document_check,
             label_secret_values=label_secret_values,

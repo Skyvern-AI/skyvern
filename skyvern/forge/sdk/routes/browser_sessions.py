@@ -108,8 +108,9 @@ from skyvern.webeye.schemas import BrowserSessionResponse
 LOG = structlog.get_logger(__name__)
 
 
-class _ExternalDownloadOptions(TypedDict, total=False):
+class _CreateSessionOptions(TypedDict, total=False):
     enable_external_downloads: bool
+    egress_route_id: str
 
 
 MAX_OPEN_EXTERNAL_BROWSER_SESSIONS = 5
@@ -367,6 +368,7 @@ async def create_browser_session(
         timeout_minutes = MAX_TIMEOUT
     proxy_location = browser_session_request.proxy_location
     proxy_session_id = browser_session_request.proxy_session_id
+    egress_route_id = browser_session_request.egress_route_id
     if browser_session_request.browser_profile_id:
         profile = await app.DATABASE.browser_sessions.get_browser_profile(
             browser_session_request.browser_profile_id,
@@ -377,30 +379,35 @@ async def create_browser_session(
                 status_code=404,
                 detail=f"Browser profile {browser_session_request.browser_profile_id} not found",
             )
-        proxy_location_was_set = "proxy_location" in browser_session_request.model_fields_set
-        if not proxy_location_was_set:
-            proxy_location = profile.proxy_location
-        if "proxy_session_id" not in browser_session_request.model_fields_set:
-            if not proxy_location_was_set or should_generate_proxy_session_id(proxy_location):
-                proxy_session_id = profile.proxy_session_id
-            else:
-                proxy_session_id = None
-    if proxy_session_id and proxy_location is None:
-        proxy_location = ProxyLocation.RESIDENTIAL_ISP
-    if proxy_session_id and not should_generate_proxy_session_id(proxy_location):
-        raise HTTPException(
-            status_code=400,
-            detail="proxy_session_id is only supported with RESIDENTIAL_ISP proxy_location",
-        )
+        if egress_route_id is None:
+            proxy_location_was_set = "proxy_location" in browser_session_request.model_fields_set
+            if not proxy_location_was_set:
+                proxy_location = profile.proxy_location
+            if "proxy_session_id" not in browser_session_request.model_fields_set:
+                if not proxy_location_was_set or should_generate_proxy_session_id(proxy_location):
+                    proxy_session_id = profile.proxy_session_id
+                else:
+                    proxy_session_id = None
+    # With an egress route, the manager refuses any proxy the caller also named.
+    if egress_route_id is None:
+        if proxy_session_id and proxy_location is None:
+            proxy_location = ProxyLocation.RESIDENTIAL_ISP
+        if proxy_session_id and not should_generate_proxy_session_id(proxy_location):
+            raise HTTPException(
+                status_code=400,
+                detail="proxy_session_id is only supported with RESIDENTIAL_ISP proxy_location",
+            )
 
     await PermissionCheckerFactory.get_instance().check_browser_session_access(current_org)
     await app.AGENT_FUNCTION.validate_enterprise_feature_access(
         organization_id=current_org.organization_id,
         feature_names={STANDALONE_BROWSER_SESSION_FEATURE_NAME},
     )
-    external_download_options: _ExternalDownloadOptions = (
-        {"enable_external_downloads": True} if browser_session_request.enable_external_downloads else {}
-    )
+    create_options: _CreateSessionOptions = {}
+    if browser_session_request.enable_external_downloads:
+        create_options["enable_external_downloads"] = True
+    if egress_route_id is not None:
+        create_options["egress_route_id"] = egress_route_id
     async with app.AGENT_FUNCTION.browser_session_create_admission(organization_id=current_org.organization_id):
         browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
             organization_id=current_org.organization_id,
@@ -415,7 +422,7 @@ async def create_browser_session(
             needs_live_view=browser_session_request.needs_live_view,
             created_by=user_id if user_id is not None else API_BROWSER_SESSION_CREATED_BY,
             session_kind=BrowserSessionKind.api,
-            **external_download_options,
+            **create_options,
             browser_settings=browser_session_request.browser_settings,
             bot_protection=browser_session_request.bot_protection,
         )

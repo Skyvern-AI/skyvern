@@ -3033,6 +3033,9 @@ class AgentFunction:
     async def browser_session_has_external_downloads(self, browser_session_id: str) -> bool:
         return False
 
+    async def refuse_replacement_browser(self, browser_session_id: str) -> None:
+        """Raise when a new browser must not stand in for this session's own. OSS no-op."""
+
     def browser_session_profile_capture_fixed(self, browser_session: PersistentBrowserSession) -> bool:
         """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""
         return False

@@ -104,7 +104,9 @@ class SurfaceBrowserState:
     async def get_working_page(self, *, prune_excess_pages: bool = True) -> None:
         return None
 
-    async def take_post_action_screenshot(self, scrolling_number: int, file_path: str | None = None) -> bytes:
+    async def take_post_action_screenshot(
+        self, scrolling_number: int, file_path: str | None = None, page: Page | None = None
+    ) -> bytes:
         return (await self.surface.get_frame()).screenshots[0]
 
     async def take_fullpage_screenshot(

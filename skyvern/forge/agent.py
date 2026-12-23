@@ -2164,7 +2164,7 @@ async def _settle_before_post_action_screenshot(browser_state: BrowserState) -> 
     # Never raises: `safe_wait_for_animation_end` swallows its own timeout, and a page or frame this
     # cannot reach is one the capture that follows has to handle anyway.
     try:
-        page = await browser_state.get_working_page()
+        page = await browser_state.get_working_page(prune_excess_pages=False)
         if page is None:
             return
         skyvern_frame = await SkyvernFrame.create_instance(
@@ -2182,7 +2182,9 @@ class _V3ScreenshotPaintState:
     timed_out_documents: dict[Page, str] = field(default_factory=dict)
 
 
-async def _take_v3_post_action_screenshot(browser_state: BrowserState, state: _V3ScreenshotPaintState) -> bytes:
+async def _take_v3_post_action_screenshot(
+    browser_state: BrowserState, state: _V3ScreenshotPaintState, only_page: Page | None = None
+) -> bytes:
     await _settle_before_post_action_screenshot(browser_state)
 
     async def probe() -> tuple[Page | None, str | None, bool | None]:
@@ -2209,7 +2211,7 @@ async def _take_v3_post_action_screenshot(browser_state: BrowserState, state: _V
 
     budget_before_probes = state.remaining_seconds
     before_page, before_document, before_painted = await probe()
-    screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0)
+    screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0, page=only_page)
     page, document_id, painted = await probe()
     probe_seconds = budget_before_probes - state.remaining_seconds
     document_changed = (
@@ -2257,7 +2259,7 @@ async def _take_v3_post_action_screenshot(browser_state: BrowserState, state: _V
         retry_started = time.monotonic()
         try:
             async with asyncio.timeout(min(_V3_SCREENSHOT_PAINT_TIMEOUT_SECONDS, state.remaining_seconds)):
-                screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0)
+                screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0, page=only_page)
         except Exception:
             outcome = "retry_failed"
             LOG.debug("task_v3 could not recapture post-action screenshot", exc_info=True)
@@ -2292,7 +2294,7 @@ async def _save_v3_start_screenshot(browser_state: BrowserState, step: Step, tas
                     reason="no_page" if page is None else "blank_page",
                 )
                 return
-            screenshot = await _take_v3_post_action_screenshot(browser_state, paint_state)
+            screenshot = await _take_v3_post_action_screenshot(browser_state, paint_state, only_page=page)
         await app.ARTIFACT_MANAGER.create_artifact(
             step=step, artifact_type=ArtifactType.SCREENSHOT_ACTION, data=screenshot
         )
@@ -3528,20 +3530,33 @@ class ForgeAgent:
             downloaded_line,
             pending_marker,
             read_download_head,
+            reading_passively,
         )
 
         # Every task re-resolves the live working page on every tool call, so a click that opens a
         # new tab/popup is followed (mirrors the step engine's get_working_page re-fetch).
         # Fail fast (with the recovery attempt must_get makes) when the page is already gone at the
         # start; mid-run losses surface through the per-call provider instead.
-        start_page = await browser_state.must_get_working_page()
+        # After an error status the task may say to stop, so only the model's own browser tool call reopens a closed tab.
+        start_page: Page | None = None
+        start_tab_closed = False
+        if starting_page is not None and starting_page.status is not None:
+            start_page = await browser_state.get_working_page(prune_excess_pages=False)
+            start_tab_closed = start_page is None and get_browser_connection_loss(browser_state) is None
+        if start_page is None and not start_tab_closed:
+            start_page = await browser_state.must_get_working_page()
         # A block's url is either backfilled from this page or one its runner already opened. A bare
         # task's start URL is what its caller asked for, so it stays a destination.
         starting_url_is_current = (
-            task_block is not None and task.url is not None and canonical_url(start_page.url) == canonical_url(task.url)
+            task_block is not None
+            and task.url is not None
+            and start_page is not None
+            and canonical_url(start_page.url) == canonical_url(task.url)
         )
 
         async def _page_provider() -> Any:
+            if reading_passively():
+                return await browser_state.get_working_page(prune_excess_pages=False)
             # must_get (not get): recovers a crashed/closed page via _reopen_lost_working_page,
             # matching the step engine's per-action re-acquisition; its raise on unrecoverable
             # loss is contained by the loop's per-tool-call error handling.
@@ -3582,6 +3597,8 @@ class ForgeAgent:
             await record_task_nav_error_code(task.task_id, starting_page.error)
         if (
             starting_page is not None
+            and start_page is not None
+            and not start_page.is_closed()
             and starting_page.still_showing is not None
             and not await starting_page.still_showing()
         ):

@@ -26,6 +26,8 @@ from skyvern.exceptions import (
     BrowserSessionNotRenewable,
     BrowserSessionOwnershipConflict,
     BrowserSettingsUnsupported,
+    EgressRouteRefusal,
+    EgressRouteUnavailable,
     MissingBrowserAddressError,
     SkyvernHTTPException,
 )
@@ -836,8 +838,11 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
         workflow_permanent_id: str | None = None,
         routing_task_url: str | None = None,
         enable_external_downloads: bool = False,
+        egress_route_id: str | None = None,
     ) -> PersistentBrowserSession:
         """Create a new browser session for an organization and return its ID with the browser state."""
+        if egress_route_id is not None:
+            raise EgressRouteUnavailable(EgressRouteRefusal.not_found)
         if enable_external_downloads:
             raise SkyvernHTTPException(
                 "External downloads require Anchor infrastructure.", status_code=HTTPStatus.BAD_REQUEST

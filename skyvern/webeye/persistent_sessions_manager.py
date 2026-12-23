@@ -244,6 +244,7 @@ class PersistentSessionsManager(Protocol):
         workflow_permanent_id: str | None = None,
         routing_task_url: str | None = None,
         enable_external_downloads: bool = False,
+        egress_route_id: str | None = None,
     ) -> PersistentBrowserSession:
         """Create a new browser session.
 

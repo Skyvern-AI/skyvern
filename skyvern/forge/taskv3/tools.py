@@ -12442,6 +12442,7 @@ async (__tv3TextArgs) => {
   // [role=textbox] is deliberately absent: on a div without contenteditable it names a control that
   // cannot be filled, and the ones that can are already matched by [contenteditable=true].
   const _WIDGET_ROLES = __OBSERVE_WIDGET_ROLES__;
+  const _MAY_MARK = __OBSERVE_MAY_MARK__;
   // The pointer scan and the shadow caption rule judge an added role as before it was listed, so a pointer-cursor
   // role=link stays a pointer root (named by its graphic, an icon) and never hides another control's name.
   const _qBase = '__OBSERVE_BASE_SEL__';
@@ -12621,7 +12622,7 @@ async (__tv3TextArgs) => {
   // Monotonic across observe() calls (persisted on window), and never reassigned on an element that
   // already has one, so a data-tv3 marker always denotes the same element. Resetting the counter per
   // call let a selector remembered from an earlier observe silently resolve to a different node.
-  if (!Number.isInteger(window.__tv3_next) || window.__tv3_next < 0 || window.__tv3_next > 1e9) window.__tv3_next = 0;
+  if (_MAY_MARK && (!Number.isInteger(window.__tv3_next) || window.__tv3_next < 0 || window.__tv3_next > 1e9)) window.__tv3_next = 0;
   // Unique is not enough -- it must be THIS element. A page can pre-seed a marker or exploit
   // U+0000 folding to U+FFFD so a selector matches exactly one node that is a different one.
   // Counted across every root, not just `document`: Playwright resolves a selector globally and
@@ -12911,6 +12912,7 @@ async (__tv3TextArgs) => {
       // lines carried one selector and the click landed on whichever the executor matched first.
       if (checkInconclusive && gatheredCounts.get(m) === 1) { markersReused++; return attr('data-tv3', m); }
     }
+    if (!_MAY_MARK) return null;
     // Minting below is NOT verified when a root is unreadable: takenMarkers could not include that
     // root's markers, so a decoy planted in there can collide with a fresh candidate. Dropping
     // instead was measured and is worse -- it costs every selector on the page, including elements
@@ -13530,10 +13532,15 @@ async (__tv3TextArgs) => {
       } else {
         const writtenBefore = markersWritten;
         selector = mintOn(el);
-        if (!selector) { if (pointerRoot) pointerDropped++; else dropped++; continue; }
-        mintedValue = el.getAttribute('data-tv3');
-        minted = { rec: null, el: el, m: mintedValue, fresh: markersWritten > writtenBefore };
-        mintedOn.push(minted);
+        if (!selector) {
+          if (!_MAY_MARK) bind = positionPath(el);
+          if (!bind) { if (pointerRoot) pointerDropped++; else dropped++; continue; }
+          selector = '';
+        } else {
+          mintedValue = el.getAttribute('data-tv3');
+          minted = { rec: null, el: el, m: mintedValue, fresh: markersWritten > writtenBefore };
+          mintedOn.push(minted);
+        }
       }
     }
     const secretValue = _fieldSecret(el);
@@ -14437,7 +14444,7 @@ async (__tv3TextArgs) => {
 )
 
 
-def _observe_js_returning(expression: str, retain_width: int) -> str:
+def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = True) -> str:
     # Fresh per call and generated HERE, not in the page: the record property the element rides on
     # cannot be targeted by a page that poisoned Object.prototype before this script ran, because the
     # name did not exist then. Same principle as the act token.
@@ -14446,6 +14453,7 @@ def _observe_js_returning(expression: str, retain_width: int) -> str:
     return (
         _OBSERVE_JS_TEMPLATE.replace("__OBSERVE_RETAIN_WIDTH__", str(int(retain_width)), 1)
         .replace("__OBSERVE_WIDGET_ROLES__", json.dumps(roles), 1)
+        .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
         .replace("__OBSERVE_CONTROL_SEL__", _control_selector(roles), 1)
         .replace("__OBSERVE_RETURN__", expression, 1)
@@ -14459,11 +14467,11 @@ def observe_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN) -> str:
     return _observe_js_returning("payload", retain_width)
 
 
-def observe_handles_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN) -> str:
+def observe_handles_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN, *, may_mark: bool = True) -> str:
     # One evaluate for the digest AND the live elements behind it, handed back on the returned object
     # rather than through a global: `els[N]` is the element `elements[N]` describes, it is read in the
     # same continuation that built it, and a page cannot define an accessor to intercept a local.
-    return _observe_js_returning("{ json: payload, els: outEls, frames: frameEls }", retain_width)
+    return _observe_js_returning("{ json: payload, els: outEls, frames: frameEls }", retain_width, may_mark)
 
 
 def _menu_mark_parts(options: list[dict[str, Any]], cap: int, text_cap: int = _MENU_ROW_TEXT_MAX) -> list[str]:
@@ -15879,6 +15887,13 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
     return kept, skipped, unjudged
 
 
+# Set while `read_page_passively` runs: the read sends no input, loads nothing, opens and closes no tab and writes
+# nothing to the DOM. Its script still keeps the element refs and the document id in variables on the page's `window`.
+_PASSIVE_READ: ContextVar[bool] = ContextVar("taskv3_passive_read", default=False)
+NO_WORKING_TAB_ERROR = (
+    "This read found no working tab and did not try to open one. A browser tool call may try to recover it."
+)
+
 # Stands in for "which document this element came from is no longer known", which is not the same as
 # "the main frame" and must not decay into it: the main frame is a real document a selector will happily
 # resolve in.
@@ -16374,7 +16389,7 @@ def build_browser_tools(
         return observe_js(_observe_retain_width())
 
     def _observe_handles_js() -> str:
-        return observe_handles_js(_observe_retain_width())
+        return observe_handles_js(_observe_retain_width(), may_mark=not _PASSIVE_READ.get())
 
     def _reads_from_this_machine(source: str) -> bool:
         """Whether a file source reads from local disk rather than naming somewhere to send to.
@@ -16671,7 +16686,7 @@ def build_browser_tools(
         # once, not twice (each resolution is a must_get_working_page with its recovery path).
         page = _prefetched_page.pop() if _prefetched_page else await page_provider()
         if page is None:
-            return None, ToolResult.error(PAGE_UNAVAILABLE_ERROR)
+            return None, ToolResult.error(NO_WORKING_TAB_ERROR if _PASSIVE_READ.get() else PAGE_UNAVAILABLE_ERROR)
         _acted_page[:] = [page]
         if not _call_tabs:
             _call_page[:] = [page]
@@ -16956,7 +16971,7 @@ def build_browser_tools(
         changed the page under the first one."""
         observation = await _read_settled_observation(page)
         first = FlutterSemanticsState.from_raw(observation.data.get("flutter"))
-        if not first.needs_activation:
+        if not first.needs_activation or _PASSIVE_READ.get():
             return observation
         keep_first = False
         try:
@@ -17393,6 +17408,12 @@ def build_browser_tools(
                 "note: this page draws its interface on a canvas; observe switched on its accessibility tree so its "
                 "controls could be listed"
             )
+        elif _PASSIVE_READ.get() and (canvas := FlutterSemanticsState.from_raw(data.get("flutter"))).needs_activation:
+            if not canvas.tree:
+                lines.append(
+                    "note: this page draws its interface on a canvas and its accessibility tree is off, so its controls "
+                    "are not listed; switching it on takes a click, which this read did not make"
+                )
         elif observation.semantics is SemanticsActivation.NOT_ACTIVATED:
             lines.append(
                 "note: this page draws its interface on a canvas and its accessibility tree did not come up, so its "
@@ -18356,7 +18377,7 @@ def build_browser_tools(
     async def _load_refused_page_again(page: Any, result: ToolResult, whose: str) -> ToolResult:
         """Load a page that the browser refused for its certificate once more through another exit, and say so in
         `result`."""
-        if _page_is_closed(page):
+        if _page_is_closed(page) or _PASSIVE_READ.get():
             return result
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
         refusal = await certificate_retry.reload_refused_page(page, place="agent_page", timeout=commit_timeout_ms)
@@ -27298,7 +27319,9 @@ def build_browser_tools(
                 async with asyncio.timeout(OBSERVE_SCREENSHOT_TIMEOUT_SECONDS):
                     # Playwright runs one screenshot per page at a time; without its own timeout a cancelled
                     # capture keeps the driver busy for 30s and queues every later observe and look behind it.
-                    png = await top.screenshot(timeout=OBSERVE_SCREENSHOT_TIMEOUT_SECONDS * 1000)
+                    # Hiding the caret, the default, writes a style onto every field.
+                    caret = {"caret": "initial"} if _PASSIVE_READ.get() else {}
+                    png = await top.screenshot(timeout=OBSERVE_SCREENSHOT_TIMEOUT_SECONDS * 1000, **caret)
                     image, width, height = await asyncio.to_thread(_scaled_viewport, png)
                 line = (
                     f"screenshot: attached (observe) to your next turn, the viewport as rendered now "
@@ -28888,6 +28911,19 @@ class BlankWorkingPageGuard:
             LOG.warning("taskv3 blank working page restore failed", attempts=self._failures, exc_info=True)
 
 
+def reading_passively() -> bool:
+    return _PASSIVE_READ.get()
+
+
+async def read_page_passively(observe: ToolSpec) -> ToolResult:
+    """`observe` without the steps that change the page."""
+    token = _PASSIVE_READ.set(True)
+    try:
+        return await observe.handler({})
+    finally:
+        _PASSIVE_READ.reset(token)
+
+
 def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard | None) -> None:
     """Repair before the handler runs, so the tool acts on -- and the model perceives -- a live
     document. Applied by the engine to the COMPLETE dispatch list, not just the browser tools: the
@@ -28909,7 +28945,8 @@ def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard |
             args: dict[str, Any],
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
         ) -> ToolResult:
-            await guard.ensure_live()
+            if not _PASSIVE_READ.get():
+                await guard.ensure_live()
             return await _handler(args)
 
         tool_spec.handler = wrapped

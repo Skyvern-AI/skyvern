@@ -16,6 +16,8 @@ DEMONSTRATED_OPERATIONS = frozenset(
     | {"select_option"}
 )
 BROWSER_SESSION_UNAVAILABLE_ERROR_CODE = "browser_session_unavailable"
+# A tab the code changed was neither restored nor confirmed closed, so the browser that holds it must be retired.
+PAGE_STATE_UNCONFIRMED_ERROR_CODE = "page_state_unconfirmed"
 # Page operations refused on a page a secret-carrying test ran in, because each can return a transformation of a
 # secret that value-matching scrubbing cannot catch; text reads stay allowed since scrubbing covers them.
 DENIED_WHILE_TAINTED = frozenset(
