@@ -577,7 +577,12 @@ from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 from skyvern.webeye.utils.page import ScreenshotMode, SkyvernFrame
 
 if TYPE_CHECKING:
-    from skyvern.forge.agent_functions import CodeBlockEngineFailure, CodeBlockPageOpener, DownloadClaimOutcome
+    from skyvern.forge.agent_functions import (
+        CodeBlockEngineFailure,
+        CodeBlockPageOpener,
+        DownloadClaimOutcome,
+        RunDesktop,
+    )
     from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.webeye.browser_engine import BrowserEngineSelection
@@ -20083,6 +20088,19 @@ class UrlBlock(BaseTaskBlock):
     engine: RunEngine | None = Field(default=RunEngine.skyvern_v1, exclude_if=_engine_is_unset)
 
 
+def _child_on_desktop(
+    run_desktop: RunDesktop | None, organization_id: str, workflow_run_id: str, child_workflow_run_id: str | None
+) -> contextlib.AbstractContextManager[None]:
+    """A child run its parent waits on works on the parent's machine and in the one browser open there."""
+    if run_desktop is None or child_workflow_run_id is None:
+        return contextlib.nullcontext()
+    return app.AGENT_FUNCTION.share_run_desktop(
+        organization_id=organization_id,
+        workflow_run_id=workflow_run_id,
+        child_workflow_run_id=child_workflow_run_id,
+    )
+
+
 class TaskV2Block(Block):
     # There is a mypy bug with Literal. Without the type: ignore, mypy will raise an error:
     # Parameter 1 of Literal[...] cannot be of type "Any"
@@ -20214,6 +20232,9 @@ class TaskV2Block(Block):
         if not workflow_run:
             raise ValueError(f"WorkflowRun not found {workflow_run_id} when running TaskV2Block")
         current_context = skyvern_context.current()
+        run_desktop = await app.AGENT_FUNCTION.get_run_desktop(
+            organization_id=organization_id, workflow_run_id=workflow_run_id
+        )
         download_lookup_run_id = (
             current_context.run_id if current_context and current_context.run_id else workflow_run_id
         )
@@ -20309,14 +20330,36 @@ class TaskV2Block(Block):
             # a raise here still returns the shared page, and a continue_on_failure parent can start
             # its next browser block while the child's capture would otherwise still be scrolling.
             initialized_child = task_v2
+            started = False
             try:
-                task_v2 = await task_v2_service.run_task_v2(
-                    organization=organization,
-                    task_v2_id=task_v2.observer_cruise_id,
-                    request_id=None,
-                    max_steps_override=self.max_steps,
-                    max_iterations_override=self.max_iterations,
-                    browser_session_id=browser_session_id,
+                with _child_on_desktop(run_desktop, organization_id, workflow_run_id, task_v2.workflow_run_id):
+                    if run_desktop is not None and task_v2.workflow_run_id:
+                        # A Task V2 run skips execute_workflow, where any other child's use of the machine is recorded.
+                        await app.AGENT_FUNCTION.before_run_target_dispatch(
+                            organization_id=organization_id,
+                            run_id=task_v2.workflow_run_id,
+                            run_kind="workflow_run",
+                            fits_machine=True,
+                        )
+                    started = True
+                    task_v2 = await task_v2_service.run_task_v2(
+                        organization=organization,
+                        task_v2_id=task_v2.observer_cruise_id,
+                        request_id=None,
+                        max_steps_override=self.max_steps,
+                        max_iterations_override=self.max_iterations,
+                        browser_session_id=browser_session_id,
+                    )
+            except Exception as e:
+                if started:
+                    raise
+                # run_task_v2 records its own failures, so a child that never reached it would stay queued.
+                LOG.exception("Failed to start TaskV2 on the machine", workflow_run_id=workflow_run_id)
+                task_v2 = await task_v2_service.mark_task_v2_as_failed(
+                    initialized_child.observer_cruise_id,
+                    workflow_run_id=initialized_child.workflow_run_id,
+                    failure_reason=f"Failed to start TaskV2 on the machine: {get_user_facing_exception_message(e)}",
+                    organization_id=organization_id,
                 )
             finally:
                 await self._settle_child_capture(initialized_child)
@@ -23883,15 +23926,7 @@ class WorkflowTriggerBlock(Block):
                     )
 
                     try:
-                        with (
-                            app.AGENT_FUNCTION.share_run_desktop(
-                                organization_id=organization_id,
-                                workflow_run_id=workflow_run_id,
-                                child_workflow_run_id=triggered_run_id,
-                            )
-                            if run_desktop is not None
-                            else contextlib.nullcontext()
-                        ):
+                        with _child_on_desktop(run_desktop, organization_id, workflow_run_id, triggered_run_id):
                             # The opt-out flag is persisted on the child's workflow_run row at
                             # spawn time (setup_workflow_run above), so execute_workflow reads
                             # it from the DB. This works identically for sync and async triggers.
@@ -23929,6 +23964,12 @@ class WorkflowTriggerBlock(Block):
                             )
                     except Exception as e:
                         error_msg = get_user_facing_exception_message(e)
+                        if run_desktop is not None:
+                            # Sharing the machine can fail before execute_workflow, which records its own failures.
+                            await app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final(
+                                workflow_run_id=triggered_run_id,
+                                failure_reason=error_msg,
+                            )
                         output_data = {
                             "workflow_run_id": triggered_run_id,
                             "workflow_permanent_id": resolved_workflow_permanent_id,
@@ -24046,7 +24087,7 @@ class WorkflowTriggerBlock(Block):
             if run_desktop is not None:
                 output_data["note"] = (
                     "Queued for the same machine, after this run ends. It fails if the machine isn't free within"
-                    f" {run_desktop.queue_wait_minutes} minutes from now."
+                    f" {run_desktop.queue_wait_minutes} minutes of joining the machine's queue."
                 )
             success = True
 
