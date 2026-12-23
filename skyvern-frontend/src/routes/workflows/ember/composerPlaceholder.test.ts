@@ -42,7 +42,9 @@ describe("composerPlaceholder", () => {
   });
 
   it("returns to the standing invitation once the ask is answered", () => {
-    expect(composerPlaceholder(base)).toBe("Tell Ember what to change…");
+    expect(composerPlaceholder(base)).toBe(
+      "Ask Ember to build or change your workflow…",
+    );
   });
 
   it("lets an in-flight turn outrank the ask state", () => {

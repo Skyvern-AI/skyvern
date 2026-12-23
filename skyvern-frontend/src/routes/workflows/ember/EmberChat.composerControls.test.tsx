@@ -544,7 +544,7 @@ describe("EmberChat — unflagged S4 composer", () => {
     const ta = textarea();
 
     expect(ta.getAttribute("placeholder")).toBe(
-      "Describe the job and the website. For example: Download the newest invoice from our supplier portal.",
+      "Ask Ember to build or change your workflow…",
     );
     // Border + focus ring moved off the textarea onto the wrapping container.
     expect(ta.className).not.toContain("border-input");

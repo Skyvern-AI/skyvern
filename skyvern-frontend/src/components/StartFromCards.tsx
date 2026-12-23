@@ -1,4 +1,4 @@
-import { UploadIcon } from "@radix-ui/react-icons";
+import { ChatBubbleIcon, UploadIcon } from "@radix-ui/react-icons";
 import { useRef } from "react";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -25,6 +25,8 @@ type RecordTaskAction = {
 };
 
 type StartFromCardsProps = {
+  /** Adds a Chat card in front, for a host whose message box stands apart from the group. */
+  onChat?: () => void;
   uploadSOP: UploadSopAction;
   recordTask: RecordTaskAction;
   className?: string;
@@ -44,6 +46,7 @@ const iconBoxClassName =
   "flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-slate-elevation2";
 
 function StartFromCards({
+  onChat,
   uploadSOP,
   recordTask,
   className,
@@ -57,10 +60,30 @@ function StartFromCards({
   return (
     <div className={className}>
       <p className={cn("text-xs text-muted-foreground/80", labelClassName)}>
-        Or start from
+        {onChat ? "Start from" : "Or start from"}
       </p>
       <TooltipProvider>
         <div className={cn("mt-2 grid grid-cols-1 gap-2", gridClassName)}>
+          {onChat ? (
+            <button
+              type="button"
+              aria-label="Chat"
+              className={cn(cardClassName, "col-span-full")}
+              onClick={onChat}
+            >
+              <span className={iconBoxClassName}>
+                <ChatBubbleIcon className="h-4 w-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-sm font-medium text-foreground">
+                  Chat
+                </span>
+                <span className="mt-0.5 block text-xs leading-snug text-muted-foreground">
+                  Tell Ember what to do
+                </span>
+              </span>
+            </button>
+          ) : null}
           <ControlTooltip
             content={uploadSOP.tooltip ?? UPLOAD_SOP_HINT}
             blocked={uploadDisabled}

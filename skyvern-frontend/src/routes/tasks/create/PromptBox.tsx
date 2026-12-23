@@ -40,7 +40,6 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { START_BOX_CLASS } from "@/components/startBoxClass";
 import { StartFromCards } from "@/components/StartFromCards";
 import { defaultWorkflowRequest } from "@/routes/workflows/defaultWorkflowRequest";
 import { rememberSopHandoffFile } from "@/routes/workflows/sopHandoff";
@@ -880,12 +879,7 @@ function PromptBoxImpl(
           </p>
         </div>
         <div className="mt-6 flex w-full max-w-[45rem] flex-col md:mt-9">
-          <div
-            className={cn(
-              START_BOX_CLASS,
-              "flex w-full flex-col text-muted-foreground dark:bg-slate-elevation1",
-            )}
-          >
+          <div className="flex w-full flex-col rounded-2xl border border-input bg-background text-muted-foreground shadow-[0_12px_32px_rgba(0,0,0,0.06)] transition-[border-color,box-shadow] focus-within:border-foreground/20 focus-within:shadow-[0_0_0_4px_rgba(79,70,229,0.10),0_12px_32px_rgba(0,0,0,0.06)] dark:bg-slate-elevation1 dark:shadow-[0_12px_32px_rgba(0,0,0,0.35)] dark:focus-within:shadow-[0_0_0_4px_rgba(165,180,252,0.14),0_12px_32px_rgba(0,0,0,0.35)]">
             <CyclingPlaceholderTextarea
               ref={textareaRef}
               id="discover-prompt-input"
