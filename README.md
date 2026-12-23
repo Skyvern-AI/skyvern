@@ -502,7 +502,7 @@ Skyvern supports Zapier, Make.com, and N8N to allow you to connect your Skyvern 
 We love to see how Skyvern is being used in the wild. Here are some examples of how Skyvern is being used to automate workflows in the real world. Please open PRs to add your own examples!
 
 ## Invoice Downloading on many different websites
-[Book a demo to see it live](https://meetings.hubspot.com/skyvern/demo)
+[Book a demo to see it live](https://www.skyvern.com/book-a-demo)
 
 <p align="center">
   <img src=".github/assets/readme/invoice_downloading.gif"/>
