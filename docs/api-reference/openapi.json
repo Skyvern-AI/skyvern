@@ -13445,6 +13445,18 @@
             "title": "Proxy Session Id",
             "description": "Opaque Skyvern-managed proxy sticky-session id for pinned Residential ISP sessions."
           },
+          "egress_route_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Egress Route Id",
+            "description": "ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route."
+          },
           "extensions": {
             "anyOf": [
               {
