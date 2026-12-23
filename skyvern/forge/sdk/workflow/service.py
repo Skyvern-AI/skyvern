@@ -262,6 +262,7 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.services.request_reads import (
     ArtifactLink,
+    RunStatusLinkCapture,
     RunStatusLinks,
     artifact_link_digest,
     defer_file_link_issuance,
@@ -310,6 +311,12 @@ from skyvern.forge.sdk.workflow.exceptions import (
     InvalidWorkflowDefinition,
     WorkflowVersionConflict,
 )
+from skyvern.forge.sdk.workflow.large_output_split import (
+    MAX_LINK_LENGTH,
+    SCREENSHOT_ID_OUTPUT_KEYS,
+    SCREENSHOT_OUTPUT_KEYS,
+)
+from skyvern.forge.sdk.workflow.large_outputs import LARGE_OUTPUTS_TEXT_LENGTH, LargeOutputs, LargeOutputsFound
 from skyvern.forge.sdk.workflow.models._jinja import mask_jinja_in_python_comments
 from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
 from skyvern.forge.sdk.workflow.models.block import (
@@ -1460,6 +1467,9 @@ def _is_download_registration(value: dict[str, Any]) -> bool:
     )
 
 
+_ARTIFACT_URL_OUTPUT_KEYS = ("downloaded_file_urls", *SCREENSHOT_OUTPUT_KEYS)
+
+
 def _workflow_output_artifact_urls(value: Any) -> Iterator[str]:
     """Yield possible returned links for membership checks only."""
     children: Iterable[object]
@@ -1469,7 +1479,7 @@ def _workflow_output_artifact_urls(value: Any) -> Iterator[str]:
             for file in files:
                 if isinstance(file, dict) and isinstance(url := file.get("url"), str) and url:
                     yield url
-        for key in ("downloaded_file_urls", "task_screenshots", "workflow_screenshots"):
+        for key in _ARTIFACT_URL_OUTPUT_KEYS:
             urls = value.get(key)
             if isinstance(urls, list):
                 yield from (url for url in urls if isinstance(url, str) and url)
@@ -1487,7 +1497,9 @@ def _workflow_output_artifact_urls(value: Any) -> Iterator[str]:
             yield from _workflow_output_artifact_urls(child)
 
 
-def _run_status_artifact_urls(response: WorkflowRunResponseBase | RunResponse) -> Iterator[str]:
+def _run_status_artifact_urls(
+    response: WorkflowRunResponseBase | RunResponse, large_outputs: LargeOutputs | None = None
+) -> Iterator[str]:
     """Typed run links and workflow output links from the final response."""
     if response.recording_url:
         yield response.recording_url
@@ -1504,14 +1516,16 @@ def _run_status_artifact_urls(response: WorkflowRunResponseBase | RunResponse) -
     else:
         # Task-v1 links can only be returned through the typed fields above.
         return
-    yield from _workflow_output_artifact_urls(output)
+    if large_outputs is not None and output == large_outputs.stand_in:
+        yield from large_outputs.artifact_urls
+    else:
+        yield from _workflow_output_artifact_urls(output)
 
 
 # Bound optional provenance enrichment separately from the existing request audit writer.
 _STORED_STATUS_LINK_LIMIT = 128
 _STORED_DOWNLOAD_BATCH_SIZE = 128
 _STORED_STATUS_LINK_TIMEOUT = 0.5
-_STORED_STATUS_LINK_MAX_LENGTH = 8192
 _S3_STATUS_LINK_HOST = re.compile(
     r"(?:(?P<bucket>[a-z0-9][a-z0-9.-]*)\.)?s3"
     r"(?:[.-](?:dualstack\.)?(?P<region>[a-z]{2}(?:-[a-z0-9]+)+-\d+|external-1))?"
@@ -1668,7 +1682,7 @@ def _stored_download_locators(
             if artifact_id is not None and urls[url].startswith("s3://"):
                 registered.setdefault(urls[url], set()).add(artifact_id)
             continue
-        if len(url) > _STORED_STATUS_LINK_MAX_LENGTH or re.search(r"[\\\x00-\x1f\x7f]", url):
+        if len(url) > MAX_LINK_LENGTH or re.search(r"[\\\x00-\x1f\x7f]", url):
             continue
         parsed = parse_artifact_content_url(url, settings.SKYVERN_BASE_URL)
         if parsed is not None:
@@ -1751,7 +1765,7 @@ def _replace_output_download_urls(value: Any, urls: Mapping[str, str | None]) ->
 
 def _stored_status_link_locator(url: str) -> tuple[Literal["artifact_id", "uri"], str] | None:
     """An exact artifact address to check against host rows, without retaining query credentials."""
-    if len(url) > _STORED_STATUS_LINK_MAX_LENGTH or url.startswith(" ") or re.search(r"[\x00-\x1f\x7f]", url):
+    if len(url) > MAX_LINK_LENGTH or url.startswith(" ") or re.search(r"[\x00-\x1f\x7f]", url):
         return None
     # LocalStorage returns the stored URI verbatim. The later metadata match is exact.
     if url.startswith("file://"):
@@ -1809,7 +1823,9 @@ async def _retain_workflow_status_links(
     retained: dict[bytes, tuple[str, str | None]] = {}
     pending: dict[bytes, tuple[Literal["artifact_id", "uri"], str]] = {}
     limit_reached = False
-    for url in _run_status_artifact_urls(response):
+    for index, url in enumerate(_run_status_artifact_urls(response), start=1):
+        if index % 100 == 0:
+            await asyncio.sleep(0)
         if not url:
             continue
         digest = artifact_link_digest(url)
@@ -1887,10 +1903,14 @@ async def _retain_workflow_status_links(
 
 def note_returned_run_status_links(
     response: WorkflowRunResponseBase | RunResponse,
-    links: RunStatusLinks | None,
+    captured: RunStatusLinkCapture,
 ) -> None:
     principal = get_request_principal()
-    note_run_status_links(links, principal.organization_id if principal else None, _run_status_artifact_urls(response))
+    note_run_status_links(
+        captured.links,
+        principal.organization_id if principal else None,
+        _run_status_artifact_urls(response, captured.large_outputs),
+    )
 
 
 async def _as_outputs_copies(
@@ -4132,8 +4152,8 @@ class WorkflowService:
         if isinstance(value, dict):
             has_artifact_ids = "task_screenshot_artifact_ids" in value or "workflow_screenshot_artifact_ids" in value
             if has_artifact_ids:
-                screenshot_ids.extend(value.get("task_screenshot_artifact_ids") or [])
-                screenshot_ids.extend(value.get("workflow_screenshot_artifact_ids") or [])
+                for key in SCREENSHOT_ID_OUTPUT_KEYS:
+                    screenshot_ids.extend(value.get(key) or [])
                 download_ids.extend(value.get("downloaded_file_artifact_ids") or [])
             else:
                 if _is_download_registration(value):
@@ -19188,7 +19208,25 @@ class WorkflowService:
             attempt_number=current_attempt,
             only_error_output=True,
         )
-        historical_outputs: list[WorkflowRunOutputParameter] | None = None
+        status_link_capture = run_status_link_capture.get()
+        large_outputs = None
+        output_rows: list[WorkflowRunOutputParameter] | None = None
+        if (
+            status_link_capture is not None
+            and status_link_capture.splits_large_outputs
+            and not cap_output_values
+            and target_attempt_number is None
+        ):
+            large_outputs = status_link_capture.large_outputs
+            if large_outputs is None:
+                # This also returns the rows of a small run, so it must follow the read of the run row. Otherwise a run
+                # that ends in between looks complete without its last output.
+                output_rows = await app.DATABASE.workflow_runs.get_small_workflow_run_output_parameters(
+                    workflow_run_id, LARGE_OUTPUTS_TEXT_LENGTH
+                )
+                if output_rows is None:
+                    raise LargeOutputsFound(workflow_run.organization_id)
+
         omitted_output_count = 0
         historical_artifacts: list[Artifact] | None = None
         if historical_attempt is not None:
@@ -19197,7 +19235,7 @@ class WorkflowService:
                 workflow_run_id, current_attempt
             )
             omitted_output_count = snapshot.get("omitted_output_count") or 0
-            historical_outputs = [
+            output_rows = [
                 WorkflowRunOutputParameter(workflow_run_id=workflow_run_id, **output)
                 for output in snapshot.get("output_parameters", [])
             ]
@@ -19270,9 +19308,12 @@ class WorkflowService:
             if not child_access.allowed:
                 access = child_access
             artifacts_accessible = access.allowed
+            if large_outputs is not None:
+                output_rows = await large_outputs.load(
+                    workflow_run.organization_id, workflow_run_id, withhold_files=not artifacts_accessible
+                )
             # One deadline and one set of content verdicts for every download list this response shows.
             comparison = ResponseComparison()
-            status_link_capture = run_status_link_capture.get()
             artifact_ids_by_url: dict[str, ArtifactLink] | None = (
                 {} if status_link_capture is not None and artifacts_accessible else None
             )
@@ -19333,7 +19374,7 @@ class WorkflowService:
                     workflow_id=workflow_run.workflow_id,
                     workflow_run_id=workflow_run_id,
                     workflow=workflow,
-                    workflow_run_output_parameters=historical_outputs,
+                    workflow_run_output_parameters=output_rows,
                     prefer_capped=cap_output_values,
                 ),
                 fetch_artifacts(),
@@ -19604,6 +19645,18 @@ class WorkflowService:
                         }
                     ),
                 )
+        if large_outputs is not None and response.outputs:
+            artifact_urls: Iterable[str] = ()
+            if status_link_capture is not None and status_link_capture.links is not None:
+                digests = status_link_capture.links.artifacts_by_url_digest
+                artifact_urls = (
+                    url
+                    for url in _workflow_output_artifact_urls(response.outputs)
+                    if artifact_link_digest(url) in digests
+                )
+            async with app.DATABASE.Session.released():
+                stand_in = await large_outputs.seal(response.outputs, artifact_urls)
+            response = response.model_copy(update={"outputs": stand_in})
         return response
 
     async def _clean_up_workflow_browser(

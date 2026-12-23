@@ -1283,6 +1283,7 @@ def dump_download_visibility_inputs(name: str, payload: dict[str, Any]) -> None:
 
 RUN_TEMP_NAMESPACE = "runs"
 DOWNLOAD_TEMP_DIR_PREFIX = "skyvern_downloads_"
+LARGE_OUTPUTS_TEMP_DIR_PREFIX = "large-outputs-"
 
 
 def _is_single_path_component(value: str) -> bool:

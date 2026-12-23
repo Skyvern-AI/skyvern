@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 from urllib.parse import parse_qs, urlparse
 
 import orjson
@@ -1082,7 +1082,10 @@ async def get_run(
     current_org: Organization = Depends(org_auth_service.get_current_org),
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> RunResponse:
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         run_response = await run_service.get_run_response_coalesced(
             run_id,
             organization_id=current_org.organization_id,
@@ -1098,7 +1101,9 @@ async def get_run(
     isolated_run_request = run_request.model_copy() if run_request is not None else None
     run_response = run_response.model_copy(update={"run_request": isolated_run_request})
     await _redact_browser_session_addresses([run_response], current_org.organization_id)
-    note_returned_run_status_links(run_response, captured.links)
+    note_returned_run_status_links(run_response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(run_response)  # type: ignore[return-value]
     return run_response
 
 
@@ -6882,6 +6887,15 @@ async def get_workflow_runs_by_id_legacy(
     )
 
 
+_WorkflowResponse = TypeVar("_WorkflowResponse", bound=WorkflowRunResponseBase)
+
+
+def _copy_for_redaction(response: _WorkflowResponse) -> _WorkflowResponse:
+    # The callers of one build share all other values, so redaction may only set fields of these two models.
+    task_v2 = response.task_v2.model_copy() if response.task_v2 is not None else None
+    return response.model_copy(update={"task_v2": task_v2})
+
+
 @legacy_base_router.get(
     "/workflows/{workflow_id}/runs/{workflow_run_id}",
     tags=["agent"],
@@ -6900,7 +6914,10 @@ async def get_workflow_run_with_workflow_id(
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> dict[str, Any]:
     analytics.capture("skyvern-oss-agent-workflow-run-get")
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         response = await run_service.coalesce_in_flight(
             _build_workflow_run_with_workflow_id,
             current_org.organization_id,
@@ -6908,10 +6925,12 @@ async def get_workflow_run_with_workflow_id(
             workflow_run_id,
             caps_run_response_values(x_user_agent),
         )
-    response = response.model_copy(deep=True)
+    response = _copy_for_redaction(response)
     await _redact_browser_session_addresses([response], current_org.organization_id)
     result = response.model_dump(by_alias=True)
-    note_returned_run_status_links(response, captured.links)
+    note_returned_run_status_links(response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(result)  # type: ignore[return-value]
     return result
 
 
@@ -6953,18 +6972,24 @@ async def get_workflow_and_run_from_workflow_run_id(
     # The route needs run read access; the agent definition it also returns needs agent read access.
     if not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow.read"):
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Your role can't read this agent.")
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         response = await run_service.coalesce_in_flight(
             run_service.build_workflow_and_run_from_workflow_run_id,
             current_org.organization_id,
             workflow_run_id,
             caps_run_response_values(x_user_agent),
         )
-    response = response.model_copy(deep=True)
+    response = _copy_for_redaction(response)
     await _redact_browser_session_addresses([response], current_org.organization_id)
+    response.workflow = response.workflow.model_copy(deep=True)
     await _redact_inaccessible_workflow_credential_ids([response.workflow])
     response = response.model_copy(update={"workflow": mask_workflow_for_api(response.workflow)})
-    note_returned_run_status_links(response, captured.links)
+    note_returned_run_status_links(response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(response)  # type: ignore[return-value]
     return response
 
 
@@ -7010,16 +7035,21 @@ async def get_workflow_run(
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> WorkflowRunResponseBase:
     analytics.capture("skyvern-oss-agent-workflow-run-get")
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         response = await run_service.coalesce_in_flight(
             _build_workflow_run,
             current_org.organization_id,
             workflow_run_id,
             caps_run_response_values(x_user_agent),
         )
-    response = response.model_copy(deep=True)
+    response = _copy_for_redaction(response)
     await _redact_browser_session_addresses([response], current_org.organization_id)
-    note_returned_run_status_links(response, captured.links)
+    note_returned_run_status_links(response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(response)  # type: ignore[return-value]
     return response
 
 
