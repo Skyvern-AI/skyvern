@@ -1,6 +1,5 @@
-import os
-import random
 import re
+import secrets
 import string
 import unicodedata
 import uuid
@@ -19,9 +18,24 @@ _NEUTRALIZED_UNTRUSTED_WEB_PAGE_DATA_SENTINEL = "UNTRUSTED_BLOCK_SENTINEL_REMOVE
 
 
 def generate_random_string(length: int = 5) -> str:
-    # Use the os.urandom(16) as the seed
-    random.seed(os.urandom(16))
-    return "".join(random.choices(RANDOM_STRING_POOL, k=length))
+    """Generate a random alphanumeric string.
+
+    Uses the secrets module so the result is suitable for identifiers such
+    as secret ID suffixes, and so generating one does not reseed the global
+    random generator that other code may rely on.
+
+    Args:
+        length: Number of characters to generate.
+
+    Returns:
+        A random string of the requested length.
+
+    Raises:
+        ValueError: If length is negative.
+    """
+    if length < 0:
+        raise ValueError("length must not be negative")
+    return "".join(secrets.choice(RANDOM_STRING_POOL) for _ in range(length))
 
 
 def is_uuid(string: str) -> bool:
