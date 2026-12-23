@@ -31,6 +31,7 @@ type Props = {
   loading?: boolean;
   disabled?: boolean;
   placeholder?: string;
+  emptyText?: string;
   className?: string;
   id?: string;
   "aria-label"?: string;
@@ -47,6 +48,7 @@ function ModelCombobox({
   loading = false,
   disabled = false,
   placeholder = "Select a model",
+  emptyText = "No models found",
   className,
   id,
   "aria-label": ariaLabel = "Model",
@@ -115,9 +117,7 @@ function ModelCombobox({
           />
           <CommandList>
             {matches.length === 0 && !showCustom ? (
-              <CommandEmpty>
-                {loading ? "Loading…" : "No models found"}
-              </CommandEmpty>
+              <CommandEmpty>{loading ? "Loading…" : emptyText}</CommandEmpty>
             ) : null}
             <CommandGroup>
               {matches.map((option) => (
