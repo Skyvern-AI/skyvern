@@ -38,7 +38,7 @@ class ArtifactsClient:
         Returns
         -------
         typing.Optional[typing.Any]
-            Raw artifact content
+            The decoded value when the content is valid JSON, otherwise the raw content as bytes
 
         Examples
         --------
@@ -86,7 +86,7 @@ class AsyncArtifactsClient:
         Returns
         -------
         typing.Optional[typing.Any]
-            Raw artifact content
+            The decoded value when the content is valid JSON, otherwise the raw content as bytes
 
         Examples
         --------
