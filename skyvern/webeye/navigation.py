@@ -788,11 +788,12 @@ def is_egress_attributable_navigation_error(error_message: str) -> bool:
 def is_egress_attributable_navigation_failure(error: BaseException) -> bool:
     """Whether a navigation failure is attributable to our own egress rather than the target.
 
-    The error code alone does not settle it: a target with no DNS address record makes the run
-    proxy report a tunnel failure, and ``UnresolvableNavigationHost`` is that case already
-    distinguished. Prefer this over the message-only form wherever the exception is in hand.
+    The error code alone does not settle it: a target with no DNS address record, or one the proxy
+    provider could not connect to, shows up as a tunnel failure, and ``UnresolvableNavigationHost``
+    and ``UnreachableNavigationHost`` are those cases already distinguished. Prefer this over the
+    message-only form wherever the exception is in hand.
     """
-    if isinstance(error, UnresolvableNavigationHost):
+    if isinstance(error, (UnresolvableNavigationHost, UnreachableNavigationHost)):
         return False
     message = error.error_message if isinstance(error, FailedToNavigateToUrl) else str(error)
     return is_egress_attributable_navigation_error(message)

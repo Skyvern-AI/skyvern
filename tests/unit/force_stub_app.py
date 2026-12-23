@@ -125,6 +125,8 @@ def create_forge_stub_app() -> ForgeApp:
     ):
         setattr(fake_app_module.AGENT_FUNCTION, hook, getattr(base_agent_function, hook))
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
+    # Auto-mocked, this reads as the proxy provider failing to reach every host a tunnel failure names.
+    fake_app_module.AGENT_FUNCTION.proxy_unreachable_target_status = base_agent_function.proxy_unreachable_target_status
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
     fake_app_module.AGENT_FUNCTION.get_computer_surface = base_agent_function.get_computer_surface
