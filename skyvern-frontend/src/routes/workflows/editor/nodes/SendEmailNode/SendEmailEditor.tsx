@@ -75,10 +75,10 @@ function SendEmailEditorBody({
 // The Gmail trigger passes the whole email as the `email` input; `id` is its Gmail message ID.
 const TRIGGER_EMAIL_ID = "{{ email.id }}";
 
-// An Outlook send is one Microsoft Graph request capped at 4 MB, carrying the message (attachments already
-// base64-encoded) base64-encoded again, so about 2 MB of attachments fit.
+// Microsoft lets an app upload bigger attachments only with its mail write permission, which Integrations calls
+// email organization.
 const connectedAttachmentsHelp = (transport: EmailTransport) =>
-  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to ${transport === "outlook" ? 2 : 25} MB in all.`;
+  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to 25 MB in all.${transport === "outlook" ? " More than 2 MB needs email organization enabled for the account on Integrations." : ""}`;
 
 const PLATFORM_SMTP_SECRET_FIELDS = [
   ["smtpHostSecretParameterKey", "smtp_host"],
