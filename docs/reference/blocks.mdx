@@ -457,8 +457,8 @@ Execute custom Python code. The block's inputs are available as global variables
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **View** | toggle | **Plain** shows the Goal, the returned data schema and the steps. **Code** shows the steps, Inputs and the code. A new block opens in **Plain**. |
-| **Goal** | text | In **Plain**. What the block does, in plain language. On Skyvern Cloud, when a browser action fails and the code doesn't catch the error, AI fallback takes over the page and tries to finish the Goal. It doesn't start in a block without a Goal, in a test from **Run this block** or Ember, or when `ai_fallback` is false. **Generate** (**Regenerate** once the block has code) has Ember write the code and steps from the Goal, and opens the Ember pane. |
+| **View** | toggle | **Plain** shows the Goal, the returned data schema and the steps. **Code** shows the Goal, the steps, Inputs and the code. A new block opens in **Plain**. |
+| **Goal** | text | What the block does, in plain language. On Skyvern Cloud, when a browser action fails and the code doesn't catch the error, AI fallback takes over the page and tries to finish the Goal. It doesn't start in a block without a Goal, in a test from **Run this block** or Ember, or when `ai_fallback` is false. **Generate** (**Regenerate** once the block has code) has Ember write the code and steps from the Goal, and opens the Ember pane. |
 | **Returned data schema** | read-only | In **Plain**, when the block has one. The fields of the block's output, shown as a list or as JSON. |
 | **Steps** | list | A plain-language outline of the code, rebuilt from the code on save. In **Code**, click a step to highlight its lines. |
 | **Inputs** | select | In **Code**. Inputs available as globals in the code |
@@ -466,7 +466,7 @@ Execute custom Python code. The block's inputs are available as global variables
 | **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A listed code ends the block as terminated, and the run too unless the block continues on failure, with the code as the failure reason. A code that isn't listed fails the block. AI fallback never starts for an error the code raises. |
 | **2FA Verification URL** | text | Endpoint Skyvern asks for a code, ahead of email and SMS sources, when the code calls `await login_credential.otp()` and the credential has no authenticator secret. A poll whose request to it fails skips the email and SMS sources for that poll. Each call waits up to 120 seconds. The request carries no `task_id`. Code in the block may be able to read this address. |
 
-After you edit the Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
+Adding a Goal to a block that already has code leaves the code as it is. After you change a Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
 
 Code can import `asyncio`, `datetime`, `html`, `json` and `re`. Each one binds the
 sandbox's own version of the module, which carries part of the standard library and
