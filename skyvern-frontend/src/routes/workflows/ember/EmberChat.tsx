@@ -8356,16 +8356,15 @@ export function EmberChat({
     [navigateRecording],
   );
   useEffect(() => {
+    const browserSessionId = demonstrationRecorder.browserLost
+      ? null
+      : (liveBrowserSessionId ?? null);
     useRecordingLauncherStore.setState({
-      demonstrationBrowserSessionId: isDemonstrating
-        ? (liveBrowserSessionId ?? null)
-        : null,
+      demonstrationBrowserSessionId: isDemonstrating ? browserSessionId : null,
       demonstrationRecordingBrowserSessionId:
-        demonstrationRecorder.phase === "recording"
-          ? (liveBrowserSessionId ?? null)
-          : null,
+        demonstrationRecorder.phase === "recording" ? browserSessionId : null,
       navigateDemonstration:
-        demonstrationRecorder.phase === "recording"
+        demonstrationRecorder.phase === "recording" && browserSessionId
           ? navigateDemonstration
           : null,
       demonstration:
@@ -8389,6 +8388,7 @@ export function EmberChat({
     demonstrationRecorder.phase,
     demonstrationRecorder.actionCount,
     demonstrationRecorder.browserRestarted,
+    demonstrationRecorder.browserLost,
     demonstrationRecorder.insertion,
     isDemonstrating,
     liveBrowserSessionId,
@@ -10751,7 +10751,7 @@ export function EmberChat({
         ...prev,
         demonstrationStartMessage(messageId, demonstratesComputer),
       ]);
-      startRecording({ insertion });
+      startRecording({ insertion, computer: recordMacOnStartRef.current });
     },
     [
       demonstratesComputer,

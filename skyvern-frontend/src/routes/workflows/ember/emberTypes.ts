@@ -804,6 +804,7 @@ export interface EmberActiveDemonstration {
   can_fill_credentials: boolean;
   can_resume: boolean;
   insertion?: EmberDemonstrationInsertion | null;
+  computer?: boolean;
 }
 
 export interface EmberCredentialResponseResult {

@@ -124,6 +124,12 @@ export function useDemonstrationRecorder({
   const streamControllerRef = useRef<AbortController | null>(null);
   const demonstrationIdRef = useRef<string | null>(null);
   const phaseRef = useRef<DemonstrationPhase>("idle");
+  // The person chose to show their computer, so the recording outlives the editor's browser.
+  const computerRef = useRef(false);
+  // Only the browser is left to record, so losing it must stop even a computer recording.
+  const macOffRef = useRef(false);
+  // The recording goes on, but the editor's current browser is not the one it started with.
+  const [browserLost, setBrowserLost] = useState(false);
   const insertionRef = useRef<EmberDemonstrationInsertion>();
   const [insertion, setInsertionState] = useState<
     EmberDemonstrationInsertion | undefined
@@ -188,20 +194,26 @@ export function useDemonstrationRecorder({
     setLimitReached(false);
     setBrowserRestarted(false);
     updateBusy(false);
+    computerRef.current = false;
+    macOffRef.current = false;
+    setBrowserLost(false);
     setInsertion(undefined);
   }, [setInsertion, updateBusy, updateDemonstrationId, updatePhase]);
 
   const handleStreamFrame = useCallback(
     (frame: EmberDemonstrationUpdate): boolean => {
       switch (frame.type) {
-        case "demonstration_started":
+        case "demonstration_started": {
           updateDemonstrationId(frame.demonstration_id);
           setActionCount(frame.action_count);
           setCanFillCredentials(frame.can_fill_credentials);
-          setMacAvailable(!!frame.can_record_desktop && canRecordMac());
+          const recordable = !!frame.can_record_desktop && canRecordMac();
+          setMacAvailable(recordable);
+          if (!recordable) macOffRef.current = true;
           updatePhase("recording");
           updateBusy(false);
           return false;
+        }
         case "demonstration_action":
           actionsRef.current = [
             ...actionsRef.current.filter((action) => action.seq !== frame.seq),
@@ -279,6 +291,7 @@ export function useDemonstrationRecorder({
       const controller = new AbortController();
       streamControllerRef.current = controller;
       updateBusy(true);
+      setBrowserLost(false);
       if (resumeId) updateDemonstrationId(resumeId);
       try {
         const client = await getSseClient(credentialGetter);
@@ -289,6 +302,7 @@ export function useDemonstrationRecorder({
             workflow_permanent_id: workflowPermanentId,
             browser_session_id: browserSessionId,
             ...(resumeId ? { demonstration_id: resumeId } : {}),
+            ...(!resumeId && computerRef.current ? { computer: true } : {}),
             ...(!resumeId && insertionRef.current
               ? { insertion: insertionRef.current }
               : {}),
@@ -333,7 +347,11 @@ export function useDemonstrationRecorder({
   const start = useCallback(
     ({
       insertion: startInsertion,
-    }: { insertion?: EmberDemonstrationInsertion } = {}) => {
+      computer = false,
+    }: {
+      insertion?: EmberDemonstrationInsertion;
+      computer?: boolean;
+    } = {}) => {
       if (busyRef.current) return;
       actionsRef.current = [];
       setActions([]);
@@ -345,6 +363,8 @@ export function useDemonstrationRecorder({
       setRecordsMac(false);
       setHasSkippedSensitiveField(false);
       setLimitReached(false);
+      computerRef.current = computer;
+      macOffRef.current = false;
       setInsertion(startInsertion);
       void openStream();
     },
@@ -354,9 +374,10 @@ export function useDemonstrationRecorder({
   const resume = useCallback(
     (id: string) => {
       if (busyRef.current) return;
+      if (!macWanted) macOffRef.current = true;
       void openStream(id);
     },
-    [openStream],
+    [macWanted, openStream],
   );
 
   const sendControl = useCallback(
@@ -696,6 +717,20 @@ export function useDemonstrationRecorder({
     };
     const restarted =
       !!browserSessionId && browserSessionId !== previous.browserSessionId;
+    if (
+      sameWorkflow &&
+      computerRef.current &&
+      !macOffRef.current &&
+      (id || streamControllerRef.current)
+    ) {
+      if (restarted) {
+        setBrowserLost(true);
+        setSensitiveField(null);
+        setFileRequest(null);
+        setAwaitingFileOutcome(false);
+      }
+      return;
+    }
     // Done keeps the recording (phase idle, busy) until its send settles.
     if (sameWorkflow && id && phaseRef.current === "idle" && busyRef.current) {
       if (restarted) setBrowserRestarted(true);
@@ -767,6 +802,7 @@ export function useDemonstrationRecorder({
         setActions(actionsRef.current);
         setCanFillCredentials(response.data.can_fill_credentials);
         setLimitReached(!response.data.can_resume);
+        computerRef.current = response.data.computer === true;
         setInsertion(response.data.insertion ?? undefined);
         updatePhase("stopped");
       } catch (error) {
@@ -917,6 +953,7 @@ export function useDemonstrationRecorder({
           macFlushRef.current = forward(takeHeld(), true);
           setRecordsMac(false);
           setMacWanted(false);
+          macOffRef.current = true;
           toast({ title: "Stopped recording this Mac" });
         })
         .catch(() => undefined);
@@ -933,6 +970,7 @@ export function useDemonstrationRecorder({
         if (error instanceof MacStartCancelled) return;
         end();
         setMacWanted(false);
+        macOffRef.current = true;
         onMacStartFailedRef.current();
         toast({
           title: "Could not record this Mac",
@@ -951,6 +989,7 @@ export function useDemonstrationRecorder({
   }, [demonstrationId, macAvailable, macWanted, phase, restarting]);
 
   const setRecordMac = useCallback((on: boolean) => {
+    macOffRef.current = !on;
     if (on) {
       setMacWanted(true);
       return;
@@ -980,6 +1019,7 @@ export function useDemonstrationRecorder({
     hasSkippedSensitiveField,
     limitReached,
     browserRestarted,
+    browserLost,
     insertion,
     unavailable,
     busy,
