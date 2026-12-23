@@ -248,7 +248,7 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     clock = 0.0
     monkeypatch.setattr(yaml_provider, "monotonic", lambda: clock)
     flags_path = tmp_path / "flags.yaml"
-    for revision, (document, expected_sealed) in enumerate(flag_updates):
+    for revision, (document, expected_har) in enumerate(flag_updates):
         if document is None:
             monkeypatch.setattr(app, "EXPERIMENTATION_PROVIDER", NoOpExperimentationProvider())
         elif revision == 0:
@@ -261,10 +261,16 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
             clock += yaml_provider._RELOAD_INTERVAL_SECONDS
         await manager.create_task_archive(
             step=turn,
-            entries={TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har)},
+            entries={
+                TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har),
+                "trace.zip": (ArtifactType.TRACE, b"PK trace"),
+            },
             workflow_run_id="wr_archive",
         )
         with zipfile.ZipFile(io.BytesIO(stored[-1][1])) as zf:
-            har_member = zf.read(TASK_ARCHIVE_HAR_MEMBER)
-        assert is_sealed(har_member) is expected_sealed
-        assert open_har(har_member, organization_id=turn.organization_id, uri=archive_uri) == har
+            assert zf.read("trace.zip") == b"PK trace"
+            assert (TASK_ARCHIVE_HAR_MEMBER in zf.namelist()) is expected_har
+            if expected_har:
+                har_member = zf.read(TASK_ARCHIVE_HAR_MEMBER)
+                assert is_sealed(har_member)
+                assert open_har(har_member, organization_id=turn.organization_id, uri=archive_uri) == har
