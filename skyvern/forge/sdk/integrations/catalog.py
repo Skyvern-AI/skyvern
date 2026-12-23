@@ -177,8 +177,16 @@ def page_payload(entry: IntegrationEntry) -> dict[str, Any]:
     return entry.model_dump(by_alias=True, exclude_none=True, exclude=excluded)
 
 
-def ember_payload(entry: IntegrationEntry) -> dict[str, Any]:
-    data = entry.model_dump(exclude_none=True, exclude={"accounts", "keywords", "logo"})
+# Most of an entry's size. Listing them for every entry goes past what Ember reads from one tool result.
+_SCHEMA_FIELDS: dict[str, Any] = {
+    "actions": {"__all__": {"inputs", "outputs"}},
+    "triggers": {"__all__": {"settings_schema", "example_event"}},
+}
+
+
+def ember_payload(entry: IntegrationEntry, *, schemas: bool = True) -> dict[str, Any]:
+    excluded: dict[str, Any] = {"accounts": True, "keywords": True, "logo": True}
+    data = entry.model_dump(exclude_none=True, exclude=excluded if schemas else excluded | _SCHEMA_FIELDS)
     data["accounts"] = None if entry.accounts is None else [a.model_dump(exclude_none=True) for a in entry.accounts]
     return data
 

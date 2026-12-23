@@ -414,6 +414,7 @@ export function CredentialWindow({
   saveDisabled,
   saving,
   onSave,
+  confirmation,
 }: {
   type: CredentialModalType;
   edit: boolean;
@@ -426,6 +427,7 @@ export function CredentialWindow({
   saveDisabled: boolean;
   saving: boolean;
   onSave: () => void;
+  confirmation: { name: string; folderTitle: string } | null;
 }) {
   const isPhone = useIsBelowMd();
   const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
@@ -433,6 +435,7 @@ export function CredentialWindow({
   const nameId = useId();
   const { noun, example } = words[type];
   const nameLabel = noun.charAt(0).toUpperCase() + noun.slice(1) + " name";
+  const savedTextId = useId();
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className="cw-theme cw-overlay" />
@@ -442,10 +445,14 @@ export function CredentialWindow({
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
           if (sheet?.querySelector(".cw-tip")) event.preventDefault();
+          // The page behind may act on the Escape that closes this window.
+          else event.stopPropagation();
         }}
         onInteractOutside={(event) => {
           if (
-            sheet?.querySelector('.cw-help[aria-expanded="true"]') ||
+            sheet?.querySelector(
+              ':is(.cw-help, .cw-pick)[aria-expanded="true"]',
+            ) ||
             (event.target as Element | null)?.closest(
               ".driver-popover, .driver-overlay",
             )
@@ -465,7 +472,11 @@ export function CredentialWindow({
         <SelectPortalContainer.Provider value={sheet ?? undefined}>
           <div className="cw-scroll">
             <header className="cw-head">
-              {edit ? (
+              {confirmation ? (
+                <DialogPrimitive.Title className="cw-new">
+                  Login saved
+                </DialogPrimitive.Title>
+              ) : edit ? (
                 <>
                   <div className="cw-mark" aria-hidden="true">
                     {name.slice(0, 1).toUpperCase()}
@@ -508,35 +519,64 @@ export function CredentialWindow({
                 <Cross2Icon width={16} height={16} />
               </DialogPrimitive.Close>
             </header>
-            <div className="cw-fields">
-              {!edit && (
-                <Field
-                  wide
-                  label={`Name for this ${noun}`}
-                  placeholder={`For example, ${example}`}
-                  value={name}
-                  onChange={(event) => onNameChange(event.target.value)}
-                />
-              )}
-              {children}
-            </div>
-            <div className="cw-settings">{settings}</div>
+            {confirmation ? (
+              <p
+                id={savedTextId}
+                role="status"
+                className="mx-6 mb-6 max-md:mx-4"
+              >
+                “{confirmation.name}” is saved in the folder “
+                {confirmation.folderTitle}”.
+              </p>
+            ) : (
+              <>
+                <div className="cw-fields">
+                  {!edit && (
+                    <Field
+                      wide
+                      label={`Name for this ${noun}`}
+                      placeholder={`For example, ${example}`}
+                      value={name}
+                      onChange={(event) => onNameChange(event.target.value)}
+                    />
+                  )}
+                  {children}
+                </div>
+                <div className="cw-settings">{settings}</div>
+              </>
+            )}
           </div>
           <footer className="cw-foot">
-            {testButton}
-            <DialogPrimitive.Close className="cw-quiet">
-              Cancel
-            </DialogPrimitive.Close>
-            <button
-              type="button"
-              className="cw-save"
-              data-tour="credential-save"
-              disabled={saveDisabled}
-              onClick={onSave}
-            >
-              {saving && <ReloadIcon className="mr-2 size-4 animate-spin" />}
-              {edit ? "Save changes" : `Add ${noun}`}
-            </button>
+            {confirmation ? (
+              <DialogPrimitive.Close asChild>
+                <button
+                  className="cw-save"
+                  autoFocus
+                  aria-describedby={savedTextId}
+                >
+                  Continue
+                </button>
+              </DialogPrimitive.Close>
+            ) : (
+              <>
+                {testButton}
+                <DialogPrimitive.Close className="cw-quiet">
+                  Cancel
+                </DialogPrimitive.Close>
+                <button
+                  type="button"
+                  className="cw-save"
+                  data-tour="credential-save"
+                  disabled={saveDisabled}
+                  onClick={onSave}
+                >
+                  {saving && (
+                    <ReloadIcon className="mr-2 size-4 animate-spin" />
+                  )}
+                  {edit ? "Save changes" : `Add ${noun}`}
+                </button>
+              </>
+            )}
           </footer>
         </SelectPortalContainer.Provider>
       </DialogPrimitive.Content>

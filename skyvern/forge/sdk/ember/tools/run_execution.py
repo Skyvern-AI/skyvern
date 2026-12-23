@@ -6609,6 +6609,61 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+_QUOTA_UNREADABLE_NOTE = "The account's credits could not be read just now, so no credit numbers are shown."
+_RUN_CREDITS_NOTE_TIMEOUT_SECONDS = 2
+_RUN_CREDIT_AMOUNT_KEYS = ("live_credits_used", "cached_credits_used", "credits_used")
+
+
+def _run_timing_and_credits(run: WorkflowRun) -> dict[str, str | int]:
+    facts: dict[str, str | int] = {}
+    started_at = _as_utc(run.started_at) if run.started_at is not None else None
+    finished_at = _as_utc(run.finished_at) if run.finished_at is not None else None
+    if started_at is not None:
+        facts["started_at"] = started_at.isoformat()
+    if finished_at is not None:
+        facts["finished_at"] = finished_at.isoformat()
+    if (
+        WorkflowRunStatus(run.status).is_final()
+        and started_at is not None
+        and finished_at is not None
+        and finished_at >= started_at
+    ):
+        facts["execution_duration_seconds"] = round((finished_at - started_at).total_seconds())
+    facts["live_credits_used"] = run.credits_used
+    facts["cached_credits_used"] = run.cached_credits_used
+    facts["credits_used"] = run.credits_used + run.cached_credits_used
+    return facts
+
+
+async def _run_credits_note(organization_id: str) -> str | None:
+    try:
+        usage = await asyncio.wait_for(
+            app.AGENT_FUNCTION.get_organization_usage_quota(organization_id=organization_id),
+            _RUN_CREDITS_NOTE_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        LOG.warning(
+            "Run credits withheld: organization usage unreadable", organization_id=organization_id, exc_info=True
+        )
+        return _QUOTA_UNREADABLE_NOTE
+    return usage.credits_note
+
+
+def _gate_run_credits(data: Mapping[str, Any], credits_note: str | None) -> dict[str, Any]:
+    run_final = WorkflowRunStatus(data["overall_status"]).is_final()
+    gated: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in _RUN_CREDIT_AMOUNT_KEYS:
+            gated[key] = value
+        elif credits_note is not None:
+            gated.setdefault("credits_note", credits_note)
+        else:
+            gated[key] = value
+            if key == "credits_used" and not run_final:
+                gated["credits_accrued_so_far"] = True
+    return gated
+
+
 async def _run_selection_facts(
     run: WorkflowRun,
     *,
@@ -6777,7 +6832,7 @@ async def _get_run_results(
         "browser_session_id": run.browser_session_id,
         "browser_family": browser_facts[workflow_run_id].browser_family,
         "overall_status": run.status,
-        "credits_used": _run_credits_used(run),
+        **_run_timing_and_credits(run),
         "requested_block_labels": [result["label"] for result in results if result.get("label")],
         "executed_block_labels": [
             result["label"]

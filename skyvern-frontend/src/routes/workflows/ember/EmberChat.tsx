@@ -8184,7 +8184,7 @@ export function EmberChat({
       if (event.key !== "Escape" || !isOpen) {
         return;
       }
-      if (isDemonstrating) return;
+      if (isDemonstrating || credentialModalOpen) return;
       // Dismissing an IME conversion candidate fires Escape with isComposing
       // set; the user is editing text, not stopping their turn.
       if (event.isComposing || stopBlockedByDeletionRef.current) {
@@ -8210,6 +8210,7 @@ export function EmberChat({
     isLoading,
     isOpen,
     isDemonstrating,
+    credentialModalOpen,
     queuedPrompt,
   ]);
 
@@ -14407,6 +14408,7 @@ export function EmberChat({
               pendingDemonstrationCredentialConnect.current = false;
             }
           }}
+          allowFolderSelection
           onCredentialCreated={(credentialId, name) => {
             if (pendingDemonstrationCredentialConnect.current) {
               pendingDemonstrationCredentialConnect.current = false;

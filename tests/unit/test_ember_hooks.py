@@ -394,6 +394,14 @@ async def test_on_tool_end_list_integrations_keeps_the_sheets_connections_a_flat
         credential.id for credential in google_credentials if credential.state == "active"
     } | {"msoac_1"}
 
+    # Asking for one entry's schemas keeps the accounts the whole list showed.
+    listed = listed_connection_ids(ctx.tool_activity)
+    one = await _list_integrations({"integration_id": "google_sheets"}, ctx)
+    await EmberRunHooks(ctx).on_tool_end(_UNUSED, _UNUSED, fake_tool("list_integrations"), json.dumps(one))
+    assert [entry["id"] for entry in one["data"]["integrations"]] == ["google_sheets"]
+    assert all(action["inputs"] for action in one["data"]["integrations"][0]["actions"])
+    assert listed_connection_ids(ctx.tool_activity) == listed
+
 
 @pytest.mark.asyncio
 async def test_on_tool_end_exact_credential_preserves_identity_for_structured_context() -> None:
