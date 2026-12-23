@@ -73,6 +73,7 @@ import { cn } from "@/util/utils";
 import { EditableNodeTitle } from "../editor/nodes/components/EditableNodeTitle";
 import { EditorOverflowMenu } from "../editor/header/EditorOverflowMenu";
 import { InputsCountBadge } from "../editor/WorkflowInputs";
+import { EditTemplateButton } from "../editor/EditTemplateButton";
 import { MakeACopyButton } from "../editor/MakeACopyButton";
 import { WorkflowChangesList } from "../editor/WorkflowChangesList";
 import { unchangedSaveAction } from "../editor/unchangedSaveAction";
@@ -997,6 +998,7 @@ export function StudioTopBar() {
       ) : isGlobalWorkflow ? (
         <div className="flex items-center gap-2">
           <RunStopButton stopOnly />
+          <EditTemplateButton />
           <MakeACopyButton />
         </div>
       ) : (
