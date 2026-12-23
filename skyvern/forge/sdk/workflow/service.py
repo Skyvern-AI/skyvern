@@ -19210,6 +19210,7 @@ class WorkflowService:
                     "failure_category": attempt_row.failure_category,
                     "queued_at": datetime.fromisoformat(snapshot["queued_at"]) if snapshot.get("queued_at") else None,
                     "browser_session_id": snapshot.get("browser_session_id", attempt_row.pinned_browser_session_id),
+                    "browser_profile_id": attempt_row.browser_profile_id,
                     "started_at": historical_attempt.started_at,
                     "finished_at": historical_attempt.finished_at,
                     "credits_used": snapshot.get("credits_used") or 0,
@@ -20584,8 +20585,9 @@ class WorkflowService:
             step_count=workflow_run_status_response.total_steps,
         )
         payload_dict: dict = json.loads(workflow_run_status_response.model_dump_json())
-        workflow_run_response_dict = json.loads(workflow_run_response.model_dump_json())
-        payload_dict.update(workflow_run_response_dict)
+        # A field that this answer was built without would replace the status answer's value with an empty default.
+        not_built = payload_dict.keys() - workflow_run_response.model_fields_set
+        payload_dict.update(json.loads(workflow_run_response.model_dump_json(exclude=not_built)))
         signed_data = generate_skyvern_webhook_signature(
             payload=payload_dict,
             api_key=signing_api_key,

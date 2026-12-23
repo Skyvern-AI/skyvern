@@ -105,6 +105,7 @@ from skyvern.exceptions import (
     ScreenshotTargetClosed,
     ScrollMadeNoProgress,
     SecretInputMismatch,
+    SecretReadbackResult,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
@@ -3828,6 +3829,29 @@ def _secret_readback_matches(expected: str, actual_value: str | None) -> bool:
     return bool(actual_value) and actual_value == expected
 
 
+def _secret_readback_result(actual_value: str | None) -> SecretReadbackResult:
+    if actual_value is None:
+        return "not_confirmed"
+    return "changed_value" if actual_value else "stayed_empty"
+
+
+def _register_displayed_secret_best_effort(displayed_value: str) -> None:
+    # Redaction matches a secret's exact text, and the scraper reads the punctuated form back from the page.
+    context = skyvern_context.current()
+    if context is None or not context.workflow_run_id:
+        return
+    try:
+        run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+        if displayed_value not in run_context.secrets.values():
+            run_context.register_secret_value(displayed_value)
+    except Exception as exc:
+        LOG.warning(
+            "Failed to register a displayed credential for redaction",
+            workflow_run_id=context.workflow_run_id,
+            error_type=type(exc).__name__,
+        )
+
+
 def _is_navigation_teardown_error(exc: BaseException, engine_selection: BrowserEngineSelection | None) -> bool:
     # A read-back that races a form auto-submit sees the execution context torn down by navigation; the value
     # was accepted and submitted, so the caller treats it as success rather than a mismatch. Only THIS run's
@@ -3952,7 +3976,7 @@ async def _fill_secret_with_readback(
                 "Credential field drew no frame after it was focused; nothing was entered",
                 element_id=skyvern_element.get_id(),
             )
-            return ActionFailure(SecretInputMismatch())
+            return ActionFailure(SecretInputMismatch("not_confirmed"))
     # Keep the original document's handle: a locator can resolve into a replacement, even at the same URL.
     written_element = (
         await skyvern_element.get_element_handler(timeout=FRAME_SETTLE_TIMEOUT_SECONDS * 1000)
@@ -4011,13 +4035,25 @@ async def _fill_secret_with_readback(
         # grouping separators are dropped, so a reordered, truncated or otherwise altered value still mismatches.
         return _SECRET_MASK_SEPARATORS.sub("", value) if readback_ignores_grouping and value is not None else value
 
+    def _holds_grouped_value(value: str | None) -> bool:
+        # A login field can add punctuation to a saved number ("11122233344" -> "111.222.333-44"). This is checked
+        # besides exact equality, not instead of it: a saved value can have separators of its own.
+        if value is None or is_password or date_recovered or deferred_editing:
+            return False
+        if not _secret_readback_matches(readback_expected, _SECRET_MASK_SEPARATORS.sub("", value)):
+            return False
+        _register_displayed_secret_best_effort(value)
+        return True
+
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info("Credential field navigated after fill; treating as submitted", element_id=skyvern_element.get_id())
         return None
     # Exact equality first: a value that round-trips exactly is confirmed, even one made only of mask-like
     # characters -- so an all-"*" secret is a match, never misclassified as an unreadable mask.
-    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)):
+    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)) or _holds_grouped_value(
+        actual_value
+    ):
         return None
 
     if _secret_readback_is_unreadable_mask(actual_value, is_password=is_password):
@@ -4059,15 +4095,18 @@ async def _fill_secret_with_readback(
             element_id=skyvern_element.get_id(),
         )
         return None
-    if _secret_readback_matches(readback_expected, _comparable(actual_value)):
+    if _secret_readback_matches(readback_expected, _comparable(actual_value)) or _holds_grouped_value(actual_value):
         return None
+
+    readback_result = _secret_readback_result(actual_value)
 
     LOG.warning(
         "Secret input read-back mismatch after retry",
         element_id=skyvern_element.get_id(),
+        readback_result=readback_result,
     )
     await _clear_unverified_secret(skyvern_element)
-    return ActionFailure(SecretInputMismatch())
+    return ActionFailure(SecretInputMismatch(readback_result))
 
 
 def _caret_readback_eligible(*, tag_name: str, input_type: str | None, text: str, maxlength: str | None = None) -> bool:
