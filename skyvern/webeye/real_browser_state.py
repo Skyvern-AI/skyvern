@@ -43,6 +43,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.trace import traced
 from skyvern.schemas.runs import ProxyLocationInput
+from skyvern.webeye import certificate_retry
 from skyvern.webeye.actions.actions import Action
 from skyvern.webeye.browser_acquisition_sample import (
     begin_browser_acquisition_sample,
@@ -1280,7 +1281,9 @@ class RealBrowserState(BrowserState):
 
         async def goto(strategy: str) -> object:
             nonlocal site_error, error_response
-            response = await page.goto(url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy)
+            response = await certificate_retry.goto(
+                page, url, place="start_url", timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy
+            )
             site_error = self._site_error_for_response(page, response)
             error_response = self._error_response(page, response)
             return response
@@ -1514,7 +1517,7 @@ class RealBrowserState(BrowserState):
                 if isinstance(e, UnresolvableNavigationHost):
                     raise
                 error_message = e.error_message if isinstance(e, FailedToNavigateToUrl) else str(e)
-                if is_permanent_navigation_error(error_message):
+                if is_permanent_navigation_error(error_message) or certificate_retry.refused_alike(self.__page):
                     raise
                 if "net::ERR" not in error_message:
                     raise

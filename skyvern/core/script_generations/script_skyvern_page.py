@@ -57,6 +57,7 @@ from skyvern.services.otp_service import MAGIC_LINK_ANCHOR_GRACE, poll_otp_value
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.webeye import certificate_retry
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
     Action,
@@ -1191,7 +1192,7 @@ class ScriptSkyvernPage(SkyvernPage):
                 )
                 break
             try:
-                response = await self.page.goto(url, timeout=timeout, **kwargs)
+                response = await certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs)
                 if settings.ENABLE_URL_VALIDATION:
                     await revalidate_redirect_chain(response, validate_fetch_url, self.page.goto)
                 await _get_scraped_page(self)._browser_state.record_navigation_result(None, url=url)
@@ -1202,6 +1203,7 @@ class ScriptSkyvernPage(SkyvernPage):
                 last_error = e
                 if (
                     isinstance(e, BlockedHost)
+                    or certificate_retry.refused_alike(self.page)
                     or attempt >= max_retries - 1
                     or get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None
                 ):

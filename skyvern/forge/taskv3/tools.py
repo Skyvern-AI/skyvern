@@ -165,6 +165,7 @@ from skyvern.forge.taskv3.run_arms import (
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
+from skyvern.webeye import certificate_retry
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS, ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
@@ -15266,54 +15267,10 @@ async def _page_cdp_session(page: Any) -> Any:
     return session
 
 
-_SECURITY_STATE_READ_S = 2.0
-_SECURITY_STATE_RETRY_S = 0.3
-
-
 async def _certificate_error(page: Any) -> str | None:
-    """The `net::ERR_CERT_*` code Chrome reports for the document on screen, or None; raises when Chrome cannot answer.
-    Chrome sends the tab's visible security state with its reply to Security.enable; the headless shell sends none,
-    and it shows no certificate warning to proceed past either."""
-    top = _realm_page(page)
-    for attempt in range(2):
-        # Its own session, not the cached one: a session opened before a certificate warning replaced the document is
-        # no longer attached to the page.
-        try:
-            session = await top.context.new_cdp_session(top)
-        except Exception:
-            if not attempt:
-                await asyncio.sleep(_SECURITY_STATE_RETRY_S)
-                continue
-            # An engine without CDP, which Task V3 already tolerates for document identity. Every engine the browser
-            # factory registers is Chromium, which opens one unless its page is already gone.
-            LOG.warning("taskv3 cannot read the security state on this engine", exc_info=True)
-            return None
-        states: list[dict[str, Any]] = []
-
-        # A plain function: Playwright tags each handler with an attribute, which a builtin method cannot take.
-        def listener(event: dict[str, Any]) -> None:
-            states.append(event)
-
-        session.on("Security.visibleSecurityStateChanged", listener)
-        try:
-            await asyncio.wait_for(session.send("Security.enable"), _SECURITY_STATE_READ_S)
-        except Exception:
-            if attempt:
-                raise
-            # A cross-site navigation can swap the page's target mid-read; one retry rides it out.
-            await asyncio.sleep(_SECURITY_STATE_RETRY_S)
-            continue
-        finally:
-            # A crashed tab or an open dialog can leave detach unanswered.
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(session.detach(), _SECURITY_STATE_READ_S)
-        if not states:
-            LOG.info("taskv3 got no security state for the page")
-            return None
-        certificate = (states[-1].get("visibleSecurityState") or {}).get("certificateSecurityState") or {}
-        code = certificate.get("certificateNetworkError")
-        return code if isinstance(code, str) and code else None
-    return None
+    certificate = await certificate_retry.read_certificate_state(_realm_page(page))
+    code = certificate.get("certificateNetworkError")
+    return code if isinstance(code, str) and code else None
 
 
 def _realm_page(target: Any) -> Any:
@@ -16243,6 +16200,19 @@ UNCHECKED_CONNECTION_SECRET = (
 )
 
 
+# Why the browser left a refused page alone, by the retry's `no_try_reason`.
+_NOT_LOADED_AGAIN = {
+    "not_own_navigation": (
+        "it was on screen before this block's first call, and a second load could submit an earlier form again"
+    ),
+    "no_new_exit": "no other proxy exit was available",
+    "same_certificate": "this host showed the same certificate through two proxy exits before",
+    "page_moved": "the tab had moved to another page by then",
+    "blocked_hop": "an address on the way to it is not allowed",
+    "no_error_page": "the browser did not say in time which page was on screen",
+}
+
+
 def _holds_given_secrets() -> bool:
     """Whether the run was given a one-time code or another secret value the model could type in any form: whole, split
     across boxes, key by key."""
@@ -16613,6 +16583,8 @@ def build_browser_tools(
     _call_page: list[Any] = []
     _call_tabs: list[Any] = []
     _told_tabs: list[Any] = []
+    # The refused certificates a result has named to the model.
+    _told_refusals: list[certificate_retry.Refusal] = []
     # Original selector -> the one a handler actually acts on, recorded only where a handler rewrites
     # it: a bare `#id` that names a shadow HOST resolves to the mirrored control inside the root, and
     # the driver then waits on THAT element. The guard only sees the original, so without this the
@@ -16651,6 +16623,9 @@ def build_browser_tools(
             # The tabs open before the first call are where the block starts, not news.
             if not _told_tabs:
                 _told_tabs[:] = _call_tabs
+                # A page refused before the block can hold an earlier block's form, which a reload would send.
+                for tab in _call_tabs or [page]:
+                    certificate_retry.hold_error_page(tab)
         # Before any action on the page, so the provenance of every document it then loads is seen as it commits.
         await _provenance_of(page)
         # Per call, not per rewrite: only some handlers rewrite their selector, so clearing this where
@@ -18293,6 +18268,9 @@ def build_browser_tools(
                     return result
                 ran_on = _call_page[0]
                 tabs = await _open_tabs(ran_on)
+                if tabs and tabs[-1] not in _told_tabs:
+                    result = await _load_refused_page_again(tabs[-1], result, "the new tab's")
+                    tabs = await _open_tabs(ran_on)
                 if not tabs:
                     return result
                 # Calls run on the newest open tab; a blank one may be a download's leftover that is closed next.
@@ -18316,6 +18294,61 @@ def build_browser_tools(
                     content=f"{result.content}\n{line}",
                     data={"screenshot_at": len(result.content), **(result.data or {})},
                 )
+
+            spec.handler = wrapped
+
+    async def _load_refused_page_again(page: Any, result: ToolResult, whose: str) -> ToolResult:
+        """Load a page that the browser refused for its certificate once more through another exit, and say so in
+        `result`."""
+        if _page_is_closed(page):
+            return result
+        commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
+        refusal = await certificate_retry.reload_refused_page(page, place="agent_page", timeout=commit_timeout_ms)
+        if refusal is None or refusal in _told_refusals:
+            return result
+        _told_refusals.append(refusal)
+        line = f"The browser refused {whose} certificate ({certificate_retry.CERTIFICATE_REFUSED})."
+        again = " The page was loaded again through another proxy exit"
+        data: dict[str, Any] = {}
+        if refusal.outcome == "loaded":
+            reached, _, readiness_seconds = await _wait_for_readiness(page, readiness_budget_ms)
+            data["page_state_changed"] = True
+            if _page_is_closed(page):
+                line += f"{again}, and then its tab closed."
+            else:
+                line += f"{again} and is now at {await _tab_url(page)}"
+                line += "." if reached == "load" else f"; no load event was seen in {readiness_seconds:.0f}s."
+                if reached not in ("load", "domcontentloaded"):
+                    data["readiness_incomplete"] = True
+        elif refusal.outcome == "download":
+            line += f"{again}, and a file download started."
+        elif refusal.outcome == "refused_again":
+            line += f"{again}, and its certificate was refused again."
+        elif refusal.outcome == "not_loaded":
+            code = f" ({refusal.next_error_code})" if refusal.next_error_code else ""
+            line += f"{again}, and that load failed{code}."
+        elif why := _NOT_LOADED_AGAIN.get(refusal.no_try_reason or ""):
+            line += f" The page was not loaded again: {why}."
+        return dataclasses.replace(result, content=f"{result.content}\n{line}", data={**(result.data or {}), **data})
+
+    async def _load_refused_pages_again(result: ToolResult) -> ToolResult:
+        """`_load_refused_page_again` for the page that this call ran on, and for a tab that it opened."""
+        if not _call_tabs:
+            return result
+        result = await _load_refused_page_again(_call_page[0], result, "this page's")
+        tabs = await _open_tabs(_call_page[0])
+        if tabs and tabs[-1] not in _told_tabs:
+            result = await _load_refused_page_again(tabs[-1], result, "the new tab's")
+        return result
+
+    def _apply_certificate_retry(specs: list[ToolSpec]) -> None:
+        """Wrap every tool so its result covers a page that the browser refused for its certificate."""
+        for spec in specs:
+
+            async def wrapped(args: dict[str, Any], _handler: ToolHandler = spec.handler) -> ToolResult:
+                result = await _handler(args)
+                page = _current_page()
+                return result if page is None else await _load_refused_page_again(page, result, "this page's")
 
             spec.handler = wrapped
 
@@ -26600,7 +26633,9 @@ def build_browser_tools(
         # here the wait is bounded by the readiness budget and what it reached is reported either way.
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
         try:
-            response = await page.goto(url, timeout=commit_timeout_ms, wait_until="commit")
+            response = await certificate_retry.goto(
+                page, url, place="agent_navigate", timeout=commit_timeout_ms, wait_until="commit"
+            )
         except Exception as exc:
             # The driver's own net:: code, which is a closed vocabulary and carries no URL, so the
             # loop's log line keeps naming why a navigation failed now that this returns rather than
@@ -26651,6 +26686,11 @@ def build_browser_tools(
         status = f" (HTTP {response.status})" if response is not None else ""
         shown_landed = await _display_url(page, landed)
         note = _withheld_note(landed, shown_landed)
+        if certificate_retry.loaded_again(page):
+            note += (
+                f"; the first load was refused for its certificate ({certificate_retry.CERTIFICATE_REFUSED}), and this is "
+                "a second load through another proxy exit"
+            )
         # Reported, never adjudicated: the tool says which lifecycle level the document reached and how
         # long it waited, and the model decides whether to observe, wait, or move on.
         readiness = _readiness_note(reached, readiness_seconds)
@@ -28447,6 +28487,8 @@ def build_browser_tools(
         download_spec.toggle_probe = click_spec.toggle_probe
         download_spec.address_probe = click_spec.address_probe
         tools.insert(tools.index(click_spec) + 1, download_spec)
+    # Innermost, so the download wait sees a file that the second load of a refused page starts.
+    _apply_certificate_retry(tools)
     # Inside the download signal, so download lines and failures follow the page-text delta.
     _apply_text_delta(tools)
     _apply_download_signal(
@@ -28460,6 +28502,7 @@ def build_browser_tools(
         download_baseline=download_baseline,
         navigation_watch=navigation_watch,
         uses_cell_downloads=uses_cell_downloads,
+        load_refused_pages_again=_load_refused_pages_again,
     )
     # Outside the download signal, so a tab is reported as download's wait left it.
     _apply_opened_tab(tools)
@@ -29558,10 +29601,12 @@ def _apply_download_signal(
     download_baseline: Collection[str] = (),
     navigation_watch: DownloadFailureWatch | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
+    load_refused_pages_again: Callable[[ToolResult], Awaitable[ToolResult]] | None = None,
 ) -> None:
     """Wrap every tool so the next wrapped result reports files landing in `downloads_dir` and failures `failure_watch`
     saw. A billable call, or one that leaves a download in flight, first awaits `download_wait` so it names its file.
-    `download` alone first waits through `download_until` for a file, or for a frame document that was not saved."""
+    `download` alone first waits through `download_until` for a file, or for a frame document that was not saved, and
+    `load_refused_pages_again` runs in that wait, because the file can come from the second load."""
     local_dir = Path(downloads_dir) if downloads_dir else None
     # Exclude only the old partial's final name. A baseline identity is not an observed rename source.
     prior_local_partial_names = {
@@ -29939,22 +29984,26 @@ def _apply_download_signal(
             clicked = result.status == "ok" or bool((result.data or {}).get(CLICK_DISPATCHED_DATA_KEY))
             waited_from = time.monotonic()
             if downloading and kind == "control" and clicked and download_until is not None:
+
+                async def arrived() -> bool:
+                    nonlocal result
+                    if load_refused_pages_again is not None:
+                        result = await load_refused_pages_again(result)
+                    return await _download_arrived(
+                        page_before,
+                        not_shown_before,
+                        partial_before,
+                        session_downloading_before,
+                        landed_before,
+                        session_before,
+                    )
+
                 # The wait is still this call, so a page or frame load that fails during it is reported like the
                 # click's own: the watch tracks a document only while a call is open.
                 if failure_watch is not None:
                     await failure_watch.begin()
                 try:
-                    await download_until(
-                        functools.partial(
-                            _download_arrived,
-                            page_before,
-                            not_shown_before,
-                            partial_before,
-                            session_downloading_before,
-                            landed_before,
-                            session_before,
-                        )
-                    )
+                    await download_until(arrived)
                 finally:
                     if failure_watch is not None:
                         failure_watch.end()
