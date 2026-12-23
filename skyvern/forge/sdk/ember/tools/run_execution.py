@@ -11,7 +11,6 @@ import os
 import re
 import tempfile
 import time
-import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -212,6 +211,7 @@ from skyvern.forge.sdk.ember.repair_origin_run import (
     SelectedOutputSource,
     bank_completed_outputs,
     browser_session_settings,
+    build_test_preview_run,
 )
 from skyvern.forge.sdk.ember.request_policy import login_credential_input_defaults
 from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
@@ -4092,21 +4092,6 @@ async def acquire_build_test_browser_session(
         )
 
 
-def _build_test_seed_preview_run(workflow: Workflow, organization_id: str) -> WorkflowRun:
-    now = datetime.now(UTC)
-    return WorkflowRun(
-        workflow_run_id=f"copilot_seed_preview_{uuid.uuid4().hex}",
-        workflow_id=workflow.workflow_id,
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        organization_id=organization_id,
-        status=WorkflowRunStatus.created,
-        extra_http_headers=workflow.extra_http_headers,
-        proxy_location=workflow.proxy_location,
-        created_at=now,
-        modified_at=now,
-    )
-
-
 async def browser_execution_settings(
     workflow: Workflow, ctx: AgentContext, session_id: str | None, fixed_ip: str | None = None
 ) -> OriginExecutionSettings | None:
@@ -5004,7 +4989,7 @@ async def _run_blocks_with_minted_browser_claim(
         # one a normal run of this workflow would load.
         try:
             engine_enabled = await app.AGENT_FUNCTION.is_browser_memory_engine_enabled_for_org(ctx.organization_id)
-            preview_run = _build_test_seed_preview_run(snapshot.workflow, ctx.organization_id)
+            preview_run = build_test_preview_run(snapshot.workflow, ctx.organization_id)
             preview = await app.WORKFLOW_SERVICE.preview_run_seed(
                 workflow=snapshot.workflow,
                 workflow_run=preview_run,
@@ -5051,7 +5036,7 @@ async def _run_blocks_with_minted_browser_claim(
     if machine is None and ctx.turn_origin != TurnOrigin.code_block_ai_fallback:
         fixed_ip = await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
             workflow=snapshot.workflow,
-            workflow_run=_build_test_seed_preview_run(snapshot.workflow, ctx.organization_id),
+            workflow_run=build_test_preview_run(snapshot.workflow, ctx.organization_id),
             parameter_values=data,
         )
     browser_seed = None
