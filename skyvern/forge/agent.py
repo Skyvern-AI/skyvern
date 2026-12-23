@@ -485,6 +485,7 @@ from skyvern.webeye.cdp_download_interceptor import (
 )
 from skyvern.webeye.computer_surface import (
     BrowserComputerSurface,
+    ComputerSurface,
     ComputerSurfaceError,
     SurfaceBrowserState,
 )
@@ -2641,7 +2642,16 @@ def _is_computer_use_task(task: Task, *, when_unknown: bool = False) -> bool:
     context = skyvern_context.current()
     if context is None or context.task_id != task.task_id:
         return when_unknown
-    return context.engine in CUA_ENGINES
+    return context.engine in CUA_ENGINES and not context.computer_use_on_page
+
+
+async def _computer_surface(task: Task) -> ComputerSurface | None:
+    """The desktop a computer-use step acts on; None sends it to the page, as a browser block's always is."""
+    # Asked either way: the hook refuses a run whose machine is not bound in this process.
+    surface = await app.AGENT_FUNCTION.get_computer_surface(task)
+    context = skyvern_context.current()
+    on_page = context is not None and context.task_id == task.task_id and context.computer_use_on_page
+    return None if on_page else surface
 
 
 class ForgeAgent:
@@ -5535,6 +5545,7 @@ class ForgeAgent:
         context.step_id = step.step_id
         context.step_retry_index = step.retry_index
         context.task_id = task.task_id
+        context.computer_use_on_page = task_block is not None and not isinstance(task_block, ComputerUseBlock)
         context.engine = engine
         begin_block(
             context,
@@ -7580,8 +7591,7 @@ class ForgeAgent:
                         # may have remounted/reflowed this one's target away from the shared pre-batch scrape.
                         allow_stale_refresh=action_idx > 0,
                         computer_surface=(
-                            await app.AGENT_FUNCTION.get_computer_surface(task)
-                            or BrowserComputerSurface(current_page, dispatch_page)
+                            await _computer_surface(task) or BrowserComputerSurface(current_page, dispatch_page)
                             if engine in CUA_ENGINES
                             else None
                         ),
@@ -9303,9 +9313,9 @@ class ForgeAgent:
             step_exception=None,
         )
         # Asked before any browser exists, on every engine: a targeted run that is not bound in this process is
-        # refused here by the hook. A bound run's computer-use step acts on the surface; any other step gets the
+        # refused here by the hook. A bound run's computer_use block acts on the surface; any other step gets the
         # machine's browser, which browser creation enforces for a targeted run.
-        surface = await app.AGENT_FUNCTION.get_computer_surface(task)
+        surface = await _computer_surface(task)
         if surface is not None and engine in CUA_ENGINES:
             return step, cast(BrowserState, SurfaceBrowserState(surface)), detailed_output
         navigated_state: BrowserState | None = None
@@ -9402,7 +9412,7 @@ class ForgeAgent:
         navigation_deadline: float | None = None,
         support_empty_page: bool = False,
     ) -> ScrapedPage:
-        if engine in CUA_ENGINES and (surface := await app.AGENT_FUNCTION.get_computer_surface(task)) is not None:
+        if engine in CUA_ENGINES and (surface := await _computer_surface(task)) is not None:
             scraped_page = await surface.get_frame()
             scraped_page._support_empty_page = support_empty_page
             return scraped_page
