@@ -293,7 +293,7 @@ from .integrations import (
     _read_google_sheet,
     _request_connection,
 )
-from .login_browser import restart_browser_for_login
+from .login_browser import find_login_restart, restart_browser_for_login
 from .mcp_hooks import _build_skyvern_mcp_overlays as _build_skyvern_mcp_overlays
 from .mcp_hooks import _click_post_hook as _click_post_hook
 from .mcp_hooks import _click_pre_hook as _click_pre_hook
@@ -2662,18 +2662,12 @@ async def fill_credential_field_tool(
     if binding.unavailable_reason:
         # Never fall back to the chat's browser: a credential filled there lands on a page the model did not name.
         return json.dumps({"ok": False, "error": binding.unavailable_reason, **binding.provenance()})
-    prepare_browser = None
+    find_restart = None
     if binding.session_id_override is None:
-        prepare_browser = partial(
-            restart_browser_for_login,
-            ctx.context,
-            credential_id.strip(),
-            _originating_call_id(ctx),
-            filling=True,
-        )
+        find_restart = partial(find_login_restart, ctx.context, _originating_call_id(ctx))
     with bound_call_browser_session(binding.session_id_override):
         result = await fill_credential_field(
-            ctx.context, selector, credential_id, field, submit_selector, prepare_browser=prepare_browser
+            ctx.context, selector, credential_id, field, submit_selector, find_restart=find_restart
         )
     return json.dumps(scrub_secrets_from_structure(ctx.context, {**result, **binding.provenance()}))
 

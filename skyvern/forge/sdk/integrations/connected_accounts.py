@@ -308,15 +308,7 @@ async def org_connections_by_id(organization_id: str, user_id: str | None = None
 
 
 AccessFn = Callable[[str, str, list[str] | None], Awaitable[str | None]]
-# Each API's own backend is registered under the API's name.
 AccountApi = Literal["google", "microsoft"]
-
-
-@dataclass(frozen=True)
-class AccountBackend:
-    access: AccessFn
-    # The provider APIs a token from this backend can call; a block pinned to an API only reaches these backends.
-    apis: frozenset[AccountApi]
 
 
 async def _google_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> str | None:
@@ -337,24 +329,10 @@ async def _microsoft_access(organization_id: str, account_id: str, required_scop
     )
 
 
-ACCOUNT_BACKENDS: dict[str, AccountBackend] = {
-    "google": AccountBackend(_google_access, frozenset({"google"})),
-    "microsoft": AccountBackend(_microsoft_access, frozenset({"microsoft"})),
+ACCOUNT_BACKENDS: dict[AccountApi, AccessFn] = {
+    "google": _google_access,
+    "microsoft": _microsoft_access,
 }
-
-
-async def _known_account(organization_id: str, account_ref: str, api: AccountApi) -> OrgConnection | None:
-    ref = account_ref.strip()
-    return next(
-        (
-            connection
-            for connection in await org_connections_by_id(organization_id)
-            if connection.id == ref
-            and connection.provider in ACCOUNT_BACKENDS
-            and api in ACCOUNT_BACKENDS[connection.provider].apis
-        ),
-        None,
-    )
 
 
 async def resolve_account_access(
@@ -364,21 +342,8 @@ async def resolve_account_access(
     *,
     api: AccountApi,
 ) -> str | None:
-    """What a block needs to use the connected account `account_ref`, from the backend its provider names.
-    A block that calls one provider's API passes `api`, so only an account whose token can call it resolves."""
-    if [name for name, backend in ACCOUNT_BACKENDS.items() if api in backend.apis] == [api]:
-        # Only the API's own backend can serve it, so reading the org's accounts could not change the answer.
-        return await ACCOUNT_BACKENDS[api].access(organization_id, account_ref, required_scopes)
-    try:
-        account = await _known_account(organization_id, account_ref, api)
-    except Exception:
-        LOG.warning("connected_account_lookup_failed", organization_id=organization_id, exc_info=True)
-        account = None
-    if account is not None:
-        return await ACCOUNT_BACKENDS[account.provider].access(organization_id, account.id, required_scopes)
-    # Not a known id (a hand-written name or email, or an unreadable account list): the API's own backend
-    # resolves the reference itself.
-    return await ACCOUNT_BACKENDS[api].access(organization_id, account_ref, required_scopes)
+    """What a block needs to use the connected account `account_ref`, from the provider whose `api` it calls."""
+    return await ACCOUNT_BACKENDS[api](organization_id, account_ref, required_scopes)
 
 
 async def resolve_account_token(

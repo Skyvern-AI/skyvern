@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from functools import partial
 from http import HTTPStatus
 from typing import Any
@@ -36,16 +35,17 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_external_cd
 from skyvern.forge.sdk.streaming.user_control import user_controls_browser_session
 
 from ._shared import _discovery_navigate, _valid_runtime_anchor_url
+from .credential_fill import LoginRestart
 from .page_challenge import new_browser_facts, studio_browser_in_use
 
 LOG = structlog.get_logger()
 
-_RESTART = "Restart the browser"
 
-
-async def _open_browser_without_login_ip(ctx: EmberContext, credential_id: str, *, filling: bool) -> str | None:
-    """The open browser's session id when it lacks this login's fixed IP address. Records that address, so every
-    browser this context starts later has it."""
+async def _open_browser_without_login_ip(
+    ctx: EmberContext, credential_id: str, *, filling: bool
+) -> tuple[str, str] | None:
+    """The open browser's session id and this login's fixed IP address when that browser lacks it. Otherwise records
+    the address, so every browser this context starts later has it."""
     if ctx.turn_origin == TurnOrigin.code_block_ai_fallback:
         return None
     try:
@@ -72,39 +72,48 @@ async def _open_browser_without_login_ip(ctx: EmberContext, credential_id: str, 
     except Exception as exc:
         LOG.warning("Could not compare the browser with the login's fixed IP", error_type=type(exc).__name__)
         return None
-    ctx.login_fixed_ip = fixed_ip
     if session is None or is_external_cdp_session(session) or session.proxy_session_id == fixed_ip:
+        ctx.login_fixed_ip = fixed_ip
         return None
-    return ctx.browser_session_id
+    return session.persistent_browser_session_id, fixed_ip
 
 
-async def restart_browser_for_login(
-    ctx: AgentContext, credential_id: str, tool_call_id: str | None, *, filling: bool = False
-) -> dict[str, Any]:
-    """Facts for the result of the login tool that is running; empty when the open browser can stay. A fill already
-    holds credential_fill_lock."""
-    if not isinstance(ctx, EmberContext) or not advertises(ctx, "fill_credential_field"):
-        return {}
+async def restart_browser_for_login(ctx: AgentContext, credential_id: str, tool_call_id: str | None) -> dict[str, Any]:
+    """Facts for the result of the tool that picked this login; empty when the open browser can stay."""
     # A sibling fill must not sign in while the question is open or before the page has reopened.
-    lock: contextlib.AbstractAsyncContextManager[None] = (
-        contextlib.nullcontext() if filling else ctx.credential_fill_lock
-    )
-    async with lock:
-        if credential_id in ctx.login_ip_restarts:
-            return {}
-        old_session_id = await _open_browser_without_login_ip(ctx, credential_id, filling=filling)
-        if old_session_id is None:
-            return {}
+    async with ctx.credential_fill_lock:
+        restart = await find_login_restart(ctx, tool_call_id, credential_id, filling=False)
+        return await restart() if restart is not None else {}
+
+
+async def find_login_restart(
+    ctx: AgentContext, tool_call_id: str | None, credential_id: str, *, filling: bool = True
+) -> LoginRestart | None:
+    """The restart that the open browser needs before this login signs in, or None when that browser can stay. The
+    caller holds credential_fill_lock until the restart is over."""
+    if not isinstance(ctx, EmberContext) or not advertises(ctx, "fill_credential_field"):
+        return None
+    if credential_id in ctx.login_ip_restarts:
+        return None
+    lacking = await _open_browser_without_login_ip(ctx, credential_id, filling=filling)
+    if lacking is None:
+        return None
+    old_session_id, fixed_ip = lacking
+
+    async def restart() -> dict[str, Any]:
         ctx.login_ip_restarts.add(credential_id)
+        ctx.login_fixed_ip = fixed_ip
         facts = await _restart_browser(ctx, old_session_id, tool_call_id or uuid4().hex)
-    LOG.info(
-        "ember_login_browser_restart",
-        credential_id=credential_id,
-        restarted=facts["browser_restarted"],
-        old_session_id=old_session_id,
-        new_session_id=ctx.browser_session_id,
-    )
-    return facts
+        LOG.info(
+            "ember_login_browser_restart",
+            credential_id=credential_id,
+            restarted=facts["browser_restarted"],
+            old_session_id=old_session_id,
+            new_session_id=ctx.browser_session_id,
+        )
+        return facts
+
+    return restart
 
 
 async def _restart_browser(ctx: EmberContext, old_session_id: str, tool_call_id: str) -> dict[str, Any]:
@@ -169,11 +178,15 @@ async def _ask_to_restart(ctx: EmberContext, tool_call_id: str) -> str | None:
         prompt="This login has its own IP address, and this browser uses a different one. The website may block the "
         "sign-in. Restart the browser with the login's address? The page opens again, but you'll have to type and sign "
         "in again.",
-        choices=[QuestionChoiceInput(text=_RESTART, recommended=True), QuestionChoiceInput(text="Keep this browser")],
+        choices=[
+            QuestionChoiceInput(text="Restart the browser", recommended=True),
+            QuestionChoiceInput(text="Keep this browser"),
+        ],
     )
     answer = await ask_user(ctx, AskUserArguments(parts=[question]), tool_call_id)
     part = answer["parts"][0]
-    agreed = part["choice"] is not None and part["choice"]["text"] == _RESTART
+    # By its mark, not its text: the text comes back redacted when it holds the login's password.
+    agreed = part["choice"] is not None and part["choice"].get("recommended", False)
     words = " ".join(text for text in (part["text"], answer["text"]) if text)
     if agreed and not words:
         return None
@@ -220,16 +233,17 @@ async def restart_demonstration_for_login(
         stream=demonstration_recorder._NoopStream(),
         request_policy=RequestPolicy(),
     )
-    outdated = await _open_browser_without_login_ip(ctx, credential_id, filling=True)
-    if agreed and ctx.login_fixed_ip is None:
-        # The check failed. Filling now would sign in from the address that the person just declined.
-        raise demonstration_recorder.DemonstrationRejection(
-            HTTPStatus.SERVICE_UNAVAILABLE, "We couldn't read this login's IP address. Try again."
-        )
-    if outdated is None:
+    lacking = await _open_browser_without_login_ip(ctx, credential_id, filling=True)
+    if lacking is None:
+        if agreed and ctx.login_fixed_ip is None:
+            # The check failed. Filling now would sign in from the address that the person just declined.
+            raise demonstration_recorder.DemonstrationRejection(
+                HTTPStatus.SERVICE_UNAVAILABLE, "We couldn't read this login's IP address. Try again."
+            )
         return None
     if not agreed:
         return EmberDemonstrationControlResult(seq=0, restart_browser_question=True)
+    _, ctx.login_fixed_ip = lacking
     await demonstration_recorder.append_demonstration_control(
         cache,
         organization_id=organization_id,
