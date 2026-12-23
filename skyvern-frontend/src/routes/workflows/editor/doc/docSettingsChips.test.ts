@@ -278,8 +278,11 @@ describe("docCustomSettings", () => {
         ["Credential source", "Connected Gmail"],
         ["Connection ID", "•••••••• (hidden)"],
       ],
-      [["Connection ID", "•••••••• (hidden)"]],
-      [["Credential source", "Native Power BI connection"]],
+      [
+        ["Credential source", "Power BI connection"],
+        ["Connection ID", "•••••••• (hidden)"],
+      ],
+      [],
     ]);
     expect(
       JSON.stringify(steps.map((step) => docCustomSettings(step))),

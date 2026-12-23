@@ -583,6 +583,32 @@ const demonstrationStartMessage = (id: string): ChatMessage => ({
   content: DEMONSTRATION_START_MESSAGE,
   kind: "status_notice",
 });
+const RESTART_CHOICE_ID = "restart";
+// The recorder asks this, not a turn, so its answer goes to the recorder.
+const restartQuestionFor = (credentialId: string): QuestionInteraction => ({
+  interaction_id: `demonstration-restart:${credentialId}`,
+  turn_id: "",
+  tool_call_id: "",
+  parts: [
+    {
+      part_id: "browser",
+      prompt:
+        "This login has its own IP address, and this browser uses a different one. The website may block the sign-in. Restart the browser with the login's address? The page opens again and your recorded steps stay, but you'll have to type and sign in again.",
+      choices: [
+        {
+          choice_id: RESTART_CHOICE_ID,
+          text: "Restart the browser",
+          recommended: true,
+        },
+        { choice_id: "keep", text: "Keep this browser" },
+      ],
+    },
+  ],
+  status: "pending",
+  response: null,
+  created_at: "",
+  resolved_at: null,
+});
 const diagnoseRunReceipt = (runId: string) =>
   `Diagnose run ${runId} and repair the workflow.`;
 function isCancelledTurn(
@@ -8718,8 +8744,20 @@ export function EmberChat({
     demonstrationRecorder.phase === "recording"
       ? demonstrationRecorder.fileRequest
       : null;
+  const restartQuestion = demonstrationRecorder.restartQuestion
+    ? restartQuestionFor(demonstrationRecorder.restartQuestion.credential_id)
+    : undefined;
+  const restartStepper = useQuestionStepper(
+    restartQuestion,
+    "",
+    () => undefined,
+  );
   const attentionQueue: {
-    kind: EmberAttention | "demonstration_credential" | "demonstration_file";
+    kind:
+      | EmberAttention
+      | "demonstration_restart"
+      | "demonstration_credential"
+      | "demonstration_file";
     upNext?: string;
   }[] = [];
   if (trayQuestion) {
@@ -8734,6 +8772,12 @@ export function EmberChat({
   }
   if (trayAccountChoice) {
     attentionQueue.push({ kind: "account", upNext: "Choose an account" });
+  }
+  if (restartQuestion) {
+    attentionQueue.push({
+      kind: "demonstration_restart",
+      upNext: "Restart the browser",
+    });
   }
   if (demonstrationCredentialFrame) {
     attentionQueue.push({
@@ -8755,11 +8799,13 @@ export function EmberChat({
   }
   const activeAttention = attentionQueue[0]?.kind ?? null;
   const headerAttention =
-    activeAttention === "demonstration_credential"
-      ? "credential"
-      : activeAttention === "demonstration_file"
-        ? "demonstration"
-        : (activeAttention ?? (trayCredentialKey ? "credential" : null));
+    activeAttention === "demonstration_restart"
+      ? "question"
+      : activeAttention === "demonstration_credential"
+        ? "credential"
+        : activeAttention === "demonstration_file"
+          ? "demonstration"
+          : (activeAttention ?? (trayCredentialKey ? "credential" : null));
   // Nothing is said, sent, or asked yet.
   const emptyChat =
     messages.length === 0 &&
@@ -8873,6 +8919,7 @@ export function EmberChat({
   const hasVisibleAttentionTray =
     (activeAttention !== null &&
       activeAttention !== "demonstration" &&
+      activeAttention !== "demonstration_restart" &&
       activeAttention !== "demonstration_credential" &&
       activeAttention !== "demonstration_file" &&
       !(
@@ -12528,7 +12575,9 @@ export function EmberChat({
 
       {/* Messages */}
       <div className="relative min-h-16 flex-1">
-        <div ref={scrollRef} className="h-full overflow-y-auto p-4">
+        {/* `relative` holds the absolute sr-only texts in here. Without it they
+            stick out below, and scrollIntoView moves the whole chat. */}
+        <div ref={scrollRef} className="relative h-full overflow-y-auto p-4">
           <div className="space-y-3">
             {emptyChat ? (
               <div className="flex flex-col gap-6 px-1 pt-2 text-sm text-muted-foreground">
@@ -13863,13 +13912,15 @@ export function EmberChat({
                   />
                 )}
                 <span>
-                  {demonstrationRecorder.phase === "recording"
-                    ? demonstrationRecorder.recordsMac
-                      ? "Recording Mac"
-                      : "Demonstrating"
-                    : demonstrationRecorder.browserRestarted
-                      ? "Demonstration interrupted"
-                      : "Demonstration paused"}
+                  {demonstrationRecorder.restarting
+                    ? "Restarting the browser"
+                    : demonstrationRecorder.phase === "recording"
+                      ? demonstrationRecorder.recordsMac
+                        ? "Recording Mac"
+                        : "Demonstrating"
+                      : demonstrationRecorder.browserRestarted
+                        ? "Demonstration interrupted"
+                        : "Demonstration paused"}
                   {` · ${demonstrationRecorder.actionCount} ${
                     demonstrationRecorder.actionCount === 1
                       ? "action"
@@ -13932,6 +13983,28 @@ export function EmberChat({
                 ) : null}
               </div>
             </div>
+          ) : null}
+          {activeAttention === "demonstration_restart" && restartQuestion ? (
+            <QuestionTray
+              interaction={restartQuestion}
+              stepper={restartStepper}
+              disabled={demonstrationRecorder.busy}
+              lockReason={null}
+              {...attentionTray(restartQuestion.interaction_id)}
+              embedded
+              hideOther
+              onSend={() => {
+                const agreed =
+                  restartStepper.choices.browser === RESTART_CHOICE_ID;
+                // The recording stops for the restart, and its end clears what was said and not sent yet.
+                if (agreed && isSpeechListening) void addDemonstrationNote();
+                void demonstrationRecorder.answerRestartQuestion(agreed);
+              }}
+              onSkip={() =>
+                void demonstrationRecorder.answerRestartQuestion(false)
+              }
+              onAnswerInComposer={() => undefined}
+            />
           ) : null}
           {dockedDemonstrationCredential && demonstrationSensitiveField ? (
             <CredentialCard

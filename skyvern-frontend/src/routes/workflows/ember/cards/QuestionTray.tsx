@@ -32,6 +32,7 @@ function useQuestionPicker({
   disabled,
   onAnswerInComposer,
   otherLabel,
+  hideOther = false,
   recommendedFirst = false,
 }: {
   interaction: QuestionInteraction;
@@ -39,6 +40,7 @@ function useQuestionPicker({
   disabled: boolean;
   onAnswerInComposer: () => void;
   otherLabel: string;
+  hideOther?: boolean;
   recommendedFirst?: boolean;
 }) {
   const advanceRef = useRef<HTMLButtonElement>(null);
@@ -59,9 +61,10 @@ function useQuestionPicker({
         ...generated.filter((choice) => !choice.recommended),
       ]
     : generated;
-  const choices: QuestionChoice[] = ordered.length
-    ? [...ordered, { choice_id: OTHER_CHOICE_ID, text: otherLabel }]
-    : [];
+  const choices: QuestionChoice[] =
+    ordered.length && !hideOther
+      ? [...ordered, { choice_id: OTHER_CHOICE_ID, text: otherLabel }]
+      : ordered;
   // Other never costs the generated choices their keys; it is unnumbered when it would be tenth.
   const keyed = generated.length <= MAX_KEYED_CHOICES;
   const advanceHint = stepper.advanceBlocked
@@ -119,7 +122,9 @@ export function QuestionTray({
   onCancel,
   cancelDisabled,
   cancelTitle,
+  hideOther,
   upNext,
+  embedded,
 }: {
   interaction: QuestionInteraction;
   stepper: QuestionStepper;
@@ -135,7 +140,10 @@ export function QuestionTray({
   onCancel?: () => void;
   cancelDisabled?: boolean;
   cancelTitle?: string;
+  // For a question that only its choices can answer.
+  hideOther?: boolean;
   upNext?: string | null;
+  embedded?: boolean;
 }) {
   const titleId = useId();
   const {
@@ -154,6 +162,7 @@ export function QuestionTray({
     disabled,
     onAnswerInComposer,
     otherLabel: "Other",
+    hideOther,
   });
   const noun = total === 1 ? "question" : "questions";
 
@@ -177,6 +186,7 @@ export function QuestionTray({
       onCollapsedChange={onCollapsedChange}
       minimizeLabel="Minimize question"
       upNext={upNext}
+      embedded={embedded}
     >
       {/* Stays mounted across steps so Back and Next read the new question to a screen reader
           whose focus is still in the composer. */}

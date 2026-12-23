@@ -184,9 +184,9 @@ import { WorkflowParametersPanel } from "./panels/WorkflowParametersPanel";
 import { WorkflowComparisonPanel } from "./panels/WorkflowComparisonPanel";
 import {
   getElements,
-  convert,
   useWorkflowGraphState,
   blockDeleteTarget,
+  buildWorkflowSaveData,
   getAffectedBlocks,
   nodeAdderNode,
   createNode,
@@ -659,7 +659,7 @@ function Workspace({
     undo: applyUndo,
     redo: applyRedo,
     captureImmediately: captureWorkflowEditImmediately,
-    captureNextAsUserEdit: captureNextWorkflowEditAsUserEdit,
+    captureEmberUpdate,
     canUndo: canUndoWorkflowEdit,
     canRedo: canRedoWorkflowEdit,
     historyApplyTrigger,
@@ -691,6 +691,8 @@ function Workspace({
     });
   };
   const restoreLiveEditorState = (snapshot: EditorStateSnapshot) => {
+    // First, because the restore clears the unsaved mark of a pending edit.
+    captureEmberUpdate();
     const result = restoreEditorState(snapshot, {
       workflowPermanentId: workflow.workflow_permanent_id,
       setNodes: (nodes) => setNodes(nodes, false),
@@ -1929,15 +1931,18 @@ function Workspace({
       return false;
     if (!options?.fromYamlCommit) reconcileYamlDraftAfterGraphChange();
     useWorkflowYamlEditorStore.getState().bumpRevision();
-    const settings = options?.settings ?? apiWorkflowToSettings(workflowData);
-
-    const elements = getElements(
-      workflowData.workflow_definition.blocks,
-      settings,
-      true,
-      workflowEffectiveDefaultEngine(workflowData, queryClient),
-      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
-    );
+    const savedSettings = apiWorkflowToSettings(workflowData);
+    const elementsWith = (settings: WorkflowSettings) =>
+      getElements(
+        workflowData.workflow_definition.blocks,
+        settings,
+        true,
+        workflowEffectiveDefaultEngine(workflowData, queryClient),
+        {
+          emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined,
+        },
+      );
+    const elements = elementsWith(options?.settings ?? savedSettings);
 
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
     const wpid = workflowPermanentId ?? "__global__";
@@ -1954,7 +1959,7 @@ function Workspace({
         ),
       );
       updateEdges(elements.edges);
-      if (options?.midTurnDraft) captureNextWorkflowEditAsUserEdit();
+      captureEmberUpdate();
       useWorkflowParametersStore
         .getState()
         .setParameters(getInitialParameters(workflowData), options);
@@ -1999,18 +2004,20 @@ function Workspace({
         options.keepLocalGraph ?? false,
         options,
       );
-      if (options.keepLocalGraph) {
-        const definition = convert(workflowData).workflow_definition;
+      if (options.userDriven) {
         useWorkflowSnapshotStore.setState({
-          snapshot: {
-            blocks: definition.blocks,
-            parameters: definition.parameters,
-            settings: apiWorkflowToSettings(workflowData),
+          snapshot: buildWorkflowSaveData({
+            ...elementsWith(savedSettings),
+            parameters: getInitialParameters(workflowData),
+            parameterBaseline: workflowData.workflow_definition.parameters,
             title: workflowData.title,
             description: workflowData.description,
-          },
-          userHasEdited: true,
-          contentDirty: true,
+            workflow: workflowData,
+          }),
+          ...(options.keepLocalGraph && {
+            userHasEdited: true,
+            contentDirty: true,
+          }),
         });
       }
       invalidateSavedWorkflow();
