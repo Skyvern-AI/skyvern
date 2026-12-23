@@ -12455,7 +12455,7 @@
               }
             ],
             "title": "Error Code Mapping",
-            "description": "Maps each error code to the condition it reports. Raising ErrorCode(\"<code>\", \"<reason>\") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed"
+            "description": "Maps each error code to the condition it reports. Raising ErrorCode(\"<code>\", \"<reason>\") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember"
           },
           "parameter_keys": {
             "anyOf": [
@@ -12481,7 +12481,7 @@
               }
             ],
             "title": "Prompt",
-            "description": "Plain-language goal of this code block, shown as the block's Goal in the editor"
+            "description": "Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback"
           },
           "steps": {
             "anyOf": [
@@ -15528,11 +15528,7 @@
                 "type": "null"
               }
             ],
-            "title": "Connection Id",
-            "x-skyvern-connected-account": true,
-            "x-skyvern-connected-account-when": {
-              "credential_source": "nango"
-            }
+            "title": "Connection Id"
           },
           "credential_id": {
             "anyOf": [
@@ -24265,7 +24261,7 @@
               "native"
             ],
             "title": "Credential Source",
-            "default": "nango"
+            "default": "native"
           },
           "dataset_id": {
             "type": "string",
@@ -24420,7 +24416,7 @@
               "native"
             ],
             "title": "Credential Source",
-            "default": "nango"
+            "default": "native"
           },
           "dataset_id": {
             "type": "string",
@@ -26096,7 +26092,7 @@
               "nango"
             ],
             "title": "Credential Source",
-            "description": "'nango' sends from the connected account named by connection_id instead of credential_id.",
+            "description": "'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
             "default": "native"
           },
           "connection_id": {
@@ -26108,12 +26104,7 @@
                 "type": "null"
               }
             ],
-            "title": "Connection Id",
-            "x-skyvern-connected-account": true,
-            "x-skyvern-connected-account-acts": true,
-            "x-skyvern-connected-account-when": {
-              "credential_source": "nango"
-            }
+            "title": "Connection Id"
           },
           "reply_to_message_id": {
             "anyOf": [
@@ -27989,6 +27980,18 @@
             ],
             "title": "Requested By",
             "description": "ID of the user who asked Ember to start the run, when Ember started it"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason",
+            "description": "Why the run failed before it started. Null for a run that started"
           }
         },
         "type": "object",
@@ -36702,6 +36705,12 @@
             ],
             "title": "Description"
           },
+          "pause_on_credits_exhausted": {
+            "type": "boolean",
+            "title": "Pause On Credits Exhausted",
+            "description": "Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there.",
+            "default": false
+          },
           "created_by": {
             "anyOf": [
               {
@@ -36887,6 +36896,18 @@
               }
             ],
             "title": "Description"
+          },
+          "pause_on_credits_exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause On Credits Exhausted",
+            "description": "Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule."
           }
         },
         "type": "object",

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, overload
 
 import structlog
-from playwright.async_api import Locator, Page
+from playwright.async_api import Locator, Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.config import settings
@@ -28,7 +28,6 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.files import download_file as download_file_from_url
-from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.forge.sdk.services.credentials import is_unresolved_totp_value
@@ -37,15 +36,17 @@ from skyvern.services.script_reviewer_v3.redaction import redact_sensitive_value
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.actions.action_types import ActionType
+from skyvern.webeye.browser_driver_errors import is_post_dispatch_click_timeout
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.machine_file_inputs import input_files_for
-from skyvern.webeye.navigation import redact_url_secrets
-from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
-from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
+from skyvern.webeye.navigation import redact_url_secrets, revalidate_redirect_chain
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
+from skyvern.webeye.typed_logins import before_typing
 from skyvern.webeye.utils.page import apply_secret_visual_mask_to_locator, mask_otp_values_in_html
 
 if TYPE_CHECKING:
+    from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
     from skyvern.webeye.actions.actions import Action
     from skyvern.webeye.actions.responses import ActionResult
     from skyvern.webeye.browser_engine import EngineFrame
@@ -57,6 +58,13 @@ _EXTRACT_FORM_FIELDS_JS: str | None = None
 
 class ResolvedSensitiveValue(str):
     """String value whose resolved credential provenance must survive."""
+
+
+def _get_secondary_llm_handler() -> LLMAPIHandler:
+    # The factory loads expensive model libraries that most browser sessions never use.
+    from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
+
+    return get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
 
 
 def _is_pointer_interception_error(exc: Exception) -> bool:
@@ -209,9 +217,14 @@ class SkyvernPage(Page):
 
     async def goto(self, url: str, **kwargs: Any) -> None:
         url = await asyncio.to_thread(validate_fetch_url, url)
+        response = await self._goto_checked_url(url, **kwargs)
+        if settings.ENABLE_URL_VALIDATION:
+            await revalidate_redirect_chain(response, validate_fetch_url, self._goto_checked_url)
+
+    async def _goto_checked_url(self, url: str, **kwargs: Any) -> Response | None:
         timeout = kwargs.pop("timeout", settings.BROWSER_LOADING_TIMEOUT_MS)
         cover_opened_redacted_values(self.page, url)
-        await self.page.goto(url, timeout=timeout, **kwargs)
+        return await self.page.goto(url, timeout=timeout, **kwargs)
 
     async def get_actual_value(
         self,
@@ -240,7 +253,7 @@ class SkyvernPage(Page):
         return False
 
     async def _mask_secret_field(self, locator: Locator, original_value: str, value: str, timeout: float) -> None:
-        await cover_typed_redacted_values(None, locator, value)
+        await before_typing(self._working_frame or self.page, locator, value)
         # A vault card number or CVV is masked whatever the run's Mask Secrets setting: the mask is CSS-only.
         if (
             settings.ENABLE_SECRET_VISUAL_MASKING
@@ -1090,7 +1103,7 @@ class SkyvernPage(Page):
 
         # Clear existing value and type character-by-character to trigger autocomplete
         await locator.clear(timeout=timeout)
-        await handler_utils.input_sequentially(locator, value, timeout=timeout)
+        await handler_utils.input_sequentially(locator, value, timeout=timeout, realm=self._working_frame or self.page)
 
         # Poll for dropdown options to appear (check every 0.3s up to wait_seconds)
         option_locators: list[Locator] = []
@@ -1126,7 +1139,9 @@ class SkyvernPage(Page):
                 "fill_autocomplete: value cleared after Enter, retrying with longer wait",
             )
             await locator.clear(timeout=timeout)
-            await handler_utils.input_sequentially(locator, value, timeout=timeout)
+            await handler_utils.input_sequentially(
+                locator, value, timeout=timeout, realm=self._working_frame or self.page
+            )
             await asyncio.sleep(3.0)  # longer wait for slow API responses
             option_locators = await self._find_autocomplete_options(option_selector)
             if not option_locators:
@@ -1896,7 +1911,7 @@ class SkyvernPage(Page):
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
 
-            json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            json_response = await _get_secondary_llm_handler()(
                 prompt=prompt_text,
                 prompt_name="form-field-mapper",
                 organization_id=org_id,
@@ -2117,7 +2132,7 @@ class SkyvernPage(Page):
                     await asyncio.sleep(0.3)
                     await locator.fill("")
                     search_text = str_value.split(",")[0].strip()[:25]
-                    await cover_typed_redacted_values(None, locator, search_text)
+                    await before_typing(self._working_frame or self.page, locator, search_text)
                     await self.page.keyboard.type(search_text, delay=50)
                     await asyncio.sleep(0.5)
                     option = self._locator_scope.locator('[class*="select__option"]:visible').first
@@ -2322,7 +2337,7 @@ class SkyvernPage(Page):
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
 
-            result = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            result = await _get_secondary_llm_handler()(
                 prompt=prompt_text,
                 prompt_name="form-validate-mapping",
                 organization_id=org_id,
@@ -2960,7 +2975,7 @@ class SkyvernPage(Page):
             org_id = skyvern_ctx.organization_id if skyvern_ctx else None
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
-            json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            json_response = await _get_secondary_llm_handler()(
                 prompt=prompt,
                 prompt_name="select-from-group",
                 organization_id=org_id,
@@ -3216,7 +3231,7 @@ class SkyvernPage(Page):
             org_id = skyvern_ctx.organization_id if skyvern_ctx else None
             if skyvern_ctx:
                 skyvern_ctx.script_llm_call_count += 1
-            json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            json_response = await _get_secondary_llm_handler()(
                 prompt=prompt,
                 prompt_name="batch-form-fill-plan",
                 organization_id=org_id,
@@ -3637,7 +3652,7 @@ class SkyvernPage(Page):
             skyvern_ctx = skyvern_context.current()
             org_id = skyvern_ctx.organization_id if skyvern_ctx else None
 
-            result = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+            result = await _get_secondary_llm_handler()(
                 prompt=prompt_text,
                 prompt_name="quality-audit",
                 organization_id=org_id,

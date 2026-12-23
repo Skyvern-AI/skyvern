@@ -27,8 +27,8 @@ function queryNode(
 }
 
 describe("Power BI query block validation", () => {
-  it("defaults to Nango and 1000 rows and requires connection, dataset, and query", () => {
-    expect(powerBIQueryNodeDefaultData.credentialSource).toBe("nango");
+  it("defaults to a direct Microsoft account and 1000 rows and requires connection, dataset, and query", () => {
+    expect(powerBIQueryNodeDefaultData.credentialSource).toBe("native");
     expect(powerBIQueryNodeDefaultData.maxRows).toBe(
       POWERBI_QUERY_DEFAULT_MAX_ROWS,
     );
@@ -43,9 +43,12 @@ describe("Power BI query block validation", () => {
     ]);
   });
 
-  it("accepts a native connection and requires a connection source", () => {
+  it("accepts a native or saved old connection and requires a connection source", () => {
     expect(
       validatePowerBIQueryNode(queryNode({ credentialSource: "native" })),
+    ).toEqual([]);
+    expect(
+      validatePowerBIQueryNode(queryNode({ credentialSource: "nango" })),
     ).toEqual([]);
     expect(
       validatePowerBIQueryNode(queryNode({ credentialSource: undefined })),

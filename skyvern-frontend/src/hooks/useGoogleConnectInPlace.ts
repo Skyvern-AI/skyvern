@@ -10,27 +10,36 @@ import {
   googleOAuthPopupAuthorizeUrl,
   markGoogleOAuthPopup,
 } from "@/routes/integrations/googleOAuthPopup";
-import { useGoogleOAuthCredentials } from "./useGoogleOAuthCredentials";
+import { useConnectOnWebsite, type WebsitePage } from "./useConnectOnWebsite";
+import {
+  googleAccountConnectedToast,
+  useGoogleOAuthCredentials,
+} from "./useGoogleOAuthCredentials";
 
 const CHANNEL = "skyvern:google-oauth-popup-result";
 
 export function broadcastGooglePopupResult(
   state: string,
   credentialId: string,
+  shared = false,
 ) {
   if (typeof BroadcastChannel === "undefined") return;
   try {
     const channel = new BroadcastChannel(CHANNEL);
-    channel.postMessage({ state, credentialId });
+    channel.postMessage({ state, credentialId, shared });
     channel.close();
   } catch {
     // Some browsers disable cross-tab messaging; the connection itself still succeeds.
   }
 }
 
-export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
+export function useGoogleConnectInPlace(
+  onConnected: (id: string) => void,
+  websitePage?: WebsitePage,
+) {
   const { startAuthorize } = useGoogleOAuthCredentials({ enabled: false });
   const { toast } = useToast();
+  const connectOnWebsite = useConnectOnWebsite();
   const pending = useRef<{ state: string; credentialId?: string } | null>(null);
   const channelReady = useRef(false);
   const callback = useRef(onConnected);
@@ -49,6 +58,7 @@ export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
       const result = event.data as {
         state?: unknown;
         credentialId?: unknown;
+        shared?: unknown;
       } | null;
       if (
         !pending.current ||
@@ -59,13 +69,14 @@ export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
       )
         return;
       pending.current = null;
+      if (result.shared === true) toast(googleAccountConnectedToast(true));
       callback.current(result.credentialId);
     };
     return () => {
       channelReady.current = false;
       channel.close();
     };
-  }, []);
+  }, [toast]);
 
   const connect = async (request: {
     integrationId: string;
@@ -73,6 +84,7 @@ export function useGoogleConnectInPlace(onConnected: (id: string) => void) {
     credentialId?: string;
     setAccount?: boolean;
   }) => {
+    if (connectOnWebsite("Google", websitePage)) return;
     if (!channelReady.current) {
       toast({
         title: "Google sign-in is unavailable in this browser",

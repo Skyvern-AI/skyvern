@@ -29,14 +29,21 @@ from skyvern.assist.agent import (
     skyvern_model_url,
 )
 from skyvern.assist.helper import Helper, HelperError, HelperGone
-from skyvern.assist.session import assist_home
+from skyvern.assist.providers import CHAT_PROVIDERS
+from skyvern.assist.session import private_folder
 
 LOG = structlog.get_logger()
 
 # A helper started when the prompt opens waits this long for its run, then exits.
 STANDBY_SECONDS = 120.0
 # Env keys the app may set per run; the previous run's values are removed so a changed setting takes effect.
-RUN_ENV_PREFIXES = ("SKYVERN_ASSIST_", "ANTHROPIC_", "OPENROUTER_", "SKYVERN_API_KEY", "SKYVERN_BASE_URL")
+RUN_ENV_PREFIXES = (
+    "SKYVERN_ASSIST_",
+    "ANTHROPIC_",
+    "SKYVERN_API_KEY",
+    "SKYVERN_BASE_URL",
+    *(chat.key_env for chat in CHAT_PROVIDERS.values()),
+)
 WARM_SECONDS = 5.0
 OPENROUTER_WARM_URL = "https://openrouter.ai/api/v1/key"
 
@@ -65,9 +72,10 @@ class Clients:
                     OPENROUTER_WARM_URL, headers={"Authorization": f"Bearer {provider.api_key}"}, timeout=WARM_SECONDS
                 )
             else:
-                await self.http.get(
-                    skyvern_model_url() + "/v1/models", headers=provider.chat_auth, timeout=WARM_SECONDS
+                url = (
+                    skyvern_model_url() + "/v1/models" if provider.name == "skyvern" else f"{provider.base_url}/models"
                 )
+                await self.http.get(url, headers=provider.chat_auth, timeout=WARM_SECONDS)
         except (APIError, httpx.HTTPError) as error:
             LOG.info("Assist warm-up request failed", provider=provider.name, error=str(error)[:200])
 
@@ -106,9 +114,7 @@ class Server:
 
     def open_helper_log(self) -> IO[str]:
         if self.helper_log is None:
-            directory = assist_home() / "logs"
-            directory.mkdir(parents=True, exist_ok=True)
-            self.helper_log = open(directory / "helper.log", "a", encoding="utf-8")  # noqa: SIM115
+            self.helper_log = open(private_folder("logs") / "helper.log", "a", encoding="utf-8")  # noqa: SIM115
         return self.helper_log
 
     async def start_standby(self) -> None:

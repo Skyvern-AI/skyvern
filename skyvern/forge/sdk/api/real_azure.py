@@ -5,6 +5,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from mimetypes import add_type, guess_type
 from typing import IO, Self
+from urllib.parse import quote
 
 import structlog
 from azure.core import MatchConditions
@@ -420,9 +421,8 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
                 content_disposition=content_disposition,
                 content_type=content_type,
             )
-            return (
-                f"https://{self.account_name}.blob.core.windows.net/{parsed.container}/{parsed.blob_path}?{sas_token}"
-            )
+            blob_path = quote(parsed.blob_path)
+            return f"https://{self.account_name}.blob.core.windows.net/{parsed.container}/{blob_path}?{sas_token}"
         except Exception:
             LOG.exception("Failed to create SAS URL", uri=uri)
             return None

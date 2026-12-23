@@ -229,21 +229,6 @@ def test_email_from_id_token_prefers_email_claim() -> None:
     )
 
     assert microsoft_oauth_service.email_from_id_token(token) == "mailbox@example.test"
-    tenant_id = "11111111-1111-4111-8111-111111111111"
-    object_id = "22222222-2222-4222-8222-222222222222"
-    claims: dict[str, object] = {
-        "tid": tenant_id,
-        "oid": object_id,
-        "aud": "client",
-        "iss": f"https://login.microsoftonline.com/{tenant_id}/v2.0",
-        "exp": 4102444800,
-        "nonce": "nonce",
-    }
-    validate = microsoft_oauth_service.validate_token_endpoint_identity
-    assert validate(_unsigned_id_token(claims), "client", nonce="nonce") == (tenant_id, object_id)
-    assert validate(_unsigned_id_token(claims), "client", nonce="wrong") is None
-    for invalid in ({"aud": "wrong"}, {"iss": "https://invalid.example"}, {"exp": 0}, {"oid": "invalid"}):
-        assert validate(_unsigned_id_token(claims | invalid), "client") is None
 
 
 @pytest.mark.asyncio
@@ -524,27 +509,6 @@ async def test_powerbi_callback_promotes_only_the_restricted_owner_bound_grant(
     monkeypatch.setattr(
         microsoft_oauth_routes.app.AGENT_FUNCTION,
         "powerbi_native_connections_available",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app.AGENT_FUNCTION,
-        "powerbi_identity_reconnect_available",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app.AGENT_FUNCTION,
-        "finish_identity_reconnect",
-        AsyncMock(return_value=True),
-    )
-    reconnected = await microsoft_oauth_routes.microsoft_oauth_callback(
-        CreateMicrosoftOAuthCallbackRequest(code="code", state="reconnect.synthetic"),
-        SimpleNamespace(organization_id="org_1"),
-        "user-owner",
-    )
-    assert reconnected.credential.id == "cred_1"
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app.AGENT_FUNCTION,
-        "powerbi_identity_reconnect_available",
         AsyncMock(return_value=False),
     )
     with pytest.raises(HTTPException) as denied:

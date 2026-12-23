@@ -525,7 +525,12 @@ async def test_send_totp_code_parse_miss_over_cap_stays_400(monkeypatch: pytest.
     create_otp_code = AsyncMock()
     create_raw_otp_code = AsyncMock()
     monkeypatch.setattr(credentials.app, "DATABASE", _database_with_otp_create(create_otp_code, create_raw_otp_code))
-    monkeypatch.setattr(credentials, "parse_otp_login", AsyncMock(return_value=None))
+    parsed_contents: list[str] = []
+
+    async def parse_miss(content: str, organization_id: str) -> None:
+        parsed_contents.append(content)
+
+    monkeypatch.setattr(credentials, "parse_otp_login", parse_miss)
     monkeypatch.setattr(credentials.settings, "TOTP_RAW_CONTENT_MAX_LENGTH", 12)
 
     with pytest.raises(HTTPException) as exc_info:
@@ -536,6 +541,7 @@ async def test_send_totp_code_parse_miss_over_cap_stays_400(monkeypatch: pytest.
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Failed to parse otp login"
+    assert parsed_contents == ["x" * 12]
     create_otp_code.assert_not_awaited()
     create_raw_otp_code.assert_not_awaited()
 

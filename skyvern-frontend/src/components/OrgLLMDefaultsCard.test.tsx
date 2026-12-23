@@ -14,6 +14,12 @@ import type { CustomLLM, OrganizationApiResponse } from "@/api/types";
 import { PermissionsTestProvider } from "@/testUtils/permissions";
 import { OrgLLMDefaultsCard } from "./OrgLLMDefaultsCard";
 
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+
 Object.defineProperty(Element.prototype, "scrollIntoView", {
   value: () => {},
 });

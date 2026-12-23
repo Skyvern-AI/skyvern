@@ -24,14 +24,17 @@ from urllib.parse import urlsplit
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.http_interception import http_interception
+from skyvern.webeye.navigation import revalidate_redirect_chain
 from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame, ensure_png_bytes
 
 from .guards import CREDENTIAL_HINT, GuardError, validate_wait_until
 from .js_dispatch import under_action_deadline
+from .localhost import is_localhost_url
 from .page_change import is_page_change_error
 from .perception_telemetry import track_perception_probe
 
@@ -44,7 +47,7 @@ _SKYVERN_PAGE_MODULE = "skyvern.core.script_generations.skyvern_page"
 
 
 def is_skyvern_page(page: Any) -> bool:
-    # Importing skyvern_page loads the whole server graph, and an instance cannot exist before its module does.
+    # Importing skyvern_page costs time and memory at boot, and an instance cannot exist before its module does.
     module = sys.modules.get(_SKYVERN_PAGE_MODULE)
     return module is not None and isinstance(page, module.SkyvernPage)
 
@@ -235,12 +238,25 @@ async def do_navigate(
     except SkyvernHTTPException as e:
         raise GuardError(str(e), "Use a valid public HTTP(S) URL") from e
 
+    def validate_redirect(hop_url: str) -> None:
+        if can_access_localhost and is_localhost_url(hop_url):
+            return
+        validate_fetch_url(hop_url)
+
+    # SkyvernPage.goto would check the address again without the localhost exception.
+    open_url = page._goto_checked_url if settings.ENABLE_URL_VALIDATION and is_skyvern_page(page) else page.goto
+
     # Commit first so a navigation that never reaches the document still fails, then wait for
     # the requested lifecycle state separately: a page whose `load` never fires is navigated,
     # not failed, and reporting the weaker state beats a false failure on a usable page.
     started = time.monotonic()
     async with under_action_deadline(budget_ms=timeout if timeout > 0 else None):
-        await page.goto(validated_url, timeout=timeout, wait_until="commit")
+        response = await open_url(validated_url, timeout=timeout, wait_until="commit")
+        if settings.ENABLE_URL_VALIDATION:
+            try:
+                await revalidate_redirect_chain(response, validate_redirect, open_url)
+            except BlockedHost as e:
+                raise GuardError(str(e), "Use a public HTTP(S) URL") from e
         requested = wait_until or "load"
         load_state = "commit"
         if requested != "commit":

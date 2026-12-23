@@ -2,11 +2,13 @@ import { isAxiosError } from "axios";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getClient } from "@/api/AxiosClient";
+import { queryClient } from "@/api/QueryClient";
 import { getSseClient } from "@/api/sse";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { getErrorDetail } from "@/util/getErrorDetail";
 
+import { adoptDebugSession } from "../hooks/useDebugSessionQuery";
 import {
   EMBER_API_PREFIX,
   type EmberAttachedFile,
@@ -45,6 +47,16 @@ type DemonstrationDone = {
   files: EmberAttachedFile[];
 };
 
+type CredentialFill = {
+  action: "fill_credential";
+  credential_id: string;
+  selector: string;
+  field: "password" | "totp";
+};
+
+// Empty until the server names the browser that the recording goes on in.
+type BrowserRestart = { browserSessionId?: string };
+
 type UseDemonstrationRecorderOptions = {
   workflowPermanentId: string | undefined;
   browserSessionId: string | null | undefined;
@@ -72,6 +84,16 @@ export function useDemonstrationRecorder({
   const [actionCount, setActionCount] = useState(0);
   const [sensitiveField, setSensitiveField] =
     useState<EmberDemonstrationSensitiveFieldUpdate | null>(null);
+  // The fill that waits while the person decides whether the browser restarts with the login's fixed IP address.
+  const [restartQuestion, setRestartQuestion] = useState<CredentialFill | null>(
+    null,
+  );
+  // Logins that are filled without that question, because the person kept the browser or it could not restart.
+  const keptLoginsRef = useRef(new Set<string>());
+  // Set from the person's yes until the recording resumes, so the old stream's end does not look like a pause.
+  const restartingRef = useRef(false);
+  const [restart, setRestart] = useState<BrowserRestart | null>(null);
+  const restarting = restart !== null;
   const [fileRequest, setFileRequest] =
     useState<EmberDemonstrationFileRequestedUpdate | null>(null);
   // Every file uploaded for this demonstration, so a discard can delete them.
@@ -122,11 +144,17 @@ export function useDemonstrationRecorder({
   const updateBusy = useCallback((next: boolean) => {
     busyRef.current = next;
     setBusy(next);
+    // The recorder stays busy through a restart, so whatever ends one ends the other.
+    if (!next) {
+      restartingRef.current = false;
+      setRestart(null);
+    }
   }, []);
 
   const updatePhase = useCallback((next: DemonstrationPhase) => {
     phaseRef.current = next;
     setPhase(next);
+    if (next !== "recording") setRestartQuestion(null);
   }, []);
 
   const updateDemonstrationId = useCallback((next: string | null) => {
@@ -143,6 +171,7 @@ export function useDemonstrationRecorder({
     setActions([]);
     setActionCount(0);
     setSensitiveField(null);
+    keptLoginsRef.current.clear();
     setFileRequest(null);
     setAwaitingFileOutcome(false);
     uploadedFileIdsRef.current = [];
@@ -202,6 +231,7 @@ export function useDemonstrationRecorder({
             setHasSkippedSensitiveField(true);
           }
           setSensitiveField(frame);
+          setRestartQuestion(null);
           return false;
         case "demonstration_notice":
           if (frame.level === "error") {
@@ -281,7 +311,7 @@ export function useDemonstrationRecorder({
       } finally {
         if (streamControllerRef.current === controller) {
           streamControllerRef.current = null;
-          updateBusy(false);
+          if (!restartingRef.current) updateBusy(false);
         }
       }
     },
@@ -348,7 +378,7 @@ export function useDemonstrationRecorder({
       if (busyRef.current) return;
       updateBusy(true);
       try {
-        await sendControl(request);
+        return await sendControl(request);
       } catch (error) {
         toast({
           title: "Could not update the demonstration",
@@ -373,7 +403,8 @@ export function useDemonstrationRecorder({
   const addNote = useCallback(
     async (text: string) => {
       // A dictation pause or click can land after Done started; the recorder would refuse that note anyway.
-      if (phaseRef.current !== "recording") return false;
+      if (phaseRef.current !== "recording" || restartingRef.current)
+        return false;
       const request = sendControl({ action: "note", text });
       pendingNotesRef.current.add(request);
       try {
@@ -401,14 +432,95 @@ export function useDemonstrationRecorder({
         (sensitiveField.field !== "password" && sensitiveField.field !== "totp")
       )
         return;
-      void runControl({
+      const fill: CredentialFill = {
         action: "fill_credential",
         credential_id: credentialId,
         selector: sensitiveField.selector,
         field: sensitiveField.field,
+      };
+      void runControl(
+        keptLoginsRef.current.has(credentialId)
+          ? fill
+          : { ...fill, restart_browser: "ask" },
+      ).then((result) => {
+        if (
+          result?.restart_browser_question &&
+          phaseRef.current === "recording"
+        )
+          setRestartQuestion(fill);
       });
     },
     [runControl, sensitiveField],
+  );
+
+  // Notes and Mac steps still on their way belong to the recording, so they go in before it stops.
+  const flushRecording = useCallback(async () => {
+    await Promise.allSettled(pendingNotesRef.current);
+    await finishMacRef.current?.().catch(() => undefined);
+    await macFlushRef.current?.catch(() => undefined);
+    macFlushRef.current = null;
+  }, []);
+
+  const answerRestartQuestion = useCallback(
+    async (agreed: boolean) => {
+      const id = demonstrationIdRef.current;
+      if (!id || !restartQuestion || busyRef.current) return;
+      if (!agreed) {
+        keptLoginsRef.current.add(restartQuestion.credential_id);
+        setRestartQuestion(null);
+        setSensitiveField(null);
+        await runControl(restartQuestion);
+        return;
+      }
+      restartingRef.current = true;
+      updateBusy(true);
+      await flushRecording();
+      if (demonstrationIdRef.current !== id) return;
+      setRestart({});
+      try {
+        const result = await sendControl(
+          { ...restartQuestion, restart_browser: "yes" },
+          id,
+        );
+        if (demonstrationIdRef.current !== id) return;
+        if (!result.browser_session_id) {
+          // The browser had the address by now, so the login was filled instead.
+          setRestartQuestion(null);
+          updateBusy(false);
+          return;
+        }
+        if (result.browser_session_id === browserSessionId) {
+          keptLoginsRef.current.add(restartQuestion.credential_id);
+          toast({
+            title: "Couldn't restart the browser with this login's IP address",
+            description: "This browser stays open, and you can go on.",
+          });
+        }
+        // The old stream can still hold its last frame, which would say the same.
+        setSensitiveField(null);
+        updatePhase("stopped");
+        setRestart({ browserSessionId: result.browser_session_id });
+        adoptDebugSession(queryClient, workflowPermanentId);
+      } catch (error) {
+        if (demonstrationIdRef.current !== id) return;
+        toast({
+          title: "Couldn't restart the browser",
+          description: getErrorDetail(error) ?? "Try again.",
+          variant: "destructive",
+        });
+        updateBusy(false);
+      }
+    },
+    [
+      browserSessionId,
+      flushRecording,
+      restartQuestion,
+      runControl,
+      sendControl,
+      updateBusy,
+      updatePhase,
+      workflowPermanentId,
+    ],
   );
 
   // The server stores the file for this demonstration and queues the attach itself, so the
@@ -469,10 +581,7 @@ export function useDemonstrationRecorder({
     updateBusy(true);
     try {
       if (phaseRef.current === "recording") {
-        await Promise.allSettled(pendingNotesRef.current);
-        await finishMacRef.current?.().catch(() => undefined);
-        await macFlushRef.current?.catch(() => undefined);
-        macFlushRef.current = null;
+        await flushRecording();
         const stopped = await sendControl({ action: "stop" }, id);
         const stream = streamControllerRef.current;
         streamControllerRef.current = null;
@@ -521,7 +630,7 @@ export function useDemonstrationRecorder({
       if (phaseRef.current === "idle") updatePhase("stopped");
       updateBusy(false);
     }
-  }, [clear, sendControl, updateBusy, updatePhase]);
+  }, [clear, flushRecording, sendControl, updateBusy, updatePhase]);
 
   // Discarded uploads were never sent with a message, so nothing else would delete them.
   const discardUploads = useCallback(() => {
@@ -560,13 +669,27 @@ export function useDemonstrationRecorder({
   useEffect(() => {
     const previous = sessionRef.current;
     const sameWorkflow = previous.workflowPermanentId === workflowPermanentId;
+    const id = demonstrationIdRef.current;
+    if (sameWorkflow && id && restartingRef.current) {
+      // Studio can show the new browser before or after the answer that names it.
+      if (!restart?.browserSessionId || !browserSessionId) return;
+      if (browserSessionId === restart.browserSessionId) {
+        restartingRef.current = false;
+        sessionRef.current = { workflowPermanentId, browserSessionId };
+        void openStream(id);
+        return;
+      }
+      if (browserSessionId === previous.browserSessionId) return;
+      updateBusy(false);
+    }
+    if (sameWorkflow && id && browserSessionId === previous.browserSessionId)
+      return;
     // A stream readiness gap reports a null session, so only a different real session is a restart.
     sessionRef.current = {
       workflowPermanentId,
       browserSessionId:
         browserSessionId ?? (sameWorkflow ? previous.browserSessionId : null),
     };
-    const id = demonstrationIdRef.current;
     const restarted =
       !!browserSessionId && browserSessionId !== previous.browserSessionId;
     // Done keeps the recording (phase idle, busy) until its send settles.
@@ -647,14 +770,13 @@ export function useDemonstrationRecorder({
           setUnavailable(true);
       }
     })();
-    return () => {
-      controller.abort();
-      streamControllerRef.current?.abort();
-    };
+    return () => controller.abort();
   }, [
     browserSessionId,
     clear,
     credentialGetter,
+    openStream,
+    restart,
     sendControl,
     setInsertion,
     updateBusy,
@@ -673,7 +795,8 @@ export function useDemonstrationRecorder({
   const sendControlRef = useRef(sendControl);
   sendControlRef.current = sendControl;
   useEffect(() => {
-    if (phase !== "recording" || !macAvailable || !macWanted) return;
+    if (phase !== "recording" || restarting || !macAvailable || !macWanted)
+      return;
     if (!demonstrationId) return;
     const id = demonstrationId;
     let stopped = false;
@@ -820,7 +943,7 @@ export function useDemonstrationRecorder({
       setRecordsMac(false);
       void polling.then(stopMacRecording).catch(() => undefined);
     };
-  }, [demonstrationId, macAvailable, macWanted, phase]);
+  }, [demonstrationId, macAvailable, macWanted, phase, restarting]);
 
   const setRecordMac = useCallback((on: boolean) => {
     if (on) {
@@ -837,7 +960,11 @@ export function useDemonstrationRecorder({
     phase,
     actions,
     actionCount,
-    sensitiveField,
+    // The login for it is already picked while the question is open, and the question ends with its field.
+    sensitiveField: restartQuestion ? null : sensitiveField,
+    restartQuestion: sensitiveField && !restarting ? restartQuestion : null,
+    answerRestartQuestion,
+    restarting,
     fileRequest,
     fileBusy: busy || awaitingFileOutcome,
     canFillCredentials,

@@ -22,6 +22,9 @@ function WorkflowFindingsButton(
     surface: "list" | "editor";
     placement?: "header";
     reliability?: WorkflowReliability;
+    open?: boolean;
+    onOpenChange?: (open: boolean) => void;
+    returnFocus?: () => void;
   }>,
 ) {
   const { workflowFindingsTrigger: Trigger } = usePageSlots();
@@ -32,4 +35,19 @@ function WorkflowFindingsButton(
   );
 }
 
-export { WorkflowFindingsBoundary, WorkflowFindingsButton };
+function WorkflowFindingsMenuItem(
+  props: Readonly<{
+    workflowPermanentId: string;
+    onSelect: () => void;
+    className?: string;
+  }>,
+) {
+  const { workflowFindingsMenuItem: Item } = usePageSlots();
+  return Item ? <Item {...props} /> : null;
+}
+
+export {
+  WorkflowFindingsBoundary,
+  WorkflowFindingsButton,
+  WorkflowFindingsMenuItem,
+};

@@ -385,7 +385,11 @@ def resolve_ember_tool_surface(
     native_by_name = {tool.name: tool for tool in native_tools}
     if len(native_by_name) != len(native_tools):
         raise ValueError("duplicate native tool names in source catalog")
-    selected_native = _resolve_exact_ordered_names(BROWSER_ABLATION_NATIVE_TOOLS, native_by_name, channel="native")
+    # A turn that may not author code blocks is not offered the credential fill.
+    requested_native = tuple(
+        name for name in BROWSER_ABLATION_NATIVE_TOOLS if name in native_by_name or name != "fill_credential_field"
+    )
+    selected_native = _resolve_exact_ordered_names(requested_native, native_by_name, channel="native")
     if registered_mcp_tools is None:
         raise ValueError("browser ablation requires the registered MCP tool catalog")
     selected_aliases, selected_overlays, selected_names = _registered_browser_mcp_surface(
@@ -397,7 +401,7 @@ def resolve_ember_tool_surface(
         native_tools=selected_native,
         alias_map=selected_aliases,
         overlays=selected_overlays,
-        ordered_native_names=BROWSER_ABLATION_NATIVE_TOOLS,
+        ordered_native_names=requested_native,
         ordered_mcp_names=selected_names,
         identity=EmberToolSurfaceIdentity.BROWSER_ABLATION,
     )

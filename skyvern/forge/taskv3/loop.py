@@ -111,8 +111,8 @@ ToolErrorClass = Literal[
     "date_segment_not_committed",
     # `type`: a date input stores year-month-day and the text could be read as more than one date, so nothing was typed.
     "date_format_refused",
-    # `type`: the field does not hold the typed text afterwards -- an append that is partial or unchanged, or a
-    # one-character-per-box code field whose boxes did not all keep their character.
+    # `type`: the field does not hold the typed text afterwards -- an append that is partial or unchanged, a one-step
+    # write that ran out of time, or a one-character-per-box code field whose boxes did not all keep their character.
     "text_not_held",
     "covered",
     "inert",
@@ -189,6 +189,7 @@ ToolErrorClass = Literal[
     "page_unavailable",
     "solve_timed_out",
     "solve_raised",
+    "image_not_visible",
     "challenge_unsupported",
     "challenge_not_attempted",
     "challenge_unsolved",
@@ -235,6 +236,9 @@ ToolOkClass = Literal[
     # `solve_captcha` with `image_selector`: characters were read off the image. Not "solved" -- only the
     # page can say whether they were right, after the model types them.
     "image_text_read",
+    # Discovery returned a candidate listing without reading or solving a challenge.
+    "image_candidates_listed",
+    "image_discovery_incomplete",
     # `file_upload`. `attached_no_activity` is the file confirmed on the input with no upload request
     # seen -- a form that sends the file with the submit lands here, and so does an unwired handler.
     "upload_seen",
@@ -731,12 +735,9 @@ _ECHOES_BEFORE_INPUT = ('fill("', 'elementHandle.type("')
 _DRAG_PRESS_HALF = ("performing move and down action", "move and down action done")
 
 
-def _raised_error_text(exc: BaseException, message: str) -> str:
-    head, driver_error, call_log = message.partition("\nCall log:")
-    if driver_error:
-        # A driver message's later lines can list page markup (a strict-mode violation lists every match).
-        head = head.partition("\n")[0]
-    text = f"tool_error: {type(exc).__name__}: {head.rstrip()[:_RAISED_ERROR_CHARS]}"
+def driver_last_reported(exc: BaseException, message: str) -> str | None:
+    """The state the driver's call log last names for its target, as one of the constants above, never a line of it."""
+    call_log = message.partition("\nCall log:")[2]
     # Both progress sentences speak of the timeout; a driver error that failed outright (an unknown key) states neither.
     timed_out = _is_driver_timeout(exc)
     last_reason = None
@@ -769,6 +770,16 @@ def _raised_error_text(exc: BaseException, message: str) -> str:
             last_reason = _ACTION_DONE_REASON if timed_out else None
         elif listed := next((r for r in _DRIVER_REASONS if entry.startswith(r)), None):
             last_reason = listed
+    return last_reason
+
+
+def _raised_error_text(exc: BaseException, message: str) -> str:
+    head, driver_error, _ = message.partition("\nCall log:")
+    if driver_error:
+        # A driver message's later lines can list page markup (a strict-mode violation lists every match).
+        head = head.partition("\n")[0]
+    text = f"tool_error: {type(exc).__name__}: {head.rstrip()[:_RAISED_ERROR_CHARS]}"
+    last_reason = driver_last_reported(exc, message)
     return f"{text} The driver last reported: {last_reason}." if last_reason else text
 
 
@@ -919,7 +930,9 @@ class UnseenPageText:
     since_last_call: Callable[[Collection[Any]], Awaitable[str]] | None = None
     # The page the last call ended on, quoted whole when no read showed it to the model and it is one of the given pages.
     unseen_answered: Callable[[Collection[Any]], Awaitable[str]] | None = None
+    preview_stop_news: Callable[[], Awaitable[Callable[[], str] | None]] | None = None
     batch: list[str] = field(default_factory=list)
+    stop_page_facts: tuple[object, str, list[str]] | None = None
     # The request-record lines of this turn's results that newly reported an answer.
     answers: list[str] = field(default_factory=list)
     # A hold already fired in this batch: later finishes in it hold too without spending the budget again.
@@ -966,25 +979,11 @@ def _candidate_hold_message(held: dict[str, str]) -> str:
 
 
 _CANDIDATE_HOLD_SKIP = "queued before the held download facts above were shown; decide on them, then finish again"
-_JUSTIFY_HOLD_RULE = (
+JUSTIFY_HOLD_MESSAGE = (
     "verdict held once: a terminated verdict needs a rule written in the goal, its criteria or these instructions, "
     "or text on the page, that prevents the task. If you can quote it, finish again with the status the goal's text "
     "gives this outcome (terminated if it gives none) and the verdict will stand. If you cannot, nothing prevents "
-    "the task: continue it."
-)
-_JUSTIFY_HOLD_MISSING_FIELD = (
-    " If a field the form requires has no value in the data, finish again and name that field."
-)
-JUSTIFY_HOLD_MESSAGE = _JUSTIFY_HOLD_RULE + _JUSTIFY_HOLD_MISSING_FIELD
-# The GPT-6 migration arm's first hold: the same rule, naming two stops that are not rules.
-JUSTIFY_HOLD_LEVERS_MESSAGE = (
-    _JUSTIFY_HOLD_RULE + " A field, control, upload or button that would not take a value or would not advance is "
-    "not such a rule: name it, try a way you have not tried on it yet (type instead of select, re-open and pick, "
-    "scroll it into view, read the validation text or HTML near it, a different format), and continue. A page that "
-    "asks you to refresh or reload it is asking for a step, not stating a rule: if you have not reloaded this page "
-    "yet in this task, navigate to this page's URL to reload it, then fill the form again; submit only if the goal "
-    "asks for it, and if you already submitted, only if the reloaded page shows nothing went through. If you already "
-    "reloaded and it asks again, that step is spent." + _JUSTIFY_HOLD_MISSING_FIELD
+    "the task: continue it. If a field the form requires has no value in the data, finish again and name that field."
 )
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
 FILE_LANDED_HOLD_MESSAGE = (
@@ -1312,6 +1311,8 @@ LAYER_HELD_NOTE = (
 LAYER_HELD_GUARD_TARGET = "fields behind the same covering layer"
 # Set on a click result once the driver's click returned, so a later verification error still reads as dispatched.
 CLICK_DISPATCHED_DATA_KEY = "click_dispatched"
+# Set on a failed call whose effect on the page is unknown and may still be landing: the rest of its batch is skipped.
+EFFECT_UNKNOWN_DATA_KEY = "effect_unknown"
 TARGET_ACTION_ROUND_EVENT = "taskv3 loop target action round"
 # Facetable event names — both the grant and the refusal are queryable so the gate's decision
 # precision is measurable on the canary; change only with the dashboards that read them.
@@ -2010,8 +2011,8 @@ def _may_submit(tool_name: str, args: dict[str, Any]) -> bool:
 # Secret values reach the model only as `placeholder_...` tokens, so the guard below keys on the
 # token the model passed back and never on what it resolves to — it cannot handle a plaintext secret.
 # The prefix covers every registered secret, not only a login: AWS and Azure parameters and card
-# fields are minted the same way, which is why the refusal names a rejected value rather than a
-# failed sign-in. This matches greedily where the registry matches longest-known-key, so it shares
+# fields are minted the same way, which is why the refusal names a secret value rather than a
+# sign-in. This matches greedily where the registry matches longest-known-key, so it shares
 # find_embedded_placeholder_tokens' boundary limitation and adds one: two tokens concatenated with no
 # separator merge into one, and a token the model reproduces with a different trailing fragment reads
 # as a different key and goes uncounted. Both fail toward under-counting. It cannot call the registry,
@@ -2799,6 +2800,7 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "off_viewport_unreachable_unnamed",
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
+        "off_screen_marked_dropped",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",
@@ -3204,7 +3206,6 @@ def make_finish_tool(
     error_code_mapping: dict[str, str] | None = None,
     intercepted_submissions: Callable[[], Sequence[InterceptedSubmission]] | None = None,
     justify_stops: bool = False,
-    justify_levers: bool = False,
     file_landed_hold: bool = False,
     unsaved_downloads: UnsavedDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
@@ -3267,8 +3268,7 @@ def make_finish_tool(
     permits is not left unused; any other record or later submit-shaped action ends that.
 
     `justify_stops` holds once per run, with `activity` and headroom, the first terminated verdict that no hold above
-    already held, asking for the source of the stop or a continuation; a failed verdict is never held. With
-    `justify_levers` its text names two stops that are not rules.
+    already held, asking for the source of the stop or a continuation; a failed verdict is never held.
 
     `file_landed_hold` settles `download_settle` before a failed or terminated verdict and, when a file landed in the
     block, hands that verdict back once per run naming the landed files, ahead of the justification hold. With
@@ -3279,6 +3279,7 @@ def make_finish_tool(
     error_code_mapping = _offered_error_codes(error_code_mapping)
     deferrals = 0
     stale_holds = 0
+    stop_news_held = False
     failure_deferrals = 0
     premise_checks = 0
     reask_asked = False
@@ -3588,8 +3589,25 @@ def make_finish_tool(
             return ToolResult.error(submission_hold_message, error_class="submission_hold")
         return None
 
+    def can_report_unseen_facts() -> bool:
+        return _has_hold_headroom(activity, deadline_at) and (
+            activity is None or activity.action_steps_remaining is None or activity.action_steps_remaining > 0
+        )
+
+    def hold_unseen_text(facts: UnseenPageText, *, stop_batch: bool = False) -> ToolResult:
+        nonlocal stale_holds
+        if not facts.held:
+            stale_holds += 1
+            facts.held = True
+        return ToolResult.error(
+            UNSEEN_FACTS_HOLD_MESSAGE.format(news="".join(facts.batch)),
+            {"stop_batch": _JUSTIFY_HOLD_SKIP} if stop_batch else None,
+            error_class="unseen_text_hold",
+        )
+
     async def handler(args: dict[str, Any]) -> ToolResult:
         nonlocal deferrals, stale_holds, failure_deferrals, reask_asked, premise_checks
+        nonlocal stop_news_held
         nonlocal submission_hold_turn, submission_hold_message
         nonlocal retry_offered, retry_would_offer, retry_granted_on
         nonlocal justify_spent, held_reason_key, file_landed_held, unsaved_held, unseen_facts_checked
@@ -3599,6 +3617,8 @@ def make_finish_tool(
                 f"invalid finish status: {status!r}; call finish again with status=completed|failed|terminated",
                 error_class="invalid_argument",
             )
+        if status != "completed" and unseen_text is not None and unseen_text.held and can_report_unseen_facts():
+            return hold_unseen_text(unseen_text, stop_batch=True)
         if (
             status == "completed"
             and pending_marker is not None
@@ -3685,10 +3705,8 @@ def make_finish_tool(
                     "report failure.",
                     error_class="unsettled_page_hold",
                 )
-        # The completion gate's condition too: without a turn and an action step left, a hold cannot be acted on.
-        can_act_on_hold = _has_hold_headroom(activity, deadline_at) and (
-            activity is None or activity.action_steps_remaining is None or activity.action_steps_remaining > 0
-        )
+
+        can_act_on_hold = can_report_unseen_facts()
         if (
             status == "completed"
             and unseen_text is not None
@@ -3711,11 +3729,9 @@ def make_finish_tool(
             # batch so a second finish queued in the same batch, which has not received this hold either, holds too.
             unseen_text.batch[:] = [news] if news else []
             if news:
-                if not unseen_text.held:
-                    stale_holds += 1
-                    unseen_text.held = True
+                result = hold_unseen_text(unseen_text)
                 LOG.info("taskv3 finish held on page text the model was not shown", holds=stale_holds)
-                return ToolResult.error(UNSEEN_FACTS_HOLD_MESSAGE.format(news=news), error_class="unseen_text_hold")
+                return result
         elif (
             status != "completed"
             and late_request_lines is not None
@@ -3723,7 +3739,7 @@ def make_finish_tool(
             and can_act_on_hold
         ):
             # The next turn would open with these answers, or with the results in this batch that reported them, and a
-            # verdict that stands has no next turn. Answers only: a stop is not held on page text alone.
+            # verdict that stands has no next turn.
             not_reported = await _late_answers(late_request_lines, unseen_text, deadline_at)
             reported = unseen_text.answers if unseen_text is not None else []
             answers = "\n".join([*reported, *([not_reported] if not_reported is not None else [])])
@@ -4000,7 +4016,7 @@ def make_finish_tool(
                         reason_refusal_shaped=activity.justify_reason_refusal_shaped,
                     )
                     return ToolResult.error(
-                        JUSTIFY_HOLD_LEVERS_MESSAGE if justify_levers else JUSTIFY_HOLD_MESSAGE,
+                        JUSTIFY_HOLD_MESSAGE,
                         {"stop_batch": _JUSTIFY_HOLD_SKIP},
                         error_class="justify_hold",
                     )
@@ -4159,6 +4175,41 @@ def make_finish_tool(
                 no_file_line = [DOWNLOAD_NO_FILE_FACT, *no_file_line]
         if unselected:
             no_file_line.append(f"Download candidate(s) {', '.join(unselected)} not selected, so not saved.")
+        if (
+            original is not None
+            and unseen_text is not None
+            and unseen_text.preview_stop_news is not None
+            and not stop_news_held
+            and stale_holds < STALE_READ_MAX_HOLDS
+            and can_report_unseen_facts()
+        ):
+            try:
+                canceled = await _canceled_during_settle()
+                consume = None
+                if not canceled and can_report_unseen_facts():
+                    try:
+                        async with asyncio.timeout(None if deadline_at is None else deadline_at - time.monotonic()):
+                            consume = await unseen_text.preview_stop_news()
+                    except Exception:
+                        LOG.debug("taskv3 stop page text could not be read", exc_info=True)
+                    canceled = await _canceled_during_settle()
+            except BaseException:
+                if premise is not None:
+                    premise.cancel()
+                raise
+            if canceled:
+                if premise is not None:
+                    premise.cancel()
+                return ToolResult.error(
+                    "the run was canceled while the verdict was being checked.", error_class="canceled_during_finish"
+                )
+            if consume is not None and can_report_unseen_facts() and (news := consume()):
+                if premise is not None:
+                    premise.cancel()
+                stop_news_held = True
+                unseen_text.batch.append(news)
+                LOG.info("taskv3 stop held on page text the model was not shown", status=status)
+                return hold_unseen_text(unseen_text, stop_batch=True)
         # Drained only here: a held finish leaves the failures for the next tool result to show.
         download_lines = no_file_line + (download_facts.deliver() if download_facts is not None else [])
         error_code, error_code_declined = _finish_error_code(status, args.get("error_code"), error_code_mapping)
@@ -5579,6 +5630,7 @@ async def run_agent_tool_loop(
         layer_nudge_due = False
         if unseen_text is not None:
             unseen_text.batch.clear()
+            unseen_text.stop_page_facts = None
             unseen_text.answers.clear()
             unseen_text.held = False
         # A refusal leaves its value in the field, so no click after it -- toggle or not -- may run.
@@ -5719,23 +5771,37 @@ async def run_agent_tool_loop(
                 if tool_name in CREDENTIAL_ENTRY_TOOLS
                 else set()
             )
+            identifiers: set[str] = set()
             if spent_credentials and login_identifier_tokens is not None:
                 try:
                     identifiers = set(login_identifier_tokens())
                 except Exception:
                     LOG.warning("taskv3 loop could not resolve the run's login identifier tokens", tool=tool_name)
-                    identifiers = set()
                 spent_credentials = {
                     token
                     for token in spent_credentials
                     if token not in identifiers or st.credential_submits.get(token, 0) >= LOGIN_IDENTIFIER_SUBMIT_BUDGET
                 }
             if spent_credentials:
+                worst = max(spent_credentials, key=lambda t: st.credential_submits.get(t, 0))
+                refused_count = st.credential_submits.get(worst, 0)
+                refused_limit, refused_why = (
+                    (
+                        LOGIN_IDENTIFIER_SUBMIT_BUDGET,
+                        "send a code or slow lookups down each time a username is submitted",
+                    )
+                    if worst in identifiers
+                    else (
+                        CREDENTIAL_SUBMIT_BUDGET,
+                        "lock an account or decline a card after a few submissions it does not accept",
+                    )
+                )
                 LOG.info(
                     CREDENTIAL_RESUBMIT_REFUSED_EVENT,
                     tool=tool_name,
                     turn=st.turns,
                     charges_from_failed_calls=max(st.credential_failed_submits.get(t, 0) for t in spent_credentials),
+                    limit=refused_limit,
                 )
                 if activity is not None:
                     activity.action_attempts += 1
@@ -5749,12 +5815,12 @@ async def run_agent_tool_loop(
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
                         "content": (
-                            "refused: this secret value has already been entered and submitted in this task. The "
-                            "page asking for it again means it was not accepted, and every further attempt spends a "
-                            "real allowance on the account behind it — a sign-in lockout budget, a card's retry "
-                            "limit — so it will not be entered again: retyping it, rewording it or putting it in a "
-                            "different field will all be refused the same way. Finish with a status that reflects "
-                            "the rejected value, or continue with whatever does not need it"
+                            "refused: this secret value has been entered and then followed by a click, an Enter or "
+                            f"Space press, a drag or a code call {refused_count} times in this task, counting calls "
+                            f"that failed, and the limit is {refused_limit}. The limit exists because a site can "
+                            f"{refused_why}. The count does not check whether the site accepted these. Retyping it, "
+                            "rewording it or putting it in a different field is refused the same way. Continue with "
+                            "whatever does not need it, or finish"
                         ),
                     }
                 )
@@ -6969,12 +7035,16 @@ async def run_agent_tool_loop(
                     # A failed entry may still have written the field (a partial or other value); only the judge,
                     # which also skips after a typed secret, can say another round is safe.
                     st.block_action_committed = True
-                if poisoned:
+                # Read only after the accounting above, which treats this call as any other failed one.
+                effect_unknown = not poisoned and bool(result_data.get(EFFECT_UNKNOWN_DATA_KEY))
+                if poisoned or effect_unknown:
                     if tool_calls[idx + 1 :]:
                         if list_left_open:
                             skip_reason = "list_left_open"
                         elif call_moved_page:
                             skip_reason = "page_moved"
+                        elif effect_unknown:
+                            skip_reason = "effect_unknown"
                         elif probe_read:
                             skip_reason = "probe_changed"
                         else:
@@ -6992,6 +7062,8 @@ async def run_agent_tool_loop(
                         tool_calls[idx + 1 :],
                         result_data["stop_batch"]
                         if isinstance(result_data.get("stop_batch"), str)
+                        else result_data[EFFECT_UNKNOWN_DATA_KEY]
+                        if isinstance(result_data.get(EFFECT_UNKNOWN_DATA_KEY), str)
                         else "an earlier call in this batch left a list open and is waiting for a pick from it — make "
                         "that pick or close the list, then re-issue these"
                         if list_left_open

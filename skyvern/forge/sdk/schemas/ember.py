@@ -853,6 +853,9 @@ class EmberDemonstrationControlRequest(BaseModel):
     selector: str | None = Field(default=None, max_length=2000)
     credential_id: str | None = Field(default=None, max_length=128)
     field: Literal["password", "totp"] | None = None
+    # With fill_credential, when the browser lacks the login's fixed IP address: "ask" answers restart_browser_question,
+    # "yes" restarts the browser. Neither fills then. Without it the login is filled in the open browser.
+    restart_browser: Literal["ask", "yes"] | None = None
     # A stop the user did not ask for, e.g. a browser restart, so replay reports the recording as interrupted.
     stop_reason: Literal["browser_gone"] | None = None
     steps: list[EmberDemonstrationDesktopStep] | None = Field(default=None, max_length=100)
@@ -862,6 +865,9 @@ class EmberDemonstrationControlResult(BaseModel):
     seq: int
     action_count: int | None = None
     file_id: str | None = None
+    restart_browser_question: bool | None = None
+    # After a restart: the browser to resume the recording on.
+    browser_session_id: str | None = None
 
 
 class EmberDemonstrationRecordRequest(BaseModel):
@@ -1232,7 +1238,8 @@ class EmberToolResultUpdate(BaseModel):
     )
     debug_session_id: str | None = Field(
         None,
-        description="The debug session a start_fresh_browser result moved the Studio browser to; None otherwise.",
+        description="The debug session a start_fresh_browser or login tool result moved the Studio browser to; "
+        "None otherwise.",
     )
     running_browser: EmberRunningBrowserSelection | None = Field(
         None,

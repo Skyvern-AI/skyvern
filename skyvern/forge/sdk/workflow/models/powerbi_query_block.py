@@ -11,6 +11,7 @@ from pydantic import Field, field_validator
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import FailureCategory
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.services.powerbi_query_service import PowerBIQueryError
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block, get_all_blocks
@@ -77,7 +78,7 @@ class PowerBIQueryBlock(Block):
     block_type: Literal[BlockType.POWERBI_QUERY] = BlockType.POWERBI_QUERY  # type: ignore
 
     connection_id: str
-    credential_source: Literal["nango", "native"] = "nango"
+    credential_source: Literal["nango", "native"] = "native"
     dataset_id: str
     query: str
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)
@@ -173,18 +174,6 @@ class PowerBIQueryBlock(Block):
         except Exception:  # noqa: BLE001 - unverified run inputs must fail closed.
             return None
 
-    async def _powerbi_offered(self, organization_id: str) -> bool:
-        try:
-            return await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
-        except Exception:  # noqa: BLE001 - an unreadable gate keeps the generic unavailable message.
-            return False
-
-    async def _powerbi_plan_allows(self, organization_id: str) -> bool | None:
-        try:
-            return await app.AGENT_FUNCTION.powerbi_plan_allows(organization_id)
-        except Exception:  # noqa: BLE001 - an unknown plan keeps the existing message.
-            return None
-
     async def _failure(
         self,
         *,
@@ -268,6 +257,17 @@ class PowerBIQueryBlock(Block):
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         effective_org_id = organization_id or workflow_run_context.organization_id
 
+        if self.credential_source == "nango":
+            return await self._failure(
+                workflow_run_context=workflow_run_context,
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=effective_org_id,
+                error_code="account_disconnected",
+                failure_reason=CONNECT_ACCOUNT_DIRECTLY,
+                category=FailureCategory.CREDENTIAL_ERROR,
+            )
+
         if not self.has_valid_input_shape():
             return await self._failure(
                 workflow_run_context=workflow_run_context,
@@ -329,7 +329,6 @@ class PowerBIQueryBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 connection_id=self.connection_id,
                 hop_token=hop_token,
-                credential_source=self.credential_source,
                 dataset_id=self.dataset_id,
                 query=self.query,
                 max_rows=self.max_rows,

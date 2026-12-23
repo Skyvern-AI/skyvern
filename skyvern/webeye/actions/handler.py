@@ -105,6 +105,7 @@ from skyvern.exceptions import (
     ScreenshotTargetClosed,
     ScrollMadeNoProgress,
     SecretInputMismatch,
+    SecretReadbackResult,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
@@ -277,6 +278,7 @@ from skyvern.webeye.frame_documents import (
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
+from skyvern.webeye.native_downloads import suggested_download_name
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
     SelfGetNavigation,
@@ -287,7 +289,7 @@ from skyvern.webeye.navigation import (
     revalidate_redirect_chain,
 )
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
-from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -303,6 +305,7 @@ from skyvern.webeye.scraper.scraper import (
     structural_identity,
     trim_element_tree,
 )
+from skyvern.webeye.typed_logins import before_typing, record_typed_login
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.dom import (
     COMMON_INPUT_TAGS,
@@ -2639,8 +2642,12 @@ def _is_empty_duplicate_download_placeholder(file_path: str, non_empty_file_path
     Empty exports can be valid artifacts, so only remove a 0-byte file when a
     file carrying a browser duplicate suffix has the same extension and
     canonical stem as a non-empty local file, such as ``report_1.pdf`` next to
-    ``report.pdf``.
+    ``report.pdf``. A file that the download listener saved is a finished
+    download, so it stays.
     """
+    if suggested_download_name(file_path) is not None:
+        return False
+
     file_dir = os.path.dirname(file_path)
     file_stem, file_suffix = os.path.splitext(os.path.basename(file_path))
     if not _has_download_duplicate_suffix(file_stem):
@@ -2687,7 +2694,8 @@ def _deduplicate_new_downloaded_file_paths(
 
     seen_checksums: dict[str, str] = {}
     deduplicated_paths: list[str] = []
-    for fp in sorted(new_file_paths):
+    # A numbered copy has a longer name than its original, so the original of two equal files stays.
+    for fp in sorted(new_file_paths, key=lambda path: (len(path), path)):
         if not os.path.isfile(fp):
             deduplicated_paths.append(fp)
             continue
@@ -3821,6 +3829,29 @@ def _secret_readback_matches(expected: str, actual_value: str | None) -> bool:
     return bool(actual_value) and actual_value == expected
 
 
+def _secret_readback_result(actual_value: str | None) -> SecretReadbackResult:
+    if actual_value is None:
+        return "not_confirmed"
+    return "changed_value" if actual_value else "stayed_empty"
+
+
+def _register_displayed_secret_best_effort(displayed_value: str) -> None:
+    # Redaction matches a secret's exact text, and the scraper reads the punctuated form back from the page.
+    context = skyvern_context.current()
+    if context is None or not context.workflow_run_id:
+        return
+    try:
+        run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+        if displayed_value not in run_context.secrets.values():
+            run_context.register_secret_value(displayed_value)
+    except Exception as exc:
+        LOG.warning(
+            "Failed to register a displayed credential for redaction",
+            workflow_run_id=context.workflow_run_id,
+            error_type=type(exc).__name__,
+        )
+
+
 def _is_navigation_teardown_error(exc: BaseException, engine_selection: BrowserEngineSelection | None) -> bool:
     # A read-back that races a form auto-submit sees the execution context torn down by navigation; the value
     # was accepted and submitted, so the caller treats it as success rather than a mismatch. Only THIS run's
@@ -3912,6 +3943,7 @@ async def _fill_secret_with_readback(
     engine_selection: BrowserEngineSelection | None = None,
     sequential_first: bool = False,
     readback_ignores_grouping: bool = False,
+    retry_empty_text_with_keys: bool = True,
 ) -> ActionFailure | None:
     # A credential entered across the fill/type seam can race a hardened field's caret restore and rotate the
     # value, or be dropped by a controlled field and truncate it, submitting a wrong/empty credential with no
@@ -3944,7 +3976,7 @@ async def _fill_secret_with_readback(
                 "Credential field drew no frame after it was focused; nothing was entered",
                 element_id=skyvern_element.get_id(),
             )
-            return ActionFailure(SecretInputMismatch())
+            return ActionFailure(SecretInputMismatch("not_confirmed"))
     # Keep the original document's handle: a locator can resolve into a replacement, even at the same URL.
     written_element = (
         await skyvern_element.get_element_handler(timeout=FRAME_SETTLE_TIMEOUT_SECONDS * 1000)
@@ -4003,13 +4035,25 @@ async def _fill_secret_with_readback(
         # grouping separators are dropped, so a reordered, truncated or otherwise altered value still mismatches.
         return _SECRET_MASK_SEPARATORS.sub("", value) if readback_ignores_grouping and value is not None else value
 
+    def _holds_grouped_value(value: str | None) -> bool:
+        # A login field can add punctuation to a saved number ("11122233344" -> "111.222.333-44"). This is checked
+        # besides exact equality, not instead of it: a saved value can have separators of its own.
+        if value is None or is_password or date_recovered or deferred_editing:
+            return False
+        if not _secret_readback_matches(readback_expected, _SECRET_MASK_SEPARATORS.sub("", value)):
+            return False
+        _register_displayed_secret_best_effort(value)
+        return True
+
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info("Credential field navigated after fill; treating as submitted", element_id=skyvern_element.get_id())
         return None
     # Exact equality first: a value that round-trips exactly is confirmed, even one made only of mask-like
     # characters -- so an all-"*" secret is a match, never misclassified as an unreadable mask.
-    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)):
+    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)) or _holds_grouped_value(
+        actual_value
+    ):
         return None
 
     if _secret_readback_is_unreadable_mask(actual_value, is_password=is_password):
@@ -4027,12 +4071,23 @@ async def _fill_secret_with_readback(
     # instead re-fills the canonical ISO atomically: the per-character seam hard-throws on a structured date
     # input and the locale text is not what the field accepts.
     await skyvern_element.refresh_locator_if_stale()
-    await skyvern_element.input_clear()
-    if date_recovered:
-        await skyvern_element.input_fill(text=readback_expected)
-        await skyvern_element.commit_input_value()
+    if (
+        retry_empty_text_with_keys
+        and input_type == "text"
+        and not sequential_first
+        and not deferred_editing
+        and not date_recovered
+        and actual_value == ""
+        and len(text) > TEXT_PRESS_MAX_LENGTH
+    ):
+        await skyvern_element.input_sequentially(text=text, clear_for_key_retry=True)
     else:
-        await skyvern_element.input_sequentially(text=text)
+        await skyvern_element.input_clear()
+        if date_recovered:
+            await skyvern_element.input_fill(text=readback_expected)
+            await skyvern_element.commit_input_value()
+        else:
+            await skyvern_element.input_sequentially(text=text)
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info(
@@ -4040,15 +4095,18 @@ async def _fill_secret_with_readback(
             element_id=skyvern_element.get_id(),
         )
         return None
-    if _secret_readback_matches(readback_expected, _comparable(actual_value)):
+    if _secret_readback_matches(readback_expected, _comparable(actual_value)) or _holds_grouped_value(actual_value):
         return None
+
+    readback_result = _secret_readback_result(actual_value)
 
     LOG.warning(
         "Secret input read-back mismatch after retry",
         element_id=skyvern_element.get_id(),
+        readback_result=readback_result,
     )
     await _clear_unverified_secret(skyvern_element)
-    return ActionFailure(SecretInputMismatch())
+    return ActionFailure(SecretInputMismatch(readback_result))
 
 
 def _caret_readback_eligible(*, tag_name: str, input_type: str | None, text: str, maxlength: str | None = None) -> bool:
@@ -9415,6 +9473,7 @@ async def _fill_multi_field_totp_group(
 
         page_url_before_stream = _multi_field_totp_page_url(page)
         await elements[0].focus()
+        record_typed_login(elements[0].get_frame(), code)
         try:
             await asyncio.wait_for(page.keyboard.type(code), timeout=_MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS)
             stream_completed = True
@@ -10167,7 +10226,7 @@ async def _handle_input_text_action(
         if computer_surface is not None:
             await computer_surface.type_text(cua_text)
         else:
-            await cover_typed_redacted_values(page, None, cua_text)
+            await before_typing(page, None, cua_text)
             await EventStrategyFactory.type_text(page, None, cua_text)
         return [ActionSuccess()]
 
@@ -10955,6 +11014,7 @@ async def _handle_input_text_action(
                 maxlength=totp_maxlength,
                 engine_selection=engine_selection,
                 readback_ignores_grouping=True,
+                retry_empty_text_with_keys=False,
             )
             if totp_failure is not None:
                 return [totp_failure]
@@ -12780,7 +12840,7 @@ async def handle_paste_text_action(
         except Exception as e:
             LOG.info("paste_text: clipboard write unavailable on this page", exc_info=True)
             return [ActionFailure(e)]
-        await cover_typed_redacted_values(page, None, paste_text)
+        await before_typing(page, None, paste_text)
         try:
             await handler_utils.keypress(page, ["ControlOrMeta", "v"])
         finally:

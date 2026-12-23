@@ -29,7 +29,6 @@ from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import (
     google_gmail_service,
     google_oauth_service,
-    oauth_consent,
     oauth_redirect_uri,
     org_auth_service,
 )
@@ -236,6 +235,9 @@ async def google_oauth_callback(
             detail="Google OAuth client configuration changed since consent started; restart the connection",
         )
 
+    is_reconnect = context.state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}
+    # Resolve sharing before the exchange so a failed role lookup does not consume the one-time code.
+    share = not is_reconnect and await app.AGENT_FUNCTION.can_share_google_credentials(current_org.organization_id)
     try:
         token_data = await google_oauth_service.exchange_code_for_tokens(
             code=request.code,
@@ -277,7 +279,6 @@ async def google_oauth_callback(
     )
     requested_organize = google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE in context.scopes_requested
     requested_drive_file = google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE in context.scopes_requested
-    is_reconnect = context.state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}
     if requested_gmail_send or requested_organize or requested_drive_file or is_reconnect:
         try:
             identity = await google_oauth_service.verify_gmail_send_consent(
@@ -320,7 +321,6 @@ async def google_oauth_callback(
                 credential_id=context.credential_id,
             )
 
-    prior_state = context.state
     try:
         credential = await google_oauth_service.promote_pending_credential(
             organization_id=current_org.organization_id,
@@ -332,13 +332,17 @@ async def google_oauth_callback(
             credential_id=context.credential_id,
             is_claim=context.is_claim,
             consent_client_id=context.client_id,
+            share=share,
+            default_name=google_oauth_service.account_name_from_address(identity.email)
+            if identity and not is_reconnect
+            else None,
         )
     except google_oauth_service.InvalidConsentNonceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except google_oauth_service.EncryptionNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    if prior_state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}:
+    if is_reconnect:
         await record_request_audit_event(
             current_org.organization_id,
             "google_oauth.update",
@@ -351,31 +355,8 @@ async def google_oauth_callback(
             "google_oauth.create",
             "google_oauth_credential",
             credential.id,
+            metadata={"sharing": "shared"} if credential.is_shared else None,
         )
-
-    if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
-        try:
-            reconnect_result = await app.AGENT_FUNCTION.finish_identity_reconnect(
-                organization_id=current_org.organization_id,
-                owner_user_id=current_user_id,
-                credential_id=credential.id,
-                credential_version=credential.modified_at,
-                state=request.state,
-                provider="google",
-                access_token=token_data.get("access_token")
-                if isinstance(token_data.get("access_token"), str)
-                else None,
-                id_token=token_data.get("id_token") if isinstance(token_data.get("id_token"), str) else None,
-            )
-        except Exception as exc:  # noqa: BLE001 - callback failures may contain provider tokens.
-            LOG.warning("Google account reconnect could not be completed", error_type=type(exc).__name__)
-            raise HTTPException(
-                status_code=503, detail="Account connected, but reconnect could not be completed."
-            ) from None
-        if reconnect_result is not True:
-            raise HTTPException(
-                status_code=409, detail="Account connected, but the saved account could not be reconnected."
-            )
 
     try:
         await app.AGENT_FUNCTION.on_integration_connected(

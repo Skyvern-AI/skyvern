@@ -20,6 +20,7 @@ from skyvern.assist.agent import (
     pick_provider,
 )
 from skyvern.assist.helper import helper_command
+from skyvern.assist.providers import PROVIDER_NAMES
 from skyvern.assist.replay import replay_client
 from skyvern.assist.serve import serve
 
@@ -45,8 +46,9 @@ def assist_command(
         None,
         "--provider",
         envvar="SKYVERN_ASSIST_PROVIDER",
-        help="skyvern (SKYVERN_API_KEY, Skyvern's hosted model), anthropic (ANTHROPIC_API_KEY) or openrouter "
-        "(OPENROUTER_API_KEY). Default: anthropic or openrouter if its key is set, else skyvern.",
+        help=f"One of {', '.join(PROVIDER_NAMES)}. Each reads its own key, such as OPENAI_API_KEY. azure and "
+        "openai_compatible also need SKYVERN_ASSIST_BASE_URL. Default: anthropic or openrouter if its key is set, "
+        "else skyvern.",
     ),
     model: str | None = typer.Option(
         None,

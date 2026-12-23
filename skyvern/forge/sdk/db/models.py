@@ -886,6 +886,7 @@ class WorkflowScheduleModel(Base):
     created_by = Column(String, nullable=True)
     requested_by = Column(String, nullable=True)
     desktop_machine_id = Column(String, nullable=True)
+    pause_on_credits_exhausted = Column(Boolean, nullable=False, default=False, server_default=sqlalchemy.false())
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(

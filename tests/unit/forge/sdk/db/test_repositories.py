@@ -225,6 +225,19 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
     legacy_ciphertext = "Y2DD0pw4mlwHHSyFjNP6GA=="
     async with session_factory() as session:
         session.add(OrganizationModel(organization_id="o_keys", organization_name="Keys Org"))
+        session.add(
+            OrganizationAuthTokenModel(
+                organization_id="o_keys",
+                token_type=OrganizationAuthTokenType.api,
+                token="revoked-plaintext-key",
+                encrypted_token="",
+                encrypted_method="",
+            )
+        )
+        await session.commit()
+    repo = OrganizationsRepository(session_factory=session_factory, debug_enabled=False)
+    assert await repo.invalidate_org_auth_tokens("o_keys", OrganizationAuthTokenType.api) == 1
+    async with session_factory() as session:
         legacy_key = OrganizationAuthTokenModel(
             organization_id="o_keys",
             token_type=OrganizationAuthTokenType.api,
@@ -233,18 +246,7 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
             encrypted_method=EncryptMethod.AES.value,
         )
         session.add(legacy_key)
-        session.add(
-            OrganizationAuthTokenModel(
-                organization_id="o_keys",
-                token_type=OrganizationAuthTokenType.api,
-                token="revoked-plaintext-key",
-                encrypted_token="",
-                encrypted_method="",
-                valid=False,
-            )
-        )
         await session.commit()
-    repo = OrganizationsRepository(session_factory=session_factory, debug_enabled=False)
     gcm_key = await repo.create_org_auth_token(
         "o_keys", OrganizationAuthTokenType.api, "key-on-gcm", encrypted_method=EncryptMethod.AES_GCM
     )

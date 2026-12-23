@@ -117,7 +117,9 @@ describe("GoogleOAuthCallback", () => {
       </QueryClientProvider>,
     );
     await waitFor(() =>
-      expect(results).toEqual([{ state: "state_1", credentialId: "goac_1" }]),
+      expect(results).toEqual([
+        { state: "state_1", credentialId: "goac_1", shared: false },
+      ]),
     );
   });
 
@@ -177,7 +179,9 @@ describe("GoogleOAuthCallback", () => {
       </QueryClientProvider>,
     );
     await waitFor(() =>
-      expect(results).toEqual([{ state: "forged", credentialId: "goac_1" }]),
+      expect(results).toEqual([
+        { state: "forged", credentialId: "goac_1", shared: false },
+      ]),
     );
     await act(async () => {
       await Promise.resolve();
@@ -217,7 +221,9 @@ describe("GoogleOAuthCallback", () => {
       state: "state_1",
     });
     expect(queryByText("Integrations")).toBeNull();
-    expect(results).toEqual([{ state: "state_1", credentialId: "goac_1" }]);
+    expect(results).toEqual([
+      { state: "state_1", credentialId: "goac_1", shared: false },
+    ]);
   });
 
   it.each([

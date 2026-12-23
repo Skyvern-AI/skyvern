@@ -1,19 +1,14 @@
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectTrigger,
-  SelectContent,
-  SelectValue,
-  SelectItem,
-} from "@/components/ui/select";
+import { ModelCombobox } from "@/components/ModelCombobox";
+import type { ModelOption } from "@/components/modelOptions";
 import { getClient } from "@/api/AxiosClient";
 import { useQuery } from "@tanstack/react-query";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { ModelsResponse } from "@/api/types";
 import { WorkflowModel } from "@/routes/workflows/types/workflowTypes";
+import { cn } from "@/util/utils";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
-import { BadgeLabel } from "@/components/BadgeLabel";
 import {
   deprecatedModelNames,
   SKYVERN_OPTIMIZED_LABEL,
@@ -54,7 +49,7 @@ function ModelSelector({
   const credentialGetter = useCredentialGetter();
   const scopeReadOnly = useWorkflowScopeReadOnly();
 
-  const { data: availableModels } = useQuery<ModelsResponse>({
+  const { data: availableModels, isLoading } = useQuery<ModelsResponse>({
     queryKey: ["models"],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
@@ -76,19 +71,27 @@ function ModelSelector({
       !deprecatedModelNames.has(modelName) || value?.model_name === modelName,
   );
 
-  const reverseMap = visibleEntries.reduce(
-    (acc, [modelName, label]) => {
-      acc[label] = modelName;
-      return acc;
+  // Two ids can share a label; the later one is offered, unless the block already uses the earlier one.
+  const byLabel = new Map<string, ModelOption>();
+  for (const [modelName, label] of visibleEntries) {
+    if (byLabel.get(label)?.value === value?.model_name && value) continue;
+    byLabel.set(label, {
+      value: modelName,
+      label,
+      badge: enterpriseModelNames.has(modelName) ? "Enterprise" : undefined,
+    });
+  }
+  const options: Array<ModelOption> = [
+    {
+      value: constants.SkyvernOptimized,
+      label: `${constants.SkyvernOptimized} ✨`,
     },
-    {} as Record<string, string>,
-  );
-  const labels = Object.keys(reverseMap);
-
-  const chosen = value
-    ? (models[value.model_name] ?? constants.SkyvernOptimized)
-    : constants.SkyvernOptimized;
-  const choices = [constants.SkyvernOptimized, ...labels];
+    ...byLabel.values(),
+  ];
+  const chosen =
+    value && value.model_name in models
+      ? value.model_name
+      : constants.SkyvernOptimized;
 
   // Read-only diff shows the stored model verbatim, not remapped through the gated-off /models list.
   if (scopeReadOnly) {
@@ -122,43 +125,17 @@ function ModelSelector({
         </div>
       )}
       <div className="relative flex items-center">
-        <Select
+        <ModelCombobox
           value={chosen}
-          onValueChange={(v) => {
-            const newValue = v === constants.SkyvernOptimized ? null : v;
-            const modelName = newValue ? reverseMap[newValue] : null;
-            const value = modelName ? { model_name: modelName } : null;
-            onChange(value);
-          }}
-        >
-          <SelectTrigger
-            className={(className || "") + (value && clearable ? " pr-10" : "")}
-          >
-            <SelectValue placeholder={constants.SkyvernOptimized} />
-          </SelectTrigger>
-          <SelectContent>
-            {choices.map((m) => {
-              const modelName = reverseMap[m];
-              return (
-                <SelectItem key={m} value={m}>
-                  {m === constants.SkyvernOptimized ? (
-                    <span>Skyvern Optimized ✨</span>
-                  ) : (
-                    <BadgeLabel
-                      label={m}
-                      badge={
-                        modelName && enterpriseModelNames.has(modelName)
-                          ? "Enterprise"
-                          : undefined
-                      }
-                      badgeVariant="warning"
-                    />
-                  )}
-                </SelectItem>
-              );
-            })}
-          </SelectContent>
-        </Select>
+          options={options}
+          loading={isLoading}
+          onChange={(next) =>
+            onChange(
+              next === constants.SkyvernOptimized ? null : { model_name: next },
+            )
+          }
+          className={cn(className, value && clearable && "pr-10")}
+        />
         {value && clearable && (
           <>
             <div

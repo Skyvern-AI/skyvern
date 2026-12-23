@@ -44,6 +44,9 @@ class DefaultCursorStrategy(CursorEventStrategy):
 class DefaultInputStrategy(InputEventStrategy):
     """Input strategy that uses plain Playwright typing."""
 
+    def supports_full_secret_retry(self) -> bool:
+        return type(self) is DefaultInputStrategy
+
     async def type_text(
         self,
         page: Page,

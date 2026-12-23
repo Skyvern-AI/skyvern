@@ -35,11 +35,7 @@ import {
   normalizeMicrosoftScopeSegment,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
-import {
-  type ConnectedGmailFlow,
-  useHasCapability,
-  usePageSlots,
-} from "@/store/PageSlots";
+import { useHasCapability } from "@/store/PageSlots";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
@@ -59,7 +55,6 @@ import { stripBidiIsolates } from "@/util/bidiText";
 import { ExclamationTriangleIcon } from "@radix-ui/react-icons";
 import { useEffect, useRef, useState } from "react";
 import { useRequiredFieldAria } from "../RequiredField";
-import { rememberAccounts } from "./knownAccounts";
 import {
   type AccountFit,
   type IntegrationCatalogEntryWithActions,
@@ -260,19 +255,8 @@ function OAuthAccountPicker({
   value,
   onChange,
   disabled,
-  additionalAccounts = [],
-  additionalLoading = false,
-  additionalError = false,
-  brokerAccountIds = [],
-  missingSavedHint,
   triggerForm = false,
 }: Props & {
-  additionalAccounts?: PickerAccount[];
-  additionalLoading?: boolean;
-  additionalError?: boolean;
-  // Every loaded broker account, including ones this action cannot use and so does not list.
-  brokerAccountIds?: readonly string[];
-  missingSavedHint?: string;
   triggerForm?: boolean;
 }) {
   const requiredAria = useRequiredFieldAria();
@@ -357,34 +341,21 @@ function OAuthAccountPicker({
     updatesEnabled,
     triggerForm,
   );
-  const accounts = [...oauth.accounts, ...additionalAccounts];
+  const { accounts } = oauth;
   const firstUsableId = accounts.find(
     (account) => account.active && account.fit !== "no",
   )?.id;
-  useEffect(() => {
-    rememberAccounts(
-      oauth.accounts.map((account) => account.id),
-      "native",
-    );
-    rememberAccounts(brokerAccountIds, "nango");
-  });
   useOAuthCredentialAutoFill({
     nodeId,
     field: "credentialId:google",
     value,
     firstValidId: firstUsableId,
-    needsAutoFill:
-      triggerForm &&
-      updatesEnabled &&
-      !disabled &&
-      !oauth.isError &&
-      !additionalError,
-    isLoading: oauth.isLoading || additionalLoading,
-    isFetching: oauth.isFetching || additionalLoading,
+    needsAutoFill: triggerForm && updatesEnabled && !disabled && !oauth.isError,
+    isLoading: oauth.isLoading,
+    isFetching: oauth.isFetching,
     onChange,
   });
-  if (oauth.isLoading || (!updatesEnabled && additionalLoading))
-    return <Skeleton className="h-9 w-full" />;
+  if (oauth.isLoading) return <Skeleton className="h-9 w-full" />;
   const saved = accounts.find((account) => account.id === value);
   const savedHint = saved ? accountHint(saved, actionKey) : null;
   const actionName = entry.actions
@@ -455,16 +426,13 @@ function OAuthAccountPicker({
   };
   return (
     <div className="ph-no-capture space-y-2" data-private>
-      {oauth.isError || additionalError ? (
+      {oauth.isError ? (
         <p className="text-xs text-amber-600 dark:text-amber-300">
           Could not load {entry.name} accounts.
         </p>
-      ) : value &&
-        !saved &&
-        !(updatesEnabled && (oauth.isFetching || additionalLoading)) ? (
+      ) : value && !saved && !(updatesEnabled && oauth.isFetching) ? (
         <p className="text-xs text-amber-600 dark:text-amber-300">
-          {missingSavedHint ??
-            "Saved account is no longer connected. Pick another below."}
+          Saved account is no longer connected. Pick another below.
         </p>
       ) : savedHint && !updatesEnabled ? (
         <p className="text-xs text-amber-600 dark:text-amber-300">
@@ -496,20 +464,14 @@ function OAuthAccountPicker({
             updatesEnabled &&
               !value &&
               !accounts.length &&
-              !additionalLoading &&
               !oauth.isError &&
-              !additionalError &&
               "border-destructive",
           )}
-          aria-label={`${entry.name} account${updatesEnabled && currentProblem ? `: ${currentProblem}` : updatesEnabled && !value && !accounts.length && !additionalLoading && !oauth.isError && !additionalError ? `: No ${entry.name} account connected` : ""}`}
+          aria-label={`${entry.name} account${updatesEnabled && currentProblem ? `: ${currentProblem}` : updatesEnabled && !value && !accounts.length && !oauth.isError ? `: No ${entry.name} account connected` : ""}`}
         >
           <SelectValue
             placeholder={
-              updatesEnabled &&
-              !accounts.length &&
-              !additionalLoading &&
-              !oauth.isError &&
-              !additionalError ? (
+              updatesEnabled && !accounts.length && !oauth.isError ? (
                 <span className="flex items-center gap-1.5">
                   <ExclamationTriangleIcon className="size-3.5 text-destructive" />
                   No {entry.name} account connected
@@ -542,11 +504,7 @@ function OAuthAccountPicker({
             const detail = updatesEnabled
               ? (accountProblem ?? hint ?? account.providerHint)
               : (hint ?? account.providerHint);
-            if (
-              updatesEnabled &&
-              accountProblem &&
-              !brokerAccountIds.includes(account.id)
-            ) {
+            if (updatesEnabled && accountProblem) {
               return (
                 <CustomSelectItem
                   key={account.id}
@@ -638,67 +596,8 @@ function OAuthAccountPicker({
   );
 }
 
-function connectedDriveAction(
-  entry: IntegrationCatalogEntryWithActions,
-  actionKey: string,
-) {
-  if (entry.id !== "google_drive") return;
-  const prefix = `${entry.id}.`;
-  if (!actionKey.startsWith(prefix)) return;
-  return entry.actions?.find(
-    (item) => item.id === actionKey.slice(prefix.length),
-  );
-}
-
-function connectedDriveAccounts(flow: ConnectedGmailFlow): PickerAccount[] {
-  return flow.connections.map((connection) => ({
-    id: connection.connection_id,
-    label: connection.email_address
-      ? `${connection.name} (${connection.email_address})`
-      : connection.name,
-    active: true,
-    fit: "unknown",
-    providerHint: "Connected account",
-  }));
-}
-
 function IntegrationAccountPicker(props: Props) {
-  const { connectedGoogleDriveFlow: ConnectedDriveFlow } = usePageSlots();
-  if (props.entry.oauthProvider) {
-    const driveAction = connectedDriveAction(props.entry, props.actionKey);
-    if (ConnectedDriveFlow && driveAction) {
-      return (
-        <ConnectedDriveFlow>
-          {(flow) => {
-            const supportsConnected =
-              driveAction.credentialBackends?.includes("nango") === true;
-            const brokerAccountIds = flow.connections.map(
-              (connection) => connection.connection_id,
-            );
-            return (
-              <OAuthAccountPicker
-                {...props}
-                additionalAccounts={
-                  supportsConnected ? connectedDriveAccounts(flow) : []
-                }
-                additionalLoading={
-                  supportsConnected && flow.status === "loading"
-                }
-                additionalError={supportsConnected && Boolean(flow.failure)}
-                brokerAccountIds={brokerAccountIds}
-                missingSavedHint={
-                  !supportsConnected && brokerAccountIds.includes(props.value)
-                    ? `Connected Drive accounts do not support ${driveAction.name}. Pick a native account below.`
-                    : undefined
-                }
-              />
-            );
-          }}
-        </ConnectedDriveFlow>
-      );
-    }
-    return <OAuthAccountPicker {...props} />;
-  }
+  if (props.entry.oauthProvider) return <OAuthAccountPicker {...props} />;
   return <ConnectionIdField {...props} />;
 }
 

@@ -36,7 +36,13 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services.credentials import wait_for_fresh_totp_window
-from skyvern.forge.taskv3.loop import CONVERSION_VERIFICATION_STATUS, ToolRefusal, ToolResult, ToolSpec
+from skyvern.forge.taskv3.loop import (
+    CONVERSION_VERIFICATION_STATUS,
+    REQUEST_RECORD_PAGE_TEXT_HEADER,
+    ToolRefusal,
+    ToolResult,
+    ToolSpec,
+)
 from skyvern.forge.taskv3.opaque_refs import _MIN_REDACTED_QUERY_VALUE_CHARS, _OPAQUE_QUERY_VALUE_RE
 from skyvern.forge.taskv3.tools import (
     NO_ONE_TIME_CODE_SOURCE,
@@ -134,6 +140,8 @@ _LINK_OPENED = (
     "may still ask for a verification code (then call get_verification_code), or it may have rejected "
     "the link."
 )
+
+_MOVED_BACK_QUOTE_CHARS = 300
 
 _LINK_REFUSED = (
     "the sign-in link was refused (its destination is not allowed); finish the task as failed and say "
@@ -239,6 +247,22 @@ def _register_link_for_redaction(url: str) -> None:
     # SPA sign-in links carry the token in the fragment (#access_token=...), not the query.
     for part in (split.query, split.fragment):
         _register_opaque_values(context, part)
+
+
+def _moved_back_text(status: int, visible_text: str, signal: str) -> str:
+    context = skyvern_context.current()
+    # Masked as the page holds it and again once whitespace is collapsed, which can join one; both before the window,
+    # which could cut a hidden value into a piece the loop's whole-value mask no longer matches.
+    mask = context.hide_from_model if context is not None else str
+    collapsed = mask(" ".join(mask(visible_text).split()))
+    at = collapsed.lower().find(signal)
+    start = max(0, min(at - _MOVED_BACK_QUOTE_CHARS // 2, len(collapsed) - _MOVED_BACK_QUOTE_CHARS))
+    window = collapsed[start : start + _MOVED_BACK_QUOTE_CHARS]
+    return (
+        f"opened the sign-in link in this tab. Its page answered HTTP {status}; part of its text is quoted "
+        f'below. That text has the phrase "{signal}", so this tool then loaded the address the tab was at before the '
+        f'link.{REQUEST_RECORD_PAGE_TEXT_HEADER} "{window}"'
+    )
 
 
 async def _navigate_back(page: Any, url: str, task_id: str) -> bool:
@@ -1042,6 +1066,7 @@ def build_auth_tools(
         status = response.status if response is not None else None
         rejected = status is not None and status >= 400
         returned_to_origin = False
+        content = _LINK_OPENED
         if not rejected:
             visible_text = ""
             try:
@@ -1049,8 +1074,13 @@ def build_auth_tools(
             except Exception:
                 visible_text = ""
             lowered = (visible_text or "").lower()
-            if any(signal in lowered for signal in app.AGENT_FUNCTION.MAGIC_LINK_CLOSE_SIGNALS):
+            signal = next((phrase for phrase in app.AGENT_FUNCTION.MAGIC_LINK_CLOSE_SIGNALS if phrase in lowered), None)
+            if signal is not None:
+                # _navigate_back reports True without loading when the tab is already there.
+                moved = page.url != pre_url
                 returned_to_origin = await _navigate_back(page, pre_url, task.task_id)
+                if moved and returned_to_origin and status is not None:
+                    content = _moved_back_text(status, visible_text, signal)
         LOG.info(
             "task_v3 open_verification_link opened",
             task_id=task.task_id,
@@ -1068,7 +1098,7 @@ def build_auth_tools(
                 data={"page_state_changed": True},
             )
         state.record_delivery("open_verification_link")
-        return ToolResult.ok(_LINK_OPENED, data={"page_state_changed": True})
+        return ToolResult.ok(content, data={"page_state_changed": True})
 
     tools: list[ToolSpec] = [
         ToolSpec(

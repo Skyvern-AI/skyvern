@@ -10,6 +10,7 @@ import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useToast } from "@/components/ui/use-toast";
 import { buildOAuthRedirectUri } from "@/routes/integrations/googleOAuth";
 import { googleOAuthPopupAuthorizeUrl } from "@/routes/integrations/googleOAuthPopup";
+import { useConnectOnWebsite } from "./useConnectOnWebsite";
 import { useCredentialGetter } from "./useCredentialGetter";
 import {
   hasMicrosoftOAuthCredentialScopes,
@@ -73,6 +74,7 @@ export function useMicrosoftConnectInPlace(
   const queryClient = useQueryClient();
   const credentialGetter = useCredentialGetter();
   const { toast } = useToast();
+  const connectOnWebsite = useConnectOnWebsite();
   const pending = useRef<{
     state: string;
     credentialId?: string;
@@ -190,6 +192,7 @@ export function useMicrosoftConnectInPlace(
     credentialId?: string,
     scopeProfile: MicrosoftOAuthScopeProfile = "outlook_mail",
   ) => {
+    if (connectOnWebsite("Microsoft")) return;
     if (!channelReady.current) {
       toast({
         title: "Microsoft sign-in is unavailable in this browser",

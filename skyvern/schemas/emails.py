@@ -1,30 +1,13 @@
-import base64
-import binascii
-import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field
 
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
 GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "gmail_trigger_email_unavailable"
-
-
-def is_custody_gmail_organize_capability(token: str | None) -> bool:
-    if not isinstance(token, str) or not token or len(token) > 4096:
-        return False
-    payload, separator, signature = token.partition(".")
-    if not separator or not signature or "." in signature:
-        return False
-    try:
-        decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
-        claims = json.loads(decoded)
-    except (ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
-        return False
-    # This is only a routing hint; the destination verifies the signed capability.
-    return isinstance(claims, dict) and claims.get("purpose") == "gmail_custody_organize"
 
 
 class EmailBodyFormat(StrEnum):
@@ -41,7 +24,6 @@ class EmailTransport(StrEnum):
 class GmailHopRefusal(StrEnum):
     """Why a run got no capability for a connected Gmail account, recorded per block when the run is prepared."""
 
-    reconnect = "reconnect"
     run_not_supported = "run_not_supported"
     account_unavailable = "account_unavailable"
     resave_required = "resave_required"
@@ -52,7 +34,6 @@ class GmailHopRefusal(StrEnum):
     trigger_email_unavailable = "trigger_email_unavailable"
 
 
-# Shared by the inbox and send blocks, which word the rest of their refusal differently.
 CONNECTED_ACCOUNT_RESAVE_REASON = (
     "This Gmail account can be used only by whoever last saved this workflow and every workflow that triggered it. "
     "Have the person this run belongs to open and save each of them — for a schedule, whoever last created or changed "
@@ -64,20 +45,8 @@ CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON = (
     "this workflow only its own inputs. If both hold, run it again."
 )
 
-# ponytail: the prefix only words the failure; authority still comes from the account lookup (ADR 0033).
-_CONNECTED_GMAIL_ID_PREFIX = "ngc_"
-CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON = (
-    "This block's credential_id holds a Connected Gmail account. Set credential_source to nango and put the "
-    "account in connection_id."
-)
-
-
-def is_connected_gmail_id(value: str | None) -> bool:
-    return bool(value) and str(value).startswith(_CONNECTED_GMAIL_ID_PREFIX)
-
-
 CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON = (
-    "Ember test runs can't use a Connected Gmail account, including runs started with Test end-to-end; save the"
+    "Ember test runs can't use this Gmail account, including runs started with Test end-to-end; save the"
     " workflow and run it to use this account."
 )
 
@@ -117,10 +86,6 @@ ORGANIZE_MESSAGE_ID_REASON = (
 )
 TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a Gmail account connected through Skyvern's own Google sign-in"
 INBOX_FILTER_FIELDS = ("unread_only", "skip_label", "received_since_run_start", "received_after", "max_wait_seconds")
-INBOX_FILTERS_NEED_NATIVE_REASON = (
-    "Unread only, skip label, received after and wait need an account connected on the Integrations page. Pick the "
-    "account again in this step."
-)
 INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
     "Unread only, skip label, received after and wait search the inbox, so they do not apply to one email: remove the "
     "message ID, or turn off Use the email that started this agent."
@@ -164,12 +129,6 @@ def parse_received_after(value: str) -> datetime | None:
         return None
 
 
-ORGANIZE_NEEDS_CONNECTED_GMAIL_REASON = (
-    "Labeling, archiving, moving or marking email read needs a Connected Gmail account. The Google account selected "
-    "in this block can only read and send email. Select a Connected Gmail account in this block. Nothing was changed."
-)
-
-
 class GmailSendOutcome(StrEnum):
     ACCEPTED = "accepted"
     FAILED = "failed"
@@ -192,8 +151,16 @@ class GmailSendErrorCode(StrEnum):
     INTERNAL_ERROR = "internal_error"
 
 
+def _replace_unpaired_surrogates(text: str) -> str:
+    # Provider JSON can carry lone surrogates, which Postgres JSONB output rejects.
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+ProviderText = Annotated[str, AfterValidator(_replace_unpaired_surrogates)]
+
+
 class EmailAttachment(BaseModel):
-    name: str
+    name: ProviderText
     mime_type: str | None = None
     size: int | None = None
     attachment_id: str | None = None
@@ -203,28 +170,22 @@ class EmailAttachment(BaseModel):
     # Opaque proof, issued with the listing, that a connected-account download targets a listed attachment.
     download_grant: str | None = Field(default=None, exclude=True, repr=False)
 
-    @field_validator("name")
-    @classmethod
-    def _replace_unpaired_surrogates(cls, name: str) -> str:
-        # Provider JSON can carry lone surrogates, which Postgres JSONB output rejects.
-        return name.encode("utf-8", "replace").decode("utf-8")
-
 
 class EmailMessage(BaseModel):
     id: str
     thread_id: str | None = None
-    subject: str = ""
-    from_email: str = ""
+    subject: ProviderText = ""
+    from_email: ProviderText = ""
     # A Google Group can put its own address in From; this is who sent the email to the group.
     group_sender_email: str | None = Field(default=None, exclude=True)
     is_from_colleague: bool = Field(default=False, exclude=True)
-    from_name: str | None = None
-    to: list[str] = Field(default_factory=list)
-    cc: list[str] = Field(default_factory=list)
+    from_name: ProviderText | None = None
+    to: list[ProviderText] = Field(default_factory=list)
+    cc: list[ProviderText] = Field(default_factory=list)
     date: str | None = None
-    snippet: str = ""
-    body_text: str = ""
-    body_html: str | None = None
+    snippet: ProviderText = ""
+    body_text: ProviderText = ""
+    body_html: ProviderText | None = None
     has_attachments: bool | None = None
     attachments: list[EmailAttachment] = Field(default_factory=list)
     # Provider error code when attachments were requested but could not all be listed.

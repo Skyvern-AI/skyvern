@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Collection, Mapping, Seque
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Protocol, TypedDict, TypeVar
 from uuid import uuid4
 
@@ -68,11 +69,6 @@ from skyvern.forge.sdk.ember.config import (
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.experimentation.billing_tier import BillingTier
 from skyvern.forge.sdk.integrations.catalog import integration_is_live
-from skyvern.forge.sdk.integrations.credential_resolution import (
-    CredentialResolutionDenial,
-    LegacyCredentialProvider,
-    ResolvedCredential,
-)
 from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.credentials import (
@@ -119,11 +115,10 @@ from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
 from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
-from skyvern.schemas.emails import EmailOrganizeAction, GmailSendErrorCode, GmailSendOutcome
+from skyvern.schemas.emails import EmailOrganizeAction
 from skyvern.schemas.run_enums import RunEngine, RunType
 from skyvern.schemas.workflow_run_groups import DEFAULT_RUN_GROUP_LIMITS, RunGroupLimits
 from skyvern.schemas.workflows import BlockResult, CodeBlockFailureKind, FileStorageType, FileUploadDestination
-from skyvern.services.email.gmail import GmailSendResult
 from skyvern.services.email.gmail_client import GmailAPIError
 from skyvern.services.otp_email import (
     EmailOTPSearchError,
@@ -163,7 +158,6 @@ if TYPE_CHECKING:
         IntegrationTrigger,
         IntegrationUnavailableReason,
     )
-    from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection
     from skyvern.forge.sdk.schemas.ember import EmberTurnControl
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
@@ -178,6 +172,7 @@ if TYPE_CHECKING:
         DocumentFailureReceipt,
         NavigationObservation,
         RecordingPage,
+        VisibilityWaitObservation,
     )
     from skyvern.forge.sdk.workflow.models.tags import CallerType
     from skyvern.forge.sdk.workflow.models.workflow import (
@@ -495,6 +490,8 @@ class CodeBlockEngineFailure:
     # Unredacted; associated_navigation_output masks it where it is persisted.
     document_failure: DocumentFailureReceipt | None = None
     navigation_observation: NavigationObservation | None = None
+    # Read by the worker, for the block row only.
+    visibility_wait_observation: VisibilityWaitObservation | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None
@@ -1231,101 +1228,8 @@ class AgentFunction:
     ) -> str | None:
         return None
 
-    async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
-        return False
-
-    async def nango_unmoved_catalog_available(self, organization_id: str, provider: LegacyCredentialProvider) -> bool:
-        return False
-
     async def get_run_browser_records(self, organization_id: str, run_ids: list[str]) -> dict[str, RunBrowserRecord]:
         return {}
-
-    async def nango_google_drive_catalog_available(self, organization_id: str) -> bool:
-        return False
-
-    async def prepare_google_drive_hop_tokens(self, *, workflow_run: WorkflowRun, workflow: Workflow) -> None:
-        return None
-
-    async def list_nango_google_drive_files(
-        self,
-        *,
-        principal: RequestPrincipal,
-        connection_id: str,
-        folders: bool,
-        query: str | None,
-        page_token: str | None,
-        page_size: int,
-        search_all_drives: bool,
-        downloadable_only: bool,
-    ) -> google_drive_service.DriveFilesPage:
-        raise google_drive_service.GoogleDriveAPIError(
-            status=404, code="integration_unavailable", message="Google Drive integration unavailable"
-        )
-
-    async def get_nango_google_drive_item(
-        self, *, principal: RequestPrincipal, connection_id: str, item: str, resource_key: str | None = None
-    ) -> dict[str, Any]:
-        raise google_drive_service.GoogleDriveAPIError(
-            status=404, code="integration_unavailable", message="Google Drive integration unavailable"
-        )
-
-    async def get_google_drive_item_for_run(
-        self,
-        *,
-        organization_id: str,
-        workflow_run_id: str,
-        workflow_run_block_id: str,
-        connection_id: str,
-        hop_token: str | None,
-        item: str,
-        selection_grant: str | None = None,
-    ) -> dict[str, Any]:
-        raise google_drive_service.GoogleDriveAPIError(
-            status=404, code="integration_unavailable", message="Google Drive integration unavailable"
-        )
-
-    async def list_google_drive_folder_for_run(
-        self,
-        *,
-        organization_id: str,
-        workflow_run_id: str,
-        workflow_run_block_id: str,
-        connection_id: str,
-        hop_token: str | None,
-        folder: str,
-        max_results: int,
-        page_token: str | None = None,
-        include_page_token: bool = False,
-        selection_grant: str | None = None,
-        resource_key: str | None = None,
-    ) -> dict[str, Any]:
-        raise google_drive_service.GoogleDriveAPIError(
-            status=404, code="integration_unavailable", message="Google Drive integration unavailable"
-        )
-
-    async def download_google_drive_file_for_run(
-        self,
-        *,
-        organization_id: str,
-        workflow_run_id: str,
-        workflow_run_block_id: str,
-        connection_id: str,
-        hop_token: str | None,
-        file_id: str,
-        resource_key: str | None,
-        output_dir: str,
-        max_bytes: int,
-        selection_grant: str | None = None,
-    ) -> str:
-        raise google_drive_service.GoogleDriveAPIError(
-            status=404, code="integration_unavailable", message="Google Drive integration unavailable"
-        )
-
-    async def own_connected_gmail_connections(self, organization_id: str, user_id: str) -> list[OrgConnection]:
-        return []
-
-    async def own_connected_google_drive_connections(self, organization_id: str, user_id: str) -> list[OrgConnection]:
-        return []
 
     async def prepare_gmail_hop_tokens(self, *, workflow_run: WorkflowRun, workflow: Workflow) -> None:
         return None
@@ -1357,8 +1261,6 @@ class AgentFunction:
         has_skip_senders: bool = False,
         checked_label: str | None = None,
         exclude_message_ids: list[str] | None = None,
-        native_organize: bool = False,
-        custody_organize: bool = False,
     ) -> list[dict[str, object]]:
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
@@ -1375,8 +1277,6 @@ class AgentFunction:
         download_grant: str,
         max_bytes: int,
         destination: BinaryIO,
-        native_organize: bool = False,
-        custody_organize: bool = False,
     ) -> int:
         """Stream one attachment of a connected account into destination and return the bytes written."""
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
@@ -1394,8 +1294,6 @@ class AgentFunction:
         folder: str,
         message_ids: list[str],
         grants: list[str],
-        native_organize: bool = False,
-        custody_organize: bool = False,
         checked_only: bool = False,
     ) -> None:
         """Apply the block's saved organize action to emails its own connected-account listing returned.
@@ -1404,52 +1302,6 @@ class AgentFunction:
         """
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
-    async def send_gmail_for_run(
-        self,
-        *,
-        organization_id: str,
-        workflow_run_id: str,
-        workflow_run_block_id: str,
-        connection_id: str,
-        hop_token: str | None,
-        mime_bytes: bytes,
-    ) -> GmailSendResult:
-        """Send one message from a connected account; mime_bytes carries no From header."""
-        return GmailSendResult(GmailSendOutcome.FAILED, error_code=GmailSendErrorCode.CONFIGURATION)
-
-    async def nango_powerbi_catalog_available(self, organization_id: str) -> bool:
-        return False
-
-    async def nango_connection_ids(self, organization_id: str, connection_ids: Collection[str]) -> set[str]:
-        """The ids among ``connection_ids`` that name a Nango connection of the organization."""
-        return set()
-
-    async def resolve_legacy_credential(
-        self,
-        *,
-        legacy_connection_id: str,
-        organization_id: str,
-        owner_user_id: str,
-        provider: LegacyCredentialProvider,
-        required_scopes: tuple[str, ...],
-        expected_generation: int | None = None,
-    ) -> ResolvedCredential:
-        return CredentialResolutionDenial.reconnect
-
-    async def finish_identity_reconnect(
-        self,
-        *,
-        organization_id: str,
-        owner_user_id: str | None,
-        credential_id: str,
-        credential_version: datetime,
-        state: str,
-        provider: Literal["google", "microsoft"],
-        access_token: str | None,
-        id_token: str | None,
-    ) -> bool | None:
-        return None
-
     async def hidden_integration_ids(self, organization_id: str) -> frozenset[str]:
         """Catalog entries this organization must not see at all, not even as coming soon."""
         return frozenset()
@@ -1457,10 +1309,6 @@ class AgentFunction:
     async def integration_unavailable_reasons(self, organization_id: str) -> dict[str, IntegrationUnavailableReason]:
         """Entries the Integrations page shows disabled with a reason, even when they are otherwise hidden."""
         return {}
-
-    async def powerbi_plan_allows(self, organization_id: str) -> bool | None:
-        """None when the plan could not be read."""
-        return True
 
     async def prepare_powerbi_query_hop_tokens(self, *, workflow_run: WorkflowRun, workflow: Workflow) -> None:
         return None
@@ -1781,6 +1629,10 @@ class AgentFunction:
         self, principal: RequestPrincipal | None, organization_id: str, credential_id: str
     ) -> None:
         """Cloud checks the caller's role and the credential's folder before a request binds the credential."""
+
+    def is_sign_in_provider_host(self, host: str) -> bool:
+        """Whether ``host`` serves a known identity provider's sign-in page. Cloud holds the list."""
+        return False
 
     def confine_task_credentials_to_saved_sites(self, task: Task) -> bool:
         """Whether a block task may type its credentials only on their saved websites."""
@@ -3144,6 +2996,10 @@ class AgentFunction:
     ) -> None:
         return
 
+    async def block_refusal_reason(self, organization_id: str | None) -> str | None:
+        """Why no block of this organization may execute now, or None. Asked right before every block executes."""
+        return None
+
     async def validate_task_execution(
         self, organization_id: str, task_id: str | None = None, task_version: str | None = None
     ) -> None:
@@ -3812,7 +3668,6 @@ class AgentFunction:
         workflow_run_block_id: str,
         connection_id: str,
         hop_token: str | None = None,
-        credential_source: Literal["nango", "native"] = "nango",
         dataset_id: str,
         query: str,
         max_rows: int = 1_000,
@@ -3820,17 +3675,8 @@ class AgentFunction:
         """Power BI reads require Cloud's persisted-run identity and audited execution facade."""
         raise NotImplementedError("Power BI workflow queries are only supported in Skyvern Cloud")
 
-    async def ensure_powerbi_queries_available(
-        self,
-        organization_id: str,
-        *,
-        credential_sources: frozenset[str] = frozenset({"nango"}),
-        connection_ids: tuple[str, ...] = (),
-    ) -> None:
+    async def ensure_powerbi_queries_available(self, organization_id: str) -> None:
         raise NotImplementedError("Power BI workflow queries are only supported in Skyvern Cloud")
-
-    async def migrated_powerbi_workflow_available(self, organization_id: str) -> bool:
-        return False
 
     async def get_google_workspace_credentials(
         self,
@@ -3872,6 +3718,10 @@ class AgentFunction:
         """Email code sources a deployment adds after the built-in inbox sources."""
         return []
 
+    async def get_private_email_recipient(self, organization_id: str, workflow_run_id: str) -> str | None:
+        """Return an address only the sender of this run's verification email can know."""
+        return None
+
     async def get_otp_value_from_email(
         self,
         *,
@@ -3899,6 +3749,12 @@ class AgentFunction:
         async with httpx.AsyncClient(timeout=20.0) as client:
             for source in sources:
                 source_context = lookup_context.for_source(source.name)
+                if source.name == "gmail":
+                    source_context.get_private_recipient = (
+                        partial(self.get_private_email_recipient, organization_id, workflow_run_id)
+                        if workflow_run_id and lookup_context.spam_sender_site
+                        else None
+                    )
                 now = datetime.now(timezone.utc)
                 credential_cache_age = (
                     (now - source_context.credential_ids_loaded_at).total_seconds()
@@ -3981,13 +3837,13 @@ class AgentFunction:
                             source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
                             source_context.remember_message(credential_id, candidate.message_id)
                             return None
-                        except Exception:
+                        except Exception as exc:
                             LOG.warning(
                                 "Failed to parse email OTP candidate",
                                 source=source.name,
                                 credential_id=credential_id,
                                 message_id=candidate.message_id,
-                                exc_info=True,
+                                exception_type=type(exc).__name__,
                             )
                             continue
                         source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
@@ -5011,8 +4867,3 @@ class AgentFunction:
     async def powerbi_native_connections_available(self, organization_id: str) -> bool:
         """Whether this org may connect and query Power BI through its own Microsoft OAuth connection."""
         return integration_is_live("powerbi")
-
-    async def powerbi_identity_reconnect_available(
-        self, *, organization_id: str, owner_user_id: str, credential_id: str, state: str
-    ) -> bool:
-        return False

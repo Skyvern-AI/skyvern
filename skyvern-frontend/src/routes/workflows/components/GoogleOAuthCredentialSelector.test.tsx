@@ -323,7 +323,6 @@ test("for Gmail sending, offers only accounts the server says can send and flags
 
 test("combines native and additional accounts without changing the selected source automatically", () => {
   const onChange = vi.fn();
-  const onSelect = vi.fn();
   mocks.useGoogleOAuthCredentials.mockReturnValue({
     credentials: [
       {
@@ -335,9 +334,6 @@ test("combines native and additional accounts without changing the selected sour
     isFetching: false,
     error: null,
   });
-  const options = [
-    { id: "nc_synthetic", label: "Gmail account · connected yesterday" },
-  ];
   const { rerender } = render(
     <GoogleOAuthCredentialSelector
       nodeId="email"
@@ -346,7 +342,6 @@ test("combines native and additional accounts without changing the selected sour
       requiredScopes={[driveScope]}
       ariaLabel="Gmail account"
       showEmail
-      additionalAccounts={{ options, onSelect }}
     />,
   );
   expect(mocks.useGoogleOAuthCredentials).toHaveBeenCalledWith({
@@ -354,14 +349,12 @@ test("combines native and additional accounts without changing the selected sour
   });
   fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
   expect(screen.getByRole("listbox").hasAttribute("data-private")).toBe(true);
-  expect(screen.getByRole("listbox").textContent).not.toMatch(/nango/i);
   expect(
     screen.getByRole("option", {
       name: "Primary Drive (SYNTHETIC_EMAIL_LABEL)",
     }),
   ).toBeTruthy();
-  fireEvent.click(screen.getByText("Gmail account · connected yesterday"));
-  expect(onSelect).toHaveBeenCalledExactlyOnceWith("nc_synthetic");
+  fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
   expect(onChange).not.toHaveBeenCalled();
   rerender(
     <GoogleOAuthCredentialSelector
@@ -371,7 +364,7 @@ test("combines native and additional accounts without changing the selected sour
       requiredScopes={[driveScope]}
       ariaLabel="Gmail account"
       showEmail
-      additionalAccounts={{ options, selectedId: "nc_synthetic", onSelect }}
+      savedAccountRetired
     />,
   );
   expect(onChange).not.toHaveBeenCalled();
@@ -384,11 +377,11 @@ test("combines native and additional accounts without changing the selected sour
   expect(onChange).toHaveBeenCalledExactlyOnceWith("goac-connected");
 });
 
-test("can switch a connected Gmail account to a native template without autofilling", () => {
+test("can switch a retired Gmail account to a template without autofilling", () => {
   const onChange = vi.fn();
   function Picker() {
     const [value, setValue] = useState("");
-    const [connected, setConnected] = useState(true);
+    const [retired, setRetired] = useState(true);
     return (
       <ReactFlowProvider>
         <WorkflowScopeContext.Provider
@@ -400,21 +393,12 @@ test("can switch a connected Gmail account to a native template without autofill
             onChange={(id) => {
               onChange(id);
               setValue(id);
-              setConnected(false);
+              setRetired(false);
             }}
             requiredScopes={[driveScope]}
             ariaLabel="Gmail account"
             showEmail
-            additionalAccounts={{
-              options: [
-                {
-                  id: "nc_synthetic",
-                  label: "Gmail account · connected yesterday",
-                },
-              ],
-              selectedId: connected ? "nc_synthetic" : undefined,
-              onSelect: () => setConnected(true),
-            }}
+            savedAccountRetired={retired}
           />
         </WorkflowScopeContext.Provider>
       </ReactFlowProvider>

@@ -466,12 +466,13 @@ class TestAzureShareLinkSensitiveCap:
 async def test_download_sas_urls_sign_an_octet_stream_attachment() -> None:
     client = RealAsyncAzureStorageClient(account_name="acct", account_key=base64.b64encode(b"k" * 32).decode())
 
-    forced = await client.create_sas_urls(["azure://c/dir/page.html"], attachment_filenames=[None])
+    forced = await client.create_sas_urls(["azure://c/dir/page #1.html"], attachment_filenames=[None])
     inline = await client.create_sas_urls(["azure://c/dir/shot.png"])
 
     assert forced is not None and inline is not None
+    assert urlparse(forced[0]).path == "/c/dir/page%20%231.html"
     query = parse_qs(urlparse(forced[0]).query)
-    assert query["rscd"] == ["attachment; filename=\"page.html\"; filename*=UTF-8''page.html"]
+    assert query["rscd"] == ["attachment; filename=\"page #1.html\"; filename*=UTF-8''page%20%231.html"]
     assert query["rsct"] == ["application/octet-stream"]
     assert "rscd" not in parse_qs(urlparse(inline[0]).query)
 

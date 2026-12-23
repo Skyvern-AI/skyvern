@@ -68,7 +68,30 @@ class AddressedMail:
 _MAX_HTML_TAGS = 50_000
 _MAX_HTML_DEPTH = 160
 _TABLE_SECTIONS = ("thead", "tbody", "tfoot")
+_PARAGRAPH_BREAKS = frozenset(_LINE_BREAK_HTML_TAGS) | {
+    "address",
+    "article",
+    "aside",
+    "details",
+    "dl",
+    "dt",
+    "dd",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "header",
+    "hgroup",
+    "hr",
+    "main",
+    "menu",
+    "nav",
+    "search",
+    "section",
+}
 _IMPLIED_ENDS = {
+    "body": (("head",), ("html", "body")),
     "li": (("li",), ("ul", "ol", "menu")),
     "p": (("p",), ("table", "td", "th", "button", "blockquote")),
     "tr": (("tr",), ("table", *_TABLE_SECTIONS)),
@@ -95,16 +118,10 @@ class _AddressedHTML(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._tags += 1
+        if tag != "p" and tag in _PARAGRAPH_BREAKS and "p" in self._stack[self._hidden_at :]:
+            self._close_implied("p")
         if tag in _IMPLIED_ENDS:
-            siblings, parents = _IMPLIED_ENDS[tag]
-            # An implied end inside a quote must not pop a visible ancestor outside it.
-            for depth in range(len(self._stack), 0, -1):
-                ancestor = self._stack[depth - 1]
-                if depth < self._hidden_at or ancestor in parents:
-                    break
-                if ancestor in siblings:
-                    self.handle_endtag(ancestor)
-                    break
+            self._close_implied(tag)
         if self._tags > _MAX_HTML_TAGS or len(self._stack) >= _MAX_HTML_DEPTH:
             raise ValueError("HTML exceeds limits")
         empty = tag in (HTMLTreeBuilder.DEFAULT_EMPTY_ELEMENT_TAGS or ())
@@ -132,6 +149,17 @@ class _AddressedHTML(HTMLParser):
         elif tag == "a":
             self._href = dict(attrs).get("href") or ""
             self._link_start = len(self.chunks)
+
+    def _close_implied(self, tag: str) -> None:
+        siblings, parents = _IMPLIED_ENDS[tag]
+        # An implied end inside a quote must not pop a visible ancestor outside it.
+        for depth in range(len(self._stack), 0, -1):
+            ancestor = self._stack[depth - 1]
+            if depth < self._hidden_at or ancestor in parents:
+                break
+            if ancestor in siblings:
+                self.handle_endtag(ancestor)
+                break
 
     def handle_endtag(self, tag: str) -> None:
         if tag not in self._stack:
@@ -175,13 +203,15 @@ def addressed_body_text(decoded: str, mime_type: str) -> str:
 
 
 @asynccontextmanager
-async def mail_client(client: httpx.AsyncClient | None) -> AsyncIterator[httpx.AsyncClient]:
+async def mail_client(
+    client: httpx.AsyncClient | None, timeout_seconds: float | None = ADDRESSED_SEARCH_TIMEOUT_SECONDS
+) -> AsyncIterator[httpx.AsyncClient]:
     with private_logging_scope(), ExitStack() as stack:
         if instrumentation is not None:
             stack.enter_context(instrumentation.suppress_instrumentation())
             stack.enter_context(instrumentation.suppress_http_instrumentation())
         async with (
-            asyncio.timeout(ADDRESSED_SEARCH_TIMEOUT_SECONDS),
+            asyncio.timeout(timeout_seconds),
             nullcontext(client) if client is not None else httpx.AsyncClient(timeout=20.0) as http_client,
         ):
             yield http_client

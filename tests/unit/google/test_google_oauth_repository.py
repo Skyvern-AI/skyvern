@@ -1268,6 +1268,7 @@ async def test_new_connection_asks_for_its_profile_and_records_the_verified_acco
 
     stored = await _stored_connection(engine, credential.id)
     assert requested == asked
+    assert stored.credential_name == credential.credential_name == "Sender"
     assert credential.gmail_send_ready is gmail_send_ready
     assert (GMAIL_READONLY_SCOPE in credential.scopes_granted) == (scope_profile == "gmail_read_send")
     assert (stored.email_address, stored.google_subject) == ("sender@example.test", "subject-1")
@@ -1870,16 +1871,27 @@ async def test_set_account_reconnect_without_an_id_token_leaves_the_connection_u
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        ("sender@example.test", "Sender"),
+        ("claims.team@example.test", "Claims Team"),
+        ("_billing..ops-_desk+2@example.test", "Billing Ops Desk+2"),
+        ("---_@example.test", "---_"),
+    ],
+)
 async def test_new_sheets_connection_records_its_account_so_it_can_be_reconnected(
-    gmail_send_oauth: SimpleNamespace, engine: AsyncEngine
+    gmail_send_oauth: SimpleNamespace, engine: AsyncEngine, address: str, expected: str
 ) -> None:
+    gmail_send_oauth.claims["email"] = address
     sheets_scopes = list(google_oauth_service.GOOGLE_SHEETS_SCOPES)
     state, requested = await _start_consent(scope_profile="google_sheets")
     credential = await _finish_consent(gmail_send_oauth, state, [*sheets_scopes, "openid", "email"])
 
     stored = await _stored_connection(engine, credential.id)
     assert requested == [*sheets_scopes, "openid", "email"]
-    assert (stored.email_address, stored.google_subject) == ("sender@example.test", "subject-1")
+    assert (stored.email_address, stored.google_subject) == (address, "subject-1")
+    assert stored.credential_name == credential.credential_name == expected
 
 
 @pytest.mark.asyncio

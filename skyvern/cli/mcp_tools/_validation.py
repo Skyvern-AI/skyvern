@@ -1,8 +1,37 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ._common import ErrorCode, make_error, make_result
+
+
+def validate_browser_session_id(session_id: str, action: str) -> dict[str, Any] | None:
+    if not re.fullmatch(r"pbs_[A-Za-z0-9_]+", session_id):
+        return make_result(
+            action,
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                f"Invalid session_id format: {session_id!r}",
+                "Browser session IDs start with pbs_. Use skyvern_browser_session_list to find valid IDs.",
+            ),
+        )
+    return None
+
+
+def validate_browser_profile_id(browser_profile_id: str, action: str) -> dict[str, Any] | None:
+    if not re.fullmatch(r"bp_[A-Za-z0-9_]+", browser_profile_id):
+        return make_result(
+            action,
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                f"Invalid browser_profile_id format: {browser_profile_id!r}",
+                "Browser profile IDs start with bp_. Use skyvern_browser_profile_list to find valid IDs.",
+            ),
+        )
+    return None
 
 
 def validate_folder_id(folder_id: str, action: str) -> dict[str, Any] | None:

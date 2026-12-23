@@ -31,7 +31,10 @@ import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
-import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
+import {
+  isEditorMutationLocked,
+  useWorkflowYamlEditorStore,
+} from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 import { AGENT_BLOCK_FLAG, DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
@@ -1059,14 +1062,14 @@ export function DocMoveToDialog({
 }
 
 /** Unsaved marker, undo/redo and Save. Each shows only when it applies. */
-// `floating` (sm and up) lays the bar over the page's top padding (the parent positions it), so it adds no height
-// and the Inputs row sits where v26 puts it, while the doc still doesn't jump on the first edit or on Save.
+// From sm up the parent lays this bar over the page's top padding, so it stays one line high to keep off the title.
+// `reserve` keeps its line on a phone while it has nothing to show, so the doc doesn't jump on the first edit or on Save.
 // While an Ember proposal is pending its Accept / Reject bar is the one decision, so this bar steps aside.
 export function DocEditBar({
-  floating = false,
+  reserve = false,
   proposalPending = false,
 }: {
-  floating?: boolean;
+  reserve?: boolean;
   proposalPending?: boolean;
 }) {
   const hasChanges = useWorkflowHasChangesStore((s) => s.hasChanges);
@@ -1142,7 +1145,8 @@ export function DocEditBar({
     void saveAndReport(save).finally(() => setSaving(false));
   };
   useEffect(() => {
-    if (hasChanges && matchesSaved && !saving) {
+    // The lock is deliberately not a dependency: an unlock replays deferred edits before `matchesSaved` catches up.
+    if (hasChanges && matchesSaved && !saving && !isEditorMutationLocked()) {
       useWorkflowHasChangesStore.getState().setHasChanges(false);
     }
   }, [hasChanges, matchesSaved, saving]);
@@ -1159,16 +1163,12 @@ export function DocEditBar({
     [workflowPermanentId],
   );
   if (proposalPending || (!hasChanges && !canUndo && !canRedo))
-    return floating ? (
+    return reserve ? (
       <div aria-hidden className="mb-3 h-[28px] sm:hidden" />
     ) : null;
   return (
-    <div
-      className={cn(
-        "mb-3 flex min-h-[28px] flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[12.5px] text-muted-foreground",
-        floating && "sm:mb-0 sm:flex-nowrap",
-      )}
-    >
+    // What doesn't fit runs out to the left, into the empty margin, so Save never slides under the corner buttons.
+    <div className="mb-3 flex min-h-[28px] flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[12.5px] text-muted-foreground sm:mb-0 sm:flex-nowrap sm:justify-end">
       {hasChanges && saveFailure && !saving ? (
         <span
           role="alert"
@@ -1178,7 +1178,8 @@ export function DocEditBar({
           Couldn't save: {saveFailure}
         </span>
       ) : hasChanges ? (
-        <span className="min-w-0 truncate text-xs font-normal text-[#B45B0A] dark:text-[#E79A55]">
+        // One line high with an empty first box, so a narrow pane drops whole words and never cuts one.
+        <span className="h-4 overflow-hidden text-xs font-normal text-[#B45B0A] before:inline-block dark:text-[#E79A55]">
           Unsaved changes
         </span>
       ) : (

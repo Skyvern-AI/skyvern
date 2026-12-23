@@ -16,13 +16,13 @@ An event trigger starts a workflow when an external system sends a signed HTTP r
 
 ## Create a trigger in Studio
 
-1. Open the workflow in Studio. In the Editor's **Doc** view, under **Starts when**, select **+ Trigger**, then **Webhook URL**. In the **Visual** view, use **Add trigger** on the **Start** node.
+1. Open the workflow in Studio. In the Editor's **Doc** view, under **Starts when**, select **+ Trigger**, then **Your own code (signed requests)**. In the **Visual** view, use **Add trigger** on the **Start** node.
 2. Under **Fill … inputs**, map any workflow inputs to fields in the request body, then select **Create trigger**.
 3. Save the endpoint URL and signing secret from **Trigger created**. The URL stays available in the trigger's **Setup** tab. The secret is shown only then, or when you rotate it with **Rotate secret** in the trigger's **⋯** menu. A trigger whose secret no one has seen, such as one Ember added, shows **Get your signing secret** with a button that reveals it once.
 
 [Build in Studio](/cloud/studio#triggers) shows where triggers appear and how to open one.
 
-Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
+Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. In Studio, only an Admin can add, turn on, turn off, change or delete a Gmail trigger or a [trigger signed by the sender](#triggers-signed-by-the-sender). The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
 
 ## Map the event body
 
@@ -158,9 +158,28 @@ Two more trigger sources accept events a sender signs its own way, so a system t
 | Stripe event | `/api/v1/triggers/{trigger_id}/stripe-events` | `Stripe-Signature` |
 | Standard Webhooks event | `/api/v1/triggers/{trigger_id}/standard-webhook-events` | `webhook-id`, `webhook-timestamp` and `webhook-signature`, or the same `svix-*` headers, as Fathom, Clerk and Resend send |
 
-Neither is in the **+ Trigger** menu. Ask Ember in the Studio chat for one; it answers with the receiver URL to register with the sender.
+An organization admin adds either one in Studio. In the **Doc** view, under **Starts when**, select **+ Trigger**; in the **Visual** view, use **Add trigger** on the **Start** node. Then:
 
-The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then turn the trigger on from its chip under **Starts when**. Only an organization admin sees **Turn on** and **Turn off** there; everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
+- **Stripe: Stripe event**, listed when Stripe is on your **Integrations** page: pick **Use a connected account** or **Register the webhook by hand**, described below.
+- **Standard Webhooks**: pick the **Signing secret** credential, described in [Register the webhook yourself](#register-the-webhook-yourself).
+
+Under **Fill … inputs**, map any workflow inputs to fields of the event, then select **Create trigger**. The new trigger opens, turned off. You can also ask Ember in the Studio chat for either one.
+
+### Let Skyvern register the Stripe webhook
+
+When Stripe is on your **Integrations** page, connect it there with a [restricted key](https://docs.stripe.com/keys/restricted-api-keys) that has **Write** access to **Webhook Endpoints**. Then add a **Stripe: Stripe event** trigger, keep **Use a connected account**, pick the account and enter the event types that should start the agent, one per line, such as `charge.succeeded`. `*` means every event. Or ask Ember for a Stripe trigger on that account and name the event types. Skyvern registers the webhook in Stripe and saves its signing secret as a new credential. The trigger is created turned off, so an organization admin only has to turn it on. Deleting the trigger removes the webhook from Stripe and deletes the credential.
+
+Stripe allows 16 webhook endpoints per account, and each trigger created this way uses one.
+
+### Register the webhook yourself
+
+This works for Standard Webhooks senders, and for Stripe without a connected account: pick **Register the webhook by hand**. Under **Signing secret**, pick a **Secret** credential, or add one there. It can hold a placeholder until the sender gives you the real secret. Once the trigger is created, register its **Endpoint**, in its **Setup** tab next to the name of that credential, with the sender. When Ember creates the trigger, it answers with the same URL.
+
+The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then click the trigger under **Starts when**, in the **Doc** view or on the **Start** node in the **Visual** view, and select **Turn on**. Ember's card for the trigger has the same button. Only an organization admin sees **Turn on** and **Turn off**; under **Starts when** everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
+
+### How events are handled
+
+While the trigger is off and the credential holds the real secret, a correctly signed event is answered with `200` and the status `ignored`: no run starts, no delivery is stored, and the sender does not resend it later.
 
 The sender's own event ID makes a repeat idempotent: Stripe's `id` field, or the `webhook-id` header. Stripe re-sends an event with fields such as `pending_webhooks` changed, so a repeated Stripe event ID with a changed body answers `200` with the status `duplicate` rather than `409`. Each sender's timestamp must be within 300 seconds of Skyvern's clock.
 
@@ -168,7 +187,7 @@ Mapping, the response codes below, the delivery log, replay and retention work t
 
 ## Start an agent when another agent finishes
 
-An **Another agent finishes** trigger starts an agent each time a run of another agent in the same organization ends. Nothing is signed and there is no URL to register, and the first agent needs no change. Ask Ember in the Studio chat for one, or create it with `POST /api/v1/triggers`:
+An **Another agent finishes** trigger starts an agent each time a run of another agent in the same organization ends. Nothing is signed and there is no URL to register, and the first agent needs no change. In Studio, select **+ Trigger** (or **Add trigger** on the **Start** node), then **Another agent finishes**, and pick the agent and the outcome. You can also ask Ember in the Studio chat for one, or create it with `POST /api/v1/triggers`:
 
 ```json
 {
@@ -207,7 +226,7 @@ Map them like any event, for example `/run_id`, `/status`, `/failure_reason` or 
 | `401` | The signature is invalid, the timestamp is malformed, or it is outside the 300-second window. | Check the secret and system clock, then sign again. |
 | `400` | The event ID is invalid or the body is not a JSON object. | Correct the ID or body before retrying. |
 | `413` | The raw body exceeds 256 KB. | Send a smaller JSON object. |
-| `404` | The trigger is unknown or disabled. | Check the endpoint URL. Turn the trigger on from its chip under **Starts when**, or with the switch in its details. |
+| `404` | The trigger is unknown or disabled. A trigger signed by the sender answers `200` with the status `ignored` while it is off. | Check the endpoint URL. Turn the trigger on under **Starts when**, or with the switch in its details. |
 | `503` | The receiver is temporarily unable to accept the event. The `detail` is `encryption_unavailable` or `receiver_unavailable` (for example, it cannot check the owner’s role for a restricted credential). No delivery is stored. | Retry with the same event ID and body, and a fresh timestamp and signature. |
 
 If a request times out or you do not receive a response, retry with the **same event ID and exact same body**. This lets Skyvern return the existing delivery instead of creating a second one. Refresh the timestamp and signature on every attempt. Do not retry a `422` unchanged; use Studio replay after correcting the mapping.
@@ -216,7 +235,7 @@ Accepted deliveries are dispatched concurrently, so their runs can start in a di
 
 ## Delivery log and replay
 
-Under **Starts when**, select the trigger's chip, then **Edit** or **View**, then **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
+Under **Starts when**, select the trigger, then **Edit** or **View**, then **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
 
 ## Retention and secret rotation
 

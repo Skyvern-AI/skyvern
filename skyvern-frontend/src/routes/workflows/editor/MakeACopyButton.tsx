@@ -26,13 +26,15 @@ function MakeACopyButton() {
   };
 
   return (
-    <Button size="lg" onClick={handleClick}>
+    <Button size="lg" className="max-[719px]:px-2.5" onClick={handleClick}>
       {createWorkflowMutation.isPending ? (
-        <ReloadIcon className="mr-3 h-6 w-6 animate-spin" />
+        <ReloadIcon className="mr-3 h-6 w-6 animate-spin max-[719px]:mr-2" />
       ) : (
-        <CopyIcon className="mr-3 h-6 w-6" />
+        <CopyIcon className="mr-3 h-6 w-6 max-[719px]:mr-2" />
       )}
-      Make a Copy to Edit
+      <span>
+        Make a Copy<span className="max-[719px]:sr-only"> to Edit</span>
+      </span>
     </Button>
   );
 }

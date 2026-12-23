@@ -36,12 +36,14 @@ interface BlockOutputStore {
   reset: () => void;
 }
 
+const BLOCK_OUTPUT_PREFIX = "skyvern.block-output.";
+
 const getStorageKey = (wpid: string, blockLabel: string) => {
-  return `skyvern.block-output.${wpid}.${blockLabel}`;
+  return `${BLOCK_OUTPUT_PREFIX}${wpid}.${blockLabel}`;
 };
 
 const getStorageKeyForUse = (wpid: string, blockLabel: string) => {
-  return `skyvern.block-output.use.${wpid}.${blockLabel}`;
+  return `${BLOCK_OUTPUT_PREFIX}use.${wpid}.${blockLabel}`;
 };
 
 const serialize = (
@@ -143,7 +145,7 @@ const loadAllUseOverrides = (): {
   // Iterate through all localStorage keys to find useOverride entries
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
-    if (key?.startsWith("skyvern.block-output.use.")) {
+    if (key?.startsWith(`${BLOCK_OUTPUT_PREFIX}use.`)) {
       try {
         const value = localStorage.getItem(key);
         if (value) {
@@ -270,4 +272,17 @@ const useBlockOutputStore = create<BlockOutputStore>((set, get) => {
   };
 });
 
-export { useBlockOutputStore };
+function clearBlockOutputs() {
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(BLOCK_OUTPUT_PREFIX)) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Storage unavailable: a sign-out must still finish.
+  }
+  useBlockOutputStore.setState({ outputs: {}, useOverrides: {} });
+}
+
+export { clearBlockOutputs, useBlockOutputStore };

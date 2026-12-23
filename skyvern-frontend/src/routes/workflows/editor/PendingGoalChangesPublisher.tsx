@@ -194,7 +194,11 @@ export function PendingGoalChangesPublisher() {
   );
 
   useEffect(() => {
-    setPendingGoalChanges(pendingGoalChangesOf(nodes));
+    setPendingGoalChanges(
+      pendingGoalChangesOf(
+        nodes.filter((node) => isWorkflowBlockNode(node) && node.data.editable),
+      ),
+    );
     setCodeEditedBlocks(codeEditedBlocksOf(nodes, goalSuggestions));
     setReadOnlyGoalLabels(
       nodes.flatMap((node) =>

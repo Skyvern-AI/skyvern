@@ -241,6 +241,8 @@ async def get_run_response(
             created_at=task_v1_response.created_at,
             modified_at=task_v1_response.modified_at,
             app_url=f"{settings.SKYVERN_APP_URL.rstrip('/')}/tasks/{task_v1_response.task_id}",
+            browser_session_id=task_v1_response.browser_session_id,
+            max_screenshot_scrolls=task_v1_response.max_screenshot_scrolls,
             recording_url=task_v1_response.recording_url,
             recording_archived=task_v1_response.recording_archived,
             screenshot_urls=task_v1_response.action_screenshot_urls,

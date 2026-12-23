@@ -168,7 +168,6 @@ function Integrations() {
       const response = await startAuthorize({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
-        credential_name: integration.title,
         scope_profile:
           (integration.id === "gmail" ? newGmailScopeProfile : null) ??
           integration.scopeProfile,

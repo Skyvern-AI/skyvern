@@ -122,10 +122,11 @@ from skyvern.forge.sdk.ember.demonstration_recorder import (
     demonstration_cache,
     demonstration_file_ids,
     demonstration_limit_reached,
-    demonstration_owner_is_live,
     demonstration_time_limit_reached,
+    finish_shielded,
     load_demonstration_record,
     validate_demonstration_for_replay,
+    wait_for_demonstration_stop,
 )
 from skyvern.forge.sdk.ember.enforcement import EXPIRED_TURN_REPLY_SECONDS, TOTAL_TIMEOUT_SECONDS
 from skyvern.forge.sdk.ember.eval_llm_overrides import (
@@ -159,7 +160,11 @@ from skyvern.forge.sdk.ember.recoverable_failure import (
     merge_failure_into_context,
 )
 from skyvern.forge.sdk.ember.repair_origin_run import RepairOriginRefusal, resolve_repair_origin_binding
-from skyvern.forge.sdk.ember.request_policy import raw_secret_safety_log_fields, screen_raw_secret_safety
+from skyvern.forge.sdk.ember.request_policy import (
+    UNSCREENED_MESSAGE_PLACEHOLDER,
+    raw_secret_safety_log_fields,
+    screen_raw_secret_safety,
+)
 from skyvern.forge.sdk.ember.review_gate import parse_execution_receipts, serialize_execution_receipts
 from skyvern.forge.sdk.ember.running_browser import selected_running_browser_id
 from skyvern.forge.sdk.ember.runtime import close_browser_session_quietly
@@ -170,6 +175,7 @@ from skyvern.forge.sdk.ember.tools.credential_deletion import (
     enforce_credential_delete_access,
 )
 from skyvern.forge.sdk.ember.tools.credentials import UNAPPROVED_CONNECTION_REASON_CODE
+from skyvern.forge.sdk.ember.tools.login_browser import restart_demonstration_for_login
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     _validated_pending_workflow_proposal,
     ember_canvas_fingerprint,
@@ -400,7 +406,6 @@ def _bind_ember_session_id(chat_id: str | EmberChat | None) -> Iterator[None]:
 
 
 EMBER_CODE_MODE_OPT_OUT_EVENT = "copilot_code_mode_opt_out"
-UNSCREENED_MESSAGE_PLACEHOLDER = "[Message unavailable because safety screening did not complete]"
 EMBER_RECOVERABLE_FAILURE_TERMINAL_REASON = "copilot_recoverable_failure"
 USER_CANCELLED_TERMINAL_REASON = "user_cancelled"
 TEST_END_TO_END_TURN_MESSAGE = "Test this workflow end to end."
@@ -5000,7 +5005,7 @@ async def ember_question_response(
                 if safety.status == "blocked":
                     raise HTTPException(
                         status_code=503,
-                        detail="The safety screen is unavailable. Please retry your answer.",
+                        detail="Your answer was not sent because the check for pasted passwords did not finish. Please try again.",
                         headers=_ember_eval_cost_headers(ledger),
                     )
                 if safety.status == "detected":
@@ -5219,7 +5224,7 @@ async def ember_steer(
         if safety.status == "blocked":
             raise HTTPException(
                 status_code=503,
-                detail="The safety screen is unavailable. Please retry your message.",
+                detail="Your message was not sent because the check for pasted passwords did not finish. Please try again.",
                 headers=cost_headers,
             )
         screened = EmberSteerMessage(
@@ -5793,6 +5798,25 @@ async def ember_demonstration_control(
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can't use this login") from exc
     try:
+        if (
+            control_request.action == "fill_credential"
+            and control_request.credential_id
+            and control_request.restart_browser
+            and demonstration is not None
+        ):
+            # Shielded, because the old browser closes before the recording moves to the new one.
+            restart = await finish_shielded(
+                restart_demonstration_for_login(
+                    cache,
+                    organization.organization_id,
+                    control_request.demonstration_id,
+                    demonstration,
+                    control_request.credential_id,
+                    agreed=control_request.restart_browser == "yes",
+                )
+            )
+            if restart is not None:
+                return restart
         seq = await append_demonstration_control(
             cache,
             organization_id=organization.organization_id,
@@ -5802,16 +5826,10 @@ async def ember_demonstration_control(
     except DemonstrationRejection as rejection:
         raise HTTPException(status_code=rejection.status_code, detail=rejection.detail) from rejection
     if control_request.action == "stop":
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            record = await load_demonstration_record(
-                cache, organization.organization_id, control_request.demonstration_id
-            )
-            # A dead recorder never commits; Done's preflight settles the record instead of waiting here.
-            if record is None or record.status != "stopping" or not demonstration_owner_is_live(record):
-                break
-            await asyncio.sleep(0.1)
-        if record is not None and record.status == "stopped":
+        record = await wait_for_demonstration_stop(
+            cache, organization.organization_id, control_request.demonstration_id
+        )
+        if record is not None:
             return EmberDemonstrationControlResult(seq=seq, action_count=record.event_count)
     return EmberDemonstrationControlResult(seq=seq)
 

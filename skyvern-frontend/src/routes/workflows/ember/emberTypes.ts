@@ -397,6 +397,7 @@ export interface EmberChatHistoryMessage {
         // Server-minted id of the turn that wrote this row; the same id the
         // turn_start frame carries, so a client can correlate a row to its own send.
         copilot_turn_id?: string | null;
+        request_cancel_token?: string | null;
         terminal_reason?: string | null;
         // Set on every interrupted row the server serves, since no late reply replaces
         // a stored row. Absent only from a backend that still replaced rows.
@@ -774,12 +775,15 @@ export interface EmberDemonstrationControlRequest {
   selector?: string | null;
   credential_id?: string | null;
   field?: "password" | "totp" | null;
+  restart_browser?: "ask" | "yes";
   stop_reason?: "browser_gone" | null;
   steps?: EmberDemonstrationDesktopStep[] | null;
 }
 
 export interface EmberDemonstrationControlResult {
   seq: number;
+  restart_browser_question?: boolean | null;
+  browser_session_id?: string | null;
   action_count?: number | null;
   file_id?: string | null;
 }

@@ -35,6 +35,7 @@ from skyvern.library.skyvern_browser import SkyvernBrowser
 from skyvern.library.skyvern_browser_page_ai import SdkSkyvernPageAi
 from skyvern.schemas.runs import GeoTarget, ProxyLocation
 from skyvern.services import hosted_driver_sweep
+from skyvern.webeye import cdp_discovery, cdp_retry
 from tests.unit._mcp_browser_fakes import make_cdp_page
 
 CAPTCHA_SOLVER_EXTENSION: Extensions = "captcha-solver"
@@ -497,28 +498,75 @@ async def test_resolve_browser_classifies_bare_browser_session_id_from_cdp_url(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cdp_url",
+    ("cdp_url", "check", "env", "reported", "dialed"),
     [
-        "http://127.0.0.1:9222",
-        "wss://browser.test/devtools/browser/pbs_123",
+        ("http://127.0.0.1:9222", True, "local", "ws://localhost/x", ("driver", "ws://127.0.0.1:9222/x")),
+        ("http://127.0.0.1:9222", True, "prod", None, None),
+        ("http://127.0.0.1:9222", False, "prod", None, ("driver", "http://127.0.0.1:9222")),
+        ("http://127.0.0.1:9333", True, "prod", None, ("driver", "http://127.0.0.1:9333")),
+        (
+            "wss://browser.test/devtools/browser/pbs_123",
+            True,
+            "prod",
+            None,
+            ("checked", "wss://browser.test/devtools/browser/pbs_123"),
+        ),
+        ("https://browser.test", True, "prod", "wss://cell.test/x", ("checked", "wss://cell.test/x")),
+        ("https://browser.test", True, "prod", "ws://10.0.0.5:9222/x", None),
+        ("http://10.0.0.5:9222\\@browser.test/", True, "prod", None, None),
+        ("browser.test:9222", True, "prod", None, None),
     ],
 )
+@pytest.mark.usefixtures("public_dns", "no_env_proxy")
 async def test_resolve_browser_keeps_cdp_urls_on_direct_attach_path(
     monkeypatch: pytest.MonkeyPatch,
     cdp_url: str,
+    check: bool,
+    env: str,
+    reported: str | None,
+    dialed: tuple[str, str] | None,
 ) -> None:
-    browser = MagicMock()
-    fake_skyvern = MagicMock()
-    fake_skyvern.connect_to_cloud_browser_session = AsyncMock()
-    fake_skyvern.connect_to_browser_over_cdp = AsyncMock(return_value=browser)
-    monkeypatch.setattr(session_manager, "get_skyvern", lambda: fake_skyvern)
+    """A caller's browser address must not lead to a refused address; the one in the server's settings is not checked."""
+    monkeypatch.setattr(session_manager.settings, "ENABLE_URL_VALIDATION", check)
+    monkeypatch.setattr(session_manager.settings, "ENV", env)
+    monkeypatch.setenv("BROWSER_TYPE", "cdp-connect")
+    monkeypatch.setenv("BROWSER_REMOTE_DEBUGGING_URL", "http://127.0.0.1:9333")
+    current = session_manager.SessionState(
+        browser=MagicMock(), context=BrowserContext(mode="cloud_session", session_id="pbs_1")
+    )
+    session_manager.set_current_session(current)
+    driver = _FakeDriver()
+    dials: list[tuple[str, str]] = []
+
+    def dial(way: str) -> Callable[..., Awaitable[_FakeDriverConnection]]:
+        async def connect(address: str, **_kwargs: object) -> _FakeDriverConnection:
+            dials.append((way, address))
+            return _FakeDriverConnection(driver)
+
+        return connect
+
+    driver.chromium.connect_over_cdp = dial("driver")
+    monkeypatch.setattr(cdp_discovery, "fetch_discovery", lambda *_, **__: {"webSocketDebuggerUrl": reported})
+    monkeypatch.setattr(cdp_retry, "open_first_pinned_websocket", dial("checked"))
+    monkeypatch.setattr(
+        cdp_retry, "_connect_over_relay", AsyncMock(side_effect=lambda _driver, upstream, **_: upstream)
+    )
+    skyvern = Skyvern(api_key="key")
+    skyvern._playwright = driver
+    monkeypatch.setattr(session_manager, "get_skyvern", lambda: skyvern)
+
+    if dialed is None:
+        with pytest.raises(session_manager.CdpHostBlockedError):
+            await session_manager.resolve_browser(cdp_url=cdp_url)
+        assert dials == []
+        assert session_manager.get_current_session() is current
+        return
 
     resolved_browser, context = await session_manager.resolve_browser(cdp_url=cdp_url)
 
-    assert resolved_browser is browser
+    assert dials == [dialed]
+    assert resolved_browser.browser_address == cdp_url
     assert context == BrowserContext(mode="cdp", cdp_url=cdp_url)
-    fake_skyvern.connect_to_browser_over_cdp.assert_awaited_once_with(cdp_url)
-    fake_skyvern.connect_to_cloud_browser_session.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -83,50 +83,13 @@ export type CredentialConsistentIpSlotProps = Readonly<{
   onRotate: () => void;
 }>;
 
-type BrokerCredentialSelectorBase = Readonly<{
+export type PowerBICredentialSelectorProps = Readonly<{
+  nodeId?: string;
+  // "nango" is a retired kind of account: a step saved with one asks for a new account.
   credentialSource: "native" | "nango";
   connectionId: string;
   disabled: boolean;
-  onChange: (source: "native" | "nango", id: string) => void;
-}>;
-
-export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
-  (
-    | Readonly<{ provider: "powerbi"; nodeId?: string }>
-    | Readonly<{
-        provider: "gmail";
-        nodeId: string;
-        credentialId: string;
-        onAccountReadinessChange?: (state: {
-          connectionId: string;
-          ready: boolean;
-        }) => void;
-        // send filters the native accounts to those that can send; reply also omits connected accounts.
-        purpose?: "read" | "send" | "reply" | "organize";
-        // false hides "Use template expression" where a real account is required.
-        allowTemplates?: boolean;
-      }>
-  );
-
-// The Integrations page's Connected Gmail flow, for a surface that starts a new Gmail connection.
-export type ConnectedGmailFlow = Readonly<{
-  // "default": no visible native Gmail credential, so a new Gmail connection starts Connected Gmail.
-  // "unknown": the page could not determine whether a native credential exists.
-  status: "loading" | "default" | "unavailable" | "unknown";
-  canConnect: boolean;
-  busy: boolean;
-  // A message to show for a failed attempt; a cancelled sign-in has none.
-  failure: string | null;
-  failureLink?: string;
-  // Active connections: the user's name for one, or the Connected Gmail name, beside its masked account.
-  connections: ReadonlyArray<
-    Readonly<{
-      connection_id: string;
-      name: string;
-      email_address?: string | null;
-    }>
-  >;
-  start: () => void;
+  onChange: (id: string) => void;
 }>;
 
 export type PermissionCapability = Readonly<{
@@ -196,7 +159,7 @@ export type PageSlots = {
       onChange: (value: string) => void;
     }>
   >;
-  brokerCredentialSelector?: React.ComponentType<BrokerCredentialSelectorProps>;
+  powerBICredentialSelector?: React.ComponentType<PowerBICredentialSelectorProps>;
   powerBIDaxAssist?: React.ComponentType<
     Readonly<{
       credentialSource: "native" | "nango" | undefined;
@@ -208,12 +171,6 @@ export type PageSlots = {
       // False when the editor refused the change, so the assist keeps its suggestion.
       onUse: (query: string) => boolean;
     }>
-  >;
-  connectedGmailFlow?: React.ComponentType<
-    Readonly<{ children: (flow: ConnectedGmailFlow) => React.ReactNode }>
-  >;
-  connectedGoogleDriveFlow?: React.ComponentType<
-    Readonly<{ children: (flow: ConnectedGmailFlow) => React.ReactNode }>
   >;
   workflowFindingsScope?: React.ComponentType<
     Readonly<{
@@ -228,12 +185,25 @@ export type PageSlots = {
       surface: "list" | "editor";
       placement?: "header";
       reliability?: WorkflowReliability;
+      // A header holds the panel's open state, because its "…" menu opens the panel too.
+      open?: boolean;
+      onOpenChange?: (open: boolean) => void;
+      // Takes the focus when the panel closes and the trigger is gone with the last open issue.
+      returnFocus?: () => void;
     }>
   > & {
     // A hook: true while the trigger's panel shows the agent's reliability, so the Agent page leaves out its
     // own Reliability block. Without it the block always shows.
     useShowsReliability?: (workflowPermanentId?: string) => boolean;
   };
+  // The Issue log's entry in an agent's "…" menu. It shows while the trigger does not: no issue is open.
+  workflowFindingsMenuItem?: React.ComponentType<
+    Readonly<{
+      workflowPermanentId: string;
+      onSelect: () => void;
+      className?: string;
+    }>
+  >;
   workflowCuratorSettings?: React.ComponentType<
     Readonly<{ workflowPermanentId: string; readOnly: boolean }>
   >;

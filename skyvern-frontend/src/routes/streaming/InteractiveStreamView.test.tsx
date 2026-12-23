@@ -222,8 +222,22 @@ describe("InteractiveStreamView URL bar", () => {
 describe("InteractiveStreamView take-control overlay", () => {
   it("takes control on a click anywhere on the read-only picture, not just the button", () => {
     const props = baseProps();
-    render(<InteractiveStreamView {...props} />);
+    const offline = { ...props, inputReady: false };
+    const { rerender } = render(
+      <InteractiveStreamView {...offline} inputOutage="reconnecting" />,
+    );
+    expect(screen.queryByTestId("take-control-overlay")).toBeNull();
+    expect(
+      screen.getByText("Reconnecting. Clicks and typing are off."),
+    ).toBeTruthy();
 
+    rerender(<InteractiveStreamView {...offline} inputOutage="lost" />);
+    expect(
+      screen.getByText("Clicks and typing are off. Refresh the page."),
+    ).toBeTruthy();
+
+    rerender(<InteractiveStreamView {...props} />);
+    expect(screen.queryByText(/Clicks and typing are off/)).toBeNull();
     fireEvent.click(screen.getByTestId("take-control-overlay"));
 
     expect(props.setUserIsControlling).toHaveBeenCalledWith(true);

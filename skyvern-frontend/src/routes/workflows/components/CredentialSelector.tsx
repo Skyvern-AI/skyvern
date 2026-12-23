@@ -1,21 +1,37 @@
+import { useState } from "react";
 import type { CredentialApiResponse } from "@/api/types";
 import { getHostname } from "@/util/getHostname";
 import { CredentialsModal } from "@/routes/credentials/CredentialsModal";
 import {
   CredentialModalTypes,
+  credentialTypeToModalType,
   useCredentialModalState,
 } from "@/routes/credentials/useCredentialModalState";
-import { CredentialCombobox } from "./CredentialCombobox";
+import {
+  CredentialCombobox,
+  type CredentialComboboxTriggerProps,
+} from "./CredentialCombobox";
 
 type Props = {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
   required?: boolean;
+  // Lists, and adds, only credentials of this type.
+  credentialType?: CredentialApiResponse["credential_type"];
+  triggerProps?: CredentialComboboxTriggerProps;
 };
 
-function CredentialSelector({ value, onChange, placeholder, required }: Props) {
+function CredentialSelector({
+  value,
+  onChange,
+  placeholder,
+  required,
+  credentialType,
+  triggerProps,
+}: Props) {
   const { setIsOpen, openModal } = useCredentialModalState();
+  const [addingTyped, setAddingTyped] = useState(false);
 
   const renderCredentialItem = (credential: CredentialApiResponse) => (
     <div className="space-y-2">
@@ -51,16 +67,29 @@ function CredentialSelector({ value, onChange, placeholder, required }: Props) {
         selectedCredentialId={value || undefined}
         onValueChange={(nextValue) => onChange(nextValue)}
         onAddNew={() => {
-          openModal(CredentialModalTypes.PASSWORD);
+          if (credentialType) setAddingTyped(true);
+          else openModal(CredentialModalTypes.PASSWORD);
         }}
         renderCredentialItem={renderCredentialItem}
         placeholder={placeholder}
-        triggerProps={{ "aria-required": required || undefined }}
+        query={{ credentialType }}
+        triggerProps={{
+          "aria-required": required || undefined,
+          ...triggerProps,
+        }}
       />
       <CredentialsModal
+        {...(credentialType
+          ? {
+              isOpen: addingTyped,
+              onOpenChange: setAddingTyped,
+              overrideType: credentialTypeToModalType(credentialType),
+            }
+          : {})}
         onCredentialCreated={(id) => {
           onChange(id);
-          setIsOpen(false);
+          if (credentialType) setAddingTyped(false);
+          else setIsOpen(false);
         }}
       />
     </>

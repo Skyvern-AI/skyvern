@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 import { ProxyLocation, RunEngine } from "@/api/types";
 
 import { isWorkflowBlockNode, type AppNode } from "./nodes";
+import type { CodeBlockNodeData } from "./nodes/CodeBlockNode/types";
 import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import type {
   WorkflowApiResponse,
@@ -19,6 +20,7 @@ import {
   getWorkflowBlocks,
   getWorkflowErrors,
   getUniqueLabelForExistingNode,
+  goalTextEditPatch,
   keepUneditedBlockFields,
   pendingGoalChangesOf,
   removeKeyFromNodesParameterKeys,
@@ -527,6 +529,38 @@ test("Gmail message ids are written only when set on a native account", () => {
   }
 });
 
+// Bug: a first Goal on a block with working code could not be saved without rebuilding that code.
+test("only a changed Goal holds Save for a rebuild: a first Goal describes the code already there", () => {
+  const typeInBursts = (data: Partial<CodeBlockNodeData>, texts: string[]) =>
+    texts.reduce<CodeBlockNodeData>(
+      (current, text) => ({ ...current, ...goalTextEditPatch(current, text) }),
+      { ...(codeBlock(null).data as CodeBlockNodeData), ...data },
+    );
+  const heldFor = (data: CodeBlockNodeData) =>
+    pendingGoalChangesOf([{ ...codeBlock(null), data } as AppNode]).map(
+      ({ goal, previousGoal }) => ({ goal, previousGoal }),
+    );
+  const noGoal = { prompt: null, userOwnedGoal: null };
+  const handEdited = { ...noGoal, codeEditedByHand: true };
+
+  const first = typeInBursts(handEdited, ["Download", "Download the invoice"]);
+  expect(first).toMatchObject({
+    prompt: "Download the invoice",
+    userOwnedGoal: true,
+    codeEditedByHand: false,
+  });
+  expect(heldFor(first)).toEqual([]);
+  expect(typeInBursts(handEdited, ["Download", ""])).toMatchObject(handEdited);
+
+  const unwritten = { ...noGoal, code: "# write your code here" };
+  expect(heldFor(typeInBursts(unwritten, ["Download"]))).toHaveLength(1);
+
+  const existing = { prompt: "Download the invoice" };
+  const held = [{ goal: "Archive it", previousGoal: "Download the invoice" }];
+  expect(heldFor(typeInBursts(existing, ["Archive it"]))).toEqual(held);
+  expect(heldFor(typeInBursts(existing, ["", "Archive it"]))).toEqual(held);
+});
+
 describe("withGoalUndoRecordsFrom", () => {
   const edited = {
     ...codeBlock(true),
@@ -536,6 +570,7 @@ describe("withGoalUndoRecordsFrom", () => {
         prompt: "Download the latest statement",
         userOwnedGoal: null,
         goalNeedsRegeneration: null,
+        codeEditedByHand: null,
       },
     },
   } as AppNode;

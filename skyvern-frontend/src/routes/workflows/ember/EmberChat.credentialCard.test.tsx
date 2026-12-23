@@ -66,6 +66,7 @@ const {
   credsFail,
   modalOverrideType,
   modalDefaultTestUrl,
+  modalAllowsFolder,
   modalEditingCredentialId,
   modalDefaultTotpType,
   toastFn,
@@ -147,6 +148,7 @@ const {
     credsFail: fail,
     modalOverrideType: { current: undefined as string | undefined },
     modalDefaultTestUrl: { current: undefined as string | undefined },
+    modalAllowsFolder: { current: undefined as boolean | undefined },
     modalEditingCredentialId: { current: undefined as string | undefined },
     modalDefaultTotpType: { current: undefined as string | undefined },
     toastFn: vi.fn(),
@@ -259,6 +261,7 @@ vi.mock("@/routes/credentials/CredentialsModal", () => ({
     defaultTestUrl,
     editingCredential,
     defaultTotpType,
+    allowFolderSelection,
   }: {
     isOpen?: boolean;
     onCredentialCreated?: (id: string, name?: string) => void;
@@ -266,9 +269,11 @@ vi.mock("@/routes/credentials/CredentialsModal", () => ({
     defaultTestUrl?: string;
     editingCredential?: { credential_id: string };
     defaultTotpType?: string;
+    allowFolderSelection?: boolean;
   }) => {
     modalOverrideType.current = overrideType;
     modalDefaultTestUrl.current = defaultTestUrl;
+    modalAllowsFolder.current = allowFolderSelection;
     modalEditingCredentialId.current = editingCredential?.credential_id;
     modalDefaultTotpType.current = defaultTotpType;
     return isOpen ? (
@@ -3238,7 +3243,8 @@ describe("EmberChat — credential card wiring", () => {
     expect(postStreaming).toHaveBeenCalledTimes(1);
   });
 
-  it("passes the pause frame's login URL to the modal as defaultTestUrl", async () => {
+  // Bug: the login form offers no folder, or an Escape in it stops the turn.
+  it("opens the login form with the pause frame's login URL and folders, and Escape there keeps the turn", async () => {
     await renderChat();
     await submit("build me a workflow");
     await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
@@ -3253,6 +3259,12 @@ describe("EmberChat — credential card wiring", () => {
     expect(modalDefaultTestUrl.current).toBe(
       "https://news.ycombinator.com/login",
     );
+    expect(modalAllowsFolder.current).toBe(true);
+
+    await act(async () => fireEvent.keyDown(document, { key: "Escape" }));
+    expect(
+      sansApiPost.mock.calls.filter(([path]) => path === "/ember/cancel"),
+    ).toEqual([]);
   });
 
   it("passes no defaultTestUrl for a terminal card (frame carries no URL)", async () => {

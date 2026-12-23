@@ -50,6 +50,7 @@ const editedBlock = {
       prompt: "Return the first provider's address",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
     },
   },
 } as AppNode;
@@ -199,6 +200,7 @@ describe("a Goal update offered after a hand code edit", () => {
           prompt: "Read the total",
           userOwnedGoal: false,
           goalNeedsRegeneration: false,
+          codeEditedByHand: null,
         },
       });
 

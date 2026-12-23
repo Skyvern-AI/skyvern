@@ -41,6 +41,7 @@ setup_app = typer.Typer(
 )
 
 _DEFAULT_REMOTE_URL = "https://api.skyvern.com/mcp/"
+_MCP_REMOTE_PACKAGE = "mcp-remote@0.19.0"
 _DEFAULT_CLAUDE_DESKTOP_BUNDLE_URL = (
     "https://github.com/Skyvern-AI/skyvern/raw/main/skyvern/cli/mcpb/releases/skyvern-claude-desktop.mcpb"
 )
@@ -113,7 +114,7 @@ def _build_remote_mcp_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL) -> dic
 
 def _build_mcp_remote_bridge_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL) -> dict:
     """Build an npx mcp-remote entry for clients that only support stdio (e.g. Claude Desktop)."""
-    args = ["mcp-remote", url]
+    args = [_MCP_REMOTE_PACKAGE, url]
     if api_key:
         args.extend(["--header", f"x-api-key:{api_key}"])
     return {
@@ -381,31 +382,19 @@ def _mask_secrets(entry: dict) -> dict:
     """Return a copy of an MCP config entry with API keys masked for display."""
     masked = copy.deepcopy(entry)
 
-    # Remote HTTP format: headers.x-api-key
-    if "headers" in masked and "x-api-key" in masked["headers"]:
-        key = masked["headers"]["x-api-key"]
-        masked["headers"]["x-api-key"] = _mask_key(key)
-
-    if "http_headers" in masked and "x-api-key" in masked["http_headers"]:
-        key = masked["http_headers"]["x-api-key"]
-        masked["http_headers"]["x-api-key"] = _mask_key(key)
-
-    # Local stdio format: env.SKYVERN_API_KEY
-    if "env" in masked and "SKYVERN_API_KEY" in masked["env"]:
-        key = masked["env"]["SKYVERN_API_KEY"]
-        masked["env"]["SKYVERN_API_KEY"] = _mask_key(key)
-
-    # OpenCode local stdio format: environment.SKYVERN_API_KEY
-    if "environment" in masked and "SKYVERN_API_KEY" in masked["environment"]:
-        key = masked["environment"]["SKYVERN_API_KEY"]
-        masked["environment"]["SKYVERN_API_KEY"] = _mask_key(key)
+    for field in ("headers", "http_headers", "env", "environment"):
+        if isinstance(masked.get(field), dict):
+            masked[field] = {
+                name: _mask_key(str(value)) if str(name).lower() in ("x-api-key", "skyvern_api_key") else value
+                for name, value in masked[field].items()
+            }
 
     # mcp-remote bridge format: args contain "x-api-key:..."
-    if "args" in masked:
+    if isinstance(masked.get("args"), list):
         masked["args"] = [
             (
-                "x-api-key:" + _mask_key(a[len("x-api-key:") :])
-                if isinstance(a, str) and a.startswith("x-api-key:")
+                a[: len("x-api-key:")] + _mask_key(a[len("x-api-key:") :])
+                if isinstance(a, str) and a.lower().startswith("x-api-key:")
                 else a
             )
             for a in masked["args"]

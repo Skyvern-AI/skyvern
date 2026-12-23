@@ -3020,6 +3020,8 @@ async def test_completed_missing_output_complete_fact_packet_reaches_ordinary_re
         workflow_definition_sha256=None,
         credits_used=0,
         cached_credits_used=0,
+        started_at=None,
+        finished_at=None,
     )
     block = WorkflowRunBlock(
         workflow_run_block_id="wrb_completed_missing_output",

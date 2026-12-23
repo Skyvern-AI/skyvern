@@ -439,16 +439,16 @@ function reloadFromSavedYaml(
 }
 
 describe("round-trip reorder → save → reload (M1 top-level)", () => {
-  test("new Power BI blocks serialize with the supported Nango source", () => {
+  test("new Power BI blocks serialize with the direct Microsoft source", () => {
     const node = createNode({ id: "new-powerbi" }, "powerBIQuery", "New query");
 
     if (node.type !== "powerBIQuery") {
       throw new Error("Expected a Power BI query node");
     }
-    expect(node.data.credentialSource).toBe("nango");
+    expect(node.data.credentialSource).toBe("native");
     expect(getWorkflowBlocks([node], [])[0]).toMatchObject({
       block_type: "powerbi_query",
-      credential_source: "nango",
+      credential_source: "native",
     });
   });
 

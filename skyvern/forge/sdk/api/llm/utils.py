@@ -4,12 +4,15 @@ import copy
 import io
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 import filetype
 import json_repair
 import litellm
 import structlog
+from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from PIL import Image
 
 from skyvern.constants import MAX_DECODED_IMAGE_PIXELS, MAX_IMAGE_BLOCKS, MAX_TOTAL_DECODED_IMAGE_PIXELS
@@ -29,6 +32,9 @@ LOG = structlog.get_logger()
 _PASS_THROUGH_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 _MAX_DECODED_IMAGE_FRAMES = MAX_IMAGE_BLOCKS
 
+GPT_ROUTE_PREFIXES = ("openai/responses/", "azure/responses/", "openai/", "azure/")
+_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?:-|$)")
+
 
 def is_anthropic_model(model: str) -> bool:
     try:
@@ -42,6 +48,44 @@ def uses_only_anthropic_models(llm_config: LLMConfig | LLMRouterConfig) -> bool:
     if isinstance(llm_config, LLMConfig):
         return is_anthropic_model(llm_config.model_name)
     return all(is_anthropic_model(deployment.litellm_params["model"]) for deployment in llm_config.model_list)
+
+
+def gpt_cache_model(model: str) -> str | None:
+    """The bare name of a GPT-5.6 or later model, which caches a prompt only up to a mark; None for any other."""
+    normalized = model.lower()
+    for prefix in GPT_ROUTE_PREFIXES:
+        if normalized.startswith(prefix):
+            normalized = normalized.removeprefix(prefix)
+            break
+    version = _GPT_VERSION.match(normalized)
+    if version is None or (int(version[1]), int(version[2] or 0)) < (5, 6):
+        return None
+    return normalized
+
+
+def _reaches_openai_itself(api_base: str | None) -> bool:
+    # A gateway may refuse the marks, and litellm also takes its address from OPENAI_BASE_URL or OPENAI_API_BASE.
+    return urlsplit(OpenAIGPTConfig.get_api_base(api_base) or "").hostname == "api.openai.com"
+
+
+def _caches_up_to_a_mark(model: str, params: Mapping[str, Any], model_info: Mapping[str, Any]) -> bool:
+    if model.startswith("azure/"):
+        # The route holds a deployment name, which does not have to match the model behind it.
+        served = model_info.get("model_name") or model_info.get("base_model") or ""
+        # Behind Azure's chat API, the GPT-5.6 deployments have not been tried with the marks.
+        return model.startswith("azure/responses/") and gpt_cache_model(served) is not None
+    return gpt_cache_model(model) is not None and _reaches_openai_itself(params.get("api_base"))
+
+
+def takes_openai_cache_marks(llm_config: LLMConfig | LLMRouterConfig) -> bool:
+    """Whether every deployment is a GPT-5.6 or later model at OpenAI or on Azure's Responses API."""
+    if isinstance(llm_config, LLMConfig):
+        params = llm_config.litellm_params or {}
+        return _caches_up_to_a_mark(llm_config.model_name, params, params.get("model_info") or {})
+    return all(
+        _caches_up_to_a_mark(deployment.litellm_params["model"], deployment.litellm_params, deployment.model_info)
+        for deployment in llm_config.model_list
+    )
 
 
 def is_image_message(message: dict[str, Any]) -> bool:

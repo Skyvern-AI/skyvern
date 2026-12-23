@@ -9,7 +9,7 @@ import type { AppNode } from "./nodes";
 // studio hides the editor pane with display:none, which re-measures every
 // loop/conditional header and would otherwise mark an untouched workflow
 // unsaved (SKY-13875). A remounted header also rewrites its unchanged height.
-const LAYOUT_MEASUREMENT_DATA_KEYS = new Set(["_headerHeight"]);
+export const LAYOUT_MEASUREMENT_DATA_KEYS = new Set(["_headerHeight"]);
 
 type UnknownRecord = Record<string, unknown>;
 

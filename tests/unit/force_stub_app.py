@@ -83,6 +83,8 @@ def create_forge_stub_app() -> ForgeApp:
     # making every wr_ alias read as a live sharer. Default to "no run is live" so tests must opt a run
     # into liveness explicitly (non-PBS ownership signal).
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.note_browser_use = MagicMock(return_value=None)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.shared_browser_secret_values = MagicMock(return_value=set())
     # Sync card-provenance predicate — an auto-mocked AsyncMock is truthy and would read every typed
     # secret as card data.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text = MagicMock(return_value=False)
@@ -112,6 +114,7 @@ def create_forge_stub_app() -> ForgeApp:
     base_agent_function = AgentFunction()
     # These synchronous hooks return a cache, lock, or turn ID, not an awaitable.
     for hook in (
+        "is_sign_in_provider_host",
         "new_ember_turn_id",
         "ember_credential_pause_cache",
         "ember_cancel_signals",
@@ -228,6 +231,7 @@ def create_forge_stub_app() -> ForgeApp:
     # Auto-mocked, the read-through would hand the Sheets routes a mock instead of the minted token.
     fake_app_module.AGENT_FUNCTION.get_or_mint_google_access_token = base_agent_function.get_or_mint_google_access_token
     fake_app_module.AGENT_FUNCTION.google_credential_access = base_agent_function.google_credential_access
+    fake_app_module.AGENT_FUNCTION.can_share_google_credentials = base_agent_function.can_share_google_credentials
     fake_app_module.AGENT_FUNCTION.refresh_google_credential = base_agent_function.refresh_google_credential
     fake_app_module.AGENT_FUNCTION.google_client_config_requires_shared_lock = (
         base_agent_function.google_client_config_requires_shared_lock

@@ -57,10 +57,12 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     LLMOutputTruncatedError,
     LLMProviderError,
     LLMProviderErrorRetryableTask,
+    VisionModelRequiredError,
     WithheldProviderError,
     withhold_provider_text,
 )
 from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier
+from skyvern.forge.sdk.api.llm.litellm_prompt_cache import carry_openai_prompt_cache_fields
 from skyvern.forge.sdk.api.llm.litellm_transport import configure_litellm_transport
 from skyvern.forge.sdk.api.llm.litellm_usage import use_anthropic_reported_thinking_tokens
 from skyvern.forge.sdk.api.llm.model_usage import (
@@ -77,6 +79,7 @@ from skyvern.forge.sdk.api.llm.utils import (
     llm_messages_builder_with_history,
     loads_with_repair,
     parse_api_response,
+    takes_openai_cache_marks,
     uses_only_anthropic_models,
 )
 from skyvern.forge.sdk.artifact.manager import BulkArtifactCreationRequest
@@ -112,6 +115,7 @@ from skyvern.utils.url_validators import validate_fetch_url
 # models shim can import without litellm. Legacy LLM calls enter this module.
 configure_litellm_transport()
 use_anthropic_reported_thinking_tokens()
+carry_openai_prompt_cache_fields()
 
 LOG = structlog.get_logger()
 _HASHED_HREF_PLACEHOLDER = re.compile(r"\{\{\s*(_[0-9a-f]{64})\s*\}\}")
@@ -387,6 +391,28 @@ LLM_REQUEST_COMPLETED_EVENT = "llm.request.completed"
 
 EXTRACT_ACTION_PROMPT_NAME = "extract-actions"
 CHECK_USER_GOAL_PROMPT_NAMES = {"check-user-goal", "check-user-goal-with-termination", "check-user-goal-after-click"}
+# GPT-5.6 and later bill an automatic cache write of the whole prompt at 1.25x input. Calls of these prompts read at
+# most 3% of it back (a month of production), so only the parts that we mark are cached.
+PROMPT_NAMES_WITHOUT_AUTOMATIC_CACHE = frozenset(
+    {
+        EXTRACT_ACTION_PROMPT_NAME,
+        *CHECK_USER_GOAL_PROMPT_NAMES,
+        "auto-completion-choose-option",
+        "auto-completion-potential-answers",
+        "check-phone-number-format",
+        "custom-select",
+        "decisive-criterion-validate",
+        "extract-information",
+        "extract-information-from-file-text",
+        "extract-text-captcha-element",
+        "parse-input-or-select-context",
+        "single-click-action",
+        "summarize-max-retries-reason",
+        "surface-user-defined-errors",
+        "taskv3-terminate-premise-check",
+        "taskv3-unlisted-outcome-check",
+    }
+)
 # Prompts whose system prompt is identical across calls, so Anthropic can serve it from the prompt cache.
 CACHED_SYSTEM_PROMPT_NAMES = {"failure_classifier_shadow"}
 # In the check-user-goal templates, everything from the first of these sections on changes between calls.
@@ -396,13 +422,13 @@ _CHECK_USER_GOAL_PER_CALL_SECTIONS = (
     "\nElements on the page:\n",
 )
 VISION_REQUIRED_PROMPT_NAMES = {
+    "extract-text-from-image",
     "workflow-copilot-video-perception",
     "workflow-copilot-video-secret-safety",
 }
 VISION_FALLBACK_PROMPT_NAMES = {
     "anthropic-cua",
     "css-shape-convert",
-    "extract-text-from-image",
     "solve-arithmetic-captcha",
     "solve-dice-captcha",
     "ui-tars-system-prompt",
@@ -416,6 +442,8 @@ DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
         "extract-information-from-file-text",
         "extract-text-from-image",
         "match-email",
+        "match-emails",
+        "parse-otp-login",
         "pdf-fill-field-mapping",
         "pdf-fill-flat-placement",
         "split-pdf",
@@ -781,7 +809,7 @@ def _llm_screenshots_for_call(
     step: Step | None = None,
 ) -> list[bytes] | None:
     if screenshots and prompt_name in VISION_REQUIRED_PROMPT_NAMES and not llm_config.supports_vision:
-        raise ValueError(f"Prompt {prompt_name!r} requires a vision-capable model")
+        raise VisionModelRequiredError()
     if not llm_config.supports_vision:
         return None
     if context and not context.llm_screenshots_enabled_for_prompt(
@@ -1388,7 +1416,9 @@ class LLMAPIHandlerFactory:
                     return False
                 content.insert(0, marked_static_block)
             if task_prompt and len(content) > 1:
-                LLMAPIHandlerFactory._mark_cached_prefix(content, 1, task_prompt)
+                LLMAPIHandlerFactory._mark_cached_prefix(
+                    content, 1, task_prompt, {"cache_control": {"type": "ephemeral"}}
+                )
             return True
         return False
 
@@ -1402,23 +1432,42 @@ class LLMAPIHandlerFactory:
         return {"role": "system", "content": [block]}
 
     @staticmethod
-    def _cache_check_user_goal_prefix_for_anthropic(messages: list[dict[str, Any]]) -> bool:
+    def _mark_prompt_for_openai(
+        messages: list[dict[str, Any]], prompt_name: str, static_prompt: str | None, task_prompt: str | None
+    ) -> bool:
+        mark = {"prompt_cache_breakpoint": {"mode": "explicit"}}
+        if prompt_name in CHECK_USER_GOAL_PROMPT_NAMES:
+            return LLMAPIHandlerFactory._cache_check_user_goal_prefix(messages, mark)
+        if prompt_name != EXTRACT_ACTION_PROMPT_NAME or not static_prompt:
+            return False
+        content = next((message["content"] for message in messages if message["role"] == "user"), None)
+        # The blank line between the two parts stays in the first block, so the blocks join to the exact prompt.
+        if not isinstance(content, list) or not LLMAPIHandlerFactory._mark_cached_prefix(
+            content, 0, f"{static_prompt.rstrip()}\n\n", mark
+        ):
+            return False
+        if task_prompt:
+            LLMAPIHandlerFactory._mark_cached_prefix(content, 1, task_prompt, mark)
+        return True
+
+    @staticmethod
+    def _cache_check_user_goal_prefix(messages: list[dict[str, Any]], mark: dict[str, Any]) -> bool:
         user_message = next((message for message in messages if message.get("role") == "user"), None)
         content = user_message.get("content") if user_message else None
         if not isinstance(content, list) or not content or content[0].get("type") != "text":
             return False
         text = content[0].get("text", "")
         cut = min((at for at in map(text.find, _CHECK_USER_GOAL_PER_CALL_SECTIONS) if at > 0), default=0)
-        return cut > 0 and LLMAPIHandlerFactory._mark_cached_prefix(content, 0, text[:cut])
+        return cut > 0 and LLMAPIHandlerFactory._mark_cached_prefix(content, 0, text[:cut], mark)
 
     @staticmethod
-    def _mark_cached_prefix(content: list[dict[str, Any]], index: int, prefix: str) -> bool:
+    def _mark_cached_prefix(content: list[dict[str, Any]], index: int, prefix: str, mark: dict[str, Any]) -> bool:
         block = content[index]
         text = block.get("text", "")
         if block.get("type") != "text" or not text.startswith(prefix) or len(text) <= len(prefix):
             return False
         content[index : index + 1] = [
-            {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": prefix, **mark},
             {**block, "text": text[len(prefix) :]},
         ]
         return True
@@ -2226,7 +2275,7 @@ class LLMAPIHandlerFactory:
             _llm_span.set_attribute("handler_type", "router_with_fallback")
 
             if parameters is None:
-                parameters = LLMAPIHandlerFactory.get_api_parameters(llm_config)
+                parameters = LLMAPIHandlerFactory.get_api_parameters(llm_config, prompt_name)
 
             # Apply thinking budget optimization if settings are available
             thinking_budget_settings = _THINKING_BUDGET_SETTINGS.get()
@@ -2365,9 +2414,20 @@ class LLMAPIHandlerFactory:
                     if (
                         prompt_name in CHECK_USER_GOAL_PROMPT_NAMES
                         and uses_only_anthropic_models(llm_config)
-                        and LLMAPIHandlerFactory._cache_check_user_goal_prefix_for_anthropic(messages)
+                        and LLMAPIHandlerFactory._cache_check_user_goal_prefix(
+                            messages, {"cache_control": {"type": "ephemeral"}}
+                        )
                     ):
                         LOG.info("Applied Anthropic prompt caching", sampling=True)
+                    if takes_openai_cache_marks(llm_config) and LLMAPIHandlerFactory._mark_prompt_for_openai(
+                        messages,
+                        prompt_name,
+                        redacted_cached_static_prompt,
+                        _redact_prompt_text(context.cached_task_prompt, secret_values, placeholder_ids)
+                        if context
+                        else None,
+                    ):
+                        LOG.info("Applied OpenAI prompt cache marks", prompt_name=prompt_name, sampling=True)
                     if (
                         context
                         and redacted_cached_static_prompt
@@ -3106,7 +3166,7 @@ class LLMAPIHandlerFactory:
             _llm_span.set_attribute("prompt_name", prompt_name)
             active_parameters = dict(base_parameters or {})
             if parameters is None:
-                parameters = LLMAPIHandlerFactory.get_api_parameters(llm_config)
+                parameters = LLMAPIHandlerFactory.get_api_parameters(llm_config, prompt_name)
 
             active_parameters.update(parameters)
             if llm_config.litellm_params:  # type: ignore
@@ -3243,15 +3303,27 @@ class LLMAPIHandlerFactory:
                     if (
                         prompt_name in CHECK_USER_GOAL_PROMPT_NAMES
                         and uses_only_anthropic_models(llm_config)
-                        and LLMAPIHandlerFactory._cache_check_user_goal_prefix_for_anthropic(messages)
+                        and LLMAPIHandlerFactory._cache_check_user_goal_prefix(
+                            messages, {"cache_control": {"type": "ephemeral"}}
+                        )
                     ):
                         LOG.info("Applied Anthropic prompt caching", sampling=True)
+                    if takes_openai_cache_marks(llm_config) and LLMAPIHandlerFactory._mark_prompt_for_openai(
+                        messages,
+                        prompt_name,
+                        redacted_cached_static_prompt,
+                        _redact_prompt_text(context.cached_task_prompt, secret_values, placeholder_ids)
+                        if context
+                        else None,
+                    ):
+                        LOG.info("Applied OpenAI prompt cache marks", prompt_name=prompt_name, sampling=True)
                     if (
                         context
                         and redacted_cached_static_prompt
                         and prompt_name == EXTRACT_ACTION_PROMPT_NAME  # Only inject for extract-actions
                         and isinstance(llm_config, LLMConfig)
                         and isinstance(llm_config.model_name, str)
+                        and not takes_openai_cache_marks(llm_config)
                     ):
                         # Check if this is an OpenAI model
                         if (
@@ -3742,7 +3814,7 @@ class LLMAPIHandlerFactory:
             )
 
     @staticmethod
-    def get_api_parameters(llm_config: LLMConfig | LLMRouterConfig) -> dict[str, Any]:
+    def get_api_parameters(llm_config: LLMConfig | LLMRouterConfig, prompt_name: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {}
         if not llm_config.model_name.startswith(("ollama/", "ollama_chat/")):
             # OLLAMA does not support max_completion_tokens
@@ -3773,6 +3845,9 @@ class LLMAPIHandlerFactory:
         # the unknown `safety_settings` param and break the fallback hop. SKY-11766.
         if not isinstance(llm_config, LLMRouterConfig) and "gemini" in llm_config.model_name.lower():
             params["safety_settings"] = GEMINI_SAFETY_SETTINGS
+
+        if prompt_name in PROMPT_NAMES_WITHOUT_AUTOMATIC_CACHE and takes_openai_cache_marks(llm_config):
+            params["extra_body"] = {"prompt_cache_options": {"mode": "explicit"}}
 
         return params
 
@@ -4146,9 +4221,9 @@ class LLMCaller:
         # handler_type distinguishes the three LLM entry points that share
         # the skyvern.llm.request span name. Dashboards filter on this attr.
         _llm_span.set_attribute("handler_type", "direct_call")
-        active_parameters = self.base_parameters or {}
+        active_parameters = dict(self.base_parameters or {})
         if parameters is None:
-            parameters = LLMAPIHandlerFactory.get_api_parameters(self.llm_config)
+            parameters = LLMAPIHandlerFactory.get_api_parameters(self.llm_config, prompt_name)
 
         active_parameters.update(parameters)
         if extra_parameters:

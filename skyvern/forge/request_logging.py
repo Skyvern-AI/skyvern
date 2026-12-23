@@ -49,8 +49,9 @@ LOG = structlog.get_logger()
 _SENSITIVE_ENDPOINTS = {
     "PUT /v1/webhooks/headers",
     # The internal Power BI hops carry a run capability and customer query/result data.
-    "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/powerbi/native-query",
+    # Removed, but a worker from an earlier release still calls it, and a POST that 404s still logs its body.
+    "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/gmail/inbox",
     "POST /api/v1/internal/gmail/organize",
     "POST /api/v1/internal/gmail/send",
@@ -104,8 +105,11 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/drive/list",
     "POST /api/v1/internal/drive/download",
 }
+# Webhook senders each name their own signature header, so no list of exact names can be complete.
+_SENSITIVE_HEADER_NAME_PARTS = ("signature", "secret", "hmac")
 # Covers /events and every sender-specific receiver, such as /standard-webhook-events.
-_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
+SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
+_APP_EVENT_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/app-events/[^/]+$")
 _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
@@ -124,8 +128,13 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
     re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
+    # Account deletion confirmations carry the emailed single-use token.
+    re.compile(
+        r"^POST /(?:api/)?v1/(?:organizations/[^/]+/account-deletion|internal/account-deletion/[^/]+)/[^/]+/confirm$"
+    ),
     # Signed trigger events contain arbitrary caller-provided payloads.
-    _SIGNED_TRIGGER_RECEIVER_ENDPOINT,
+    SIGNED_TRIGGER_RECEIVER_ENDPOINT,
+    _APP_EVENT_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.
     re.compile(r"^[^ ]+ /api/v1/skyplane(?:/.*)?$"),
     # Ember chat bodies can hold pasted credentials before the route's safety screen runs. Old paths stay listed
@@ -189,6 +198,7 @@ _RUN_PAYLOAD_ID_RE = re.compile(r"^[a-z]{1,5}_[0-9]+$")
 _RUN_PAYLOAD_ROOT = object()
 _STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
 _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
+    _APP_EVENT_RECEIVER_ENDPOINT,
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
     re.compile(
         r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
@@ -197,6 +207,7 @@ _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
+    # The route is gone, but old benchmark checkouts still POST screenshot batches here; never buffer them for the log.
     re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
 )
 _MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
@@ -493,7 +504,8 @@ def integration_platform_from_user_agent(user_agent: str | None) -> str | None:
 def _sanitize_headers(headers: typing.Mapping[str, str]) -> dict[str, str]:
     sanitized: dict[str, str] = {}
     for key, value in headers.items():
-        if key.lower() in SENSITIVE_HEADERS:
+        name = key.lower()
+        if name in SENSITIVE_HEADERS or any(part in name for part in _SENSITIVE_HEADER_NAME_PARTS):
             continue
         sanitized[key] = value
     return sanitized
@@ -559,7 +571,7 @@ def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = N
 def _route_owns_request_body(request: Request) -> bool:
     endpoint = f"{request.method.upper()} {request.url.path.rstrip('/')}"
     if (
-        _SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
+        SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
         or _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT.fullmatch(endpoint)
         or endpoint == _STRIPE_WEBHOOK_ENDPOINT
         or any(pattern.fullmatch(endpoint) for pattern in _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS)

@@ -70,6 +70,7 @@ from skyvern.forge.taskv3.loop import (
     COMPLETION_GATE_REFUSAL,
     DOWNLOAD_FAILURE_MAX_LINES,
     DOWNLOAD_NO_FILE_FACT,
+    EFFECT_UNKNOWN_DATA_KEY,
     FAILURE_EVIDENCE_MIN_DEADLINE_HEADROOM_SECONDS,
     FAILURE_EVIDENCE_MIN_TOOL_CALLS,
     FAILURE_EVIDENCE_MIN_TURNS,
@@ -270,6 +271,13 @@ def _toggle_selectors_probe(
         return args.get("selector") in toggles
 
     return probe
+
+
+# What `type` returns when a write ran out of time and the field is still changing or cannot be read.
+_TIMED_OUT_WRITE_DATA = {
+    EFFECT_UNKNOWN_DATA_KEY: "an earlier call in this batch ran out of time, and the browser may still be typing its "
+    "text into whichever field has the focus — re-observe before re-queuing these"
+}
 
 
 def _erroring_tool(
@@ -2249,7 +2257,7 @@ async def test_a_menu_opening_click_is_a_precursor_like_a_hover() -> None:
     ],
     ids=["not_achieved", "achieved", "impossible", "judge_skipped", "judge_raises"],
 )
-@pytest.mark.parametrize("entry", ["typed", "type_failed"])
+@pytest.mark.parametrize("entry", ["typed", "type_failed", "type_timed_out"])
 async def test_a_precursor_that_committed_needs_the_judges_not_achieved_for_another_round(
     verdict: GoalVerdict | None, granted: bool, entry: str
 ) -> None:
@@ -2269,7 +2277,9 @@ async def test_a_precursor_that_committed_needs_the_judges_not_achieved_for_anot
         [
             _recording_tool("type", types, billable=True)
             if entry == "typed"
-            else _erroring_tool("type", types, billable=True),
+            else _erroring_tool(
+                "type", types, billable=True, error_data=_TIMED_OUT_WRITE_DATA if entry == "type_timed_out" else None
+            ),
             _flaky_click(clicks, fail_first=0),
             make_finish_tool(),
         ],
@@ -2287,7 +2297,17 @@ async def test_a_precursor_that_committed_needs_the_judges_not_achieved_for_anot
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "landed", ["ok_url_unchanged", "failed_page_moved", "failed_select_moved_url", "failed_enter", "click_unverified"]
+    "landed",
+    [
+        "ok_url_unchanged",
+        "failed_page_moved",
+        "failed_select_moved_url",
+        "failed_enter",
+        "click_unverified",
+        "timed_out_write_page_moved",
+        "timed_out_write_page_unread",
+        "timed_out_write_enter",
+    ],
 )
 async def test_no_round_is_reserved_after_a_call_that_may_have_submitted_or_left_the_page(landed: str) -> None:
     # A click that did not move the URL may have submitted, and a failed call that moved the page left it; another
@@ -2303,8 +2323,22 @@ async def test_no_round_is_reserved_after_a_call_that_may_have_submitted_or_left
         click = _erroring_tool("click", clicks, billable=True, error_data={CLICK_DISPATCHED_DATA_KEY: True})
     elif landed == "failed_select_moved_url":
         click = _erroring_tool("select_option", clicks, billable=True, error_data={"page_transitioned": True})
+    elif landed.startswith("timed_out_write"):
+        tool_name = "type"
+        call_args = {"selector": "#answer", "text": "an answer", "press_enter": landed == "timed_out_write_enter"}
+        click = _erroring_tool("type", clicks, billable=True, error_data=_TIMED_OUT_WRITE_DATA)
     else:
         click = _erroring_tool("press_key", clicks, billable=True)
+    # A write that may still be landing is judged by what the page shows after it: moved, unreadable, or unchanged.
+    readings = {"timed_out_write_page_moved": ["doc-1", "doc-2"], "timed_out_write_page_unread": ["doc-1", None]}.get(
+        landed, ["doc-1"]
+    )
+    reads: list[str | None] = []
+
+    async def probe() -> str | None:
+        reads.append(readings[min(len(reads), len(readings) - 1)])
+        return reads[-1]
+
     check, asked = _scripted_block_check(_NOT_ACHIEVED)
     script = [[(tool_name, call_args)], [(tool_name, call_args)], [(tool_name, call_args)]]
     with capture_logs() as logs:
@@ -2315,6 +2349,7 @@ async def test_no_round_is_reserved_after_a_call_that_may_have_submitted_or_left
             block_completion_check=check,
             max_action_steps=1,
             target_action_reserve=ACTION_BLOCK_TARGET_ACTION_RESERVE,
+            page_probe=probe if landed.startswith("timed_out_write") else None,
         )
 
     assert outcome.status == "budget_exhausted"
@@ -3067,6 +3102,7 @@ async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch() 
     [
         ({"stop_batch": True}, "left a list open"),
         ({"stop_batch": True, "page_state_changed": True}, "changed the page"),
+        (_TIMED_OUT_WRITE_DATA, "may still be typing its text into whichever field has the focus"),
     ],
 )
 async def test_a_batch_stopped_for_an_open_list_tells_the_skipped_calls_why(data: dict[str, Any], said: str) -> None:
@@ -15573,17 +15609,16 @@ async def test_a_credential_runs_out_of_budget_even_from_a_new_field() -> None:
         outcome, caller = await _run(script, tools)
 
     assert [args.get("text") for name, args in calls if name == "type"] == [_USERNAME, _PASSWORD, _PASSWORD]
-    assert [e["tool"] for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT] == ["type"]
+    refusals = [e for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT]
+    assert [(e["tool"], e["limit"]) for e in refusals] == [("type", 2)]
     refusal = next(
         m
         for m in caller.message_history
         if m.get("role") == "tool" and m["name"] == "type" and m["content"].startswith("refused")
     )
-    # The model must be told the rule and given an exit, or it thrashes against the guard for the
-    # rest of its budget -- the failure mode the guard exists to remove. The promise is "not
-    # ENTERED again", which is what an entry-anchored guard can actually keep.
-    assert "will not be entered again" in refusal["content"]
-    assert "Finish with a status" in refusal["content"]
+    # The model is told what was counted and the limit, never that the site rejected the value: the count is no proof.
+    assert "2 times in this task" in refusal["content"] and "the limit is 2." in refusal["content"]
+    assert "not accepted" not in refusal["content"]
     assert outcome.status == "failed", outcome.reason
 
 
@@ -15724,7 +15759,8 @@ async def test_a_login_identifier_past_its_own_budget_is_refused() -> None:
         outcome, _ = await _run(script, tools, login_identifier_tokens=_issued_identifiers, max_turns=40)
 
     assert [args.get("text") for name, args in calls if name == "type"] == [_USERNAME] * budget
-    assert [e["tool"] for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT] == ["type"]
+    refusals = [e for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT]
+    assert [(e["tool"], e["limit"]) for e in refusals] == [("type", budget)]
     assert outcome.status == "failed", outcome.reason
 
 

@@ -37,7 +37,8 @@ from anthropic.tools.computer import (
 from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock
 
 from skyvern.assist.helper import Helper, HelperError, HelperGone
-from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, OPENROUTER_URL, run_openrouter_loop
+from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, run_openrouter_loop
+from skyvern.assist.providers import CHAT_PROVIDERS, PROVIDER_NAMES, ChatProvider
 from skyvern.assist.replay import Recorder, ReplayExhausted
 from skyvern.assist.session import Session, save_workflow
 from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, SkyvernAccount, account_tools, shown_value
@@ -1008,17 +1009,17 @@ def error_text(error: ToolError) -> str:
 
 @dataclass
 class Provider:
-    """Where the model runs: Anthropic's API (the default), OpenRouter, or Skyvern's hosted model."""
+    """Where the model runs: Anthropic's API (the default), a provider of CHAT_PROVIDERS, or Skyvern's hosted model."""
 
     name: str
     api_key: str
     model: str
-    # Set for Skyvern's hosted models, which bill to the Skyvern account instead of the provider key.
+    # The API's address; None is Anthropic's own.
     base_url: str | None = None
 
     @property
     def messages_api(self) -> bool:
-        """Anthropic, and Skyvern's Claude models; Skyvern's other models and OpenRouter speak chat completions."""
+        """Anthropic, and Skyvern's Claude models; the rest speak an OpenAI-style API."""
         if self.name == "skyvern":
             return self.model in ("", SKYVERN_OPTIMIZED) or self.model.startswith("claude-")
         return self.name == "anthropic"
@@ -1027,13 +1028,17 @@ class Provider:
     def chat_url(self) -> str:
         if self.name == "skyvern":
             return skyvern_chat_url()
-        return OPENROUTER_URL
+        return f"{self.base_url}/{'responses' if self.chat.responses_api else 'chat/completions'}"
+
+    @property
+    def chat(self) -> ChatProvider:
+        return CHAT_PROVIDERS.get(self.name) or ChatProvider("Skyvern", "SKYVERN_API_KEY")
 
     @property
     def chat_auth(self) -> dict[str, str]:
         if self.name == "skyvern":
             return {"x-api-key": self.api_key}
-        return {"Authorization": f"Bearer {self.api_key}"}
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
 
 def anthropic_client(api_key: str, base_url: str | None = None) -> AsyncAnthropic:
@@ -1068,11 +1073,24 @@ def pick_provider(provider: str | None, model: str | None) -> Provider | str:
         if not anthropic_key:
             return "Set SKYVERN_API_KEY or ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
         return Provider("anthropic", anthropic_key, model or DEFAULT_MODEL)
-    if name == "openrouter":
-        if not openrouter_key:
-            return "Set OPENROUTER_API_KEY to your OpenRouter API key."
-        return Provider("openrouter", openrouter_key, model or DEFAULT_OPENROUTER_MODEL)
-    return f"Unknown provider {name!r}: use skyvern, anthropic or openrouter."
+    if name in CHAT_PROVIDERS:
+        return pick_chat_provider(name, model)
+    return f"Unknown provider {name!r}: use one of {', '.join(PROVIDER_NAMES)}."
+
+
+def pick_chat_provider(name: str, model: str | None) -> Provider | str:
+    chat = CHAT_PROVIDERS[name]
+    key = os.environ.get(chat.key_env, "")
+    if chat.key_required and not key:
+        return f"Set {chat.key_env} to your {chat.label} API key."
+    base_url = (chat.custom_base_url and os.environ.get("SKYVERN_ASSIST_BASE_URL")) or chat.base_url
+    if not base_url:
+        return f"Set SKYVERN_ASSIST_BASE_URL to the address of your {chat.label} API."
+    if not model and name == "openrouter":
+        model = DEFAULT_OPENROUTER_MODEL
+    if not model:
+        return f"Pick a model for {chat.label} with --model or SKYVERN_ASSIST_MODEL."
+    return Provider(name, key, model, base_url.rstrip("/"))
 
 
 def api_error_text(error: APIStatusError | APIConnectionError) -> str:
@@ -1262,11 +1280,10 @@ async def run_model_loop(
     if not provider.messages_api:
         result = await control.until_stopped(
             run_openrouter_loop(
-                api_key=provider.api_key,
                 model=provider.model,
                 url=provider.chat_url,
                 auth=provider.chat_auth,
-                label="Skyvern" if provider.name == "skyvern" else "OpenRouter",
+                chat=provider.chat,
                 system=system,
                 request=request,
                 first=first,

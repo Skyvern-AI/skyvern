@@ -24,13 +24,19 @@ from skyvern.services.email.gmail_client import (
     raw_message_passes,
     received_after_query,
 )
-from skyvern.services.email.response_limits import EMAIL_MAX_RETAINED_BODY_BYTES, body_bytes
+from skyvern.services.email.response_limits import (
+    EMAIL_MAX_RETAINED_BODY_BYTES,
+    body_bytes,
+    run_side_by_side,
+)
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 
 GMAIL_SEND_URL = "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send"
 GMAIL_SEND_TIMEOUT_SECONDS = 120.0
 # Gmail's documented ceiling for an uploaded message.
 GMAIL_MAX_MESSAGE_BYTES = 35 * 1024 * 1024
+# Gmail limits the requests that a mailbox takes at a time, but names no number.
+_READS_AT_ONCE = 4
 # google.rpc.Code names: the only provider text kept from a rejected send.
 _GOOGLE_RPC_CODES = frozenset(
     {
@@ -394,38 +400,34 @@ async def list_folder_messages(
             access_token=access_token,
             params=params,
         )
-        messages: list[EmailMessage] = []
+        message_ids = [
+            ref["id"]
+            for ref in (payload.get("messages") or [])[:100]
+            if isinstance(ref, dict) and isinstance(ref.get("id"), str) and ref["id"] not in exclude_ids
+        ]
         retained_body_bytes = 0
-        for ref in (payload.get("messages") or [])[:100]:
-            if len(messages) >= max_results_clamped:
-                break
-            message_id = ref.get("id") if isinstance(ref, dict) else None
-            if not isinstance(message_id, str) or message_id in exclude_ids:
-                continue
+
+        async def read(message_id: str) -> EmailMessage | None:
+            nonlocal retained_body_bytes
+            url = f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}"
             try:
                 message = await get_json(
                     client_,
-                    f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
+                    url,
                     access_token=access_token,
                     params={"format": "full" if include_body or include_attachments else "metadata"},
                 )
             except GmailAPIError as exc:
                 if exc.code != "message_too_large":
                     raise
-                if check_metadata:
-                    metadata = await get_json(
-                        client_,
-                        f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
-                        access_token=access_token,
-                        params={"format": "metadata"},
-                    )
-                    if not passes(metadata):
-                        continue
+                if check_metadata and not passes(
+                    await get_json(client_, url, access_token=access_token, params={"format": "metadata"})
+                ):
+                    return None
                 # Same marker the connected-account read uses, so the block lists it as skipped.
-                messages.append(EmailMessage(id=message_id, attachment_list_error="message_too_large"))
-                continue
+                return EmailMessage(id=message_id, attachment_list_error="message_too_large")
             if not passes(message):
-                continue
+                return None
             normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
             if normalized:
                 retained_body_bytes += body_bytes(normalized)
@@ -436,7 +438,13 @@ async def list_folder_messages(
                         message="The matching emails are too large to read together; lower max_results or "
                         "narrow the sender, subject or date filters",
                     )
-                messages.append(normalized)
+            return normalized
+
+        messages: list[EmailMessage] = []
+        while message_ids and (missing := max_results_clamped - len(messages)) > 0:
+            # Only as many as are still missing: each read counts against the mailbox's limit per minute.
+            batch, message_ids = message_ids[:missing], message_ids[missing:]
+            messages += [message for message in await run_side_by_side(read, batch, at_once=_READS_AT_ONCE) if message]
         return messages
 
     try:

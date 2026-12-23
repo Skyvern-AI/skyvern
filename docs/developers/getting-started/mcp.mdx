@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's hosted MCP server gives your AI client 129 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -164,7 +164,7 @@ If Claude says Skyvern needs authorization, the key is missing: open **Settings 
   "mcpServers": {
     "Skyvern": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://api.skyvern.com/mcp/", "--header", "x-api-key:${SKYVERN_API_KEY}"],
+      "args": ["-y", "mcp-remote@0.19.0", "https://api.skyvern.com/mcp/", "--header", "x-api-key:${SKYVERN_API_KEY}"],
       "env": { "SKYVERN_API_KEY": "YOUR_SKYVERN_API_KEY" }
     }
   }
@@ -309,15 +309,15 @@ Other tools cover tabs, iframes, file upload, network and console inspection, br
 
 ### Limit the tool list with scopes
 
-131 tools is a lot of context for some clients. A scope serves a smaller set:
+The full list of tools is a lot of context for some clients. A scope serves a smaller set:
 
-| Scope | Tools | Use it to |
+| Scope | Tools (about) | Use it to |
 |---|---:|---|
-| `all` (default) | 131 | Everything |
-| `operate` | 40 | Run, monitor and inspect agents that already exist, act on their Findings, and ask Ember to build. No browser tools. |
-| `build` | 72 | Create and edit agents, with a browser for inspecting pages |
+| `all` (default) | 130 | Everything |
+| `operate` | 40 | Create, run and monitor agents, act on their Findings, and ask Ember to build. No browser tools. |
+| `build` | 70 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
-| `lean` | 34 | A small browser set with direct actions and schema-constrained output |
+| `lean` | 35 | A small browser set with direct actions and schema-constrained output |
 
 On the hosted server, use a scoped URL such as `https://api.skyvern.com/mcp/x/operate`, or keep the normal URL and send the header `X-Skyvern-Scope: operate`. For a local server, pass `--scope operate` to `skyvern run mcp`.
 

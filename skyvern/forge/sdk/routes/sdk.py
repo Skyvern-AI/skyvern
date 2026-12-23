@@ -7,6 +7,7 @@ from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPage
 from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
+    BrowserSessionNotFound,
     MissingBrowserStatePage,
     MissingElement,
     MissingElementDict,
@@ -115,13 +116,11 @@ async def _run_sdk_action(
     browser_address = action_request.browser_address
     action = action_request.action
 
-    # The touch is intentionally unscoped, so validate this client-supplied id before any task is
-    # persisted; a failed lookup cannot leave a non-terminal task behind.
-    renewable_session_id = browser_session_id
-    if renewable_session_id and not await app.DATABASE.browser_sessions.get_persistent_browser_session(
-        renewable_session_id, organization_id
+    # Check session ownership before storing a task so a failed lookup leaves no unfinished task.
+    if browser_session_id and not await app.DATABASE.browser_sessions.get_persistent_browser_session(
+        browser_session_id, organization_id
     ):
-        renewable_session_id = None
+        raise BrowserSessionNotFound(browser_session_id)
 
     # Use existing workflow_run_id if provided, otherwise create a new one
     created_workflow_run = not action_request.workflow_run_id
@@ -207,11 +206,11 @@ async def _run_sdk_action(
     # refcount and leave a permanent liveness ghost that vetoes a real run's terminal browser
     # close.
     try:
-        if renewable_session_id is not None:
+        if browser_session_id:
             try:
                 # The synthetic run owns no session lease. Await its first stamp before context setup or
                 # browser work; the initial write is also part of the task's handled failure span.
-                await app.BROWSER_MANAGER.begin_session_activity_renewal(renewable_session_id)
+                await app.BROWSER_MANAGER.begin_session_activity_renewal(browser_session_id)
             except Exception as e:
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
@@ -516,8 +515,8 @@ async def _run_sdk_action(
             result=result,
         )
     finally:
-        if renewable_session_id is not None:
-            app.BROWSER_MANAGER.end_session_activity_renewal(renewable_session_id)
+        if browser_session_id:
+            app.BROWSER_MANAGER.end_session_activity_renewal(browser_session_id)
         # Remove the run-context only once the last concurrent run_action for this run finishes.
         # A client-provided workflow_run_id is shared across sibling calls, so an unconditional
         # removal would yank the context out from under an in-flight sibling; never removing it

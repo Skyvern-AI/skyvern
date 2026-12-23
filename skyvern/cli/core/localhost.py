@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
+from skyvern.exceptions import InvalidUrl
+from skyvern.utils.url_validators import canonical_navigation_host
 
 _LOCALHOST_HOSTNAMES = frozenset(
     {
@@ -18,8 +19,6 @@ _LOCALHOST_HOSTNAMES = frozenset(
 def is_localhost_url(url: str) -> bool:
     """Return True if *url* points to a loopback address."""
     try:
-        parsed = urlparse(url)
-        hostname = (parsed.hostname or "").lower()
-        return hostname in _LOCALHOST_HOSTNAMES
-    except Exception:
+        return canonical_navigation_host(url) in _LOCALHOST_HOSTNAMES
+    except InvalidUrl:
         return False

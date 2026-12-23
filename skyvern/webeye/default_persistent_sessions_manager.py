@@ -602,6 +602,13 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
     ) -> BrowserState | None:
         """Get a specific browser session's state by session ID."""
         browser_session = self._browser_sessions.get(session_id)
+        if (
+            browser_session is not None
+            and browser_session.organization_id is not None
+            and organization_id is not None
+            and browser_session.organization_id != organization_id
+        ):
+            return None
         if browser_session is None or is_external_browser_state(browser_session.browser_state):
             browser_state = await self._get_external_browser_state(
                 session_id,

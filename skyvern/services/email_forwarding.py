@@ -19,7 +19,6 @@ from html.parser import HTMLParser
 from typing import Any
 
 import structlog
-import tldextract
 
 from skyvern.config import settings
 from skyvern.forge import app
@@ -34,6 +33,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
     InboundEmailCategory,
 )
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
+from skyvern.services.email_origin import OriginEvidence, check_origin, registrable_domain, without_bounce_tag
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN, normalize_email_address
 
 LOG = structlog.get_logger()
@@ -60,7 +60,6 @@ _VERDICT_KEYS = {"spamverdict", "virusverdict", "spfverdict", "dkimverdict", "dm
 _PROVIDER_CONFIRMATION_SENDERS = {"forwarding-noreply@google.com", "mail-noreply@google.com"}
 _URL_PATTERN = re.compile(r'https?://[^\s"\'<>]+', re.IGNORECASE)
 _ENCODED_WORD_PATTERN = re.compile(r"=\?[^?\s]+\?[bq]\?[^?\s]*\?=", re.IGNORECASE)
-_PSL_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True)
 
 
 def _utf8_prefix(value: str, max_bytes: int) -> str:
@@ -134,8 +133,11 @@ class NormalizedInboundEmail:
     original_sender: str | None = None
     reply_to: str | None = None
     delivered_recipients: list[str] = field(default_factory=list)
+    # Groups that only ``X-BeenThere`` names, not a delivery header or the provider.
+    relay_groups: list[str] = field(default_factory=list)
     verdicts: dict[str, str] | None = None
     received_at: datetime | None = None
+    origin: OriginEvidence | None = None
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -363,7 +365,9 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         for name in ("Delivered-To", "X-Original-To", "X-Forwarded-To", "Resent-To")
     ]
     original_headers = [recipient for group in original_header_groups for recipient in group]
-    original_headers.extend(_group_addresses(*_message_header_values(message, "X-BeenThere")))
+    groups = _group_addresses(*_message_header_values(message, "X-BeenThere"))
+    relay_groups = [group for group in groups if group not in original_headers]
+    original_headers.extend(groups)
     transport_id = message.get("X-Skyvern-External-Message-ID") or message.get("X-SES-Message-ID")
     rfc_message_id = message.get("Message-ID")
     external_id = transport_id or rfc_message_id
@@ -380,6 +384,7 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         original_sender=_first_address(*_message_header_values(message, "X-Original-Sender")),
         reply_to=_first_address(*_message_header_values(message, "Reply-To")),
         delivered_recipients=_addresses(*original_headers),
+        relay_groups=relay_groups,
     )
 
 
@@ -464,14 +469,16 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
         *headers.get("x-forwarded-to", []),
         *headers.get("resent-to", []),
     )
-    delivered_recipients = _addresses(
+    delivery_values = [
         _field(data, "Delivered-To", "delivered-to", "delivered_to"),
         *headers.get("delivered-to", []),
         *headers.get("x-original-to", []),
         *headers.get("x-forwarded-to", []),
         *headers.get("resent-to", []),
-        *_group_addresses(*headers.get("x-beenthere", [])),
-    )
+    ]
+    groups = _group_addresses(*headers.get("x-beenthere", []))
+    delivered_recipients = _addresses(*delivery_values, *groups)
+    named_recipients = {*smtp_recipients, *_addresses(*delivery_values)}
     to_recipients = _addresses(
         _field(data, "To", "to"),
         *headers.get("to", []),
@@ -519,6 +526,7 @@ def normalize_provider_payload(data: Mapping[str, Any]) -> NormalizedInboundEmai
         original_sender=next(iter(_addresses(*headers.get("x-original-sender", []))), None),
         reply_to=next(iter(_addresses(*headers.get("reply-to", []), _field(data, "ReplyTo", "reply_to"))), None),
         delivered_recipients=delivered_recipients,
+        relay_groups=[group for group in groups if group not in named_recipients],
         verdicts=verdicts,
     )
 
@@ -568,12 +576,6 @@ def extract_email_body(message: NormalizedInboundEmail) -> tuple[str, list[dict[
     return body, list(deduped.values())
 
 
-def _registrable_domain(value: str) -> str:
-    host = value.rsplit("@", 1)[-1].strip().casefold().rstrip(".")
-    extracted = _PSL_EXTRACT(host)
-    return extracted.top_domain_under_public_suffix or host
-
-
 def _sender_allowed(sender: str, return_path: str | None, allowlist: list[str] | None) -> bool:
     """Anti-noise filter over sender-asserted identity; NOT an authentication boundary.
 
@@ -589,16 +591,15 @@ def _sender_allowed(sender: str, return_path: str | None, allowlist: list[str] |
     sender_addresses = {normalize_email_address(value) for value in (sender, return_path) if value}
     if return_path:
         # A relay group keeps the author's From unless the author's domain enforces DMARC, and
-        # delivers from a per-message bounce address: the group address plus a "+tag".
-        local_part, _, domain = normalize_email_address(return_path).rpartition("@")
-        sender_addresses.add(f"{local_part.rsplit('+', 1)[0]}@{domain}")
-    sender_domains = {_registrable_domain(value) for value in sender_addresses}
+        # delivers from a per-message bounce address.
+        sender_addresses.add(without_bounce_tag(return_path))
+    sender_domains = {registrable_domain(value) for value in sender_addresses}
     for entry in allowlist:
         normalized_entry = normalize_email_address(entry)
         if "@" in normalized_entry:
             if normalized_entry in sender_addresses:
                 return True
-        elif _registrable_domain(normalized_entry) in sender_domains:
+        elif registrable_domain(normalized_entry) in sender_domains:
             return True
     return False
 
@@ -703,6 +704,41 @@ async def _extracted_identifier(
     return candidate
 
 
+def _origin_verdicts(
+    message: NormalizedInboundEmail,
+    address: ForwardingAddress,
+    sender: str,
+    original_sender: str | None,
+    links: list[dict[str, str]],
+) -> dict[str, str]:
+    """Record whether the site signed this mail; record-only, so a failure here must not cost a login its code."""
+    if message.origin is None:
+        return {}
+    if message.origin.unreadable:
+        return {"origin_check": "error"}
+    author = original_sender or message.original_sender or sender
+    if address.match_mode == ForwardingMatchMode.EXTRACTED:
+        author = _extraction_sender(message, original_sender, address) or sender
+    try:
+        origin = check_origin(
+            message.origin,
+            from_address=sender,
+            author=author,
+            forwarding_address=address.email_address,
+            sender_allowlist=address.sender_allowlist,
+            link_urls=[link["url"] for link in links],
+        )
+    except Exception as exc:
+        LOG.warning(
+            "Forwarded email origin check failed",
+            organization_id=address.organization_id,
+            forwarding_address_id=address.forwarding_address_id,
+            error_type=type(exc).__name__,
+        )
+        return {"origin_check": "error"}
+    return {key: sanitize_postgres_text(value) for key, value in origin.items()}
+
+
 def _otp_parser_content(subject: str, body_text: str, links: list[dict[str, str]]) -> str:
     """Preserve complete link targets within the parser's content limit."""
     visible = f"Subject: {subject}\n{body_text}"
@@ -752,6 +788,7 @@ async def ingest_inbound_email(
         ]
     )
     original_recipient = await _original_recipient(message, address)
+    relayed_by_group = original_recipient in message.relay_groups
     original_recipient = sanitize_postgres_text(original_recipient) if original_recipient else None
     sender = sanitize_postgres_text(message.sender)
     original_sender = None
@@ -766,6 +803,7 @@ async def ingest_inbound_email(
         if normalized_key not in _VERDICT_KEYS:
             continue
         verdicts[normalized_key] = _utf8_prefix(sanitize_postgres_text(str(value)), _MAX_VERDICT_VALUE_BYTES)
+    origin_verdicts = _origin_verdicts(message, address, sender, original_sender, links)
     normalized_verdicts = {key.casefold(): value.casefold() for key, value in verdicts.items()}
 
     category = (
@@ -813,6 +851,9 @@ async def ingest_inbound_email(
             )
         identifier = extracted or address.email_address
     identifier = sanitize_postgres_text(identifier)
+    if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and relayed_by_group:
+        # Marks group mail, which a lookup for the forwarding address must also find.
+        original_sender = await _original_sender(message, sender, address) or original_recipient
     record_status, _, _ = await app.DATABASE.email_forwarding.record_inbound(
         organization_id=config.organization_id,
         email_config_id=config.email_config_id,
@@ -826,7 +867,7 @@ async def ingest_inbound_email(
         body_text=body_text[:INBOX_BODY_MAX_LENGTH],
         links=links,
         category=category,
-        verdicts=verdicts or None,
+        verdicts={**verdicts, **origin_verdicts} or None,
         totp_identifier=identifier if writes_otp else None,
         parser_content=parser_content if writes_otp else None,
         received_at=message.received_at,
@@ -868,10 +909,15 @@ async def ingest_inbound_email(
         organization_id=config.organization_id,
         email_config_id=config.email_config_id,
         forwarding_address_id=address.forwarding_address_id,
+        match_mode=address.match_mode.value,
+        relayed_by_group=relayed_by_group,
         # Sender-controlled and may embed a live secret; log only a bounded digest.
         external_message_id_sha=hashlib.sha256(external_message_id.encode()).hexdigest()[:12]
         if external_message_id
         else None,
         outcome=category.value,
+        origin_check=origin_verdicts.get("origin_check"),
+        origin_links=origin_verdicts.get("origin_links"),
+        origin_recipient=origin_verdicts.get("origin_recipient"),
     )
     return category.value

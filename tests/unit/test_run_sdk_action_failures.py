@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
+    BrowserSessionNotFound,
     ConcurrencyLimitExceeded,
     FailedToTakeScreenshot,
     MissingBrowserStatePage,
@@ -657,21 +658,18 @@ async def test_inline_action_renews_the_session_it_drives(
 
 
 @pytest.mark.asyncio
-async def test_inline_action_does_not_renew_a_session_the_caller_does_not_own(
+async def test_inline_action_returns_404_for_a_session_the_caller_does_not_own(
     mock_request: Any, mock_organization: Any, mock_app: Any
 ) -> None:
-    # The session id is client-supplied and the touch is org-unscoped, so an unowned id must not buy
-    # a stranger's browser another timeout window.
+    """An action on a session that the organization does not have answers 404 and stores no task."""
     mock_request.browser_session_id = "pbs_not_ours"
     mock_app.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(return_value=None)
 
-    _, stamps_before_browser_work, stamped_during_action = await _run_action_watching_session_activity(
-        mock_request, mock_organization, mock_app
-    )
+    with patch("skyvern.forge.sdk.routes.sdk.app", mock_app), pytest.raises(BrowserSessionNotFound) as exc_info:
+        await run_sdk_action(mock_request, organization=mock_organization)
 
-    assert stamps_before_browser_work == [[]]
-    assert stamped_during_action == []
-    mock_app.DATABASE.browser_sessions.get_persistent_browser_session.assert_awaited_with("pbs_not_ours", "o_test")
+    assert exc_info.value.status_code == 404
+    mock_app.DATABASE.tasks.create_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio

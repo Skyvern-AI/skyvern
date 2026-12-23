@@ -429,7 +429,9 @@ async def test_original_recipient_and_confirmation_diversion(
         None,
         ["service.example"],
     )
-    outlook = email_forwarding.parse_raw_email((FIXTURES / "outlook_forward.eml").read_bytes())
+    outlook = email_forwarding.parse_raw_email(
+        b"X-BeenThere: accounts@group.example\n" + (FIXTURES / "outlook_forward.eml").read_bytes()
+    )
     assert await email_forwarding.ingest_inbound_email(config, outlook) == "otp"
     raw_codes = await agent_db.otp.get_raw_otp_codes("o_test", "employee@customer.example")
     assert len(raw_codes) == 1
@@ -480,6 +482,7 @@ async def test_original_recipient_and_confirmation_diversion(
     group_mail = email_forwarding.parse_raw_email(
         b"To: accounts@group.example\r\n"
         b"From: alerts@service.example\r\n"
+        b"X-Original-Sender: noreply@site.example\r\n"
         b'X-BeenThere: accounts@group.example; h="ATskLdft/86B39uRjipG9NYjf2E9Vr3CUU=="\r\n'
         b"Subject: Security code\r\n"
         b"Message-ID: <group@service.example>\r\n\r\n"
@@ -489,6 +492,23 @@ async def test_original_recipient_and_confirmation_diversion(
     assert await email_forwarding.ingest_inbound_email(config, group_mail) == "otp"
     group_rows = await agent_db.otp.get_raw_otp_codes("o_test", "accounts@group.example")
     assert len(group_rows) == 1 and "223344" in group_rows[0].content
+    group_code_id = group_rows[0].totp_code_id
+    async with agent_db.Session() as session:
+        for model in (OrganizationInboundEmailModel, TOTPCodeModel):
+            message_ids = (await session.scalars(select(model.external_message_id))).all()
+            assert sum("<group@service.example>" in (message_id or "") for message_id in message_ids) == 1
+    forwarded_rows = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
+    assert group_code_id in {row.totp_code_id for row in forwarded_rows}
+    assert all("667788" not in row.content for row in forwarded_rows)
+
+    await agent_db.otp.promote_raw_otp_code(group_code_id, "o_test", "223344", OTPType.TOTP)
+    for identifier in ("accounts@group.example", address.email_address):
+        parsed_rows = await agent_db.otp.get_otp_codes("o_test", identifier)
+        assert [row.totp_code_id for row in parsed_rows] == [group_code_id]
+    assert await agent_db.otp.get_raw_otp_codes("o_test", "accounts@group.example") == []
+    recent_rows, _ = await agent_db.otp.get_recent_otp_codes("o_test", totp_identifier=address.email_address)
+    assert [row.totp_code_id for row in recent_rows] == [group_code_id]
+
     relayed = await agent_db.email_forwarding.create_address(
         "o_test",
         config.email_config_id,
@@ -516,6 +536,14 @@ async def test_original_recipient_and_confirmation_diversion(
     assert len(sender_rows) == 1 and "445566" in sender_rows[0].content
     assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
     assert any("778899" in row.content for row in await agent_db.otp.get_raw_otp_codes("o_test", "group@relay.example"))
+
+    group_mail.recipients = [dedicated.email_address]
+    group_mail.external_message_id = "<dedicated-group@service.example>"
+    assert await email_forwarding.ingest_inbound_email(config, group_mail) == "otp"
+    dedicated_rows = await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address)
+    assert len(dedicated_rows) == 1 and "223344" in dedicated_rows[0].content
+    assert await agent_db.otp.count_otp_codes_since("o_test", "accounts@group.example", group_rows[0].created_at) == 1
+
     unrewritten_mail = email_forwarding.parse_raw_email(
         b"Return-Path: <group+bncBCabc123@relay.example>\r\n"
         b"To: relay@inbound.example\r\n"
@@ -750,11 +778,11 @@ async def test_html_only_magic_link_survives_ingestion_and_resolution(
     assert inbox[0].links == [{"url": link, "text": "Sign in"}]
     assert link not in inbox[0].body_text
 
-    async def select_visible_link(content: str, organization_id: str, enforced_otp_type: OTPType):
-        value = otp_service._verbatim_otp_value(content, enforced_otp_type, link)
-        return otp_service.OTPValue(value=value, type=OTPType.MAGIC_LINK) if value else None
+    async def name_the_link(*, prompt: str, **_kwargs: object) -> dict[str, object]:
+        number = prompt.partition(f">>{link}")[0].rpartition("<<")[2]
+        return {"reasoning": "", "otp_type": "magic_link", "otp_value_found": True, "otp_number": number}
 
-    monkeypatch.setattr(otp_service, "parse_otp_login", select_visible_link)
+    monkeypatch.setattr(otp_service, "get_org_aware_secondary_llm_api_handler", lambda default: name_the_link)
     result = await otp_service._get_otp_value_from_db(
         "o_test",
         address.email_address,
