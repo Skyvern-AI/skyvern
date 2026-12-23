@@ -426,7 +426,7 @@ Use a signed-in session, a role granted `audit.export`, or your organization API
 - `GET /v1/audit-events/export` exports changes.
 - `GET /v1/audit-events/runs/export` exports runs.
 
-Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
+Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Set timezone-aware `since` and `until` to filter by time, up to six years back. Both endpoints clamp an earlier `since` to that cutoff; a range entirely before it returns no rows. Change events are purged after six years. The changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. With any of these filters, one request covers at most the 90 days before `until`, and an earlier `since` is moved up to that point; to search further back, repeat the request with an earlier `until`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
 
 Pages default to 100 rows and contain at most 500 (`limit`). For the next page, pass the JSON `next` value or CSV `X-Next-Cursor` header as `cursor`. Keep the same filters and time bounds while paging.
 

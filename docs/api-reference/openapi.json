@@ -7621,7 +7621,7 @@
           "Server"
         ],
         "summary": "Export organization audit events",
-        "description": "Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.",
+        "description": "Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. Events are kept for six years. A request filtered by action, actor_user_id or resource_type covers at most the 90 days before until. CSV output uses fixed columns and is protected from spreadsheet formula execution.",
         "operationId": "export_audit_events_v1_audit_events_export_get",
         "parameters": [
           {
