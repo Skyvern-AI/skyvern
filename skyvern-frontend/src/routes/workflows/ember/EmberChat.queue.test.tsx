@@ -908,9 +908,7 @@ describe("EmberChat — keep the chat live during a turn", () => {
     render(<EmberChat requiresLiveBrowser isLiveBrowserReady={false} />);
     await waitFor(() =>
       expect(
-        screen.getByPlaceholderText(
-          "Describe the job and the website. For example: Download the newest invoice from our supplier portal.",
-        ),
+        screen.getByPlaceholderText("Type a prompt to send when ready..."),
       ).toBeTruthy(),
     );
 

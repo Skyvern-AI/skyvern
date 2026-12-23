@@ -3199,7 +3199,6 @@ function Workspace({
                 workflow.workflow_definition.blocks.length === 0 &&
                 isDefaultTitle(workflow.title)
               }
-              hasSteps={nodes.some(isWorkflowBlockNode)}
               templateGuidance={templateGuidance}
               onTemplateGuidanceShown={handleTemplateGuidanceShown}
               organizationId={workflow.organization_id}
