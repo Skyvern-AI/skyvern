@@ -96,6 +96,7 @@ from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
     unchecked_refusal,
 )
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
+    BROWSER_TASK_DATA_SCHEMA_DESCRIPTION,
     CATALOG_ACCOUNT_ARGUMENT,
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
@@ -147,6 +148,7 @@ from skyvern.schemas.workflows import (
     BlockStatus,
     BlockType,
     IntegrationActionBlockYAML,
+    TaskBlockYAML,
     WaitBlockYAML,
     require_wait_sec_range,
 )
@@ -758,6 +760,8 @@ def _arguments_schema(tool: BlockTool, state: _RunState) -> dict[str, Any]:
     schema = tool.yaml_class.model_json_schema()
     if tool.yaml_class is WaitBlockYAML:
         require_wait_sec_range(schema)
+    if tool.yaml_class is TaskBlockYAML:
+        schema["properties"]["data_schema"]["description"] = BROWSER_TASK_DATA_SCHEMA_DESCRIPTION
     pseudo = _pseudo_fields(tool)
     params: dict[str, Any] = {
         "type": "object",
