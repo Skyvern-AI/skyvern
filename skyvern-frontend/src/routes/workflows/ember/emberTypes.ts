@@ -775,12 +775,15 @@ export interface EmberDemonstrationControlRequest {
   selector?: string | null;
   credential_id?: string | null;
   field?: "password" | "totp" | null;
+  restart_browser?: "ask" | "yes";
   stop_reason?: "browser_gone" | null;
   steps?: EmberDemonstrationDesktopStep[] | null;
 }
 
 export interface EmberDemonstrationControlResult {
   seq: number;
+  restart_browser_question?: boolean | null;
+  browser_session_id?: string | null;
   action_count?: number | null;
   file_id?: string | null;
 }

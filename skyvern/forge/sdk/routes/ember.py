@@ -122,10 +122,11 @@ from skyvern.forge.sdk.ember.demonstration_recorder import (
     demonstration_cache,
     demonstration_file_ids,
     demonstration_limit_reached,
-    demonstration_owner_is_live,
     demonstration_time_limit_reached,
+    finish_shielded,
     load_demonstration_record,
     validate_demonstration_for_replay,
+    wait_for_demonstration_stop,
 )
 from skyvern.forge.sdk.ember.enforcement import EXPIRED_TURN_REPLY_SECONDS, TOTAL_TIMEOUT_SECONDS
 from skyvern.forge.sdk.ember.eval_llm_overrides import (
@@ -174,6 +175,7 @@ from skyvern.forge.sdk.ember.tools.credential_deletion import (
     enforce_credential_delete_access,
 )
 from skyvern.forge.sdk.ember.tools.credentials import UNAPPROVED_CONNECTION_REASON_CODE
+from skyvern.forge.sdk.ember.tools.login_browser import restart_demonstration_for_login
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     _validated_pending_workflow_proposal,
     ember_canvas_fingerprint,
@@ -5796,6 +5798,25 @@ async def ember_demonstration_control(
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can't use this login") from exc
     try:
+        if (
+            control_request.action == "fill_credential"
+            and control_request.credential_id
+            and control_request.restart_browser
+            and demonstration is not None
+        ):
+            # Shielded, because the old browser closes before the recording moves to the new one.
+            restart = await finish_shielded(
+                restart_demonstration_for_login(
+                    cache,
+                    organization.organization_id,
+                    control_request.demonstration_id,
+                    demonstration,
+                    control_request.credential_id,
+                    agreed=control_request.restart_browser == "yes",
+                )
+            )
+            if restart is not None:
+                return restart
         seq = await append_demonstration_control(
             cache,
             organization_id=organization.organization_id,
@@ -5805,16 +5826,10 @@ async def ember_demonstration_control(
     except DemonstrationRejection as rejection:
         raise HTTPException(status_code=rejection.status_code, detail=rejection.detail) from rejection
     if control_request.action == "stop":
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            record = await load_demonstration_record(
-                cache, organization.organization_id, control_request.demonstration_id
-            )
-            # A dead recorder never commits; Done's preflight settles the record instead of waiting here.
-            if record is None or record.status != "stopping" or not demonstration_owner_is_live(record):
-                break
-            await asyncio.sleep(0.1)
-        if record is not None and record.status == "stopped":
+        record = await wait_for_demonstration_stop(
+            cache, organization.organization_id, control_request.demonstration_id
+        )
+        if record is not None:
             return EmberDemonstrationControlResult(seq=seq, action_count=record.event_count)
     return EmberDemonstrationControlResult(seq=seq)
 

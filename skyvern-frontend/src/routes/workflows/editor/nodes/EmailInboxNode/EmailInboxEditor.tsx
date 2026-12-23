@@ -497,7 +497,6 @@ function EmailInboxEditorBody({
 }) {
   const { editable } = data;
   const readOnly = useWorkflowScopeReadOnly();
-  const isNango = data.credentialSource === "nango";
   const update = useUpdate<EmailInboxNodeData>({ id: blockId, editable });
   const nodes = useNodes<AppNode>();
   const edges = useEdges();
@@ -668,13 +667,6 @@ function EmailInboxEditorBody({
               </div>
             ) : null}
           </>
-        ) : null}
-        {isNango ? (
-          <p className="text-xs text-muted-foreground">
-            This Gmail account reads only in runs that belong to its owner. Runs
-            started by an API key or a webhook are unsupported. Folder, sender,
-            and subject must be literal. Reads return at most 100 messages.
-          </p>
         ) : null}
       </div>
 

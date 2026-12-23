@@ -132,6 +132,8 @@ CONNECTED_ACCOUNT_CONDITION_MARK = "x-skyvern-connected-account-when"
 # when every use acts; a condition of its own when the block acts only under those sibling values, a use on top of
 # the read condition.
 CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
+# Marks a setting whose value is the id of a saved credential. The mark's value is the credential type it must be.
+CREDENTIAL_SCHEMA_MARK = "x-skyvern-credential"
 
 
 def _connected_account_field(
@@ -2444,7 +2446,7 @@ class PowerBIQueryBlockYAML(BlockYAML):
         description="Power BI connection ID for this user.",
         json_schema_extra=_connected_account_field(credential_source="native"),
     )
-    credential_source: Literal["nango", "native"] = "nango"
+    credential_source: Literal["nango", "native"] = "native"
     dataset_id: str = Field(min_length=1)
     query: str = Field(min_length=1, description="A single read-only DAX query.")
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)

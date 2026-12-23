@@ -1132,7 +1132,7 @@ def _install_studio_browser(
             False,
             lambda: _FakeDebugSessions([], landed_error=RuntimeError("move")),
             "pbs_fresh",
-            [],
+            ["pbs_studio"],
             False,
         ),
         (

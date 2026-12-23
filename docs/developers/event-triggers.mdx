@@ -22,7 +22,7 @@ An event trigger starts a workflow when an external system sends a signed HTTP r
 
 [Build in Studio](/cloud/studio#triggers) shows where triggers appear and how to open one.
 
-Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. In Studio, only an Admin can turn on, turn off, change or delete a Gmail trigger or a [trigger signed by the sender](#triggers-signed-by-the-sender). The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
+Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. In Studio, only an Admin can add, turn on, turn off, change or delete a Gmail trigger or a [trigger signed by the sender](#triggers-signed-by-the-sender). The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
 
 ## Map the event body
 
@@ -158,17 +158,22 @@ Two more trigger sources accept events a sender signs its own way, so a system t
 | Stripe event | `/api/v1/triggers/{trigger_id}/stripe-events` | `Stripe-Signature` |
 | Standard Webhooks event | `/api/v1/triggers/{trigger_id}/standard-webhook-events` | `webhook-id`, `webhook-timestamp` and `webhook-signature`, or the same `svix-*` headers, as Fathom, Clerk and Resend send |
 
-Neither is in the **+ Trigger** menu. Ask Ember in the Studio chat for one.
+An organization admin adds either one in Studio. In the **Doc** view, under **Starts when**, select **+ Trigger**; in the **Visual** view, use **Add trigger** on the **Start** node. Then:
+
+- **Stripe: Stripe event**, listed when Stripe is on your **Integrations** page: pick **Use a connected account** or **Register the webhook by hand**, described below.
+- **Standard Webhooks**: pick the **Signing secret** credential, described in [Register the webhook yourself](#register-the-webhook-yourself).
+
+Under **Fill … inputs**, map any workflow inputs to fields of the event, then select **Create trigger**. The new trigger opens, turned off. You can also ask Ember in the Studio chat for either one.
 
 ### Let Skyvern register the Stripe webhook
 
-When Stripe is on your **Integrations** page, connect it there with a [restricted key](https://docs.stripe.com/keys/restricted-api-keys) that has **Write** access to **Webhook Endpoints**. Then ask Ember for a Stripe trigger on that account and say which event types should start the agent, such as `charge.succeeded`. Skyvern registers the webhook in Stripe and saves its signing secret as a new credential. The trigger is created turned off, so an organization admin only has to turn it on. Deleting the trigger removes the webhook from Stripe and deletes the credential.
+When Stripe is on your **Integrations** page, connect it there with a [restricted key](https://docs.stripe.com/keys/restricted-api-keys) that has **Write** access to **Webhook Endpoints**. Then add a **Stripe: Stripe event** trigger, keep **Use a connected account**, pick the account and enter the event types that should start the agent, one per line, such as `charge.succeeded`. `*` means every event. Or ask Ember for a Stripe trigger on that account and name the event types. Skyvern registers the webhook in Stripe and saves its signing secret as a new credential. The trigger is created turned off, so an organization admin only has to turn it on. Deleting the trigger removes the webhook from Stripe and deletes the credential.
 
 Stripe allows 16 webhook endpoints per account, and each trigger created this way uses one.
 
 ### Register the webhook yourself
 
-This works for Standard Webhooks senders, and for Stripe without a connected account. Ember answers with the receiver URL to register with the sender. The same URL is the **Endpoint** in the trigger's **Setup** tab, next to the name of the credential below.
+This works for Standard Webhooks senders, and for Stripe without a connected account: pick **Register the webhook by hand**. Under **Signing secret**, pick a **Secret** credential, or add one there. It can hold a placeholder until the sender gives you the real secret. Once the trigger is created, register its **Endpoint**, in its **Setup** tab next to the name of that credential, with the sender. When Ember creates the trigger, it answers with the same URL.
 
 The sender's own `whsec_` signing secret lives in a **Secret** [credential](/credentials#store-a-credential) in the same organization, named by `sender_credential_id` in the trigger's settings. Ember never shows that secret in the chat. A sender-signed trigger is always created turned off: put the real secret in the credential first, then click the trigger under **Starts when**, in the **Doc** view or on the **Start** node in the **Visual** view, and select **Turn on**. Ember's card for the trigger has the same button. Only an organization admin sees **Turn on** and **Turn off**; under **Starts when** everyone else reads "Ask an admin to turn this on". Until the credential holds the sender's secret, every event is refused with `401` even while the trigger is on, and a change to the credential's value takes effect within 30 seconds.
 
@@ -182,7 +187,7 @@ Mapping, the response codes below, the delivery log, replay and retention work t
 
 ## Start an agent when another agent finishes
 
-An **Another agent finishes** trigger starts an agent each time a run of another agent in the same organization ends. Nothing is signed and there is no URL to register, and the first agent needs no change. Ask Ember in the Studio chat for one, or create it with `POST /api/v1/triggers`:
+An **Another agent finishes** trigger starts an agent each time a run of another agent in the same organization ends. Nothing is signed and there is no URL to register, and the first agent needs no change. In Studio, select **+ Trigger** (or **Add trigger** on the **Start** node), then **Another agent finishes**, and pick the agent and the outcome. You can also ask Ember in the Studio chat for one, or create it with `POST /api/v1/triggers`:
 
 ```json
 {

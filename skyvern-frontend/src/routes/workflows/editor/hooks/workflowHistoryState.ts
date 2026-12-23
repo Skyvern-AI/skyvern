@@ -1,6 +1,7 @@
 import type { Edge } from "@xyflow/react";
 import type { AppNode } from "../nodes";
 import type { ParametersState } from "../types";
+import { LAYOUT_MEASUREMENT_DATA_KEYS } from "../workflowEditChanges";
 
 // Snapshot of the workflow editor state at a point in time.
 export type WorkflowSnapshot = {
@@ -53,12 +54,14 @@ const REACT_FLOW_RUNTIME_FIELDS = [
   "selected",
   "dragging",
   "positionAbsolute",
+  // Holds only the short highlight of a step that is picked in Ember's chat.
+  "className",
 ] as const;
 
 function cloneNode(node: AppNode): AppNode {
   // Strip runtime fields first, then deep-clone the whole filtered
   // object. This protects against in-place mutation of any field
-  // (data, style, className, position, etc.) leaking into snapshots
+  // (data, style, position, etc.) leaking into snapshots
   // already pushed onto history.
   const filtered: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(node)) {
@@ -141,9 +144,18 @@ export function parametersEqual(
   return deepEqual(a, b);
 }
 
-// The lock follows the agent, so a change of it alone is not a step to undo.
-function withoutLock(node: AppNode) {
-  return { ...node, data: { ...node.data, editable: undefined } };
+// The editor derives positions, header heights, and `hidden` from the steps,
+// the folds, and the shown branch. The lock follows the agent. None is an edit.
+function withoutDerived(node: AppNode): Record<string, unknown> {
+  const data = Object.fromEntries(
+    Object.entries(node.data).filter(
+      ([key]) =>
+        key !== "editable" &&
+        key !== "activeBranchId" &&
+        !LAYOUT_MEASUREMENT_DATA_KEYS.has(key),
+    ),
+  );
+  return { ...node, data, position: null, hidden: null };
 }
 
 // Compare two node arrays by id, independent of array order. React Flow
@@ -157,7 +169,7 @@ function nodesEqualById(a: AppNode[], b: AppNode[]): boolean {
   for (const an of a) {
     const bn = bMap.get(an.id);
     if (!bn) return false;
-    if (!deepEqual(withoutLock(an), withoutLock(bn))) return false;
+    if (!deepEqual(withoutDerived(an), withoutDerived(bn))) return false;
   }
   return true;
 }
@@ -171,7 +183,9 @@ function edgesEqualById(a: Edge[], b: Edge[]): boolean {
   for (const ae of a) {
     const be = bMap.get(ae.id);
     if (!be) return false;
-    if (!deepEqual(ae, be)) return false;
+    if (!deepEqual({ ...ae, hidden: null }, { ...be, hidden: null })) {
+      return false;
+    }
   }
   return true;
 }
@@ -190,6 +204,44 @@ export function snapshotsEqual(
     edgesEqualById(a.edges, b.edges) &&
     parametersEqual(a.parameters, b.parameters)
   );
+}
+
+// Each load of a version gives new ids to its steps, branches, and edges. This
+// names them by their place instead.
+function withNamesForIds(snapshot: WorkflowSnapshot): WorkflowSnapshot {
+  const { nodes, edges } = snapshot;
+  const labels = new Map(nodes.map((node) => [node.id, node.data.label]));
+  const names = new Map<unknown, string>();
+  for (const node of nodes) {
+    const parent = labels.get(node.parentId ?? "");
+    const name = JSON.stringify([node.type, parent, node.data.label]);
+    names.set(node.id, name);
+    if (node.type === "conditional") {
+      node.data.branches.forEach(({ id }, index) =>
+        names.set(id, `${name} ${index}`),
+      );
+    }
+  }
+  for (const { id, source, target, data } of edges) {
+    const place = [source, target, data?.conditionalBranchId];
+    names.set(id, place.map((part) => names.get(part)).join(" "));
+  }
+  // `loadedBranchKey` holds two ids with this separator between them.
+  const rename = (text: string) =>
+    text
+      .split("\u0000")
+      .map((part) => names.get(part) ?? part)
+      .join("\u0000");
+  return JSON.parse(JSON.stringify(snapshot), (_key, value: unknown) =>
+    typeof value === "string" ? rename(value) : value,
+  );
+}
+
+export function sameExceptIds(
+  a: WorkflowSnapshot,
+  b: WorkflowSnapshot,
+): boolean {
+  return snapshotsEqual(withNamesForIds(a), withNamesForIds(b));
 }
 
 // Push a new snapshot as the present state, moving the previous present into

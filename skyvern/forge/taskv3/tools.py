@@ -42,13 +42,17 @@ from urllib.parse import unquote, urlparse
 
 import structlog
 from PIL import Image, ImageDraw
-from playwright.async_api import BrowserContext, Download, ElementHandle, Frame, Page, Request, Response
+from playwright.async_api import BrowserContext, ElementHandle, Frame, Page, Request, Response
 
 from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, BROWSER_PAGE_CLOSE_TIMEOUT
 from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge import app
-from skyvern.forge.sdk.api.files import normalize_download_identity, resolve_run_download_id
+from skyvern.forge.sdk.api.files import (
+    normalize_download_identity,
+    resolve_run_download_id,
+    wait_for_pending_renames,
+)
 from skyvern.forge.sdk.artifact.storage.base import (
     get_download_retry_started_at,
     is_cell_download_session,
@@ -191,7 +195,7 @@ from skyvern.webeye.frame_documents import (
     save_frame_document,
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
-from skyvern.webeye.native_downloads import NativeDownloadAttempt
+from skyvern.webeye.native_downloads import NativeDownloadAttempt, suggested_download_name
 from skyvern.webeye.navigation import (
     SelfGetNavigationTarget,
     StartUrlSiteError,
@@ -28862,7 +28866,6 @@ DOWNLOAD_NO_SESSION_FILE_YET = "No file has reached the browser session's storag
 _DOWNLOAD_FAILURE_URL_MAX = 120
 DOWNLOAD_TARGET_DATA_KEY = "download_target"
 DOWNLOAD_SAVE_FAILED_DATA_KEY = "download_save_failed"
-_DOWNLOAD_NAME_WAIT_SECONDS = 1.0
 
 
 def _frame_document_type(document: FrameDocument) -> str:
@@ -28957,19 +28960,31 @@ def _download_head_sentence(head: bytes) -> str:
     return f"Its first bytes: {json.dumps(run, ensure_ascii=False)}" if run else "Its first bytes are blank."
 
 
-def _download_file_fact(name: str, size: int | None, head: bytes | None) -> str:
-    display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
+def _shown_download_name(name: str, suggested_name: str | None = None) -> str:
+    """The file's name on disk, after the browser's own suggestion for it when the two differ."""
+    saved, suggested = (_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", text) for text in (name, suggested_name or name))
+    shown = _model_text(saved, _DOWNLOAD_FAILURE_URL_MAX)
+    return shown if suggested == saved else f"{_model_text(suggested, _DOWNLOAD_FAILURE_URL_MAX)}, saved as {shown}"
+
+
+def _download_file_fact(name: str, size: int | None, head: bytes | None, suggested_name: str | None = None) -> str:
+    display = _shown_download_name(name, suggested_name)
     if size == 0 or head == b"":
         return f"{display} (0 B)"
     fact = display if size is None else f"{display} ({_human_download_size(size)})"
     return fact if head is None else f"{fact}. {_download_head_sentence(head)}"
 
 
-def downloaded_line(name: str, size: int | None, head: bytes | None = None, in_session: bool = False) -> str:
+def downloaded_line(
+    name: str,
+    size: int | None,
+    head: bytes | None = None,
+    in_session: bool = False,
+    suggested_name: str | None = None,
+) -> str:
     if in_session:
-        display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
-        return f"Downloaded: {display} (in the browser session's storage)"
-    return f"Downloaded: {_download_file_fact(name, size, head)}"
+        return f"Downloaded: {_shown_download_name(name)} (in the browser session's storage)"
+    return f"Downloaded: {_download_file_fact(name, size, head, suggested_name)}"
 
 
 def held_download_copy_fact(handle: str, copy: HeldDownloadCopy, head: bytes | None = None) -> str:
@@ -28996,7 +29011,8 @@ class HeldDownloadCopies(Protocol):
 class DownloadFailureWatch:
     """Records, on a download block, xhr/fetch requests and documents a call started that came back 4xx/5xx or failed,
     and browser downloads the interceptor could not save, into `facts` for the next tool result to report. With
-    `report_failures` off it only names downloads."""
+    `report_failures` off it reports none of these and keeps only what each frame received and the click's own
+    `target_capture`."""
 
     def __init__(
         self,
@@ -29040,10 +29056,6 @@ class DownloadFailureWatch:
         self._tally_seen: dict[str, int] = {}
         # From before the block's start URL when it downloaded, so a save that already failed is still reported.
         self._tally_before = tally_before
-        # A browser that owns its downloads stores each under a generated id; the page's own name, keyed by that id.
-        self._page_names: dict[str, str] = {}
-        self._naming: set[asyncio.Task[None]] = set()
-        self._named_pages: weakref.WeakSet[Any] = weakref.WeakSet()
 
         def on_request(request: Request) -> None:
             try:
@@ -29088,8 +29100,6 @@ class DownloadFailureWatch:
             "response": on_response,
             "requestfinished": on_finished,
             "requestfailed": on_failed,
-            # A tab the action opens can start the download itself.
-            "page": self._name_downloads_on,
         }
 
     def finish_download_target(self) -> None:
@@ -29097,37 +29107,6 @@ class DownloadFailureWatch:
             self.target_capture = None
             with contextlib.suppress(Exception):
                 capture.disable()
-
-    def _name_downloads_on(self, tab: Page) -> None:
-        if tab not in self._named_pages:
-            tab.on("download", self._on_download)
-            self._named_pages.add(tab)
-
-    def _on_download(self, download: Download) -> None:
-        task = asyncio.ensure_future(self._name_download(download))
-        self._naming.add(task)
-        task.add_done_callback(self._naming.discard)
-
-    async def _name_download(self, download: Download) -> None:
-        with contextlib.suppress(Exception):
-            path = await download.path()
-            if path:
-                self._page_names[os.path.basename(path)] = download.suggested_filename
-
-    async def page_names(self, stored: list[str]) -> dict[str, str]:
-        """The page's own name for each of `stored` the browser saved under a generated id, waiting briefly for a
-        download whose saved path is not known yet."""
-
-        def known(name: str) -> str | None:
-            return self._page_names.get(name) or self._page_names.get(os.path.splitext(name)[0])
-
-        deadline = time.monotonic() + _DOWNLOAD_NAME_WAIT_SECONDS
-        while self._naming and any(known(name) is None for name in stored):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.wait(set(self._naming), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-        return {name: page_name for name in stored if (page_name := known(name))}
 
     def _describe(self, request: Request) -> str:
         url = request.url
@@ -29212,8 +29191,6 @@ class DownloadFailureWatch:
             elif not self._unattached_logged:
                 self._unattached_logged = True
                 LOG.info("taskv3 download failure watch cannot attach", context_type=type(context).__name__)
-            # After the context attach, whose close() drops every page listener.
-            self._name_downloads_on(working_page)
             ensure_frame_document_recorder(context)
         except Exception:
             LOG.info("taskv3 download failure watch could not attach", exc_info=True)
@@ -29263,12 +29240,6 @@ class DownloadFailureWatch:
 
     def close(self) -> None:
         self.finish_download_target()
-        for working_page in list(self._named_pages):
-            with contextlib.suppress(Exception):
-                working_page.remove_listener("download", self._on_download)
-        self._named_pages = weakref.WeakSet()
-        for task in list(self._naming):
-            task.cancel()
         if self._context is None:
             return
         for event, hook in self._hooks.items():
@@ -29616,6 +29587,7 @@ def _apply_download_signal(
         if path.endswith(BROWSER_DOWNLOADING_SUFFIX) and Path(path).parent == local_dir
     }
     seen_completed: set[str] = set()
+    name_by_file: dict[tuple[int, int, int, int], str] = {}
     seen_started: set[str] = set()
     # A session partial already present at block start remains an older file once it settles.
     seen_session = {
@@ -29645,18 +29617,22 @@ def _apply_download_signal(
             )
         except OSError:
             return [], []
-        # An observed old completion can be the source of a later extension rename.
+        # An observed old completion can be the source of a later rename.
         seen_completed.update(prior_local_partial_names.intersection(names))
         completed = [
             n for n in names if not n.endswith(BROWSER_DOWNLOADING_SUFFIX) and n not in prior_local_partial_names
         ]
         in_progress = [n for n in names if n.endswith(BROWSER_DOWNLOADING_SUFFIX)]
-        # The browser saves a download with no extension and its handler adds one a moment later. A listing between
-        # the two has seen the file, so the renamed file is that download, not a new one.
-        for name in completed:
-            stem, extension = os.path.splitext(name)
-            if extension and stem in seen_completed and stem not in names:
+        # The browser saves a download as `<guid>` and its handler gives it its real name a moment later. A listing
+        # between the two has seen the file, so the renamed file is that download, not a new one.
+        for name in names:
+            try:
+                file = skyvern_context._file_identity(os.path.join(downloads_dir, name))
+            except OSError:
+                continue
+            if name_by_file.get(file) in seen_completed:
                 seen_completed.add(name)
+            name_by_file[file] = name
         return completed, in_progress
 
     def _in_browser_session() -> bool:
@@ -29796,9 +29772,7 @@ def _apply_download_signal(
     def _masked_path(url: str) -> str:
         return _download_url_path(opaque_refs.mask(url, cut=True) if opaque_refs is not None else url)
 
-    def _with_file_lines(
-        result: ToolResult, compactable: bool, page_names: Mapping[str, str], session_files: list[str]
-    ) -> tuple[ToolResult, bool]:
+    def _with_file_lines(result: ToolResult, compactable: bool, session_files: list[str]) -> tuple[ToolResult, bool]:
         """`result` with this call's file lines, and whether the call itself reported a file."""
         # A tool that stages its own file into downloads_dir (file_upload) names it in
         # result.data; only that exact file is absorbed silently — an unrelated download
@@ -29814,16 +29788,17 @@ def _apply_download_signal(
             seen_started.add(_download_signal_identity(name))
             if name == staged_name:
                 continue
+            path = os.path.join(downloads_dir or "", name)
             try:
-                size = os.path.getsize(os.path.join(downloads_dir or "", name))
+                size = os.path.getsize(path)
             except OSError:
                 size = 0
-            display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
-            shown = downloaded_line(display, size, read_download_head(os.path.join(downloads_dir or "", name)))
-            row_lines[shown] = downloaded_line(display, size)
+            suggested_name = suggested_download_name(path)
+            shown = downloaded_line(name, size, read_download_head(path), suggested_name=suggested_name)
+            row_lines[shown] = downloaded_line(name, size, suggested_name=suggested_name)
             new_lines.append(shown)
-            block_files.append(f"{display}, {_human_download_size(size)}")
-            landed_files.append(os.path.join(downloads_dir or "", name))
+            block_files.append(f"{_shown_download_name(name, suggested_name)}, {_human_download_size(size)}")
+            landed_files.append(path)
         for uri in session_files:
             if uri in seen_session:
                 continue
@@ -29832,9 +29807,8 @@ def _apply_download_signal(
             # A blob: download is written to downloads_dir as well; its local line already names it.
             if not name or name in seen_completed or name.endswith(BROWSER_DOWNLOADING_SUFFIX):
                 continue
-            display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
-            new_lines.append(downloaded_line(display, None, in_session=True))
-            block_files.append(f"{display}, in the browser session's storage")
+            new_lines.append(downloaded_line(name, None, in_session=True))
+            block_files.append(f"{_shown_download_name(name)}, in the browser session's storage")
             landed_files.append(uri)
         for name in in_progress:
             identity = _download_signal_identity(name)
@@ -29976,7 +29950,6 @@ def _apply_download_signal(
                     failure_watch.end()
                 raise
             failures: list[str] = []
-            page_names: Mapping[str, str] = {}
             if failure_watch is not None:
                 failures = await failure_watch.settle(call, wait=_may_submit(_tool_name, args), deliver=False)
             # A file a tool staged itself (file_upload) is not a download to wait for.
@@ -30019,9 +29992,9 @@ def _apply_download_signal(
                     failures.extend(failure_watch.facts.deliver())
             if failure_watch is not None:
                 failures = failure_watch.facts.deliver() + failures
-                landed = [name for name in _list_split()[0] if name not in seen_completed]
-                if landed:
-                    page_names = await failure_watch.page_names(landed)
+            # A file can land or get its name in this wait, so everything below reads the folder after it.
+            if local_dir is not None:
+                await wait_for_pending_renames(local_dir)
             session_files = await _new_session_files()
             new_hidden: list[FrameDocument] = []
             route = "refetch" if kind == "frame" else "browser"
@@ -30035,10 +30008,12 @@ def _apply_download_signal(
                 got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             if downloading and kind == "control" and clicked and got_a_file is not True:
                 new_hidden = await _new_documents_not_shown(page_before, not_shown_before)
+                # The file lines read the folder after that look, so this does too.
+                got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             reported: bool | None = None
             files_before = len(block_files)
             try:
-                result, reported = _with_file_lines(result, _compactable, page_names, session_files or [])
+                result, reported = _with_file_lines(result, _compactable, session_files or [])
             except Exception:
                 LOG.warning("taskv3 download signal computation failed", tool=_tool_name, exc_info=True)
             # A page can claim a download that never reached the run, so each look also says what did. Before the

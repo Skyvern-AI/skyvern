@@ -277,6 +277,7 @@ from skyvern.webeye.frame_documents import (
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
+from skyvern.webeye.native_downloads import suggested_download_name
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
     SelfGetNavigation,
@@ -2640,8 +2641,12 @@ def _is_empty_duplicate_download_placeholder(file_path: str, non_empty_file_path
     Empty exports can be valid artifacts, so only remove a 0-byte file when a
     file carrying a browser duplicate suffix has the same extension and
     canonical stem as a non-empty local file, such as ``report_1.pdf`` next to
-    ``report.pdf``.
+    ``report.pdf``. A file that the download listener saved is a finished
+    download, so it stays.
     """
+    if suggested_download_name(file_path) is not None:
+        return False
+
     file_dir = os.path.dirname(file_path)
     file_stem, file_suffix = os.path.splitext(os.path.basename(file_path))
     if not _has_download_duplicate_suffix(file_stem):
@@ -2688,7 +2693,8 @@ def _deduplicate_new_downloaded_file_paths(
 
     seen_checksums: dict[str, str] = {}
     deduplicated_paths: list[str] = []
-    for fp in sorted(new_file_paths):
+    # A numbered copy has a longer name than its original, so the original of two equal files stays.
+    for fp in sorted(new_file_paths, key=lambda path: (len(path), path)):
         if not os.path.isfile(fp):
             deduplicated_paths.append(fp)
             continue

@@ -603,7 +603,8 @@ def _translate_action(
         model_args = {"url": visible_url}
         data = {"url": visible_url}
         result_url = visible_url
-        if isinstance(ctx.request_policy, RequestPolicy):
+        # The recorder opened a reopened page itself, so it is no site that the user gave.
+        if isinstance(ctx.request_policy, RequestPolicy) and not event.get("reopened"):
             ctx.request_policy.project_demonstration_navigation(url)
     else:
         return None

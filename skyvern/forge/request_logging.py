@@ -49,8 +49,9 @@ LOG = structlog.get_logger()
 _SENSITIVE_ENDPOINTS = {
     "PUT /v1/webhooks/headers",
     # The internal Power BI hops carry a run capability and customer query/result data.
-    "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/powerbi/native-query",
+    # Removed, but a worker from an earlier release still calls it, and a POST that 404s still logs its body.
+    "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/gmail/inbox",
     "POST /api/v1/internal/gmail/organize",
     "POST /api/v1/internal/gmail/send",
@@ -127,6 +128,10 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
     re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
+    # Account deletion confirmations carry the emailed single-use token.
+    re.compile(
+        r"^POST /(?:api/)?v1/(?:organizations/[^/]+/account-deletion|internal/account-deletion/[^/]+)/[^/]+/confirm$"
+    ),
     # Signed trigger events contain arbitrary caller-provided payloads.
     SIGNED_TRIGGER_RECEIVER_ENDPOINT,
     _APP_EVENT_RECEIVER_ENDPOINT,

@@ -71,6 +71,7 @@ from skyvern.forge.sdk.core.http_request_authorization import (
     deny_unenrolled_redirect_hop,
 )
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, current, ensure_context
+from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, get_tzinfo_from_proxy
 from skyvern.utils.url_validators import redact_url_query, redacted_url_origin, signed_url_ttl_remaining_seconds
 from skyvern.webeye.attach_only import forbid
@@ -91,7 +92,11 @@ from skyvern.webeye.cdp_connection import (
     parse_default_cdp_connect_headers,
     redact_cdp_url,
 )
-from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, bind_download_interceptor_to_context
+from skyvern.webeye.cdp_download_interceptor import (
+    CDPDownloadInterceptor,
+    bind_download_interceptor_to_context,
+    monitor_saved_download_name,
+)
 from skyvern.webeye.dialog_handler import set_dialog_handler
 from skyvern.webeye.display_recorder import (
     DisplayRecorderAcquisition,
@@ -105,6 +110,7 @@ from skyvern.webeye.native_downloads import (
     DOWNLOAD_FAILURE_READ_TIMEOUT_SECONDS,
     NativeDownloadAttempt,
     NativeDownloads,
+    record_suggested_download_name,
 )
 from skyvern.webeye.playwright_input import register_playwright_input_context
 from skyvern.webeye.profile_cookie_merge import clear_banked_cookies
@@ -449,10 +455,33 @@ def _completed_file_suffix(name: str) -> str:
     return "" if suffix == BROWSER_DOWNLOADING_SUFFIX else suffix
 
 
+def _url_file_suffix(url: str) -> str:
+    parsed = urlparse(url)
+    names = [value for key, value in parse_qsl(parsed.query) if key.lower() == "filename"]
+    return next(filter(None, map(_completed_file_suffix, [*names, parsed.path])), "")
+
+
+def _rename_completed_download(file_path: Path, download: Download, *, use_website_name: bool) -> Path:
+    """Give a finished ``<guid>`` file the name the website sent, or only its extension when that name is not wanted or
+    not usable."""
+    suffix = _completed_file_suffix(download.suggested_filename) or _url_file_suffix(download.url)
+    name = monitor_saved_download_name(download.suggested_filename) if use_website_name else ""
+    if name and not Path(name).suffix:
+        name = f"{name}{suffix}"
+    # A storage address loses a "?" at its end, so `a.pdf?` and `a.pdf` would be stored as one file.
+    name = name.rstrip("?")
+    if name and not name.endswith(BROWSER_DOWNLOADING_SUFFIX):
+        # A name too long for the file system raises here and falls back to the extension alone.
+        with suppress(OSError):
+            return publish_unique_download(file_path, file_path.parent, name)
+    return file_path.rename(f"{file_path}{suffix}") if suffix else file_path
+
+
 def set_download_file_listener(
     browser_context: BrowserContext,
     download_timeout: float | None = None,
     browser_artifacts: BrowserArtifacts | None = None,
+    use_website_name: bool = False,
     **kwargs: Any,
 ) -> None:
     async def save_download(
@@ -511,50 +540,16 @@ def set_download_file_listener(
             if file_path.suffix:
                 return
 
+            named_path = _rename_completed_download(file_path, download, use_website_name=use_website_name)
+            record_suggested_download_name(browser_context, named_path, download.suggested_filename)
             LOG.info(
-                "No file extensions, going to add file extension automatically",
+                "Renamed a completed download",
                 workflow_run_id=workflow_run_id,
                 task_id=task_id,
                 suggested_filename_fp=diagnostic_fingerprint(download.suggested_filename),
+                filename_fp=diagnostic_fingerprint(named_path.name),
                 url=redact_url_query(download.url),
             )
-            suffix = _completed_file_suffix(download.suggested_filename)
-            if suffix:
-                LOG.info(
-                    "Add extension according to suggested filename",
-                    workflow_run_id=workflow_run_id,
-                    task_id=task_id,
-                    filepath=str(file_path) + suffix,
-                )
-                file_path.rename(str(file_path) + suffix)
-                return
-
-            parsed_url = urlparse(download.url)
-            parsed_qs = parse_qsl(parsed_url.query)
-            for key, value in parsed_qs:
-                if key.lower() == "filename":
-                    suffix = _completed_file_suffix(value)
-                    if suffix:
-                        LOG.info(
-                            "Add extension according to the parsed query params of download url",
-                            workflow_run_id=workflow_run_id,
-                            task_id=task_id,
-                            filename_fp=diagnostic_fingerprint(value),
-                        )
-                        file_path.rename(str(file_path) + suffix)
-                        return
-
-            suffix = _completed_file_suffix(parsed_url.path)
-            if suffix:
-                LOG.info(
-                    "Add extension according to download url path",
-                    workflow_run_id=workflow_run_id,
-                    task_id=task_id,
-                    filepath=str(file_path) + suffix,
-                )
-                file_path.rename(str(file_path) + suffix)
-                return
-            # TODO: maybe should try to parse it from URL response
 
         except asyncio.CancelledError:
             settled = False
@@ -1094,7 +1089,12 @@ class BrowserContextFactory:
             # created regardless of who launched the browser).
             if not attach_only_enforcing() and browser_artifacts._display_recorder is None:
                 set_popup_video_listener(browser_context=browser_context, browser_artifacts=browser_artifacts)
-            set_download_file_listener(browser_context=browser_context, browser_artifacts=browser_artifacts, **kwargs)
+            set_download_file_listener(
+                browser_context=browser_context,
+                browser_artifacts=browser_artifacts,
+                use_website_name=True,
+                **kwargs,
+            )
             ensure_frame_document_recorder(browser_context)
             set_dialog_handler(browser_context=browser_context)
             route_handlers_allowed = None

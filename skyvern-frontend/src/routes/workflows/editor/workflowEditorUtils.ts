@@ -1,4 +1,6 @@
+import type { WorkflowSaveData } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
+import { convertToParametersYAML } from "./utils";
 import { buildWorkflowSaveRequest } from "./workflowYamlDocument";
 import { normalizeRetryPolicy } from "./nodes/StartNode/retryPolicyUtils";
 import { apiWorkflowToSettings } from "./apiWorkflowToSettings";
@@ -4511,7 +4513,7 @@ function getWorkflowBlock(
       return {
         ...base,
         block_type: "powerbi_query",
-        credential_source: node.data.credentialSource ?? "nango",
+        credential_source: node.data.credentialSource ?? "native",
         connection_id: node.data.connectionId,
         dataset_id: node.data.datasetId,
         query: node.data.query,
@@ -7190,10 +7192,46 @@ function getParentLoopSkipsOnFail(
   return false;
 }
 
+function buildWorkflowSaveData({
+  nodes,
+  edges,
+  parameters,
+  parameterBaseline,
+  title,
+  description,
+  workflow,
+}: {
+  nodes: Array<AppNode>;
+  edges: Array<Edge>;
+  parameters: ParametersState;
+  parameterBaseline: Array<Parameter>;
+  title: string;
+  description: string | null;
+  workflow: WorkflowApiResponse;
+}): WorkflowSaveData {
+  const { blocks, version } = upgradeWorkflowDefinitionToVersionTwo(
+    keepUneditedBlockFields(getWorkflowBlocks(nodes, edges), workflow),
+    workflow.workflow_definition.version,
+  );
+  return {
+    parameters: [
+      ...convertEchoParameters(parameterBaseline),
+      ...convertToParametersYAML(parameters),
+    ],
+    blocks,
+    workflowDefinitionVersion: version,
+    title,
+    description,
+    settings: getWorkflowSettings(nodes),
+    workflow,
+  };
+}
+
 export {
   blockEngineForWorkflow,
   workflowEffectiveDefaultEngine,
   blockDeleteTarget,
+  buildWorkflowSaveData,
   containsJinjaReference,
   convert,
   convertEchoParameters,

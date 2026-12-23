@@ -563,6 +563,10 @@ class AgentContext:
     # carries; recorded at credential resolve time and rehydrated from FillCarry across turns.
     scouted_credential_field_inventory_by_credential_id: dict[str, frozenset[str]] = field(default_factory=dict)
     credential_fill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The fixed IP address of the login this turn signs in with; every browser the chat starts gets it.
+    login_fixed_ip: str | None = field(default=None, repr=False)
+    # Logins that already had their one browser restart, or question about it, this turn.
+    login_ip_restarts: set[str] = field(default_factory=set)
     browser_code_host: BrowserCodeHost = field(default_factory=BrowserCodeHost)
     # One lock per browser session: the model can issue parallel tool calls, and two of them acting on
     # the same page at once interleave their clicks, reads and evidence.

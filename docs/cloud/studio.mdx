@@ -259,6 +259,9 @@ Click **+ Trigger** (or **Add trigger** on the Start node) to add one:
 | **Schedule** | Runs the agent every hour, day or week, or at a custom time. See [Runs and schedules](/cloud/runs#schedule-an-agent). |
 | **Gmail: New email** | Starts a run for each new email in a connected Gmail account. Admins only. See [Gmail trigger](#gmail-trigger). |
 | **Your own code (signed requests)** | Gives the agent a private URL. Your code signs each request with the trigger's secret. See [Event triggers](/developers/event-triggers). To start a run with a plain API key, use the [run API](/api-reference) instead. |
+| **Another agent finishes** | Starts a run each time a run of another agent ends with the outcome you choose. See [Start an agent when another agent finishes](/developers/event-triggers#start-an-agent-when-another-agent-finishes). |
+| **Stripe: Stripe event** | Starts a run for each Stripe event you choose. Listed when Stripe is on your **Integrations** page. Admins only. See [Triggers signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender). |
+| **Standard Webhooks** | Starts a run for each event from a service that signs its webhooks the Standard Webhooks way. Admins only. See [Triggers signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender). |
 | Under **Set up with our team** | Starts the agent when a fax arrives or a file lands in an SFTP folder. **Request** emails Skyvern support. Admins only. |
 
 Click a trigger, as a chip in the **Doc** view or a row on the **Start** node, to see which inputs it fills and when it last received an event, and to **Turn on** or **Turn off** the trigger. **Edit** (or **View**) opens its details:
@@ -266,7 +269,7 @@ Click a trigger, as a chip in the **Doc** view or a row on the **Start** node, t
 | Tab | What it shows |
 |---|---|
 | **Setup** | For a webhook, the **Endpoint**, how to sign requests and code samples. For a trigger [signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender), such as a Stripe event, the **Endpoint** to register with the sender and the name of the **Secret** credential that holds its signing secret. For Gmail, the account, label, filters, whether the body is included, and **Checks for new email: Every minute**. |
-| **Mapping** | Which part of the event fills each input |
+| **Mapping** | Which part of the event fills each input. Pick it by name from the source's fields, or type its path, such as `/order_id`. |
 | **Deliveries** | Each event received, its status and **View run →** for the run it started. **Replay** sends a rejected event again with the current mapping. |
 
 The **⋯** menu holds **Rotate secret** (webhooks only) and **Delete**.

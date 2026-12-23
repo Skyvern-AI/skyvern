@@ -24265,7 +24265,7 @@
               "native"
             ],
             "title": "Credential Source",
-            "default": "nango"
+            "default": "native"
           },
           "dataset_id": {
             "type": "string",
@@ -24420,7 +24420,7 @@
               "native"
             ],
             "title": "Credential Source",
-            "default": "nango"
+            "default": "native"
           },
           "dataset_id": {
             "type": "string",

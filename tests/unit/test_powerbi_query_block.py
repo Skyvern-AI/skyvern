@@ -256,7 +256,7 @@ async def test_powerbi_query_resolves_persisted_dataset_and_returns_direct_rows(
         workflow_run_block_id="wfrb_test",
         connection_id="conn_test",
         hop_token="test-hop-token",
-        credential_source="nango",
+        credential_source="native",
         dataset_id=_DATASET,
         query="EVALUATE VALUES('Sales')",
         max_rows=20,
