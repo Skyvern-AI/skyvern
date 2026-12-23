@@ -16,6 +16,8 @@ import {
   type PasswordCredentialContentValues,
 } from "./PasswordCredentialContent";
 import { SecretCredentialContent } from "./SecretCredentialContent";
+import { CredentialFolderSelector } from "./CredentialFolderSelector";
+import type { CredentialFolder } from "./types/credentialFolderTypes";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -42,6 +44,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { toast } from "@/components/ui/use-toast";
 import { AxiosError } from "axios";
 import {
+  CaretSortIcon,
   CheckCircledIcon,
   CrossCircledIcon,
   ExternalLinkIcon,
@@ -281,6 +284,15 @@ type Props = {
     url: string,
     userContext?: string,
   ) => void;
+  allowFolderSelection?: boolean;
+};
+
+type CreatedLogin = {
+  id: string;
+  name: string;
+  shouldTest: boolean;
+  testUrl: string;
+  userContext: string;
 };
 
 type ProxyPinPayload = {
@@ -307,6 +319,7 @@ function CredentialsModal({
   defaultTotpType,
   heading,
   onStartBackgroundTest,
+  allowFolderSelection = false,
 }: Props) {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
@@ -397,6 +410,13 @@ function CredentialsModal({
   const [authenticatorSaveError, setAuthenticatorSaveError] =
     useState<AuthenticatorSaveError | null>(null);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const [targetFolder, setTargetFolder] = useState<CredentialFolder | null>(
+    null,
+  );
+  const [savedInFolder, setSavedInFolder] = useState<
+    (CreatedLogin & { folderTitle: string }) | null
+  >(null);
+  const folderTitle = targetFolder?.title ?? "";
 
   const handlePasswordCredentialChange = useCallback(
     (next: PasswordCredentialContentValues) => {
@@ -450,6 +470,10 @@ function CredentialsModal({
       value === passwordCredentialValues.totp_type &&
       !(gate?.locked && value !== configuredAdditionalTwoFactorMethod?.value),
   );
+  const canPickFolder = allowFolderSelection && isLogin && !isEditMode;
+  const isPasskey =
+    selectedAdditionalTwoFactorMethod?.requestType === "passkey";
+  const requestFolder = canPickFolder && !isPasskey ? targetFolder : null;
   const twoFactorLabel = (method?: string) =>
     [...BUILT_IN_METHODS, ...additionalTwoFactorMethods].find(
       ({ value }) => value === method,
@@ -795,6 +819,8 @@ function CredentialsModal({
     setNoPassword(false);
     setAuthenticatorSaveError(null);
     setConfirmRemoval(false);
+    setTargetFolder(null);
+    setSavedInFolder(null);
     setBrowserProfileId(null);
     setAutoProfileDisabled(false);
     setChosenSameIp(null);
@@ -1015,6 +1041,42 @@ function CredentialsModal({
     reportCredentialSaveError,
   ]);
 
+  const finishCreate = ({
+    id,
+    name,
+    shouldTest,
+    testUrl,
+    userContext,
+  }: CreatedLogin) => {
+    onCredentialCreated?.(id, name);
+    reset();
+    setIsOpen(false);
+
+    if (shouldTest && onStartBackgroundTest) {
+      onStartBackgroundTest(id, testUrl, userContext || undefined);
+      toast({
+        title: "Credential saved",
+        description:
+          "Testing browser profile in the background. You'll be notified when it's ready.",
+        variant: "success",
+      });
+    } else if (shouldTest) {
+      // Background test hook not available in this context (e.g. workflow editor)
+      toast({
+        title: "Credential saved",
+        description:
+          "To set up a browser profile, test this credential from the Credentials page.",
+        variant: "success",
+      });
+    } else {
+      toast({
+        title: "Credential created",
+        description: "Your credential has been created successfully",
+        variant: "success",
+      });
+    }
+  };
+
   const createCredentialMutation = useMutation({
     mutationFn: async (request: CreateCredentialRequest) => {
       const isPasskeySetup =
@@ -1030,7 +1092,25 @@ function CredentialsModal({
       );
       return response.data;
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, request) => {
+      if (request.folder_id && data.folder_id !== request.folder_id) {
+        const removed = await cleanupTestCredential(data.credential_id).then(
+          () => true,
+          () => false,
+        );
+        queryClient.invalidateQueries({ queryKey: ["credentials"] });
+        toast({
+          title: `Login not saved in “${folderTitle}”`,
+          description: removed
+            ? "Pick another folder, or add it again."
+            : `“${data.name}” was saved outside that folder and could not be removed. You can find it on the Credentials page.`,
+          variant: "destructive",
+        });
+        return;
+      }
+      if (request.folder_id && testCredentialIdRef.current) {
+        cleanupTestCredential(testCredentialIdRef.current).catch(() => {});
+      }
       const {
         shouldTestAfterSave,
         saveBrowserSessionIntent,
@@ -1081,40 +1161,29 @@ function CredentialsModal({
       queryClient.invalidateQueries({
         queryKey: ["credentials"],
       });
-      onCredentialCreated?.(data.credential_id, data.name);
-      reset();
-      setIsOpen(false);
-
-      if (shouldTestAfterSave && onStartBackgroundTest) {
-        onStartBackgroundTest(
-          data.credential_id,
-          capturedTestUrl,
-          capturedUserContext || undefined,
-        );
-        toast({
-          title: "Credential saved",
-          description:
-            "Testing browser profile in the background. You'll be notified when it's ready.",
-          variant: "success",
-        });
-      } else if (shouldTestAfterSave) {
-        // Background test hook not available in this context (e.g. workflow editor)
-        toast({
-          title: "Credential saved",
-          description:
-            "To set up a browser profile, test this credential from the Credentials page.",
-          variant: "success",
-        });
-      } else {
-        toast({
-          title: "Credential created",
-          description: "Your credential has been created successfully",
-          variant: "success",
-        });
+      const login: CreatedLogin = {
+        id: data.credential_id,
+        name: data.name,
+        shouldTest: shouldTestAfterSave,
+        testUrl: capturedTestUrl,
+        userContext: capturedUserContext,
+      };
+      const closedWhileSaving = saveIntentRef.current === EMPTY_SAVE_INTENT;
+      if (request.folder_id && !closedWhileSaving) {
+        setSavedInFolder({ ...login, folderTitle });
+        return;
       }
+      finishCreate(login);
     },
-    onError: (error: AxiosError) => {
-      reportCredentialSaveError(error);
+    onError: (error: AxiosError, request) => {
+      reportCredentialSaveError(
+        error,
+        request.folder_id ? `Login not saved in “${folderTitle}”` : undefined,
+      );
+    },
+    onSettled: (_data, _error, request) => {
+      if (request.folder_id)
+        queryClient.invalidateQueries({ queryKey: ["credential-folders"] });
     },
   });
 
@@ -1530,6 +1599,7 @@ function CredentialsModal({
       // instead of creating a duplicate.
       if (
         !isEditMode &&
+        !requestFolder &&
         hasCompletedInlineTest &&
         testCredentialId &&
         !selectedAdditionalTwoFactorMethod
@@ -1557,7 +1627,8 @@ function CredentialsModal({
       // checkbox is togglable post-test with no side effect on testStatus, so
       // gating on testAndSave here silently leaked the temp credential (and
       // the secret it holds) whenever the box was unchecked before saving.
-      if (testCredentialId) {
+      // A folder save removes it in onSuccess, because the server may refuse the folder.
+      if (testCredentialId && !requestFolder) {
         const tempCredentialId = testCredentialId;
         cleanupTestCredential(tempCredentialId).catch(() => {
           // Best-effort cleanup
@@ -1577,7 +1648,8 @@ function CredentialsModal({
           !browserMemoryEnabled &&
           testAndSave &&
           (testStatus !== "completed" ||
-            (isEditMode && hasCompletedInlineTest)) &&
+            ((isEditMode || requestFolder !== null) &&
+              hasCompletedInlineTest)) &&
           testUrl.trim() !== "",
         saveBrowserSessionIntent: supportsInlineTest && testAndSave,
         testUrl: testUrl.trim(),
@@ -1623,6 +1695,7 @@ function CredentialsModal({
                 ),
           totp_identifier: totpIdentifier === "" ? null : totpIdentifier,
         },
+        ...(requestFolder ? { folder_id: requestFolder.folder_id } : {}),
         ...(vaultType === "custom" ? { vault_type: "custom" } : {}),
         ...ipPayload,
         ...(browserMemoryEnabled
@@ -2061,6 +2134,34 @@ function CredentialsModal({
     );
   })();
 
+  const folderRow =
+    canPickFolder &&
+    (isPasskey ? (
+      <p className="cw-step">
+        Passkey logins can’t be saved in a folder.
+        {targetFolder &&
+          ` This login will be saved without “${targetFolder.title}”.`}
+      </p>
+    ) : (
+      <CredentialFolderSelector
+        currentFolderId={targetFolder?.folder_id ?? null}
+        onFolderSelect={setTargetFolder}
+        trigger={
+          <button
+            type="button"
+            className="cw-cell cw-pick cw-wide"
+            disabled={saving}
+          >
+            <span className="cw-label">Folder</span>
+            <span>{targetFolder?.title ?? "No folder"}</span>
+            <span className="cw-pick-icon">
+              <CaretSortIcon width={18} height={18} />
+            </span>
+          </button>
+        }
+      />
+    ));
+
   const handleTest = () => {
     setAttempted(true);
     if (testUrl.trim() === "") {
@@ -2169,6 +2270,10 @@ function CredentialsModal({
     !isTestInProgress;
 
   const handleOpenChange = (open: boolean) => {
+    if (!open && savedInFolder) {
+      finishCreate(savedInFolder);
+      return;
+    }
     if (!open) {
       // Prevent in-flight poll responses from updating state after close
       pollCancelledRef.current = true;
@@ -2211,6 +2316,7 @@ function CredentialsModal({
           saving={saving}
           saveDisabled={saveDisabled}
           onSave={() => handleSave()}
+          confirmation={savedInFolder}
           testButton={
             showTestButton && (
               <button
@@ -2229,6 +2335,7 @@ function CredentialsModal({
           }
         >
           {credentialContent}
+          {folderRow}
         </CredentialWindow>
       </Dialog>
       <Dialog open={confirmRemoval} onOpenChange={setConfirmRemoval}>

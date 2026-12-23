@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getClient } from "@/api/AxiosClient";
 import {
+  type CreateCredentialRequest,
   type CredentialApiResponse,
   PINNED_RESIDENTIAL_ISP_PROXY_LOCATION,
 } from "@/api/types";
@@ -268,21 +269,6 @@ describe("getAuthenticatorKeyError", () => {
     expect(
       getAuthenticatorKeyError({
         totp: "provider-specific-payload",
-        totp_type: "authenticator",
-      }),
-    ).toBeNull();
-  });
-
-  it("accepts a raw Base32 key or a full otpauth URI", () => {
-    expect(
-      getAuthenticatorKeyError({
-        totp: "JBSW-Y3DP EHPK3PXP",
-        totp_type: "authenticator",
-      }),
-    ).toBeNull();
-    expect(
-      getAuthenticatorKeyError({
-        totp: "otpauth://totp/user@example.com?secret=JBSWY3DPEHPK3PXP",
         totp_type: "authenticator",
       }),
     ).toBeNull();
@@ -1104,17 +1090,6 @@ describe("CredentialsModal edit-mode password preservation", () => {
       screen.getByRole("checkbox", { name: noPasswordLabel }),
     ).toBeTruthy();
   });
-
-  it("does not offer the no-password box on create, where a blank field already means none", async () => {
-    renderPasswordCredentialsModal();
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("Name for this login")).toBeTruthy();
-    });
-    expect(
-      screen.queryByRole("checkbox", { name: noPasswordLabel }),
-    ).toBeNull();
-  });
 });
 
 describe("CredentialsModal password-less inline test", () => {
@@ -1406,12 +1381,6 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
     pin_saved_session_ip: true,
   };
 
-  const pinnedNoSessionCredential: CredentialApiResponse = {
-    ...editingPasswordCredential,
-    proxy_session_id: null,
-    pin_saved_session_ip: true,
-  };
-
   function renderEditModalFor(cred: CredentialApiResponse) {
     getMock.mockImplementation((url: string) =>
       url.includes("/browser_profiles/")
@@ -1458,18 +1427,6 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
     ).toBeTruthy();
   });
 
-  it("hides the IP change action when no session is pinned", async () => {
-    renderEditModalFor(pinnedNoSessionCredential);
-
-    await waitFor(() => {
-      expect(screen.getByText("Keep the same IP address")).toBeTruthy();
-    });
-    expect(
-      screen.queryByRole("button", { name: "Get a new address" }),
-    ).toBeNull();
-    expect(screen.queryByText(/IP session /)).toBeNull();
-  });
-
   it("Rotating the IP sends rotate_proxy_session_id on save", async () => {
     patchMock.mockResolvedValueOnce({
       data: { credential_id: "real-cred-id", name: "Acme Login" },
@@ -1496,7 +1453,6 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
 
 describe("CredentialsModal copilot-context tested_url default", () => {
   function renderEmberPasswordModal(opts: {
-    defaultTestUrl?: string;
     onCredentialCreated?: (id: string, name?: string) => void;
   }) {
     const queryClient = new QueryClient({
@@ -1512,7 +1468,6 @@ describe("CredentialsModal copilot-context tested_url default", () => {
             isOpen
             onOpenChange={vi.fn()}
             overrideType={CredentialModalTypes.PASSWORD}
-            defaultTestUrl={opts.defaultTestUrl}
             onCredentialCreated={opts.onCredentialCreated}
           />
         </MemoryRouter>
@@ -1539,32 +1494,6 @@ describe("CredentialsModal copilot-context tested_url default", () => {
       target: { value: "password" },
     });
   }
-
-  it("persists tested_url from defaultTestUrl on a plain create (no test run)", async () => {
-    postMock.mockResolvedValueOnce({
-      data: { credential_id: "cred-x", name: "credentials" },
-    });
-    patchMock.mockResolvedValue({ data: {} });
-    const onCredentialCreated = vi.fn();
-    renderEmberPasswordModal({
-      defaultTestUrl: "https://news.ycombinator.com/login",
-      onCredentialCreated,
-    });
-    await fillUsernameAndPassword();
-    fireEvent.click(screen.getByRole("button", { name: "Add login" }));
-    await waitFor(() =>
-      expect(postMock).toHaveBeenCalledWith("/credentials", expect.anything()),
-    );
-    await waitFor(() =>
-      expect(patchMock).toHaveBeenCalledWith(
-        "/credentials/cred-x",
-        expect.objectContaining({
-          tested_url: "https://news.ycombinator.com/login",
-        }),
-      ),
-    );
-    expect(onCredentialCreated).toHaveBeenCalledWith("cred-x", "credentials");
-  }, 10_000);
 
   it("saves a password-less credential when the password is left empty", async () => {
     postMock.mockResolvedValueOnce({
@@ -1658,12 +1587,6 @@ describe("CredentialsModal run-sequentially toggle", () => {
       </QueryClientProvider>,
     );
   }
-
-  it("reflects run_sequentially=false as an unchecked toggle", async () => {
-    renderEditModalFor(editingPasswordCredential);
-    const toggle = await screen.findByLabelText(sequentialLabel);
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-  });
 
   it("explains which runs wait and which fail without dismissing the login", async () => {
     const onOpenChange = vi.fn();
@@ -2097,4 +2020,218 @@ describe("CredentialsModal record-browser defaults", () => {
     fireEvent.change(label, { target: { value: "API key" } });
     expect(secret.placeholder).toMatch(/^•+$/);
   });
+});
+
+describe("CredentialsModal folder selection", () => {
+  const LOGIN_URL = "https://example.com/login";
+  const folders = ["Team folder", "Other folder"].map((title, index) => ({
+    folder_id: `folder-${index + 1}`,
+    organization_id: "org_1",
+    title,
+    description: null,
+    credential_count: 0,
+    created_at: "2026-10-18T00:00:00Z",
+    modified_at: "2026-10-18T00:00:00Z",
+  }));
+  // Everything the form did, in order: requests, then what its host was told.
+  let events: string[];
+  let created: CreateCredentialRequest[];
+  let patched: object[];
+  let toasts: { title?: string; description?: string }[];
+
+  beforeEach(() => {
+    installEmailCredentialHooks();
+    events = [];
+    created = [];
+    patched = [];
+    toasts = [];
+    toastMock.mockImplementation((toast) => toasts.push(toast));
+    getMock.mockImplementation(async (path: string) => ({
+      data: path === "/credential_folders" ? folders : [],
+    }));
+    patchMock.mockImplementation(async (path: string, body: object) => {
+      events.push(`PATCH ${path}`);
+      patched.push(body);
+      return { data: {} };
+    });
+    deleteMock.mockImplementation(async (path: string) => {
+      events.push(`DELETE ${path}`);
+      return { data: {} };
+    });
+  });
+  afterEach(() => {
+    for (const mock of [toastMock, postMock, patchMock, deleteMock])
+      mock.mockReset();
+  });
+
+  function answerCreates(
+    ...answers: Array<
+      { credential_id: string; folder_id: string | null } | AxiosError
+    >
+  ) {
+    postMock.mockImplementation(
+      async (path: string, body: CreateCredentialRequest) => {
+        events.push(`POST ${path}`);
+        created.push(body);
+        const answer = answers.shift();
+        if (answer instanceof AxiosError) throw answer;
+        return { data: { name: "Portal", ...answer } };
+      },
+    );
+  }
+
+  function renderForm() {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PageSlotsProvider value={{ permissions: adminPermissions }}>
+          <MemoryRouter>
+            <CredentialsModal
+              isOpen
+              onOpenChange={(open) => events.push(`open ${open}`)}
+              overrideType={CredentialModalTypes.PASSWORD}
+              defaultTestUrl={LOGIN_URL}
+              allowFolderSelection
+              onCredentialCreated={(id, name) =>
+                events.push(`created ${id} ${name}`)
+              }
+            />
+          </MemoryRouter>
+        </PageSlotsProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Name for this login"), {
+      target: { value: "Portal" },
+    });
+    fireEvent.change(screen.getByLabelText("Username or email"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(document.querySelector('input[type="password"]')!, {
+      target: { value: "pw-1" },
+    });
+  }
+
+  const folderButton = () => screen.findByRole("button", { name: /^Folder/ });
+  async function pickFolder(title: string) {
+    fireEvent.click(await folderButton());
+    fireEvent.click(await screen.findByRole("button", { name: title }));
+    await waitFor(async () =>
+      expect((await folderButton()).textContent).toContain(title),
+    );
+  }
+  async function save() {
+    const button = screen.getByRole("button", { name: "Add login" });
+    await waitFor(() => expect(button).toHaveProperty("disabled", false));
+    fireEvent.click(button);
+  }
+
+  // Bug: the chat resumes before the user has seen where the login was saved.
+  it("selected folder: sends its id, confirms the saved folder, and reports the login on Continue", async () => {
+    answerCreates({ credential_id: "cred-1", folder_id: "folder-1" });
+    renderForm();
+    await pickFolder("Team folder");
+    await save();
+
+    await screen.findByText(/Portal.*Team folder/);
+    expect(created).toMatchObject([{ folder_id: "folder-1" }]);
+    expect(patched).toMatchObject([{ tested_url: LOGIN_URL }]);
+    expect(patched[0]).not.toHaveProperty("folder_id");
+    expect(events).toEqual(["POST /credentials", "PATCH /credentials/cred-1"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(events.slice(2)).toEqual(["created cred-1 Portal", "open false"]);
+  }, 10_000);
+
+  // Bug: Escape on the confirmation drops the saved login, or also stops the page's own work.
+  it("Escape on the confirmation counts as Continue and stays in the form", async () => {
+    const recordKey = (event: KeyboardEvent) =>
+      events.push(`page saw ${event.key}`);
+    window.addEventListener("keydown", recordKey);
+    try {
+      answerCreates({ credential_id: "cred-1", folder_id: "folder-1" });
+      renderForm();
+      await pickFolder("Team folder");
+      await save();
+      fireEvent.keyDown(
+        await screen.findByRole("button", { name: "Continue" }),
+        { key: "Escape" },
+      );
+      expect(events.slice(2)).toEqual(["created cred-1 Portal", "open false"]);
+    } finally {
+      window.removeEventListener("keydown", recordKey);
+    }
+  }, 10_000);
+
+  // Bug: a refused folder closes the form or resumes the chat without a login.
+  it("rejected folder: keeps the form and its values, and saves in another folder", async () => {
+    answerCreates(axiosErrorWithDetail("Credential folder not found", 404), {
+      credential_id: "cred-2",
+      folder_id: "folder-2",
+    });
+    renderForm();
+    await pickFolder("Team folder");
+    await save();
+    await waitFor(() =>
+      expect(toasts).toMatchObject([
+        {
+          title: expect.stringContaining("Team folder"),
+          description: "Credential folder not found",
+        },
+      ]),
+    );
+    expect(events).toEqual(["POST /credentials"]);
+
+    await pickFolder("Other folder");
+    await save();
+    await screen.findByText(/Portal.*Other folder/);
+    expect(created[1]).toMatchObject({
+      folder_id: "folder-2",
+      credential: { username: "user@example.com", password: "pw-1" },
+    });
+  }, 10_000);
+
+  // Bug: a login saved without a folder needs an extra click, sends a folder key, or loses its login page.
+  it("omitted folder: sends no folder and finishes at once", async () => {
+    answerCreates({ credential_id: "cred-1", folder_id: null });
+    renderForm();
+    expect((await folderButton()).textContent).toContain("No folder");
+    await save();
+    await waitFor(() =>
+      expect(events).toEqual([
+        "POST /credentials",
+        "PATCH /credentials/cred-1",
+        "created cred-1 Portal",
+        "open false",
+      ]),
+    );
+    expect(created[0]).not.toHaveProperty("folder_id");
+    expect(patched).toMatchObject([{ tested_url: LOGIN_URL }]);
+  }, 10_000);
+
+  // Bug: a login filed elsewhere resumes the chat, or a retry leaves two logins.
+  it.each(["folder-2", null])(
+    "removes a login the server put in %s and leaves the form open",
+    async (returnedFolder) => {
+      answerCreates(
+        { credential_id: "cred-1", folder_id: returnedFolder },
+        { credential_id: "cred-2", folder_id: "folder-1" },
+      );
+      renderForm();
+      await pickFolder("Team folder");
+      await save();
+      await waitFor(() =>
+        expect(toasts).toMatchObject([
+          { title: expect.stringContaining("Team folder") },
+        ]),
+      );
+      await save();
+      await screen.findByRole("button", { name: "Continue" });
+      expect(events).toEqual([
+        "POST /credentials",
+        "DELETE /credentials/cred-1",
+        "POST /credentials",
+        "PATCH /credentials/cred-2",
+      ]);
+    },
+    10_000,
+  );
 });

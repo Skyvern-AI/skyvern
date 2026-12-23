@@ -1351,6 +1351,7 @@ export type CreateCredentialRequest = {
   credential_type: "password" | "credit_card" | "secret";
   credential: PasswordCredential | CreditCardCredential | SecretCredential;
   vault_type?: "custom";
+  folder_id?: string;
   proxy_location?: ProxyLocation | null;
   proxy_session_id?: string | null;
   rotate_proxy_session_id?: boolean;
