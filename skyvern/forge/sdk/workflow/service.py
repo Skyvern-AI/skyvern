@@ -521,6 +521,7 @@ from skyvern.schemas.workflows import (
     CredentialParameterYAML,
     EmailInboxBlockYAML,
     FileDownloadTarget,
+    LoginBlockYAML,
     WorkflowCreateYAMLRequest,
     WorkflowDefinitionYAML,
     WorkflowParameterYAML,
@@ -6259,6 +6260,19 @@ class WorkflowService:
                     )
                     workflow_run.mark_row_write_unconfirmed()
 
+            if (request_data := workflow_request.data) and any(
+                isinstance(parameter, CredentialParameter)
+                and not (parameter.credential_ids or parameter.fallback_credential_ids)
+                and parameter.credential_id not in declared_parameter_keys
+                and request_data.get(parameter.key) not in (None, "", parameter.credential_id)
+                for parameter in workflow.workflow_definition.parameters
+            ):
+                LOG.info(
+                    "Workflow run request named a login other than the workflow's fixed one",
+                    organization_id=organization.organization_id,
+                    workflow_permanent_id=workflow.workflow_permanent_id,
+                )
+
             return workflow_run
 
     async def _run_inputs(self, workflow: Workflow, organization: Organization) -> list[WorkflowParameter]:
@@ -6914,6 +6928,45 @@ class WorkflowService:
         if not app.AGENT_FUNCTION.build_proxy_session_extra_http_headers(proxy_session_id):
             return None
         return proxy_session_id
+
+    async def preview_login_proxy_pin(
+        self, *, workflow: Workflow, workflow_run: WorkflowRun, credential_id: str
+    ) -> str | None:
+        """Preview a normal run, adding a stand-in Login step only for a login the draft doesn't bind."""
+        try:
+            values = self._profile_key_render_values(workflow, WorkflowRequestBody())
+            # A credential_id can name an input, which then holds the login.
+            logins = {
+                parameter.key: values.get(parameter.credential_id, parameter.credential_id)
+                for parameter in workflow.workflow_definition.parameters
+                if isinstance(parameter, CredentialParameter) and not parameter.credential_ids
+            }
+            for block in workflow.workflow_definition.blocks:
+                if isinstance(block, LoginBlock) and credential_id in await self._resolve_login_block_credential_ids(
+                    block,
+                    workflow_run.workflow_run_id,
+                    workflow_run.organization_id,
+                    workflow.workflow_permanent_id,
+                    run_parameter_values=values | logins,
+                    read_only=True,
+                ):
+                    break
+            else:
+                definition = convert_workflow_definition(
+                    workflow_definition_yaml=WorkflowDefinitionYAML(
+                        # Its own id as the key, because an input with the same key would replace the login.
+                        parameters=[CredentialParameterYAML(key=credential_id, credential_id=credential_id)],
+                        blocks=[LoginBlockYAML(label="login", parameter_keys=[credential_id])],
+                    ),
+                    workflow_id=workflow.workflow_id,
+                )
+                workflow = workflow.model_copy(update={"workflow_definition": definition})
+            return await self.preview_run_proxy_pin(
+                workflow=workflow, workflow_run=workflow_run, parameter_values=values
+            )
+        except Exception as exc:
+            LOG.warning("Failed to preview login dedicated IP pin", error_type=type(exc).__name__)
+            return None
 
     async def _maybe_pin_credential_profile_ip(
         self,

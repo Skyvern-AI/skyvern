@@ -52,6 +52,7 @@ from skyvern.forge.sdk.api.files import (
     recover_download_extension,
     rename_file,
     resolve_run_download_id,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_primary_llm_api_handler,
@@ -2848,6 +2849,7 @@ async def download(
             _poll_start = _loop.time()
 
             while True:
+                await wait_for_pending_renames(local_download_dir)
                 _now = _loop.time()
                 _elapsed = _now - _poll_start
                 _local_files_now = current_attempt_local_files(local_download_dir)
@@ -2975,8 +2977,8 @@ async def download(
                     unnamed_path = file_path
                     if local_basename != desired_name:
                         file_path = rename_file(file_path, desired_name)
-                    # rename_file returns the old path when it fails, so only a rename that took effect records a receipt.
-                    if file_path != unnamed_path:
+                    # rename_file returns the old path when it fails, so that file gets no receipt.
+                    if file_path != unnamed_path or local_basename == desired_name:
                         await context.record_configured_download(str(file_path), download_run_id)
                     newly_downloaded_files.append(file_path)
 

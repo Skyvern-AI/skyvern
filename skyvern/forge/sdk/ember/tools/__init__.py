@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict
+from functools import partial
 from typing import Annotated, Any
 
 import structlog
@@ -292,6 +293,7 @@ from .integrations import (
     _read_google_sheet,
     _request_connection,
 )
+from .login_browser import restart_browser_for_login
 from .mcp_hooks import _build_skyvern_mcp_overlays as _build_skyvern_mcp_overlays
 from .mcp_hooks import _click_post_hook as _click_post_hook
 from .mcp_hooks import _click_pre_hook as _click_pre_hook
@@ -1056,11 +1058,14 @@ async def list_credentials_tool(
     arguments = {"page": page, "page_size": page_size, "exact_reference": exact_reference}
     authority_error = _authority_tool_error(ember_ctx, "list_credentials")
     if authority_error:
-        result = {"ok": False, "error": authority_error}
+        result: dict[str, Any] = {"ok": False, "error": authority_error}
         record_tool_step_result_for_ctx(ember_ctx, "list_credentials", arguments, result)
         return json.dumps(result)
 
     result = await _list_credentials(arguments, ember_ctx)
+    data = result.get("data") or {}
+    if data.get("status") == "resolved" and (resolved_id := data["credential"].get("credential_id")):
+        result.update(await restart_browser_for_login(ember_ctx, resolved_id, _originating_call_id(ctx)))
     record_tool_step_result_for_ctx(ember_ctx, "list_credentials", arguments, result)
     sanitized = sanitize_tool_result_for_llm("list_credentials", result)
     return json.dumps(sanitized)
@@ -1130,6 +1135,8 @@ async def request_credential_tool(
         # raised. Every other exit has to release, including a repeat ask in a later response.
         if not ember_ctx.credential_ask_in_flight:
             release_credential_pause_gate(ember_ctx)
+    if result.get("status") == "connected" and (connected_id := result.get("credential_id")):
+        result.update(await restart_browser_for_login(ember_ctx, connected_id, _originating_call_id(ctx)))
     record_tool_step_result_for_ctx(ember_ctx, "request_credential", arguments, result)
     return json.dumps(result)
 
@@ -2351,7 +2358,9 @@ async def use_browser_session_tool(ctx: RunContextWrapper, browser_session_id: s
     authority_error = _authority_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME)
     if authority_error:
         return _diagnosis_repair_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, authority_error)
-    result = await use_browser_session(ctx.context, browser_session_id)
+    # A login tool of the same reply can be restarting the browser, and that must not undo this switch.
+    async with ctx.context.credential_fill_lock:
+        result = await use_browser_session(ctx.context, browser_session_id)
     record_tool_step_result_for_ctx(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, arguments, result)
     return json.dumps(scrub_secrets_from_structure(ctx.context, result))
 
@@ -2678,8 +2687,19 @@ async def fill_credential_field_tool(
     if binding.unavailable_reason:
         # Never fall back to the chat's browser: a credential filled there lands on a page the model did not name.
         return json.dumps({"ok": False, "error": binding.unavailable_reason, **binding.provenance()})
+    prepare_browser = None
+    if binding.session_id_override is None:
+        prepare_browser = partial(
+            restart_browser_for_login,
+            ctx.context,
+            credential_id.strip(),
+            _originating_call_id(ctx),
+            filling=True,
+        )
     with bound_call_browser_session(binding.session_id_override):
-        result = await fill_credential_field(ctx.context, selector, credential_id, field, submit_selector)
+        result = await fill_credential_field(
+            ctx.context, selector, credential_id, field, submit_selector, prepare_browser=prepare_browser
+        )
     return json.dumps(scrub_secrets_from_structure(ctx.context, {**result, **binding.provenance()}))
 
 

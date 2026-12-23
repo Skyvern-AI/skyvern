@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import replace
@@ -1422,15 +1422,26 @@ async def fill_credential_field(
     field: str,
     submit_selector: str | None = None,
     frame: dict[str, str] | None = None,
+    *,
+    prepare_browser: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     lock = getattr(ember_ctx, "credential_fill_lock", None)
     if not isinstance(lock, asyncio.Lock):
         lock = asyncio.Lock()
         ember_ctx.credential_fill_lock = lock
-    async with lock, browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
-        return await _fill_credential_field_impl_serial(
-            ember_ctx, selector, credential_id, field, submit_selector, frame
-        )
+    replacements = dict(ember_ctx.browser_session_replacements) if prepare_browser else {}
+    async with lock:
+        facts: dict[str, Any] = {}
+        if prepare_browser is not None:
+            facts = await prepare_browser()
+            if ember_ctx.browser_session_replacements != replacements:
+                # The new browser has nothing that was typed in the old one, so the model looks at it before it fills.
+                return {"ok": False, "error": "Nothing was filled, because the browser restarted first.", **facts}
+        async with browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
+            result = await _fill_credential_field_impl_serial(
+                ember_ctx, selector, credential_id, field, submit_selector, frame
+            )
+    return {**result, **facts}
 
 
 async def _fill_credential_field_impl_serial(

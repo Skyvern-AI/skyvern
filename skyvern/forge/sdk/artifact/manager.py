@@ -35,7 +35,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.db.models import ArtifactModel
 from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
-from skyvern.forge.sdk.experimentation.har_file_encryption import har_file_encryption_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
@@ -346,6 +345,8 @@ class ArtifactManager:
 
         if data is not None:
             data = await scrub_run_bytes(artifact_type, data, workflow_run_id=workflow_run_id)
+            if artifact_type == ArtifactType.HAR and settings.SKYVERN_ENCRYPT_HAR_FILES:
+                data = await asyncio.to_thread(seal_har, data, organization_id=organization_id, uri=uri)
             file_size = len(data)
 
         if file_size is None:
@@ -1005,6 +1006,13 @@ class ArtifactManager:
                     artifact_data.data,
                     workflow_run_id=artifact_data.artifact_model.workflow_run_id,
                 )
+                if artifact_type == ArtifactType.HAR and settings.SKYVERN_ENCRYPT_HAR_FILES:
+                    artifact_data.data = await asyncio.to_thread(
+                        seal_har,
+                        artifact_data.data,
+                        organization_id=artifact_data.artifact_model.organization_id,
+                        uri=artifact_data.artifact_model.uri,
+                    )
                 artifact_data.artifact_model.file_size = len(artifact_data.data)
 
         # Extract models for bulk insert
@@ -2229,18 +2237,9 @@ class ArtifactManager:
             for filename, (artifact_type, data) in entries.items()
             if artifact_type != ArtifactType.BROWSER_CONSOLE_LOG
         }
-        has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
-        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES:
-            sealing = await har_file_encryption_enabled()
-            if not sealing:
-                LOG.warning(
-                    "Dropping HAR: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
-                )
+        if settings.SKYVERN_ENCRYPT_HAR_FILES:
             for filename, (artifact_type, _) in entries.items():
                 if artifact_type != ArtifactType.HAR:
-                    continue
-                if not sealing:
-                    del zip_entries[filename]
                     continue
                 try:
                     zip_entries[filename] = await asyncio.to_thread(

@@ -1404,35 +1404,32 @@ PENDING_EXTENSION_RENAME_WAIT_SECONDS = 3.0
 PENDING_EXTENSION_RENAME_POLL_SECONDS = 0.1
 
 
-async def wait_for_pending_extension_rename(download_dir: str, filename: str) -> str:
-    """Return the file's final name, giving an extensionless file a short window after its last change for the
-    download listener to rename it in place (bare GUID -> GUID.pdf). On timeout the original name is returned, so
-    the file is still saved rather than dropped."""
-    if Path(filename).suffix:
-        return filename
-    path = os.path.join(download_dir, filename)
+def _may_be_renamed(path: str) -> bool:
+    """True while the download listener may still give this file its final name: it renames a finished ``<guid>`` file
+    in place moments after the browser is done with it."""
+    if Path(path).suffix:
+        return False
     try:
         file_stat = os.stat(path)
     except OSError:
-        return _resolve_extension_rename_twin(download_dir, filename)
-    age = time.time() - max(file_stat.st_mtime, file_stat.st_ctime)
-    wait = min(PENDING_EXTENSION_RENAME_WAIT_SECONDS, PENDING_EXTENSION_RENAME_WAIT_SECONDS - age)
-    deadline = time.monotonic() + wait
-    while (remaining := deadline - time.monotonic()) > 0:
-        if not os.path.exists(path):
-            return _resolve_extension_rename_twin(download_dir, filename)
-        await asyncio.sleep(min(PENDING_EXTENSION_RENAME_POLL_SECONDS, remaining))
-    if not os.path.exists(path):
-        return _resolve_extension_rename_twin(download_dir, filename)
-    return filename
+        return True
+    return time.time() - max(file_stat.st_mtime, file_stat.st_ctime) < PENDING_EXTENSION_RENAME_WAIT_SECONDS
+
+
+async def wait_for_pending_renames(download_dir: Path) -> None:
+    """Give each finished file at the top of ``download_dir``, also one that arrives during the wait, a short time to
+    get its final name. A file that never gets another name keeps the one it has."""
+    deadline = time.monotonic() + 2 * PENDING_EXTENSION_RENAME_WAIT_SECONDS
+    while any(map(_may_be_renamed, list_files_in_directory(download_dir))) and time.monotonic() < deadline:
+        await asyncio.sleep(PENDING_EXTENSION_RENAME_POLL_SECONDS)
 
 
 async def downloads_to_save(
     download_dir: str, files: Mapping[str, str] | None, retry_attempt_started_at: datetime | None
 ) -> list[tuple[str, str]]:
     """Each file to save as (key under the run's download prefix, local path): without ``files``, the settled files at
-    the top of the download directory; with it, each name in the folder its path has inside that directory, else at
-    the top."""
+    the top of the download directory, a name before its numbered copies; with it, each name in the folder its path has
+    inside that directory, else at the top."""
     if files is not None:
         root = Path(download_dir).resolve()
         entries = []
@@ -1444,27 +1441,13 @@ async def downloads_to_save(
             folder = source.parent.relative_to(root) if source.is_relative_to(root) else Path()
             entries.append(((folder / name).as_posix(), str(source)))
         return entries
-    entries = []
-    for file in os.listdir(download_dir):
-        if file.endswith(BROWSER_DOWNLOADING_SUFFIX) or not os.path.isfile(os.path.join(download_dir, file)):
-            continue
-        file = await wait_for_pending_extension_rename(download_dir, file)
-        path = os.path.join(download_dir, file)
-        if not os.path.isfile(path):
-            continue
-        if retry_attempt_started_at is not None and not is_file_from_retry_attempt(path, retry_attempt_started_at):
-            continue
-        entries.append((file, path))
-    return entries
-
-
-def _resolve_extension_rename_twin(download_dir: str, filename: str) -> str:
-    renamed = [
-        candidate
-        for candidate in os.listdir(download_dir)
-        if candidate != filename and Path(candidate).stem == filename and Path(candidate).suffix
+    await wait_for_pending_renames(Path(download_dir))
+    paths = list_files_in_directory(Path(download_dir), attempt_started_at=retry_attempt_started_at)
+    return [
+        (os.path.basename(path), path)
+        for path in sorted(paths, key=lambda path: (len(path), path))
+        if not path.endswith(BROWSER_DOWNLOADING_SUFFIX) and os.path.isfile(path)
     ]
-    return renamed[0] if renamed else filename
 
 
 def list_downloading_files_in_directory(

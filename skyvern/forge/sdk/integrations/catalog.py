@@ -103,15 +103,27 @@ class IntegrationAction(BaseModel):
     requires_workflow_integration_updates_enabled: bool = Field(default=False, exclude=True)
 
 
+class TriggerEventField(BaseModel):
+    model_config = _CATALOG_MODEL_CONFIG
+
+    pointer: str
+    label: str
+    # Missing or null in some events.
+    optional: bool = False
+
+
 class IntegrationTrigger(BaseModel):
     model_config = _CATALOG_MODEL_CONFIG
 
     id: str
     name: str
     description: str
+    # One plain sentence for people. The description is written for Ember, whose payload leaves this out.
+    summary: str
     source_kind: str
     settings_schema: dict[str, Any] | None
     example_event: dict[str, Any]
+    event_fields: list[TriggerEventField] = Field(default_factory=list)
     needs: list[str] = Field(default_factory=list)
     fires_on_its_own: bool
 
@@ -180,12 +192,17 @@ def page_payload(entry: IntegrationEntry) -> dict[str, Any]:
 # Most of an entry's size. Listing them for every entry goes past what Ember reads from one tool result.
 _SCHEMA_FIELDS: dict[str, Any] = {
     "actions": {"__all__": {"inputs", "outputs"}},
-    "triggers": {"__all__": {"settings_schema", "example_event"}},
+    "triggers": {"__all__": {"settings_schema", "example_event", "event_fields", "summary"}},
 }
 
 
 def ember_payload(entry: IntegrationEntry, *, schemas: bool = True) -> dict[str, Any]:
-    excluded: dict[str, Any] = {"accounts": True, "keywords": True, "logo": True}
+    excluded: dict[str, Any] = {
+        "accounts": True,
+        "keywords": True,
+        "logo": True,
+        "triggers": {"__all__": {"event_fields", "summary"}},
+    }
     data = entry.model_dump(exclude_none=True, exclude=excluded if schemas else excluded | _SCHEMA_FIELDS)
     data["accounts"] = None if entry.accounts is None else [a.model_dump(exclude_none=True) for a in entry.accounts]
     return data

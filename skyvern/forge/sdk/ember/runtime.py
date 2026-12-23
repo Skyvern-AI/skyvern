@@ -1619,9 +1619,18 @@ async def _provision_browser_session(
         )
 
 
+def _login_ip_seed(ctx: AgentContext) -> BuildTestBrowserSeed | None:
+    if ctx.login_fixed_ip is None:
+        return None
+    return BuildTestBrowserSeed(browser_profile_id=None, proxy_session_id=ctx.login_fixed_ip)
+
+
 async def ensure_browser_session(ctx: AgentContext) -> dict[str, Any] | None:
     async with browser_session_recovery(ctx):
-        failure = await _provision_browser_session(ctx)
+        failure = await _provision_browser_session(ctx, seed=_login_ip_seed(ctx))
+        if failure is not None and failure.state == "fixed_ip_incompatible":
+            ctx.login_fixed_ip = None
+            failure = await _provision_browser_session(ctx)
         return None if failure is None else _browser_session_acquisition_failure_result(failure)
 
 
@@ -1866,12 +1875,12 @@ async def _commit_studio_browser(
     new_session: PersistentBrowserSession,
     vnc_streaming_supported: bool,
     *,
-    expected_old_session_id: str | None = None,
+    expected_old_session_id: str,
     unless_user_used: bool = False,
 ) -> tuple[DebugSession | None, bool]:
-    """The debug session now naming the new browser, or None when the row could not be read back, and whether every
-    completed row's browser close was confirmed. Raises _StudioRowsNotCompleted when no row changed: the write failed,
-    expected_old_session_id is given and no active row named it, or unless_user_used is set and a person used it."""
+    """The debug session now naming the new browser, or None when the row could not be read back, and whether the old
+    browser's close was confirmed. Raises _StudioRowsNotCompleted when no row changed: the write failed, no active row
+    named expected_old_session_id, or unless_user_used is set and a person used it."""
     new_session_id = new_session.persistent_browser_session_id
     try:
         moved = await app.DATABASE.debug.move_debug_session(
@@ -1902,18 +1911,9 @@ async def _commit_studio_browser(
         if current is None or current.browser_session_id != new_session_id:
             raise _StudioRowsNotCompleted from exc
         ctx.studio_browser_session_id = new_session_id
-        # ponytail: which rows the landed commit completed is unknown, so only an expected old browser is closed;
-        # Restart's old browser then idles to its timeout.
-        closed = (
-            [
-                await close_browser_session_quietly(
-                    ctx.organization_id, expected_old_session_id, reason=BrowserSessionCloseReason.user_requested
-                )
-            ]
-            if expected_old_session_id
-            else []
+        return current, await close_browser_session_quietly(
+            ctx.organization_id, expected_old_session_id, reason=BrowserSessionCloseReason.user_requested
         )
-        return current, bool(closed) and all(closed)
     if isinstance(moved, str):
         raise _StudioRowsNotCompleted(moved)
     completed, debug_session = moved
@@ -1943,6 +1943,7 @@ async def _replace_studio_browser(
             organization_id=ctx.organization_id,
             user_id=user_id,
             workflow_permanent_id=ctx.workflow_permanent_id,
+            proxy_session_id=ctx.login_fixed_ip,
         )
 
     create = asyncio.ensure_future(_admitted_create(ctx.organization_id, _start))
@@ -1955,7 +1956,12 @@ async def _replace_studio_browser(
         return BuildTestConnectFailure(state="billing_credit_admission_refusal", retry_action=None)
     except TooManyStartingBrowserSessions as refusal:
         return _start_capacity_failure(refusal)
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, SkyvernHTTPException) and app.AGENT_FUNCTION.is_fixed_ip_browser_session_incompatibility(
+            exc
+        ):
+            ctx.login_fixed_ip = None
+            return BuildTestConnectFailure(state="fixed_ip_incompatible", retry_action=None)
         LOG.warning("Failed to create a replacement studio browser", exc_info=True)
         return BuildTestConnectFailure(state="provisioning_unavailable")
     new_session_id = new_session.persistent_browser_session_id
@@ -1986,7 +1992,12 @@ async def _replace_studio_browser(
     cancelled: asyncio.CancelledError | None = None
     if still_studio:
         # A cancel must not split the row move from the closes, or the rows and the browsers they name disagree.
-        commit = asyncio.ensure_future(_commit_studio_browser(ctx, user_id, new_session, vnc_streaming_supported))
+        # Only the checked browser's row moves: this person can have a second Studio browser open that nobody checked.
+        commit = asyncio.ensure_future(
+            _commit_studio_browser(
+                ctx, user_id, new_session, vnc_streaming_supported, expected_old_session_id=old_session_id
+            )
+        )
         try:
             while not commit.done():
                 try:
@@ -2128,7 +2139,10 @@ async def hand_off_browser_to_studio(
 
 
 async def replace_browser_session(
-    ctx: AgentContext, *, studio_browser_in_use: Callable[[AgentContext, str], Awaitable[bool]]
+    ctx: AgentContext,
+    *,
+    studio_browser_in_use: Callable[[AgentContext, str], Awaitable[bool]],
+    require_studio: bool = False,
 ) -> BrowserSessionReplacement | BuildTestConnectFailure:
     """Retire the chat's browser and provision a new one, keeping the old one when the new one cannot start. The studio
     debug browser is replaced the way Restart browser replaces it, unless studio_browser_in_use says it is in use."""
@@ -2163,8 +2177,13 @@ async def replace_browser_session(
             studio_browser_kept = await studio_browser_in_use(ctx, old_session_id)
             if not studio_browser_kept:
                 return await _replace_studio_browser(ctx, old_session_id, pane_row.user_id, studio_browser_in_use)
+        if require_studio:
+            # A demonstration cannot follow a private chat browser and needs the old one to resume.
+            return BuildTestConnectFailure(state="provisioning_unavailable")
         await retire_browser_session_id(ctx, old_session_id)
-        failure = await _provision_browser_session(ctx)
+        failure = await _provision_browser_session(ctx, seed=_login_ip_seed(ctx))
+        if failure is not None and failure.state == "fixed_ip_incompatible":
+            ctx.login_fixed_ip = None
         new_session_id = ctx.browser_session_id
         if failure is not None or not new_session_id:
             ctx.browser_session_id = old_session_id

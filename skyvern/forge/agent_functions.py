@@ -3152,6 +3152,10 @@ class AgentFunction:
     ) -> None:
         return
 
+    async def block_refusal_reason(self, organization_id: str | None) -> str | None:
+        """Why no block of this organization may execute now, or None. Asked right before every block executes."""
+        return None
+
     async def validate_task_execution(
         self, organization_id: str, task_id: str | None = None, task_version: str | None = None
     ) -> None:

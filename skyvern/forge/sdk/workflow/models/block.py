@@ -2547,6 +2547,26 @@ class Block(BaseModel, abc.ABC):
                     organization_id=organization_id,
                     can_continue_after_failure=False,
                 )
+            refusal_reason = await _block_refusal_reason(organization_id)
+            if refusal_reason:
+                LOG.info(
+                    "Refusing block execution",
+                    workflow_run_id=workflow_run_id,
+                    block_label=self.label,
+                    block_type=self.block_type,
+                    refusal_reason=refusal_reason,
+                )
+                await self._invalidate_stale_output_on_failure(
+                    workflow_run_id, current_index, include_missing_value_guard=True
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=refusal_reason,
+                    status=BlockStatus.terminated,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                    can_continue_after_failure=False,
+                )
             # A native loss can latch during the setup awaits above; only the finally route runs after one.
             if not _runs_after_browser_loss(workflow_run_id):
                 raise_if_browser_connection_lost(
@@ -2723,6 +2743,16 @@ def running_after_browser_loss(workflow_run_id: str) -> Iterator[None]:
 
 def _runs_after_browser_loss(workflow_run_id: str) -> bool:
     return _finally_after_browser_loss_run_id.get() == workflow_run_id
+
+
+async def _block_refusal_reason(organization_id: str | None) -> str | None:
+    # Anything but a reason lets the block run: a check that breaks must not stop every organization's runs.
+    try:
+        reason = await app.AGENT_FUNCTION.block_refusal_reason(organization_id)
+    except Exception:
+        LOG.warning("Block refusal check failed; executing the block", organization_id=organization_id, exc_info=True)
+        return None
+    return reason if isinstance(reason, str) else None
 
 
 def _run_lost_its_browser(workflow_run_id: str) -> bool:

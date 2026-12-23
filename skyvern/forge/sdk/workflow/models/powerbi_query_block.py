@@ -11,6 +11,7 @@ from pydantic import Field, field_validator
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import FailureCategory
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.services.powerbi_query_service import PowerBIQueryError
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block, get_all_blocks
@@ -77,7 +78,7 @@ class PowerBIQueryBlock(Block):
     block_type: Literal[BlockType.POWERBI_QUERY] = BlockType.POWERBI_QUERY  # type: ignore
 
     connection_id: str
-    credential_source: Literal["nango", "native"] = "nango"
+    credential_source: Literal["nango", "native"] = "native"
     dataset_id: str
     query: str
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)
@@ -267,6 +268,17 @@ class PowerBIQueryBlock(Block):
     ) -> BlockResult:
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         effective_org_id = organization_id or workflow_run_context.organization_id
+
+        if self.credential_source == "nango":
+            return await self._failure(
+                workflow_run_context=workflow_run_context,
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=effective_org_id,
+                error_code="account_disconnected",
+                failure_reason=CONNECT_ACCOUNT_DIRECTLY,
+                category=FailureCategory.CREDENTIAL_ERROR,
+            )
 
         if not self.has_valid_input_shape():
             return await self._failure(
