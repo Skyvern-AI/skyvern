@@ -13,6 +13,7 @@ keywords:
 <div className="cl-page">
   <div className="cl-sidebar">
     <p className="cl-sidebar-title">TIMELINE</p>
+    <a href="#week-dec-21-2026" className="cl-sidebar-link">Week of Dec 21, 2026</a>
     <a href="#week-nov-30-2026" className="cl-sidebar-link">Week of Nov 30, 2026</a>
     <a href="#week-oct-26-2026" className="cl-sidebar-link">Week of Oct 26, 2026</a>
     <a href="#week-oct-19-2026" className="cl-sidebar-link">Week of Oct 19, 2026</a>
@@ -55,6 +56,15 @@ keywords:
   <div className="cl-content">
     <h1 className="cl-title">Changelog</h1>
     <p className="cl-subtitle">New features, improvements, and fixes in Skyvern</p>
+
+<a id="week-dec-21-2026"></a>
+<Update label="Week of December 21, 2026" description="Self-hosted: runs no longer generate cached scripts">
+
+## Improvements
+
+- **Self-hosted: runs no longer generate cached scripts** — A finished run no longer creates or updates a cached script, and Skyvern no longer repairs existing ones. Scripts you already have still run, and a block whose script fails still falls back to the agent. An agent set to `run_with="code"` that has no script runs with the AI agent.
+
+</Update>
 
 <a id="week-nov-30-2026"></a>
 <Update label="Week of November 30, 2026" description="Copilot is now Ember">
