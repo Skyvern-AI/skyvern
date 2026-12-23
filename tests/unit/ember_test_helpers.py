@@ -33,7 +33,7 @@ from PIL import Image
 from playwright.async_api import Page, Route, async_playwright
 
 from skyvern.forge import app as forge_app
-from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.agent_functions import AgentFunction, EmberOrganizationUsage
 from skyvern.forge.sdk.agents.skills import AvailableSkill, SkillOwner, SkillPackage, SkillSession
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -324,6 +324,9 @@ def harness_run(
     workflow_definition_sha256: str | None = None,
     credits_used: int = 0,
     cached_credits_used: int = 0,
+    queued_at: datetime | None = None,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
 ) -> SimpleNamespace:
     """Naive-UTC created_at, as the database returns it."""
     return SimpleNamespace(
@@ -340,6 +343,9 @@ def harness_run(
         workflow_definition_sha256=workflow_definition_sha256,
         credits_used=credits_used,
         cached_credits_used=cached_credits_used,
+        queued_at=queued_at,
+        started_at=started_at,
+        finished_at=finished_at,
     )
 
 
@@ -359,6 +365,8 @@ def install_get_run_results_harness(
     heal_episodes: list[HealEpisode] | None = None,
     run_definition_sha256: str | None = None,
     run_credits: tuple[int, int] = (0, 0),
+    run_times: Mapping[str, datetime | None] | None = None,
+    organization_usage: EmberOrganizationUsage | Exception | None = None,
 ) -> SimpleNamespace:
     """Stub the collaborators ``_get_run_results`` reaches and return the ctx to call it with; the run pool is
     ``wr-1`` plus ``other_runs``, and run lookup and history listing honor their arguments."""
@@ -369,6 +377,7 @@ def install_get_run_results_harness(
             workflow_definition_sha256=run_definition_sha256,
             credits_used=run_credits[0],
             cached_credits_used=run_credits[1],
+            **(run_times or {}),
         ),
         *(other_runs or []),
     ]
@@ -432,6 +441,11 @@ def install_get_run_results_harness(
 
         class AGENT_FUNCTION:
             should_dispatch_ember_block_run_to_worker = AsyncMock(return_value=dispatch_to_worker)
+            get_organization_usage_quota = (
+                AsyncMock(side_effect=organization_usage)
+                if isinstance(organization_usage, Exception)
+                else AsyncMock(return_value=organization_usage or EmberOrganizationUsage())
+            )
 
         WORKFLOW_SERVICE = SimpleNamespace(get_workflow_runs_for_workflow_permanent_id=list_runs)
 
