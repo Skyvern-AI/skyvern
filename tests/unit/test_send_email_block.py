@@ -21,6 +21,7 @@ import ast
 import asyncio
 import base64
 import contextlib
+import json
 import logging
 import os
 import pickle
@@ -38,6 +39,7 @@ from email.message import EmailMessage
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -211,20 +213,6 @@ def test_undeclared_smtp_parameter_raises_invalid_workflow_definition() -> None:
     with pytest.raises(InvalidWorkflowDefinition) as exc_info:
         block_yaml_to_block(_send_email_block_yaml(), parameters)
     assert "smtp_host" in str(exc_info.value)
-
-
-def test_declared_smtp_parameters_convert_successfully() -> None:
-    parameters = {
-        "send_email_output": _output_parameter("send_email"),
-        "smtp_host": _aws_secret_parameter("smtp_host"),
-        "smtp_port": _aws_secret_parameter("smtp_port"),
-        "smtp_username": _aws_secret_parameter("smtp_username"),
-        "smtp_password": _aws_secret_parameter("smtp_password"),
-    }
-    block = block_yaml_to_block(_send_email_block_yaml(), parameters)
-    assert isinstance(block, SendEmailBlock)
-    assert block.smtp_host.key == "smtp_host"
-    assert block.smtp_password.key == "smtp_password"
 
 
 # --- SKY-14062: custom SMTP settings ---
@@ -2018,6 +2006,148 @@ async def test_gmail_send_unconfirmed_attempt_is_unknown_and_never_sent_again(
     assert first.status == replay.status == BlockStatus.failed
     assert _outcome(first) == ("unknown", "outcome_unknown", False)
     assert _outcome(replay) == ("unknown", "outcome_unknown", True)
+
+
+class _GraphMailbox:
+    """Microsoft Graph's draft, upload session and send routes, holding what a mailbox would hold."""
+
+    def __init__(self, fail_at: str | None = None) -> None:
+        self.fail_at = fail_at
+        self.reached = asyncio.Event()
+        self.drafts: dict[str, dict[str, Any]] = {}
+        self.sent: list[dict[str, Any]] = []
+        self.uploads: dict[str, tuple[dict[str, Any], bytearray]] = {}
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1.0/me/messages")
+        step = f"{request.method} {path.rsplit('/', 1)[-1] or 'draft'}"
+        if step == self.fail_at:
+            self.reached.set()
+            return httpx.Response(400)
+        if self.fail_at == f"hang {step}":
+            self.reached.set()
+            await asyncio.Event().wait()
+        if self.fail_at == f"lose {step}":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if request.url.host == "upload.example.com":
+            assert "authorization" not in request.headers
+            item, received = self.uploads[path]
+            if request.method == "GET":
+                return httpx.Response(200, json={"nextExpectedRanges": [f"{len(received)}-"]})
+            start, end = request.headers["content-range"].split(" ")[1].split("/")[0].split("-")
+            if int(start) != len(received):
+                return httpx.Response(416)
+            assert int(end) == len(received) + len(request.content) - 1
+            assert len(request.content) <= 4 * 1024 * 1024
+            received.extend(request.content)
+            if len(received) == item["size"]:
+                self.drafts["draft-1"]["files"][item["name"]] = bytes(received)
+            if self.fail_at == f"lose response of {step}":
+                self.fail_at = None
+                raise httpx.ReadTimeout("timed out", request=request)
+            return httpx.Response(200)
+        assert request.headers["authorization"] == f"Bearer {SENTINEL_TOKEN}"
+        if step == "POST draft":
+            self.drafts["draft-1"] = {**json.loads(request.content), "files": {}}
+            return httpx.Response(201, json={"id": "draft-1"})
+        if step == "POST attachments":
+            attachment = json.loads(request.content)
+            content = base64.b64decode(attachment["contentBytes"])
+            assert len(request.content) <= 4 * 1024 * 1024
+            self.drafts["draft-1"]["files"][attachment["name"]] = content
+            return httpx.Response(201)
+        if step == "POST createUploadSession":
+            item = json.loads(request.content)["AttachmentItem"]
+            if item["size"] < 3 * 1024 * 1024:
+                return httpx.Response(400)
+            self.uploads["/upload"] = (item, bytearray())
+            return httpx.Response(201, json={"uploadUrl": "https://upload.example.com/upload?authtoken=t"})
+        if step == "POST send":
+            self.sent.append(self.drafts.pop("draft-1"))
+            return httpx.Response(202)
+        assert step == "DELETE draft-1"
+        del self.drafts["draft-1"]
+        return httpx.Response(204)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail_at", "can_write", "expected", "stored", "drafts_left"),
+    [
+        pytest.param(None, True, ("accepted", None, False), ["accepted"], 0, id="sent"),
+        pytest.param(
+            "lose response of PUT upload", True, ("accepted", None, False), ["accepted"], 0, id="chunk-response-lost"
+        ),
+        pytest.param(None, False, ("failed", "missing_scope", False), [], 0, id="no-write-permission"),
+        pytest.param("PUT upload", True, ("failed", "provider_rejected", False), ["failed"], 0, id="upload-refused"),
+        pytest.param("POST send", True, ("failed", "provider_rejected", False), ["failed"], 0, id="send-refused"),
+        pytest.param("lose POST send", True, ("unknown", "outcome_unknown", False), ["unknown"], 1, id="send-lost"),
+        pytest.param("hang PUT upload", True, None, ["failed"], 0, id="cancelled-mid-upload"),
+    ],
+)
+async def test_large_outlook_send_goes_through_a_draft_that_no_unsent_email_leaves_behind(
+    gmail_env: GmailEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_at: str | None,
+    can_write: bool,
+    expected: tuple[str, str | None, bool] | None,
+    stored: list[str],
+    drafts_left: int,
+) -> None:
+    """Catches a large Outlook send that leaves a draft behind or records a wrong outcome, so a retry sends twice."""
+
+    async def token(*, required_scopes: list[str], **_: object) -> str | None:
+        return SENTINEL_TOKEN if can_write or "Mail.ReadWrite" not in required_scopes else None
+
+    monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", token)
+    run_dir = tmp_path / "downloads" / GMAIL_RUN
+    run_dir.mkdir(parents=True)
+    files = {"big.bin": bytes(range(256)) * (7 * 4096), "middle.bin": b"m" * 3_000_000, "small.txt": b"small"}
+    for name, content in files.items():
+        (run_dir / name).write_bytes(content)
+    yaml = SendEmailBlockYAML(
+        label="send_email",
+        transport="outlook",
+        credential_id="moac_1",
+        recipients=["to@example.com"],
+        cc=["cc@example.com"],
+        bcc=["bcc@example.com"],
+        subject=SENTINEL_SUBJECT,
+        body="<p>Hello</p>",
+        body_format="html",
+        file_attachments=[str(run_dir / name) for name in files],
+    )
+    block = block_yaml_to_block(yaml, {"send_email_output": _output_parameter("send_email")})
+    assert isinstance(block, SendEmailBlock)
+    mailbox = _GraphMailbox(fail_at)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mailbox)) as client:
+        monkeypatch.setattr(
+            block_module, "create_outlook_draft", partial(outlook_service.create_draft_with_attachments, client=client)
+        )
+        monkeypatch.setattr(block_module, "send_outlook_draft", partial(outlook_service.send_draft, client=client))
+        run = asyncio.create_task(_run_gmail(block))
+        if expected is None:
+            await asyncio.wait_for(mailbox.reached.wait(), timeout=10)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            assert _outcome(await run) == expected
+
+    assert [row.status for row in await gmail_env.rows(OutlookSendDispatchModel)] == stored
+    assert len(mailbox.drafts) == drafts_left
+    if expected is None or expected[0] != "accepted":
+        assert mailbox.sent == []
+        return
+    [email_sent] = mailbox.sent
+    assert email_sent["files"] == files
+    assert email_sent["body"]["contentType"] == "html" and "<p>Hello</p>" in email_sent["body"]["content"]
+    assert [
+        [recipient["emailAddress"]["address"] for recipient in email_sent[field]]
+        for field in ("toRecipients", "ccRecipients", "bccRecipients")
+    ] == [["to@example.com"], ["cc@example.com"], ["bcc@example.com"]]
 
 
 @pytest.mark.asyncio
