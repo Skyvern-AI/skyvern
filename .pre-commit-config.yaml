@@ -70,7 +70,7 @@ repos:
           - types-cachetools
           - alembic
           - 'sqlalchemy[mypy]'
-          - types-PyYAML
+          - types-PyYAML==6.0.12.20261220
           - types-toml
           - types-redis
           - types-aiofiles
