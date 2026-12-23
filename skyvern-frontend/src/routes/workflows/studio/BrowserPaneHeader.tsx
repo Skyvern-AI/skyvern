@@ -45,7 +45,7 @@ import { cn } from "@/util/utils";
 
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
 import { browserIsLive } from "./browserLiveStatus";
-import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import { runStarting, runStartupPlaceholder } from "./browserPaneView";
 import { useBrowserStartFailure } from "./browserStartFailure";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
@@ -162,7 +162,7 @@ export function BrowserPaneViewPills() {
     return (
       <BrowserLiveStatus
         state="starting"
-        startingLabel={BROWSER_STARTING.title}
+        startingLabel={runStarting(showsComputer).title}
       />
     );
   }
@@ -174,18 +174,18 @@ export function BrowserPaneViewPills() {
     // rather than the debug browser: name it.
     if (liveSurface === "run") {
       // Same conditions under which the pane body holds the stream back.
-      const runStarting =
+      const startingUp =
         visuals.provisioning ||
         (visuals.workflowRun != null && runIsRetryWaiting(visuals.workflowRun));
       const startup =
         visuals.provisioning &&
         visuals.workflowRun &&
         !runIsRetryWaiting(visuals.workflowRun)
-          ? runStartupPlaceholder(visuals.workflowRun)
+          ? runStartupPlaceholder(visuals.workflowRun, showsComputer)
           : null;
       // Run status alone says Live while the stream is still connecting or
       // after it dropped; only the stream knows whether frames are painting.
-      const runState = runStarting
+      const runState = startingUp
         ? "starting"
         : browserLive
           ? "live"
@@ -200,19 +200,29 @@ export function BrowserPaneViewPills() {
             data-testid="browser-pane-run-cue"
             className="min-w-0 truncate px-1.5 text-xs font-medium text-muted-foreground"
           >
-            Run browser
+            {showsComputer ? "Run" : "Run browser"}
           </span>
           <BrowserLiveStatus
             state={runState}
-            startingLabel={startup?.title}
+            startingLabel={
+              startup?.title ?? (showsComputer ? "Connecting…" : undefined)
+            }
             startingPending={startup?.pending}
             stoppedHint={
               runBrowserExternal
                 ? EXTERNAL_BROWSER_DIAGNOSTIC.title
-                : "The run's browser stream ended"
+                : showsComputer
+                  ? "The run's live view ended"
+                  : "The run's browser stream ended"
             }
             // External runs never stream, so "stopped" here is not a dead browser.
-            stoppedLabel={runBrowserExternal ? "No live view" : undefined}
+            stoppedLabel={
+              runBrowserExternal
+                ? "No live view"
+                : showsComputer
+                  ? "Live view ended"
+                  : undefined
+            }
           />
         </>
       );

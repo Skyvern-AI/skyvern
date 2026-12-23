@@ -357,6 +357,7 @@ import {
   liveSearch,
 } from "@/routes/workflows/studio/liveSearch";
 import {
+  inDesktopApp,
   STUDIO_CHAT_PARAM,
   toReadableSearch,
 } from "@/routes/workflows/studio/panes";
@@ -11942,7 +11943,9 @@ export function EmberChat({
   const browserStatusText = browserFailure
     ? BROWSER_START_FAILURE_MESSAGES[browserFailure.kind]
     : isWaitingForLiveBrowser
-      ? "Live browser is starting. Your next send will wait until it connects."
+      ? inDesktopApp()
+        ? "Ember is starting. Your next send will wait until it's ready."
+        : "Live browser is starting. Your next send will wait until it connects."
       : null;
   const inputStatusText = isSpeechListening
     ? browserStatusText
@@ -12080,7 +12083,9 @@ export function EmberChat({
     : isStopping
       ? "Stopping…"
       : waitingOnQueueOnly
-        ? "Send disabled — waiting for live browser"
+        ? inDesktopApp()
+          ? "Send disabled — Ember is starting"
+          : "Send disabled — waiting for live browser"
         : morphButtonStarting
           ? "Starting…"
           : questionAnswerMissing
@@ -13207,7 +13212,9 @@ export function EmberChat({
                             text:
                               queuedPrompt.reason === "working"
                                 ? "Queued — sends when this turn finishes."
-                                : "Prompt queued. Waiting for live browser...",
+                                : inDesktopApp()
+                                  ? "Prompt queued. Waiting for Ember to start..."
+                                  : "Prompt queued. Waiting for live browser...",
                             onCancel: composerQuestion
                               ? undefined
                               : () => restoreQueuedPromptToComposer(),

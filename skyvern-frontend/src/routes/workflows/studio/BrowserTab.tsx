@@ -9,7 +9,7 @@ import type { StreamState } from "@/routes/streaming/streamState";
 import { usePageSlots } from "@/store/PageSlots";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
-import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import { runStarting, runStartupPlaceholder } from "./browserPaneView";
 import {
   BROWSER_START_FAILURE_MESSAGES,
   BrowserStartFailureActions,
@@ -46,6 +46,7 @@ export function BrowserTab() {
     firstRunWaitCard: FirstRunWaitCard,
     machineBrowserPanel: MachineBrowserPanel,
   } = usePageSlots();
+  const showsComputer = useStudioBrowserStore((s) => s.showsComputer);
   const setRunStreamState = useStudioBrowserStore((s) => s.setRunStreamState);
   const setRunningBrowserStreamState = useStudioBrowserStore(
     (s) => s.setEmberRunningBrowserStreamState,
@@ -103,13 +104,14 @@ export function BrowserTab() {
     <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-elevation1">
       {view === "live" ? (
         liveSurface === "starting" ? (
-          <StreamStatusPanel diagnostic={BROWSER_STARTING} />
+          <StreamStatusPanel diagnostic={runStarting(showsComputer)} />
         ) : showRunStream ? (
           workflowRun && runIsRetryWaiting(workflowRun) ? (
             <StreamStatusPanel
               diagnostic={{
                 title: "Retry pending",
-                detail: "The browser reconnects when the next attempt starts.",
+                detail:
+                  "The live view reconnects when the next attempt starts.",
                 pending: true,
               }}
             />
@@ -117,9 +119,9 @@ export function BrowserTab() {
             // Mounting the stream while the run is still queued opens a
             // socket the backend never feeds; wait until it actually runs.
             <StreamStatusPanel
-              diagnostic={runStartupPlaceholder(workflowRun)}
+              diagnostic={runStartupPlaceholder(workflowRun, showsComputer)}
               footer={
-                FirstRunWaitCard ? (
+                FirstRunWaitCard && !showsComputer ? (
                   <FirstRunWaitCard phase="run_provisioning" />
                 ) : undefined
               }
