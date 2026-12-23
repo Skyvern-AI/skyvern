@@ -1019,16 +1019,20 @@ async def test_unexposed_attachment_browser_close_releases_or_raw_reconnect_expo
 
 
 @pytest.mark.asyncio
-async def test_child_auto_attach_reissues_while_only_pending_with_original_timeout() -> None:
+@pytest.mark.parametrize(
+    "message", [PAGE_CHANGED_WHILE_RUNNING_MESSAGE, "Chrome debugger command timed out: Target.setAutoAttach"]
+)
+async def test_child_auto_attach_reissues_while_only_pending_with_original_timeout(
+    monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    monkeypatch.setattr(cdp_adapter_module, "_SILENT_FRAME_PAUSE_SECONDS", 0)
     relay = StubRelay()
     registry = VirtualTargetRegistry()
     registry.register_tab(42, "about:blank", "")
     adapter = ExtensionCdpAdapter(registry, relay)
     adapter._auto_attach = True
     adapter._pending_child_sessions.add("child-42")
-    relay.fail_send_keys[("child-42", "Target.setAutoAttach")] = ExtensionRequestError(
-        "COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE
-    )
+    relay.fail_send_keys[("child-42", "Target.setAutoAttach")] = ExtensionRequestError("COMMAND_TIMEOUT", message)
     original_request = relay.request
 
     async def request_while_pending(
@@ -1348,19 +1352,71 @@ async def test_tab_removal_tombstones_in_flight_background_attach() -> None:
         await adapter.stop()
 
 
+_CHECK = "Target.setAutoAttach"
+_SCRIPT = "Page.addScriptToEvaluateOnNewDocument"
+_RESUME = "Runtime.runIfWaitingForDebugger"
+_QUEUED = [
+    ("child", "Runtime.enable"),
+    ("child", "Log.enable"),
+    ("sibling", "Log.enable"),
+    ("paused", _SCRIPT),
+    ("paused", _RESUME),
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("queued_at", "screenshot_at", "expired"), [(0, 0, True), (0.01, 0, True), (0, 19.9, False), (0.1, 0, False)]
+    ("queued_at", "screenshot_at", "silent_limit", "unanswered", "refused", "sent"),
+    [
+        (
+            0,
+            0,
+            3,
+            None,
+            ["child"],
+            [
+                ("sibling", _CHECK),
+                ("sibling", "Log.enable"),
+                ("paused", _CHECK),
+                ("paused", _SCRIPT),
+                ("paused", _RESUME),
+            ],
+        ),
+        (
+            0.01,
+            0,
+            3,
+            ("paused", _CHECK),
+            ["child", "paused"],
+            [("sibling", _CHECK), ("sibling", "Log.enable"), ("paused", _CHECK)],
+        ),
+        (0, 0, 1, ("sibling", _CHECK), ["child", "sibling", "paused"], [("sibling", _CHECK)]),
+        (
+            0,
+            0,
+            3,
+            ("sibling", "Log.enable"),
+            ["child", "paused"],
+            [("sibling", _CHECK), ("sibling", "Log.enable")],
+        ),
+        (0, 19.9, 3, None, [], _QUEUED),
+        (0.1, 0, 3, None, ["child"], [("sibling", "Log.enable"), ("paused", _SCRIPT), ("paused", _RESUME)]),
+    ],
+    ids=["healthy", "silent", "silent-limit", "crashed", "tab-answered-meanwhile", "short-wait"],
 )
 async def test_session_command_routes_to_relay_and_preserves_session_id(
     adapter_server: tuple[ExtensionCdpAdapter, StubRelay, VirtualTargetRegistry],
     monkeypatch: pytest.MonkeyPatch,
     queued_at: float,
     screenshot_at: float,
-    expired: bool,
+    silent_limit: int,
+    unanswered: tuple[str, str] | None,
+    refused: list[str],
+    sent: list[tuple[str, str]],
 ) -> None:
     now = 0.0
     monkeypatch.setattr(cdp_adapter_module, "monotonic", lambda: now)
+    monkeypatch.setattr(cdp_adapter_module, "_SILENT_FRAMES_IN_A_ROW", silent_limit)
     adapter, relay, registry = adapter_server
     registry.register_tab(42, "https://example.com", "Example")
     session_id = registry.root_session_id(42)
@@ -1420,17 +1476,15 @@ async def test_session_command_routes_to_relay_and_preserves_session_id(
         now = queued_at
         await ws.send_json({"id": 8, "sessionId": "child", "method": "Runtime.enable"})
         await ws.send_json({"id": 9, "sessionId": "child", "method": "Log.enable"})
-        await ws.send_json({"id": 10, "sessionId": "sibling", "method": "Target.setAutoAttach"})
-        script = "Page.addScriptToEvaluateOnNewDocument"
-        resume = "Runtime.runIfWaitingForDebugger"
-        await ws.send_json({"id": 11, "sessionId": "paused", "method": script, "params": {"source": "1"}})
+        await ws.send_json({"id": 10, "sessionId": "sibling", "method": "Log.enable"})
+        await ws.send_json({"id": 11, "sessionId": "paused", "method": _SCRIPT, "params": {"source": "1"}})
         await ws.send_json({"id": 13, "method": "Browser.getVersion"})
         assert (await ws.receive_json(timeout=2))["id"] == 13
         now += 0.02
-        await ws.send_json({"id": 12, "sessionId": "paused", "method": resume})
-        network = ["Network.enable", "Fetch.enable", script, "Network.disable"]
+        await ws.send_json({"id": 12, "sessionId": "paused", "method": _RESUME})
+        network = ["Network.enable", "Fetch.enable", _SCRIPT, "Network.disable"]
         for request_id, method in enumerate(network, 27):
-            params = {"source": "1", "runImmediately": True} if method == script else {}
+            params = {"source": "1", "runImmediately": True} if method == _SCRIPT else {}
             await ws.send_json({"id": request_id, "sessionId": session_id, "method": method, "params": params})
         await ws.send_json({"id": 24, "method": "Browser.getVersion"})
         assert (await ws.receive_json(timeout=2))["id"] == 24
@@ -1440,26 +1494,37 @@ async def test_session_command_routes_to_relay_and_preserves_session_id(
             await ws.send_json({"id": 25, "sessionId": session_id, "method": "Page.captureScreenshot"})
             assert (await ws.receive_json(timeout=2))["result"] == {"forwardedMethod": "Page.captureScreenshot"}
         relay.calls.clear()
+        if unanswered:
+            relay.fail_send_keys[unanswered] = ExtensionRequestError(
+                "COMMAND_TIMEOUT", f"Chrome debugger command timed out: {unanswered[1]}"
+            )
         now = 20.01
         relay.release_send[blocked].set()
         replies = [await asyncio.wait_for(ws.receive_json(), 2) for _ in range(10)]
         by_id = {reply["id"]: reply for reply in replies}
         assert by_id[7]["error"]["message"] == "COMMAND_TIMEOUT: Chrome debugger command timed out: Page.enable"
-        frames = ["Runtime.enable", "Log.enable", "Target.setAutoAttach", script, resume]
-        assert [args["method"] for _, args in relay.calls] == (network if expired else frames + network)
+        assert [(args.get("sessionId"), args["method"]) for _, args in relay.calls] == [
+            *sent,
+            *((None, method) for method in network),
+        ]
         for request_id, method in enumerate(network, 27):
             assert by_id[request_id]["result"] == {"forwardedMethod": method}
-        for request_id, method in enumerate(frames, 8):
-            if expired:
+        for request_id, (frame, method) in enumerate(_QUEUED, 8):
+            if (frame, method) == unanswered:
+                assert by_id[request_id]["error"]["message"] == (
+                    f"COMMAND_TIMEOUT: Chrome debugger command timed out: {method}"
+                )
+            elif frame in refused:
                 assert by_id[request_id]["error"]["message"] == (
                     f"COMMAND_TIMEOUT: Chrome debugger command timed out before it could start: {method}"
                 )
             else:
                 assert by_id[request_id]["result"] == {"forwardedMethod": method}
-        await ws.send_json({"id": 26, "sessionId": "sibling", "method": "Target.setAutoAttach"})
-        assert (await receive_response(ws, 26))["result"] == {"forwardedMethod": "Target.setAutoAttach"}
-        await ws.send_json({"id": 31, "sessionId": "paused", "method": resume})
-        assert (await ws.receive_json(timeout=2))["result"] == {"forwardedMethod": resume}
+        relay.fail_send_keys.clear()
+        await ws.send_json({"id": 26, "sessionId": "sibling", "method": _CHECK})
+        assert (await receive_response(ws, 26))["result"] == {"forwardedMethod": _CHECK}
+        await ws.send_json({"id": 31, "sessionId": "paused", "method": _RESUME})
+        assert (await ws.receive_json(timeout=2))["result"] == {"forwardedMethod": _RESUME}
         assert relay.calls[-1][1]["sessionId"] == "paused"
 
 

@@ -288,12 +288,25 @@ Open **Settings → Billing**. During your trial, the sidebar shows a **Trial** 
 
 One credit is $0.001. Credits are charged for what the browser and the AI do:
 
+| Usage                                                                            | Credits              |
+| -------------------------------------------------------------------------------- | -------------------- |
+| Action (a click, a keystroke, an extraction)                                     | 30 ($0.03)           |
+| Cached action, replayed from code without the AI                                 | 15 ($0.015)          |
+| Browser uptime                                                                   | 200 per hour ($0.20) |
+| One-time code read from an email or text message                                 | 10 ($0.01)           |
+| Agent block tool call, including reads of the run's data (not counting `finish`) | 30 ($0.03)           |
+| Text Prompt or PDF Fill block                                                    | 30 ($0.03) per block |
+
+{/* The new rates replace the table above as soon as they are live.
+
 | Usage | Credits |
 |---|---|
 | Action (a click, a keystroke, an extraction), including one replayed from cached code | 15 ($0.015) |
 | Browser uptime | 180 per hour ($0.18) |
 | Agent block tool call, including reads of the run's data (not counting `finish`) | 15 ($0.015) |
 | Text Prompt or PDF Fill block | 15 ($0.015) per block |
+
+*/}
 
 A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
 
