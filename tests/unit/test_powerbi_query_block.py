@@ -87,7 +87,6 @@ async def _execute(
     *,
     context: FakeWorkflowRunContext | None = None,
     with_hop_token: bool = True,
-    powerbi_offered: bool = False,
     refusal: str | None = None,
 ) -> BlockResult:
     context = context or FakeWorkflowRunContext(values={})
@@ -100,14 +99,10 @@ async def _execute(
     async def build_result(self: PowerBIQueryBlock, **kwargs: object) -> BlockResult:
         return _block_result(self, **kwargs)
 
-    async def offered(self: PowerBIQueryBlock, _organization_id: str) -> bool:
-        return powerbi_offered
-
     with (
         patch.object(PowerBIQueryBlock, "get_workflow_run_context", staticmethod(lambda _run_id: context)),
         patch.object(PowerBIQueryBlock, "record_output_parameter_value", new=AsyncMock()),
         patch.object(PowerBIQueryBlock, "build_block_result", new=build_result),
-        patch.object(PowerBIQueryBlock, "_powerbi_offered", new=offered),
     ):
         return await block.execute(
             workflow_run_id="wr_test",
@@ -256,7 +251,6 @@ async def test_powerbi_query_resolves_persisted_dataset_and_returns_direct_rows(
         workflow_run_block_id="wfrb_test",
         connection_id="conn_test",
         hop_token="test-hop-token",
-        credential_source="native",
         dataset_id=_DATASET,
         query="EVALUATE VALUES('Sales')",
         max_rows=20,
@@ -528,22 +522,12 @@ async def test_each_recorded_reason_for_no_capability_gets_its_own_message(
     run_query = AsyncMock()
     monkeypatch.setattr(app, "AGENT_FUNCTION", SimpleNamespace(execute_powerbi_query_for_run=run_query))
 
-    result = await _execute(_block(), with_hop_token=False, powerbi_offered=True, refusal=refusal)
+    result = await _execute(_block(), with_hop_token=False, refusal=refusal)
 
     assert result.success is False
     _assert_safe_denial(result, expected_error, expected_category)
     assert result.failure_reason == expected_reason
     run_query.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gate", [AgentFunction(), SimpleNamespace()])
-async def test_powerbi_offered_is_false_without_a_working_cloud_gate(
-    monkeypatch: pytest.MonkeyPatch, gate: object
-) -> None:
-    monkeypatch.setattr(app, "AGENT_FUNCTION", gate)
-
-    assert await _block()._powerbi_offered("org_test") is False
 
 
 @pytest.mark.asyncio
