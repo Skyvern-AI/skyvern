@@ -5882,11 +5882,12 @@ _OFFSCREEN_MARKED_JS = (
   const parentOf = getter(Node.prototype, 'parentNode');
   const typeOf = getter(Node.prototype, 'nodeType');
   const hostOf = getter(ShadowRoot.prototype, 'host');
-  const attrOf = Element.prototype.getAttribute;
-  const hasAttr = Element.prototype.hasAttribute;
   const rectsOf = Element.prototype.getClientRects;
   const boxOf = Element.prototype.getBoundingClientRect;
   const matches = Element.prototype.matches;
+  // Matched by selector, not getAttribute: this runs in the page realm on every action, where a call to the page's
+  // getAttribute is indistinguishable from the name probe trusting the page.
+  const markSel = '[aria-hidden="true" i],[inert]';
   const up = (n) => {
     const t = typeOf.call(n);
     // An open modal or popover paints above the page, so nothing outside it clips it or speaks for it.
@@ -5901,8 +5902,7 @@ _OFFSCREEN_MARKED_JS = (
       const known = marks.get(n);
       if (known === true || known === false) { hit = known; break; }
       path.push(n);
-      if (typeOf.call(n) === 1 && (hasAttr.call(n, 'inert')
-          || String(attrOf.call(n, 'aria-hidden') || '').toLowerCase() === 'true')) { hit = true; break; }
+      if (typeOf.call(n) === 1 && matches.call(n, markSel)) { hit = true; break; }
     }
     for (const n of path) marks.set(n, hit);
     return hit;
@@ -5986,7 +5986,7 @@ _OFFSCREEN_MARKED_JS = (
       return false;
     } catch (e) { return true; }
   };
-  offscreenMarked.selector = '[aria-hidden="true" i],[inert]';
+  offscreenMarked.selector = markSel;
   // Open shadow hosts whose shadow tree holds a mark, found once per instance.
   let hosts = null;
   offscreenMarked.markedHosts = () => {
