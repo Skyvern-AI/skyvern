@@ -1340,6 +1340,7 @@ def recorded_session(
     *,
     organization_id: str = "org-1",
     proxy_location: ProxyLocationInput = None,
+    proxy_session_id: str | None = None,
     browser_profile_id: str | None = None,
     browser_profile_loaded: bool = False,
 ) -> PersistentBrowserSession:
@@ -1349,6 +1350,7 @@ def recorded_session(
         created_at=ORIGIN_RUN_CREATED_AT,
         modified_at=ORIGIN_RUN_CREATED_AT,
         proxy_location=proxy_location,
+        proxy_session_id=proxy_session_id,
         browser_profile_id=browser_profile_id,
         browser_profile_loaded=browser_profile_loaded,
     )
@@ -1360,6 +1362,7 @@ def install_named_runs(
     *,
     parameters: Mapping[str, list[tuple[WorkflowParameter, WorkflowRunParameter]]] | None = None,
     sessions: Sequence[PersistentBrowserSession] = (),
+    fixed_ip: str | None = None,
 ) -> None:
     """Serve each run, its version (deleted or not) and its rows by run id."""
     by_id = {run.workflow_run_id: (run, workflow, rows) for run, workflow, rows in runs}
@@ -1375,6 +1378,7 @@ def install_named_runs(
         return None if workflow is None or (filter_deleted and workflow.deleted_at is not None) else workflow
 
     monkeypatch.setattr(forge_app.WORKFLOW_SERVICE, "get_workflow_run", get_workflow_run)
+    monkeypatch.setattr(forge_app.WORKFLOW_SERVICE, "preview_run_proxy_pin", AsyncMock(return_value=fixed_ip))
     monkeypatch.setattr(forge_app.DATABASE.workflows, "get_workflow_for_workflow_run", get_workflow_for_workflow_run)
     monkeypatch.setattr(
         forge_app.DATABASE.workflow_runs,
