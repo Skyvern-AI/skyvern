@@ -68,7 +68,7 @@ def assist_command(
         "--auto-approve/--no-auto-approve",
         envvar="SKYVERN_ASSIST_AUTO_APPROVE",
         help="Allow every action the model asks to confirm (send, delete, pay, sign in) without asking you. "
-        "Starting a Skyvern run always asks.",
+        "Starting a Skyvern run always asks, unless you picked the workflow yourself.",
     ),
     ui_tree: bool = typer.Option(
         True,
