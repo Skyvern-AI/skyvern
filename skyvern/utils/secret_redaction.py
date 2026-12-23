@@ -1414,6 +1414,25 @@ def _replace_spans(text: str, spans: Iterable[tuple[int, int]]) -> str:
     return _replace_packed_spans(text, _sorted_ints(_packed_spans(spans)))
 
 
+def _every_match(pattern: re.Pattern[str], text: str) -> Iterator[tuple[int, int]]:
+    """Like `finditer`, with the matches that start inside another match."""
+    match = pattern.search(text)
+    while match is not None:
+        yield match.span()
+        match = pattern.search(text, match.start() + 1)
+
+
+def redact_every_match(text: str, secret_values: Collection[str], other_values: re.Pattern[str] | None) -> str:
+    """For values that do not know each other, so one can stand inside or across another. All are looked up in the text
+    as it came: what is left of a value after another one was replaced would no longer be found."""
+    # The matcher tries every form at every position, so it gets only the forms that the text holds.
+    forms = {form for value in secret_values for form in expand_secret_encodings(value) if form and form in text}
+    patterns = [_compiled_secret_pattern(frozenset(forms))] if forms else []
+    if other_values is not None:
+        patterns.append(other_values)
+    return _replace_spans(text, (span for pattern in patterns for span in _every_match(pattern, text)))
+
+
 def _replace_packed_spans(text: str, spans: array) -> str:
     if all(span >> 32 == span & _SPAN_END_MASK for span in spans):
         return text

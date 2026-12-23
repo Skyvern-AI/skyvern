@@ -7,6 +7,7 @@ import os
 import re
 import string
 import threading
+import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -133,6 +134,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import SendEmailBlock
     from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRunParameter
     from skyvern.webeye.browser_artifacts import DownloadBinding
+    from skyvern.webeye.browser_state import BrowserState
 
 LOG = structlog.get_logger()
 
@@ -3419,6 +3421,12 @@ class WorkflowContextManager:
     def _retired_redaction(self) -> _RetiredRedactionStore:
         return _RetiredRedactionStore()
 
+    @functools.cached_property
+    def _run_secrets_by_browser(
+        self,
+    ) -> weakref.WeakKeyDictionary["BrowserState", list[tuple[str, dict[str, Any], set[str]]]]:
+        return weakref.WeakKeyDictionary()
+
     def _validate_workflow_run_context(self, workflow_run_id: str) -> None:
         if workflow_run_id not in self.workflow_run_contexts:
             LOG.error(f"WorkflowRunContext not initialized for workflow run {workflow_run_id}")
@@ -3662,6 +3670,36 @@ class WorkflowContextManager:
             return set()
         loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets]
         return set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
+
+    def note_browser_use(self, browser_state: "BrowserState", workflow_run_id: str | None) -> None:
+        if not workflow_run_id or (context := self.workflow_run_contexts.get(workflow_run_id)) is None:
+            return
+        runs = self._run_secrets_by_browser.setdefault(browser_state, [])
+        if all(secrets is not context.secrets for _, secrets, _ in runs):
+            runs.append((workflow_run_id, context.secrets, context.runtime_otp_values))
+
+    def shared_browser_secret_values(self, browser_state: "BrowserState", workflow_run_id: str | None) -> set[str]:
+        """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when no
+        other run used it: the run's own scrub covers its own values."""
+        if not settings.ENABLE_SECRET_ARTIFACT_REDACTION or not (
+            settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS or self.artifact_redaction_enabled(workflow_run_id)
+        ):
+            return set()
+        runs = self._run_secrets_by_browser.get(browser_state, [])
+        if all(run_id == workflow_run_id for run_id, _, _ in runs):
+            return set()
+        # The run's own scrub comes later. A shorter value replaced inside its sign-in link would hide the link from it.
+        values = self.get_secret_values_for_run(workflow_run_id) | self.runtime_secret_values_for_artifacts()
+        for _, secrets, codes in runs:
+            saved = _saved_credential_values(secrets, codes)
+            values |= saved
+            # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
+            # last digit touches the value.
+            loaded = collect_secret_values_at_any_length(secrets, codes)
+            values.update(
+                value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
+            )
+        return values
 
     def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
         """Values of the run's inputs marked redacted, for the stored-text, log and on-screen covers only."""

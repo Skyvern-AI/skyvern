@@ -87,6 +87,7 @@ from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     CODE_TOOL_NAME,
+    EFFECT_UNKNOWN_DATA_KEY,
     PICKED_OPTION_DATA_KEY,
     REQUEST_RECORD_DATA_KEY,
     SemanticCommitStats,
@@ -48930,7 +48931,7 @@ async def test_type_waits_for_a_slow_field_after_a_timeout(
     assert not result.entry_unconfirmed
     assert reply in result.content
     # The rest of the text would land in the field of the next call.
-    assert bool((result.data or {}).get("stop_batch")) == reply.endswith("still changing.")
+    assert bool((result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY)) == reply.endswith("still changing.")
     assert "Timeout" not in result.content
     assert "Call log" not in result.content
 

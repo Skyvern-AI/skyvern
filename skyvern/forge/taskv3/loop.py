@@ -1311,6 +1311,8 @@ LAYER_HELD_NOTE = (
 LAYER_HELD_GUARD_TARGET = "fields behind the same covering layer"
 # Set on a click result once the driver's click returned, so a later verification error still reads as dispatched.
 CLICK_DISPATCHED_DATA_KEY = "click_dispatched"
+# Set on a failed call whose effect on the page is unknown and may still be landing: the rest of its batch is skipped.
+EFFECT_UNKNOWN_DATA_KEY = "effect_unknown"
 TARGET_ACTION_ROUND_EVENT = "taskv3 loop target action round"
 # Facetable event names — both the grant and the refusal are queryable so the gate's decision
 # precision is measurable on the canary; change only with the dashboards that read them.
@@ -7033,12 +7035,16 @@ async def run_agent_tool_loop(
                     # A failed entry may still have written the field (a partial or other value); only the judge,
                     # which also skips after a typed secret, can say another round is safe.
                     st.block_action_committed = True
-                if poisoned:
+                # Read only after the accounting above, which treats this call as any other failed one.
+                effect_unknown = not poisoned and bool(result_data.get(EFFECT_UNKNOWN_DATA_KEY))
+                if poisoned or effect_unknown:
                     if tool_calls[idx + 1 :]:
                         if list_left_open:
                             skip_reason = "list_left_open"
                         elif call_moved_page:
                             skip_reason = "page_moved"
+                        elif effect_unknown:
+                            skip_reason = "effect_unknown"
                         elif probe_read:
                             skip_reason = "probe_changed"
                         else:
@@ -7056,6 +7062,8 @@ async def run_agent_tool_loop(
                         tool_calls[idx + 1 :],
                         result_data["stop_batch"]
                         if isinstance(result_data.get("stop_batch"), str)
+                        else result_data[EFFECT_UNKNOWN_DATA_KEY]
+                        if isinstance(result_data.get(EFFECT_UNKNOWN_DATA_KEY), str)
                         else "an earlier call in this batch left a list open and is waiting for a pick from it — make "
                         "that pick or close the list, then re-issue these"
                         if list_left_open

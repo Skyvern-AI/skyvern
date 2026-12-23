@@ -36,6 +36,7 @@ from skyvern.utils.secret_redaction import (
     REDACTED_SECRET_PLACEHOLDER,
     REDACTION_FAILED_STUB,
     redact_credential_shapes_from_bytes,
+    redact_every_match,
     redact_har_bytes,
     redact_multi_field_totp_artifact_bytes,
     redact_secrets_from_bytes,
@@ -406,6 +407,13 @@ async def scrub_run_bytes(kind: ArtifactType, data: bytes, workflow_run_id: str 
     if (redacted_values or placeholder_ids is not None) and len(data) >= _CREDENTIAL_SHAPE_SCRUB_THREAD_BYTES:
         return await asyncio.to_thread(_scrub_stored_copy, kind, data, redacted_values, placeholder_ids)
     return _scrub_stored_copy(kind, data, redacted_values, placeholder_ids)
+
+
+def scrub_shared_console_log(data: bytes, secret_values: set[str], redacted_inputs: str | None) -> bytes:
+    """For a log that several runs wrote into. The storing run's own scrub comes later."""
+    text = redact_multi_field_totp_artifact_bytes(data).decode("utf-8", errors="replace")
+    inputs = re.compile(redacted_inputs, re.IGNORECASE) if redacted_inputs else None
+    return redact_every_match(text, secret_values, inputs).encode()
 
 
 # Run text the repositories scrub on write, as `table.column`. Columns read back as a later block's input

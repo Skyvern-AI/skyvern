@@ -83,6 +83,8 @@ def create_forge_stub_app() -> ForgeApp:
     # making every wr_ alias read as a live sharer. Default to "no run is live" so tests must opt a run
     # into liveness explicitly (non-PBS ownership signal).
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.note_browser_use = MagicMock(return_value=None)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.shared_browser_secret_values = MagicMock(return_value=set())
     # Sync card-provenance predicate — an auto-mocked AsyncMock is truthy and would read every typed
     # secret as card data.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text = MagicMock(return_value=False)

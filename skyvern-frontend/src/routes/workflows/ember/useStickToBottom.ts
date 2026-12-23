@@ -31,6 +31,7 @@ export function useStickToBottom<T extends HTMLElement>(
   const { enabled = true, thresholdPx = DEFAULT_THRESHOLD_PX } = options;
   const scrollRef = useRef<T>(null);
   const pinnedRef = useRef(true);
+  const lastTopRef = useRef(0);
   const [isPinned, setIsPinned] = useState(true);
 
   const setPinned = useCallback((next: boolean) => {
@@ -44,6 +45,7 @@ export function useStickToBottom<T extends HTMLElement>(
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight });
+    lastTopRef.current = el.scrollTop;
   }, []);
 
   const repin = useCallback(() => {
@@ -62,20 +64,42 @@ export function useStickToBottom<T extends HTMLElement>(
     const el = scrollRef.current;
     if (!el) return;
     const handleScroll = () => {
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setPinned(distance <= thresholdPx);
+      const top = el.scrollTop;
+      const atEnd = el.scrollHeight - top - el.clientHeight <= thresholdPx;
+      // A pane that changes its size also moves the end away; only a scroll up
+      // means that the person wants to stay.
+      if (atEnd || top < lastTopRef.current) setPinned(atEnd);
+      lastTopRef.current = top;
     };
+    // The end leaves the view when the message box below grows, when the text
+    // rewraps in a narrower pane, or while the pane is hidden. A pane that gains
+    // height keeps it in view.
+    let { offsetWidth: width, offsetHeight: height } = el;
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(() => {
+            const endMoved =
+              el.offsetWidth !== width || el.offsetHeight < height;
+            ({ offsetWidth: width, offsetHeight: height } = el);
+            if (endMoved && pinnedRef.current) scrollToBottom();
+          });
     el.addEventListener("scroll", handleScroll, { passive: true });
-    return () => el.removeEventListener("scroll", handleScroll);
-  }, [enabled, setPinned, thresholdPx]);
+    observer?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", handleScroll);
+      observer?.disconnect();
+    };
+  }, [enabled, scrollToBottom, setPinned, thresholdPx]);
 
   // Reopen must re-pin AND scroll: the fresh node starts at the top, and a user
   // who scrolled up before closing left pinnedRef false, so the follow effect
-  // below would otherwise skip and reopen stuck at the top.
+  // below would otherwise skip and reopen stuck at the top. A pane with nothing
+  // to follow stands at its top.
   useLayoutEffect(() => {
-    if (!enabled) return;
     setPinned(true);
-    scrollToBottom();
+    if (enabled) scrollToBottom();
+    else scrollRef.current?.scrollTo({ top: 0 });
   }, [enabled, scrollToBottom, setPinned]);
 
   useLayoutEffect(() => {
