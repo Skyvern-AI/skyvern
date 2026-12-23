@@ -106,6 +106,7 @@ from skyvern.forge.taskv3.loop import (
     CREDENTIAL_RELEASE_BOUND_GUARD,
     DOWNLOAD_FAILURE_MAX_LINES,
     DROP_TARGET_DATA_KEY,
+    EFFECT_UNKNOWN_DATA_KEY,
     FILL_TOOLS,
     GUARD_END_DATA_KEY,
     OPENED_LIST_ERROR_CLASSES,
@@ -24297,8 +24298,8 @@ def build_browser_tools(
             + (f" The driver last reported: {reason}." if reason else ""),
             # A field that still changes, or that cannot be read, gives no sign that the typing has ended.
             data={
-                "stop_batch": "an earlier call in this batch ran out of time, and the browser may still be typing its "
-                "text into whichever field has the focus — re-observe before re-queuing these"
+                EFFECT_UNKNOWN_DATA_KEY: "an earlier call in this batch ran out of time, and the browser may still be "
+                "typing its text into whichever field has the focus — re-observe before re-queuing these"
             }
             if changing or held is None
             else None,
