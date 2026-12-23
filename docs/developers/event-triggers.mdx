@@ -237,6 +237,8 @@ Accepted deliveries are dispatched concurrently, so their runs can start in a di
 
 Under **Starts when**, select the trigger, then **Edit** or **View**, then **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
 
+An event that arrives while your organization is out of credits is accepted, but does not start a run. The log shows it as **Not run** with a billing reason. Once billing is fixed, click **Replay** on each event you still want to run. Each can start one run. Sending it again with the same event ID does not start it.
+
 ## Retention and secret rotation
 
 The request payload is encrypted at rest. It is retained for 30 days by default. For organizations with a configured data-retention period, that period applies with a 7-day minimum; it may be shorter or longer than 30 days. Retention applies to the stored trigger payload; values copied into workflow run inputs follow the normal run-data retention policy.

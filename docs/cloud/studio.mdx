@@ -270,7 +270,7 @@ Click a trigger, as a chip in the **Doc** view or a row on the **Start** node, t
 |---|---|
 | **Setup** | For a webhook, the **Endpoint**, how to sign requests and code samples. For a trigger [signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender), such as a Stripe event, the **Endpoint** to register with the sender and the name of the **Secret** credential that holds its signing secret. For Gmail, the account, label, filters, whether the body is included, and **Checks for new email: Every minute**. |
 | **Mapping** | Which part of the event fills each input. Pick it by name from the source's fields, or type its path, such as `/order_id`. |
-| **Deliveries** | Each event received, its status and **View run →** for the run it started. **Replay** sends a rejected event again with the current mapping. |
+| **Deliveries** | Each event received, its status and **View run →** for the run it started. **Replay** sends a rejected event, or one refused for billing before a run started, again with the current mapping. |
 
 The **⋯** menu holds **Rotate secret** (webhooks only) and **Delete**.
 
