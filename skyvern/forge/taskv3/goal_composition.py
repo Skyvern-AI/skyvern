@@ -60,7 +60,7 @@ class StartingPage:
     def fact(self, shown_error: Callable[[str], str]) -> str:
         if self.error is not None:
             return f"The starting page did not load: {shown_error(self.error.error_message)}"
-        return f"The starting page answered HTTP {self.status}."
+        return f"The starting page first answered HTTP {self.status}. That is the first response only."
 
 
 PAGE_FIELD_NOUNS = {

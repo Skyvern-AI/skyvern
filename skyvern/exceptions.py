@@ -3,6 +3,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from http import HTTPStatus
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -2223,6 +2224,39 @@ class BrowserSessionStartupTimeout(SkyvernHTTPException):
             "Create a new browser session and retry with its id.",
             status_code=HTTPStatus.GATEWAY_TIMEOUT,
             error_code=BROWSER_SESSION_STARTUP_TIMEOUT_ERROR_CODE,
+        )
+
+
+class EgressRouteRefusal(StrEnum):
+    not_found = "not_found"
+    not_approved = "not_approved"
+    revoked = "revoked"
+    incompatible = "incompatible"
+    unreachable = "unreachable"
+    conflict = "conflict"
+
+
+_EGRESS_ROUTE_REFUSAL_MESSAGES = {
+    EgressRouteRefusal.not_found: "Egress route not found.",
+    EgressRouteRefusal.not_approved: "This egress route has not been approved by an organization admin yet.",
+    EgressRouteRefusal.revoked: "This egress route has been revoked.",
+    EgressRouteRefusal.incompatible: "This egress route cannot be used with the requested browser session.",
+    EgressRouteRefusal.unreachable: "This egress route did not respond.",
+    EgressRouteRefusal.conflict: "egress_route_id cannot be combined with proxy_location or proxy_session_id.",
+}
+
+
+class EgressRouteUnavailable(SkyvernHTTPException):
+    """A selected egress route that cannot carry the session. The session is refused, never moved to other egress."""
+
+    def __init__(self, reason: EgressRouteRefusal) -> None:
+        self.reason = reason
+        super().__init__(
+            _EGRESS_ROUTE_REFUSAL_MESSAGES[reason],
+            status_code=(
+                HTTPStatus.NOT_FOUND if reason is EgressRouteRefusal.not_found else HTTPStatus.UNPROCESSABLE_ENTITY
+            ),
+            error_code=f"egress_route_{reason.value}",
         )
 
 

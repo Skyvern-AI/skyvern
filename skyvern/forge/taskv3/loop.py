@@ -4633,6 +4633,48 @@ class LoopState:
     open_turn: _OpenTurn | None = None
 
 
+def _tail_at(result: ToolResult) -> int | None:
+    """Where download failures or the observe screenshot line start in the content; neither is page text."""
+    data = result.data or {}
+    return min(
+        (at for key in ("download_failure_at", "screenshot_at") if type(at := data.get(key)) is int), default=None
+    )
+
+
+class _ModelFacing(NamedTuple):
+    masked: str
+    # `masked`, then the request record's lines.
+    transcript: str
+    # Where the part of `transcript` that is not the read itself starts.
+    delta_at: int | None
+    record_lines: str | None
+
+
+def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacing:
+    """What the model may see of a tool result."""
+
+    def mask(text: str) -> str:
+        return ctx.hide_from_model(text) if ctx is not None else text
+
+    data = result.data or {}
+    masked = mask(result.content)
+    # Masking can change lengths, so the tool's offset is re-found as the masked delta's suffix position; if masking
+    # broke the suffix, the whole result counts as the read.
+    delta_at: int | None = None
+    reported_delta_at = data.get("delta_at")
+    tail_at = reported_delta_at if type(reported_delta_at) is int else _tail_at(result)
+    if tail_at is not None and 0 <= tail_at <= len(result.content):
+        delta = mask(result.content[tail_at:])
+        if masked.endswith(delta):
+            delta_at = len(masked) - len(delta)
+    record_lines = data.get(REQUEST_RECORD_DATA_KEY)
+    if not (isinstance(record_lines, str) and record_lines):
+        return _ModelFacing(masked, masked, delta_at, None)
+    # The model reads these after the result; nothing that reads the result itself sees them.
+    transcript = f"{masked}\n{mask(record_lines)}"
+    return _ModelFacing(masked, transcript, len(masked) if delta_at is None else delta_at, record_lines)
+
+
 async def run_agent_tool_loop(
     *,
     llm_caller: Any,
@@ -4734,6 +4776,8 @@ async def run_agent_tool_loop(
     unseen_text: UnseenPageText | None = None,
     anthropic_cache_markers: bool = False,
     initial_messages: list[dict[str, Any]] | None = None,
+    # An `observe` result taken before the first turn, ok or not; the model reads it as that tool's result.
+    opening_read: ToolResult | None = None,
     # Hold a type whose target the browser shows is still refused by the layer that refused an earlier type, instead
     # of re-running the full typing path. Off dispatches every type as before.
     same_layer_type_hold: bool = False,
@@ -4766,6 +4810,51 @@ async def run_agent_tool_loop(
     if telemetry_salt is None:
         telemetry_salt = secrets.token_hex(16)
     openai_tools = [tool.to_openai_tool() for tool in tools]
+
+    def _queue_screenshots(tool_name: str, result: ToolResult) -> None:
+        # Tool images ride the next call only, never the transcript. Each tool keeps only its latest images
+        # (a second look's marks replace the first's); an ok observe replaces observe's, a failed one keeps them.
+        if result.screenshots or (tool_name == "observe" and result.status == "ok"):
+            st.pending_screenshots.pop(tool_name, None)
+        if result.screenshots:
+            st.pending_screenshots[tool_name] = list(result.screenshots)
+            if on_look_screenshots is not None:
+                try:
+                    on_look_screenshots(list(result.screenshots))
+                except Exception:
+                    LOG.warning("taskv3 on_look_screenshots callback failed", tool=tool_name, exc_info=True)
+
+    if opening_read is not None:
+        # The model did not make this call, so it spends no turn or tool-call budget and starts no repeat or stall count.
+        call_id = f"call_{secrets.token_hex(12)}"
+        call = {"id": call_id, "type": "function", "function": {"name": "observe", "arguments": "{}"}}
+        st.messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        masked, content, delta_at, _ = _model_facing(opening_read, skyvern_context.current())
+        if opening_read.status == "ok":
+            # Admitted like any observe, so the next one elides it and its refs.
+            content = st.reads.admit(
+                len(st.messages),
+                tool="observe",
+                args=_declared_args_key(tool_by_name["observe"], {}),
+                page="",
+                handles=True,
+                content=content,
+                turn=0,
+                delta_at=delta_at,
+            )
+        st.messages.append({"role": "tool", "tool_call_id": call_id, "name": "observe", "content": content})
+        if tool_trail is not None:
+            tool_trail.record(
+                TrailEntry(
+                    tool="observe",
+                    status=opening_read.status,
+                    content=masked,
+                    perception=True,
+                    page_changing=False,
+                    reported_url_key=(opening_read.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
+                )
+            )
+        _queue_screenshots("observe", opening_read)
 
     def _clear_action_state() -> None:
         st.action_counts.clear()
@@ -6527,13 +6616,7 @@ async def run_agent_tool_loop(
             # digest drops exactly that span, and the perception store below re-finds it after masking.
             reported_delta_at = reported.get("delta_at")
             reported_delta_end = reported.get("delta_end")
-            reported_failure_at = reported.get("download_failure_at")
-            failure_at = reported_failure_at if type(reported_failure_at) is int else None
-            reported_screenshot_at = reported.get("screenshot_at")
-            digest_cut = min(
-                (at for at in (failure_at, reported_screenshot_at) if type(at) is int),
-                default=None,
-            )
+            digest_cut = _tail_at(result)
             digest_source = perception_digest_source(result.content, digest_cut)
             if spec is not None and spec.compactable and result.status == "ok":
                 content_digest = hashlib.sha256(
@@ -6624,31 +6707,9 @@ async def run_agent_tool_loop(
                         }
                     )
 
-            model_facing_content = result.content
             skyvern_ctx = skyvern_context.current()
-            if skyvern_ctx is not None:
-                model_facing_content = skyvern_ctx.hide_from_model(model_facing_content)
-            # Masking can change lengths, so the tool's offset is re-found as the masked delta's suffix
-            # position; if masking broke the suffix, the whole result counts as the read.
-            delta_at: int | None = None
-            # Download failures and the observe screenshot line follow any delta and are not page text, so without a
-            # delta the earlier of them opens the tail.
-            tail_at = reported_delta_at if type(reported_delta_at) is int else digest_cut
-            if tail_at is not None and 0 <= tail_at <= len(result.content):
-                delta = result.content[tail_at:]
-                if skyvern_ctx is not None:
-                    delta = skyvern_ctx.hide_from_model(delta)
-                if model_facing_content.endswith(delta):
-                    delta_at = len(model_facing_content) - len(delta)
-            transcript_content = model_facing_content
-            record_lines = (result.data or {}).get(REQUEST_RECORD_DATA_KEY)
-            if isinstance(record_lines, str) and record_lines:
-                # The model reads these after the result; nothing that reads the result itself sees them.
-                if delta_at is None:
-                    delta_at = len(model_facing_content)
-                transcript_content += "\n" + (
-                    skyvern_ctx.hide_from_model(record_lines) if skyvern_ctx is not None else record_lines
-                )
+            model_facing_content, transcript_content, delta_at, record_lines = _model_facing(result, skyvern_ctx)
+            if record_lines is not None:
                 record_page_text = (result.data or {}).get(REQUEST_RECORD_PAGE_TEXT_KEY)
                 if unseen_text is not None and isinstance(record_page_text, str) and record_page_text:
                     unseen_text.batch.append(record_page_text)
@@ -6716,17 +6777,7 @@ async def run_agent_tool_loop(
                         reported_url_key=(result.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
                     )
                 )
-            # Tool images ride the next call only, never the transcript. Each tool keeps only its latest images
-            # (a second look's marks replace the first's); an ok observe replaces observe's, a failed one keeps them.
-            if result.screenshots or (tool_name == "observe" and result.status == "ok"):
-                st.pending_screenshots.pop(tool_name, None)
-            if result.screenshots:
-                st.pending_screenshots[tool_name] = list(result.screenshots)
-                if on_look_screenshots is not None:
-                    try:
-                        on_look_screenshots(list(result.screenshots))
-                    except Exception:
-                        LOG.warning("taskv3 on_look_screenshots callback failed", tool=tool_name, exc_info=True)
+            _queue_screenshots(tool_name, result)
             result_data = result.data or {}
             batch_entry_unconfirmed = batch_entry_unconfirmed or (result.status == "ok" and result.entry_unconfirmed)
             # The page-state stall detector (SKY-15265) re-baselines on these flags. Keeps the FIRST

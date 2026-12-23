@@ -109,6 +109,9 @@ _ATTACHED_TURNS_PER_SESSION: dict[str, tuple[int, BrowserState]] = {}
 # Closed sessions whose scrub values wait for the last attached turn's release: that turn may still be
 # scrubbing a readback it took before the close.
 _SCRUB_VALUES_CLEARED_ON_RELEASE: set[str] = set()
+# Browsers holding a tab that was neither put back nor confirmed closed, one id each and never pruned.
+# ponytail: pod-local, so a turn on another pod can still attach if the close failed too.
+_REFUSED_BROWSER_SESSIONS: set[str] = set()
 # Set while a last-out release has popped its ledger entry but the evict has not finished; an attach
 # in that window would record the generation the evict is about to retire.
 _DRIVER_RELEASES_IN_FLIGHT: dict[str, asyncio.Event] = {}
@@ -896,6 +899,11 @@ async def browser_session_recovery(ctx: AgentContext) -> AsyncIterator[None]:
             ctx.browser_session_recovery_owner = None
 
 
+def refuse_browser_session(session_id: str) -> None:
+    """Treat this browser as ended from now on, whether or not closing it works."""
+    _REFUSED_BROWSER_SESSIONS.add(session_id)
+
+
 async def retire_browser_session_id(ctx: AgentContext, examined_session_id: str | None) -> None:
     """Retire an unusable id at the browser-session mutation spine.
 
@@ -1074,6 +1082,8 @@ def _raise_if_browser_generation_retired(
 async def mcp_browser_context(ctx: AgentContext, *, session_id_override: str | None = None) -> AsyncIterator[None]:
     """Run one MCP browser dispatch on one admitted persistent-session generation."""
     browser_session_id = session_id_override or ctx.browser_session_id
+    if browser_session_id in _REFUSED_BROWSER_SESSIONS:
+        raise EmberBrowserGenerationRetired(browser_session_id, BrowserRetirementReason.session_ending)
     operation_task = asyncio.current_task()
     active_context = _ACTIVE_MCP_BROWSER_CONTEXT.get()
     if (
@@ -1170,9 +1180,14 @@ async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> N
     then dies mid-call, because its provider pinned the deadline when it created the browser and
     no renewal moves it (SKY-15044). Infrastructure that can serve a later deadline answers None
     and nothing here applies to it.
+
+    A browser refused by ``refuse_browser_session`` also attaches fine, so it is dropped here too.
     """
     session_id = ctx.browser_session_id
     if not session_id:
+        return
+    if session_id in _REFUSED_BROWSER_SESSIONS:
+        await retire_browser_session_id(ctx, session_id)
         return
     try:
         remaining_seconds = await app.PERSISTENT_SESSIONS_MANAGER.seconds_until_fixed_deadline(

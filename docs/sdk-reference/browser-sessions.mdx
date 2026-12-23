@@ -35,6 +35,7 @@ await skyvern.create_browser_session(
     needs_live_view: bool | None = ...,
     bot_protection: BotProtection | None = ...,
     enable_external_downloads: bool | None = ...,
+    egress_route_id: str | None = ...,
 ) -> BrowserSessionResponse
 ```
 
@@ -115,6 +116,12 @@ Sent only when you pass it
 Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
 Sent only when you pass it
+</ParamField>
+
+<ParamField path={"egress_route_id"} type={"str | None"}>
+ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
+Sent only when you pass it · Python only
 </ParamField>
 
 **Returns** `BrowserSessionResponse` · TypeScript `Promise<BrowserSessionResponse>`

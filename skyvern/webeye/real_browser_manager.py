@@ -1015,6 +1015,8 @@ class RealBrowserManager(BrowserManager):
         profile_export_fork: bool = False,
     ) -> BrowserState:
         requested_at_monotonic = time.monotonic()
+        if browser_session_id:
+            await app.AGENT_FUNCTION.refuse_replacement_browser(browser_session_id)
         # Every new browser passes here, so a run targeted at a machine can never get a hosted one.
         machine_attach = await machine_browser_for_run(
             organization_id,

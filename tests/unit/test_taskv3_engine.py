@@ -1176,7 +1176,7 @@ _SIGNED_START = (
 @pytest.mark.parametrize(
     ("starting_page", "fact"),
     [
-        (StartingPage(status=404), "The starting page answered HTTP 404."),
+        (StartingPage(status=404), "The starting page first answered HTTP 404. That is the first response only."),
         (
             StartingPage(
                 error=FailedToNavigateToUrl(

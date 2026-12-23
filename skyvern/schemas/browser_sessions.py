@@ -74,6 +74,13 @@ class CreateBrowserSessionRequest(BaseModel):
     def validate_proxy_session_id_field(cls, value: str | None) -> str | None:
         return validate_proxy_session_id(value)
 
+    egress_route_id: str | None = Field(
+        default=None,
+        description="ID of an egress route approved for your organization. The session's traffic leaves through that "
+        "route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be "
+        "combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.",
+    )
+
     extensions: list[Extensions] | None = Field(
         default=None,
         description="A list of extensions to install in the browser session.",

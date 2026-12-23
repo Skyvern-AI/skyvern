@@ -863,6 +863,9 @@ class RealBrowserState(BrowserState):
         if self.browser_context is None:
             if self.external_browser:
                 raise ExternalBrowserUnavailable.lost()
+            attached_session_id = browser_session_id or self._runtime_event_context.browser_session_id
+            if attached_session_id and not browser_address:
+                await app.AGENT_FUNCTION.refuse_replacement_browser(attached_session_id)
             LOG.info("creating browser context")
             previous_artifacts = self.browser_artifacts
             relaunch_profile = None
@@ -2847,10 +2850,11 @@ class RealBrowserState(BrowserState):
         self,
         scrolling_number: int,
         file_path: str | None = None,
+        page: Page | None = None,
     ) -> bytes:
-        page = await self.__assert_page()
+        """`page` is captured as it is; without one, the working page is looked up, and opened again if it was lost."""
         return await SkyvernFrame.take_scrolling_screenshot(
-            page=page,
+            page=page or await self.__assert_page(),
             file_path=file_path,
             mode=ScreenshotMode.LITE,
             scrolling_number=scrolling_number,

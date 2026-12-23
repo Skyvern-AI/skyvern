@@ -2400,6 +2400,7 @@ class Skyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
@@ -2477,6 +2478,9 @@ class Skyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -2507,6 +2511,7 @@ class Skyvern:
             needs_live_view=needs_live_view,
             bot_protection=bot_protection,
             enable_external_downloads=enable_external_downloads,
+            egress_route_id=egress_route_id,
             request_options=request_options,
         )
         return _response.data
@@ -7408,6 +7413,7 @@ class AsyncSkyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
@@ -7485,6 +7491,9 @@ class AsyncSkyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -7523,6 +7532,7 @@ class AsyncSkyvern:
             needs_live_view=needs_live_view,
             bot_protection=bot_protection,
             enable_external_downloads=enable_external_downloads,
+            egress_route_id=egress_route_id,
             request_options=request_options,
         )
         return _response.data
