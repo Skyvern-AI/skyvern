@@ -125,9 +125,6 @@ async def _execute_with_downloaded_file(
     workflow_run_context = workflow_run_context or _mock_workflow_run_context()
     monkeypatch.setattr(block_module.app.DATABASE.observer, "update_workflow_run_block", AsyncMock())
     monkeypatch.setattr(
-        block_module.app.DATABASE.workflow_runs, "create_or_update_workflow_run_output_parameter", AsyncMock()
-    )
-    monkeypatch.setattr(
         FileParserBlock,
         "get_workflow_run_context",
         lambda _self, _workflow_run_id: workflow_run_context,
