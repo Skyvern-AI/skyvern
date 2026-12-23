@@ -244,12 +244,12 @@ function WorkflowSettingsEditorBody({
   const nodes = useNodes<AppNode>();
   const readOnly = useWorkflowScopeReadOnly();
   const storeLocked = useWorkflowYamlEditorStore(selectEditorMutationLocked);
-  const mutationLocked = storeLocked || forceLocked;
+  const mutationLocked = storeLocked || forceLocked || !data.editable;
   const knownErrorCodes = useMemo(() => collectKnownErrorCodes(nodes), [nodes]);
   const edges = useEdges();
   const update = useUpdate<StartNode["data"]>({
     id: blockId,
-    editable: true,
+    editable: data.editable,
   });
   const browserMemoryEnabled = useFeatureFlag("browser_memory_v1");
   const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
@@ -320,7 +320,7 @@ function WorkflowSettingsEditorBody({
         <SettingsFields locked={mutationLocked} className="mb-2">
           <CuratorSettings
             workflowPermanentId={workflowPermanentId}
-            readOnly={readOnly || !data.editable || mutationLocked}
+            readOnly={readOnly || mutationLocked}
           />
         </SettingsFields>
       )}

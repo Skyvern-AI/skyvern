@@ -141,6 +141,11 @@ export function parametersEqual(
   return deepEqual(a, b);
 }
 
+// The lock follows the agent, so a change of it alone is not a step to undo.
+function withoutLock(node: AppNode) {
+  return { ...node, data: { ...node.data, editable: undefined } };
+}
+
 // Compare two node arrays by id, independent of array order. React Flow
 // occasionally reorders nodes between renders (reconciliation passes,
 // copy-paste insertions, etc.), which would make a positional compare
@@ -152,7 +157,7 @@ function nodesEqualById(a: AppNode[], b: AppNode[]): boolean {
   for (const an of a) {
     const bn = bMap.get(an.id);
     if (!bn) return false;
-    if (!deepEqual(an, bn)) return false;
+    if (!deepEqual(withoutLock(an), withoutLock(bn))) return false;
   }
   return true;
 }

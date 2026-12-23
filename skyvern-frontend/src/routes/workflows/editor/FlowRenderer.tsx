@@ -552,15 +552,16 @@ function FlowRenderer({
     (state) => state.workflowPermanentId,
   );
   const yamlActive = useWorkflowYamlEditorStore((state) => state.active);
+  const graphEditable = nodes.some(
+    (node) => node.type === "start" && !node.parentId && node.data.editable,
+  );
   const showDoc =
     embedded &&
     !readOnly &&
     docEnabled &&
     presentation === "doc" &&
     presentationWorkflowId === workflow.workflow_permanent_id &&
-    nodes.some(
-      (node) => node.type === "start" && !node.parentId && node.data.editable,
-    ) &&
+    graphEditable &&
     !yamlActive;
   useDocImageUploadScope(
     workflow.workflow_permanent_id,
@@ -2700,8 +2701,9 @@ function FlowRenderer({
     () => ({
       workflowId: workflow.workflow_permanent_id ?? null,
       readOnly,
+      locked: !graphEditable,
     }),
-    [workflow.workflow_permanent_id, readOnly],
+    [workflow.workflow_permanent_id, readOnly, graphEditable],
   );
 
   return (

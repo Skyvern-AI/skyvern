@@ -17,6 +17,7 @@ import {
 } from "@xyflow/react";
 import {
   useCallback,
+  useLayoutEffect,
   useRef,
   useState,
   type Dispatch,
@@ -7287,24 +7288,44 @@ function setBlockHighlightClass(node: AppNode, on: boolean): AppNode {
   return { ...node, className: next };
 }
 
+function withEditable(nodes: AppNode[], editable: boolean): AppNode[] {
+  const differs = (node: AppNode) =>
+    "editable" in node.data && node.data.editable !== editable;
+  if (!nodes.some(differs)) return nodes;
+  return nodes.map((node) =>
+    differs(node)
+      ? ({ ...node, data: { ...node.data, editable } } as AppNode)
+      : node,
+  );
+}
+
 export function useWorkflowGraphState(
   initialNodes: AppNode[],
   initialEdges: Edge[],
+  editable = true,
 ) {
   const [nodes, setNodeState] = useState(initialNodes);
   const [edges, setEdgeState] = useState(initialEdges);
   // Keep consecutive updates in one event based on the latest graph, before React renders.
   const currentNodes = useRef(nodes);
   const currentEdges = useRef(edges);
+  const currentEditable = useRef(editable);
   const updateNodes: Dispatch<SetStateAction<AppNode[]>> = useCallback(
     (value) => {
-      const next =
-        typeof value === "function" ? value(currentNodes.current) : value;
+      // Undo, a recovered save, and a new step bring their own flag.
+      const next = withEditable(
+        typeof value === "function" ? value(currentNodes.current) : value,
+        currentEditable.current,
+      );
       currentNodes.current = next;
       setNodeState(next);
     },
     [],
   );
+  useLayoutEffect(() => {
+    currentEditable.current = editable;
+    updateNodes((current) => current);
+  }, [editable, updateNodes]);
   const updateEdges: Dispatch<SetStateAction<Edge[]>> = useCallback((value) => {
     const next =
       typeof value === "function" ? value(currentEdges.current) : value;
