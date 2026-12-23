@@ -2230,22 +2230,25 @@ class ArtifactManager:
             if artifact_type != ArtifactType.BROWSER_CONSOLE_LOG
         }
         has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
-        sealing = has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and await har_file_encryption_enabled()
-        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and not sealing:
-            LOG.warning(
-                "HAR stored unsealed: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
-            )
-        if sealing:
+        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES:
+            sealing = await har_file_encryption_enabled()
+            if not sealing:
+                LOG.warning(
+                    "Dropping HAR: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
+                )
             for filename, (artifact_type, _) in entries.items():
-                if artifact_type == ArtifactType.HAR:
-                    try:
-                        zip_entries[filename] = await asyncio.to_thread(
-                            seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
-                        )
-                    except Exception:
-                        # Never store a HAR in the clear once sealing is on; keep the rest of the archive.
-                        LOG.error("Failed to seal HAR; dropping it from the task archive", exc_info=True)
-                        del zip_entries[filename]
+                if artifact_type != ArtifactType.HAR:
+                    continue
+                if not sealing:
+                    del zip_entries[filename]
+                    continue
+                try:
+                    zip_entries[filename] = await asyncio.to_thread(
+                        seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
+                    )
+                except Exception:
+                    LOG.exception("Failed to seal HAR; dropping it from the task archive")
+                    del zip_entries[filename]
         if not zip_entries:
             return
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)

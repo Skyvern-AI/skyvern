@@ -22,5 +22,5 @@ async def har_file_encryption_enabled() -> bool:
             )
         )
     except Exception:
-        LOG.warning("Failed to resolve HAR file encryption feature flag; HARs are stored unsealed", exc_info=True)
+        LOG.warning("Failed to resolve HAR file encryption feature flag", exc_info=True)
         return False
