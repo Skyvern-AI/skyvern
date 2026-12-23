@@ -6,6 +6,7 @@ replace literal parameter values with f-string references to context.parameters[
 so that re-runs with different input values don't leak PII from prior runs.
 """
 
+from types import SimpleNamespace
 from typing import Any
 
 import libcst as cst
@@ -114,14 +115,19 @@ class TestBuildParameterizedPromptCstTripleQuote:
         assert not code.startswith('f"""')
 
     def test_prompt_with_quotes_uses_triple_quote(self) -> None:
-        prompt = """Click the "Submit" button for MASOOD"""
-        value_to_param = {"MASOOD": "firstName"}
+        """Catches a generated script that does not parse, or that runs with another prompt than the typed one."""
+        context = SimpleNamespace(parameters={"firstName": "MASOOD"})
+        for prompt, start in (
+            ('Click the "Submit" button for MASOOD', 'f"""'),
+            ('Click the button "MASOOD"', 'f"""'),
+            ("Open C:\\new\\MASOOD", 'f"'),
+        ):
+            result = _build_parameterized_prompt_cst(prompt, {"MASOOD": "firstName"})
+            assert result is not None
+            code = cst.Module(body=[]).code_for_node(result)
 
-        result = _build_parameterized_prompt_cst(prompt, value_to_param)
-        assert result is not None
-        code = cst.Module(body=[]).code_for_node(result)
-
-        assert code.startswith('f"""')
+            assert code.startswith(start)
+            assert eval(code, {"context": context}) == prompt
 
 
 # ---------------------------------------------------------------------------
