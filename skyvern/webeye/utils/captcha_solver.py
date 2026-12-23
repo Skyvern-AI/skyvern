@@ -343,6 +343,10 @@ _WIDGET_RESET_TIMEOUT_SECONDS = 3
 # Whole child-frame scan, on top of each frame's own 1s bound: a frame-heavy page must not spend the ladder's
 # budget probing frames before any solver arm starts.
 _CHILD_FRAME_SCAN_BUDGET_SECONDS = 3
+# The same per-frame and whole-scan caps as the token route's own same-origin frame lookup. That lookup reads frames
+# one at a time, so a widget behind several slow frames can pass this concurrent gate and still not be found there.
+_RECAPTCHA_FRAME_PROBE_TIMEOUT_SECONDS = 3
+_RECAPTCHA_FRAME_SCAN_TIMEOUT_SECONDS = 8
 # Sum of the bounded arms on a non-hCaptcha page (anchor 5 + reset 3 + extension 12 + token 90). An active solver's
 # owned-challenge wait ends at a phase deadline inside the anchor's share; the token arm is clamped to what remains,
 # so a deployment widening the extension arm (resolve_captcha_solver_extension_timeout) cannot pass the
@@ -517,6 +521,48 @@ async def _visible_child_frame_match(
         LOG.info("CAPTCHA child-frame scan stopped at its budget", arm="nested_presence", frames=len(frames))
         if log is not None:
             log.miss("frame_scan")
+    finally:
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
+    return False
+
+
+async def _frame_has_recaptcha_marker(frame: Frame, log: _SolveLog) -> bool:
+    try:
+        count = await asyncio.wait_for(
+            frame.locator(_RECAPTCHA_MARKER_SELECTOR).count(), timeout=_RECAPTCHA_FRAME_PROBE_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        LOG.info("CAPTCHA token gate could not read a child frame", arm="token", error_type=type(exc).__name__)
+        if _look_unfinished(exc, frame):
+            log.miss("frame_probe")
+        return False
+    return count > 0
+
+
+async def _same_origin_frame_has_recaptcha(page: Page | RecordingPage, log: _SolveLog) -> bool:
+    """Whether a child frame on the page's own origin holds a reCAPTCHA marker. Cross-origin frames are not read:
+    the token route never reads them either."""
+    try:
+        top = urlparse(page.url)
+        candidates = [
+            frame
+            for frame in page.frames
+            if frame.parent_frame is not None and urlparse(frame.url)[:2] == (top.scheme, top.netloc)
+        ]
+    except Exception:
+        LOG.info("CAPTCHA token gate could not enumerate frames", arm="token", exc_info=True)
+        log.miss("frame_list")
+        return False
+    probes = [asyncio.ensure_future(_frame_has_recaptcha_marker(frame, log)) for frame in candidates]
+    try:
+        for probe in asyncio.as_completed(probes, timeout=_RECAPTCHA_FRAME_SCAN_TIMEOUT_SECONDS):
+            if await probe:
+                return True
+    except TimeoutError:
+        LOG.info("CAPTCHA token gate frame scan stopped at its budget", arm="token", frames=len(candidates))
+        log.miss("frame_scan")
     finally:
         for probe in probes:
             probe.cancel()
@@ -1208,8 +1254,12 @@ async def _solve_challenge_ladder_impl(
             log.fail(exc)
             LOG.info("CAPTCHA extension arm did not solve", arm="extension", error_type=type(exc).__name__)
 
-    recaptcha = page.locator(_RECAPTCHA_MARKER_SELECTOR)
-    if await _bounded_locator_count(recaptcha, log) > 0:
+    recaptcha_present = await _bounded_locator_count(page.locator(_RECAPTCHA_MARKER_SELECTOR), log) > 0
+    if not recaptcha_present and probe_child_frames:
+        recaptcha_present = await _same_origin_frame_has_recaptcha(page, log)
+        if recaptcha_present:
+            LOG.info("CAPTCHA token arm gate matched a same-origin child frame", arm="token")
+    if recaptcha_present:
         remaining = _LADDER_BUDGET_SECONDS - (time.monotonic() - start)
         token_timeout = min(_TOKEN_ARM_TIMEOUT_SECONDS, remaining)
         if token_timeout <= 0:
