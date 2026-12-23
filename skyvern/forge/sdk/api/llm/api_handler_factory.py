@@ -57,6 +57,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     LLMOutputTruncatedError,
     LLMProviderError,
     LLMProviderErrorRetryableTask,
+    VisionModelRequiredError,
     WithheldProviderError,
     withhold_provider_text,
 )
@@ -421,13 +422,13 @@ _CHECK_USER_GOAL_PER_CALL_SECTIONS = (
     "\nElements on the page:\n",
 )
 VISION_REQUIRED_PROMPT_NAMES = {
+    "extract-text-from-image",
     "workflow-copilot-video-perception",
     "workflow-copilot-video-secret-safety",
 }
 VISION_FALLBACK_PROMPT_NAMES = {
     "anthropic-cua",
     "css-shape-convert",
-    "extract-text-from-image",
     "solve-arithmetic-captcha",
     "solve-dice-captcha",
     "ui-tars-system-prompt",
@@ -808,7 +809,7 @@ def _llm_screenshots_for_call(
     step: Step | None = None,
 ) -> list[bytes] | None:
     if screenshots and prompt_name in VISION_REQUIRED_PROMPT_NAMES and not llm_config.supports_vision:
-        raise ValueError(f"Prompt {prompt_name!r} requires a vision-capable model")
+        raise VisionModelRequiredError()
     if not llm_config.supports_vision:
         return None
     if context and not context.llm_screenshots_enabled_for_prompt(

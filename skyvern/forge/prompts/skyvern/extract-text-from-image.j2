@@ -1,4 +1,9 @@
-Extract all visible text from this image.
+{% if part_of_page %}This image is one part of a larger page. The other parts are read separately.
+- It can show several blocks side by side, such as a drawing, a table, notes, and a title block. Write out every block in full, also a block that the edge of the image cuts.
+- Include the labels inside a drawing, each row of a table, and text that is turned sideways.
+- Leave out only the single word or number that the edge itself cuts: another part shows it whole. For a large title or a very long number that runs past the edge, write the piece that you can see, and … where it is cut.
+
+{% endif %}Extract all visible text from this image.
 
 MAKE SURE YOU OUTPUT VALID JSON. No text before or after JSON, no trailing commas, no comments, no unnecessary quotes.
 

@@ -169,24 +169,15 @@ FILE_PARSER_MAX_ROWS = 250_000
 FILE_PARSER_MAX_CELLS = 5_000_000
 FILE_PARSER_MAX_DECODED_BYTES = 200 * 1024 * 1024
 # Safety ceiling on how many pages of a scanned/image-only PDF are OCR'd via the vision-LLM
-# fallback. Each page is a separate LLM call, so this bounds cost; MAX_FILE_PARSE_INPUT_TOKENS
+# fallback. Each page takes one or more LLM calls, so this bounds cost. MAX_FILE_PARSE_INPUT_TOKENS
 # still bounds the concatenated text handed to downstream extraction.
 MAX_PDF_OCR_PAGES = 50
 # Scanned pages are rendered for OCR at 300 dpi: at 150 dpi the vision model misread degraded fax text (letters in
 # names, digits in dates) that it read correctly at 300; a provider that prices images by size can charge more. The
-# whole document is rendered again at 150 dpi when its 300 dpi images exceed the parser child's limits or any page
-# image is over the caps below.
+# whole document is rendered again at 150 dpi only if the render child fails and time remains.
 PDF_OCR_RENDER_RESOLUTION = 300
 PDF_OCR_FALLBACK_RENDER_RESOLUTION = 150
-# Anthropic documents 5 MB base64 per image on Bedrock (about 3.75 MB raw) and 8,000 px per side
-# (platform.claude.com/docs/en/build-with-claude/vision, "Request limits"); these keep a margin under both.
-PDF_OCR_MAX_PAGE_IMAGE_BYTES = 3_500_000
-PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX = 7_900
-# OpenAI rejects an image that needs more than 30,000 32 px patches (gpt-6 and gpt-5.6 at the default detail), which
-# an A0 or ARCH E sheet does even at 150 dpi, so a larger page is rendered at the resolution that fits these pixels.
-# 29,000 patches' worth leaves room for the part-patches along the page's edges.
-PDF_OCR_MAX_PAGE_IMAGE_PIXELS = 29_000 * 32 * 32
-# Max concurrent per-page OCR calls when transcribing a scanned PDF.
+# Max pages transcribed at once. Parts of the same page run together.
 PDF_OCR_PAGE_CONCURRENCY = 5
 # Wall-clock ceiling for one blocking file-parse step (validation, text extraction, page
 # rendering). Parse cost tracks document complexity more than raw byte size, so a size cap
@@ -198,7 +189,7 @@ FILE_PARSE_STEP_TIMEOUT_SECONDS = 300
 # gateway's keep-alive bytes keep resetting on a stalled call.
 FILE_PARSER_LLM_CALL_TIMEOUT_SECONDS = 250
 # Wall-clock ceiling for OCR'ing every page of one scanned PDF: MAX_PDF_OCR_PAGES in rounds of PDF_OCR_PAGE_CONCURRENCY,
-# one retry per page, at the ~30 s a slow OCR call takes. It, not the per-call ceiling, bounds a scan whose pages stall.
+# one retry per call, at the ~30 s a slow OCR call takes. It, not the per-call ceiling, bounds a scan whose pages stall.
 PDF_OCR_TOTAL_TIMEOUT_SECONDS = 600
 MAX_IMAGE_BLOCKS = 20
 # A file under the upload cap can still decode to hundreds of megapixels in memory.

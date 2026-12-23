@@ -203,13 +203,15 @@ def addressed_body_text(decoded: str, mime_type: str) -> str:
 
 
 @asynccontextmanager
-async def mail_client(client: httpx.AsyncClient | None) -> AsyncIterator[httpx.AsyncClient]:
+async def mail_client(
+    client: httpx.AsyncClient | None, timeout_seconds: float | None = ADDRESSED_SEARCH_TIMEOUT_SECONDS
+) -> AsyncIterator[httpx.AsyncClient]:
     with private_logging_scope(), ExitStack() as stack:
         if instrumentation is not None:
             stack.enter_context(instrumentation.suppress_instrumentation())
             stack.enter_context(instrumentation.suppress_http_instrumentation())
         async with (
-            asyncio.timeout(ADDRESSED_SEARCH_TIMEOUT_SECONDS),
+            asyncio.timeout(timeout_seconds),
             nullcontext(client) if client is not None else httpx.AsyncClient(timeout=20.0) as http_client,
         ):
             yield http_client
