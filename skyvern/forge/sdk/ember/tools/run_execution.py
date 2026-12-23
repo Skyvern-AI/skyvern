@@ -2421,6 +2421,7 @@ class _RunExecution:
     build_outcome: RecordedBuildTestOutcome | None = None
     parameter_values: dict[str, Any] | None = dataclass_field(default=None, repr=False)
     browser_seed_source: BrowserSeedSource | None = None
+    missed_fixed_ip: bool = False
     dispatched_to_worker: bool = False
     dispatched_input_values: dict[str, Any] = dataclass_field(default_factory=dict, repr=False)
     recorded_settings: OriginExecutionSettings | None = dataclass_field(default=None, repr=False)
@@ -2436,6 +2437,11 @@ class _RunExecution:
         return ctx.staged_workflow == self.source_at_start
 
 
+_MISSED_FIXED_IP = (
+    "This test's browser had another IP address than the saved login's fixed one. A normal run uses the fixed one."
+)
+
+
 class _ExecutionResult(dict[str, Any]):
     def __init__(self, result: Mapping[str, Any], execution: _RunExecution):
         super().__init__(result)
@@ -2445,6 +2451,8 @@ class _ExecutionResult(dict[str, Any]):
             execution.snapshot.workflow,
             provenance=execution.snapshot.provenance,
         )
+        if execution.missed_fixed_ip:
+            data["fixed_ip"] = _MISSED_FIXED_IP
         if execution.browser_seed_source is not None:
             data["browser_start"] = {
                 "kind": "separate_saved_profile_context",
@@ -4100,12 +4108,12 @@ def _build_test_seed_preview_run(workflow: Workflow, organization_id: str) -> Wo
 
 
 async def browser_execution_settings(
-    workflow: Workflow, ctx: AgentContext, session_id: str | None
+    workflow: Workflow, ctx: AgentContext, session_id: str | None, fixed_ip: str | None = None
 ) -> OriginExecutionSettings | None:
     """Actual session settings; absent or unreadable session facts remain unproven."""
     if session_id is None:
         return None
-    return await browser_session_settings(workflow, ctx.organization_id, session_id)
+    return await browser_session_settings(workflow, ctx.organization_id, session_id, fixed_ip=fixed_ip)
 
 
 async def _seed_profile_applied(organization_id: str, session_id: str, browser_profile_id: str) -> bool:
@@ -4115,6 +4123,15 @@ async def _seed_profile_applied(organization_id: str, session_id: str, browser_p
         LOG.warning("Could not confirm the build-test browser loaded its saved profile", exc_info=True)
         return False
     return session is not None and session.browser_profile_id == browser_profile_id and session.browser_profile_loaded
+
+
+async def _missed_fixed_ip(organization_id: str, session_id: str, proxy_session_id: str) -> bool:
+    try:
+        session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(session_id, organization_id)
+    except Exception:
+        LOG.warning("Could not confirm the build-test browser's fixed IP", exc_info=True)
+        return False
+    return session is not None and session.proxy_session_id != proxy_session_id
 
 
 def _saved_profile_start_failure(
@@ -4975,7 +4992,7 @@ async def _run_blocks_with_minted_browser_claim(
             origin_is_copilot_run=ctx.repair_origin_is_copilot_run,
         )
     )
-    browser_seed: BuildTestBrowserSeed | None = None
+    seed_profile_id: str | None = None
     browser_seed_source: BrowserSeedSource | None = None
     if (
         use_fresh_session
@@ -5030,17 +5047,16 @@ async def _run_blocks_with_minted_browser_claim(
                 return _saved_profile_start_failure("unsaved_browser_profile_pick", requested_block_labels=block_labels)
         if preview is not None:
             seed_profile_id, browser_seed_source = preview
-            proxy_session_id = (
-                await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
-                    workflow=snapshot.workflow,
-                    workflow_run=preview_run,
-                    parameter_values=data,
-                    seed_profile_id=seed_profile_id,
-                )
-                if engine_enabled
-                else None
-            )
-            browser_seed = BuildTestBrowserSeed(browser_profile_id=seed_profile_id, proxy_session_id=proxy_session_id)
+    fixed_ip = None
+    if machine is None and ctx.turn_origin != TurnOrigin.code_block_ai_fallback:
+        fixed_ip = await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
+            workflow=snapshot.workflow,
+            workflow_run=_build_test_seed_preview_run(snapshot.workflow, ctx.organization_id),
+            parameter_values=data,
+        )
+    browser_seed = None
+    if use_fresh_session and (seed_profile_id is not None or fixed_ip is not None):
+        browser_seed = BuildTestBrowserSeed(browser_profile_id=seed_profile_id, proxy_session_id=fixed_ip)
     resumes_a_build_test_browser = resume_session_id is not None and resume_session_id != ctx.browser_session_id
     if explicit_blank or use_fresh_session or resumes_a_build_test_browser:
         # Keep the authored profile configured, but never save a build test's browser over it: the
@@ -5110,7 +5126,7 @@ async def _run_blocks_with_minted_browser_claim(
             run_proxy_location = snapshot.workflow.proxy_location
             if run_proxy_location is None and settings.RUNTIME_PROXY_DEFAULT_NONE_ENABLED:
                 run_proxy_location = runtime_proxy_location(None)
-            run_session_id = await claim_build_test_prestart(ctx, run_proxy_location)
+            run_session_id = None if browser_seed else await claim_build_test_prestart(ctx, run_proxy_location)
             if run_session_id is None:
                 acquisition_ctx = replace(
                     ctx, browser_session_id=None, running_browser_pin=None, running_browser_lease_generation=None
@@ -5124,9 +5140,9 @@ async def _run_blocks_with_minted_browser_claim(
                 if session_err is not None:
                     return _with_build_test_acquisition_context(session_err, requested_block_labels=block_labels)
                 run_session_id = acquisition_ctx.browser_session_id
-        if browser_seed is not None:
+        if seed_profile_id is not None:
             if not run_session_id or not await _seed_profile_applied(
-                ctx.organization_id, run_session_id, browser_seed.browser_profile_id
+                ctx.organization_id, run_session_id, seed_profile_id
             ):
                 if run_session_id:
                     await close_browser_session_quietly(ctx.organization_id, run_session_id)
@@ -5204,7 +5220,9 @@ async def _run_blocks_with_minted_browser_claim(
     # happen before this call's own cancellation is delivered.
     turn_deadline = ctx.model_stream_deadline
     try:
-        execution.recorded_settings = await browser_execution_settings(workflow, ctx, run_session_id)
+        if fixed_ip is not None and run_session_id is not None:
+            execution.missed_fixed_ip = await _missed_fixed_ip(ctx.organization_id, run_session_id, fixed_ip)
+        execution.recorded_settings = await browser_execution_settings(workflow, ctx, run_session_id, fixed_ip)
 
         seeded_runtime_workflow = await _workflow_with_runtime_frontier_starter_url_seed(
             runtime_workflow,
@@ -5481,12 +5499,12 @@ async def _run_blocks_with_minted_browser_claim(
                 "ok": False,
                 "error": "The prepared run did not retain the requested separate browser; execution was not started.",
             }
-        if browser_seed is not None:
+        if seed_profile_id is not None:
             # A session-bound run skips the engine's own seed stamp; its mid-run login handling reads this one.
             try:
                 await app.DATABASE.workflow_runs.update_workflow_run(
                     workflow_run_id=workflow_run.workflow_run_id,
-                    browser_profile_id=browser_seed.browser_profile_id,
+                    browser_profile_id=seed_profile_id,
                     browser_seed_source=browser_seed_source,
                     browser_sink_profile_id=None,
                 )
@@ -9147,6 +9165,7 @@ def build_test_evidence_packet(
             execution_source=data.get("execution_source"),
             loop_inputs=data.get(LOOP_INPUTS_KEY),
             browser_start=data.get("browser_start"),
+            fixed_ip=_packet_string(data.get("fixed_ip")),
             workflow_run_id=run_id,
             browser_session_id=_packet_string(data.get("browser_session_id")),
             browser_family=_packet_string(data.get("browser_family")),

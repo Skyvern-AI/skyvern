@@ -2979,7 +2979,8 @@ BUILD_TEST_BROWSER_START = (
     "credential. It does the same when a block before its start branches or jumps, or a later block jumps back "
     "before it. That new browser starts as described above when the blocks it asked for begin at the first "
     "block, and with no cookies or storage otherwise. In every other case a later-block test runs in this chat's "
-    "browser."
+    "browser. A new browser uses the saved login's fixed IP address when a normal run would. When a result has "
+    "`run.fixed_ip`, tell the user what it says in one sentence."
 )
 _BUILD_TEST_TOOL_NAMES = frozenset(
     {EDIT_BLOCK_AND_RUN_TOOL_NAME, UPDATE_AND_RUN_BLOCKS_TOOL_NAME, run_blocks_tool.name}

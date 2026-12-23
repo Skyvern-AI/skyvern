@@ -6633,8 +6633,9 @@ class WorkflowService:
                 parameter_values=parameter_values,
                 allow_missing_browser_profile_key=allow_missing_browser_profile_key,
             )
-            if own_browser_profile_id:
-                if await self._managed_browser_profile_has_content(
+            # Where a run would create its own empty profile here, read_only still answers own_memory, without an id.
+            if own_browser_profile_id or (read_only and engine_enabled):
+                if own_browser_profile_id and await self._managed_browser_profile_has_content(
                     browser_profile_id=own_browser_profile_id, organization_id=organization_id
                 ):
                     return own_browser_profile_id, BrowserSeedSource.own_memory, own_browser_profile_id
@@ -6862,19 +6863,44 @@ class WorkflowService:
         workflow: Workflow,
         workflow_run: WorkflowRun,
         parameter_values: dict[str, Any],
-        seed_profile_id: str | None,
     ) -> str | None:
-        """The proxy session run setup would pin for this seed, writing nothing; None when it pins nothing or
-        the lookup fails, since setup's own pin is best-effort."""
+        """Preview the pin a normal run would take at setup or its first Login step without writing anything."""
         try:
-            pin = await self._resolve_run_proxy_pin(
-                workflow=workflow,
-                workflow_run=workflow_run,
-                parameter_values=parameter_values,
-                seed_profile_id=seed_profile_id,
-                organization_id=workflow_run.organization_id,
-                read_only=True,
-            )
+            proxy_session_id: str | None = None
+            if await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run):
+                seed_profile_id, seed_source, _ = await self._resolve_run_seed(
+                    workflow=workflow,
+                    workflow_run=workflow_run,
+                    parameter_values=parameter_values,
+                    explicit_request_browser_profile_id=None,
+                    engine_enabled=True,
+                    read_only=True,
+                )
+                workflow_run = workflow_run.model_copy(update={"browser_seed_source": seed_source})
+                setup_pin = await self._resolve_run_proxy_pin(
+                    workflow=workflow,
+                    workflow_run=workflow_run,
+                    parameter_values=parameter_values,
+                    seed_profile_id=seed_profile_id,
+                    organization_id=workflow_run.organization_id,
+                    read_only=True,
+                )
+                proxy_session_id = setup_pin[0] if setup_pin else None
+            login_block = next((b for b in workflow.workflow_definition.blocks if isinstance(b, LoginBlock)), None)
+            if proxy_session_id is None and login_block and not await self._login_step_keeps_run_seed(workflow_run):
+                values = dict(parameter_values)
+                for parameter in login_block.parameters:
+                    if isinstance(parameter, CredentialParameter) and not parameter.credential_ids:
+                        values[parameter.key] = resolve_credential_parameter_binding(parameter, parameter_values)
+                login_pin = await self._resolve_login_block_proxy_pin(
+                    block=login_block,
+                    workflow_run=workflow_run,
+                    workflow_run_id=workflow_run.workflow_run_id,
+                    organization_id=workflow_run.organization_id,
+                    run_parameter_values=values,
+                    read_only=True,
+                )
+                proxy_session_id = login_pin[0] if login_pin else None
         except Exception:
             LOG.warning(
                 "Failed to preview credential dedicated IP pin",
@@ -6882,7 +6908,10 @@ class WorkflowService:
                 exc_info=True,
             )
             return None
-        return pin[0] if pin else None
+        # A self-hosted server has no header for a fixed address, so its normal runs never use one.
+        if not app.AGENT_FUNCTION.build_proxy_session_extra_http_headers(proxy_session_id):
+            return None
+        return proxy_session_id
 
     async def _maybe_pin_credential_profile_ip(
         self,
@@ -13027,15 +13056,7 @@ class WorkflowService:
             )
             return block.url
 
-    async def _prepare_login_block_browser_profile(
-        self,
-        *,
-        block: BlockTypeVar,
-        workflow_run: WorkflowRun,
-        workflow_run_id: str,
-        organization_id: str,
-        browser_session_id: str | None,
-    ) -> WorkflowRun:
+    async def _login_step_keeps_run_seed(self, workflow_run: WorkflowRun) -> bool:
         # An explicit per-run override wins over the login block's credential profile. Short-circuit
         # BEFORE the credential proxy-pin so an override profile is never loaded through the credential's
         # IP-bound proxy, and never clobbered mid-run (retries key on browser_seed_source == override).
@@ -13045,7 +13066,7 @@ class WorkflowService:
             workflow_run.browser_seed_source == BrowserSeedSource.override
             and await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run)
         ):
-            return workflow_run
+            return True
 
         # A start_fresh_browser run boots empty and reads no saved memory by contract, so the mid-run
         # login-block must not load the credential's profile. Keyed on the persisted request flag, not
@@ -13053,7 +13074,7 @@ class WorkflowService:
         # where the mid-run load is designed). The field is new, so this holds flag-off too — no legacy
         # run sets it.
         if workflow_run.start_fresh_browser:
-            return workflow_run
+            return True
 
         # Engine era: the seed decision is settled at setup. A run already seeded from a real
         # non-credential source (own memory or an explicit pick) must NOT run the mid-run credential
@@ -13063,6 +13084,19 @@ class WorkflowService:
             BrowserSeedSource.own_memory,
             BrowserSeedSource.picked,
         ) and await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run):
+            return True
+        return False
+
+    async def _prepare_login_block_browser_profile(
+        self,
+        *,
+        block: BlockTypeVar,
+        workflow_run: WorkflowRun,
+        workflow_run_id: str,
+        organization_id: str,
+        browser_session_id: str | None,
+    ) -> WorkflowRun:
+        if await self._login_step_keeps_run_seed(workflow_run):
             return workflow_run
 
         await self._apply_login_block_credential_proxy_pin(
@@ -13492,31 +13526,30 @@ class WorkflowService:
             )
         return parameter.credential_id
 
-    async def _apply_login_block_credential_proxy_pin(
+    async def _resolve_login_block_proxy_pin(
         self,
         *,
         block: Block,
         workflow_run: WorkflowRun,
         workflow_run_id: str,
-        organization_id: str | None,
-    ) -> None:
-        if not organization_id:
-            return
-        headers = dict(workflow_run.extra_http_headers or {})
-        if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(headers):
-            return
+        organization_id: str,
+        run_parameter_values: dict[str, Any] | None = None,
+        read_only: bool = False,
+    ) -> tuple[str, ProxyLocationInput, str] | None:
+        if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(workflow_run.extra_http_headers):
+            return None
         if not fixed_ip_fits_location(workflow_run.proxy_location):
-            return
+            return None
 
         credential_ids = await self._resolve_login_block_credential_ids(
             block=block,
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
             workflow_permanent_id=getattr(workflow_run, "workflow_permanent_id", None),
+            run_parameter_values=run_parameter_values,
+            read_only=read_only,
         )
         for credential_id in credential_ids:
-            if not organization_id:
-                continue
             try:
                 db_cred = await app.DATABASE.credentials.get_credential(
                     credential_id=credential_id,
@@ -13540,7 +13573,7 @@ class WorkflowService:
                                 browser_profile_id=browser_profile_id,
                                 workflow_run_id=workflow_run_id,
                             )
-                            return
+                            return None
                         proxy_session_id = profile.proxy_session_id
                         proxy_location = profile.proxy_location or ProxyLocation.RESIDENTIAL_ISP
                         LOG.info(
@@ -13550,23 +13583,7 @@ class WorkflowService:
                             workflow_run_id=workflow_run_id,
                         )
                 if proxy_session_id:
-                    proxy_location_update: ProxyLocationInput | None = None
-                    if workflow_run.proxy_location is None:
-                        proxy_location_update = proxy_location or ProxyLocation.RESIDENTIAL_ISP
-                    if not await self._persist_proxy_pin_headers(
-                        workflow_run=workflow_run,
-                        headers=headers,
-                        proxy_session_id=proxy_session_id,
-                        proxy_location_update=proxy_location_update,
-                    ):
-                        return
-                    LOG.info(
-                        "Applied LoginBlock credential proxy pin to workflow run",
-                        credential_id=credential_id,
-                        workflow_run_id=workflow_run_id,
-                        proxy_location=str(workflow_run.proxy_location),
-                    )
-                    return
+                    return proxy_session_id, proxy_location or ProxyLocation.RESIDENTIAL_ISP, credential_id
             except Exception:
                 LOG.error(
                     "Failed to apply LoginBlock credential proxy pin",
@@ -13574,6 +13591,48 @@ class WorkflowService:
                     workflow_run_id=workflow_run_id,
                     exc_info=True,
                 )
+        return None
+
+    async def _apply_login_block_credential_proxy_pin(
+        self,
+        *,
+        block: Block,
+        workflow_run: WorkflowRun,
+        workflow_run_id: str,
+        organization_id: str | None,
+    ) -> None:
+        if not organization_id:
+            return
+        pin = await self._resolve_login_block_proxy_pin(
+            block=block,
+            workflow_run=workflow_run,
+            workflow_run_id=workflow_run_id,
+            organization_id=organization_id,
+        )
+        if pin is None:
+            return
+        proxy_session_id, proxy_location, credential_id = pin
+        try:
+            if not await self._persist_proxy_pin_headers(
+                workflow_run=workflow_run,
+                headers=dict(workflow_run.extra_http_headers or {}),
+                proxy_session_id=proxy_session_id,
+                proxy_location_update=proxy_location if workflow_run.proxy_location is None else None,
+            ):
+                return
+            LOG.info(
+                "Applied LoginBlock credential proxy pin to workflow run",
+                credential_id=credential_id,
+                workflow_run_id=workflow_run_id,
+                proxy_location=str(workflow_run.proxy_location),
+            )
+        except Exception:
+            LOG.error(
+                "Failed to apply LoginBlock credential proxy pin",
+                credential_id=credential_id,
+                workflow_run_id=workflow_run_id,
+                exc_info=True,
+            )
 
     async def _persist_proxy_pin_headers(
         self,

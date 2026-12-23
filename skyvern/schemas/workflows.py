@@ -1330,12 +1330,12 @@ class CodeBlockYAML(BlockYAML):
     code: str
     error_code_mapping: dict[str, str] | None = Field(
         default=None,
-        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed',
+        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember',
     )
     parameter_keys: list[str] | None = None
     prompt: str | None = Field(
         default=None,
-        description="Plain-language goal of this code block, shown as the block's Goal in the editor",
+        description="Plain-language goal of this code block, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, AI takes over the page and tries to finish this goal; without a goal the block fails. Test runs from the editor or Ember never start AI fallback",
     )
     steps: list[CodeBlockStepYAML] | None = Field(
         default=None,

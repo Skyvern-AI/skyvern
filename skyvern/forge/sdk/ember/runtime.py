@@ -1343,8 +1343,9 @@ def carries_browser_session_acquisition_failure(result: Mapping[str, object]) ->
 
 @dataclass(frozen=True)
 class BuildTestBrowserSeed:
-    browser_profile_id: str
+    browser_profile_id: str | None
     proxy_session_id: str | None
+    inherit_profile_proxy: bool = True
 
 
 class _SeededCreateSessionKwargs(TypedDict, total=False):
@@ -1360,16 +1361,16 @@ class _SeededCreateSessionKwargs(TypedDict, total=False):
 def _seeded_create_session_kwargs(seed: BuildTestBrowserSeed | None) -> _SeededCreateSessionKwargs:
     if seed is None:
         return {}
-    # An exporter that cannot read or predates profile_read_only then saves under the session id, never the bp_.
-    kwargs: _SeededCreateSessionKwargs = {
-        "browser_profile_id": seed.browser_profile_id,
-        "profile_read_only": True,
-        "generate_browser_profile": True,
-    }
+    kwargs: _SeededCreateSessionKwargs = {}
+    if seed.browser_profile_id:
+        kwargs["browser_profile_id"] = seed.browser_profile_id
+        kwargs["profile_read_only"] = True
+        # An exporter that cannot read or predates profile_read_only then saves under the session id, never the bp_.
+        kwargs["generate_browser_profile"] = True
     if seed.proxy_session_id:
         kwargs["proxy_session_id"] = seed.proxy_session_id
         kwargs["proxy_location"] = ProxyLocation.RESIDENTIAL_ISP
-    else:
+    elif seed.browser_profile_id and seed.inherit_profile_proxy:
         kwargs["inherit_profile_proxy"] = True
     return kwargs
 
@@ -1629,6 +1630,14 @@ async def ensure_build_test_browser_session(
 ) -> dict[str, Any] | None:
     async with browser_session_recovery(ctx):
         failure = await _provision_browser_session(ctx, seed=seed, proxy_location=proxy_location)
+        if failure is not None and failure.state == "fixed_ip_incompatible" and seed and seed.proxy_session_id:
+            LOG.info("Starting the build-test browser again without the saved login's fixed IP")
+            # An ISP location or the profile's own address would ask for a fixed IP and be refused again.
+            failure = await _provision_browser_session(
+                ctx,
+                seed=replace(seed, proxy_session_id=None, inherit_profile_proxy=False),
+                proxy_location=None if proxy_location == ProxyLocation.RESIDENTIAL_ISP else proxy_location,
+            )
         return None if failure is None else _build_test_connect_failure_result(failure)
 
 

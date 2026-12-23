@@ -48,7 +48,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
-from skyvern.schemas.proxy_location import ResolvedProxyLocationInput, runtime_proxy_location
+from skyvern.schemas.proxy_location import ProxyLocation, ResolvedProxyLocationInput, runtime_proxy_location
 from skyvern.services.uploaded_file_service import resolve_file_reference
 
 LOG = structlog.get_logger()
@@ -460,7 +460,12 @@ def _named_version_refusal(run_workflow: Workflow, run: WorkflowRun) -> OriginOu
 
 
 async def browser_session_settings(
-    workflow: Workflow, organization_id: str, session_id: str, run: WorkflowRun | None = None
+    workflow: Workflow,
+    organization_id: str,
+    session_id: str,
+    run: WorkflowRun | None = None,
+    *,
+    fixed_ip: str | None = None,
 ) -> OriginExecutionSettings | None:
     """The proxy and loaded profile of the browser itself; absent or unreadable session facts remain unproven."""
     try:
@@ -474,9 +479,17 @@ async def browser_session_settings(
         or session.persistent_browser_session_id != session_id
     ):
         return None
+    settings = OriginExecutionSettings.of(workflow, run)
+    proxy_location = runtime_proxy_location(session.proxy_location)
+    # Neither the saved login's fixed IP nor an outside browser's NONE for an unset proxy is a changed setting.
+    if fixed_ip is not None and (
+        session.proxy_session_id == fixed_ip
+        or (workflow.proxy_location is None and proxy_location == ProxyLocation.NONE)
+    ):
+        proxy_location = settings.proxy_location
     return replace(
-        OriginExecutionSettings.of(workflow, run),
-        proxy_location=runtime_proxy_location(session.proxy_location),
+        settings,
+        proxy_location=proxy_location,
         browser_profile_id=session.browser_profile_id if session.browser_profile_loaded else None,
     )
 
