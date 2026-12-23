@@ -43,6 +43,7 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     MaterializedAuthorizedFile,
     capture_authorized_file,
 )
+from skyvern.forge.sdk.workflow.code_block_page_operations import UnsupportedPageOperation
 from skyvern.forge.sdk.workflow.code_block_safety import (
     ALWAYS_DENIED_BUILTINS,
     SANDBOX_ONLY_BUILTINS,
@@ -268,6 +269,83 @@ def datetime_facade_defects(namespace: SimpleNamespace, sandbox_builtins: Mappin
             if type(shifted) in RAW_DATETIME_TYPES:
                 defects.append(f"{label} {symbol} timedelta returned a raw {type(shifted).__name__}")
     return defects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("page.context.browser", None),
+        ("page.context.new_cdp_session", None),
+        ("page.download.save_as", None),
+        ("page.screenshot(**{'path': 'image.png'})", None),
+        ("page.goto(' Fi\\nLe:///example')", None),
+        ("page.set_input_files('input', ['file.txt'])", None),
+        ("page.locator('input').set_input_files('file.txt')", None),
+        ("page.locator('input').drop({'files': ['file.txt']})", None),
+        ("page.context.set_storage_state('state.json')", None),
+        ("page.context.request.post", None),
+        ("page.saved.read_text", None),
+        ("page.extension.evaluate", None),
+        ("page.url = 'about:blank'", None),
+        ("match page:\n    case object(context=context):\n        pass", None),
+        (
+            "@(lambda made: object)\nclass Any:\n    pass\nmatch page:\n    case Any(context=context):\n        pass",
+            None,
+        ),
+        ("class Row:\n    size = 3\nmatch Row():\n    case Row(size=size):\n        return size", 3),
+        ("return page.goto('https://example.org')", "https://example.org"),
+        ("return page.goto('localhost:3000/cart')", "localhost:3000/cart"),
+        ("return page.goto == page.goto", True),
+        ("return page.on('popup', print)", "popup"),
+        ("return page.context.new_page()", "new page"),
+        ("return page.context.clear_cookies(path='/account')", "/account"),
+        ("return page.context.request.get('url')", "url"),
+        ("return page.context.set_storage_state({'cookies': []})", {"cookies": []}),
+        ("return page.locator('input').drop({'data': {'text/plain': 'a'}})", {"data": {"text/plain": "a"}}),
+        ("return page.screenshot(path=None)", b"image"),
+        ("return page.saved.name", "saved.pdf"),
+        ("return page.extension.url", "chrome-extension://id/page.html"),
+        (
+            "return page.locator('input').set_input_files(({'name': 'a', 'mimeType': 'text/plain', 'buffer': b'x'},))",
+            [{"name": "a", "mimeType": "text/plain", "buffer": b"x"}],
+        ),
+    ],
+)
+async def test_code_block_page_operations(code: str, expected: object) -> None:
+    """In-process code blocks used to accept page operations that the isolated runner refuses."""
+
+    def driver(kind: str, **members: Any) -> Any:
+        return type(kind, (), {"__module__": "playwright.async_api._generated", **members})()
+
+    page = driver(
+        "Page",
+        url="about:blank",
+        saved=Path("saved.pdf"),
+        extension=driver("Worker", url="chrome-extension://id/page.html"),
+        download=driver("Download"),
+        goto=lambda self, url: url,
+        on=lambda self, event, handler: event,
+        screenshot=lambda self, **kwargs: b"image",
+        set_input_files=lambda self, selector, files: files,
+        locator=lambda self, selector: driver(
+            "Locator", drop=lambda self, payload: payload, set_input_files=lambda self, files: files
+        ),
+        remove_listener=lambda self, event, handler: None,
+        context=driver(
+            "BrowserContext",
+            new_page=lambda self: "new page",
+            clear_cookies=lambda self, path: path,
+            set_storage_state=lambda self, storage_state: storage_state,
+            request=driver("APIRequestContext", get=lambda self, url: url),
+        ),
+    )
+    block = CodeBlock.model_construct(label="code", code=code, parameters=[], output_parameter=MagicMock())
+    if expected is None:
+        with pytest.raises(UnsupportedPageOperation):
+            await block.generate_async_user_function(code, page)()
+    else:
+        assert await block.generate_async_user_function(code, page)() == expected
 
 
 # ---------------------------------------------------------------------------
@@ -5009,6 +5087,8 @@ class TestInertSlotRenderIsTheSpliceReference:
                 True,
                 id="value-comments-out-authored-statement",
             ),
+            pytest.param("    result = {{ payload }}\n", {"payload": _EXFIL}, True, id="indented-code"),
+            pytest.param("    total = {{ count }} + 1\n", {"count": 41}, False, id="indented-number-slot"),
             pytest.param("total = {{ count }} + 1\n", {"count": 41}, False, id="number-slot"),
             pytest.param('url = "{{ base }}/x"\n', {"base": "https://a.example"}, False, id="slot-inside-string"),
             pytest.param("flag = {{ on }}\n", {"on": True}, False, id="bool-slot"),
