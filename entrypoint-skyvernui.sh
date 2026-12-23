@@ -19,6 +19,18 @@ escape_js_sed() {
     '
 }
 
+# Print a key without the spaces around it, or nothing if it is a placeholder of an example file.
+# Keep the values in step with skyvern/cli/credential_placeholders.py.
+usable_api_key() {
+    local key="$1"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    case "$key" in
+        PLACEHOLDER | YOUR_API_KEY | __*PLACEHOLDER*__) ;;
+        *) printf '%s' "$key" ;;
+    esac
+}
+
 # Default values for environment variables
 VITE_API_BASE_URL="${VITE_API_BASE_URL:-http://localhost:8000/api/v1}"
 VITE_WSS_BASE_URL="${VITE_WSS_BASE_URL:-ws://localhost:8000/api/v1}"
@@ -39,16 +51,12 @@ VITE_PUBLIC_POSTHOG_KEY="${VITE_PUBLIC_POSTHOG_KEY:-}"
 # 4. Fallback to .streamlit/secrets.toml (only available in self-hosted
 #    docker-compose deployments where the file is volume-mounted; not
 #    present in K8s deployments)
-SKYVERN_API_KEY="${SKYVERN_API_KEY:-}"
-VITE_SKYVERN_API_KEY="${VITE_SKYVERN_API_KEY:-}"
+SKYVERN_API_KEY="$(usable_api_key "${SKYVERN_API_KEY:-}")"
+VITE_SKYVERN_API_KEY="$(usable_api_key "${VITE_SKYVERN_API_KEY:-}")"
 SKYVERN_CREDENTIALS_FILE="${SKYVERN_CREDENTIALS_FILE:-/app/.skyvern/credentials.toml}"
 if [ -n "$SKYVERN_API_KEY" ]; then
-    SKYVERN_API_KEY="${SKYVERN_API_KEY#"${SKYVERN_API_KEY%%[![:space:]]*}"}"
-    SKYVERN_API_KEY="${SKYVERN_API_KEY%"${SKYVERN_API_KEY##*[![:space:]]}"}"
     echo "Using SKYVERN_API_KEY from environment variable"
 elif [ -n "$VITE_SKYVERN_API_KEY" ]; then
-    VITE_SKYVERN_API_KEY="${VITE_SKYVERN_API_KEY#"${VITE_SKYVERN_API_KEY%%[![:space:]]*}"}"
-    VITE_SKYVERN_API_KEY="${VITE_SKYVERN_API_KEY%"${VITE_SKYVERN_API_KEY##*[![:space:]]}"}"
     SKYVERN_API_KEY="$VITE_SKYVERN_API_KEY"
     echo "Using VITE_SKYVERN_API_KEY from environment variable"
 else

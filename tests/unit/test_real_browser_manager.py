@@ -745,16 +745,20 @@ async def test_non_pbs_workflow_run_cache_hit_on_second_call() -> None:
 async def test_non_pbs_workflow_run_inherits_parent_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Non-PBS child runs must still inherit a healthy parent browser when no browser_session_id.
 
-    Catches a stored console log in which only the storing run's saved values are replaced."""
+    Catches a stored console log in which only the storing run's saved values are replaced, or one stays in a URL, or
+    what is left of a credential around one."""
     contexts = WorkflowContextManager()
     monkeypatch.setattr(forge_app, "WORKFLOW_CONTEXT_MANAGER", contexts)
-    for run_id, password in (("wfr_parent", "door-parent-4417"), ("wfr_child", "Kx7ab1")):
+    for run_id, password in (("wfr_parent", "door parent 4417"), ("wfr_child", "Kx7!@b1")):
         context = await contexts.initialize_workflow_run_context(
             MagicMock(), run_id, "Test", "w_1", "wpid_1", [], [], [], []
         )
         context.secrets["placeholder_ab12_password"] = password
     console_log = tmp_path / "console.log"
-    console_log.write_text("session_door-parent-4417 sent\nKx7ab1 sent, boxKx7ab1s\n")
+    console_log.write_text(
+        "session_door parent 4417 sent\nKx7!@b1, boxKx7!@b1s, ?q=%20Kx7!%40b1\n"
+        "password=Kx7!@b1!FooBar1\npassword=Zz%20Kx7!@b1!FooBar1\npassword=Zz9!door parent 4417!FooBar1\n"
+    )
     manager = RealBrowserManager()
     parent_state = MagicMock(browser_artifacts=BrowserArtifacts(browser_console_log_path=str(console_log)))
     parent_state.get_working_page = AsyncMock(return_value=MagicMock())
@@ -776,7 +780,11 @@ async def test_non_pbs_workflow_run_inherits_parent_browser(monkeypatch: pytest.
     assert manager.pages["wfr_child"] is parent_state
     assert manager.pages["wfr_parent"] is parent_state
     assert unshared_log == console_log.read_bytes()
-    assert child_log == parent_log == b"session_[REDACTED_SECRET] sent\n[REDACTED_SECRET] sent, boxKx7ab1s\n"
+    assert child_log == parent_log
+    assert parent_log.decode() == (
+        "session_[REDACTED_SECRET] sent\n[REDACTED_SECRET], boxKx7!@b1s, ?q=%20[REDACTED_SECRET]\n"
+        "password=[REDACTED_SECRET]\npassword=[REDACTED_SECRET]\npassword=[REDACTED_SECRET]\n"
+    )
 
 
 @pytest.mark.asyncio

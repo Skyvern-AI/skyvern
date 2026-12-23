@@ -10,6 +10,7 @@ import {
   createUiSessionNonceManager,
   issueUiSessionNonceCookie,
   resolveOidcRuntimeConfig,
+  resolveOrganizationApiKey,
   resolvePostHogRuntimeConfig,
 } from "./localServer.js";
 import { resolveAppVersion } from "./scripts/app-version.mjs";
@@ -30,11 +31,6 @@ type UiSessionDevPluginOptions = {
   logger?: Pick<Console, "error">;
   requestTimeoutMs?: number;
 };
-
-function resolveOrganizationApiKey(env: UiSessionEnvironment): string | null {
-  const key = env.SKYVERN_API_KEY?.trim() || env.VITE_SKYVERN_API_KEY?.trim();
-  return key || null;
-}
 
 function resolveServerApiBaseUrl(env: UiSessionEnvironment): string {
   return (

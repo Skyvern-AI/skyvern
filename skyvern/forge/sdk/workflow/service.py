@@ -540,10 +540,8 @@ from skyvern.services.script_review_cap import (
     v3_script_review_cap_key,
 )
 from skyvern.services.script_reviewer import (
-    BlockReviewResult,
     ScriptReviewer,
     load_filtered_run_param_values,
-    store_review_artifacts,
 )
 from skyvern.services.script_reviewer_v3.cohort import is_v3_cohort
 from skyvern.services.script_reviewer_v3.postrun import v3_review_post_run
@@ -23101,7 +23099,7 @@ class WorkflowService:
             regular_episodes = [ep for ep in episodes if ep.fallback_type != "conditional_agent"]
             conditional_episodes = [ep for ep in episodes if ep.fallback_type == "conditional_agent"]
 
-            review_results: dict[str, BlockReviewResult] = {}
+            updated_blocks: dict[str, str] = {}
             conditional_code: dict[str, str] = {}
 
             # Review regular fallback episodes (code failures, new page variants)
@@ -23116,7 +23114,7 @@ class WorkflowService:
                     run_parameter_values=run_parameter_values,
                 )
                 if regular_updates:
-                    review_results.update(regular_updates)
+                    updated_blocks.update(regular_updates)
 
             # Review conditional blocks that ran via agent — try to convert to code
             if conditional_episodes:
@@ -23129,8 +23127,6 @@ class WorkflowService:
                 if conditional_updates:
                     conditional_code.update(conditional_updates)
 
-            # Build code-only dicts for create_script_version_from_review
-            updated_blocks: dict[str, str] = {label: r.code for label, r in review_results.items()}
             updated_blocks.update(conditional_code)
 
             if not updated_blocks:
@@ -23174,14 +23170,6 @@ class WorkflowService:
                         workflow_permanent_id=workflow.workflow_permanent_id,
                         new_version=new_script.version,
                         conditional_coded=list(conditional_code.keys()) if conditional_code else [],
-                    )
-
-                    # Store reviewer prompt/response artifacts alongside the new script version
-                    await store_review_artifacts(
-                        organization_id=workflow.organization_id,
-                        script_id=new_script.script_id,
-                        script_version=new_script.version,
-                        review_results=review_results,
                     )
 
             # Mark all episodes as reviewed

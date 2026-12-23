@@ -14,7 +14,7 @@ import hashlib
 import io
 import logging
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -912,10 +912,12 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
                 handler(download)
             return download
 
-        async def download_certificate(self) -> Download:
-            download = self.start_download("certificate.pdf")
+        @asynccontextmanager
+        async def expect_download(self) -> AsyncIterator[SimpleNamespace]:
+            value = asyncio.get_running_loop().create_future()
+            yield SimpleNamespace(value=value)
+            value.set_result(self.start_download("certificate.pdf"))
             registrations.append([registered_row])
-            return download
 
     page = SessionPage()
     if download_during == "secure-attempt":
@@ -945,7 +947,10 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
 
     block = CodeBlock(
         label="code_upload",
-        code='receipt = await attach_authorized_file(page, await page.download_certificate(), "#file")',
+        code="""async with page.expect_download() as pending:
+    pass
+receipt = await attach_authorized_file(page, await pending.value, "#file")
+del pending""",
         output_parameter=_output_parameter("code_out"),
     )
     result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")

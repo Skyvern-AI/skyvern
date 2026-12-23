@@ -64,8 +64,10 @@ _HTML_KEYWORD_VALUES = {
         "region row search searchbox slider spinbutton status switch tab table tablist tabpanel textbox toolbar "
         "tooltip tree treeitem".split()
     ),
+    "aria-checked": frozenset({"true", "false", "mixed"}),
+    "aria-pressed": frozenset({"true", "false", "mixed"}),
 }
-_ARIA_STATE_VALUES = frozenset({"true", "false", "mixed"})
+_ARIA_STATE_VALUES = frozenset({"true", "false"})
 # Group 1 is "<" or "</" with the tag's name; group 2 is the rest of the tag. A tag stops at the next "<" outside
 # quotes, which also keeps a page full of "a<b" fragments from rescanning to its end each time.
 _HTML_TAG_RE = re.compile(r"""(</?[A-Za-z][\w:-]*)(?=[\s/>])((?:"[^"]*"|'[^']*'|[^'"<>])*>)""")
@@ -241,7 +243,7 @@ def _scrub_html_tag(tag: re.Match[str], scrub: Callable[[str], str]) -> str:
         key = name.lower()
         if value is None and key not in _HTML_BOOLEAN_ATTRIBUTES:
             continue
-        keywords = _ARIA_STATE_VALUES if key.startswith("aria-") else _HTML_KEYWORD_VALUES.get(key, frozenset())
+        keywords = _HTML_KEYWORD_VALUES.get(key, _ARIA_STATE_VALUES if key.startswith("aria-") else frozenset())
         if not value or value[1:-1].strip().lower() not in keywords:
             value = scrub(value or "")
         parts += [scrub(attributes[position : attribute.start()]), name, equals or "", value]
@@ -263,6 +265,17 @@ def _scrub_html(text: str, scrub: Callable[[str], str]) -> str:
     return "".join(parts)
 
 
+def scrub_text_bytes(data: bytes, scrub: Callable[[str], str], *, html_document: bool) -> bytes:
+    """An HTML document keeps its element and attribute names, so it still parses."""
+    text = data.decode("utf-8", errors="replace")
+    scrubbed = scrub(text)
+    if scrubbed == text:
+        return data
+    if html_document:
+        scrubbed = _scrub_html(text, scrub)
+    return scrubbed.encode("utf-8", "backslashreplace")
+
+
 def scrub_redacted_values_from_bytes(
     data: bytes, values: Collection[str], *, json_document: bool = False, html_document: bool = False
 ) -> bytes:
@@ -271,14 +284,9 @@ def scrub_redacted_values_from_bytes(
     scrub = redacted_value_text_scrubber(values)
     if scrub is None:
         return data
-    text = data.decode("utf-8", errors="replace")
-    if html_document:
-        if scrub(text) == text:
-            return data
-        return _scrub_html(text, scrub).encode("utf-8", "backslashreplace")
-    if json_document:
+    if json_document and not html_document:
         try:
-            parsed = json.loads(text, object_pairs_hook=unique_json_keys)
+            parsed = json.loads(data.decode("utf-8", errors="replace"), object_pairs_hook=unique_json_keys)
             walked = _scrub_json(parsed, scrub)
         except (ValueError, RecursionError):
             pass
@@ -286,5 +294,4 @@ def scrub_redacted_values_from_bytes(
             if walked == parsed:
                 return data
             return json.dumps(walked, ensure_ascii=False).encode("utf-8", "backslashreplace")
-    scrubbed = scrub(text)
-    return data if scrubbed == text else scrubbed.encode("utf-8", "backslashreplace")
+    return scrub_text_bytes(data, scrub, html_document=html_document)
