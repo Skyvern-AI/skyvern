@@ -111,8 +111,8 @@ ToolErrorClass = Literal[
     "date_segment_not_committed",
     # `type`: a date input stores year-month-day and the text could be read as more than one date, so nothing was typed.
     "date_format_refused",
-    # `type`: the field does not hold the typed text afterwards -- an append that is partial or unchanged, or a
-    # one-character-per-box code field whose boxes did not all keep their character.
+    # `type`: the field does not hold the typed text afterwards -- an append that is partial or unchanged, a one-step
+    # write that ran out of time, or a one-character-per-box code field whose boxes did not all keep their character.
     "text_not_held",
     "covered",
     "inert",
@@ -735,12 +735,9 @@ _ECHOES_BEFORE_INPUT = ('fill("', 'elementHandle.type("')
 _DRAG_PRESS_HALF = ("performing move and down action", "move and down action done")
 
 
-def _raised_error_text(exc: BaseException, message: str) -> str:
-    head, driver_error, call_log = message.partition("\nCall log:")
-    if driver_error:
-        # A driver message's later lines can list page markup (a strict-mode violation lists every match).
-        head = head.partition("\n")[0]
-    text = f"tool_error: {type(exc).__name__}: {head.rstrip()[:_RAISED_ERROR_CHARS]}"
+def driver_last_reported(exc: BaseException, message: str) -> str | None:
+    """The state the driver's call log last names for its target, as one of the constants above, never a line of it."""
+    call_log = message.partition("\nCall log:")[2]
     # Both progress sentences speak of the timeout; a driver error that failed outright (an unknown key) states neither.
     timed_out = _is_driver_timeout(exc)
     last_reason = None
@@ -773,6 +770,16 @@ def _raised_error_text(exc: BaseException, message: str) -> str:
             last_reason = _ACTION_DONE_REASON if timed_out else None
         elif listed := next((r for r in _DRIVER_REASONS if entry.startswith(r)), None):
             last_reason = listed
+    return last_reason
+
+
+def _raised_error_text(exc: BaseException, message: str) -> str:
+    head, driver_error, _ = message.partition("\nCall log:")
+    if driver_error:
+        # A driver message's later lines can list page markup (a strict-mode violation lists every match).
+        head = head.partition("\n")[0]
+    text = f"tool_error: {type(exc).__name__}: {head.rstrip()[:_RAISED_ERROR_CHARS]}"
+    last_reason = driver_last_reported(exc, message)
     return f"{text} The driver last reported: {last_reason}." if last_reason else text
 
 
