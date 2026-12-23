@@ -38,10 +38,18 @@ from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock
 
 from skyvern.assist.helper import Helper, HelperError, HelperGone
 from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, run_openrouter_loop
+from skyvern.assist.picks import Pick, PickAnswer, open_pick
 from skyvern.assist.providers import CHAT_PROVIDERS, PROVIDER_NAMES, ChatProvider
 from skyvern.assist.replay import Recorder, ReplayExhausted
 from skyvern.assist.session import Session, save_workflow
-from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, SkyvernAccount, account_tools, shown_value
+from skyvern.assist.skyvern_account import (
+    ACCOUNT_PROMPT,
+    START_RUN_TOOL,
+    AccountError,
+    SkyvernAccount,
+    account_tools,
+    shown_value,
+)
 from skyvern.assist.ui_tree import (
     DROPPED_TREE,
     HANDS_SECONDS,
@@ -1523,6 +1531,25 @@ async def run_anthropic_loop(
     return Outcome("error", f"The model stopped ({reason}).", timing.summary())
 
 
+async def answer_pick(
+    pick: Pick, control: Control, options: Options, http: httpx.AsyncClient | None
+) -> tuple[str | None, Outcome | None]:
+    """The request for the model, or the outcome when the pick needs no model or ended early."""
+    control.status(f"Opening {pick.name}")
+    try:
+        opened: PickAnswer | None = await control.until_stopped(open_pick(pick, http, dry_run=options.dry_run))
+    except AccountError as error:
+        return None, Outcome("error", str(error), "")
+    if opened is not None and opened.request is None:
+        return None, Outcome("done", opened.message, "")
+    if opened is None or control.stopped:
+        return None, Outcome("stopped", f"Stopped: {control.stopped}.", "")
+    if control.session is not None:
+        control.session.request = opened.request or ""
+        control.session.write("picked", pick=pick.kind, name=pick.name, request=opened.request)
+    return opened.request, None
+
+
 async def assist(
     request: str | None,
     command: list[str],
@@ -1537,6 +1564,7 @@ async def assist(
 ) -> Outcome:
     """Run one request to the end on `helper` (spawned from `command` when not given or gone), then shut it down."""
     options = options or Options()
+    pick = Pick.from_env()
     control = Control(out)
     session = Session.start(
         request or "", provider.model, provider.name, log=options.session_log and not options.dry_run
@@ -1555,7 +1583,10 @@ async def assist(
         threading.Thread(target=read_terminal, args=(asyncio.get_running_loop(), control, stream), daemon=True).start()
     outcome = Outcome("error", "The run did not start.", "")
     try:
-        outcome = await run_assist(request, helper, control, provider, options, out, client, http)
+        answered = None
+        if pick is not None:
+            request, answered = await answer_pick(pick, control, options, http)
+        outcome = answered or await run_assist(request, helper, control, provider, options, out, client, http)
         if control.helper_failed:
             outcome = Outcome("error", f"The run ended because {control.stopped}.", outcome.latency_summary)
     except HelperGone as gone:

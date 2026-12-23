@@ -8,6 +8,10 @@ import {
   SOP_ACCEPT,
   isSopFile,
 } from "@/routes/workflows/editor/workspaceAuthoringActions";
+import {
+  demonstrateTaskHint,
+  useDemonstratesComputer,
+} from "@/routes/workflows/ember/macRecording";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import { cn } from "@/util/utils";
 
@@ -53,6 +57,7 @@ function StartFromCards({
   labelClassName,
   gridClassName,
 }: StartFromCardsProps) {
+  const demonstratesComputer = useDemonstratesComputer();
   const sopFileInputRef = useRef<HTMLInputElement>(null);
   const uploadDisabled = Boolean(uploadSOP.disabled);
   const recordDisabled = Boolean(recordTask.disabled);
@@ -131,7 +136,7 @@ function StartFromCards({
                   Demonstrate task
                 </span>
                 <span className="mt-0.5 block text-xs leading-snug text-muted-foreground">
-                  Show Ember how in the browser
+                  {demonstrateTaskHint(demonstratesComputer)}
                 </span>
               </span>
             </button>

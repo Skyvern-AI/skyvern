@@ -29,6 +29,10 @@ import {
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import {
+  demonstrateTaskHint,
+  useDemonstratesComputer,
+} from "@/routes/workflows/ember/macRecording";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import {
@@ -105,6 +109,7 @@ export function DocStepPicker({
 }) {
   const agentBlockEnabled = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
   const computerUseEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
+  const demonstratesComputer = useDemonstratesComputer();
   const { data: integrationCatalog } = useIntegrationCatalogQuery();
   const [search, setSearch] = useState("");
   const choices = useMemo(
@@ -145,7 +150,7 @@ export function DocStepPicker({
         <span className="min-w-0">
           <span className="block text-sm leading-tight">Demonstrate task</span>
           <span className="block text-xs leading-tight text-muted-foreground">
-            Show Ember how in the browser
+            {demonstrateTaskHint(demonstratesComputer)}
           </span>
         </span>
       </CommandItem>
