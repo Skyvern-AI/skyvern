@@ -55,6 +55,7 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import WebhookDeliveryStatus, resolve_webhook_delivery_projection
+from skyvern.schemas.runs import WorkflowRunResponse
 from skyvern.schemas.workflows import WorkflowRetryPolicy
 from skyvern.services import run_service
 from skyvern.services import webhook_delivery as webhook_delivery_module
@@ -97,10 +98,12 @@ class _StatusResponse:
 
 
 class _WebhookRunResponse:
+    model_fields_set = frozenset({"run_id", "run_type"})
+
     def __init__(self, **_kwargs: object) -> None:
         pass
 
-    def model_dump_json(self) -> str:
+    def model_dump_json(self, **_kwargs: object) -> str:
         return '{"run_id":"wr_abc","run_type":"workflow_run"}'
 
 
@@ -206,7 +209,18 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
     svc, build_response, _update_run = webhook_service
     deliver = AsyncMock()
     monkeypatch.setattr(service_module, "deliver_webhook_with_retries", deliver)
+    monkeypatch.setattr(service_module, "WorkflowRunResponse", WorkflowRunResponse)
     now = datetime.now(UTC)
+    workflow_run = WorkflowRun(
+        workflow_id="w_abc",
+        workflow_permanent_id="wpid_abc",
+        workflow_run_id="wr_abc",
+        organization_id="o_abc",
+        status=WorkflowRunStatus.completed,
+        created_at=now,
+        modified_at=now,
+        webhook_callback_url=" https://example.com/hook ",
+    )
     build_response.return_value = WorkflowRunResponseBase(
         workflow_id="wpid_abc",
         workflow_run_id="wr_abc",
@@ -216,6 +230,8 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
         parameters={},
         extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
         copilot_session_id="wcc_abc",
+        browser_session_id="pbs_abc",
+        recording_archived=True,
     )
     signed: list[tuple[dict, str]] = []
     monkeypatch.setattr(
@@ -227,10 +243,12 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
         ),
     )
 
-    webhook = await svc.prepare_workflow_webhook(_workflow_run(), api_key="named-runtime-key")
+    webhook = await svc.prepare_workflow_webhook(workflow_run, api_key="named-runtime-key")
 
     ((payload, signing_key),) = signed
     assert signing_key == "named-runtime-key"
+    assert payload["browser_session_id"] == "pbs_abc"
+    assert payload["recording_archived"] is True
     assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
     assert payload["ember_session_id"] == payload["copilot_session_id"] == "wcc_abc"
     assert webhook is not None
@@ -3190,6 +3208,7 @@ async def test_webhook_preview_and_override_replay_redact_browser_address(monkey
     assert "secret" not in replay.payload
     delivered_payload = json.loads(deliver.await_args.kwargs["payload"])
     assert delivered_payload["browser_address"] is None
+    assert delivered_payload["browser_session_id"] == session_id
     assert authorize_connect.await_args_list == [
         call(principal, organization_id, {session_id}),
         call(principal, organization_id, {session_id}),

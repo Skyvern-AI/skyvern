@@ -430,7 +430,9 @@ async def _build_workflow_payload(
             }
         )
     )
-    payload_dict.update(json.loads(run_response.model_dump_json(exclude={"run_request"})))
+    # A field that this answer was built without would replace the status answer's value with an empty default.
+    not_built = payload_dict.keys() - run_response.model_fields_set
+    payload_dict.update(json.loads(run_response.model_dump_json(exclude={"run_request"} | not_built)))
 
     return _WebhookPayload(
         run_id=workflow_run.workflow_run_id,
