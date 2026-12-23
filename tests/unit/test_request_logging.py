@@ -781,7 +781,13 @@ class TestSanitizeBody:
         assert _sanitize_response_body(request, body, "application/json") == body
 
     @pytest.mark.parametrize(
-        "path", ["/v1/credentials", "/api/v1/internal/gmail/organize", "/api/v1/internal/gmail/native/organize"]
+        "path",
+        [
+            "/v1/credentials",
+            "/api/v1/internal/gmail/organize",
+            "/api/v1/internal/gmail/native/organize",
+            "/api/v1/app-events/example_app",
+        ],
     )
     def test_sensitive_endpoint_request_fully_redacted(self, path: str) -> None:
         request = _make_request("POST", path)
@@ -1815,6 +1821,7 @@ class TestClientDisconnectDuringBodyRead:
         [
             ("/api/v1/triggers/etr_1/events", []),
             ("/api/v1/triggers/etr_1/standard-webhook-events", []),
+            ("/api/v1/app-events/example_app", []),
             ("/api/v1/ad-attribution/withdraw", []),
             ("/api/v1/stripe_webhook", []),
             ("/api/v1/email/inbound/ec_1", []),
@@ -1839,6 +1846,7 @@ class TestClientDisconnectDuringBodyRead:
         ids=[
             "signed-trigger",
             "sender-signed-trigger",
+            "app-event",
             "ad-withdrawal",
             "stripe",
             "inbound-email",
