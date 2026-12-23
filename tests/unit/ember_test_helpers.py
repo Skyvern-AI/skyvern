@@ -637,6 +637,7 @@ async def install_run_blocks_harness(
     workflow_service.get_workflow_parameters = AsyncMock(return_value=persisted_workflow_params)
     workflow_service.execute_workflow = AsyncMock(side_effect=_execute_workflow)
     workflow_service.create_ember_dispatch_draft_version = AsyncMock(return_value=workflow)
+    workflow_service.preview_run_proxy_pin = AsyncMock(return_value=None)
     monkeypatch.setattr(forge_app, "WORKFLOW_SERVICE", workflow_service)
     monkeypatch.setattr(
         forge_app.AGENT_FUNCTION,

@@ -1853,11 +1853,18 @@ async def test_create_closes_its_session_when_a_sibling_installed_one_first(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("proxy_session_id", "proxy_kwargs", "workflow_proxy"),
+    ("profile_id", "proxy_session_id", "proxy_kwargs", "workflow_proxy"),
     [
-        (None, {"inherit_profile_proxy": True}, None),
-        (None, {"inherit_profile_proxy": True, "proxy_location": ProxyLocation.NONE}, ProxyLocation.NONE),
+        ("bp_saved", None, {"inherit_profile_proxy": True}, None),
+        ("bp_saved", None, {"inherit_profile_proxy": True, "proxy_location": ProxyLocation.NONE}, ProxyLocation.NONE),
         (
+            "bp_saved",
+            "ps_pinned",
+            {"proxy_session_id": "ps_pinned", "proxy_location": ProxyLocation.RESIDENTIAL_ISP},
+            ProxyLocation.NONE,
+        ),
+        (
+            None,
             "ps_pinned",
             {"proxy_session_id": "ps_pinned", "proxy_location": ProxyLocation.RESIDENTIAL_ISP},
             ProxyLocation.NONE,
@@ -1866,6 +1873,7 @@ async def test_create_closes_its_session_when_a_sibling_installed_one_first(
 )
 async def test_a_seeded_build_test_mint_loads_the_profile_without_exporting_over_it(
     monkeypatch: pytest.MonkeyPatch,
+    profile_id: str | None,
     proxy_session_id: str | None,
     proxy_kwargs: dict[str, object],
     workflow_proxy: ProxyLocation | None,
@@ -1882,13 +1890,18 @@ async def test_a_seeded_build_test_mint_loads_the_profile_without_exporting_over
 
     result = await ensure_build_test_browser_session(
         ctx,
-        seed=BuildTestBrowserSeed(browser_profile_id="bp_saved", proxy_session_id=proxy_session_id),
+        seed=BuildTestBrowserSeed(browser_profile_id=profile_id, proxy_session_id=proxy_session_id),
         proxy_location=workflow_proxy,
     )
 
     assert result is None
     assert ctx.browser_session_id == "bs_seeded"
     create = mock_manager.create_session.call_args.kwargs
+    profile_kwargs = (
+        {"browser_profile_id": profile_id, "profile_read_only": True, "generate_browser_profile": True}
+        if profile_id
+        else {}
+    )
     assert create == {
         "organization_id": ctx.organization_id,
         "timeout_minutes": settings.DEBUG_SESSION_TIMEOUT_MINUTES,
@@ -1896,11 +1909,11 @@ async def test_a_seeded_build_test_mint_loads_the_profile_without_exporting_over
         "session_kind": BrowserSessionKind.ember,
         "created_for_workflow_permanent_id": ctx.workflow_permanent_id,
         "workflow_permanent_id": ctx.workflow_permanent_id,
-        "browser_profile_id": "bp_saved",
-        "profile_read_only": True,
-        "generate_browser_profile": True,
+        **profile_kwargs,
         **proxy_kwargs,
     }
+    if profile_id is None:
+        return
     session_row = PersistentBrowserSession(
         persistent_browser_session_id="bs_seeded",
         organization_id=ctx.organization_id,

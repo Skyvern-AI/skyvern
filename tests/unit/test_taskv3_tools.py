@@ -4808,6 +4808,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "off_viewport_unreachable_unnamed",
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
+        "off_screen_marked_dropped",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",
@@ -44460,11 +44461,39 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         '<button style="position:absolute;left:-9999px">Off</button>'
         '<button style="visibility:hidden">Vis1</button><button style="visibility:hidden">Vis2</button>'
         '<div style="display:none"><button>Z1</button><button>Z2</button><a href="#z">Z3</a></div>'
-        "</body></html>"
+        '<div style="width:100px;overflow:hidden"><div style="display:flex;width:300px"><div style="width:100px"></div>'
+        '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p></div>'
+        "</div></div></body></html>"
+    )
+    # Beside a marked, clipped pane: a marked but visible button, a pointer card the pane's 40 labels must not crowd
+    # out of the pointer-root cap, a marked list a scroll container inside the clip can bring into view, a fixed
+    # button and an open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own
+    # content.
+    beside = (
+        '<html><body><button aria-hidden="true">Marked</button>'
+        '<div style="cursor:pointer" onclick="0"><button>Buy</button><span style="cursor:pointer">Plan</span></div>'
+        '<div aria-hidden="true" style="height:60px;overflow:hidden"><div style="height:100%;overflow:auto">'
+        '<div style="height:400px"></div><button>Low</button></div></div>'
+        '<div style="width:100px;overflow:hidden;position:relative"><div style="display:flex;width:300px">'
+        '<div style="width:100px"></div>'
+        '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p>'
+        '<div id="pop" popover="manual" style="position:absolute;inset:60px auto auto 300px"><button>Popped</button></div>'
+        + "".join(
+            f'<input type="checkbox" id="o{i}"><label for="o{i}" style="cursor:pointer">Opt {i}</label>'
+            for i in range(40)
+        )
+        + '<button style="position:fixed;left:300px;top:10px">Float</button></div>'
+        '<div aria-hidden="true" style="width:100px;height:40px;overflow:auto"><div style="height:200px"></div>'
+        "<button>Deep</button><p>Deep pane</p></div>"
+        '</div></div><script>document.getElementById("pop").showPopover()</script></body></html>'
     )
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
+    async with _content_page(beside) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        r2 = await _tool(tools, "observe").handler({})
+        text = await _tool(tools, "get_html").handler({"format": "text"})
 
     assert r.status == "ok" and r.data is not None, r.content
     summary = r.data["summary"]
@@ -44476,6 +44505,17 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
     }, summary
     assert summary["hidden_dropped"] == 6, summary
     assert "note: the page has 6 control(s) that are present but not visible" in r.content, r.content
+    assert summary["off_screen_marked_dropped"] == 2, summary
+    assert r2.status == "ok" and r2.data is not None, r2.content
+    assert r2.data["summary"]["off_screen_marked_dropped"] == 43, r2.data["summary"]
+    assert "43 more controls are in the page" in r2.content, r2.content
+    refs = [line for line in (r.content + "\n" + r2.content).splitlines() if line.startswith("ref=")]
+    assert not [line for line in refs if any(w in line for w in ("Pay", "Card", "Opt ", "Deep"))], refs
+    shown = ("Marked", "Plan", "Low", "Float", "Popped")
+    assert [name for name in shown if not any(f"'{name}'" in line for line in refs)] == [], r2.content
+    assert text.status == "ok", text.content
+    assert [w for w in ("Card pane", "Pay", "Opt 1", "Deep") if w in text.content] == [], text.content
+    assert [w for w in ("Marked", "Low", "Float", "Popped") if w not in text.content] == [], text.content
 
 
 @_skip_no_browser
