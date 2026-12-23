@@ -273,7 +273,7 @@ def _toggle_selectors_probe(
     return probe
 
 
-# What `type` returns when a write ran out of time and the field is still changing or cannot be read.
+# What `type` returns when its text ran out of time.
 _TIMED_OUT_WRITE_DATA = {
     EFFECT_UNKNOWN_DATA_KEY: "an earlier call in this batch ran out of time, and the browser may still be typing its "
     "text into whichever field has the focus — re-observe before re-queuing these"
@@ -10232,6 +10232,11 @@ async def test_model_hidden_secret_values_are_scrubbed_from_the_tool_message_the
             "    - retrying select option action\n"
             "      - waiting 20ms"
         ),
+        "hidden_wait": PlaywrightTimeoutError(
+            "Locator.wait_for: Timeout 15000ms exceeded.\nCall log:\n"
+            '  - waiting for locator("#n").first to be visible\n'
+            '    33 × locator resolved to hidden <input id="n" value="intercepts pointer events"/>'
+        ),
         "typed_echo": PlaywrightTimeoutError(
             "Locator.fill: Timeout 15000ms exceeded.\nCall log:\n"
             '  - waiting for locator("#n")\n'
@@ -10318,6 +10323,10 @@ async def test_model_hidden_secret_values_are_scrubbed_from_the_tool_message_the
         "missing_option": (
             "tool_error: TimeoutError: Page.select_option: Timeout 15000ms exceeded. "
             "The driver last reported: did not find some options."
+        ),
+        "hidden_wait": (
+            "tool_error: TimeoutError: Locator.wait_for: Timeout 15000ms exceeded. "
+            "The driver last reported: element is not visible."
         ),
         "typed_echo": "tool_error: TimeoutError: Locator.fill: Timeout 15000ms exceeded.",
         "press_hung": (

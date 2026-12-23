@@ -688,19 +688,6 @@ _FIELD_SECRET_TEST_JS = (
     " || /(^|\\s)current-password(\\s|$)/i.test(el.getAttribute('autocomplete') || '')"
 )
 _FIELD_VALUE_IS_SECRET_JS = "(el) => {" + OTP_INPUT_PRIVACY_JS + "return (" + _FIELD_SECRET_TEST_JS + ")(el);}"
-# A field's value, or null for a secret. One script reads and tests the same element, since a page can swap the field
-# between two calls; a label stands for its control, as in the driver's own read.
-_FIELD_VALUE_UNLESS_SECRET_JS = (
-    "(el) => {"
-    + OTP_INPUT_PRIVACY_JS
-    + "const field = el.matches('input, textarea, select') || el.isContentEditable"
-    + " ? el : el.closest('label')?.control || el;"
-    + "const value = field.isContentEditable ? field.textContent : field.value;"
-    + "return typeof value !== 'string' || ("
-    + _FIELD_SECRET_TEST_JS
-    + ")(field) ? null : value;}"
-)
-
 # One element's facts for a positional-selector note: tag, accessible name, current value or selection, and
 # whether it is one of `picks`. Returned uncut so Python masks hidden values before the display cut; a
 # password's or a one-time-code box's value is never read, as in observe and get_html.
@@ -6873,15 +6860,16 @@ class _DocumentProvenance:
 # How long a ref or mark may take to resolve before it is reported stale. Successful resolutions stay well under it;
 # it ends an address read that never settles instead of letting it hold the tool call.
 _ADDRESS_RESOLVE_TIMEOUT_MS = 300_000
-# Whole-call ceiling for click and type: the resolve bound plus room for the action, its typing and its readback.
+# Whole-call ceiling for click and type: the resolve bound plus room for the action and its readback. It also ends the
+# typing of a very long text.
 _ACT_TOOL_TIMEOUT_MS = _ADDRESS_RESOLVE_TIMEOUT_MS + 180_000
-# Playwright's type() timeout covers every key. A slow rich-text editor was measured at ~80ms a key, including
-# the delay between keys, so a key gets ~3x that; the cap keeps a field that never takes keys from stalling the run.
-_PER_KEY_TIMEOUT_MS = 250
-_TYPING_TIMEOUT_CAP_MS = 120_000
-# How far apart a field is read after a write that ran out of time. A slow browser goes on typing it, about one burst
-# a second, so two equal reads this far apart mean that it is done.
-_QUIET_FIELD_S = 2.0
+# Playwright's timeout for a text covers every character. The slowest browser measured needs ~190 ms a character, so a
+# character gets ~2.5x that.
+_PER_KEY_TIMEOUT_MS = 500
+_STILL_TYPING = (
+    "an earlier call in this batch ran out of time, and the browser may still be typing its text into whichever field "
+    "has the focus — re-observe before re-queuing these"
+)
 # How long a click on a matched suggestion row waits to land before the pick is reported as not clicked.
 _SUGGESTION_ROW_CLICK_TIMEOUT_MS = 3000
 # How long the driver may take to click the own label of a hidden radio or checkbox. It outlasts the driver's retry
@@ -6895,7 +6883,7 @@ _CODE_BOX_SEPARATOR_RE = re.compile(r"[\s-]")
 
 
 def _typing_timeout_ms(text: str) -> int:
-    return min(_ACTION_TIMEOUT_MS + _PER_KEY_TIMEOUT_MS * len(text), _TYPING_TIMEOUT_CAP_MS)
+    return _ACTION_TIMEOUT_MS + _PER_KEY_TIMEOUT_MS * len(text)
 
 
 # The page-visible name of the element an action is about to touch, computed the way observe already
@@ -9828,10 +9816,13 @@ def _with_act_deadline(tool_name: str, handler: ToolHandler) -> ToolHandler:
             pass
         LOG.warning("taskv3 act tool deadline expired", tool=tool_name, deadline_ms=_ACT_TOOL_TIMEOUT_MS)
         # A click stopped part-way may already have reached the page, so it reads as dispatched, the safe side.
+        data: dict[str, bool | str] = (
+            {CLICK_DISPATCHED_DATA_KEY: True} if tool_name == "click" else {EFFECT_UNKNOWN_DATA_KEY: _STILL_TYPING}
+        )
         return ToolResult.error(
-            f"{tool_name} did not finish within {_ACT_TOOL_TIMEOUT_MS // 1000} s and was stopped; it may already "
-            "have acted on the page. Observe the page before acting again.",
-            data={CLICK_DISPATCHED_DATA_KEY: True} if tool_name == "click" else None,
+            f"{tool_name} did not finish within {_ACT_TOOL_TIMEOUT_MS // 1000} s. It may already have acted on the "
+            "page, and the browser may still be carrying it out. Observe the page before acting again.",
+            data=data,
             error_class="timeout_other",
         )
 
@@ -23808,7 +23799,6 @@ def build_browser_tools(
         written = text
         variant = f"native_{field_type}" if field_type in _ENTRY_VARIANT_TYPES else "native_other"
         flutter_field = bool(clear and text and not box_text) and await _is_flutter_text_field(page, selector)
-        timeout_note = ""
         if clear:
             if (
                 field_type == "date"
@@ -23834,6 +23824,10 @@ def build_browser_tools(
                         "after the field was focused, so nothing was typed. Re-observe the field before typing again.",
                         error_class="text_not_held",
                     )
+            if not await page.is_visible(selector):
+                # Waited for on its own, or a field that never shows would hold the run for a limit sized by the text.
+                # The check comes first because it costs one browser message and the wait costs nine.
+                await page.locator(selector).first.wait_for(timeout=_ACTION_TIMEOUT_MS)
             # A field that registers its value only from key events gets the last character as a real key.
             cut = len(written) - 1
             key_last = bool(
@@ -23849,17 +23843,10 @@ def build_browser_tools(
                 await before_typing(page, selector, written)
                 # fill("") on an empty field still sends Delete, which drops a chip or re-mounts some inputs.
                 if cut or await _read_field_value(page, selector) != "":
-                    not_held, timeout_note = await _one_step_write(
-                        page,
-                        selector,
-                        written[:cut],
-                        written,
-                        variant=variant,
-                        secret=typed_secret,
-                        key_follows=True,
-                    )
-                    if not_held is not None:
-                        return not_held
+                    if (timed_out := await _one_step_write(page, selector, written[:cut])) is not None:
+                        record_entry_variant(variant)
+                        timed_out.content += " The last character was not sent."
+                        return timed_out
                 # A field re-mounted by the prefix write is followed to its replacement. One that cannot be followed
                 # gets no whole fill, which would wait out the timeout on the detached node.
                 with contextlib.suppress(Exception):
@@ -23886,17 +23873,9 @@ def build_browser_tools(
                     error_class="text_not_held",
                 )
             if not sent:
-                not_held, timeout_note = await _one_step_write(
-                    page,
-                    selector,
-                    written,
-                    written,
-                    variant=variant,
-                    secret=typed_secret,
-                    key_follows=bool(press_enter),
-                )
-                if not_held is not None:
-                    return not_held
+                if (timed_out := await _one_step_write(page, selector, written)) is not None:
+                    record_entry_variant(variant)
+                    return timed_out
             if box_text and await _read_field_value(page, selector) != text:
                 return ToolResult.error(
                     f"typed into {selector}, but it takes one character and does not hold the typed text "
@@ -23985,7 +23964,6 @@ def build_browser_tools(
             if clear and text and not box_text
             else ToolResult.ok(f"typed into {selector}")
         )
-        entry.content += timeout_note
         if entry.status == "error":
             return entry
         if password_anchor is not None:
@@ -24320,68 +24298,28 @@ def build_browser_tools(
                 return sent
         return len(text)
 
-    async def _one_step_write(
-        page: Any, selector: str, sent: str, text: str, *, variant: str, secret: bool, key_follows: bool
-    ) -> tuple[ToolResult | None, str]:
-        # Writes `sent` (`text` or its start); only a write that ran out of time gives an error, or a note for the reply
-        # if it still arrived. The browser goes on typing after its caller stopped waiting, so such a write is first read
-        # until the field is quiet, at most about as long again.
-        limit_ms = _typing_timeout_ms(sent)
+    async def _one_step_write(page: input_dispatch.Realm, selector: str, text: str) -> ToolResult | None:
         try:
-            await input_dispatch.fill(page, selector, sent, timeout=limit_ms)
-            return None, ""
+            await input_dispatch.fill(page, selector, text, timeout=_typing_timeout_ms(text))
+            return None
         except Exception as exc:
             if not is_driver_timeout_error(exc):
                 raise
-            timed_out = exc
-        deadline = time.monotonic() + limit_ms / 1000
-        held, changing = await _read_field_value(page, selector), True
-        while changing and (held == sent or time.monotonic() < deadline):
-            await asyncio.sleep(_QUIET_FIELD_S)
-            last, held = held, await _read_field_value(page, selector)
-            changing = held != last
-        reason = driver_last_reported(timed_out, str(timed_out))
-        # The field decides, not the driver, which logs why it waited for a field and never that the wait ended. Only
-        # the exact text counts: a start that still misses its last space would compare as the same text.
-        arrived = held == sent and not changing
-        # A key that still follows also needs a field that takes it now, or it lands somewhere else.
-        if arrived and (not key_follows or await _takes_text(page, selector)):
-            note = "the write ran out of time, so the field was read until it stopped changing"
-            return None, f" ({note}; the driver last reported: {reason})" if reason else f" ({note})"
-        inert = await _diagnose_inert_target(selector, timed_out)
-        if inert is not None:
-            return inert, ""
-        record_entry_variant(variant)
-        shown = None
-        if not secret:
-            with contextlib.suppress(Exception):
-                shown = await page.locator(selector).first.evaluate(_FIELD_VALUE_UNLESS_SECRET_JS, timeout=2000)
+            reason = driver_last_reported(exc, str(exc))
+        held = await _read_held_text(page, selector, text)
         if held is None:
-            state = "could not be read back"
+            state = "could not be read"
         elif held == text:
-            state = "holds the whole text"
-        elif shown is None:
-            state = "holds a different value"
-        elif text.startswith(shown):
-            state = f"holds {len(shown)} of the text's {len(text)} characters"
+            state = "held exactly what was sent"
         else:
-            state = f"holds a different value ('{_masked_echo(shown)}')"
-        if held is not None and changing:
-            state += " and is still changing"
+            state = "did not hold the whole text"
         # The driver's own text stays out: its limit tells the length of a secret.
-        not_held = ToolResult.error(
-            f"typing into {selector} ran out of time: the field {state}."
-            + (f" The driver last reported: {reason}." if reason else ""),
-            # A field that still changes, or that cannot be read, gives no sign that the typing has ended.
-            data={
-                EFFECT_UNKNOWN_DATA_KEY: "an earlier call in this batch ran out of time, and the browser may still be "
-                "typing its text into whichever field has the focus — re-observe before re-queuing these"
-            }
-            if changing or held is None
-            else None,
+        return ToolResult.error(
+            f"typing into {selector} ran out of time, and the browser may still be typing. Right after that, the field "
+            f"{state}." + (f" The driver last reported: {reason}." if reason else ""),
+            data={EFFECT_UNKNOWN_DATA_KEY: _STILL_TYPING},
             error_class="text_not_held",
         )
-        return not_held, ""
 
     async def _appended_text_not_held(
         field: Any, selector: str, text: str, before: tuple[str, bool], *, text_is_secret: bool
@@ -24511,17 +24449,10 @@ def build_browser_tools(
             await _field_release_url(page, selector) != release_url
         ):
             return not_entered
-        # Only the read below decides. A time-out raised here would tell the model its limit, so the code's length.
-        await _one_step_write(page, selector, text, text, variant="one_time_code", secret=secret, key_follows=False)
+        if (timed_out := await _one_step_write(page, selector, text)) is not None:
+            return timed_out
         await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
         return entry_outcome(selector, EntryMatch.SAME, shown=None) if (await read())[1] else not_entered
-
-    async def _takes_text(page: Any, selector: str) -> bool:
-        try:
-            field = page.locator(selector).first
-            return await field.is_visible() and await field.is_editable(timeout=2000)
-        except Exception:
-            return False
 
     async def _read_held_text(page: Any, selector: str, typed: str) -> str | None:
         # `typed` with line breaks can only be compared with a read that keeps them.

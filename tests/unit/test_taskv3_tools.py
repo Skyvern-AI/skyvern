@@ -162,7 +162,6 @@ from tests.unit._frame_document_fakes import (
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.ember_test_helpers import page_with_unprobeable_vendor_embedder
 from tests.unit.scoped_asyncio import ScopedAsyncio
-from tests.unit.scoped_time import ScopedTime
 from tests.unit.test_taskv3_loop import _ScriptedCaller
 
 
@@ -646,6 +645,9 @@ class _FakePage:
     async def goto(self, url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
         self.url = url
         self.calls.append(("goto", {"url": url}))
+
+    async def is_visible(self, selector: str) -> bool:
+        return True
 
     async def wait_for_selector(self, selector: str, state: str = "visible", timeout: int | None = None) -> None:
         self.calls.append(("wait_for_selector", {"selector": selector, "state": state, "timeout": timeout}))
@@ -25432,6 +25434,9 @@ async def test_a_click_or_type_whose_action_never_settles_ends_at_the_tool_deadl
     if tool_name == "click":
         # The press may already have reached the page, so the loop must treat it as possibly landed.
         assert (result.data or {}).get(taskv3_loop.CLICK_DISPATCHED_DATA_KEY) is True
+    else:
+        # The browser may still be typing, so the rest of the batch must not run.
+        assert (result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY)
 
 
 @_skip_no_browser
@@ -48841,98 +48846,54 @@ async def test_type_into_a_slow_hidden_editor_proxy_does_not_time_out_or_claim_n
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("field", "length", "driver_state", "limit_ms", "reply"),
+    ("style", "length", "secret", "per_second", "outcome"),
     [
-        ('<textarea id="t"></textarea>', 400, "", 114_750, "holds 120 of the text's 400 characters."),
-        (
-            '<textarea id="t"></textarea>',
-            4_000,
-            "",
-            120_000,
-            "holds 1048 of the text's 4000 characters and is still changing.",
-        ),
-        ('<textarea id="t"></textarea>', 122, "", 45_250, "holds 120 of the text's 122 characters."),
-        (
-            '<textarea id="t" oninput="this.value = this.value.toUpperCase()"></textarea>',
-            400,
-            "",
-            114_750,
-            f"holds a different value ('{'X' * 80}…').",
-        ),
-        ('<input id="t" type="password">', 400, "", 114_750, "holds a different value."),
-        ('<label id="t">PIN <input type="password" value="1"></label>', 0, "", 15_000, "holds a different value."),
-        (
-            '<textarea id="t"></textarea>',
-            100,
-            "element is not visible",
-            39_750,
-            "until it stopped changing; the driver last reported: element is not visible)",
-        ),
-        ('<textarea id="t"></textarea>', 100, "fill action done", 39_750, "typed into #t (the write ran out of time"),
-        (
-            '<input id="t" value="1" oninput="this.value = \'\'; this.disabled = true">',
-            0,
-            "element is not enabled",
-            15_000,
-            "until it stopped changing; the driver last reported: element is not enabled)",
-        ),
-        (
-            '<textarea id="t" oninput="this.disabled = true"></textarea>',
-            100,
-            "element is not enabled",
-            39_750,
-            "holds 99 of the text's 100 characters. The driver last reported: element is not enabled.",
-        ),
+        ("", 200, False, 3, "typed"),
+        ("", 1_405, False, 5.5, "typed"),
+        ("", 1_405, True, 5.5, "typed"),
+        ("display: none", 1_405, False, 5.5, "hidden"),
+        ("", 1_405, False, 1.5, "out of time"),
+        ("", 1_405, True, 1.5, "out of time"),
+        ("", 1_405, True, 1.5, "in, but late"),
     ],
 )
-async def test_type_waits_for_a_slow_field_after_a_timeout(
-    monkeypatch: pytest.MonkeyPatch, field: str, length: int, driver_state: str, limit_ms: int, reply: str
+async def test_a_long_text_gets_the_time_a_slow_browser_needs(
+    monkeypatch: pytest.MonkeyPatch, style: str, length: int, secret: bool, per_second: float, outcome: str
 ) -> None:
-    """A 15 s limit cut long answers off, the next call typed over a slow field, and a finished write was an error."""
-    fills: list[tuple[str, int]] = []
-    clock = ScopedTime()
-    # The browser stops after 120 characters. Only the longest text goes on, for longer than the wait.
-    arrived = itertools.count(88, 16) if length == 4_000 else itertools.chain([88, 104], itertools.repeat(120))
-    text = f"{'x' * 120} {'x' * 4_000}"[:length]
+    """A browser that types 5.5 characters a second had a long answer cut off, and its rest landed in the next field."""
+    text = ("words " * 300)[:length]
+    fill = input_dispatch.fill
 
-    async def browser_types_on(seconds: float = 0) -> None:
-        clock.now += seconds
-        if not fills:
-            return
-        await page.eval_on_selector(
-            "#t",
-            """(target, value) => {
-                const field = target.control || target;
-                if (field.value.length < value.length) field.value = value;
-                field.dispatchEvent(new Event('input'));
-            }""",
-            fills[0][0][: next(arrived)],
-        )
-
-    async def slow_fill(_page: Page, _selector: str, value: str, *, timeout: int) -> None:
-        fills.append((value, timeout))
-        await browser_types_on()
-        raise _PlaywrightTimeout(
-            f'Page.fill: Timeout {timeout}ms exceeded.\nCall log:\n  - waiting for locator("#t")\n    - {driver_state}\n'
-        )
+    async def slow_fill(page: Page, selector: str, value: str, *, timeout: int) -> None:
+        late = timeout < len(value) / per_second * 1000
+        if not late or outcome == "in, but late":
+            await fill(page, selector, value, timeout=timeout)
+        if late:
+            raise _PlaywrightTimeout(f"Page.fill: Timeout {timeout}ms exceeded.")
 
     monkeypatch.setattr(input_dispatch, "fill", slow_fill)
-    monkeypatch.setattr(taskv3_tools, "asyncio", ScopedAsyncio(sleep=browser_types_on))
-    monkeypatch.setattr(taskv3_tools, "time", clock)
-    async with _content_page(field) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        result = await _tool(tools, "type").handler({"selector": "#t", "text": text, "clear": True})
-        held = await page.eval_on_selector("#t", "target => (target.control || target).value")
+    monkeypatch.setattr(taskv3_tools, "_ACTION_TIMEOUT_MS", 1000)
+    async with _content_page(f'<textarea id="t" style="{style}"></textarea>') as page:
+        tools = build_browser_tools(_fixed_page_provider(page), resolve_typed_text=lambda _: text)
+        args = {"selector": "#t", "text": "placeholder_1" if secret else text, "clear": True}
+        result = await asyncio.wait_for(_tool(tools, "type").handler(args), 10)
+        held = await page.input_value("#t")
 
-    assert [limit for _, limit in fills] == [limit_ms]
-    outcome = ("ok", None) if held == text else ("error", "text_not_held")
-    assert (result.status, result.error_class) == outcome, result.content
-    assert not result.entry_unconfirmed
-    assert reply in result.content
-    # The rest of the text would land in the field of the next call.
-    assert bool((result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY)) == reply.endswith("still changing.")
-    assert "Timeout" not in result.content
-    assert "Call log" not in result.content
+    still_typing = bool((result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY))
+    expected = {
+        "typed": ("ok", text, False),
+        "hidden": ("error", "", False),
+        "out of time": ("error", "", True),
+        "in, but late": ("error", text, True),
+    }
+    assert (result.status, held, still_typing) == expected[outcome], result.content
+    # `observe` never shows whether a masked field holds the whole secret.
+    assert ("did not hold" in result.content) == (outcome == "out of time"), result.content
+    assert ("held exactly" in result.content) == (outcome == "in, but late"), result.content
+    # The last character is held back to be sent as a key, so only the reply can tell that it never arrived.
+    assert ("last character" in result.content) == (outcome == "out of time" and not secret), result.content
+    # The limit grows with the text, so a reply that names it tells how long a secret is.
+    assert not (secret and "ms" in result.content), result.content
 
 
 @_skip_no_browser

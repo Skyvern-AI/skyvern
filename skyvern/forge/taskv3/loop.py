@@ -768,6 +768,9 @@ def driver_last_reported(exc: BaseException, message: str) -> str | None:
             last_reason = "another element intercepts pointer events"
         elif entry.endswith(" action done"):
             last_reason = _ACTION_DONE_REASON if timed_out else None
+        elif entry.startswith("locator resolved to hidden"):
+            # How a wait for a visible element words it.
+            last_reason = "element is not visible"
         elif listed := next((r for r in _DRIVER_REASONS if entry.startswith(r)), None):
             last_reason = listed
     return last_reason
