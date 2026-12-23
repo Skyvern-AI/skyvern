@@ -9,7 +9,6 @@ export default {
     "./app/**/*.{ts,tsx}",
     "./src/**/*.{ts,tsx}",
     "./cloud/**/*.{ts,tsx}",
-    "./eval/**/*.{ts,tsx}",
   ],
   prefix: "",
   theme: {
