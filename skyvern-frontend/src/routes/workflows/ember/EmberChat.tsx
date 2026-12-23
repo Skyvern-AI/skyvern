@@ -13420,7 +13420,7 @@ export function EmberChat({
             ) : null}
           </div>
         </div>
-        {!isPinned ? (
+        {!isPinned && !questionCardNode ? (
           <button
             type="button"
             onClick={jumpToLatest}
