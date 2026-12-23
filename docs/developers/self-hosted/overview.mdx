@@ -78,8 +78,8 @@ Starts PostgreSQL, the API server with its browser, and the web UI.
   <Step title="Set your LLM key">
     In `.env`, enable one provider and set `LLM_KEY` to its model (see [Set up an LLM provider](#set-up-an-llm-provider)).
   </Step>
-  <Step title="Clear the UI's placeholder key">
-    In `skyvern-frontend/.env`, set `VITE_SKYVERN_API_KEY=` (empty). The UI then reads the key the server generates. If you leave `YOUR_API_KEY` there, the UI sends it as is and every request fails.
+  <Step title="Keep the UI API key empty">
+    `skyvern-frontend/.env.example` leaves `VITE_SKYVERN_API_KEY=` empty, and it must stay empty for Docker Compose. The UI then reads the key the server generates. For standalone frontend development (`npm run dev`), set it to the `cred` value in `.skyvern/credentials.toml`.
   </Step>
   <Step title="Start">
     ```bash
