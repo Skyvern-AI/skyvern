@@ -1969,6 +1969,53 @@ async def test_finalize_materializes_session_download_matching_baseline_before(t
     assert (download_dir / "req-999.pdf").read_bytes() == shared_bytes
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("download_suffix", "later_bytes", "later_name"),
+    [
+        (None, _VALID_TEST_PDF.replace(b"1.4", b"1.5"), "statement_1.pdf"),
+        ("statement", _VALID_TEST_PDF.replace(b"1.4", b"1.5"), "statement_1.pdf"),
+        ("november", _VALID_TEST_PDF, "november.pdf"),
+    ],
+    ids=["other_bytes", "other_bytes_with_a_set_name", "equal_bytes_with_a_set_name"],
+)
+async def test_finalize_keeps_an_earlier_file_with_the_name_of_a_session_download(
+    tmp_path: Path, download_suffix: str | None, later_bytes: bytes, later_name: str
+) -> None:
+    """Catches a file of a second browser session replacing or renaming an earlier file of the same run."""
+    agent = ForgeAgent()
+    task = _make_task(workflow_run_id="wr-second-session")
+    task.browser_session_id = "pbs-2"
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir()
+    earlier = download_dir / "statement.pdf"
+    earlier.write_bytes(_VALID_TEST_PDF)
+    aws_client = MagicMock()
+    aws_client.download_file = AsyncMock(return_value=later_bytes)
+
+    with (
+        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.agent.get_aws_client", return_value=aws_client),
+        patch("skyvern.forge.agent.app") as mock_app,
+    ):
+        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
+            return_value=["s3://bucket/browser_sessions/pbs-2/downloads/statement.pdf"]
+        )
+        await agent._finalize_downloaded_files_for_task(
+            task,
+            organization_id=task.organization_id,
+            download_suffix=download_suffix,
+            list_files_before=[str(earlier)],
+            randomize_if_missing=False,
+        )
+
+    assert {path.name: path.read_bytes() for path in download_dir.iterdir()} == {
+        "statement.pdf": _VALID_TEST_PDF,
+        later_name: later_bytes,
+    }
+
+
 # Shared identity for the run's current BrowserContext. The credit consumer closes a claimed popup
 # iff ``popup.context is browser_state.browser_context``, so a popup that should close and the credit
 # browser_state must share this object; a foreign-context popup passes a different one. A MagicMock (not

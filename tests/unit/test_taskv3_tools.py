@@ -61,6 +61,7 @@ from skyvern.forge.sdk.core.escaped_secrets import decoding_stages
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.services import credentials as credentials_module
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
+from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import _recorded_task_nav_error_codes
 from skyvern.forge.sdk.workflow.models.credential_release import (
@@ -147,7 +148,7 @@ from skyvern.forge.taskv3.tools import (
     pending_marker,
 )
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_value_of_parameter_if_secret_with_task
-from skyvern.webeye.browser_factory import _add_suggested_extension
+from skyvern.webeye.browser_factory import set_download_file_listener
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
 from skyvern.webeye.real_browser_state import RealBrowserState
@@ -10702,39 +10703,39 @@ async def _prime(tools: list[Any]) -> None:
 class _GeneratedNameDownloadPage(_DownloadFakePage):
     """A browser that owns its downloads: the file lands under a generated id while the page named it."""
 
-    def __init__(self, downloads_dir: Path) -> None:
+    def __init__(self, downloads_dir: Path, page_name: str) -> None:
         super().__init__(downloads_dir)
-        self._download_listeners: list[Any] = []
-        self.context = MagicMock(spec=BrowserContext)
-
-    def on(self, event: str, callback: Any) -> None:
-        if event == "download":
-            self._download_listeners.append(callback)
-        super().on(event, callback)
-
-    def remove_listener(self, event: str, callback: Any) -> None:
-        if event == "download":
-            self._download_listeners.remove(callback)
+        self._page_name = page_name
+        self.context = MagicMock(spec=BrowserContext, pages=[self])
+        set_download_file_listener(self.context, use_website_name=True)
 
     async def click(self, selector: str, timeout: int | None = None) -> None:
+        stored = self._downloads_dir / "c5cf4832"
+        stored.write_bytes(b"x" * 46)
         download = SimpleNamespace(
-            suggested_filename="dl1_receipt.txt", path=AsyncMock(return_value=str(self._downloads_dir / "c5cf4832"))
+            suggested_filename=self._page_name, url="https://example.test/d", path=AsyncMock(return_value=stored)
         )
-        for listener in self._download_listeners:
-            listener(download)
-        (self._downloads_dir / "c5cf4832.txt").write_bytes(b"x" * 46)
+        self.events.fire("download", download)
         await super().click(selector, timeout=timeout)
 
 
 @pytest.mark.asyncio
-async def test_a_download_saved_under_a_generated_id_is_reported_by_the_pages_name(tmp_path: Path) -> None:
-    page = _GeneratedNameDownloadPage(tmp_path)
-    watch = DownloadFailureWatch(_fixed_page_provider(page))
-    tools = build_browser_tools(_fixed_page_provider(page), downloads_dir=str(tmp_path), download_failures=watch)
+@pytest.mark.parametrize(
+    ("page_name", "line"),
+    [
+        ("dl1_receipt.txt", "Downloaded: dl1_receipt.txt (46 B)"),
+        ("report%2F2025.txt", "Downloaded: report%2F2025.txt, saved as c5cf4832.txt (46 B)"),
+    ],
+)
+async def test_a_download_saved_under_a_generated_id_is_reported_by_the_pages_name(
+    tmp_path: Path, page_name: str, line: str
+) -> None:
+    """Catches a download line without the page's own name, by which the agent matches a file to the request."""
+    page = _GeneratedNameDownloadPage(tmp_path, page_name)
+    tools = build_browser_tools(_fixed_page_provider(page), downloads_dir=str(tmp_path))
     result = await _tool(tools, "click").handler({"selector": "#dl"})
-    watch.close()
 
-    assert "Downloaded: dl1_receipt.txt (46 B)" in result.content, result.content
+    assert line in result.content, result.content
 
 
 def _request_record_lines(result: ToolResult) -> str:
@@ -11088,7 +11089,7 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
         pytest.param("local", "statement.pdf", False, id="prior-local-partial-and-new-file-during-504"),
         pytest.param("local", "report.csv.zip", False, id="new-zip-polled-before-old-partial-finishes"),
         pytest.param("local", None, True, id="prior-zip-is-not-new-on-poll"),
-        pytest.param("local-guid", None, False, id="old-completed-guid-gains-pdf-extension"),
+        pytest.param("local-guid", None, False, id="old-completed-guid-gains-the-website-name"),
     ],
 )
 async def test_a_download_stored_only_in_the_browser_session_is_reported(
@@ -11105,9 +11106,9 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     partial = f"{old_report}.crdownload"
     completed = [earlier]
     downloading = [partial] if prior_partial == "session" else []
-    adds_pdf_extension = prior_partial == "local-guid"
+    gains_website_name = prior_partial == "local-guid"
     is_local = prior_partial in ("local", "local-guid")
-    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if adds_pdf_extension else "report.csv")
+    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if gains_website_name else "report.csv")
     local_partial = tmp_path / f"{local_report.name}.crdownload"
     download_baseline = [earlier, partial, old_report] if downloading else [earlier]
     if is_local:
@@ -11136,12 +11137,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
 
     async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
         poll_answers.append(await arrived())
-        if adds_pdf_extension:
-            _add_suggested_extension(
-                {"method": "Browser.downloadProgress", "params": {"guid": local_report.name, "state": "completed"}},
-                {local_report.name: "report.pdf"},
-                tmp_path,
-            )
+        if gains_website_name:
+            publish_unique_download(local_report, tmp_path, "report.pdf")
             poll_answers.append(await arrived())
         else:
             local_partial.rename(local_report)
@@ -11169,7 +11166,7 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
         downloads_dir=str(tmp_path),
         download_failures=watch,
         download_wait=AsyncMock(),
-        download_until=download_until if poll_before_rename or adds_pdf_extension else None,
+        download_until=download_until if poll_before_rename or gains_website_name else None,
         download_baseline=download_baseline,
         uses_cell_downloads=lambda: False,
     )
@@ -11186,8 +11183,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     assert "earlier.pdf" not in result.content
     if poll_before_rename:
         assert poll_answers == [bool(new_file)]
-    if adds_pdf_extension:
-        assert local_report.with_suffix(".pdf").read_bytes() == b"previous block"
+    if gains_website_name:
+        assert (tmp_path / "report.pdf").read_bytes() == b"previous block"
         assert poll_answers == [False, False]
 
 

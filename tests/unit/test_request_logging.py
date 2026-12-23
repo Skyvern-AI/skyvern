@@ -786,6 +786,8 @@ class TestSanitizeBody:
             "/v1/credentials",
             "/api/v1/internal/gmail/organize",
             "/api/v1/internal/gmail/native/organize",
+            "/api/v1/organizations/o_1/account-deletion/adr_1/confirm",
+            "/api/v1/internal/account-deletion/o_1/adr_1/confirm",
             "/api/v1/app-events/example_app",
         ],
     )

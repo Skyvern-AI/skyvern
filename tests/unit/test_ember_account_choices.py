@@ -3065,6 +3065,7 @@ async def test_an_unapproved_nango_gmail_send_is_held_but_a_saved_powerbi_query_
         "label": "query",
         "block_type": "powerbi_query",
         "connection_id": "nango-powerbi-1",
+        "credential_source": "nango",
         "dataset_id": "dataset-1",
         "query": 'EVALUATE ROW("x", 1)',
     }
