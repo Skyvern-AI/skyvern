@@ -199,6 +199,7 @@ _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
+    # The route is gone, but old benchmark checkouts still POST screenshot batches here; never buffer them for the log.
     re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
 )
 _MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})

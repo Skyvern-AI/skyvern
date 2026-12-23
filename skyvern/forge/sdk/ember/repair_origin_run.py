@@ -19,6 +19,7 @@ logs, though a test run's own output can echo one like any run input.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -459,6 +460,21 @@ def _named_version_refusal(run_workflow: Workflow, run: WorkflowRun) -> OriginOu
     return None if _row_unchanged_since_run(run_workflow, run) else OriginOutputRefusal.OUTPUT_UNAVAILABLE
 
 
+def build_test_preview_run(workflow: Workflow, organization_id: str) -> WorkflowRun:
+    now = datetime.now(UTC)
+    return WorkflowRun(
+        workflow_run_id=f"copilot_seed_preview_{uuid.uuid4().hex}",
+        workflow_id=workflow.workflow_id,
+        workflow_permanent_id=workflow.workflow_permanent_id,
+        organization_id=organization_id,
+        status=WorkflowRunStatus.created,
+        extra_http_headers=workflow.extra_http_headers,
+        proxy_location=workflow.proxy_location,
+        created_at=now,
+        modified_at=now,
+    )
+
+
 async def browser_session_settings(
     workflow: Workflow,
     organization_id: str,
@@ -486,7 +502,7 @@ async def browser_session_settings(
         session.proxy_session_id == fixed_ip
         or (workflow.proxy_location is None and proxy_location == ProxyLocation.NONE)
     ):
-        proxy_location = settings.proxy_location
+        proxy_location = runtime_proxy_location(workflow.proxy_location)
     return replace(
         settings,
         proxy_location=proxy_location,
@@ -495,14 +511,23 @@ async def browser_session_settings(
 
 
 async def _named_run_settings(
-    run_workflow: Workflow, run: WorkflowRun, organization_id: str
+    run_workflow: Workflow, run: WorkflowRun, organization_id: str, input_values: dict[str, OriginInputValue]
 ) -> OriginExecutionSettings | None:
     # The digest proves only the definition; the version's settings columns can be rewritten in place.
     if not _row_unchanged_since_run(run_workflow, run):
         return None
     # A session-bound run's row repeats the version's proxy, not the one its browser was launched with.
     if run.browser_session_id is not None:
-        return await browser_session_settings(run_workflow, organization_id, run.browser_session_id, run)
+        # Asked as the new test asks: this run's own record can hold a login picked from a pool, which a test that
+        # has not started cannot know.
+        fixed_ip = await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
+            workflow=run_workflow,
+            workflow_run=build_test_preview_run(run_workflow, organization_id),
+            parameter_values=input_values,
+        )
+        return await browser_session_settings(
+            run_workflow, organization_id, run.browser_session_id, run, fixed_ip=fixed_ip
+        )
     # A test version's soft delete re-stamps modified_at and hides any earlier settings write; a version profile the
     # run row did not record is unproven.
     if (
@@ -568,13 +593,14 @@ async def _load_origin_outputs(
         output_parameter_rows = await app.DATABASE.workflow_runs.get_workflow_run_output_parameters(
             workflow_run_id=workflow_run_id
         )
+        input_values = {parameter.key: run_parameter.value for parameter, run_parameter in run_parameters}
         return origin_block_outputs_from_rows(
             origin_workflow.workflow_definition,
             run_blocks,
             output_parameter_rows,
-            input_values={parameter.key: run_parameter.value for parameter, run_parameter in run_parameters},
+            input_values=input_values,
             settings=(
-                await _named_run_settings(origin_workflow, binding.run, organization_id)
+                await _named_run_settings(origin_workflow, binding.run, organization_id, input_values)
                 if named
                 else OriginExecutionSettings.of(origin_workflow, binding.run)
             ),

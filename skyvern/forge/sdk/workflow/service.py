@@ -6902,11 +6902,12 @@ class WorkflowService:
                     read_only=True,
                 )
                 proxy_session_id = login_pin[0] if login_pin else None
-        except Exception:
+        except Exception as exc:
+            # A template error can name an input value of the run, so only its type is logged.
             LOG.warning(
                 "Failed to preview credential dedicated IP pin",
                 workflow_permanent_id=workflow.workflow_permanent_id,
-                exc_info=True,
+                error_type=type(exc).__name__,
             )
             return None
         # A self-hosted server has no header for a fixed address, so its normal runs never use one.
