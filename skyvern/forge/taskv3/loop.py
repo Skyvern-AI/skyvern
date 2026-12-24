@@ -445,8 +445,8 @@ class GuardEnd(NamedTuple):
     reason: str
 
 
-# The durable selector of the element a `drag` dropped onto, for the pending-submit watch.
-DROP_TARGET_DATA_KEY = "drop_target"
+# The selector the pending-submit watch finds a pressed control by, when the call's own `selector` does not name it.
+SUBMIT_TARGET_DATA_KEY = "submit_target"
 # The tool-result `data` key a recorded action's outcome rides on: the machine facts about what the
 # call achieved (`requested_url`, `url`, `http_status`, `page_transitioned`),
 # carried verbatim to `RoundAction.outcome` for the caller to persist on the action row. Internal to
@@ -2282,7 +2282,8 @@ def submissions_across_contexts(
 def _names_submit_control(tool_name: str, args: dict[str, Any], ok: bool, data: dict[str, Any]) -> str | None:
     """The selector of a control a successful action acted on directly, or None.
 
-    A `click`'s control, or the drop target a `drag` reports, since a drop handler can submit.
+    A `click`'s control, or the drop target a `drag` reports, since a drop handler can submit. A click on text
+    the driver cannot find as typed reports its control too.
 
     An Enter press and a type-that-pressed-Enter submit through a control they do not
     name, and a captcha dispatch names none at all, so for all three "is that control still in
@@ -2290,7 +2291,7 @@ def _names_submit_control(tool_name: str, args: dict[str, Any], ok: bool, data: 
     model's own typed text."""
     if not ok or tool_name not in CLICK_TOOL_NAMES | {"drag"}:
         return None
-    selector = data.get(DROP_TARGET_DATA_KEY) if tool_name == "drag" else args.get("selector")
+    selector = data.get(SUBMIT_TARGET_DATA_KEY) or (None if tool_name == "drag" else args.get("selector"))
     return selector if isinstance(selector, str) and selector else None
 
 

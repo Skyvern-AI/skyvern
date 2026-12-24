@@ -9787,7 +9787,7 @@ async def test_the_loop_records_a_drags_drop_target_for_the_pending_gate() -> No
     watch = SubmitWatch()
     drags: list[tuple[str, dict[str, Any]]] = []
     tools = [
-        _billable_tool("drag", drags, data={"drop_target": "#done"}),
+        _billable_tool("drag", drags, data={"submit_target": "#done"}),
         make_finish_tool(pending_marker=probe, submit_watch=watch),
     ]
     script = [
