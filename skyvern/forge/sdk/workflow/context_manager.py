@@ -615,6 +615,21 @@ def _register_secret_value(secrets: dict[str, Any], value: str) -> bool:
     return True
 
 
+def _secret_values_to_mask(secrets: Mapping[str, Any], excluded_secret_ids: set[str] | None = None) -> set[str]:
+    return {
+        value
+        for key, value in secrets.items()
+        if (excluded_secret_ids is None or key not in excluded_secret_ids) and isinstance(value, str) and value
+    }
+
+
+def _maskable_substrings(secret_values: set[str]) -> list[str]:
+    # Longest first: a registered slice of a secret masked before it would leave the rest behind.
+    return [
+        secret for secret in sorted(secret_values, key=len, reverse=True) if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH
+    ]
+
+
 def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: list[str]) -> Any:
     if isinstance(data, str):
         if data in secret_values:
@@ -1734,26 +1749,21 @@ class WorkflowRunContext:
         Values shorter than SECRET_SUBSTRING_MIN_LENGTH mask only when they are the entire
         string; a short secret embedded inside a longer scalar is knowingly left unmasked.
         """
-        if not self.secrets:
-            return data
-
-        # Collect all non-empty string secret values
-        secret_values = {
-            value
-            for key, value in self.secrets.items()
-            if (excluded_secret_ids is None or key not in excluded_secret_ids) and isinstance(value, str) and value
-        }
-
+        secret_values = _secret_values_to_mask(self.secrets, excluded_secret_ids)
         if not secret_values:
             return data
+        return _mask_values(data, mask, secret_values, _maskable_substrings(secret_values))
 
-        # Longest first: a registered slice of a secret masked before it would leave the rest behind.
-        substrings = [
-            secret
-            for secret in sorted(secret_values, key=len, reverse=True)
-            if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH
-        ]
-        return _mask_values(data, mask, secret_values, substrings)
+    async def mask_secrets_in_data_off_loop(self, data: Any) -> Any:
+        """`mask_secrets_in_data` in a worker thread, for data that only the caller holds."""
+        while secret_values := _secret_values_to_mask(self.secrets):
+            masked = await asyncio.to_thread(
+                _mask_values, data, "*****", secret_values, _maskable_substrings(secret_values)
+            )
+            # Another block of the run can register a secret in the meantime.
+            if _secret_values_to_mask(self.secrets) == secret_values:
+                return masked
+        return data
 
     def build_workflow_run_summary(self) -> dict[str, Any]:
         """
@@ -1885,6 +1895,22 @@ class WorkflowRunContext:
                 break
         self.secrets[secret_id] = secret_value
         return secret_id
+
+    def snapshot_for_render(self) -> Self:
+        """A context a worker thread can render against while the run goes on: it owns every registry a render
+        iterates or writes to. Values are copied one level deep, enough for the credential fields."""
+        snapshot = copy.copy(self)
+        snapshot.secrets = self.secrets.copy()
+        snapshot.parameters = self.parameters.copy()
+        snapshot.values = {
+            key: value.copy() if isinstance(value, dict) else value for key, value in self.values.items()
+        }
+        snapshot._platform_smtp_secret_ids = self._platform_smtp_secret_ids.copy()
+        return snapshot
+
+    def register_derived_secret_values(self, values: Iterable[str]) -> None:
+        for value in values:
+            _register_secret_value(self.secrets, value)
 
     def register_runtime_otp_value(self, value: str) -> None:
         if not value:
