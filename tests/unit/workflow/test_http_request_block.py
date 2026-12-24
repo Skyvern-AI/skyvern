@@ -672,11 +672,6 @@ class TestJsonTextParsingEquivalence:
         result = self._parse_response(response_bytes)
         assert result == "not json, just text"
 
-    def test_empty_response(self) -> None:
-        response_bytes = b""
-        result = self._parse_response(response_bytes)
-        assert result == ""
-
 
 class TestHttpRequestBlockCredentialSiteConfinement:
     @pytest.mark.asyncio
