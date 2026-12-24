@@ -96,6 +96,7 @@ from skyvern.forge.taskv3.loop import (
     ToolResult,
     ToolSpec,
     UnseenPageText,
+    _names_submit_control,
     _navigate_record_fields,
     set_request_record_on_error,
     with_request_record_of,
@@ -1032,6 +1033,22 @@ _MULTI_ACCOUNT_ROW_HTML = """<!doctype html><html><body>
   <!-- Two rendered matches: a real choice, so position keeps deciding it as it does on main. -->
   <button id="dup-first" data-row>DUPEROW</button>
   <button id="dup-second" data-row>DUPEROW</button>
+
+  <!-- Text split across child elements, which the driver's quoted `text=` compares one text node at a time. -->
+  <div id="split-row" data-row><em>Full Report</em> Bill</div>
+  <h2 id="split-title" data-row><span>Sign</span> in</h2>
+  <button id="sign-in" data-row style="display:none">Sign in</button>
+  <button id="half-hidden" data-row>Save<span style="display:none"> as draft</span></button>
+  <div id="split-copy" data-row><b>Save</b> as draft</div>
+  <div id="split-hidden" data-row style="display:none"><b>Gas</b> Bill</div>
+  <div id="split-cells" data-row><b>Order 1</b> <button>Delete</button></div>
+  <div style="height: 30px; overflow: auto">
+    <div style="height: 90px"></div>
+    <div id="split-icon" data-row><b>Order</b> 2<button aria-label="Delete" style="width: 60%; height: 20px; float: right"></button></div>
+  </div>
+  <x-icon-button id="icon-button"></x-icon-button>
+  <div id="split-shadow" data-row style="clear: both"><b>Order</b> 3</div>
+  <label id="split-label" data-row><input type="checkbox" style="width: 60px"> <b>I</b> agree</label>
 <script>
   window.clicks = [];
   for (const el of document.querySelectorAll("[data-row], input[type=submit]")) {
@@ -1054,6 +1071,27 @@ async def test_click_on_a_multi_match_selector_lands_on_the_one_row_the_page_ren
         spaced = await click({"selector": "text=PAY MY BILL"})
         rendered_first = await click({"selector": "text=SOLOROW"})
         two_rendered = await click({"selector": "text=DUPEROW"})
+        split_row = await click({"selector": 'text="Full Report Bill"'})
+        await page.evaluate(
+            "() => { setTimeout(() => { document.getElementById('sign-in').style.display = '' }, 500) }"
+        )
+        one_piece = await click({"selector": 'text="Sign in"'})
+        split_copy = await click({"selector": 'text="Save as draft"'})
+        split_hidden = await click({"selector": 'text="Gas Bill"'})
+        split_cells = await click({"selector": 'text="Order 1 Delete"'})
+        split_cells_shown = await _tool(tools, "wait").handler({"selector": 'text="Order 1 Delete"'})
+        split_icon = await click({"selector": 'text="Order 2"'})
+        await page.evaluate(
+            """() => {
+                const icon = document.getElementById("icon-button");
+                const root = icon.attachShadow({ mode: "open" });
+                root.innerHTML = '<button aria-label="Delete" style="width: 100%; height: 20px"></button>';
+                icon.style.cssText = "float: right; width: 60%";
+                document.getElementById("split-shadow").append(icon);
+            }"""
+        )
+        split_shadow = await click({"selector": 'text="Order 3"'})
+        split_label = await click({"selector": 'text="I agree"'})
         clicks = await page.evaluate("() => window.clicks")
     assert hidden_first.status == "ok", hidden_first.content
     # A space in the text is not ambiguity: one element could ever have received this, and the count that
@@ -1063,7 +1101,21 @@ async def test_click_on_a_multi_match_selector_lands_on_the_one_row_the_page_ren
     assert two_rendered.status == "ok", two_rendered.content
     # The rendered row received every click and the boxless duplicates received none -- the behavior the
     # 15s timeout stood in for. Order matters: it also pins which of two rendered matches wins.
-    assert clicks == ["acct-card", "spaced-card", "solo-first", "dup-first"], clicks
+    assert split_row.status == "ok" and 'text="Full Report Bill"' in split_row.content, split_row.content
+    # An element holding the text in one piece is waited for, as before, and a split copy never takes its click.
+    assert one_piece.status == "ok", one_piece.content
+    assert split_copy.status == "ok", split_copy.content
+    assert split_hidden.error_class == "stale_selector", split_hidden.content
+    # A press on the whole row would land on whichever control sits at its centre.
+    assert split_cells.error_class == "ambiguous_selector", split_cells.content
+    assert split_cells_shown.status == "ok", split_cells_shown.content
+    assert split_icon.error_class == "ambiguous_selector", split_icon.content
+    assert split_shadow.error_class == "ambiguous_selector", split_shadow.content
+    assert split_label.status == "ok", split_label.content
+    assert clicks == [
+        *("acct-card", "spaced-card", "solo-first", "dup-first"),
+        *("split-row", "sign-in", "split-copy", "split-label"),
+    ], clicks
 
 
 _SPACED_DUPLICATE_FIELD_HTML = """<!doctype html><html><body>
@@ -1234,6 +1286,7 @@ async def test_a_typed_selector_in_a_child_frame_narrows_in_that_frame() -> None
     frame = (
         "<div style='display:none'><input class='fr' id='fh'><button class='go'>Go</button></div>"
         "<input class='fr' id='fv'><button class='go' onclick='window.c = (window.c || 0) + 1'>Go</button>"
+        "<button onclick='s.textContent = `Processing`'><span id='s'></span> <span><b>Pay</b> bill</span></button>"
     )
     async with _live_page(
         f'<!doctype html><html><body><iframe srcdoc="{frame}" width="400" height="200"></iframe></body></html>'
@@ -1243,6 +1296,11 @@ async def test_a_typed_selector_in_a_child_frame_narrows_in_that_frame() -> None
         assert clicked.status == "ok", clicked.content
         typed, _ = await _dispatch(tools, "type", {"selector": "input.fr", "text": "hello"})
         assert typed.status == "ok", typed.content
+        split, _ = await _dispatch(tools, "click", {"selector": 'text="Pay bill"'})
+        assert split.status == "ok", split.content
+        assert "Processing Pay bill" in split.content, split.content
+        watched = _names_submit_control("click", {"selector": 'text="Pay bill"'}, True, split.data)
+        assert await pending_marker(page, watched) == "Processing Pay bill"
         child = page.frames[1]
         assert await child.evaluate("window.c") == 1
         assert await child.evaluate("[document.querySelector('#fh').value, document.querySelector('#fv').value]") == [
@@ -4666,8 +4724,21 @@ async def test_drag_tool_moves_an_element_onto_its_target() -> None:
             {"selector": _ref_line(observed.content, "Gamma"), "target": _ref_line(observed.content, "Alpha")}
         )
         assert result.status == "ok", result.content
-        order = await page.evaluate("[...document.querySelectorAll('#list li')].map((li) => li.textContent)")
+        read_order = "[...document.querySelectorAll('#list li')].map((li) => li.textContent)"
+        order = await page.evaluate(read_order)
+        await page.evaluate(
+            """() => {
+                const target = document.querySelectorAll('#list li')[2];
+                target.innerHTML = '<b>Be</b>ta';
+                target.addEventListener('drop', () => { target.dataset.sent = '1'; });
+            }"""
+        )
+        onto_split_text = await spec.handler({"selector": 'text="Gamma"', "target": 'text="Beta"'})
+        assert onto_split_text.status == "ok", onto_split_text.content
+        order_after_split = await page.evaluate(read_order)
+        assert await page.locator(onto_split_text.data["submit_target"]).get_attribute("data-sent") == "1"
     assert order == ["Gamma", "Alpha", "Beta"]
+    assert order_after_split == ["Alpha", "Gamma", "Beta"]
     assert spec.billable is True
 
 
@@ -4693,8 +4764,8 @@ async def test_drag_tool_drags_within_a_frame_and_refuses_a_target_in_another() 
         )
         result = await drag({"selector": gamma, "target": alpha})
         assert result.status == "ok", result.content
-        assert await pending_marker(page, result.data["drop_target"]) == "Processing"
-        assert set(taskv3_tools._frame_work(page)["submitted"]) == {result.data["drop_target"]}
+        assert await pending_marker(page, result.data["submit_target"]) == "Processing"
+        assert set(taskv3_tools._frame_work(page)["submitted"]) == {result.data["submit_target"]}
         assert await frame.evaluate("[...document.querySelectorAll('li')].map((li) => li.textContent)") == [
             "Gamma",
             "Processing",
@@ -13021,10 +13092,14 @@ async def test_dom_a_radiogroup_option_that_does_not_commit_errors_loud() -> Non
         # Addressed by the row's own selector, not by a data-tv3-menu tag, so this asks the same
         # question of a build that never tags it: what does clicking a dead option row report?
         r = await click.handler({"selector": "#row-2"})
+        # A one-word row whose text the page splits, addressed by that text.
+        await page.eval_on_selector("#row-2", "(e) => { e.innerHTML = '<b>Eng</b>lish' }")
+        split = await click.handler({"selector": 'text="English"'})
         assert await page.evaluate("() => window.__commits") == 0
         assert await page.eval_on_selector("#trigger", "e => e.textContent.trim()") == "Choose one"
         assert r.status == "error"
         assert "did not commit" in r.content
+        assert split.status == "error" and "did not commit" in split.content, split.content
 
 
 @_skip_no_browser
