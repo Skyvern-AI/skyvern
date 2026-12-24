@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from jinja2 import meta, nodes
 from jinja2.runtime import Undefined
-from jinja2.sandbox import ImmutableSandboxedEnvironment, SandboxedEnvironment
+from jinja2.sandbox import SandboxedEnvironment
 
 from skyvern.forge.sdk.workflow.models.parameter import ContextParameter, OutputParameter, WorkflowParameter
+from skyvern.utils.templating import ImmutableWorkflowSandboxedEnvironment, WorkflowSandboxedEnvironment
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -48,7 +49,7 @@ _UNSUPPORTED_NODES = (
 # Without taint propagation a name bound from a page value would render unmarked, so these fail closed.
 _BINDING_NODES = (nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With)
 
-_IMMUTABLE_TWINS: dict[SandboxedEnvironment, ImmutableSandboxedEnvironment] = {}
+_IMMUTABLE_TWINS: dict[SandboxedEnvironment, ImmutableWorkflowSandboxedEnvironment] = {}
 
 RootClass = Literal["output_key", "block_label", "loop_value", "run_outputs", "unknown", "parent_run_parameter"]
 # Roots whose origin is not known to be page or customer: the field gets the unverified-origin qualifier.
@@ -192,13 +193,13 @@ def _instrument(ast: nodes.Template, page_roots: set[str]) -> None:
         ]
 
 
-def _immutable_twin(env: SandboxedEnvironment) -> ImmutableSandboxedEnvironment:
+def _immutable_twin(env: SandboxedEnvironment) -> ImmutableWorkflowSandboxedEnvironment:
     """``env``'s configuration (filters, globals, undefined, finalize) under a sandbox that refuses list/dict/set
     mutation, so the second render cannot repeat a side effect of the primary on the run's shared values."""
     twin = _IMMUTABLE_TWINS.get(env)
     if twin is None:
         twin = env.overlay(cache_size=0)
-        twin.__class__ = ImmutableSandboxedEnvironment
+        twin.__class__ = ImmutableWorkflowSandboxedEnvironment
         _IMMUTABLE_TWINS[env] = twin
     return twin
 
@@ -221,7 +222,7 @@ def render_page_derived(
         return PageDerivedRender(status="unmarked", reason=reason, root_classes=root_classes)
 
     # A subclass may override sandbox policy that the immutable twin would silently drop.
-    if type(env) is not SandboxedEnvironment:
+    if type(env) is not WorkflowSandboxedEnvironment:
         return unmarked("unsupported_environment")
     page_roots = set(root_classes)
     if any(True for _ in ast.find_all(_UNSUPPORTED_NODES)) or any(

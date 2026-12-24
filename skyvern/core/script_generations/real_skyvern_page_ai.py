@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from typing import Any, cast, get_args
 
 import structlog
-from jinja2.sandbox import SandboxedEnvironment
 from playwright.async_api import Page
 
 from skyvern.config import settings
@@ -43,6 +42,7 @@ from skyvern.services.script_reviewer_v3.types import FailureContext, Intercepte
 from skyvern.utils.css_selector import compute_selector_options
 from skyvern.utils.prompt_engine import load_prompt_with_elements, load_prompt_with_elements_tracked
 from skyvern.utils.prompt_truncation import truncate_extraction_schema
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.actions.actions import (
     ActionStatus,
@@ -66,7 +66,7 @@ from skyvern.webeye.actions.responses import ActionResult
 from skyvern.webeye.browser_state import raise_if_browser_connection_lost
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 
-jinja_sandbox_env = SandboxedEnvironment()
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 LOG = structlog.get_logger()
 

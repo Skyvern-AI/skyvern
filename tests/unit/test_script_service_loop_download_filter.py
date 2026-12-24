@@ -138,9 +138,9 @@ def test_append_to_loop_output_emits_legacy_per_item_shape() -> None:
     assert set(entry.keys()) == {"loop_value", "output_parameter", "output_value"}
     assert entry["loop_value"] == {"name": "test"}
     assert entry["output_value"] == {"extracted_information": {"key": "val"}}
-    # output_parameter.key must carry the legacy _output suffix.
-    assert entry["output_parameter"].key == "my_block_output"
-    assert entry["output_parameter"].workflow_id == "wf_test"
+    # The parameter key must carry the legacy _output suffix.
+    assert entry["output_parameter"]["key"] == "my_block_output"
+    assert entry["output_parameter"]["workflow_id"] == "wf_test"
 
 
 def test_append_to_loop_output_groups_items_per_iteration() -> None:
@@ -157,11 +157,11 @@ def test_append_to_loop_output_groups_items_per_iteration() -> None:
     assert len(ctx.loop_output_values) == 2
     assert len(ctx.loop_output_values[0]) == 2
     assert len(ctx.loop_output_values[1]) == 1
-    assert [e["output_parameter"].key for e in ctx.loop_output_values[0]] == [
+    assert [e["output_parameter"]["key"] for e in ctx.loop_output_values[0]] == [
         "navigate_output",
         "extract_output",
     ]
-    assert ctx.loop_output_values[1][0]["output_parameter"].key == "navigate_output"
+    assert ctx.loop_output_values[1][0]["output_parameter"]["key"] == "navigate_output"
 
 
 def test_append_to_loop_output_initializes_sublist_when_empty() -> None:
@@ -174,15 +174,6 @@ def test_append_to_loop_output_initializes_sublist_when_empty() -> None:
     assert len(ctx.loop_output_values[0]) == 1
 
 
-def test_append_to_loop_output_non_dict_loop_value() -> None:
-    ctx = _mock_context([[]], loop_value="just_a_string")
-    with patch("skyvern.services.script_service.skyvern_context.current", return_value=ctx):
-        _append_to_loop_output({"some": "output"}, label="block_1")
-
-    entry = ctx.loop_output_values[0][0]
-    assert entry["loop_value"] == "just_a_string"
-
-
 def test_append_to_loop_output_preserves_passed_output_parameter() -> None:
     """When the caller hands us the real OutputParameter, we preserve its ID (don't synthesize a fresh UUID)."""
     real_op = OutputParameter(
@@ -193,13 +184,14 @@ def test_append_to_loop_output_preserves_passed_output_parameter() -> None:
         modified_at=datetime(2026, 1, 1),
         parameter_type=ParameterType.OUTPUT,
     )
-    ctx = _mock_context([[]])
+    ctx = _mock_context([[]], loop_value="just_a_string")
     with patch("skyvern.services.script_service.skyvern_context.current", return_value=ctx):
         _append_to_loop_output({"k": "v"}, label="my_block", output_parameter=real_op)
 
     entry = ctx.loop_output_values[0][0]
-    assert entry["output_parameter"] is real_op
-    assert entry["output_parameter"].output_parameter_id == "op_real_123"
+    assert entry["loop_value"] == "just_a_string"
+    assert entry["output_parameter"] == real_op.model_dump(mode="json")
+    assert entry["output_parameter"]["output_parameter_id"] == "op_real_123"
 
 
 def test_append_to_loop_output_synthesizes_when_output_parameter_missing() -> None:
@@ -209,10 +201,10 @@ def test_append_to_loop_output_synthesizes_when_output_parameter_missing() -> No
         _append_to_loop_output({"k": "v"}, label="my_block")
 
     entry = ctx.loop_output_values[0][0]
-    assert entry["output_parameter"].key == "my_block_output"
+    assert entry["output_parameter"]["key"] == "my_block_output"
     # Synthesized fallback gets a fresh UUID, never the empty string.
-    assert entry["output_parameter"].output_parameter_id
-    assert entry["output_parameter"].output_parameter_id != "op_real_123"
+    assert entry["output_parameter"]["output_parameter_id"]
+    assert entry["output_parameter"]["output_parameter_id"] != "op_real_123"
 
 
 # --- _to_downloaded_file_signature tests ---
