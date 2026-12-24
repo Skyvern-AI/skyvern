@@ -3926,9 +3926,6 @@
               }
             }
           },
-          "402": {
-            "description": "Insufficient credits to parse OTP content"
-          },
           "422": {
             "description": "Validation Error",
             "content": {

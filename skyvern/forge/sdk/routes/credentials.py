@@ -221,7 +221,6 @@ from skyvern.schemas.workflows import (
     WorkflowStatus,
 )
 from skyvern.services.otp_service import (
-    InsufficientCreditsForOTPParse,
     OTPValue,
     parse_otp_login,
     redact_otp_identifier_for_log,
@@ -538,15 +537,11 @@ def _cache_totp_code_preview(
     )
 
 
-@legacy_base_router.post(
-    "/totp",
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
-)
+@legacy_base_router.post("/totp")
 @legacy_base_router.post("/totp/", include_in_schema=False)
 @base_router.post(
     "/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     summary="Send TOTP code",
     description="Forward a TOTP (2FA, MFA) email or sms message containing the code to Skyvern. This endpoint stores the code in database so that Skyvern can use it while running tasks/workflows.",
     tags=["Credentials"],
@@ -565,20 +560,17 @@ def _cache_totp_code_preview(
 @base_router.post(
     "/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
 )
 @base_router.post(
     "/otp-bound/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
     dependencies=[OTP_BOUND_ROUTE],
 )
 @base_router.post(
     "/otp-bound/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
     dependencies=[OTP_BOUND_ROUTE],
 )
@@ -707,26 +699,16 @@ async def send_totp_code(
         )
     content = data.content.strip()
     otp_value: OTPValue | None = OTPValue(value=content)
-    otp_parse_skipped_for_insufficient_credits = False
     parse_exception_type_name: str | None = None
     # We assume the user is sending the code directly when the length of code is less than or equal to 10
     if len(content) > 10:
         try:
             otp_value = await parse_otp_login(content[: settings.TOTP_RAW_CONTENT_MAX_LENGTH], curr_org.organization_id)
-        except InsufficientCreditsForOTPParse:
-            otp_value = None
-            otp_parse_skipped_for_insufficient_credits = True
         except USOnlyModelRequiredError:
             raise
         except Exception as e:
             otp_value = None
             parse_exception_type_name = type(e).__name__
-
-    if otp_parse_skipped_for_insufficient_credits and len(data.content) > settings.TOTP_RAW_CONTENT_MAX_LENGTH:
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient credits to parse OTP content",
-        )
 
     if parse_exception_type_name:
         # parse_otp_login raised, meaning the OTP-extraction dependency (LLM backend)

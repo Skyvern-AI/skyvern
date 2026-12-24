@@ -104,36 +104,6 @@ async def test_registry_isolates_empty_and_failing_sources(monkeypatch: pytest.M
     )
 
 
-@pytest.mark.asyncio
-async def test_registry_credit_skip_remembers_candidate_and_stops(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[str] = []
-    candidate = EmailOTPCandidate("gm", "gmail code")
-    agent, create = _agent(
-        monkeypatch,
-        [
-            StubSource("gmail", ["g1"], [candidate], events),
-            StubSource("outlook", ["o1"], [EmailOTPCandidate("om", "outlook code")], events),
-        ],
-    )
-    monkeypatch.setattr(
-        otp_service,
-        "parse_otp_login",
-        AsyncMock(side_effect=otp_service.InsufficientCreditsForOTPParse),
-    )
-    context = EmailOTPVerificationContext()
-
-    result = await agent.get_otp_value_from_email(
-        organization_id="org", totp_identifier="user@example.com", context=context
-    )
-
-    assert result is None
-    assert events == ["list:gmail", "search:gmail:g1"]
-    assert context.for_source("gmail").has_seen_message("g1", "gm")
-    create.assert_not_awaited()
-
-
 def test_registry_seen_keys_do_not_collide_across_sources_or_credentials() -> None:
     shared_id = "shared"
     context = EmailOTPVerificationContext()
