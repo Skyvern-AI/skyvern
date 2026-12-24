@@ -884,6 +884,32 @@ class ArtifactsRepository(BaseRepository):
             ).all()
             return [convert_to_artifact(a, self.debug_enabled) for a in artifacts]
 
+    @db_operation("list_artifacts_for_browser_sessions")
+    async def list_artifacts_for_browser_sessions(
+        self,
+        browser_session_ids: Collection[str],
+        organization_id: str,
+        artifact_types: Collection[ArtifactType],
+    ) -> list[Artifact]:
+        """``list_artifacts_for_browser_session_by_type`` for several sessions and types in one query."""
+        if not browser_session_ids:
+            return []
+        async with self.Session() as session:
+            artifacts = (
+                await session.scalars(
+                    select(ArtifactModel)
+                    .filter(ArtifactModel.browser_session_id.in_(browser_session_ids))
+                    .filter(ArtifactModel.artifact_type.in_(artifact_types))
+                )
+            ).all()
+            # An organization filter in the query can make the planner scan the entire organization index range
+            # when the list contains many session IDs.
+            own = [
+                convert_to_artifact(a, self.debug_enabled) for a in artifacts if a.organization_id == organization_id
+            ]
+            # The database can swap rows with equal timestamps when it sorts a whole page. This stable sort cannot.
+            return sorted(own, key=lambda artifact: artifact.created_at)
+
     @db_operation("list_artifacts_for_browser_session_by_type_after")
     async def list_artifacts_for_browser_session_by_type_after(
         self,

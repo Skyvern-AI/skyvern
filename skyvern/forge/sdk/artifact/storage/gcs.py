@@ -26,6 +26,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     SENSITIVE_SHARE_URL_EXPIRY_HOURS,
     BaseStorage,
     BrowserProfileSnapshot,
+    BrowserSessionArtifactLookup,
     StoredObjectVersion,
     StreamingArtifactStorage,
     _file_infos_from_artifacts,
@@ -443,12 +444,19 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         return [f for f in files if f.endswith(BROWSER_DOWNLOADING_SUFFIX) == in_progress]
 
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         # Artifact-first when the keyring is configured. Unlike S3, GCS still lists blobs when there are no rows.
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.DOWNLOAD,
@@ -528,7 +536,11 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         )
 
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         """Get recording files for a browser session.
 
@@ -538,7 +550,10 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         """
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.RECORDING,

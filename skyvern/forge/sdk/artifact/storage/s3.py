@@ -55,6 +55,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
     BaseStorage,
     BrowserProfileSnapshot,
+    BrowserSessionArtifactLookup,
     StoredObjectChangedError,
     StoredObjectVersion,
     StreamingArtifactStorage,
@@ -308,6 +309,7 @@ def _s3_download_object_signature(uri: str) -> str:
 
 
 class S3Storage(BaseStorage, StreamingArtifactStorage):
+    artifact_rows_are_complete = True
     _PATH_VERSION = "v1"
     # Caps concurrent head_object calls from S3 listing reads. /browser_sessions/history fans out over up to 100
     # sessions at once, so the semaphore lives on the instance and every listing call on it shares one cap.
@@ -843,14 +845,21 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         )
 
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         # With the keyring set, artifact rows are the source of truth: a lookup that succeeds and finds nothing
         # means no downloads, so S3 is not listed. Without a keyring (OSS default) this lists S3 and presigns, so
         # webhook consumers with no API key can still fetch the files.
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.DOWNLOAD,
@@ -1098,7 +1107,11 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         )
 
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         """Get recording files for a browser session.
 
@@ -1109,7 +1122,10 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         """
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.RECORDING,

@@ -257,21 +257,19 @@ async def get_browser_sessions_all(
     """Get all browser sessions for the organization"""
     analytics.capture("skyvern-oss-agent-browser-sessions-get-all")
 
-    browser_sessions = await app.DATABASE.browser_sessions.get_persistent_browser_sessions_history(
-        current_org.organization_id,
-        page=page,
-        page_size=page_size,
-    )
-    browser_sessions = await _filter_credential_inaccessible_sessions(browser_sessions, current_org.organization_id)
+    async with app.DATABASE.Session.reading():
+        browser_sessions = await app.DATABASE.browser_sessions.get_persistent_browser_sessions_history(
+            current_org.organization_id,
+            page=page,
+            page_size=page_size,
+        )
+        browser_sessions = await _filter_credential_inaccessible_sessions(browser_sessions, current_org.organization_id)
 
-    responses = await asyncio.gather(
-        *[
-            BrowserSessionResponse.from_browser_session(browser_session, app.STORAGE)
-            for browser_session in browser_sessions
-        ]
-    )
-    await _redact_browser_session_addresses(responses, current_org.organization_id)
-    return responses
+        responses = await BrowserSessionResponse.from_browser_sessions(
+            browser_sessions, app.STORAGE, organization_id=current_org.organization_id
+        )
+        await _redact_browser_session_addresses(responses, current_org.organization_id)
+        return responses
 
 
 @base_router.get(
@@ -1013,25 +1011,23 @@ async def get_browser_sessions(
 ) -> list[BrowserSessionResponse]:
     """Get all active browser sessions for the organization"""
     analytics.capture("skyvern-oss-agent-browser-sessions-get")
-    browser_sessions = await app.PERSISTENT_SESSIONS_MANAGER.get_active_sessions(current_org.organization_id)
-    visible_ids = await app.DATABASE.browser_sessions.get_folder_visible_browser_session_ids(
-        current_org.organization_id,
-        [browser_session.persistent_browser_session_id for browser_session in browser_sessions],
-    )
-    visible_sessions = [
-        browser_session
-        for browser_session in browser_sessions
-        if browser_session.persistent_browser_session_id in visible_ids
-    ]
-    visible_sessions = await _filter_credential_inaccessible_sessions(visible_sessions, current_org.organization_id)
-    responses = await asyncio.gather(
-        *[
-            BrowserSessionResponse.from_browser_session(browser_session, app.STORAGE)
-            for browser_session in visible_sessions
+    async with app.DATABASE.Session.reading():
+        browser_sessions = await app.PERSISTENT_SESSIONS_MANAGER.get_active_sessions(current_org.organization_id)
+        visible_ids = await app.DATABASE.browser_sessions.get_folder_visible_browser_session_ids(
+            current_org.organization_id,
+            [browser_session.persistent_browser_session_id for browser_session in browser_sessions],
+        )
+        visible_sessions = [
+            browser_session
+            for browser_session in browser_sessions
+            if browser_session.persistent_browser_session_id in visible_ids
         ]
-    )
-    await _redact_browser_session_addresses(responses, current_org.organization_id)
-    return responses
+        visible_sessions = await _filter_credential_inaccessible_sessions(visible_sessions, current_org.organization_id)
+        responses = await BrowserSessionResponse.from_browser_sessions(
+            visible_sessions, app.STORAGE, organization_id=current_org.organization_id
+        )
+        await _redact_browser_session_addresses(responses, current_org.organization_id)
+        return responses
 
 
 @base_router.post(

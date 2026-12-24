@@ -2067,6 +2067,18 @@ class AgentFunction:
         """
         return True
 
+    async def browser_session_ids_with_live_view(
+        self, browser_sessions: Sequence[PersistentBrowserSession]
+    ) -> set[str]:
+        """``supports_live_view`` for a list of sessions, so that an override can answer it with one read."""
+        return {
+            browser_session.persistent_browser_session_id
+            for browser_session in browser_sessions
+            if await self.supports_live_view(
+                browser_session.persistent_browser_session_id, ip_address=browser_session.ip_address
+            )
+        }
+
     async def select_browser_session_recordings(
         self,
         *,
