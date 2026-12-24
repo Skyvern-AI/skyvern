@@ -2528,14 +2528,6 @@ class AgentFunction:
         """Return whether this workflow run was created for scoped block execution."""
         return workflow_run.debug_session_id is not None
 
-    async def has_sufficient_credit_for_otp_parse(self, organization_id: str) -> bool:
-        """Gate the paid OTP extraction before the LLM call. OSS has no billing."""
-        return True
-
-    async def charge_for_otp_parse(self, organization_id: str) -> None:
-        """Bill one OTP-code extraction. OSS builds have no billing and no-op."""
-        return None
-
     async def bank_credential_profile_after_login(
         self,
         workflow_run: WorkflowRun,
@@ -3814,7 +3806,6 @@ class AgentFunction:
 
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.services.otp_service import (
-            InsufficientCreditsForOTPParse,
             looks_like_magic_link,
             parse_otp_login,
         )
@@ -3908,10 +3899,6 @@ class AgentFunction:
                                 organization_id,
                                 enforced_otp_type=expected_otp_type,
                             )
-                        except InsufficientCreditsForOTPParse:
-                            source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
-                            source_context.remember_message(credential_id, candidate.message_id)
-                            return None
                         except Exception as exc:
                             LOG.warning(
                                 "Failed to parse email OTP candidate",

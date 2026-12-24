@@ -195,7 +195,7 @@ def otp_sources_checked(
                 connected = set(source.credential_ids)
                 inboxes = len(connected)
                 # Counted here rather than pruned on refresh: the message sets also drive dedupe,
-                # and forgetting a key would re-parse a message the caller already paid for.
+                # and forgetting a key would parse the same message again.
                 messages = sum(1 for credential_id, _ in source.seen_message_keys if credential_id in connected)
                 unreadable = sum(1 for credential_id, _ in source.unreadable_message_keys if credential_id in connected)
                 capped = source.messages_evicted
@@ -411,10 +411,6 @@ class TOTPWebhookRedirectRefused(Exception):
     """Carries a fixed, URL-free message, so it is safe to surface in a failure reason."""
 
 
-class InsufficientCreditsForOTPParse(Exception):
-    """Control-flow signal indicating that paid OTP extraction was not attempted."""
-
-
 class OTPValue(BaseModel):
     value: str = Field(..., description="The value of the OTP code.")
     type: OTPType | None = Field(None, description="The type of the OTP code.")
@@ -623,17 +619,10 @@ async def parse_otp_login(
     enforced_otp_type: OTPType | None = None,
     reading: int = 1,
 ) -> OTPValue | None:
-    # Gate the paid extraction before spending on the LLM: an org that is out of
-    # credits should not incur the secondary-LLM cost only to be charged for it.
-    if reading == 1 and not await app.AGENT_FUNCTION.has_sufficient_credit_for_otp_parse(organization_id):
-        LOG.info("Skipping OTP parse; organization has insufficient credits", organization_id=organization_id)
-        raise InsufficientCreditsForOTPParse
     # A bare magic-link URL is the entire message: store it verbatim and skip the LLM entirely, so a
-    # high-entropy token is never re-transcribed (the rn->m corruption that breaks its signature). Still
-    # a billable parse — charge as usual so the customer's per-parse bill is unchanged by the fast path.
+    # high-entropy token is never re-transcribed (the rn->m corruption that breaks its signature).
     stripped_content = content.strip()
     if enforced_otp_type in (None, OTPType.MAGIC_LINK) and _BARE_URL_PATTERN.match(stripped_content):
-        await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
         return OTPValue(value=_clean_url(stripped_content), type=OTPType.MAGIC_LINK)
     prompt_content, candidates = _number_otp_candidates(content) if enforced_otp_type else (content, {})
     prompt = prompt_engine.load_prompt(
@@ -644,10 +633,6 @@ async def parse_otp_login(
     resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
         prompt=prompt, prompt_name="parse-otp-login", organization_id=organization_id
     )
-    # The LLM call succeeded, so the extraction work is billable once, regardless of
-    # whether a code is ultimately found. Charging is best-effort and never raises.
-    if reading == 1:
-        await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
     try:
         otp_result = OTPResultParsedByLLM.model_validate(resp)
     except ValidationError as e:
@@ -1835,8 +1820,6 @@ async def _get_otp_value_from_url(
     if isinstance(content, str) and len(content) > 10:
         try:
             otp_value = await parse_otp_login(content, organization_id, enforced_otp_type=expected_otp_type)
-        except InsufficientCreditsForOTPParse:
-            return None
         except Exception as e:
             otp_value = None
             LOG.warning(
@@ -2098,9 +2081,6 @@ async def _get_otp_value_from_db(
                 enforced_otp_type=expected_otp_type,
                 reading=context.readings[cache_key] + 1,
             )
-        except InsufficientCreditsForOTPParse:
-            # Unlike a transient failure, a later tick cannot parse this row either, so its link is the best answer.
-            return link_to_surface
         except Exception as e:
             LOG.warning(
                 "Raw OTP reparse failed" if is_raw else "Parsed OTP content reparse failed",
