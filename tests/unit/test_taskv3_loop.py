@@ -9293,7 +9293,7 @@ async def test_deferral_cycle_with_wait_fits_the_reserved_budget() -> None:
 
 
 _PENDING = "the submit control still reads 'Submitting…'"
-_HELD = "still shows a submission in flight"
+_HELD = "the control you last pressed shows now"
 
 
 def _pending_probe(results: str | None | list[str | None]):
