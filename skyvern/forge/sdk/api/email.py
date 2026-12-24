@@ -2,7 +2,11 @@ import asyncio
 import re
 import smtplib
 import unicodedata
+from collections import Counter
 from email.message import EmailMessage
+from html.entities import html5
+from html.parser import HTMLParser
+from io import SEEK_END, StringIO
 from typing import NamedTuple
 
 import structlog
@@ -13,9 +17,8 @@ from skyvern.schemas.emails import EmailBodyFormat
 
 try:
     from bs4 import BeautifulSoup
-    from bs4.element import NavigableString, PreformattedString, Tag
 except ImportError:  # pragma: no cover - beautifulsoup4 ships with the server extra only
-    BeautifulSoup = NavigableString = PreformattedString = Tag = None  # type: ignore[assignment, misc]
+    BeautifulSoup = None  # type: ignore[assignment, misc]
 
 LOG = structlog.get_logger()
 
@@ -31,6 +34,11 @@ _RECIPIENT_SEPARATORS = re.compile(r"[,;]")
 _UNSAFE_HTML_TAGS = ("script", "iframe", "object", "embed", "svg", "math")
 _URL_ATTRIBUTES = frozenset({"href", "src", "action", "formaction", "xlink:href"})
 _NON_TEXT_HTML_TAGS = ("head", "title", "style", "script")
+_VOID_HTML_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+# "&region=" in a web address is no "®ion=", and a number with too many digits is no character.
+_AMPERSAND = re.compile(r"&(?=([a-zA-Z0-9]+[;=]?)|#[0-9]{100})")
 # Parsers ignore control, format and whitespace characters inside a URL scheme, so drop them before matching.
 _IGNORED_URL_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Zs", "Zl", "Zp"})
 _URL_SCHEME = re.compile(r"^([a-z][a-z0-9+.\-]*):", re.IGNORECASE)
@@ -86,39 +94,73 @@ def _remove_active_content(soup: BeautifulSoup) -> None:
                 del element.attrs[attribute]
 
 
-def _plain_text(soup: BeautifulSoup) -> str:
-    chunks: list[str] = []
+class _TextReader(HTMLParser):
+    """Reads the text of an HTML email in one pass.
 
-    def walk(node: Tag) -> None:
-        for child in node.children:
-            if isinstance(child, PreformattedString):
-                continue
-            if isinstance(child, NavigableString):
-                chunks.append(str(child))
-                continue
-            if not isinstance(child, Tag) or child.name in _NON_TEXT_HTML_TAGS:
-                continue
-            if child.name == "br":
-                chunks.append("\n")
-                continue
-            is_block = child.name in _LINE_BREAK_HTML_TAGS
-            if is_block:
-                chunks.append("\n")
-            walk(child)
-            href = child.get("href") if child.name == "a" else None
-            if (
-                isinstance(href, str)
-                and href.startswith(("http://", "https://"))
-                and child.get_text(strip=True) != href
-            ):
-                chunks.append(f" ({href})")
-            if child.name in ("td", "th"):
-                chunks.append(" ")
-            if is_block:
-                chunks.append("\n")
+    BeautifulSoup nests what follows a `<br/>` inside that tag if the email also has a `<br>`.
+    """
 
-    walk(soup)
-    lines = [_INLINE_WHITESPACE.sub(" ", line).strip() for line in "".join(chunks).splitlines()]
+    def __init__(self) -> None:
+        super().__init__()
+        self.chunks: list[str] = []
+        self._open: list[tuple[str, str, int]] = []
+        self._open_tags: Counter[str] = Counter()
+        self._hidden = 0
+        # The text without the whitespace around its pieces: a link is compared with its address in it.
+        self._bare_text = StringIO()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "body":
+            # HTML may leave out the end of the head.
+            self.handle_endtag("head")
+        if not self._hidden and (tag == "br" or tag in _LINE_BREAK_HTML_TAGS):
+            self.chunks.append("\n")
+        if tag not in _VOID_HTML_TAGS:
+            self._open.append((tag, dict(attrs).get("href") or "", self._bare_text.tell()))
+            self._open_tags[tag] += 1
+            self._hidden += tag in _NON_TEXT_HTML_TAGS
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._open_tags[tag]:
+            while self._close_last() != tag:
+                pass
+
+    def handle_data(self, data: str) -> None:
+        if self._hidden:
+            return
+        self._bare_text.write(data.strip())
+        # Whitespace between two tags only separates, unless it is preformatted.
+        if not data.strip(" \n\t\f\r") and not self._open_tags["pre"]:
+            data = "\n" if "\n" in data else " "
+        self.chunks.append(data)
+
+    def close(self) -> None:
+        super().close()
+        while self._open:
+            self._close_last()
+
+    def _close_last(self) -> str:
+        tag, href, text_start = self._open.pop()
+        if not self._hidden:
+            if tag == "a" and href.startswith(("http://", "https://")):
+                self._bare_text.seek(text_start)
+                if self._bare_text.read(len(href) + 1) != href:
+                    self.chunks.append(f" ({href})")
+                self._bare_text.seek(0, SEEK_END)
+            elif tag in ("td", "th"):
+                self.chunks.append(" ")
+            elif tag in _LINE_BREAK_HTML_TAGS:
+                self.chunks.append("\n")
+        self._open_tags[tag] -= 1
+        self._hidden -= tag in _NON_TEXT_HTML_TAGS
+        return tag
+
+
+def _plain_text(html: str) -> str:
+    reader = _TextReader()
+    reader.feed(_AMPERSAND.sub(lambda found: "&" if found[1] in html5 else "&amp;", html))
+    reader.close()
+    lines = [_INLINE_WHITESPACE.sub(" ", line).strip() for line in "".join(reader.chunks).splitlines()]
     return _EXCESS_BLANK_LINES.sub("\n\n", "\n".join(lines)).strip() + "\n"
 
 
@@ -139,8 +181,9 @@ def set_body(
         container = soup.body or soup.html or soup
         for element in list(BeautifulSoup(html_footer, "html.parser").contents):
             container.append(element)
-    message.set_content(_plain_text(soup))
-    message.add_alternative(str(soup), subtype="html")
+    html = str(soup)
+    message.set_content(_plain_text(html))
+    message.add_alternative(html, subtype="html")
 
 
 class InvalidEmailRecipient(ValueError):
