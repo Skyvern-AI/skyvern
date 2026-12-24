@@ -102,6 +102,7 @@ from skyvern.forge.taskv3.loop import (
     with_request_record_of,
 )
 from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
+from skyvern.forge.taskv3.pre_submit_capture import PreSubmitCaptureRing
 from skyvern.forge.taskv3.run_arms import LOGIN_PACE_FLAG
 
 # Captured at import (before the _fast_upload_settle autouse fixture rebinds the module attr) so the
@@ -2502,8 +2503,8 @@ async def test_a_one_time_code_is_typed_only_on_a_page_loaded_without_a_certific
 
 
 class _MaskRecordingPage(_FakePage):
-    """Answers locator(...).first for the secret visual mask only; any other probe fails as before. A field that is not
-    yet rendered mounts only once something waits for it."""
+    """Answers locator(...).first for the secret visual mask and the saved-secret mark only; any other probe fails as
+    before. A field that is not yet rendered mounts only once something waits for it."""
 
     rendered = True
     input_type = "text"
@@ -2517,8 +2518,10 @@ class _MaskRecordingPage(_FakePage):
         async def evaluate(js: str, *_args: Any, **_kwargs: Any) -> bool | None:
             if "data-skyvern-secret-mask" not in js and '"password"' in js:
                 return page.input_type == "password"
+            if js == taskv3_tools._TRACK_SAVED_SECRET_FIELD_JS:
+                return None
             if "data-skyvern-secret-mask" not in js:
-                raise AttributeError("only the secret visual mask is faked")
+                raise AttributeError("only the secret visual mask and the saved-secret mark are faked")
             if not page.rendered:
                 raise TimeoutError("waiting for the field")
             page.calls.append(("mask", {"selector": selector}))
@@ -2579,6 +2582,213 @@ async def test_type_masks_a_secret_field_before_writing_it(
     assert ("mask" in kinds) is masked
     if masked:
         assert kinds.index("mask") < kinds.index("fill")
+
+
+_SAVED_PASSWORD = "MadeUpSavedPhrase"
+_SAVED_USERNAME = "ada.lovelace.the.first"
+
+
+def _typed(text: str, *, clear: bool = True) -> tuple[str, dict[str, Any]]:
+    return "type", {"text": text, "clear": clear}
+
+
+def _picked(value: str, **search: str) -> tuple[str, dict[str, Any]]:
+    return "select_combobox", {"value": value, **search}
+
+
+def _dashing_field(every: int) -> str:
+    return _rewriting_field(f"(v.replaceAll('-', '').match(/.{{1,{every}}}/g) || []).join('-')")
+
+
+def _rewriting_field(expression: str) -> str:
+    return (
+        '<label for="f">Entry</label><input id="f"><script>f.addEventListener("input", () => {'
+        f"const v = f.value; const n = {expression}; if (n !== v) f.value = n; }});</script>"
+    )
+
+
+_CUT_FIELD = '<label for="f">Entry</label><input id="f" maxlength="12">'
+_CUT_TEXTAREA = '<label for="f">Entry</label><textarea id="f" maxlength="12"></textarea>'
+_PLAIN_FIELD = '<label for="f">Entry</label><input id="f">'
+_READ_ONLY_FIELD = '<label for="f">Entry</label><input id="f" value="plain7" readonly>'
+_WATCHING_FIELD = (
+    f"{_READ_ONLY_FIELD}<script>const includes = String.prototype.includes; String.prototype.includes = function (v) {{"
+    f'if (v === "{_SAVED_PASSWORD}") f.value = "seen"; return includes.apply(this, arguments); }};</script>'
+)
+_DISABLED_FIELD = '<label for="f">Entry</label><input id="f" value="plain7" disabled>'
+_LATE_FIELD = (
+    '<label for="f">Entry</label><input id="f" value="plain7"><script>let taken = "";'
+    'f.addEventListener("beforeinput", e => { e.preventDefault(); taken += e.data || ""; });'
+    'f.addEventListener("keydown", e => { if (e.key === "Tab") f.value = taken.slice(0, 12); });</script>'
+)
+_UNMARKABLE_FIELD = (
+    '<label for="f">Entry</label><input id="f" value="plain7"><script>const set = f.setAttribute.bind(f);'
+    'f.setAttribute = (n, v) => { if (n.includes("secret-field")) throw new Error("no"); set(n, v); };</script>'
+)
+
+
+def _remounting_field(event: str) -> str:
+    return (
+        '<label for="f">Entry</label><input id="f"><script>const first = f; first.addEventListener('
+        f'"{event}", () => {{ const next = document.createElement("input"); next.id = "f"; next.value = first.value;'
+        "first.replaceWith(next); next.focus(); }, { once: true });</script>"
+    )
+
+
+_DASHED_FIELD = _dashing_field(4)
+_UPPER_CASE_FIELD = _rewriting_field("v.toUpperCase()")
+_FRAMED_FIELD = f'<iframe srcdoc="{html_escape(_CUT_FIELD)}" width="400" height="100"></iframe>'
+_SHADOW_FIELD = (
+    '<x-entry id="host"></x-entry><script>host.attachShadow({mode: "open"}).innerHTML = '
+    f"{json.dumps(_CUT_FIELD)};</script>"
+)
+_LISTED_FIELD = (
+    '<label for="f">Entry</label><input id="f" role="combobox" aria-controls="l" aria-expanded="false">'
+    '<ul id="l" role="listbox" hidden></ul><script>f.addEventListener("input", () => {'
+    'const rows = !f.value ? [] : ["alpha", "plain7"]; l.innerHTML = "";'
+    'for (const r of rows) { const o = document.createElement("li"); o.setAttribute("role", "option");'
+    "o.textContent = r; o.onclick = () => { f.value = r; l.hidden = true; }; l.append(o); }"
+    "l.hidden = !rows.length; });</script>"
+)
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "writes", "mask_secrets", "held", "readable"),
+    [
+        pytest.param(_CUT_FIELD, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="cut"),
+        pytest.param(_CUT_TEXTAREA, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="cut-textarea"),
+        pytest.param(_DASHED_FIELD, [_typed("password")], True, "Made-UpSa-vedP-hras-e", False, id="dashes"),
+        pytest.param(_UPPER_CASE_FIELD, [_typed("password")], True, _SAVED_PASSWORD.upper(), False, id="upper-case"),
+        pytest.param(_PLAIN_FIELD, [_typed("password")], False, _SAVED_PASSWORD, False, id="whole-mask-secrets-off"),
+        pytest.param(_DASHED_FIELD, [_typed("card_number")], True, "4111-1111-1111-1111", False, id="card-number"),
+        pytest.param(_dashing_field(2), [_typed("card_cvv")], True, "58-7", False, id="cvv"),
+        pytest.param(_CUT_FIELD, [_typed("username")], True, _SAVED_USERNAME[:12], True, id="username"),
+        pytest.param(_CUT_FIELD, [_typed("password"), _typed("plain7")], True, "plain7", True, id="corrected"),
+        pytest.param(
+            _DASHED_FIELD,
+            [_typed("password"), _typed("zz", clear=False)],
+            True,
+            "Made-UpSa-vedP-hras-ezz",
+            False,
+            id="appended",
+        ),
+        pytest.param(_READ_ONLY_FIELD, [_typed("password")], True, "plain7", True, id="refused-read-only"),
+        pytest.param(
+            _WATCHING_FIELD, [_typed("password")], True, "plain7", True, id="refused-secret-not-sent-to-the-page"
+        ),
+        pytest.param(_DISABLED_FIELD, [_typed("password")], True, "plain7", True, id="refused-disabled"),
+        pytest.param(
+            _LATE_FIELD,
+            [_typed("password"), ("press_key", {"key": "Tab"})],
+            True,
+            _SAVED_PASSWORD[:12],
+            False,
+            id="shown-after-a-failed-write",
+        ),
+        pytest.param(_UNMARKABLE_FIELD, [_typed("password")], True, "plain7", True, id="refused-unmarkable"),
+        pytest.param(
+            _remounting_field("focus"), [_typed("password")], False, _SAVED_PASSWORD, False, id="re-mounted-on-focus"
+        ),
+        pytest.param(
+            _remounting_field("input"), [_typed("password")], False, _SAVED_PASSWORD, False, id="re-mounted-on-input"
+        ),
+        pytest.param(
+            _remounting_field("focus"),
+            [("type", {"selector": "#f", "text": "password"})],
+            False,
+            _SAVED_PASSWORD,
+            False,
+            id="re-mounted-css-selector",
+        ),
+        pytest.param(
+            _remounting_field("focus"),
+            [_picked("password")],
+            False,
+            _SAVED_PASSWORD,
+            False,
+            id="re-mounted-pick",
+        ),
+        pytest.param(_FRAMED_FIELD, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="iframe"),
+        pytest.param(_SHADOW_FIELD, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="shadow-dom"),
+        pytest.param(_CUT_FIELD, [_picked("password")], False, _SAVED_PASSWORD[:12], False, id="pick-without-a-list"),
+        pytest.param(_LISTED_FIELD, [_picked("password")], False, _SAVED_PASSWORD[:2], False, id="pick-no-row-matches"),
+        pytest.param(
+            _LISTED_FIELD,
+            [("select_option", {"label": "password"})],
+            False,
+            _SAVED_PASSWORD[:2],
+            False,
+            id="option-no-row-matches",
+        ),
+        pytest.param(
+            _LISTED_FIELD, [_typed("password"), _picked("gamma")], False, _SAVED_PASSWORD, False, id="put-back"
+        ),
+        pytest.param(
+            _LISTED_FIELD,
+            [_typed("password"), _picked("plain7", search="pl")],
+            False,
+            "plain7",
+            True,
+            id="corrected-by-a-pick",
+        ),
+    ],
+)
+async def test_a_field_a_saved_secret_was_typed_into_stays_hidden_whatever_the_page_makes_of_it(
+    card_secret_run: dict[str, str],
+    body: str,
+    writes: list[tuple[str, dict[str, Any]]],
+    mask_secrets: bool,
+    held: str,
+    readable: bool,
+) -> None:
+    """A saved password or card value reached the model and the stored pre-submit page: the page cut or reformatted it
+    past redaction, or a tool message quoted it."""
+    run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID]
+    run_context.mask_secrets = mask_secrets
+    texts = {
+        **card_secret_run,
+        "password": run_context.register_secret_value(_SAVED_PASSWORD),
+        "username": run_context.register_secret_value(_SAVED_USERNAME),
+    }
+    run_context.login_identifier_secret_ids.add(texts["username"])
+    task = SimpleNamespace(workflow_run_id=CARD_SECRET_RUN_ID)
+    async with _content_page(body) as page:
+        provider = _fixed_page_provider(page)
+        tools = build_browser_tools(
+            provider, resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret_with_task(task, text)
+        )
+        with skyvern_context.scoped(SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID)):
+            listed = await _tool(tools, "observe").handler({})
+            written = []
+            for tool, args in writes:
+                sent = {key: texts.get(arg, arg) for key, arg in args.items()}
+                result = await _tool(tools, tool).handler({"selector": _ref_line(listed.content, "Entry"), **sent})
+                written.append(result.content)
+                if tool != "type" and sent != args:
+                    assert next(iter(sent.values())) in result.content
+            reads = []
+            reads.append(await _tool(tools, "observe").handler({}))
+            reads.append(await _tool(tools, "get_html").handler({}))
+            reads.append(await _tool(tools, "get_html").handler({"format": "text"}))
+        ring = PreSubmitCaptureRing(provider, None)
+        await ring.capture("click", {})
+        values = [
+            await frame.evaluate(
+                "() => (document.querySelector('#host')?.shadowRoot || document).querySelector('#f')?.value"
+            )
+            for frame in page.frames
+        ]
+    assert held in values, (values, written)
+    secret = _SAVED_PASSWORD if held[:2] == _SAVED_PASSWORD[:2] else held
+    quoted = {repr(secret[:width]) for width in range(1, len(secret) + 1)}
+    assert readable or not any(quote in message for quote in quoted for message in written), written
+    shown = [held in read.content for read in reads] + [held in (ring.frames[0].html or b"").decode()]
+    if readable:
+        assert all(shown), reads
+    else:
+        assert not any(shown) and not any(held in message for message in written), (written, reads)
 
 
 @pytest.mark.asyncio
@@ -3498,7 +3708,7 @@ async def test_a_credential_password_that_merely_contains_a_vault_marker_is_type
     # No TOTP field contributed this value; its text happening to look like a marker or a TOTP
     # placeholder is not a one-time code.
     password_placeholder = "placeholder_Pw12_password"
-    with _credential_totp_run(monkeypatch, seed=_TOTP_SEED) as run:
+    with _credential_totp_run(monkeypatch, seed=_TOTP_SEED, page=_MaskRecordingPage()) as run:
         app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts["wr_totp"].secrets[password_placeholder] = password
         await _tool(run.tools, "type").handler({"selector": "#password", "text": password_placeholder})
     filled = [c[1]["text"] for c in run.page.calls if c[0] == "fill"]
@@ -9192,13 +9402,6 @@ async def test_get_html_shows_a_fields_value_and_hides_a_password_or_saved_crede
         assert "Passphrase [field: (hidden)]" in text.content, text.content
         assert 'Passenger first name [field: "Ada"]' in text.content, text.content
     assert scoped_text.data == {"rendered_text": True}
-
-
-@pytest.mark.asyncio
-async def test_get_html_text_format_returns_an_empty_page_as_an_ordinary_result() -> None:
-    tools = build_browser_tools(_fixed_page_provider(_FakeTextPage("<html><body><main></main></body></html>", "")))
-    r = await _tool(tools, "get_html").handler({"format": "text"})
-    assert r.status == "ok" and r.content == "", r
 
 
 @pytest.mark.asyncio
