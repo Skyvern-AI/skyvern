@@ -202,7 +202,7 @@ class BrowserComputerSurface:
         await handler_utils.keypress(self.page, keys, hold=hold, duration=duration, repeat=repeat)
 
     async def scroll(self, x: int | None, y: int | None, scroll_x: int, scroll_y: int) -> None:
-        if x and y:
+        if x is not None and y is not None:
             await EventStrategyFactory.move_cursor(self.page, x, y)
         await EventStrategyFactory.scroll_by(self.page, scroll_x, scroll_y)
 
