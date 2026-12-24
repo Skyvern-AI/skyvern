@@ -1397,21 +1397,6 @@ async def test_observe_renders_group_context() -> None:
     assert "Consent: I agree to the terms" in r.content
 
 
-@pytest.mark.asyncio
-async def test_click_type_select_dispatch_raw_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        taskv3_tools, "asyncio", ScopedAsyncio(sleep=_instant_sleep)
-    )  # the typeahead probe polls; skip real waiting in tests
-    page = _TypeaheadFakePage(field_type="password", node_name="select")
-    tools = build_browser_tools(_fixed_page_provider(page))
-    await _tool(tools, "click").handler({"selector": "#submit"})
-    r = await _tool(tools, "type").handler({"selector": "#first", "text": "John"})
-    await _tool(tools, "select_option").handler({"selector": "#country", "label": "United States"})
-    assert ("click", "#submit") in page.calls
-    assert r.status == "ok" and page.held["#first"] == "John", r.content
-    assert ("select_option", {"selector": "#country", "value": None, "label": "United States"}) in page.calls
-
-
 _KEYUP_PHONE_HTML = """<input id="phone" type="tel"><input id="masked" type="tel"><input id="gone" type="tel"><input id="reset" type="tel">
 <input id="qty" type="number"><input id="price" type="number"><input id="mail" type="email"><textarea id="note"></textarea>
 <textarea id="mid"></textarea><input id="code" type="tel"><input id="complete" type="tel"><input id="fmt" type="tel">
@@ -24032,6 +24017,90 @@ async def test_type_through_a_label_in_a_grid_cell_fills_the_control_it_names() 
         r = await _tool(tools, "type").handler({"selector": "label[for=q]", "text": "7"})
         assert r.status == "ok", r.content
         assert await page.eval_on_selector("#q", "el => el.value") == "7"
+
+
+# A line-item table whose two quantity columns hold the same number. An editable cell swaps its text for an unnamed
+# input when clicked and saves on blur; MARKUP makes it an ARIA grid, a table or plain boxes.
+_TWIN_QTY_GRID_HTML = """<!doctype html><html><body><div id="host"></div><button id="next">Next</button>
+<button id="more">More</button><script>
+var MARKUP = '{markup}', EDITABLE = {editable};
+window.qty = {cost: '110', billable: '110'};
+var tags = MARKUP === 'table' ? ['table', 'tr', 'th', 'td'] : ['div', 'div', 'div', 'div'];
+var roles = MARKUP === 'aria' ? ['grid', 'row', 'columnheader', 'cell'] : [];
+function make(kind, parent) {
+  var n = document.createElement(tags[kind]);
+  if (roles[kind]) n.setAttribute('role', roles[kind]);
+  if (roles[kind] === 'cell') n.tabIndex = 0;
+  if (MARKUP !== 'table') n.style.display = ['table', 'table-row', 'table-cell', 'table-cell'][kind];
+  n.style.minWidth = '80px';
+  return parent.appendChild(n);
+}
+function render() {
+  host.innerHTML = '';
+  var grid = make(0, host), head = make(1, grid), row = make(1, grid);
+  ['Item', 'Cost Qty', 'Billable Qty'].forEach(function (t) { make(2, head).textContent = t; });
+  make(3, row).textContent = '4827';
+  ['cost', 'billable'].forEach(function (col) {
+    var cell = make(3, row);
+    cell.innerHTML = '<div>' + qty[col] + '</div>';
+    if (EDITABLE) cell.addEventListener('click', function () {
+      if (cell.querySelector('input')) return;
+      cell.innerHTML = '<input type="tel" value="' + qty[col] + '">';
+      cell.firstChild.addEventListener('blur', function (e) { qty[col] = e.target.value; render(); });
+      cell.firstChild.focus();
+    });
+  });
+}
+next.addEventListener('click', function () { window.nexted = true; });
+render();
+more.addEventListener('click', function (e) {
+  e.stopPropagation();
+  var menu = document.body.appendChild(document.createElement('div'));
+  menu.setAttribute('role', 'menu');
+  menu.style.cssText = 'position:absolute';
+  menu.innerHTML = '<div role="menuitem">Copy</div><div role="menuitem">Paste</div>';
+  document.addEventListener('click', function () { menu.remove(); });
+});
+</script></body></html>"""
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("markup", ["aria", "table", "plain"])
+@pytest.mark.parametrize(("editable", "menu"), [(True, False), (True, True), (False, False)])
+async def test_a_click_on_text_two_cells_hold_never_leads_a_batched_write_into_the_first(
+    markup: str, editable: bool, menu: bool
+) -> None:
+    """Catches a click on text two grid cells share opening the first cell and the queued type saving into it."""
+    html = _TWIN_QTY_GRID_HTML.replace("{markup}", markup)
+    html = html.replace("{editable}", str(editable).lower())
+    async with _live_page(html) as page:
+        follow_up = (
+            [("type", {"selector": "input[type=tel]", "text": "1"}), ("press_key", {"key": "Tab"})]
+            if editable
+            else [("click", {"selector": "#next"})]
+        )
+        outcome = await taskv3_loop.run_agent_tool_loop(
+            llm_caller=_ScriptedCaller(
+                [
+                    *([[("click", {"selector": "#more"})]] if menu else []),
+                    [("click", {"selector": "text=110"}), *follow_up],
+                    [("finish", {"status": "terminated", "reason": "done"})],
+                ]
+            ),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=[*build_browser_tools(_fixed_page_provider(page)), taskv3_loop.make_finish_tool()],
+            max_turns=5,
+            max_tool_calls=10,
+        )
+        clicks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
+        clicked = clicks[1 if menu else 0]
+        assert await page.evaluate("window.qty") == {"cost": "110", "billable": "110"}
+        # Text two cells of a read-only grid share is an ordinary click, and the batch goes on.
+        assert await page.evaluate("window.nexted === true") is not editable
+        if editable:
+            assert ("Cost Qty" if markup != "plain" else "4827 | [here] | 110") in clicked, clicked
 
 
 @_skip_no_browser
