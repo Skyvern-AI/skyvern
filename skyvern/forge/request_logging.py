@@ -33,7 +33,7 @@ from skyvern.forge.log_redaction import (
 )
 from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
 from skyvern.forge.request_privacy import private_logging_scope, private_request_audit, private_request_path
-from skyvern.forge.sdk.core.security import ApiKeyGeneration
+from skyvern.forge.sdk.core.security import ApiKeyGeneration, ApiKeyHint
 from skyvern.forge.sdk.forge_log import exception_log_fields
 
 if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
@@ -274,6 +274,9 @@ class _RequestIdentity:
     bearer_identity_status: str | None = None
     api_key_generation: ApiKeyGeneration | None = None
     auth_failure_reason: AuthFailureReason | None = None
+    # Called only for a refused key, so successful requests never parse it.
+    api_key_hint: typing.Callable[[], ApiKeyHint | None] | None = None
+    api_key_token_id: str | None = None
     principal_resolution_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     load_shed: bool = False
 
@@ -316,10 +319,17 @@ def set_request_api_key_generation(generation: ApiKeyGeneration) -> None:
         identity.api_key_generation = generation
 
 
-def set_request_auth_failure_reason(reason: AuthFailureReason) -> None:
+def set_request_api_key_hint(hint: typing.Callable[[], ApiKeyHint | None]) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_hint = hint
+
+
+def set_request_auth_failure_reason(reason: AuthFailureReason, *, api_key_token_id: str | None = None) -> None:
     identity = _request_identity.get()
     if identity is not None:
         identity.auth_failure_reason = reason
+        identity.api_key_token_id = api_key_token_id
 
 
 def clear_request_api_key_telemetry() -> None:
@@ -327,6 +337,8 @@ def clear_request_api_key_telemetry() -> None:
     if identity is not None:
         identity.api_key_generation = None
         identity.auth_failure_reason = None
+        identity.api_key_hint = None
+        identity.api_key_token_id = None
 
 
 def mark_request_load_shed() -> None:
@@ -374,6 +386,12 @@ def _identity_log_fields() -> dict[str, str | int | bool | None]:
         fields["api_key_generation"] = identity.api_key_generation.value
     if identity.auth_failure_reason is not None:
         fields["auth_failure_reason"] = identity.auth_failure_reason.value
+        hint = identity.api_key_hint() if identity.api_key_hint is not None else None
+        if hint is not None:
+            fields["api_key_suffix"] = hint.suffix
+            fields["api_key_claimed_organization_id"] = hint.claimed_organization_id
+        if identity.api_key_token_id is not None:
+            fields["api_key_token_id"] = identity.api_key_token_id
     if identity.principal is not None:
         # Explicit nulls: "resolved, no user" must stay distinguishable from an unauthenticated request.
         fields["auth_kind"] = identity.principal.auth_kind.value

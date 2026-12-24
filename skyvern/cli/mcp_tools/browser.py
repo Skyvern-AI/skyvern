@@ -3278,7 +3278,7 @@ async def skyvern_act(
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
                 error=make_error(
-                    ErrorCode.SDK_ERROR,
+                    ErrorCode.ACTION_FAILED,
                     exception_message(e),
                     "Simplify the prompt or break the task into steps",
                     details=_exception_details(e),
