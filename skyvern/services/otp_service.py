@@ -186,7 +186,7 @@ def otp_sources_checked(
                     inbox_facts.append(f"{label} inbox list not refreshed")
                     connected_everywhere_empty = False
                 elif not source.needs_reconnect_count:
-                    absent_inbox_facts.append(f"no {label} inbox connected")
+                    absent_inbox_facts.append(f"no {label} inbox available to this run")
             else:
                 connected_everywhere_empty = False
                 connected = set(source.credential_ids)
@@ -239,7 +239,7 @@ def otp_sources_checked(
     if not lead_facts and connected_everywhere_empty and store_empty:
         labels = [label for label, _ in sources]
         named = f"{', '.join(labels[:-1])} or {labels[-1]}"
-        return f"No {named} inbox is connected and no {noun} has been stored."
+        return f"No {noun} has been stored and no {named} inbox is available to this run."
     if not lead_facts and not raw_context.store_queried and all(fact.endswith("not checked") for fact in inbox_facts):
         return "No delivery source was checked before the wait ended."
     if not raw_context.store_queried:

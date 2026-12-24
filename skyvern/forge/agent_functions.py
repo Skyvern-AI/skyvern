@@ -55,6 +55,7 @@ from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.db.repositories.google_oauth import GoogleCredentialAccess
+from skyvern.forge.sdk.db.repositories.microsoft_oauth import MicrosoftCredentialAccess
 from skyvern.forge.sdk.ember.browser_ablation import EmberBrowserCodeMode
 from skyvern.forge.sdk.ember.browser_code_contract import (
     BrowserCodeSession,
@@ -3627,8 +3628,36 @@ class AgentFunction:
             )
         return result.access_token
 
-    async def outlook_send_visible_owners(self, organization_id: str, user_id: str | None) -> dict[str, bool] | None:
+    async def microsoft_credential_access(
+        self,
+        organization_id: str,
+        action: Literal["list", "use", "manage"],
+        *,
+        credential_id: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+    ) -> MicrosoftCredentialAccess | None:
+        """None leaves access organization-wide here; a cloud override that returns None denies it."""
         return None
+
+    async def authorize_microsoft_credential(
+        self, organization_id: str, credential_id: str, context: GoogleCredentialAuthorizationContext | None = None
+    ) -> GoogleCredentialAuthorization:
+        """Whether the request or run may use this Microsoft account, for every account except Power BI."""
+        return GoogleCredentialAuthorization(GoogleCredentialAccessDecision.SHARED, credential_id)
+
+    async def can_share_microsoft_credentials(self, organization_id: str) -> bool:
+        return False
+
+    async def share_microsoft_credential(
+        self, organization_id: str, credential_id: str
+    ) -> Literal["shared", "already"] | None:
+        return None
+
+    async def make_microsoft_credential_personal(self, organization_id: str, credential_id: str) -> bool:
+        return False
+
+    async def revoke_departed_microsoft_credential(self, organization_id: str, credential_id: str) -> bool:
+        return False
 
     async def get_microsoft_credentials(
         self,
@@ -3643,8 +3672,10 @@ class AgentFunction:
         principal: RequestPrincipal | None = None,
         force_refresh: bool = False,
         workflow_run_id: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
     ) -> str | None:
-        del force_refresh, workflow_run_id  # The SDK has no token cache or run-owner lookup.
+        # The SDK has no token cache, run-owner lookup or account sharing.
+        del force_refresh, workflow_run_id, authorization_context
         powerbi_profile = microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
         if scope_profile not in (
             None,

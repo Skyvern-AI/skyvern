@@ -526,7 +526,7 @@ class EmailInboxBlock(Block):
             if not access_token:
                 return await self._failure(
                     failure_reason="Reconnect the Outlook account and allow Skyvern to organize email. On Integrations, "
-                    "choose Enable email organization on an account connected by the person this workflow runs for. "
+                    "choose Enable email organization on this account. "
                     "Nothing was changed.",
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
@@ -646,7 +646,9 @@ class EmailInboxBlock(Block):
                         failure_reason=(
                             await google_oauth_service.describe_credential_failure(effective_org_id, self.credential_id)
                             if self.email_client == "gmail"
-                            else "Reconnect the Outlook account: no valid access token"
+                            else await microsoft_oauth_service.describe_credential_failure(
+                                effective_org_id, self.credential_id
+                            )
                         ),
                         workflow_run_block_id=workflow_run_block_id,
                         organization_id=organization_id,

@@ -174,7 +174,7 @@ class OrgConnection:
     email_address: str | None
     state: str
     scopes_granted: tuple[str, ...]
-    # A Google sign-in account that belongs to one person and is not shared with the organization.
+    # A sign-in account that belongs to one person and is not shared with the organization.
     personal: bool = False
     # The person who connected the account; None when no one person did.
     owner_user_id: str | None = None
@@ -184,11 +184,8 @@ class OrgConnection:
         return self.state == STATE_ACTIVE
 
     def usable_by(self, user_id: str | None) -> bool:
-        """The organization shares this account, or it is `user_id`'s own. Only a Google row records sharing; any other
-        row with no recorded owner may still be one person's."""
-        if user_id is not None and self.owner_user_id == user_id:
-            return True
-        return self.provider == "google" and not self.personal
+        """The organization shares this account, or it is `user_id`'s own."""
+        return not self.personal or (user_id is not None and self.owner_user_id == user_id)
 
     def choice(self) -> ConnectedAccountChoice:
         return ConnectedAccountChoice(
@@ -216,9 +213,9 @@ def _connection(
         email_address=row.email_address,
         state=row.state,
         scopes_granted=tuple(row.scopes_granted),
-        personal=isinstance(row, GoogleOAuthCredentialBase)
-        and not row.is_shared
-        and row.initiating_user_id is not None,
+        # A Microsoft account nobody shared may still be one person's, even when no owner is recorded.
+        personal=not row.is_shared
+        and (isinstance(row, MicrosoftOAuthCredentialBase) or row.initiating_user_id is not None),
         owner_user_id=row.initiating_user_id or None,
     )
 

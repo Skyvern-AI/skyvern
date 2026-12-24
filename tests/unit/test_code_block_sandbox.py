@@ -2630,13 +2630,13 @@ class TestCodeBlockOtpBudget:
             (
                 "otp@example.com",
                 _no_inboxes,
-                ["No Gmail or Outlook inbox is connected", "no code has been stored"],
+                ["no Gmail or Outlook inbox is available", "No code has been stored"],
                 [],
             ),
             (
                 "otp@example.com",
                 _gmail_never_loaded,
-                ["Gmail inbox list never loaded", "no Outlook inbox connected"],
+                ["Gmail inbox list never loaded", "no Outlook inbox available"],
                 ["no Gmail inbox"],
             ),
             ("otp@example.com", _one_gmail_inbox_seven_messages, ["1 Gmail inbox connected, 7 messages checked"], []),
@@ -2691,8 +2691,8 @@ class TestCodeBlockOtpBudget:
             (
                 "otp@example.com",
                 _gmail_list_went_stale,
-                ["Gmail inbox list not refreshed", "no Outlook inbox connected"],
-                ["no Gmail inbox connected", "No Gmail or Outlook inbox is connected"],
+                ["Gmail inbox list not refreshed", "no Outlook inbox available"],
+                ["no Gmail inbox available", "no Gmail or Outlook inbox is available"],
             ),
             (
                 "otp@example.com",
@@ -2716,25 +2716,25 @@ class TestCodeBlockOtpBudget:
                 "otp@example.com",
                 _extra_source_is_the_only_inbox,
                 ["1 Extra inbox connected, 1 message checked"],
-                ["No Gmail or Outlook inbox is connected", "inbox list never loaded"],
+                ["no Gmail or Outlook inbox is available", "inbox list never loaded"],
             ),
             (
                 "otp@example.com",
                 _extra_source_has_no_inbox,
-                ["No Gmail, Outlook or Extra inbox is connected", "no code has been stored"],
-                ["No Gmail or Outlook inbox is connected"],
+                ["no Gmail, Outlook or Extra inbox is available", "No code has been stored"],
+                ["no Gmail or Outlook inbox is available"],
             ),
             (
                 "otp@example.com",
                 _extra_source_without_permission,
                 ["Extra not available to this Login step"],
-                ["No Gmail, Outlook or Extra inbox is connected", "no Extra inbox connected"],
+                ["no Gmail, Outlook or Extra inbox is available", "no Extra inbox available"],
             ),
             (
                 "otp@example.com",
                 _nothing_consulted,
                 ["No delivery source was checked before the wait ended."],
-                ["No Gmail or Outlook inbox is connected", "no code has been stored"],
+                ["no Gmail or Outlook inbox is available", "No code has been stored"],
             ),
             (
                 "+15555550147",

@@ -1496,12 +1496,17 @@ async def test_outlook_reconnect_same_account_promotes_existing_connection(
             return_value={
                 "refresh_token": "refresh-new",
                 "access_token": "access-new",
-                "scope": "Mail.Read User.Read offline_access",
+                "scope": "Mail.Read Mail.ReadWrite https://graph.microsoft.com/Mail.Send User.Read offline_access",
                 "id_token": _unsigned_id_token({"tid": "tenant-1", "oid": "object-1"}),
             }
         ),
     )
-    promote = AsyncMock(return_value=credential)
+    promoted: dict[str, object] = {}
+
+    async def promote(**kwargs: object) -> MicrosoftOAuthCredentialBase:
+        promoted.update(kwargs)
+        return credential
+
     monkeypatch.setattr(microsoft_oauth_routes.microsoft_oauth_service, "promote_pending_credential", promote)
     monkeypatch.setattr(microsoft_oauth_routes.outlook, "fetch_primary_account_email", AsyncMock(return_value=None))
     monkeypatch.setattr(microsoft_oauth_routes, "record_request_audit_event", AsyncMock())
@@ -1513,9 +1518,9 @@ async def test_outlook_reconnect_same_account_promotes_existing_connection(
     )
 
     assert response.credential.id == "msoac_existing"
-    promote.assert_awaited_once()
-    assert promote.await_args.kwargs["tenant_id"] == "tenant-1"
-    assert promote.await_args.kwargs["object_id"] == "object-1"
+    assert (promoted["tenant_id"], promoted["object_id"]) == ("tenant-1", "object-1")
+    # Permissions granted through another connection must not reach a shared read-only account by a plain reconnect.
+    assert promoted["scopes_granted"] == ["Mail.Read", "User.Read", "offline_access"]
 
 
 @pytest.mark.asyncio
@@ -1903,7 +1908,6 @@ async def test_fetch_primary_account_email_does_not_fall_back_to_upn(
 @pytest.mark.asyncio
 async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guard(
     monkeypatch: pytest.MonkeyPatch,
-    sqlite_engine_factory: SqliteEngineFactory,
 ) -> None:
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     credentials = [
@@ -1971,37 +1975,9 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
     api.dependency_overrides[microsoft_oauth_routes.org_auth_service.get_current_user_id_or_none] = lambda: "user_1"
     no_grant = credentials[0].model_copy(update={"id": "msoac_no", "scopes_granted": ["User.Read"]})
     unknown = credentials[0].model_copy(update={"id": "msoac_unknown", "scopes_granted": []})
-    engine = sqlite_engine_factory()
-    repo = MicrosoftOAuthRepository(BaseAlchemyDB(engine).Session, debug_enabled=False)
-    async with engine.begin() as connection:
-        await connection.execute(
-            MicrosoftOAuthCredentialModel.__table__.insert(),
-            [
-                {
-                    "id": credential_id,
-                    "organization_id": org_id,
-                    "credential_name": "Default",
-                    "state": "active",
-                    "initiating_user_id": owner,
-                    "created_at": now,
-                    "modified_at": now,
-                }
-                for credential_id, org_id, owner in (
-                    (credentials[0].id, "org_1", "user_1"),
-                    (no_grant.id, "org_1", "user_2"),
-                    (unknown.id, "org_1", None),
-                    ("different-org", "org_2", "user_1"),
-                )
-            ],
-        )
-    monkeypatch.setattr(microsoft_oauth_routes.app, "DATABASE", SimpleNamespace(microsoft_oauth=repo))
     from skyvern.forge.agent_functions import AgentFunction
 
     monkeypatch.setattr(microsoft_oauth_routes.app, "AGENT_FUNCTION", AgentFunction())
-    assert await repo.outlook_send_visible_owners("org_1", "user_1") == {
-        credentials[0].id: True,
-        unknown.id: False,
-    }
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
         "get_visible_credentials_for_org",
@@ -2015,8 +1991,6 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
         disabled = await client.get("/microsoft/oauth/credentials")
         assert disabled.status_code == 200
         assert "action_fit" not in disabled.json()
-        disabled_send = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert disabled_send.json() == disabled.json()
         monkeypatch.setattr(microsoft_oauth_routes.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
         monkeypatch.setattr(run_settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
         enabled = await client.get("/microsoft/oauth/credentials")
@@ -2027,25 +2001,6 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
         assert fits[credentials[0].id]["outlook.read_inbox"] == "yes"
         assert fits[no_grant.id]["outlook.read_inbox"] == "no"
         assert fits[unknown.id]["outlook.read_inbox"] == "unknown"
-        self_hosted_send = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert self_hosted_send.json() == enabled.json()
-        monkeypatch.setattr(
-            microsoft_oauth_routes.app.AGENT_FUNCTION,
-            "outlook_send_visible_owners",
-            repo.outlook_send_visible_owners,
-        )
-        send = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert send.status_code == 200
-        assert [(item["id"], item["state"]) for item in send.json()["credentials"]] == [
-            (credentials[0].id, "active"),
-            (unknown.id, "error"),
-        ]
-        monkeypatch.setattr(microsoft_oauth_routes.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
-        overridden = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert [(item["id"], item["state"]) for item in overridden.json()["credentials"]] == [
-            (credentials[0].id, "active"),
-            (unknown.id, "error"),
-        ]
 
 
 @pytest.mark.asyncio

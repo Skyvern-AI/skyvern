@@ -760,30 +760,18 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
         def listed(result: dict[str, Any]) -> list[tuple[str, str]]:
             return [(account["connection_id"], account["state"]) for account in result["data"]["accounts"]]
 
-        # Without an owner lookup (self-hosted), a send card lists every account, as its route does.
-        self_hosted = await _request_connection(
-            "outlook", None, make_ember_ctx(organization_id=ORGANIZATION_ID), "send_email"
-        )
-        assert listed(self_hosted) == everyone
-        monkeypatch.setattr(
-            app.AGENT_FUNCTION,
-            "outlook_send_visible_owners",
-            AsyncMock(return_value={"msoac_1": True, "msoac_ownerless": False}),
-        )
         send_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
         send = await _request_connection("outlook", None, send_ctx, "send_email")
         send_card = send_ctx.connection_cards[0]
         assert send_card["scopeProfile"] == "outlook_mail_send"
         assert send["data"]["required_scopes"] == ["Mail.Read", "Mail.Send"]
         assert send_card["requiredScopes"] == ["Mail.Read", "Mail.Send"]
-        # The send card lists only the user's own accounts and an ownerless one as error; the result says the same.
-        own = [("msoac_1", "active"), ("msoac_ownerless", "error")]
-        assert listed(send) == own
+        assert listed(send) == everyone
         for later_action_id in (None, "read_inbox"):
             later = await _request_connection("outlook", None, send_ctx, later_action_id)
             assert later["data"]["required_scopes"] == ["Mail.Read", "Mail.Send"]
             assert send_ctx.connection_cards == [send_card]
-            assert listed(later) == own
+            assert listed(later) == everyone
             read = await _request_connection(
                 "outlook", None, make_ember_ctx(organization_id=ORGANIZATION_ID), later_action_id
             )

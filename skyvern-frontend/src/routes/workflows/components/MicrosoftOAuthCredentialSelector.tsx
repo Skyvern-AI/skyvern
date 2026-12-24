@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { PlusIcon } from "@radix-ui/react-icons";
 
+import type { MicrosoftOAuthCredential } from "@/api/types";
+import { SharedMailboxPermissionDialog } from "@/components/SharedMailboxPermissionDialog";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import {
   CustomSelectItem,
@@ -22,6 +24,7 @@ import {
   MICROSOFT_NEW_CONNECTION_REQUIRED,
   useMicrosoftConnectInPlace,
 } from "@/hooks/useMicrosoftConnectInPlace";
+import { useMicrosoftReconnectPolicy } from "@/hooks/useMicrosoftReconnectPolicy";
 import {
   MICROSOFT_MAIL_REQUIRED_SCOPES,
   MICROSOFT_MAIL_ORGANIZE_SCOPES,
@@ -55,18 +58,23 @@ function MicrosoftOAuthCredentialSelector(props: Readonly<Props>) {
 
 function OutlookOrganizePicker(props: Readonly<Props>) {
   const [noIdentity, setNoIdentity] = useState<ReadonlySet<string>>(new Set());
-  const { connect, waiting } = useMicrosoftConnectInPlace(
+  const { connect, waiting, confirmation } = useMicrosoftConnectInPlace(
     (id) => props.onChange(id),
     (id) => setNoIdentity((previous) => new Set(previous).add(id)),
   );
   return (
-    <MicrosoftCredentialPicker
-      {...props}
-      integrationName="Outlook"
-      editable={props.editable !== false && !waiting}
-      noIdentity={noIdentity}
-      connect={(id) => void connect(id, "outlook_mail_organize")}
-    />
+    <>
+      <MicrosoftCredentialPicker
+        {...props}
+        integrationName="Outlook"
+        editable={props.editable !== false && !waiting}
+        noIdentity={noIdentity}
+        connect={(credential) =>
+          void connect(credential, "outlook_mail_organize")
+        }
+      />
+      <SharedMailboxPermissionDialog {...confirmation} />
+    </>
   );
 }
 
@@ -81,7 +89,10 @@ function MicrosoftCredentialPicker({
   connect,
   noIdentity,
 }: Readonly<
-  Props & { connect?: (id?: string) => void; noIdentity?: ReadonlySet<string> }
+  Props & {
+    connect?: (credential?: MicrosoftOAuthCredential) => void;
+    noIdentity?: ReadonlySet<string>;
+  }
 >) {
   const {
     credentials: allCredentials,
@@ -93,6 +104,11 @@ function MicrosoftCredentialPicker({
     outlookOrganizeOnly: Boolean(connect),
   });
   const canAuthorize = useHasCapability("microsoft_oauth.authorize");
+  const reconnectPolicy = useMicrosoftReconnectPolicy();
+  const canEnableOrganize = (credential: MicrosoftOAuthCredential) =>
+    ["allowed", "confirm"].includes(
+      reconnectPolicy(credential, "outlook_mail_organize"),
+    );
   const scopeReadOnly = useWorkflowScopeReadOnly();
   const canEdit = editable && !scopeReadOnly;
   const isPowerBI = integrationName === "Power BI";
@@ -108,6 +124,7 @@ function MicrosoftCredentialPicker({
     ? allCredentials.filter(
         (credential) =>
           !noIdentity?.has(credential.id) &&
+          canEnableOrganize(credential) &&
           isMicrosoftOAuthCredentialActive(credential) &&
           hasMicrosoftOAuthCredentialScopes(
             credential,
@@ -153,7 +170,8 @@ function MicrosoftCredentialPicker({
       return;
     }
     if (connect && selected.startsWith(UPGRADE_PREFIX)) {
-      connect(selected.slice(UPGRADE_PREFIX.length));
+      const id = selected.slice(UPGRADE_PREFIX.length);
+      connect(upgrades.find((credential) => credential.id === id));
       return;
     }
     if (selected === ADVANCED_OPTION) {
@@ -194,7 +212,9 @@ function MicrosoftCredentialPicker({
             ? !isMicrosoftOAuthCredentialActive(savedCredential)
               ? `This ${integrationName} connection needs to be reconnected.`
               : connect
-                ? "Choose Enable email organization for this Outlook account."
+                ? canEnableOrganize(savedCredential)
+                  ? "Choose Enable email organization for this Outlook account."
+                  : "You can't enable email organization on this shared Outlook account. Pick or connect another."
                 : `This Microsoft connection does not have ${integrationName} access.`
             : `This saved ${integrationName} connection is unavailable to your account.`}{" "}
           <a

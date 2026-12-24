@@ -21,14 +21,12 @@ const {
   messages,
   googleCredentials,
   microsoftCredentials,
-  microsoftSendCredentials,
   microsoftListResponse,
   startAuthorize,
 } = vi.hoisted(() => ({
   messages: [] as unknown[],
   googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
   microsoftCredentials: { current: [] as Record<string, unknown>[] },
-  microsoftSendCredentials: { current: [] as Record<string, unknown>[] },
   microsoftListResponse: { current: new Promise<unknown>(() => {}) },
   startAuthorize: vi.fn(),
 }));
@@ -58,10 +56,8 @@ vi.mock("@/hooks/useCurrentOrgId", () => ({ useCurrentOrgId: () => "o_1" }));
 
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal()),
-  useMicrosoftOAuthCredentials: (options?: { outlookSendOnly?: boolean }) => ({
-    credentials: options?.outlookSendOnly
-      ? microsoftSendCredentials.current
-      : microsoftCredentials.current,
+  useMicrosoftOAuthCredentials: () => ({
+    credentials: microsoftCredentials.current,
     isLoading: false,
     startAuthorize,
   }),
@@ -134,7 +130,6 @@ afterEach(() => {
   messages.length = 0;
   googleCredentials.current = [];
   microsoftCredentials.current = [];
-  microsoftSendCredentials.current = [];
   startAuthorize.mockReset();
   sessionStorage.clear();
   vi.restoreAllMocks();
@@ -528,9 +523,11 @@ describe("ConnectionCard", () => {
         id: "moac_teammate",
         credential_name: "Teammate",
         email_address: "teammate@example.com",
+        is_shared: true,
+        connected_by_you: false,
+        shared_by: "user_teammate",
       },
     ];
-    microsoftSendCredentials.current = [mine];
     const outlookCard: ConnectionCardData = {
       integrationId: "outlook",
       integrationName: "Outlook",
@@ -597,7 +594,7 @@ describe("ConnectionCard", () => {
     );
     rerender(sendCard());
     expect(screen.queryByText("Choose an Outlook account")).toBeNull();
-    // A send run uses only accounts its owner connected, so a teammate's read-only account is not offered.
+    // Only the person who connected an account can add a permission to it.
     expect(screen.queryByText(/Teammate/)).toBeNull();
     expect(
       screen.getByText(
@@ -674,7 +671,7 @@ describe("ConnectionCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await screen.findByRole("button", { name: "Waiting for sign-in…" });
     broadcastMicrosoftPopupResult("n", "moac_new");
-    microsoftSendCredentials.current = [mine, created];
+    microsoftCredentials.current = [mine, created];
     rerender(sendCard());
     expect(screen.getByText("Connected")).toBeTruthy();
     expect(picks).toEqual([]);

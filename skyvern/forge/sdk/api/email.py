@@ -4,7 +4,6 @@ import smtplib
 import unicodedata
 from collections import Counter
 from email.message import EmailMessage
-from html.entities import html5
 from html.parser import HTMLParser
 from io import SEEK_END, StringIO
 from typing import NamedTuple
@@ -14,6 +13,7 @@ from email_validator import EmailNotValidError, EmailSyntaxError, EmailUndeliver
 
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.schemas.emails import EmailBodyFormat
+from skyvern.utils.strings import escape_ampersands, escape_ampersands_in_tags
 
 try:
     from bs4 import BeautifulSoup
@@ -37,8 +37,6 @@ _NON_TEXT_HTML_TAGS = ("head", "title", "style", "script")
 _VOID_HTML_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
-# "&region=" in a web address is no "®ion=", and a number with too many digits is no character.
-_AMPERSAND = re.compile(r"&(?=([a-zA-Z0-9]+[;=]?)|#[0-9]{100})")
 # Parsers ignore control, format and whitespace characters inside a URL scheme, so drop them before matching.
 _IGNORED_URL_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Zs", "Zl", "Zp"})
 _URL_SCHEME = re.compile(r"^([a-z][a-z0-9+.\-]*):", re.IGNORECASE)
@@ -95,10 +93,7 @@ def _remove_active_content(soup: BeautifulSoup) -> None:
 
 
 class _TextReader(HTMLParser):
-    """Reads the text of an HTML email in one pass.
-
-    BeautifulSoup nests what follows a `<br/>` inside that tag if the email also has a `<br>`.
-    """
+    """Reads the text of an HTML email in one pass."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -158,7 +153,7 @@ class _TextReader(HTMLParser):
 
 def _plain_text(html: str) -> str:
     reader = _TextReader()
-    reader.feed(_AMPERSAND.sub(lambda found: "&" if found[1] in html5 else "&amp;", html))
+    reader.feed(escape_ampersands(html))
     reader.close()
     lines = [_INLINE_WHITESPACE.sub(" ", line).strip() for line in "".join(reader.chunks).splitlines()]
     return _EXCESS_BLANK_LINES.sub("\n\n", "\n".join(lines)).strip() + "\n"
@@ -174,7 +169,7 @@ def set_body(
         raise RuntimeError(
             "HTML email bodies need the beautifulsoup4 package; install skyvern[local] or skyvern[server]"
         )
-    soup = BeautifulSoup(body or "", "html.parser")
+    soup = BeautifulSoup(escape_ampersands_in_tags(body or ""), "html.parser")
     _remove_active_content(soup)
     if html_footer:
         # Append to the real <body> element; a regex on the raw string would match a "</body>" inside a comment or script.

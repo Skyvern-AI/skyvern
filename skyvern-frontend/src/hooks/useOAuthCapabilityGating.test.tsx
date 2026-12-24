@@ -165,12 +165,11 @@ it.each([
     let newAccountConnected = false;
     getMock.mockImplementation(async (url: string) => {
       requestedUrls.push(url);
-      const filtered = url.includes("outlook_send_only=true");
       return {
         data: {
           credentials: [
             oldCredential,
-            ...(!filtered ? [otherCredential] : []),
+            otherCredential,
             ...(newAccountConnected ? [newCredential] : []),
           ],
           ...(newAccountConnected && {
@@ -203,9 +202,9 @@ it.each([
     const connected = renderHook(
       () => {
         const accounts = useMicrosoftOAuthCredentials({ includeEmail: true });
-        const sendAccounts = useMicrosoftOAuthCredentials({
+        const organizeAccounts = useMicrosoftOAuthCredentials({
           includeEmail: true,
-          outlookSendOnly: true,
+          outlookOrganizeOnly: true,
         });
         const signIn = useMicrosoftConnectInPlace((id) => {
           selected = id;
@@ -214,7 +213,7 @@ it.each([
             "includeEmail",
           ]);
         });
-        return { accounts, sendAccounts, signIn };
+        return { accounts, organizeAccounts, signIn };
       },
       { wrapper: makeWrapper(adminPermissions, queryClient) },
     );
@@ -225,12 +224,13 @@ it.each([
       ]),
     );
     await waitFor(() =>
-      expect(connected.result.current.sendAccounts.credentials).toEqual([
+      expect(connected.result.current.organizeAccounts.credentials).toEqual([
         oldCredential,
+        otherCredential,
       ]),
     );
     expect(requestedUrls).toContain(
-      "/microsoft/oauth/credentials?include_email=true&outlook_send_only=true",
+      "/microsoft/oauth/credentials?include_email=true&outlook_organize_only=true",
     );
     await act(async () => connected.result.current.signIn.connect());
     let finishOldRequest!: (value: {
@@ -268,13 +268,14 @@ it.each([
       { ...newCredential, action_fit: { "outlook.read_inbox": "yes" } },
     ]);
     await waitFor(() =>
-      expect(connected.result.current.sendAccounts.credentials).toEqual([
+      expect(connected.result.current.organizeAccounts.credentials).toEqual([
         { ...oldCredential, action_fit: undefined },
+        { ...otherCredential, action_fit: undefined },
         { ...newCredential, action_fit: { "outlook.read_inbox": "yes" } },
       ]),
     );
     expect(
-      requestedUrls.filter((url) => url.includes("outlook_send_only=true"))
+      requestedUrls.filter((url) => url.includes("outlook_organize_only=true"))
         .length,
     ).toBeGreaterThanOrEqual(2);
     await act(async () => {

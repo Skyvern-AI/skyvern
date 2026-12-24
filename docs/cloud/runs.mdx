@@ -253,7 +253,7 @@ If you submitted before, click **New submission** first.
     On **Listing**, check the listing and edit what is wrong. Fill in each detail that the page marks "Every directory needs it." For other missing details, the page says how many directories need them. Click **Continue**.
   </Step>
   <Step title="Connect Gmail">
-    On **Email**, click **Connect Gmail** or **Continue without email**. Some directories send a code or a link by email. Skyvern looks for that email in every Gmail account that is shared with your organization and in every Outlook account that is connected to your organization. See [What Skyvern reads in your mailbox](#what-skyvern-reads-in-your-mailbox).
+    On **Email**, click **Connect Gmail** or **Continue without email**. Some directories send a code or a link by email. Skyvern looks for that email in every Gmail and Outlook account that is shared with your organization. See [What Skyvern reads in your mailbox](#what-skyvern-reads-in-your-mailbox).
 
     If no Gmail account is connected yet, the Gmail page of **Integrations** opens in a new tab. Click **Connect** there, leave **Read inbox** selected, and click **Continue to Google**. Approve the permissions on Google's screen. Then return to this tab and click **Connect Gmail** again. If the page lists several accounts, click the address that you want. When the page shows "Gmail connected:" and your address, click **Pick directories**.
   </Step>
@@ -298,10 +298,9 @@ In an Outlook account, the search uses the permission to read mail (`Mail.Read`)
 ### What Skyvern reads in your mailbox
 
 - A submission reads email only for a directory marked **Email code**.
-- It reads a Gmail account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts. To share a personal account, the person who connected it opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
-- With a Gmail account that is not shared, Skyvern leaves out the directories that confirm by email.
-- The search covers every Gmail account that is shared with your organization, not only the account that you picked.
-- The search also covers every Outlook account that is connected to your organization, whoever connected it.
+- It reads a Gmail or Outlook account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts, or it is an Outlook account first connected with permission to send or organize mail. To share a personal account, the person who connected it opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
+- With an account that is not shared, Skyvern leaves out the directories that confirm by email.
+- The search covers every Gmail and Outlook account that is shared with your organization, not only the account that you picked.
 - The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory.code@yourcompany.com`. Skyvern reads each of these emails, in any language.
 - Skyvern's language model providers may process this content only to find the code or the link and to use it on the directory's page. Skyvern does not use Gmail data to develop, improve or train AI models.
 - Skyvern saves the code or the link that it finds.

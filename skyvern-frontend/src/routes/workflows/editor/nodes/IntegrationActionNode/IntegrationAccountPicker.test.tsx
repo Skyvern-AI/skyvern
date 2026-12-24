@@ -48,13 +48,6 @@ const microsoftFixture = vi.hoisted(() => ({
     scopes_requested?: string[];
     action_fit?: Record<string, "yes" | "no" | "unknown">;
   }>,
-  sendCredentials: [] as Array<{
-    id: string;
-    state: string;
-    credential_name: string;
-    scopes_granted: string[];
-    action_fit?: Record<string, "yes" | "no" | "unknown">;
-  }>,
   request: undefined as
     | { credential_id?: string; scope_profile?: string }
     | undefined,
@@ -119,10 +112,8 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
 }));
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useMicrosoftOAuthCredentials: (options?: { outlookSendOnly?: boolean }) => ({
-    credentials: options?.outlookSendOnly
-      ? microsoftFixture.sendCredentials
-      : microsoftFixture.credentials,
+  useMicrosoftOAuthCredentials: () => ({
+    credentials: microsoftFixture.credentials,
     isLoading: false,
     error: null,
     startAuthorize: async (request: {
@@ -817,36 +808,26 @@ describe("integration account picker", () => {
         state: "active",
         credential_name: "My account",
         scopes_granted: ["Mail.Send"],
+        action_fit: { "outlook.send_email": "yes" },
       },
       {
         id: "other",
         state: "active",
-        credential_name: "Other account",
+        credential_name: "Shared account",
         scopes_granted: ["Mail.Send"],
+        action_fit: { "outlook.send_email": "yes" },
       },
       {
         id: "legacy",
-        state: "active",
+        state: "error",
         credential_name: "Legacy account",
         scopes_granted: ["Mail.Send"],
       },
     ];
-    microsoftFixture.sendCredentials = [
-      {
-        ...microsoftFixture.credentials[0]!,
-        action_fit: { "outlook.send_email": "yes" },
-      },
-      { ...microsoftFixture.credentials[2]!, state: "error" },
-    ];
     microsoftFixture.identityUnavailable = "legacy";
-    const sendOff = render(<OutlookFitPicker enabled={false} send />);
-    fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
-    expect(screen.getByText("Other account")).toBeTruthy();
-    sendOff.unmount();
-
     const sendOn = render(<OutlookFitPicker enabled send />);
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
-    expect(screen.queryByText("Other account")).toBeNull();
+    expect(screen.getByText("Shared account")).toBeTruthy();
     expect(screen.getByText("Legacy account")).toBeTruthy();
     expect(screen.getByText("Reconnect")).toBeTruthy();
     fireEvent.click(screen.getByText("Reconnect"));
@@ -868,7 +849,6 @@ describe("integration account picker", () => {
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("own");
     sendOn.unmount();
     microsoftFixture.credentials = [];
-    microsoftFixture.sendCredentials = [];
     microsoftFixture.identityUnavailable = undefined;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
