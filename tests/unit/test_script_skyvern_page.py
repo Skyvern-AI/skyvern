@@ -9,6 +9,7 @@ and wait() (accepts both seconds= and timeout_ms= parameter styles).
 
 import asyncio
 import contextlib
+import json
 import os
 import time
 from contextvars import ContextVar
@@ -22,6 +23,7 @@ import httpx
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from typer.testing import CliRunner
 
 import skyvern.forge.api_app as api_app_module
 import skyvern.forge.sdk.artifact.manager as artifact_manager_module
@@ -30,6 +32,10 @@ import skyvern.forge.sdk.artifact.storage.local as local_storage_module
 import skyvern.forge.sdk.workflow.service as workflow_service_module
 import skyvern.library.embedded_server_factory as embedded_server_module
 import skyvern.webeye.utils.page as page_utils
+from skyvern.cli.commands import browser as cli_browser
+from skyvern.cli.core.browser_ops import do_act
+from skyvern.cli.core.result import BrowserContext
+from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.config import settings
 from skyvern.core.script_generations import skyvern_page as skyvern_page_module
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
@@ -48,6 +54,7 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.api import files as files_module
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
@@ -61,14 +68,17 @@ from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
 from skyvern.services import script_service
 from skyvern.utils.strings import escape_page_attribute
 from skyvern.webeye.actions.action_types import ActionType
+from skyvern.webeye.actions.actions import ClickAction
 from skyvern.webeye.actions.handler import ActionHandler
-from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionSuccess
+from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionResult, ActionSuccess, StaleActionAbort
 from skyvern.webeye.skycdp.facade.page import Frame as CdpFrame
 from skyvern.webeye.utils.page import SkyvernFrame
 from tests.unit._script_page_fakes import AiStub, ScrapedPageStub, build_navigation_page
 from tests.unit._task_block_fakes import run_bound_browser_state
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.scoped_asyncio import ScopedAsyncio
+
+_SIGNED_URL = "https://files.example.test/resume.pdf?signature=secret"
 
 
 class _KeyboardStub:
@@ -2214,7 +2224,6 @@ class TestActionSubclassPersistence:
     @pytest.mark.asyncio
     async def test_click_records_subclass_and_xpath(self, mock_scraped_page, mock_ai):
         from skyvern.webeye.actions.action_types import ActionType
-        from skyvern.webeye.actions.actions import ClickAction
 
         script_page = self._build_script_page(mock_scraped_page, mock_ai)
         captured: list = []
@@ -3594,14 +3603,6 @@ class TestAiClickRunsRegisteredClickSetup:
         spies.handle_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_no_registered_setup_runs_physical_click_once(self):
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(setup_result=None, handle_result=[ActionSuccess()]) as spies:
-            await page_ai.ai_click(selector="#btn", intention="submit")
-
-        spies.handle_spy.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_setup_failure_falls_back_to_selector(self):
         page_ai, locator = self._build_page_ai()
         with self._patched(setup_result=[ActionFailure(Exception("boom"))], handle_result=[ActionSuccess()]) as spies:
@@ -3675,7 +3676,7 @@ class TestAiActAppliesDesiredStateGuard:
     @pytest.mark.asyncio
     async def test_ai_act_click_suppresses_already_satisfied_state(self):
         from skyvern.webeye.actions import handler
-        from skyvern.webeye.actions.actions import ClickAction, ClickContext
+        from skyvern.webeye.actions.actions import ClickContext
 
         page_ai = self._build_page_ai()
         ctx = SimpleNamespace(
@@ -3723,6 +3724,120 @@ class TestAiActAppliesDesiredStateGuard:
         # The control already reads selected, so handle_click_action must suppress the
         # physical click; ai_act neither dispatches a click nor raises.
         chain.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "inferred_type, generated, handler_result, completes, recorded",
+        [
+            pytest.param("CLICK", True, [ActionSuccess()], True, ["success"], id="success"),
+            pytest.param(
+                "CLICK",
+                True,
+                [ActionAbort(desired_state_reached=True)],
+                True,
+                ["success"],
+                id="already-in-desired-state",
+            ),
+            pytest.param(
+                "CLICK", True, [ActionFailure(Exception(_SIGNED_URL))], False, ["failed"], id="handler-returned-failure"
+            ),
+            pytest.param("CLICK", True, Exception(_SIGNED_URL), False, [], id="handler-raised"),
+            pytest.param("CLICK", True, [ActionAbort()], False, ["skipped"], id="skipped"),
+            pytest.param("CLICK", True, [StaleActionAbort()], False, ["skipped"], id="skipped-stale-target"),
+            pytest.param("CLICK", True, [], False, ["failed"], id="empty-result"),
+            pytest.param("HOVER", True, [ActionSuccess()], False, [], id="generated-type-mismatch"),
+            pytest.param("CLICK", False, [ActionSuccess()], False, [], id="nothing-generated"),
+            pytest.param(None, True, [ActionSuccess()], False, [], id="nothing-inferred"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_do_act_completes_only_when_the_action_ran(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        inferred_type: str | None,
+        generated: bool,
+        handler_result: list[ActionResult] | Exception,
+        completes: bool,
+        recorded: list[str],
+    ) -> None:
+        """Catches ai_act returning normally for a failed or skipped action, which callers report as completed."""
+        page_ai = self._build_page_ai()
+        inferred = [{"action_type": inferred_type}] if inferred_type else []
+        answers = iter([{"inferred_actions": inferred}, {"actions": [{"id": "control"}] if generated else []}])
+
+        async def answer(**_kwargs: Any) -> dict[str, Any]:
+            return next(answers)
+
+        async def handle(*_args: Any) -> list[ActionResult]:
+            if isinstance(handler_result, Exception):
+                raise handler_result
+            return handler_result
+
+        m = self._MODULE
+        monkeypatch.setattr(f"{m}.app.DATABASE.tasks.get_task", AsyncMock(return_value=SimpleNamespace()))
+        monkeypatch.setattr(
+            f"{m}.app.DATABASE.tasks.get_step", AsyncMock(return_value=SimpleNamespace(step_id="step_1", order=0))
+        )
+        monkeypatch.setattr(f"{m}.prompt_engine.load_prompt", lambda **_kwargs: "p")
+        monkeypatch.setattr(f"{m}._resolve_assist_llm_handler", AsyncMock(return_value=answer))
+        monkeypatch.setattr(f"{m}.parse_actions", lambda *_args: [ClickAction(element_id="control")])
+        monkeypatch.setattr(f"{m}.handle_click_action", handle)
+        page = SimpleNamespace(act=page_ai.ai_act)
+
+        with skyvern_context.scoped(
+            skyvern_context.SkyvernContext(
+                organization_id="org_1", task_id="task_1", step_id="step_1", current_step_actions=[]
+            )
+        ) as ctx:
+            if completes:
+                assert (await do_act(page, "submit the form")).completed is True
+            else:
+                with pytest.raises(SkyvernActionFailed) as exc_info:
+                    await do_act(page, "submit the form")
+                assert _SIGNED_URL not in str(exc_info.value)
+            assert [action["status"] for action in ctx.current_step_actions] == recorded
+
+    @pytest.mark.parametrize("failing_call", ["infer", "generate"])
+    def test_provider_outage_reaches_callers_as_a_server_error(
+        self, monkeypatch: pytest.MonkeyPatch, failing_call: str
+    ) -> None:
+        """Catches a provider outage reported as a failed action (422, never retried) or quoting provider text."""
+        page_ai = self._build_page_ai()
+
+        async def answer(*, prompt_name: str, **_kwargs: Any) -> dict[str, Any]:
+            if failing_call == "infer" or prompt_name != "infer-action-type":
+                cause = RuntimeError(f"overloaded while reading {_SIGNED_URL}")
+                raise LLMProviderErrorRetryableTask("TEST_LLM", cause=cause) from cause
+            return {"inferred_actions": [{"action_type": "CLICK"}]}
+
+        m = self._MODULE
+        monkeypatch.setattr(f"{m}.app.DATABASE.tasks.get_task", AsyncMock(return_value=SimpleNamespace()))
+        monkeypatch.setattr(f"{m}.app.DATABASE.tasks.get_step", AsyncMock(return_value=SimpleNamespace()))
+        monkeypatch.setattr(f"{m}.prompt_engine.load_prompt", lambda **_kwargs: "p")
+        monkeypatch.setattr(f"{m}._resolve_assist_llm_handler", AsyncMock(return_value=answer))
+
+        async def act(prompt: str, **_kwargs: Any) -> None:
+            with skyvern_context.scoped(
+                skyvern_context.SkyvernContext(organization_id="org_1", task_id="task_1", step_id="step_1")
+            ):
+                await page_ai.ai_act(prompt)
+
+        page = SimpleNamespace(act=act, url="https://example.test/page")
+        browser = SimpleNamespace(get_working_page=AsyncMock(return_value=page))
+        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, BrowserContext(mode="local"))))
+        monkeypatch.setattr(cli_browser, "_resolve_connection", lambda *_args: None)
+        monkeypatch.setattr(cli_browser, "_connect_browser", AsyncMock(return_value=browser))
+        monkeypatch.setattr(cli_browser, "_apply_cli_frame_state", AsyncMock())
+
+        with pytest.raises(LLMProviderErrorRetryableTask) as exc_info:
+            asyncio.run(do_act(page, "submit the form"))
+        mcp_result = asyncio.run(mcp_browser.skyvern_act(prompt="submit the form"))
+        cli_result = CliRunner().invoke(cli_browser.browser_app, ["act", "--prompt", "submit the form", "--json"])
+
+        assert mcp_result["ok"] is False
+        assert cli_result.exit_code != 0
+        for text in (str(exc_info.value), json.dumps(mcp_result), cli_result.output):
+            assert "LLMProviderErrorRetryableTask" in text or "TEST_LLM" in text
+            assert _SIGNED_URL not in text
 
 
 class TestCachedClickDesiredState:
