@@ -6954,6 +6954,7 @@ async def _poll_code_block_otp(
                 webhook_context=webhook_context,
                 task_url=task_url,
                 leave_wrong_kind_webhook_value_unclaimed=True,
+                otp_caller="code_block",
                 max_wait_seconds=budget_seconds,
             ),
             # The poll ends itself at the budget after a last read; this limit only stops a read that hangs.

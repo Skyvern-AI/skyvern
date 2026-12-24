@@ -1288,7 +1288,7 @@ def _external_otp_terminal_plan(
 
 
 async def _fetch_reissued_external_otp(
-    task: Task, context: SkyvernContext, use: ExternalOTPUse, requested_at: datetime
+    task: Task, context: SkyvernContext, use: ExternalOTPUse, requested_at: datetime, page_url: str
 ) -> bool:
     """The one bounded fetch a dispatched resend authorizes. It does not prove the site sent a code: it only
     accepts a code not entered before, delivered after the press. A same-digit new code cannot be told apart."""
@@ -1312,6 +1312,8 @@ async def _fetch_reissued_external_otp(
             max_wait_seconds=settings.BROWSER_LOADING_TIMEOUT_MS / 1000,
             rejected_code_hash=use.current_code_hash,
             multi_field_expected_digits=use.expected_digits,
+            page_url=page_url,
+            otp_caller="agent_resend",
         )
     except (NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
         otp_value = None
@@ -1376,7 +1378,7 @@ async def _external_otp_reuse_plan(
         return _external_otp_terminal_plan(task, step, json_response, use)
     if use.resend_requested_at is not None:
         requested_at, use.resend_requested_at = use.resend_requested_at, None
-        await _fetch_reissued_external_otp(task, context, use, requested_at)
+        await _fetch_reissued_external_otp(task, context, use, requested_at, scraped_page.url)
     cached = context.totp_codes.get(f"{task.task_id}_totp_cache")
     if not json_response.get("place_to_enter_verification_code") or (
         cached and not context.external_otp_code_used(task.task_id, cached)
@@ -8359,7 +8361,7 @@ class ForgeAgent:
         )
 
         return await parse_cua_actions(
-            task, step, current_response, allowed_credential_parameter_keys
+            task, step, current_response, allowed_credential_parameter_keys, page_url=scraped_page.url
         ), current_response
 
     async def _generate_anthropic_actions(
@@ -8466,6 +8468,7 @@ class ForgeAgent:
             window_dimension or llm_caller.browser_window_dimension,
             llm_caller.get_screenshot_resize_target_dimension(window_dimension),
             allowed_credential_parameter_keys,
+            page_url=scraped_page.url,
         )
         return actions
 
@@ -14338,6 +14341,8 @@ class ForgeAgent:
                 rejected_code_hash=rejection.rejected_code_hash if rejection else None,
                 allowed_credential_parameter_keys=allowed_credential_parameter_keys,
                 multi_field_expected_digits=expected_digits,
+                page_url=scraped_page.url,
+                otp_caller="agent_step",
             )
         else:
             if current_context is not None:
@@ -14354,6 +14359,8 @@ class ForgeAgent:
                     task,
                     expected_otp_type=OTPType.TOTP,
                     allowed_credential_parameter_keys=allowed_credential_parameter_keys,
+                    page_url=scraped_page.url,
+                    otp_caller="agent_step",
                 )
 
         if not otp_value or otp_value.get_otp_type() != OTPType.TOTP:

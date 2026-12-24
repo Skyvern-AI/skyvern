@@ -238,6 +238,13 @@ class InboundEmail(BaseModel):
     created_at: datetime
 
 
+class ForwardedMailSender(BaseModel):
+    sender: str
+    original_recipient: str | None
+    forwarding_address: str
+    origin_check: str | None
+
+
 UNDECRYPTABLE_INBOUND_EMAIL_SUBJECT = "(This email could not be decrypted)"
 LOG = structlog.get_logger()
 
