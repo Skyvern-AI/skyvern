@@ -448,11 +448,12 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
         return _HAR_INNER_QUERY_RE.sub(rf"\1{REDACTED_SECRET_PLACEHOLDER}", clean(node))
 
     def walk_object(node: dict[str, Any], key: str) -> dict[str, Any]:
+        field_name = node.get("name") or ""
         if key == "cookies":
-            node = node | {"name": clean_name(node["name"]), "value": REDACTED_SECRET_PLACEHOLDER}
-        elif key == "headers" and node["name"].lower() in _HAR_HIDDEN_HEADERS:
+            node = node | {"name": clean_name(field_name), "value": REDACTED_SECRET_PLACEHOLDER}
+        elif key == "headers" and field_name.lower() in _HAR_HIDDEN_HEADERS:
             node = node | {"value": REDACTED_SECRET_PLACEHOLDER}
-        is_plain = key == "headers" and _HAR_PLAIN_HEADER_RE.fullmatch(node["name"])
+        is_plain = key == "headers" and _HAR_PLAIN_HEADER_RE.fullmatch(field_name)
         cleaned = {
             name: item if is_plain and name == "value" else walk(item, name)
             for name, item in node.items()
@@ -462,7 +463,10 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
             query = cleaned["url"].partition("#")[0].partition("?")[2]
             fields = urllib.parse.parse_qsl(query, keep_blank_values=True)
             cleaned["queryString"] = [{"name": name, "value": value} for name, value in fields]
-        params = node.get("params") or []
+        # A HAR may leave out the value of an uploaded file.
+        params = [
+            {"name": field.get("name") or "", "value": field.get("value") or ""} for field in node.get("params") or []
+        ]
         if any(field["value"].strip("=") for field in params) and all(is_field_name(field["name"]) for field in params):
             cleaned["params"] = [
                 {"name": clean_name(field["name"]), "value": field["value"] and REDACTED_SECRET_PLACEHOLDER}
