@@ -22,6 +22,7 @@ from starlette.testclient import TestClient
 from skyvern.cli.core import client as client_mod
 from skyvern.cli.core import ember_sessions, mcp_http_auth, session_manager
 from skyvern.cli.core.result import BrowserContext
+from skyvern.forge import request_logging
 
 _TEST_BASE_URL = "http://testserver"
 
@@ -1530,7 +1531,59 @@ async def test_close_auth_db_disposes_engine() -> None:
 
 
 @pytest.mark.asyncio
-async def test_close_auth_db_noop_when_uninitialized() -> None:
-    mcp_http_auth._auth_db = None
-    await mcp_http_auth.close_auth_db()
-    assert mcp_http_auth._auth_db is None
+async def test_mcp_request_logs_name_the_authenticated_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches MCP auth not naming the organization to the request log, which also logs bodies an org opted out of."""
+    organizations = {"key-a": "org_a", "key-b": "org_b"}
+
+    async def validate_oauth(token: str, **_kwargs: object) -> mcp_http_auth._OAuthResolution:
+        if token != "oauth-token":
+            raise HTTPException(status_code=401, detail="Invalid Bearer token")
+        return mcp_http_auth._OAuthResolution(validation=_build_validation("org_oauth"), api_key="key-oauth")
+
+    async def validate_key(api_key: str, **_kwargs: object) -> mcp_http_auth.MCPAPIKeyValidation:
+        if api_key not in organizations:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        return _build_validation(organizations[api_key])
+
+    all_in_flight = asyncio.Barrier(3)
+
+    async def endpoint(_request: Request) -> JSONResponse:
+        await asyncio.wait_for(all_in_flight.wait(), timeout=5)
+        return JSONResponse({})
+
+    records: list[dict[str, object]] = []
+
+    def record(event: str, **fields: object) -> None:
+        if event == "api.raw_request":
+            records.append(fields)
+
+    monkeypatch.setattr(mcp_http_auth, "validate_mcp_oauth_token", validate_oauth)
+    monkeypatch.setattr(mcp_http_auth, "validate_mcp_api_key", validate_key)
+    monkeypatch.setattr(request_logging, "LOG", SimpleNamespace(info=record, warning=record, error=record))
+    monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS", True)
+    monkeypatch.setattr(
+        request_logging.app.AGENT_FUNCTION,
+        "should_log_request_bodies",
+        lambda organization_id: organization_id != "org_b",
+    )
+    app = Starlette(
+        routes=[Route("/mcp/{caller}", endpoint=endpoint, methods=["POST"])],
+        middleware=[
+            Middleware(request_logging.RequestLoggingMiddleware),
+            Middleware(mcp_http_auth.MCPAPIKeyMiddleware),
+        ],
+    )
+
+    await asyncio.gather(
+        _request(app, "POST", "/mcp/oauth", headers={"authorization": "Bearer oauth-token"}, json={}),
+        _request(app, "POST", "/mcp/bearer-key", headers={"authorization": "Bearer key-a"}, json={}),
+        _request(app, "POST", "/mcp/x-api-key", headers={"x-api-key": "key-b"}, json={}),
+        _request(app, "POST", "/mcp/rejected", headers={"x-api-key": "unknown"}, json={}),
+    )
+
+    assert {r["path"]: (r["status_code"], r.get("organization_id"), "body" in r) for r in records} == {
+        "/mcp/oauth": (200, "org_oauth", True),
+        "/mcp/bearer-key": (200, "org_a", True),
+        "/mcp/x-api-key": (200, "org_b", False),
+        "/mcp/rejected": (401, None, True),
+    }

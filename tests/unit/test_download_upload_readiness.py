@@ -83,7 +83,9 @@ async def test_save_pass_waits_once_for_a_fresh_file_not_once_per_old_extensionl
     # The helper's clock runs 10 s ahead, so every file is old except the one dated to match it.
     helper_now = time.time() + 10
     os.utime(fresh, (helper_now, helper_now))
-    monkeypatch.setattr(files_module, "time", SimpleNamespace(time=lambda: helper_now, monotonic=time.monotonic))
+    monkeypatch.setattr(
+        files_module, "time", SimpleNamespace(time=lambda: helper_now, time_ns=time.time_ns, monotonic=time.monotonic)
+    )
 
     async def rename_fresh_then_sleep(seconds: float) -> None:
         if fresh.exists():

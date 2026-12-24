@@ -1058,7 +1058,7 @@ async def test_cleanup_timeout_bounds_browser_download_handler_drain() -> None:
     save = AsyncMock()
 
     with (
-        patch("skyvern.forge.agent.SAVE_DOWNLOADED_FILES_TIMEOUT", 0.01),
+        patch("skyvern.forge.sdk.artifact.download_save_budget.SAVE_DOWNLOADED_FILES_TIMEOUT", 0.01),
         patch("skyvern.forge.agent.analytics.capture"),
         patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
         patch.object(agent, "_finalize_downloaded_files_for_task", finalize),
