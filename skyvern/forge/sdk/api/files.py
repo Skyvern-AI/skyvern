@@ -1,12 +1,14 @@
 import asyncio
 import hashlib
 import html
+import io
 import json
 import mimetypes
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -73,6 +75,12 @@ _ORIGINAL_FILENAME_MARKER = "__skyvern_original_filename__"
 _ORIGINAL_FILENAME_TEMPLATE_RE = re.compile(r"\{\{\s*original_filename\s*\}\}")
 _LOCAL_DOWNLOAD_ROOTS: set[str] = {os.path.realpath(os.path.join(settings.ARTIFACT_STORAGE_PATH, "downloads"))}
 _GUARDED_FILE_REQUEST_TIMEOUT_SECONDS = 300.0
+
+_FileVersion: TypeAlias = tuple[int, int, int, int, int]
+_FILE_TIMESTAMP_TICK_NS = 20_000_000
+_MAX_KNOWN_CHECKSUMS = 10_000
+_sha256_by_file_version: dict[_FileVersion, str] = {}
+_sha256_lock = threading.Lock()
 _DEFAULT_RELAY_DOWNLOAD_LIMIT_BYTES = 500 * 1024 * 1024
 
 
@@ -1572,13 +1580,56 @@ def rename_file(file_path: str, new_file_name: str) -> str:
         return file_path
 
 
-def calculate_sha256_for_file(file_path: str) -> str:
-    """Helper function to calculate SHA256 hash of a file."""
-    sha256_hash = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        for byte_block in iter(lambda: f.read(4096), b""):
-            sha256_hash.update(byte_block)
-    return sha256_hash.hexdigest()
+def _file_version(stat: os.stat_result) -> _FileVersion:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def known_sha256_for_file(file_path: str) -> str | None:
+    """The file's checksum if this process already read these bytes, without reading them again."""
+    version = _file_version(os.stat(file_path))
+    with _sha256_lock:
+        return _sha256_by_file_version.get(version)
+
+
+class _StoppableFile(io.FileIO):
+    def __init__(self, file_path: str, stop: threading.Event | None) -> None:
+        super().__init__(file_path)
+        self._stop = stop
+
+    def readinto(self, buffer: Any, /) -> int:
+        if self._stop is not None and self._stop.is_set():
+            raise InterruptedError("The caller stopped waiting for this checksum")
+        return super().readinto(buffer) or 0
+
+
+async def calculate_sha256_in_thread(file_path: str) -> str:
+    """Off the event loop. Cancelling the caller also stops the read, which a thread would otherwise finish."""
+    stop = threading.Event()
+    try:
+        return await asyncio.to_thread(calculate_sha256_for_file, file_path, stop)
+    except asyncio.CancelledError:
+        stop.set()
+        raise
+
+
+def calculate_sha256_for_file(file_path: str, stop: threading.Event | None = None) -> str:
+    """The file's SHA-256. An unchanged file is read once per process."""
+    if known := known_sha256_for_file(file_path):
+        return known
+    with _StoppableFile(file_path, stop) as f:
+        before = os.fstat(f.fileno())
+        # A write within one timestamp tick of the previous one leaves the same times, so a file changed that
+        # recently cannot be recognized later.
+        settled = time.time_ns() - before.st_ctime_ns > _FILE_TIMESTAMP_TICK_NS
+        checksum = hashlib.file_digest(f, "sha256").hexdigest()
+        version = _file_version(before)
+        unchanged = version == _file_version(os.fstat(f.fileno()))
+    if settled and unchanged:
+        with _sha256_lock:
+            if len(_sha256_by_file_version) >= _MAX_KNOWN_CHECKSUMS:
+                del _sha256_by_file_version[next(iter(_sha256_by_file_version))]
+            _sha256_by_file_version[version] = checksum
+    return checksum
 
 
 def create_folder_if_not_exist(dir: str) -> None:

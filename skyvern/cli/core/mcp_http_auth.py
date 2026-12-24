@@ -26,6 +26,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent
+from skyvern.forge.request_logging import set_request_organization
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -738,6 +739,7 @@ class MCPAPIKeyMiddleware:
     ) -> None:
         scope.setdefault("state", {})
         scope["state"]["organization_id"] = organization_id
+        set_request_organization(organization_id)
         scope["state"]["state_owner_id"] = state_owner_id or organization_id
         scope["user"] = AuthenticatedUser(
             AccessToken(

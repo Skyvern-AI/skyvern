@@ -119,6 +119,7 @@ from skyvern.forge.final_failure_diagnostic import (
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.aws import S3Uri
 from skyvern.forge.sdk.api.files import discard_temp_working_dir, is_temp_working_dir, resolve_run_download_id
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
@@ -20218,7 +20219,7 @@ class WorkflowService:
             await app.ARTIFACT_MANAGER.wait_for_upload_aiotasks(all_workflow_task_ids)
 
             try:
-                async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+                async with download_save_timeout():
                     context = skyvern_context.current()
                     finalization_run_id = resolve_run_download_id(context, fallback_run_id=workflow_run.workflow_run_id)
                     try:

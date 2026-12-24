@@ -224,6 +224,7 @@ from skyvern.forge.sdk.api.llm.utils import (
     llm_prompt_log_metadata,
     llm_response_log_metadata,
 )
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import (
     get_download_retry_started_at,
@@ -1107,7 +1108,7 @@ async def register_workflow_downloads(
         else "workflow finalization retries only files at the top of the download directory"
     )
     try:
-        async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+        async with download_save_timeout():
             await app.STORAGE.save_downloaded_files(
                 organization_id=organization_id, run_id=run_download_id, files=files
             )
@@ -8890,7 +8891,7 @@ async def wrapper({default_args}):
             return None, set()
         storage_run_id = download_run_id or workflow_run_id
         try:
-            async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+            async with download_save_timeout():
                 await self._claim_session_download_artifacts(
                     organization_id=organization_id,
                     workflow_run_id=workflow_run_id,
@@ -19523,7 +19524,7 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
     ) -> list[FileInfo] | None:
         skipped_files: set[str] = set()
         try:
-            async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+            async with download_save_timeout():
                 await app.STORAGE.save_downloaded_files(
                     organization_id=organization_id,
                     run_id=run_download_id,
@@ -21909,7 +21910,7 @@ class PrintPageBlock(Block):
             return []
         storage_run_id = download_run_id or workflow_run_id
         try:
-            async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+            async with download_save_timeout():
                 await app.STORAGE.save_downloaded_files(
                     organization_id=organization_id,
                     run_id=storage_run_id,

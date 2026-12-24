@@ -39,7 +39,6 @@ from skyvern.constants import (
     DEFAULT_MAX_TOKENS,
     ERROR_CODE_REASONING_MAX_LENGTH,
     GET_DOWNLOADED_FILES_TIMEOUT,
-    SAVE_DOWNLOADED_FILES_TIMEOUT,
     SCRAPE_TYPE_ORDER,
     SPECIAL_FIELD_VERIFICATION_CODE,
     SPECULATIVE_COST_PERSIST_DRAIN_TIMEOUT,
@@ -168,6 +167,7 @@ from skyvern.forge.sdk.api.llm.utils import (
 )
 from skyvern.forge.sdk.api.llm.vertex_cache_manager import get_cache_manager
 from skyvern.forge.sdk.api.real_gcp import get_gcs_client
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.manager import BulkArtifactCreationRequest
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import (
@@ -11412,7 +11412,7 @@ class ForgeAgent:
                     # Keep both finalize and save inside a single timeout budget so a hung
                     # finalize call cannot block persistence forever; accept the trade-off
                     # that a very slow finalize on many files could crowd out save.
-                    async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+                    async with download_save_timeout():
                         async with settle_browser_downloads_for_context(browser_context):
                             pass
                         if list_files_before is not None and (
