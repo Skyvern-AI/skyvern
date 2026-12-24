@@ -845,6 +845,7 @@ def test_an_evicted_run_packet_keeps_block_outputs_and_downloads_through_both_pa
                     "downloads": [
                         {"artifact_id": "a_site", "file_name": "app_1.4.2_amd64.deb"},
                         {"artifact_id": "a_gen", "file_name": "release_summary.json", "generated": True},
+                        {"artifact_id": "a_pq", "file_name": "r.parquet", "row_count": 1, "empty_columns": ["name"]},
                     ],
                     "omission_notices": [
                         "registered_outputs redacted 1 item(s) containing registered secret values.",
@@ -866,6 +867,7 @@ def test_an_evicted_run_packet_keeps_block_outputs_and_downloads_through_both_pa
     assert packet["downloads"] == [
         {"file_name": "app_1.4.2_amd64.deb"},
         {"file_name": "release_summary.json", "generated": True},
+        {"file_name": "r.parquet", "row_count": 1, "empty_columns": ["name"]},
     ]
     assert packet["omission_notices"] == [
         "registered_outputs redacted 1 item(s) containing registered secret values.",

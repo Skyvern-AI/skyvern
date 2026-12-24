@@ -37,10 +37,25 @@ class ExtractionBlockYaml(UniversalBaseModel):
     max_steps_per_run: typing.Optional[int] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
     disable_cache: typing.Optional[bool] = None
-    export_enabled: typing.Optional[bool] = None
-    export_data_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
-    export_file_name: typing.Optional[str] = None
-    export_records: typing.Optional[str] = None
+    export_enabled: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    When true, the block also writes a Parquet file, which becomes one of the run's downloaded files. Parquet is the only format it writes. Its rows are the extracted_information inside this block's output (`<label>_output`): a list gives one row per item, an object gives a single row. export_records, when set, replaces it.
+    """
+
+    export_data_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = pydantic.Field(default=None)
+    """
+    The columns of the exported file, separate from data_schema: a JSON Schema array whose items are an object, one property per column. Required when export_enabled is true. Each column is filled from the row key with the same name, so every column must name a key of the rows. A data_schema that is itself the array of records, such as [{name, price}], gives one row per record with those keys. A data_schema object that holds the list, such as {items: [{name, price}]}, gives one row whose only key is items, and columns name and price would hold no data. A value of another type is written as null. The data_export block writes the same file from a list inside an earlier block's output, so that block's data_schema can stay as it is.
+    """
+
+    export_file_name: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Defaults to the label. .parquet is added unless the name already ends in it: report.csv is saved as report.csv.parquet and holds Parquet, not CSV. Inside a loop each iteration's file name ends in its number.
+    """
+
+    export_records: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Replaces this block's extracted_information as the source of the rows: a template that renders to a JSON array of objects. It is rendered before this block extracts, so it can read workflow parameters and earlier blocks' outputs, but not the result of this extraction.
+    """
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

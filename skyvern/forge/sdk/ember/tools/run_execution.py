@@ -6,6 +6,7 @@ import base64
 import codecs
 import copy
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 from urllib.parse import urlparse
 
+import pyarrow.parquet as pq
 import structlog
 from fastapi import HTTPException
 
@@ -2804,8 +2806,28 @@ def _artifact_file_name(artifact: Artifact) -> str:
     return artifact_filename_from_uri(artifact.uri) or artifact.artifact_id
 
 
-def _is_supported_document(artifact: Artifact) -> bool:
-    return os.path.splitext(_artifact_file_name(artifact))[1].lower() in SUPPORTED_DOCUMENT_EXTENSIONS
+def _artifact_suffix(artifact: Artifact) -> str:
+    return os.path.splitext(_artifact_file_name(artifact))[1].lower()
+
+
+def _parquet_shape(content: bytes) -> tuple[int, tuple[str, ...] | None]:
+    """The row count and the columns with no value in any row, from the file's footer alone."""
+    metadata = pq.read_metadata(io.BytesIO(content))
+    if not metadata.num_rows:
+        return 0, None
+    filled = {
+        column.path_in_schema
+        for group in map(metadata.row_group, range(metadata.num_row_groups))
+        for column in map(group.column, range(metadata.num_columns))
+        if (stats := column.statistics) is None or not stats.has_null_count or stats.null_count < column.num_values
+    }
+    # A list or object column is stored as one path per leaf, each under the column's own name.
+    empty = tuple(
+        name
+        for name in metadata.schema.to_arrow_schema().names
+        if not any(path == name or path.startswith(f"{name}.") for path in filled)
+    )
+    return metadata.num_rows, empty or None
 
 
 async def _read_registered_download_text(suffix: str, content: bytes) -> DocumentText | RegisteredDownloadTextError:
@@ -2917,27 +2939,31 @@ async def _capture_registered_artifact_evidence(
         artifacts = []
     entries: list[RegisteredArtifactEntry] = []
     notices: list[str] = []
-    documents = [artifact for artifact in artifacts if _is_supported_document(artifact)]
+    documents = [artifact for artifact in artifacts if _artifact_suffix(artifact) in SUPPORTED_DOCUMENT_EXTENSIONS]
+    parquet_files = [artifact for artifact in artifacts if _artifact_suffix(artifact) == ".parquet"]
     if len(documents) > _MAX_REGISTERED_ARTIFACTS:
         notices.append(DOWNLOAD_TEXT_PAST_FILE_LIMIT)
-    readable_ids = {artifact.artifact_id for artifact in documents[:_MAX_REGISTERED_ARTIFACTS]}
+    readable_ids = {
+        artifact.artifact_id
+        for artifact in (*documents[:_MAX_REGISTERED_ARTIFACTS], *parquet_files[:_MAX_REGISTERED_ARTIFACTS])
+    }
     total_chars = 0
     stopped: str | None = None
     for artifact in artifacts:
-        file_name = _artifact_file_name(artifact)
-        suffix = os.path.splitext(file_name)[1].lower()
-        entry = RegisteredArtifactEntry(artifact_id=artifact.artifact_id, file_name=file_name)
+        suffix = _artifact_suffix(artifact)
+        is_parquet = suffix == ".parquet"
+        entry = RegisteredArtifactEntry(artifact_id=artifact.artifact_id, file_name=_artifact_file_name(artifact))
         if artifact.artifact_id not in readable_ids:
             entries.append(entry)
             continue
-        if withhold_text:
+        if withhold_text and not is_parquet:
             append_omission_notice(notices, DOWNLOAD_TEXT_WITHHELD)
             entries.append(entry)
             continue
         if stopped is None and ctx.ember_total_timeout_exceeded:
             stopped = DOWNLOAD_TEXT_AFTER_TIME_LIMIT
         skipped = stopped
-        if skipped is None and total_chars >= _MAX_REGISTERED_ARTIFACT_TEXT_CHARS:
+        if skipped is None and not is_parquet and total_chars >= _MAX_REGISTERED_ARTIFACT_TEXT_CHARS:
             skipped = DOWNLOAD_TEXT_PAST_CHAR_LIMIT
         if (
             skipped is None
@@ -2962,6 +2988,10 @@ async def _capture_registered_artifact_evidence(
             entries.append(entry)
             continue
         try:
+            if is_parquet:
+                row_count, empty_columns = _parquet_shape(artifact_bytes)
+                entries.append(replace(entry, row_count=row_count, empty_columns=empty_columns))
+                continue
             read = await _read_registered_download_text(suffix, artifact_bytes)
         except FileParseTimeout:
             # ponytail: the timed-out parse thread keeps running, so later files are not parsed behind it.
@@ -8932,6 +8962,8 @@ def _packet_downloads(
                 char_count=entry.char_count if entry else None,
                 truncated=entry.truncated if entry else None,
                 text_layer_problem=entry.text_layer_problem if entry else None,
+                row_count=entry.row_count if entry else None,
+                empty_columns=list(entry.empty_columns) if entry and entry.empty_columns else None,
                 error=entry.error if entry else None,
             )
         )

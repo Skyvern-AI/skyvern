@@ -1448,6 +1448,15 @@ def project_build_test_packet_for_llm(
                     max_chars=_BUILD_TEST_DOWNLOAD_TEXT_MAX_CHARS,
                     notices=notices,
                 ),
+                "empty_columns": _compacted(
+                    [_clipped_120(name) or "" for name in download.empty_columns],
+                    _BUILD_TEST_LABEL_MAX_ITEMS,
+                    field_name="downloads[].empty_columns",
+                    notices=notices,
+                    keep="first",
+                )
+                if download.empty_columns
+                else None,
             }
         )
         for download in packet.downloads[:_BUILD_TEST_DOWNLOAD_MAX_ITEMS]

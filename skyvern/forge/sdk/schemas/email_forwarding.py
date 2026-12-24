@@ -2,6 +2,7 @@ import json
 import re
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -33,6 +34,29 @@ class ForwardingAddressStatus(StrEnum):
     ACTIVE = "active"
     DISABLED = "disabled"
     REVOKED = "revoked"
+
+
+class ManagedAddressSetup(BaseModel):
+    """Whether a saved login receives its codes at a live Skyvern address. Never carries the address."""
+
+    status: Literal["ready", "setup_required", "unavailable"]
+    reason: (
+        Literal[
+            "address_detached",
+            "other_code_method",
+            "not_offered",
+            "plan",
+            "role_denied",
+            "login_not_accessible",
+            "login_read_only",
+            "address_disabled",
+            "address_revoked",
+            "address_limit",
+            "check_failed",
+        ]
+        | None
+    ) = None
+    code_method: Literal["authenticator", "email", "text", "none", "unknown"] = "unknown"
 
 
 class InboundEmailCategory(StrEnum):

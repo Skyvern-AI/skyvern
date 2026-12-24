@@ -56,6 +56,7 @@ EXPECTED_CHAT_POST_FLAGS = {
     "supports_credential_delete_card": True,
     "supports_connection_card": True,
     "supports_demonstration_offer": False,
+    "supports_workflow_copy_card": False,
     "client_detached": True,
     "refuse_if_turn_running": True,
 }

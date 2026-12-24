@@ -1470,6 +1470,7 @@ class EmberContext(AgentContext):
     client_supports_credential_pause_recovery: bool = False
     client_supports_account_question_part: bool = False
     client_supports_credential_generation: bool = False
+    client_supports_credential_email_setup: bool = False
     credential_recovery_token_digest: str | None = field(default=None, repr=False)
     credential_recovery_armed: bool = False
     # One update card (add an authenticator, or replace values a site refused) may follow an answered
@@ -1502,6 +1503,7 @@ class EmberContext(AgentContext):
     # Set once background naming renames the placeholder, so a title the model mints afterwards on
     # this turn is recognised as a mint rather than a rename.
     agent_named_title: str | None = field(init=False, default=None)
+    agent_naming_task: asyncio.Task[str | None] | None = field(init=False, default=None, repr=False)
     # The saved row's title as the turn opened. Independent of the saved YAML, which a workflow with
     # no blocks does not have, and of the submitted canvas, which can carry an unsaved rename.
     opening_workflow_title: str | None = None

@@ -834,6 +834,13 @@ def _format_chat_history(chat_history: list[EmberChatHistoryMessage]) -> str:
                     else {"interaction_id": interaction.interaction_id, "status": interaction.status}
                 )
                 lines.append(f"organization skill review: {json.dumps(summary)}")
+            elif interaction.workflow_copy_review is not None:
+                summary = (
+                    interaction.tool_result()
+                    if interaction.status == "resolved"
+                    else {"interaction_id": interaction.interaction_id, "status": interaction.status}
+                )
+                lines.append(f"saved workflow copy review: {json.dumps(summary)}")
             elif interaction.status == "resolved":
                 lines.append(f"user question result: {json.dumps(interaction.tool_result())}")
             else:
@@ -5608,6 +5615,7 @@ async def _run_ember_turn_impl(
         client_supports_credential_pause_recovery=chat_request.supports_credential_pause_recovery,
         client_supports_account_question_part=chat_request.supports_account_question_part,
         client_supports_credential_generation=chat_request.supports_credential_generation,
+        client_supports_credential_email_setup=chat_request.supports_credential_email_setup,
         credential_recovery_armed=chat_request.client_detached,
         credential_recovery_token_digest=credential_recovery_token_digest(
             chat_request.credential_recovery_token.get_secret_value()
@@ -6085,6 +6093,7 @@ async def _run_ember_turn_impl(
             supports_demonstration_offer=chat_request.supports_demonstration_offer,
             supports_credential_delete_card=chat_request.supports_credential_delete_card,
             supports_skill_write_card=chat_request.supports_skill_write_card,
+            supports_workflow_copy_card=chat_request.supports_workflow_copy_card,
             unattended=(principal := get_request_principal()) is not None and principal.unattended,
             browser_code_available=browser_code_mode != EmberBrowserCodeMode.OFF
             and ember_config.authoring_capability.code_blocks,
