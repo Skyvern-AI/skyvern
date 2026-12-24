@@ -373,6 +373,8 @@ When someone leaves, remove them here and [rotate the API key](#rotate-your-key)
 
 - **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama, OpenRouter or Gemini models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
 
+  **Smart LLM** and **Fast LLM** are pickers with a **Search models** box: type part of a name or ID to narrow the list. Under **Custom LLMs**, **Provider** set to **OpenRouter** turns **Model ID** into the same picker, listing OpenRouter's public model catalog; you can still type an ID the list doesn't offer.
+
   Under **Advanced parameters** on a custom model, Skyvern refuses names it sets itself and names that would send the call somewhere other than its **API Base**: `model`, `messages`, `api_key`, `api_base`, `api_version`, `model_info`, `custom_llm_provider`, `drop_params`, `stream`, `tools`, `base_url`, `fallbacks`, `context_window_fallback_dict`, `model_list`, `deployment_id` and `azure`. Change a saved model's **Provider** or **API Base** and Skyvern asks for the **API Key**, and any header values under `extra_headers`, again, because the stored ones belong to the old endpoint.
 - **Labels** appears when labels are turned on for your organization.
 

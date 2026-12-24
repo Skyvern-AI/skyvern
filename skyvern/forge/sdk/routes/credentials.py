@@ -779,6 +779,54 @@ async def send_totp_code(
     return created
 
 
+def _otp_code_references(code: TOTPCode) -> set[tuple[str, str]]:
+    """A code's run and task references; its workflow only when it has neither, since runs name their own workflow."""
+    references = {
+        (kind, value) for kind, value in (("workflow_run_id", code.workflow_run_id), ("task_id", code.task_id)) if value
+    }
+    if not references and code.workflow_id:
+        references.add(("workflow_id", code.workflow_id))
+    return references
+
+
+async def _otp_codes_with_usable_credentials(
+    principal: RequestPrincipal | None,
+    organization_id: str,
+    codes: list[TOTPCode],
+    *,
+    searched_identifier: str | None,
+) -> list[TOTPCode]:
+    filed = {normalize_identifier(code.totp_identifier) for code in codes}
+    # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
+    searched = (
+        {normalize_identifier(searched_identifier)} if searched_identifier and "@" in searched_identifier else set()
+    )
+    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+        filed | searched, organization_id
+    )
+    searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
+    references_by_code = {code.totp_code_id: _otp_code_references(code) for code in codes}
+    bound_credential_ids = await app.AGENT_FUNCTION.credential_ids_bound_to_workflow_references(
+        organization_id, set().union(*references_by_code.values())
+    )
+    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
+        principal,
+        "credential.use",
+        set().union(*credential_ids_by_identifier.values(), *(ids for ids in bound_credential_ids.values() if ids)),
+    )
+    usable: list[TOTPCode] = []
+    for code in codes:
+        required = [bound_credential_ids.get(reference) for reference in references_by_code[code.totp_code_id]]
+        identifier_ids = searched_ids | credential_ids_by_identifier.get(
+            normalize_identifier(code.totp_identifier), set()
+        )
+        if identifier_ids:
+            required.append(identifier_ids)
+        if required and all(ids is not None and ids <= allowed_credential_ids for ids in required):
+            usable.append(code)
+    return usable
+
+
 @base_router.get(
     "/credentials/totp",
     response_model=list[TOTPCode],
@@ -875,29 +923,9 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
-            filed = {normalize_identifier(code.totp_identifier) for code in page}
-            # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
-            searched = {normalize_identifier(totp_identifier)} if totp_identifier and "@" in totp_identifier else set()
-            credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-                filed | searched, curr_org.organization_id
+            page = await _otp_codes_with_usable_credentials(
+                principal, curr_org.organization_id, page, searched_identifier=totp_identifier
             )
-            searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
-            credential_ids = set().union(*credential_ids_by_identifier.values())
-            allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-                principal, "credential.use", credential_ids
-            )
-            page = [
-                code
-                for code in page
-                if (
-                    linked_ids <= allowed_credential_ids
-                    if (
-                        linked_ids := searched_ids
-                        | credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier), set())
-                    )
-                    else code.workflow_id or code.workflow_run_id or code.task_id
-                )
-            ]
 
         codes.extend(page)
         if page_length < page_limit:
