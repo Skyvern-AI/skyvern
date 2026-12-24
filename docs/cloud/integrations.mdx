@@ -150,7 +150,7 @@ While **Send me a daily summary at** is ticked, Skyvern puts one summary into yo
 
 **See all archived emails** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. On a day with nothing archived, the summary says so and tells you how many new emails Skyvern checked and left in your inbox. Its link then reads **See what Skyvern kept and why**.
 
-**Send me a daily summary at** is also on the running filter's page, so you can change the hour or turn the summary off there. After a change, the next summary comes at the new hour. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
+**Send me a daily summary at** is also on the running filter's page, so you can change the hour or turn the summary off there. After a change, the next summary comes at the new hour: on the same day when that hour is still to come, even if one already came at the old hour. A second summary on one day lists no email an earlier summary listed. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
 
 **What it does in Gmail**
 
@@ -419,7 +419,7 @@ The four **Credentials** rows let agents log in with secrets you already keep el
 | 1Password | **Service Account Token** (starts with `ops_`). The dialog walks you through creating one. |
 | Bitwarden | **Email** and **Master Password** of the Bitwarden account. |
 | Azure Key Vault | **Tenant ID**, **Client ID** and **Client Secret** of an app registration that can read the vault. |
-| Custom Credential Service | **API Base URL** and **API Token** of your service. Click **Test Connection** before you save. |
+| Custom Credential Service | **API Base URL**, which must start with `https://`, and **API Token** of your service. Click **Test Connection** before you save. |
 
 For 1Password, Skyvern checks the token against 1Password before it saves it. A token that 1Password rejects, or that takes more than ten seconds to check, is not saved: the reason appears under **Service Account Token** and the token you had keeps working.
 
