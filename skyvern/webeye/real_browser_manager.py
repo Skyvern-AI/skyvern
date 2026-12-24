@@ -55,7 +55,7 @@ from skyvern.forge.sdk.streaming.registries import (
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.browser_settings import BrowserSettingsSource, requested_timezone_id
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, read_browser_type
-from skyvern.utils.redacted_input_values import redacted_value_pattern_source
+from skyvern.utils.redacted_input_values import redacted_value_pattern_source, scrub_redacted_values_from_har
 from skyvern.utils.run_data_scrub import scrub_shared_console_log
 from skyvern.utils.secret_redaction import REDACTION_FAILED_STUB
 from skyvern.webeye.browser_acquisition_sample import (
@@ -2419,7 +2419,23 @@ class RealBrowserManager(BrowserManager):
             path = browser_state.browser_artifacts.har_path
             if path and os.path.exists(path=path):
                 with open(path, "rb") as f:
-                    return f.read()
+                    har_data = f.read()
+                try:
+                    values = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_browser(
+                        browser_state, workflow_run_id or None
+                    )
+                    if not values:
+                        return har_data
+                    return await asyncio.to_thread(scrub_redacted_values_from_har, har_data, values)
+                except Exception as error:
+                    # Only the type: the text of an error can quote the recording.
+                    LOG.warning(
+                        "Network recording scrub failed; storing no recording",
+                        workflow_run_id=workflow_run_id or None,
+                        task_id=task_id or None,
+                        error_type=type(error).__name__,
+                    )
+                    return b""
         LOG.warning(
             "HAR data not found for task",
             task_id=task_id,

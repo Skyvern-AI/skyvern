@@ -3397,6 +3397,16 @@ class _RetiredRedactionStore:
         self.lock = threading.Lock()
 
 
+@dataclass(frozen=True, repr=False)
+class _BrowserRun:
+    """One run that used a browser, for the scrub of a file that all its runs wrote into."""
+
+    run_id: str
+    secrets: dict[str, Any]
+    runtime_otp_values: set[str]
+    redacted_values: frozenset[str]
+
+
 class WorkflowContextManager:
     aws_client: AsyncAWSClient
     workflow_run_contexts: dict[str, WorkflowRunContext]
@@ -3416,9 +3426,7 @@ class WorkflowContextManager:
         return _RetiredRedactionStore()
 
     @functools.cached_property
-    def _run_secrets_by_browser(
-        self,
-    ) -> weakref.WeakKeyDictionary["BrowserState", list[tuple[str, dict[str, Any], set[str]]]]:
+    def _runs_by_browser(self) -> weakref.WeakKeyDictionary["BrowserState", list[_BrowserRun]]:
         return weakref.WeakKeyDictionary()
 
     def _validate_workflow_run_context(self, workflow_run_id: str) -> None:
@@ -3648,9 +3656,11 @@ class WorkflowContextManager:
     def note_browser_use(self, browser_state: "BrowserState", workflow_run_id: str | None) -> None:
         if not workflow_run_id or (context := self.workflow_run_contexts.get(workflow_run_id)) is None:
             return
-        runs = self._run_secrets_by_browser.setdefault(browser_state, [])
-        if all(secrets is not context.secrets for _, secrets, _ in runs):
-            runs.append((workflow_run_id, context.secrets, context.runtime_otp_values))
+        runs = self._runs_by_browser.setdefault(browser_state, [])
+        if all(run.secrets is not context.secrets for run in runs):
+            runs.append(
+                _BrowserRun(workflow_run_id, context.secrets, context.runtime_otp_values, context.redacted_values)
+            )
 
     def shared_browser_secret_values(self, browser_state: "BrowserState", workflow_run_id: str | None) -> set[str]:
         """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when no
@@ -3659,17 +3669,17 @@ class WorkflowContextManager:
             settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS or self.artifact_redaction_enabled(workflow_run_id)
         ):
             return set()
-        runs = self._run_secrets_by_browser.get(browser_state, [])
-        if all(run_id == workflow_run_id for run_id, _, _ in runs):
+        runs = self._runs_by_browser.get(browser_state, [])
+        if all(run.run_id == workflow_run_id for run in runs):
             return set()
         # The run's own scrub comes later. A shorter value replaced inside its sign-in link would hide the link from it.
         values = self.get_secret_values_for_run(workflow_run_id) | self.runtime_secret_values_for_artifacts()
-        for _, secrets, codes in runs:
-            saved = _saved_credential_values(secrets, codes)
+        for run in runs:
+            saved = _saved_credential_values(run.secrets, run.runtime_otp_values)
             values |= saved
             # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
             # last digit touches the value.
-            loaded = collect_secret_values_at_any_length(secrets, codes)
+            loaded = collect_secret_values_at_any_length(run.secrets, run.runtime_otp_values)
             values.update(
                 value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
             )
@@ -3679,6 +3689,18 @@ class WorkflowContextManager:
         """Values of the run's inputs marked redacted, for the stored-text, log and on-screen covers only."""
         context = self.redaction_inputs_for_run(workflow_run_id)
         return context.redacted_values if context is not None else frozenset()
+
+    def redacted_values_for_browser(self, browser_state: "BrowserState", workflow_run_id: str | None) -> frozenset[str]:
+        """Values of the inputs marked redacted or secret of all runs that used the browser, for its network recording.
+        Raises for a run that is not known here: its values would stay in the recording."""
+        if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+            return frozenset()
+        runs = self._runs_by_browser.get(browser_state, [])
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        if context is None and workflow_run_id and all(run.run_id != workflow_run_id for run in runs):
+            raise WorkflowRunContextNotInitialized(workflow_run_id=workflow_run_id)
+        values = context.redacted_values if context is not None else frozenset()
+        return values.union(*(run.redacted_values for run in runs))
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()
