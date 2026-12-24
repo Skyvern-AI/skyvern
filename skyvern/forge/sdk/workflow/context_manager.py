@@ -605,6 +605,32 @@ def _register_secret_value(secrets: dict[str, Any], value: str) -> bool:
     return True
 
 
+def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: list[str]) -> Any:
+    if isinstance(data, str):
+        if data in secret_values:
+            return mask
+        for secret in substrings:
+            data = data.replace(secret, mask)
+        return data
+    # Keys are masked as well as values: authored code is free to build {code: True}, and a
+    # key carrying a secret is as readable in stored output as a value carrying one. Two keys
+    # that both mask to the same string collapse into one entry, which is preferred to leaking.
+    if isinstance(data, dict):
+        return {
+            _mask_values(key, mask, secret_values, substrings): _mask_values(value, mask, secret_values, substrings)
+            for key, value in data.items()
+        }
+    if isinstance(data, list):
+        return [_mask_values(item, mask, secret_values, substrings) for item in data]
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        # A numeric secret decoded from `| json` arrives as a number; the redactor's floor keeps counts and years.
+        text = str(data)
+        digits = text.lstrip("-").replace(".", "")
+        if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
+            return mask
+    return data
+
+
 def _json_leaves(rendered: str) -> list[str] | None:
     if not (rendered.startswith(_JSON_TYPE_MARKER) and rendered.endswith(_JSON_TYPE_MARKER)):
         return None
@@ -1704,35 +1730,13 @@ class WorkflowRunContext:
         if not secret_values:
             return data
 
-        if isinstance(data, str):
-            if data in secret_values:
-                return mask
-            result = data
-            # Longest first: a registered slice of a secret masked before it would leave the rest behind.
-            for secret in sorted(secret_values, key=len, reverse=True):
-                if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH:
-                    result = result.replace(secret, mask)
-            return result
-        elif isinstance(data, (dict, list)):
-
-            def mask_item(value: Any) -> Any:
-                if excluded_secret_ids is None:
-                    return self.mask_secrets_in_data(value, mask)
-                return self.mask_secrets_in_data(value, mask, excluded_secret_ids=excluded_secret_ids)
-
-            # Keys are masked as well as values: authored code is free to build {code: True}, and a
-            # key carrying a secret is as readable in stored output as a value carrying one. Two keys
-            # that both mask to the same string collapse into one entry, which is preferred to leaking.
-            if isinstance(data, dict):
-                return {mask_item(key): mask_item(value) for key, value in data.items()}
-            return [mask_item(item) for item in data]
-        elif isinstance(data, (int, float)) and not isinstance(data, bool):
-            # A numeric secret decoded from `| json` arrives as a number; the redactor's floor keeps counts and years.
-            text = str(data)
-            digits = text.lstrip("-").replace(".", "")
-            if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
-                return mask
-        return data
+        # Longest first: a registered slice of a secret masked before it would leave the rest behind.
+        substrings = [
+            secret
+            for secret in sorted(secret_values, key=len, reverse=True)
+            if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH
+        ]
+        return _mask_values(data, mask, secret_values, substrings)
 
     def build_workflow_run_summary(self) -> dict[str, Any]:
         """
