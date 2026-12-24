@@ -5854,7 +5854,7 @@ PENDING_MARKER_JS = (
 # What the probe reports when a child frame could not be read in time. A non-empty string is what the
 # finish gate treats as "still in flight", so this is the fail-closed answer expressed in the contract
 # the caller already has, rather than a third return type every caller would have to learn.
-PENDING_MARKER_UNKNOWN_FRAME = "a frame of this page did not respond in time to confirm it is not still submitting"
+PENDING_MARKER_UNKNOWN_FRAME = "unknown, because its frame did not respond in time"
 
 
 _ARIA_BUSY_SUFFIX = " (aria-busy)"
@@ -27887,12 +27887,19 @@ def build_browser_tools(
         """
         if named == typed:
             return typed
+        handle = tagged = None
         try:
             handle = await realm.query_selector(named)
-            return (await _resolve_handle_selector(realm, handle) if handle else None) or typed
+            tagged = await _resolve_handle_selector(realm, handle) if handle else None
         except Exception:
-            LOG.debug("taskv3 could not tag a whole-text match", exc_info=True)
-            return typed
+            LOG.debug("taskv3 whole-text match could not be read", exc_info=True)
+        finally:
+            if handle is not None:
+                with contextlib.suppress(Exception):
+                    await handle.dispose()
+        if tagged is None:
+            LOG.warning("taskv3 pending-submit watch cannot follow a whole-text match", matched=handle is not None)
+        return tagged or typed
 
     # Which tools leave work a reload would discard, and which leave something that may still be in
     # flight. The loop decides what counts as a submit; this only records WHERE the click landed.

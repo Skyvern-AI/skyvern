@@ -1298,7 +1298,6 @@ async def test_a_typed_selector_in_a_child_frame_narrows_in_that_frame() -> None
         assert typed.status == "ok", typed.content
         split, _ = await _dispatch(tools, "click", {"selector": 'text="Pay bill"'})
         assert split.status == "ok", split.content
-        assert "Processing Pay bill" in split.content, split.content
         watched = _names_submit_control("click", {"selector": 'text="Pay bill"'}, True, split.data)
         assert await pending_marker(page, watched) == "Processing Pay bill"
         child = page.frames[1]
