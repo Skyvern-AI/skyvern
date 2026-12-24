@@ -33,6 +33,7 @@ from skyvern.forge.sdk.services.org_auth_service import (
     _API_KEY_VALIDATION_MAX_RETRIES,
     _API_KEY_VALIDATION_RETRY_DELAY_SECONDS,
     _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE,
+    record_api_key_hint,
     resolve_org_from_api_key,
     revalidate_api_key_state,
 )
@@ -468,6 +469,7 @@ async def validate_mcp_api_key(
             await asyncio.sleep(_RETRY_DELAY_SECONDS)
         try:
             if cached_api_key_validation is not None:
+                record_api_key_hint(api_key)
                 await revalidate_api_key_state(
                     get_auth_db(),
                     organization_id=cached_api_key_validation.organization_id,
