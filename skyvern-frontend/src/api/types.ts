@@ -527,6 +527,11 @@ export interface MicrosoftOAuthCredential {
   scopes_granted?: string[] | string | null;
   scopes?: string[] | string | null;
   valid?: boolean | null;
+  is_shared?: boolean;
+  can_make_personal?: boolean;
+  can_share?: boolean;
+  shared_by?: string;
+  connected_by_you?: boolean;
   action_fit?: Record<string, "yes" | "no" | "unknown">;
   created_at: string;
   modified_at: string;
@@ -540,6 +545,8 @@ export interface MicrosoftOAuthCredentialResponse {
 export interface MicrosoftOAuthCredentialListResponse {
   credentials: MicrosoftOAuthCredential[];
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
+  connected_by_you?: Record<string, boolean>;
+  shared_by?: Record<string, string>;
 }
 
 export type MicrosoftOAuthScopeProfile = string;

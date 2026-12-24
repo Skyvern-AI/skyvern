@@ -7,7 +7,9 @@ import type {
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useToast } from "@/components/ui/use-toast";
+import { SharedMailboxPermissionDialog } from "@/components/SharedMailboxPermissionDialog";
 import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
+import { useMicrosoftReconnectPolicy } from "@/hooks/useMicrosoftReconnectPolicy";
 import {
   googleAccountConnectedToast,
   hasGoogleOAuthCredentialScopes,
@@ -113,7 +115,7 @@ function OutlookWriteConnect({
   scopeProfile,
   permission,
   canAuthorize,
-  signIn: { connect, waiting },
+  signIn: { connect, waiting, confirmation },
   onStart,
 }: {
   label: string;
@@ -125,9 +127,9 @@ function OutlookWriteConnect({
   onStart: () => void;
 }) {
   const upgradeLabel = `Enable ${permission}`;
-  const start = (credentialId?: string) => {
+  const start = (credential?: MicrosoftOAuthCredential) => {
     onStart();
-    void connect(credentialId, scopeProfile);
+    void connect(credential, scopeProfile);
   };
   const title = canAuthorize
     ? undefined
@@ -153,7 +155,7 @@ function OutlookWriteConnect({
             aria-label={`${upgradeLabel} for ${credential.credential_name}${credential.email_address ? ` (${credential.email_address})` : ""}`}
             disabled={!canAuthorize || waiting}
             title={title}
-            onClick={() => start(credential.id)}
+            onClick={() => start(credential)}
           >
             {upgradeLabel}
           </button>
@@ -172,6 +174,7 @@ function OutlookWriteConnect({
             ? "Waiting for sign-in…"
             : label}
       </button>
+      <SharedMailboxPermissionDialog {...confirmation} />
     </>
   );
 }
@@ -265,9 +268,9 @@ function ConnectionCardBody({
   const microsoft = useMicrosoftOAuthCredentials({
     enabled: !isGoogle,
     includeEmail: true,
-    outlookSendOnly: card.scopeProfile === "outlook_mail_send",
     outlookOrganizeOnly: outlookOrganize,
   });
+  const reconnectPolicy = useMicrosoftReconnectPolicy();
   const canGoogleAuthorize = useHasCapability("google_oauth.authorize");
   const canMicrosoftAuthorize = useHasCapability("microsoft_oauth.authorize");
   const canAuthorize = isGoogle ? canGoogleAuthorize : canMicrosoftAuthorize;
@@ -397,6 +400,9 @@ function ConnectionCardBody({
     ? microsoft.credentials.filter(
         (credential) =>
           !outlookWriteSignIn.noIdentity.has(credential.id) &&
+          ["allowed", "confirm"].includes(
+            reconnectPolicy(credential, card.scopeProfile ?? "outlook_mail"),
+          ) &&
           isMicrosoftOAuthCredentialActive(credential) &&
           hasMicrosoftOAuthCredentialScopes(
             credential,

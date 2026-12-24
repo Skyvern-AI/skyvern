@@ -14,6 +14,9 @@ import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useGoogleConnectInPlace } from "@/hooks/useGoogleConnectInPlace";
 import { useOAuthCredentialAutoFill } from "@/routes/workflows/editor/hooks/useOAuthCredentialAutoFill";
 import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
+import { useMicrosoftReconnectPolicy } from "@/hooks/useMicrosoftReconnectPolicy";
+import type { MicrosoftOAuthCredential } from "@/api/types";
+import { SharedMailboxPermissionDialog } from "@/components/SharedMailboxPermissionDialog";
 import {
   getGoogleOAuthCredentialScopesGranted,
   hasGoogleOAuthCredentialScopes,
@@ -68,6 +71,7 @@ export type PickerAccount = {
   providerHint?: string;
   accountRecorded?: boolean;
   organizeUnavailable?: boolean;
+  microsoft?: MicrosoftOAuthCredential;
 };
 
 const CONNECT_OPTION = "__connect__";
@@ -104,7 +108,6 @@ function useOAuthAccounts(
   const microsoft = useMicrosoftOAuthCredentials({
     enabled: provider === "microsoft",
     includeEmail: true,
-    outlookSendOnly: updatesEnabled && actionKey === "outlook.send_email",
     outlookOrganizeOnly: OUTLOOK_ORGANIZE_ACTIONS.has(actionKey),
   });
   const connections = useOAuthConnections(
@@ -194,6 +197,7 @@ function useOAuthAccounts(
         fit: updatesEnabled
           ? (credential.action_fit?.[actionKey] ?? "unknown")
           : "unknown",
+        microsoft: credential,
       })),
   };
 }
@@ -265,6 +269,7 @@ function OAuthAccountPicker({
     OUTLOOK_ORGANIZE_ACTIONS.has(actionKey);
   const canAuthorize = useHasCapability("google_oauth.authorize");
   const canAuthorizeMicrosoft = useHasCapability("microsoft_oauth.authorize");
+  const reconnectPolicy = useMicrosoftReconnectPolicy();
   const activeOrgId = useActiveOrgId();
   const mutationLocked = useWorkflowYamlEditorStore(selectEditorMutationLocked);
   const [confirmAccount, setConfirmAccount] = useState<string | null>(null);
@@ -361,6 +366,21 @@ function OAuthAccountPicker({
   const actionName = entry.actions
     ?.find((item) => `${entry.id}.${item.id}` === actionKey)
     ?.name.toLowerCase();
+  const outlookProfile =
+    actionKey === "outlook.send_email"
+      ? "outlook_mail_send"
+      : OUTLOOK_ORGANIZE_ACTIONS.has(actionKey)
+        ? "outlook_mail_organize"
+        : "outlook_mail";
+  const reconnectBlocked = (account: PickerAccount) => {
+    if (entry.id !== "outlook" || !account.microsoft) return null;
+    const policy = reconnectPolicy(account.microsoft, outlookProfile);
+    if (policy === "not_yours")
+      return "Only the person who connected this account can reconnect it.";
+    if (policy === "personal_first")
+      return "Make this account personal on Integrations first.";
+    return null;
+  };
   const problem = (account: PickerAccount) =>
     account.organizeUnavailable
       ? "Gmail organization is unavailable for Google accounts."
@@ -382,12 +402,8 @@ function OAuthAccountPicker({
       orgAtConnect.current = activeOrgId;
       nodeAtConnect.current = nodeId;
       void microsoftConnect.connect(
-        credentialId,
-        actionKey === "outlook.send_email"
-          ? "outlook_mail_send"
-          : OUTLOOK_ORGANIZE_ACTIONS.has(actionKey)
-            ? "outlook_mail_organize"
-            : "outlook_mail",
+        accounts.find((item) => item.id === credentialId)?.microsoft,
+        outlookProfile,
       );
       return;
     }
@@ -505,12 +521,16 @@ function OAuthAccountPicker({
               ? (accountProblem ?? hint ?? account.providerHint)
               : (hint ?? account.providerHint);
             if (updatesEnabled && accountProblem) {
+              const blocked = needsNewAccount.has(account.id)
+                ? null
+                : reconnectBlocked(account);
               return (
                 <CustomSelectItem
                   key={account.id}
                   value={`${RECONNECT_PREFIX}${account.id}`}
                   disabled={
                     account.organizeUnavailable ||
+                    blocked !== null ||
                     (entry.oauthProvider === "google"
                       ? !canAuthorize
                       : entry.id === "outlook" && !canAuthorizeMicrosoft)
@@ -523,6 +543,7 @@ function OAuthAccountPicker({
                       <SelectItemText>{account.label}</SelectItemText>
                       <p className="text-xs text-muted-foreground">
                         {accountProblem}
+                        {blocked ? `. ${blocked}` : null}
                       </p>
                       {account.providerHint ? (
                         <p className="text-xs text-muted-foreground">
@@ -577,6 +598,7 @@ function OAuthAccountPicker({
           </SelectItem>
         </SelectContent>
       </Select>
+      <SharedMailboxPermissionDialog {...microsoftConnect.confirmation} />
       <ConfirmDialog
         open={confirmAccount !== null}
         onOpenChange={(open) => {
