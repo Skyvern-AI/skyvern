@@ -93,7 +93,7 @@ def _remove_active_content(soup: BeautifulSoup) -> None:
 
 
 class _TextReader(HTMLParser):
-    """Reads the text of an HTML email in one pass."""
+    """Reads the text of an HTML email in one pass. BeautifulSoup can nest what follows a `<br/>` inside that tag."""
 
     def __init__(self) -> None:
         super().__init__()
