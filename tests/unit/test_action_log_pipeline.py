@@ -269,6 +269,11 @@ def test_action_log_read_cursor_advances_without_replaying_prior_rows(monkeypatc
     assert list_artifacts.await_args_list[1].kwargs["created_after"] == expected_created_after
     assert list_artifacts.await_args_list[1].kwargs["artifact_id_after"] == artifacts[1].artifact_id
 
+    monkeypatch.setattr(forge_app.AGENT_FUNCTION, "can_access_browser_session_artifacts", AsyncMock(return_value=False))
+    denied = client.get(f"/v1/browser_sessions/{SESSION_ID}/action_logs")
+    assert denied.status_code == 403
+    assert denied.json() == {"detail": {"code": "browser_session_artifacts_forbidden"}}
+
 
 @pytest.mark.asyncio
 async def test_action_log_artifacts_skip_dedup_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
