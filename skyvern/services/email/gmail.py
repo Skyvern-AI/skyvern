@@ -1,9 +1,11 @@
+import asyncio
 import base64
 import binascii
 import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
@@ -37,6 +39,13 @@ GMAIL_SEND_TIMEOUT_SECONDS = 120.0
 GMAIL_MAX_MESSAGE_BYTES = 35 * 1024 * 1024
 # Gmail limits the requests that a mailbox takes at a time, but names no number.
 _READS_AT_ONCE = 4
+# About 1,200 recipients with their names. Some longer lists take very long to read.
+_MAX_RECIPIENTS_CHARS = 64 * 1024
+_QUOTED = r'"(?:[^"\\]|\\.)*"'
+# A comma in a quoted name, a comment or angle brackets does not end a recipient.
+_WHOLE_RECIPIENTS = re.compile(
+    rf'(?:(?:[^",(<]|{_QUOTED}|\((?:[^()]|\([^()]*\))*\)|<(?:[^"<>]|{_QUOTED})*>)*,)*', re.DOTALL
+)
 # google.rpc.Code names: the only provider text kept from a rejected send.
 _GOOGLE_RPC_CODES = frozenset(
     {
@@ -227,6 +236,22 @@ def first_header(payload: dict[str, Any], name: str) -> str:
     )
 
 
+def _sender(header: str) -> tuple[str, str]:
+    """The name and the address. Both are empty if Python cannot read them."""
+    with suppress(Exception):
+        return parseaddr(header)
+    return "", ""
+
+
+def _recipients(header: str) -> list[str]:
+    if len(header) > _MAX_RECIPIENTS_CHARS:
+        whole = _WHOLE_RECIPIENTS.match(header, 0, _MAX_RECIPIENTS_CHARS)
+        header = whole[0][:-1] if whole else ""
+    with suppress(Exception):
+        return [address for _, address in getaddresses([header]) if address]
+    return []
+
+
 def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
     domain = from_email.rpartition("@")[2]
     mailbox_domain = first_header(payload, "delivered-to").strip().lower().rpartition("@")[2]
@@ -291,7 +316,7 @@ def _group_sender(payload: dict[str, Any], headers: dict[str, str], from_email: 
         or f"<{from_email.replace('@', '.')}>" not in (headers.get("list-id") or "").lower()
     ):
         return None
-    return parseaddr(headers.get("x-original-from") or "")[1] or None
+    return _sender(headers.get("x-original-from") or "")[1] or None
 
 
 def _date_header_to_iso(value: str | None) -> str | None:
@@ -299,11 +324,11 @@ def _date_header_to_iso(value: str | None) -> str | None:
         return None
     try:
         parsed = parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).isoformat()
 
 
 def _message_from_gmail(
@@ -315,7 +340,7 @@ def _message_from_gmail(
     raw_payload = message.get("payload")
     payload = raw_payload if isinstance(raw_payload, dict) else {}
     headers = _headers(payload)
-    from_name, from_email = parseaddr(headers.get("from") or "")
+    from_name, from_email = _sender(headers.get("from") or "")
     body_text = ""
     body_html = None
     if include_body:
@@ -336,8 +361,8 @@ def _message_from_gmail(
         group_sender_email=_group_sender(payload, headers, from_email.lower()),
         is_from_colleague=_is_from_colleague(payload, headers, from_email.lower()),
         from_name=from_name or None,
-        to=[address for _, address in getaddresses([headers.get("to") or ""]) if address],
-        cc=[address for _, address in getaddresses([headers.get("cc") or ""]) if address],
+        to=_recipients(headers.get("to") or ""),
+        cc=_recipients(headers.get("cc") or ""),
         date=_date_header_to_iso(headers.get("date")),
         snippet=message.get("snippet") if isinstance(message.get("snippet"), str) else "",
         body_text=body_text,
@@ -466,7 +491,10 @@ async def list_folder_messages(
                 return EmailMessage(id=message_id, attachment_list_error="message_too_large")
             if not passes(message):
                 return None
-            normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
+            # Reading a large email takes seconds, and other work waits for this event loop.
+            normalized = await asyncio.to_thread(
+                _message_from_gmail, message, include_body, include_attachments=include_attachments
+            )
             if normalized:
                 retained_body_bytes += body_bytes(normalized)
                 if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
