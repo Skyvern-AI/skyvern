@@ -584,23 +584,35 @@ async def run_task(
                 detail="start_fresh_browser is not supported for the skyvern_v1 or CUA task engines; use engine=skyvern_v2.",
             )
         # create task v1
-        # if there's no url, call task generation first to generate the url, data schema if any
+        # Task generation derives the data extraction goal (and schema) from the
+        # prompt; it must run whether or not the caller supplied a url, otherwise
+        # a run with a url completes without ever extracting output. The caller's
+        # url and prompt still win for navigation.
         url = run_request.url
         data_extraction_goal = None
         data_extraction_schema = run_request.data_extraction_schema
         navigation_goal = run_request.prompt
         navigation_payload = None
-        if not url:
+        try:
             task_generation = await task_v1_service.generate_task(
                 user_prompt=run_request.prompt,
                 organization=current_org,
             )
-            # What if it's a SDK request with browser_session_id?
-            url = task_generation.url
-            navigation_goal = task_generation.navigation_goal or run_request.prompt
+        except Exception:
+            if not url:
+                raise
+            # Navigation can still proceed from the caller's url/prompt; fall
+            # back to the prompt as the extraction goal rather than failing a
+            # run that previously did not depend on task generation.
+            LOG.warning("Task generation failed for run with url; using prompt as extraction goal", exc_info=True)
+            data_extraction_goal = run_request.prompt
+        else:
+            url = url or task_generation.url
+            if not run_request.url:
+                navigation_goal = task_generation.navigation_goal or run_request.prompt
+                navigation_payload = task_generation.navigation_payload
             if run_request.engine in CUA_ENGINES:
                 navigation_goal = run_request.prompt
-            navigation_payload = task_generation.navigation_payload
             data_extraction_goal = task_generation.data_extraction_goal
             data_extraction_schema = data_extraction_schema or task_generation.extracted_information_schema
 
