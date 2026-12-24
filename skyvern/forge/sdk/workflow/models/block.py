@@ -33,7 +33,7 @@ import uuid
 import zipfile
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import Executor
+from concurrent.futures import Executor, ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time
@@ -43,7 +43,7 @@ from email.utils import getaddresses, parsedate_to_datetime
 from enum import StrEnum
 from functools import partial
 from pathlib import Path, PurePosixPath
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -1400,6 +1400,12 @@ def build_user_defined_error_output(error_code: str, reasoning: str) -> dict[str
     }
 
 
+def _let_event_loop_run() -> None:
+    """For a worker thread, before a step that encodes all of its data in one C call. Such a call holds the GIL to its
+    end, and without a pause the loop can wait for two of them in a row."""
+    sleep(0.001)
+
+
 class Block(BaseModel, abc.ABC):
     """Base class for workflow nodes (see branching spec [[s-4bnl]] for metadata semantics)."""
 
@@ -1515,6 +1521,7 @@ class Block(BaseModel, abc.ABC):
         skip_missing_variable_preflight: bool = False,
         page_derived_capture: PageDerivedCapture | None = None,
         extra_template_data: dict[str, Any] | None = None,
+        template_data: dict[str, Any] | None = None,
     ) -> str:
         if field not in type(self).model_fields:
             raise ValueError(f"{type(self).__name__} has no field named {field!r}")
@@ -1531,6 +1538,7 @@ class Block(BaseModel, abc.ABC):
                 skip_missing_variable_preflight=skip_missing_variable_preflight,
                 page_derived_capture=page_derived_capture,
                 extra_template_data=extra_template_data,
+                template_data=template_data,
             )
         except Exception as exc:
             cause = replace(
@@ -2009,9 +2017,10 @@ class Block(BaseModel, abc.ABC):
         skip_missing_variable_preflight: bool = False,
         page_derived_capture: PageDerivedCapture | None = None,
         extra_template_data: dict[str, Any] | None = None,
+        template_data: dict[str, Any] | None = None,
     ) -> str:
         """
-        Format a template string using the workflow run context.
+        Format a template string using the workflow run context, or `template_data` when a worker thread renders.
 
         Security Note:
         Real secret values are ONLY resolved for blocks that do NOT expose data to the LLM
@@ -2029,9 +2038,11 @@ class Block(BaseModel, abc.ABC):
                 potential_template, str(exc), render_cause=_render_cause(exc, potential_template, render_env, [])
             ) from exc
 
-        template_data = self._build_block_parameter_template_data(
-            workflow_run_context, force_include_secrets=force_include_secrets
-        )
+        in_worker_thread = template_data is not None
+        if template_data is None:
+            template_data = self._build_block_parameter_template_data(
+                workflow_run_context, force_include_secrets=force_include_secrets
+            )
         if extra_template_data:
             # A field-specific binding only fills a gap: a workflow that already has a parameter
             # under the same key keeps rendering its own value.
@@ -2077,12 +2088,16 @@ class Block(BaseModel, abc.ABC):
                     render_cause=TemplateRenderCause(_undefined_kind(absent_roots)),
                 )
 
+        if in_worker_thread:
+            _let_event_loop_run()
         try:
             rendered = template.render(template_data)
         except SkyvernException:
             raise
         except Exception as exc:
             raise format_failure(exc) from exc
+        if in_worker_thread:
+            _let_event_loop_run()
         register_secret_derived_output(
             workflow_run_context.secrets,
             template,
@@ -20670,6 +20685,43 @@ def template_roots(value: object) -> set[str]:
     return roots
 
 
+# With three secrets in the data, a render of this much takes about 70 ms, and one of 16 MB takes 5 seconds.
+_OFF_LOOP_DATA_CHARS = 256 * 1024
+# A cancelled block leaves its render running, so renders must not fill the pool that `asyncio.to_thread` shares.
+_LARGE_RENDER_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="large_http_render")
+_MUTATING_METHODS = frozenset(
+    {
+        *("add", "append", "appendleft", "clear", "difference_update", "discard", "extend", "extendleft", "insert"),
+        *("intersection_update", "pop", "popitem", "popleft", "remove", "reverse", "rotate", "setdefault", "sort"),
+        *("symmetric_difference_update", "update"),
+    }
+)
+
+
+def _data_size(value: object, limit: int) -> int:
+    """Roughly how many characters `value` serializes to. The walk stops at `limit`, so its own cost is bounded."""
+    size = 0
+    pending = [value]
+    while pending and size < limit:
+        item = pending.pop()
+        if isinstance(item, str):
+            size += len(item)
+            continue
+        size += 4
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return size
+
+
+def _may_mutate_template_data(template: nodes.Template) -> bool:
+    return any(node.attr in _MUTATING_METHODS for node in template.find_all(nodes.Getattr)) or any(
+        isinstance(node.value, str) and node.value in _MUTATING_METHODS for node in template.find_all(nodes.Const)
+    )
+
+
 class HttpRequestBlock(Block):
     # There is a mypy bug with Literal. Without the type: ignore, mypy will raise an error:
     # Parameter 1 of Literal[...] cannot be of type "Any"
@@ -20756,9 +20808,80 @@ class HttpRequestBlock(Block):
     def format_potential_template_parameters(self, workflow_run_context: WorkflowRunContext) -> None:
         """Format template parameters in the block fields"""
         self._confined_references = self._confined_credential_references(workflow_run_context)
+        self._render_fields(workflow_run_context)
 
+    async def _format_template_parameters_off_loop_when_large(self, workflow_run_context: WorkflowRunContext) -> None:
+        """`format_potential_template_parameters`, in a worker thread when the templates read a lot of run data.
+
+        The thread gets copies of everything another block of the run can change, and hands back its result. The run's
+        registry gets the derived secrets here, on the loop, before anything can log, store or raise with the rendered
+        text. A cancelled caller never gets that far, so a late result is dropped."""
+        template_data = self._isolated_large_template_data(workflow_run_context)
+        if template_data is None:
+            self.format_potential_template_parameters(workflow_run_context)
+            return
+        self._confined_references = self._confined_credential_references(workflow_run_context)
+        worker = self.model_copy()
+        worker._confined_references = self._confined_references.copy()
+        snapshot = workflow_run_context.snapshot_for_render()
+        known_secret_ids = set(snapshot.secrets)
+
+        def render() -> Exception | None:
+            try:
+                worker._render_fields(snapshot, template_data)
+            except Exception as exc:
+                return exc
+            return None
+
+        error = await asyncio.get_running_loop().run_in_executor(_LARGE_RENDER_EXECUTOR, copy_context().run, render)
+        workflow_run_context.register_derived_secret_values(
+            [value for secret_id, value in snapshot.secrets.items() if secret_id not in known_secret_ids]
+        )
+        for field in self.TEMPLATABLE_FIELDS:
+            setattr(self, field, getattr(worker, field))
+        self._confined_references = worker._confined_references
+        if error is not None:
+            raise error
+
+    def _isolated_large_template_data(self, workflow_run_context: WorkflowRunContext) -> dict[str, Any] | None:
+        """The template data with its own containers for every name the templates read, or None to render on the loop:
+        the data is small, the run has no secret to search for, a template may change the data for later blocks, or the
+        usual render must report an error."""
+        if not workflow_run_context.secrets:
+            return None
+        try:
+            template_data: dict[str, Any] | None = None
+            sizes: dict[str, int] = {}
+            total = 0
+            for source in _iter_template_strings(
+                [self.url, self.body, self.files, self.headers, self.download_filename]
+            ):
+                if "{{" not in source and "{%" not in source:
+                    continue
+                template = _globals_free_jinja_env.parse(source)
+                if _may_mutate_template_data(template):
+                    return None
+                if template_data is None:
+                    template_data = self._build_block_parameter_template_data(
+                        workflow_run_context, force_include_secrets=True
+                    )
+                for name in jinja2_meta.find_undeclared_variables(template) & template_data.keys():
+                    if name not in sizes:
+                        sizes[name] = _data_size(template_data[name], _OFF_LOOP_DATA_CHARS)
+                    total += sizes[name]
+            if template_data is None or total < _OFF_LOOP_DATA_CHARS:
+                return None
+            return template_data | {name: _isolated_containers(template_data[name]) for name in sizes}
+        except Exception:
+            return None
+
+    def _render_fields(
+        self, workflow_run_context: WorkflowRunContext, template_data: dict[str, Any] | None = None
+    ) -> None:
         def _render_string(field: str, value: str, entry: str | None = None) -> str:
-            rendered = self.render_templatable_field(field, value, workflow_run_context, force_include_secrets=True)
+            rendered = self.render_templatable_field(
+                field, value, workflow_run_context, force_include_secrets=True, template_data=template_data
+            )
             # Boundary check so a longer id sharing a registered token's prefix is not partially replaced.
             for token in dict.fromkeys(workflow_run_context.find_embedded_placeholder_tokens(rendered)):
                 # A placeholder that survived rendering came from a credential the template never
@@ -21104,7 +21227,7 @@ class HttpRequestBlock(Block):
             self._enforce_vault_sites = await self._ember_lineage(workflow_run_context) is not False
 
         try:
-            self.format_potential_template_parameters(workflow_run_context)
+            await self._format_template_parameters_off_loop_when_large(workflow_run_context)
         except Exception as e:
             return await self._template_format_failure_result(
                 e,
@@ -21410,7 +21533,11 @@ class HttpRequestBlock(Block):
                 response_data["response_body"] = SECRET_RESPONSE_BODY_REDACTED
                 response_data["body"] = SECRET_RESPONSE_BODY_REDACTED
 
-            response_data = workflow_run_context.mask_secrets_in_data(response_data)
+            if _data_size(response_data, _OFF_LOOP_DATA_CHARS) < _OFF_LOOP_DATA_CHARS:
+                response_data = workflow_run_context.mask_secrets_in_data(response_data)
+            else:
+                # Only this block holds the request and response, so nothing changes them during the masking.
+                response_data = await workflow_run_context.mask_secrets_in_data_off_loop(response_data)
 
             LOG.info(
                 "HTTP request completed",
