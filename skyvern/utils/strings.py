@@ -5,6 +5,7 @@ import string
 import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
+from html.entities import html5
 
 RANDOM_STRING_POOL = string.ascii_letters + string.digits
 
@@ -16,6 +17,12 @@ _UNTRUSTED_WEB_PAGE_DATA_SENTINELS = (
     UNTRUSTED_WEB_PAGE_DATA_END,
 )
 _NEUTRALIZED_UNTRUSTED_WEB_PAGE_DATA_SENTINEL = "UNTRUSTED_BLOCK_SENTINEL_REMOVED"
+
+# A `{` ends it, because `(600px<width) {` in a style sheet starts no tag.
+# Without the possessive `*+`, a tag of 2 MB takes gigabytes of memory.
+_HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^>{])*+""")
+# A number with too many digits is no character.
+_AMPERSAND = re.compile(r"&(?=(\w*[^\W_][;=]?)|#[0-9]{100})", re.ASCII)
 
 
 def generate_random_string(length: int = 5) -> str:
@@ -91,6 +98,16 @@ def escape_page_text(text: str) -> str:
 
 def escape_page_attribute(value: str) -> str:
     return escape_page_text(value).replace('"', "&quot;").replace("\uff02", "&quot;")
+
+
+def escape_ampersands(html: str) -> str:
+    """Escape each `&` in front of a word that is no character's name. Python's HTML parser before 3.13.4 reads
+    `&region=` in a link as `®ion=`."""
+    return _AMPERSAND.sub(lambda found: "&" if found[1] in html5 else "&amp;", html)
+
+
+def escape_ampersands_in_tags(html: str) -> str:
+    return _HTML_TAG.sub(lambda tag: escape_ampersands(tag[0]), html)
 
 
 def page_tree_forms(forms: Iterable[str]) -> set[str]:

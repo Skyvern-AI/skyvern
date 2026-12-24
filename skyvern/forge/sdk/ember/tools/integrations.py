@@ -35,7 +35,6 @@ from skyvern.forge.sdk.schemas.ember import EmberCreatedSpreadsheet
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, google_sheets_service, microsoft_oauth_service
 from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal, human_user_id
-from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.schemas.google_sheets import (
     GoogleSheetsAPIError,
     build_a1,
@@ -166,28 +165,12 @@ async def _request_connection(
         "reconnectConnectionId": connection_id if reconnect_in_place else None,
     }
     ctx.connection_cards = [*(c for c in ctx.connection_cards if c["integrationId"] != entry.id), card]
-    accounts = ember_payload(entry)["accounts"]
-    if (
-        entry.id == "outlook"
-        and accounts is not None
-        and (
-            "Mail.ReadWrite" in required_scopes
-            or ("Mail.Send" in required_scopes and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED)
-        )
-    ):
-        owners = await app.AGENT_FUNCTION.outlook_send_visible_owners(ctx.organization_id, user_id)
-        if owners is not None:
-            accounts = [
-                account if owners[account["connection_id"]] else {**account, "state": "error"}
-                for account in accounts
-                if account["connection_id"] in owners
-            ]
     data: dict[str, Any] = {
         "status": "offered",
         "integration_id": entry.id,
         "provider": entry.oauth_provider,
         "reconnect_in_place": reconnect_in_place,
-        "accounts": accounts,
+        "accounts": ember_payload(entry)["accounts"],
         **unavailable,
         "required_scopes": required_scopes,
     }
