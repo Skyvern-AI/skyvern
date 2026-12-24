@@ -1419,6 +1419,12 @@ class AgentFunction:
         """Return credentials visible for an action; OSS has no credential-folder ACLs."""
         return credential_ids
 
+    async def credential_ids_bound_to_workflow_references(
+        self, organization_id: str, references: set[tuple[str, str]]
+    ) -> dict[tuple[str, str], set[str] | None]:
+        """Return the credentials each workflow, run or task reference uses (None when unresolved); OSS binds none."""
+        return {reference: set() for reference in references}
+
     async def accessible_browser_session_ids(
         self, principal: RequestPrincipal | None, organization_id: str, browser_session_ids: set[str]
     ) -> set[str]:
