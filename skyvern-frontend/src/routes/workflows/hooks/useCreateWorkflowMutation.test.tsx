@@ -99,6 +99,35 @@ describe("useCreateWorkflowMutation", () => {
     );
   });
 
+  it.each([
+    ["wpid_saved", 1],
+    [null, 0],
+  ])(
+    "opens what a caller's own save returns (%s) without posting a second create",
+    async (createdId, opened) => {
+      const saved: string[] = [];
+      const { result } = renderHook(() => useCreateWorkflowMutation(), {
+        wrapper,
+      });
+
+      act(() => {
+        result.current.mutate({
+          title: "New Agent",
+          workflow_definition: { version: 2, blocks: [], parameters: [] },
+          _save: async (yaml: string) => {
+            saved.push(yaml);
+            return createdId;
+          },
+        } as never);
+      });
+
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(saved).toEqual([expect.stringContaining("title: New Agent")]);
+      expect(mockPost.mock.calls).toEqual([]);
+      expect(mockNavigate.mock.calls.length).toBe(opened);
+    },
+  );
+
   it("drops a second mutate while the first create is in flight", async () => {
     mockPost.mockResolvedValue({
       data: {

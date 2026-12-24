@@ -263,6 +263,7 @@ const CARD_TOOLS = new Set([
   "cancel_account_group",
   "resume_account_group",
   "delete_saved_credentials",
+  "copy_saved_workflow",
   "save_org_skill",
   "delete_org_skill",
 ]);

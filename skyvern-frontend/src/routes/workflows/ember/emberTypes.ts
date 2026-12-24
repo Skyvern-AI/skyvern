@@ -184,6 +184,20 @@ export interface SkillWriteReview {
   decision?: AccountGroupDecision | null;
 }
 
+export interface WorkflowCopyReview {
+  workflow_permanent_id: string;
+  workflow_id: string;
+  version: number;
+  workflow_title: string;
+  modified_at: string;
+  pending_proposal_excluded?: boolean;
+  claimed_at?: string;
+  copy_workflow_permanent_id?: string;
+  // Why no copy was saved. A resolved approval with neither this nor a copy ID has an unknown result.
+  failure?: string;
+  decision?: AccountGroupDecision | null;
+}
+
 export interface QuestionResponse {
   answers?: QuestionAnswer[];
   text?: string | null;
@@ -205,6 +219,7 @@ export interface QuestionInteraction {
   account_group_resume?: AccountGroupResumeReview;
   credential_delete_review?: CredentialDeleteReview;
   skill_write_review?: SkillWriteReview;
+  workflow_copy_review?: WorkflowCopyReview;
 }
 
 export interface EmberQuestionRequired {
@@ -303,6 +318,7 @@ export interface EmberChatRequest {
   // this, so the backend never pauses a turn a client would silently drop.
   supports_credential_pause?: boolean;
   supports_credential_generation?: boolean;
+  supports_credential_email_setup?: boolean;
   credential_recovery_token?: string;
   supports_credential_pause_recovery?: boolean;
   supports_question_tool?: boolean;
@@ -313,6 +329,7 @@ export interface EmberChatRequest {
   supports_run_group_resume_card?: boolean;
   supports_credential_delete_card?: boolean;
   supports_skill_write_card?: boolean;
+  supports_workflow_copy_card?: boolean;
   supports_connection_card?: boolean;
   supports_demonstration_offer?: boolean;
 }
@@ -807,6 +824,24 @@ export interface EmberActiveDemonstration {
   computer?: boolean;
 }
 
+export interface ManagedAddressSetup {
+  status: "ready" | "setup_required" | "unavailable";
+  reason?:
+    | "address_detached"
+    | "other_code_method"
+    | "not_offered"
+    | "plan"
+    | "role_denied"
+    | "login_not_accessible"
+    | "login_read_only"
+    | "address_disabled"
+    | "address_revoked"
+    | "address_limit"
+    | "check_failed"
+    | null;
+  code_method: "authenticator" | "email" | "text" | "none" | "unknown";
+}
+
 export interface EmberCredentialResponseResult {
   result:
     | "accepted"
@@ -815,7 +850,9 @@ export interface EmberCredentialResponseResult {
     | "save_failed"
     | "site_question"
     | "site_changed_not_connected"
-    | "site_change_unknown";
+    | "site_change_unknown"
+    | "email_setup";
+  email_setup?: ManagedAddressSetup | null;
   site_question?: CredentialSiteQuestion | null;
   expires_at?: string | null;
   host?: string | null;

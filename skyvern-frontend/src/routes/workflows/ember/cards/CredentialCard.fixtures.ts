@@ -60,6 +60,11 @@ export const CREDENTIAL_REQUIRED_FRAME_BY_REASON = {
     message: "The site rejected the saved one-time code.",
     credential_refs: ["cred_hn"],
   }),
+  credential_email_setup: buildCredentialRequiredFrame({
+    reason: "credential_email_setup",
+    message: "The sign-in emails a verification code.",
+    credential_refs: ["cred_hn"],
+  }),
   credential_registration: buildCredentialRequiredFrame({
     reason: "credential_registration",
     message: "Create the test account you asked for.",

@@ -158,6 +158,7 @@ export {
   Dialog,
   DialogPortal,
   DialogOverlay,
+  OpenerCapture,
   DialogTrigger,
   DialogClose,
   DialogContent,
