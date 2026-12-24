@@ -177,7 +177,7 @@ class EmailMessage(BaseModel):
     subject: ProviderText = ""
     from_email: ProviderText = ""
     # A Google Group can put its own address in From; this is who sent the email to the group.
-    group_sender_email: str | None = Field(default=None, exclude=True)
+    group_sender_email: ProviderText | None = Field(default=None, exclude=True)
     is_from_colleague: bool = Field(default=False, exclude=True)
     from_name: ProviderText | None = None
     to: list[ProviderText] = Field(default_factory=list)

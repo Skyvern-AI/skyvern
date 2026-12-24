@@ -46,6 +46,9 @@ _QUOTED = r'"(?:[^"\\]|\\.)*"'
 _WHOLE_RECIPIENTS = re.compile(
     rf'(?:(?:[^",(<]|{_QUOTED}|\((?:[^()]|\([^()]*\))*\)|<(?:[^"<>]|{_QUOTED})*>)*,)*', re.DOTALL
 )
+# Each side needs a letter or a digit. U+FFFD, or "?" in the domain, stands for text that could not be read.
+_COMPLETE_ADDRESS = re.compile(r"[^\s@\ufffd]*[^\W_][^\s@\ufffd]*@[^\s@?\ufffd]*[^\W_][^\s@?\ufffd]*")
+_MAX_ADDRESS_CHARS = 320
 # google.rpc.Code names: the only provider text kept from a rejected send.
 _GOOGLE_RPC_CODES = frozenset(
     {
@@ -378,6 +381,17 @@ def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
 
 
+def complete_address(address: str) -> str | None:
+    """The address, or None if it is not complete. A bare domain names nobody."""
+    address = address.strip()
+    return address if len(address) <= _MAX_ADDRESS_CHARS and _COMPLETE_ADDRESS.fullmatch(address) else None
+
+
+def sender_address(message: EmailMessage) -> str | None:
+    """Who sent an email, or None without a complete address."""
+    return complete_address(message.group_sender_email or message.from_email)
+
+
 def is_listed_sender(message: EmailMessage, senders: Collection[str]) -> bool:
     """Whether a list of lowercase addresses and domains names who sent an email. A domain covers its subdomains."""
     for address in filter(None, (message.group_sender_email, message.from_email)):
@@ -405,8 +419,10 @@ async def known_sender(read: Callable[..., Awaitable[dict[str, Any]]], message: 
     sender = _quote_gmail_value(message.group_sender_email or message.from_email)
     if sender is None:
         return KnownSender.no_address
-    if (await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})).get("messages"):
-        return KnownSender.written_to
+    if sender_address(message):
+        sent = await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})
+        if sent.get("messages"):
+            return KnownSender.written_to
     if not message.thread_id:
         return None
     thread = await read(
