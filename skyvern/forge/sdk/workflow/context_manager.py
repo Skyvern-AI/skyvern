@@ -3672,8 +3672,13 @@ class WorkflowContextManager:
         runs = self._runs_by_browser.get(browser_state, [])
         if all(run.run_id == workflow_run_id for run in runs):
             return set()
-        # The run's own scrub comes later. A shorter value replaced inside its sign-in link would hide the link from it.
-        values = self.get_secret_values_for_run(workflow_run_id) | self.runtime_secret_values_for_artifacts()
+        # The run's own scrub comes later. A shorter value replaced inside its sign-in link, or inside a password of a
+        # run that it started, would hide the rest from it.
+        values = (
+            self.get_secret_values_for_run(workflow_run_id)
+            | self.runtime_secret_values_for_artifacts()
+            | self.saved_credential_values_for_run(workflow_run_id)
+        )
         for run in runs:
             saved = _saved_credential_values(run.secrets, run.runtime_otp_values)
             values |= saved
@@ -3690,17 +3695,19 @@ class WorkflowContextManager:
         context = self.redaction_inputs_for_run(workflow_run_id)
         return context.redacted_values if context is not None else frozenset()
 
-    def redacted_values_for_browser(self, browser_state: "BrowserState", workflow_run_id: str | None) -> frozenset[str]:
-        """Values of the inputs marked redacted or secret of all runs that used the browser, for its network recording.
-        Raises for a run that is not known here: its values would stay in the recording."""
+    def redacted_values_for_browser(
+        self, browser_state: "BrowserState", workflow_run_id: str | None
+    ) -> set[frozenset[str]]:
+        """Values of the inputs marked redacted or secret, one set for each run that used the browser, for a file that
+        they all wrote into. Raises for a run that is not known here: its values would stay in the file."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
-            return frozenset()
+            return set()
         runs = self._runs_by_browser.get(browser_state, [])
         context = self.redaction_inputs_for_run(workflow_run_id)
         if context is None and workflow_run_id and all(run.run_id != workflow_run_id for run in runs):
             raise WorkflowRunContextNotInitialized(workflow_run_id=workflow_run_id)
-        values = context.redacted_values if context is not None else frozenset()
-        return values.union(*(run.redacted_values for run in runs))
+        own = context.redacted_values if context is not None else frozenset()
+        return {own, *(run.redacted_values for run in runs)}
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()

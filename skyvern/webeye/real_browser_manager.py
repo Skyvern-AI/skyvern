@@ -55,7 +55,7 @@ from skyvern.forge.sdk.streaming.registries import (
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.browser_settings import BrowserSettingsSource, requested_timezone_id
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, read_browser_type
-from skyvern.utils.redacted_input_values import redacted_value_pattern_source, scrub_redacted_values_from_har
+from skyvern.utils.redacted_input_values import scrub_redacted_values_from_har
 from skyvern.utils.run_data_scrub import scrub_shared_console_log
 from skyvern.utils.secret_redaction import REDACTION_FAILED_STUB
 from skyvern.webeye.browser_acquisition_sample import (
@@ -2421,9 +2421,10 @@ class RealBrowserManager(BrowserManager):
                 with open(path, "rb") as f:
                     har_data = f.read()
                 try:
-                    values = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_browser(
+                    inputs_by_run = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_browser(
                         browser_state, workflow_run_id or None
                     )
+                    values = {value for inputs in inputs_by_run for value in inputs}
                     if not values:
                         return har_data
                     return await asyncio.to_thread(scrub_redacted_values_from_har, har_data, values)
@@ -2461,16 +2462,23 @@ class RealBrowserManager(BrowserManager):
             return b""
 
         browser_log = await browser_state.browser_artifacts.read_browser_console_log()
+        if not browser_log:
+            return browser_log
         # Every run that used this browser wrote into this one file, and each of them stores it.
         try:
             contexts = app.WORKFLOW_CONTEXT_MANAGER
-            secret_values = contexts.shared_browser_secret_values(browser_state, workflow_run_id or None)
-            if not browser_log or not secret_values:
+            run_id = workflow_run_id or None
+            secret_values = contexts.shared_browser_secret_values(browser_state, run_id)
+            inputs_by_run = contexts.redacted_values_for_browser(browser_state, run_id)
+            # The run's own scrub, which comes later, covers its own inputs.
+            own_inputs = contexts.redacted_values_for_run(run_id)
+            if not secret_values and inputs_by_run <= {own_inputs, frozenset()}:
                 return browser_log
-            redacted_inputs = redacted_value_pattern_source(contexts.redacted_values_for_run(workflow_run_id or None))
-            placeholder_ids = contexts.registered_placeholder_ids_for_run(workflow_run_id or None)
+            # Another run's input can be a part of a sign-in link, which the run's own scrub would then miss.
+            secret_values |= contexts.runtime_secret_values_for_artifacts()
+            placeholder_ids = contexts.registered_placeholder_ids_for_run(run_id)
             return await asyncio.to_thread(
-                scrub_shared_console_log, browser_log, secret_values, redacted_inputs, placeholder_ids
+                scrub_shared_console_log, browser_log, secret_values, inputs_by_run, placeholder_ids
             )
         except Exception:
             # The values come from other runs too, and none of them may stop this run's cleanup.
