@@ -1562,7 +1562,7 @@ def _every_match(pattern: re.Pattern[str], text: str) -> Iterator[tuple[int, int
 def redact_every_match(
     text: str,
     secret_values: Collection[str],
-    other_values: re.Pattern[str] | None,
+    other_patterns: Iterable[re.Pattern[str]],
     placeholder_ids: Collection[str] | None,
 ) -> str:
     """For values that do not know each other, so one can stand inside or across another. All are looked up in the text
@@ -1570,9 +1570,7 @@ def redact_every_match(
     credential shapes go with them, unless ``placeholder_ids`` is None."""
     # The matcher tries every form at every position, so it gets only the forms that the text holds.
     forms = {form for value in secret_values for form in expand_secret_encodings(value) if form and form in text}
-    patterns = [_compiled_secret_pattern(frozenset(forms))] if forms else []
-    if other_values is not None:
-        patterns.append(other_values)
+    patterns = [*([_compiled_secret_pattern(frozenset(forms))] if forms else []), *other_patterns]
     replaced = _sorted_ints(_packed_spans(span for pattern in patterns for span in _every_match(pattern, text)))
     # These also match a value that a URL holds only partly encoded, or after an escape such as `%20`.
     alone = _saved_value_spans(text, *_saved_value_patterns(frozenset(secret_values)))

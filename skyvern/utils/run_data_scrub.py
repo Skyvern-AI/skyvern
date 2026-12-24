@@ -12,7 +12,7 @@ import hmac
 import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple, overload
 
 import structlog
@@ -29,7 +29,12 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
     WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
 )
-from skyvern.utils.redacted_input_values import scrub_redacted_values_from_bytes, scrub_text_bytes, unique_json_keys
+from skyvern.utils.redacted_input_values import (
+    redacted_value_pattern_source,
+    scrub_redacted_values_from_bytes,
+    scrub_text_bytes,
+    unique_json_keys,
+)
 from skyvern.utils.secret_redaction import (
     MIN_UNANCHORED_SECRET_LENGTH,
     REDACTED_SECRET_PLACEHOLDER,
@@ -436,11 +441,16 @@ async def scrub_run_bytes(kind: ArtifactType, data: bytes, workflow_run_id: str 
 
 
 def scrub_shared_console_log(
-    data: bytes, secret_values: set[str], redacted_inputs: str | None, placeholder_ids: frozenset[str]
+    data: bytes,
+    secret_values: set[str],
+    inputs_by_run: Iterable[frozenset[str]],
+    placeholder_ids: frozenset[str],
 ) -> bytes:
-    """For a log that several runs wrote into. The storing run's own scrub comes later."""
+    """For a log that several runs wrote into; the storing run's own scrub comes later. Each run's inputs get their own
+    pattern, since a date in one can match the start of a longer value in another."""
     text = redact_multi_field_totp_artifact_bytes(data).decode("utf-8", errors="replace")
-    inputs = re.compile(redacted_inputs, re.IGNORECASE) if redacted_inputs else None
+    sources = [source for values in inputs_by_run if (source := redacted_value_pattern_source(values))]
+    inputs = [re.compile(source, re.IGNORECASE) for source in sources]
     kept_ids = placeholder_ids if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB else None
     return redact_every_match(text, secret_values, inputs, kept_ids).encode()
 

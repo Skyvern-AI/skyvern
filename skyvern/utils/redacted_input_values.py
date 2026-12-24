@@ -88,8 +88,8 @@ _HAR_PLAIN_HEADER_RE = re.compile(
     r"|last-modified|retry-after|sec-(ch|fetch)-[\w-]+|server|user-agent|\w+-mitigated",
     re.IGNORECASE,
 )
-# ":path" repeats the request's own address.
-_HAR_HIDDEN_HEADERS = frozenset({":path", "cookie", "set-cookie"})
+# ":path" repeats the request's own address, and "" is a header without a name.
+_HAR_HIDDEN_HEADERS = frozenset({"", ":path", "cookie", "set-cookie"})
 _HAR_DROPPED_KEYS = frozenset({"_webSocketMessages", "encoding"})
 _HAR_ADDRESS_KEYS = frozenset({"redirectURL", "url"})
 # Without brackets, which a path cannot hold, and not the word that `redact_har_bytes` numbers from 1 as well.
