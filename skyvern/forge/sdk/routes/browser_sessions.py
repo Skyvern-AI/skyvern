@@ -379,15 +379,14 @@ async def create_browser_session(
                 status_code=404,
                 detail=f"Browser profile {browser_session_request.browser_profile_id} not found",
             )
-        if egress_route_id is None:
-            proxy_location_was_set = "proxy_location" in browser_session_request.model_fields_set
-            if not proxy_location_was_set:
-                proxy_location = profile.proxy_location
-            if "proxy_session_id" not in browser_session_request.model_fields_set:
-                if not proxy_location_was_set or should_generate_proxy_session_id(proxy_location):
-                    proxy_session_id = profile.proxy_session_id
-                else:
-                    proxy_session_id = None
+        # Many clients send null for a field that nobody set, so null counts as left out.
+        if (
+            egress_route_id is None
+            and proxy_session_id is None
+            and (proxy_location is None or should_generate_proxy_session_id(proxy_location))
+        ):
+            proxy_location = proxy_location or profile.proxy_location
+            proxy_session_id = profile.proxy_session_id
     # With an egress route, the manager refuses any proxy the caller also named.
     if egress_route_id is None:
         if proxy_session_id and proxy_location is None:
