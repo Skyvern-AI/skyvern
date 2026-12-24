@@ -22,6 +22,7 @@ from skyvern.cli.core.js_dispatch import outer_cap_seconds
 from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_DIRECT_ACTION_TIMEOUT_MS
 from skyvern.cli.mcp_tools.blocks import (
     AGENT_STEP_KNOWLEDGE_TOPIC,
+    BLOCK_EXAMPLES,
     CODE_BLOCK_RUNTIME_TOPIC,
     NOTES_KNOWLEDGE_TOPIC,
     WORKFLOW_KNOWLEDGE_TOPIC_ALIASES,
@@ -776,6 +777,21 @@ COMPUTER_USE_RUNS_ON = (
 )
 
 
+_EXTRACTION_EXPORT_EXAMPLE = {
+    **BLOCK_EXAMPLES["extraction"],
+    "export_enabled": True,
+    "export_file_name": "products",
+    "export_data_schema": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "price": {"type": "number"}},
+        },
+    },
+}
+_PUBLISH_FILE_OTHER_FORMATS = " A code block's publish_file writes files in other formats, CSV included."
+
+
 async def _get_block_schema_post_hook(
     result: dict[str, Any],
     raw: dict[str, Any],
@@ -820,6 +836,19 @@ async def _get_block_schema_post_hook(
         ):
             data["schema"] = _task_v3_pure_schema(data["schema"])
             data["browser_task_guidance"] = _task_v3_block_schema_guidance()
+        execution_limits = None
+        if capability.code_blocks and block_type in ("code", "extraction"):
+            execution_limits = await app.AGENT_FUNCTION.codeblock_execution_limits(
+                organization_id=ctx.organization_id,
+                workflow_permanent_id=ctx.workflow_permanent_id,
+            )
+        can_publish_files = (
+            execution_limits is not None and app.AGENT_FUNCTION.allow_ember_inline_code_execution() is not True
+        )
+        if block_type == "extraction" and isinstance(data.get("schema"), dict):
+            data["example_with_export"] = _EXTRACTION_EXPORT_EXAMPLE
+            if can_publish_files:
+                data["schema"]["properties"]["export_file_name"]["description"] += _PUBLISH_FILE_OTHER_FORMATS
         if capability.code_blocks and block_type == "code":
             schema = data.get("schema")
             if isinstance(schema, dict):
@@ -887,14 +916,10 @@ async def _get_block_schema_post_hook(
             page_operation_contracts = app.AGENT_FUNCTION.page_operation_contracts()
             if page_operation_contracts is not None:
                 data["page_operation_contracts"] = page_operation_contracts
-            execution_limits = await app.AGENT_FUNCTION.codeblock_execution_limits(
-                organization_id=ctx.organization_id,
-                workflow_permanent_id=ctx.workflow_permanent_id,
-            )
             if execution_limits is not None:
                 data["code_execution_limits"] = execution_limits
-                if app.AGENT_FUNCTION.allow_ember_inline_code_execution() is not True:
-                    data["publish_file_helper_contract"] = PUBLISH_FILE_HELPER_CONTRACT
+            if can_publish_files:
+                data["publish_file_helper_contract"] = PUBLISH_FILE_HELPER_CONTRACT
             demonstrated = _demonstrated_step_facts(ctx)
             if demonstrated:
                 data["demonstrated_steps"] = demonstrated

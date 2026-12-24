@@ -42,6 +42,7 @@ from skyvern.forge.sdk.ember.ask_user import (
     RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
+    WORKFLOW_COPY_TOOL_NAME,
     AskUserArguments,
     QuestionInput,
 )
@@ -150,6 +151,7 @@ from skyvern.forge.sdk.ember.tools.locator_inspection import (
     inspect_locator_matches,
     visibility_counts,
 )
+from skyvern.forge.sdk.ember.tools.workflow_copy import copy_saved_workflow_tool
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
 from skyvern.forge.sdk.ember.work_plan import WorkPlanArguments, set_work_plan
 from skyvern.forge.sdk.ember.workflow_yaml import (
@@ -1080,6 +1082,7 @@ async def request_credential_tool(
     rejected_by_site: bool = False,
     registration: CredentialRegistration | None = None,
     suggested_credential_id: str | None = None,
+    email_code_setup: bool = False,
 ) -> str:
     """Ask the user, in chat, how to sign in to a sign-in page: add or pick a saved credential, or
     sign in themselves in the live browser and save that sign-in as a browser profile.
@@ -1098,6 +1101,14 @@ async def request_credential_tool(
     refused that bound credential's saved password or code; a failed run's `credential_update` lever
     names the one credential bound to its failed block. The card asks the user to update it; like the
     pick card it can also offer signing in themselves, which returns `signed_in`.
+    Pass `credential_id` with `email_code_setup=true` when the user wants that saved login's verification
+    codes sent to an email address Skyvern supplies. Such an address belongs to a saved login, so this card
+    cannot open without one; the card a call without `email_code_setup` raises is where the user adds or picks
+    a login. The card shows whether the login has a Skyvern address and lets the user create one in the
+    credential editor; the user, never this call, creates it.
+    `status` is `answered` only when the user chose that login, and choosing it on this card does not authorize
+    it for the site. `email_code_setup` is the state the server read when the card closed or was not shown:
+    `setup_status` is `ready`, `setup_required` or `unavailable`, with a `reason`, and never the address.
     When the user asked you to create one new account and the sign-up form needs a password, pass
     `registration` with the sign-up page as `login_page_url`: the card offers to generate a password
     and save it with that username and credential name, and you only ever get the credential's id.
@@ -1113,6 +1124,7 @@ async def request_credential_tool(
         "rejected_by_site": rejected_by_site,
         "registration": registration.model_dump() if registration else None,
         "suggested_credential_id": suggested_credential_id,
+        "email_code_setup": email_code_setup,
     }
     result: dict[str, Any] = {}
     try:
@@ -1129,6 +1141,7 @@ async def request_credential_tool(
                 anchor_tool_call_id=_originating_call_id(ctx),
                 registration=registration,
                 suggested_credential_id=suggested_credential_id,
+                email_code_setup=email_code_setup,
             )
     finally:
         # A card on screen right now owns the gate; this call must not open it for one it never
@@ -2636,6 +2649,9 @@ string to `otp()` and ensure an active Gmail or Outlook connection exists for th
 When the code block sets `totp_verification_url`, `otp("<address>")` asks that webhook first on each poll
 and reads the address's inboxes only when that request did not error. A sign-in link from that webhook is
 never returned: the call keeps waiting for a code.
+Where the workspace offers it, a saved login can instead receive its codes at an address Skyvern supplies:
+the user sets it up through `request_credential` with that `credential_id` and `email_code_setup=true`, and
+the code block reads the code with `await <credential_parameter>.otp()`.
 For a saved credential, choose and declare the workflow parameter key, then cite the observed
 `credential_id` and `credential_field` in `code_artifact_metadata.input_bindings`; use that
 declared parameter in the authored code. A code block that signs in should, after submitting,
@@ -2817,6 +2833,7 @@ NATIVE_TOOLS = [
     hold_account_group_tool,
     resume_account_group_tool,
     delete_saved_credentials_tool,
+    copy_saved_workflow_tool,
     reply_tool,
 ]
 register_argument_models(NATIVE_TOOLS)
@@ -3032,6 +3049,7 @@ def ember_native_tools(
     supports_run_group_resume_card: bool = False,
     supports_credential_delete_card: bool = False,
     supports_skill_write_card: bool = False,
+    supports_workflow_copy_card: bool = False,
     supports_connection_card: bool = False,
     supports_demonstration_offer: bool = False,
     browser_pattern_accepting_calls: tuple[str, ...] = (),
@@ -3055,6 +3073,7 @@ def ember_native_tools(
                 ACCOUNT_GROUP_CANCEL_TOOL_NAME,
                 ACCOUNT_GROUP_RESUME_TOOL_NAME,
                 CREDENTIAL_DELETE_TOOL_NAME,
+                WORKFLOW_COPY_TOOL_NAME,
                 CONNECTION_CARD_TOOL_NAME,
                 DEMONSTRATION_OFFER_TOOL_NAME,
             }
@@ -3079,6 +3098,7 @@ def ember_native_tools(
             or (tool.name == DEMONSTRATION_OFFER_TOOL_NAME and not supports_demonstration_offer)
             or (tool.name in SKILL_TOOL_NAMES and not skills_available)
             or (tool.name in SKILL_WRITE_TOOL_NAMES and not (skill_writes_available and supports_skill_write_card))
+            or (tool.name == WORKFLOW_COPY_TOOL_NAME and not supports_workflow_copy_card)
             or (tool.name == ACCOUNT_GROUP_SUBMIT_TOOL_NAME and not account_group_submit_enabled())
             or (
                 tool.name == INPUT_GROUP_TOOL_NAME

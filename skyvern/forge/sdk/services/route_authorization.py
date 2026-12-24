@@ -310,6 +310,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.ember.ember_question_response": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_steer": "workflow.update",
     "skyvern.forge.sdk.routes.ember.ember_suggest_goal": EMBER_SUGGEST_ACTION,
+    "skyvern.forge.sdk.routes.ember.ember_workflow_copy": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.workflow_run_groups.cancel_workflow_run_group": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.workflow_run_groups.get_workflow_run_group": "workflow_run.read",
     "skyvern.forge.sdk.routes.workflow_run_groups.submit_workflow_run_group": "workflow.run",

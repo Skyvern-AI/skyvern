@@ -814,6 +814,10 @@ def _retained_download(entry: dict[str, JsonValue]) -> dict[str, JsonValue]:
         )
     if entry.get("generated") is True:
         kept["generated"] = True
+    if isinstance(row_count := entry.get("row_count"), int):
+        kept["row_count"] = row_count
+    if isinstance(empty_columns := entry.get("empty_columns"), list) and empty_columns:
+        kept["empty_columns"] = empty_columns
     return kept
 
 

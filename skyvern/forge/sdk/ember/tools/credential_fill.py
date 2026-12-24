@@ -36,12 +36,14 @@ from skyvern.forge.sdk.ember.credential_generation import (
 )
 from skyvern.forge.sdk.ember.credential_pause import (
     CARD_CLOSED_BY_MESSAGE_TEXT,
+    READ_ONLY_VAULT_NAMES,
     CredentialPauseResolution,
     SignedInProfile,
     credential_pause_transport_ready,
     defang_card_text,
     login_saved_for_site,
     raw_secret_card_urls,
+    read_managed_address_setup,
     request_credential_pause,
     signed_in_facts,
     site_answer_unused_text,
@@ -90,6 +92,7 @@ from skyvern.forge.sdk.schemas.credentials import (
     PasswordCredential,
     TotpType,
 )
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.ember import CredentialRegistration, EmberCredentialRegistration
 from skyvern.forge.sdk.services.audit_events import AuditEvent
 from skyvern.forge.sdk.services.credentials import generate_totp_code, normalize_totp_config
@@ -543,13 +546,7 @@ _REGISTRATION_OUTCOME_NOTES: dict[str, dict[str, str]] = {
 }
 
 
-def _registration_ask_error(
-    registration: CredentialRegistration, policy: RequestPolicy, credential_id: str | None
-) -> dict[str, Any] | None:
-    if credential_id:
-        return {"ok": False, "error": "Pass either `registration` or `credential_id`, not both."}
-    if policy.raw_secret_detected:
-        return {"ok": False, "error": "Generating a credential is unavailable on a turn that contains a secret."}
+def _registration_ask_error(registration: CredentialRegistration) -> dict[str, Any] | None:
     if not registration.username.strip() or not registration.credential_name.strip():
         return {"ok": False, "error": "`registration` needs a non-empty `username` and `credential_name`."}
     if not REGISTRATION_PASSWORD_MIN_LENGTH <= registration.password_length <= REGISTRATION_PASSWORD_MAX_LENGTH:
@@ -570,6 +567,55 @@ def _missing_totp_card_fallback(credential_name: str) -> str:
         "Credentials page and add its authenticator (2FA), then say when it is done. Never ask for the "
         "authenticator secret or a code in chat."
     )
+
+
+_UPDATE_CARD_REPLACED_TEXT = (
+    "not shown: a fill on this site refused the login it named, so the card asked the user to pick a login"
+)
+
+
+def _email_setup_card_fallback(credential_name: str, setup: ManagedAddressSetup) -> str | None:
+    if setup.status != "setup_required":
+        return None
+    first = "turning off its current code method, saving, and then " if setup.reason == "other_code_method" else ""
+    return (
+        "The user can also set this up without the card: on the Credentials page, by editing "
+        f"{defang_card_text(credential_name)}, {first}choosing Email as its two-factor method."
+    )
+
+
+def _email_setup_state(credential_id: str, setup: ManagedAddressSetup) -> dict[str, str | None]:
+    return {
+        "credential_id": credential_id,
+        "setup_status": setup.status,
+        "reason": setup.reason,
+        "code_method": setup.code_method,
+    }
+
+
+_EMAIL_SETUP_REASON_FACTS: dict[str, str] = {
+    "not_offered": "this Skyvern deployment does not offer one",
+    "plan": "this workspace's plan does not include one",
+    "role_denied": "this user's role may not set one up",
+    "login_not_accessible": "this user cannot use the login",
+    "address_disabled": "it has one, turned off under Email Forwarding in Settings",
+    "address_limit": "this workspace has reached its limit of Skyvern addresses",
+    "address_revoked": "its earlier one was revoked, and the user can create another",
+    "address_detached": "it has one but no longer uses it",
+    "other_code_method": "it uses another code method",
+}
+
+
+def _email_setup_fact_at_close(name: str, setup: ManagedAddressSetup) -> str:
+    if setup.status == "ready":
+        return f"When the card closed, {name} had a live Skyvern address saved for its email codes."
+    if setup.reason == "check_failed":
+        return f"When the card closed, whether {name} had a Skyvern address could not be checked."
+    reason = f": {_EMAIL_SETUP_REASON_FACTS.get(setup.reason, setup.reason)}" if setup.reason else ""
+    if setup.status == "setup_required":
+        return f"When the card closed, email codes for {name} were not set up at a Skyvern address{reason}."
+    # Most `unavailable` reasons are decided before any address is read, so this never says that none exists.
+    return f"When the card closed, a Skyvern address was unavailable for {name}{reason}."
 
 
 def _password_totp_method(credential: PasswordCredential) -> Literal["authenticator", "out_of_band", "none"]:
@@ -660,6 +706,7 @@ async def _request_credential(
     anchor_tool_call_id: str | None = None,
     registration: CredentialRegistration | None = None,
     suggested_credential_id: str | None = None,
+    email_code_setup: bool = False,
 ) -> dict[str, Any]:
     policy = ember_ctx.request_policy
     if not isinstance(policy, RequestPolicy) or (policy.raw_secret_detected and not policy.raw_secret_redacted_draft):
@@ -667,23 +714,31 @@ async def _request_credential(
     ask_origin = canonicalize_origin(login_page_url)
     if not is_resolved_page_url(login_page_url) or ask_origin is None:
         return {"ok": False, "error": "Provide the absolute HTTP(S) sign-in page URL for the credential card."}
+    if email_code_setup and (not credential_id or rejected_by_site or registration is not None):
+        return {
+            "ok": False,
+            "error": (
+                "No card was shown: `email_code_setup` needs the `credential_id` of a saved login, without "
+                "`rejected_by_site` or `registration`. A call without `email_code_setup` lets the user add or pick one."
+            ),
+        }
     card_registration: EmberCredentialRegistration | None = None
+    generation_unavailable = registration is not None and (
+        policy.raw_secret_detected or not ember_ctx.client_supports_credential_generation
+    )
     if registration is not None:
-        registration_error = _registration_ask_error(registration, policy, credential_id)
-        if registration_error is not None:
-            return registration_error
+        if credential_id:
+            return {"ok": False, "error": "Pass either `registration` or `credential_id`, not both."}
         if ember_ctx.credential_generation_spent:
             return {
                 "ok": True,
                 "status": "already_generated",
                 "detail": "Generate and save already ran on this turn, so no second generate card was shown.",
             }
-        if not ember_ctx.client_supports_credential_generation:
-            return {
-                "ok": True,
-                "status": "unavailable",
-                "detail": "Generating a credential from the card is not available on this turn.",
-            }
+    if registration is not None and not generation_unavailable:
+        registration_error = _registration_ask_error(registration)
+        if registration_error is not None:
+            return registration_error
         card_registration = EmberCredentialRegistration(
             username=registration.username.strip(),
             credential_name=registration.credential_name.strip(),
@@ -727,6 +782,7 @@ async def _request_credential(
     if update_ask_replaced:
         credential_id = None
         rejected_by_site = False
+        email_code_setup = False
         reason = _refused_login_recovery_card_text(ask_origin.canonical)
     # The authenticator update card grants no origin, so it has its own latch and never spends the recovery's.
     # Any pick ask on a site where a fill was refused this turn gets a recovery card, so a plain card cannot bind a
@@ -743,8 +799,46 @@ async def _request_credential(
         )
 
     update_name: str | None = None
+    email_setup_state: dict[str, dict[str, str | None]] = {}
+    email_setup_fallback: str | None = None
     site_rejected = bool(credential_id) and rejected_by_site
-    if credential_id:
+    if credential_id and email_code_setup:
+        setup, setup_login = await read_managed_address_setup(ember_ctx.organization_id, credential_id)
+        email_setup_state = {"email_code_setup": _email_setup_state(credential_id, setup)}
+        if setup.reason == "login_not_accessible":
+            return {
+                "ok": True,
+                "status": "unavailable",
+                "detail": (
+                    f"No card was shown: {defang_card_text(credential_id)} is not a saved username and password "
+                    "login that this user can use."
+                ),
+                **email_setup_state,
+            }
+        update_name = setup_login.name if setup_login is not None else credential_id
+        email_setup_fallback = _email_setup_card_fallback(update_name, setup)
+        if setup.reason == "login_read_only" and setup_login is not None:
+            vault_name = READ_ONLY_VAULT_NAMES[setup_login.vault_type or CredentialVaultType.BITWARDEN]
+            return {
+                "ok": True,
+                "status": "unavailable",
+                "credential_id": credential_id,
+                "credential_name": update_name,
+                "detail": (
+                    f"No card was shown. This login is imported from {vault_name}, which the credential card cannot "
+                    f"edit. The user updates it in {vault_name}."
+                ),
+                **email_setup_state,
+            }
+        if not ember_ctx.client_supports_credential_email_setup:
+            return {
+                "ok": True,
+                "status": "unavailable",
+                "detail": "The email-code setup card cannot be shown on this turn.",
+                "fallback": email_setup_fallback,
+                **email_setup_state,
+            }
+    elif credential_id:
         update_name, early_result = await _update_ask_target(ember_ctx, credential_id, site_rejected=site_rejected)
         if early_result is not None:
             return early_result
@@ -756,8 +850,9 @@ async def _request_credential(
             "ok": True,
             "status": "already_asked",
             "next": "A credential card is already open; its answer returns on the call that opened it.",
+            **email_setup_state,
         }
-    if update_ask and ember_ctx.credential_totp_update_asked:
+    if update_ask and not email_code_setup and ember_ctx.credential_totp_update_asked:
         return {
             "ok": True,
             "status": "already_asked",
@@ -778,7 +873,25 @@ async def _request_credential(
                 if update_name is None
                 else _rejected_credential_card_fallback(update_name)
                 if site_rejected
+                else email_setup_fallback
+                if email_code_setup
                 else _missing_totp_card_fallback(update_name)
+            ),
+            **email_setup_state,
+        }
+
+    if generation_unavailable:
+        cause = (
+            "on a turn that contains a secret"
+            if ember_ctx.client_supports_credential_generation
+            else "in this chat client"
+        )
+        return {
+            "ok": True,
+            "status": "unavailable",
+            "detail": (
+                f"Generating a credential is unavailable {cause}. The card where the user adds or picks a login for "
+                "this site is available on this turn: this call opens it without `registration`."
             ),
         }
 
@@ -799,7 +912,13 @@ async def _request_credential(
             stream=ember_ctx.stream,
             ember_config=config,
             update_credential_id=credential_id if update_name is not None else None,
-            update_reason="credential_rejected_by_site" if site_rejected else "credential_missing_totp",
+            update_reason=(
+                "credential_rejected_by_site"
+                if site_rejected
+                else "credential_email_setup"
+                if email_code_setup
+                else "credential_missing_totp"
+            ),
             admit_connected=admit_connected,
             anchor_tool_call_id=anchor_tool_call_id,
             registration=card_registration,
@@ -812,20 +931,35 @@ async def _request_credential(
         raise
     credential = resolution.credential if resolution is not None else None
     if update_name is not None and credential_id:
+        closed_by_message = ember_ctx.credential_pause_closed_by_message
+        email_setup = resolution.email_setup if resolution is not None else None
+        if email_code_setup and email_setup is None:
+            email_setup, _ = await read_managed_address_setup(ember_ctx.organization_id, credential_id)
         if resolution is not None and resolution.signed_in is not None:
             signed_in = _signed_in_result(resolution.signed_in)
+            name = defang_card_text(update_name)
             binding = CREDENTIAL_BINDING_FACTS[credential_binding(policy, credential_id)]
-            signed_in["detail"] += f" {defang_card_text(update_name)} was not updated. {binding}"
+            if email_setup is None:
+                signed_in["detail"] += f" {name} was not updated. {binding}"
+            else:
+                signed_in["detail"] += (
+                    f" {name} was not chosen on this card. {_email_setup_fact_at_close(name, email_setup)} {binding}"
+                )
+                signed_in["email_code_setup"] = _email_setup_state(credential_id, email_setup)
             return signed_in
         if site_rejected:
             update_result = _rejected_credential_ask_outcome(
                 credential, update_name, credential_id, policy, answered=resolution
             )
+        elif email_setup is not None:
+            update_result = _email_setup_ask_outcome(
+                update_name, credential_id, policy, email_setup, answered=resolution
+            )
         else:
             update_result = await _missing_totp_ask_outcome(
                 ember_ctx, credential, update_name, credential_id, policy, answered=resolution
             )
-        if ember_ctx.credential_pause_closed_by_message:
+        if closed_by_message:
             update_result["outcome"] = "user_message"
         return update_result
     if recovery is not None:
@@ -845,6 +979,8 @@ async def _request_credential(
             else:
                 status = "connected_other_site"
             declined = _decline_credential_origin_recovery(ember_ctx, recovery, status)
+            if update_ask_replaced:
+                declined["update_card"] = _UPDATE_CARD_REPLACED_TEXT
             if ember_ctx.credential_pause_closed_by_message:
                 declined["outcome"] = "user_message"
             return declined
@@ -913,9 +1049,7 @@ async def _request_credential(
         "credential_name": credential.name,
     }
     if update_ask_replaced:
-        connected["update_card"] = (
-            "not shown: a fill on this site refused the login it named, so the card asked the user to pick a login"
-        )
+        connected["update_card"] = _UPDATE_CARD_REPLACED_TEXT
     if site_answer is not None:
         connected["saved_site_change"] = (
             f"The user allowed this login on {site_answer.site_b}; it still signs in on {site_answer.saved_sites_text}."
@@ -981,6 +1115,43 @@ async def _missing_totp_ask_outcome(
         "credential_id": credential.credential_id,
         "credential_name": credential.name,
     }
+
+
+def _email_setup_ask_outcome(
+    credential_name: str,
+    credential_id: str,
+    policy: RequestPolicy,
+    setup: ManagedAddressSetup,
+    *,
+    answered: CredentialPauseResolution | None,
+) -> dict[str, Any]:
+    name = defang_card_text(credential_name)
+    binding = CREDENTIAL_BINDING_FACTS[credential_binding(policy, credential_id)]
+    result: dict[str, Any] = {"ok": True, "credential_id": credential_id, "credential_name": credential_name}
+    if answered is None or answered.email_setup is None:
+        not_chosen = (
+            f"The user did not choose {name} on this card."
+            if answered is None
+            else f"The user skipped this card, so {name} was not chosen on it."
+        )
+        return {
+            **result,
+            "status": "unanswered" if answered is None else "skipped",
+            **({"outcome": "timeout"} if answered is None else {}),
+            "detail": f"{not_chosen} {_email_setup_fact_at_close(name, setup)} {binding}",
+            "email_code_setup": _email_setup_state(credential_id, setup),
+        }
+    chosen = answered.credential is not None
+    result |= {
+        "status": "answered" if chosen else "not_chosen",
+        "detail": (
+            f"The user chose {name} for this sign-in. {binding}"
+            if chosen
+            else f"{name} was not chosen: whether the user may use it could not be confirmed when they answered. {binding}"
+        ),
+        "email_code_setup": _email_setup_state(credential_id, setup),
+    }
+    return result
 
 
 def _rejected_credential_ask_outcome(
@@ -1092,12 +1263,6 @@ async def _import_vault_login_for_fill(
     return imported_id, _CredentialFillOriginGrant(page_url, whole_site=site.whole_site), None
 
 
-_READ_ONLY_VAULT_NAMES = {
-    CredentialVaultType.ONEPASSWORD: "1Password",
-    CredentialVaultType.BITWARDEN_CONNECTED: "the connected Bitwarden vault",
-}
-
-
 async def _load_vault_credential_item(
     ember_ctx: AgentContext, credential_id: str, *, for_update_card: bool = False
 ) -> tuple[CredentialItem | None, str]:
@@ -1126,7 +1291,7 @@ async def _load_vault_credential_item(
         return None, _missing_credential_reference_tool_error([credential_id])
 
     vault_type = db_credential.vault_type or CredentialVaultType.BITWARDEN
-    if for_update_card and (vault_name := _READ_ONLY_VAULT_NAMES.get(vault_type)):
+    if for_update_card and (vault_name := READ_ONLY_VAULT_NAMES.get(vault_type)):
         return None, (
             f"`{credential_id}` is a login imported from {vault_name}, which the credential card cannot edit. "
             f"The user updates it in {vault_name}."

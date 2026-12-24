@@ -6,18 +6,18 @@ import re
 import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from os import PathLike, fspath
 from types import FrameType
-from typing import Any, Literal, Protocol, cast, get_args, runtime_checkable
+from typing import Any, Literal, Protocol, TypeVar, cast, get_args, runtime_checkable
 from urllib.parse import urldefrag
 
 import pydantic
 import structlog
-from playwright.async_api import BrowserContext, Frame, Locator, Page, Request, Response
+from playwright.async_api import BrowserContext, ElementHandle, Frame, Locator, Page, Request, Response
 
 from skyvern.forge.sdk.core.skyvern_context import canonical_url
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
@@ -27,7 +27,7 @@ from skyvern.utils.url_validators import redacted_url_origin
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ACTION_TYPE_TO_CLASS, Action, ActionStatus, SelectOption
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
-from skyvern.webeye.browser_driver_errors import is_driver_timeout_error
+from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.navigation import driver_nav_error_code, reported_nav_error_code
 from skyvern.webeye.playwright_input import PlaywrightInputDefaults
 
@@ -265,7 +265,7 @@ class NavigationObservation:
     superseded: bool | None
 
 
-VISIBILITY_WAIT_ATTRIBUTE = "_skyvern_visibility_wait"
+TIMED_OUT_CALL_ATTRIBUTE = "_skyvern_timed_out_call"
 VISIBILITY_WAIT_EXAMINED_MATCHES = 5
 VISIBILITY_WAIT_OBSERVATION_SECONDS = 1.0
 VisibilityWaitStatus = Literal["observed", "truncated", "unavailable"]
@@ -285,24 +285,65 @@ class VisibilityWaitObservation:
 
 _VISIBILITY_WAIT_UNAVAILABLE = VisibilityWaitObservation(status="unavailable")
 
+FILL_TIMEOUT_OBSERVATION_SECONDS = 1.0
+# Includes the up to half a second the secure runner spends on its own failure reads before the block sees the error.
+FILL_TIMEOUT_BLOCK_DELAY_SECONDS = 1.0
+FillTimeoutStatus = Literal["observed", "truncated", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class FillTimeoutObservation:
+    """What a timed-out ``locator.fill`` matched just after the timeout. ``truncated`` means the driver cannot say
+    whether the selected match is editable; ``unavailable`` carries no values."""
+
+    status: FillTimeoutStatus
+    match_count: int | None = None
+    selected_visible: bool | None = None
+    selected_enabled: bool | None = None
+    selected_editable: bool | None = None
+
+
+_FILL_TIMEOUT_UNAVAILABLE = FillTimeoutObservation(status="unavailable")
+
 
 @dataclass(frozen=True, slots=True)
 class _MatchSet:
-    """What a wait looked at: ``picked``, chosen from ``matches`` by ``index``. A wait that needs a single match picks
+    """What a call looked at: ``picked``, chosen from ``matches`` by ``index``. A call that needs a single match picks
     none, so ``picked`` is ``matches`` and ``index`` is None."""
 
     picked: Locator
     matches: Locator
     index: int | None
 
+    def selected_position(self, total: int) -> int | None:
+        if self.index is None:
+            return 0 if total == 1 else None
+        position = self.index if self.index >= 0 else total + self.index
+        return position if 0 <= position < total else None
+
 
 @dataclass(frozen=True, slots=True)
-class _VisibilityWait:
+class _TimedOutCall:
     match_set: _MatchSet | None
     page: Page | None
     activity: int
     commit_count: int | None
     recorder: _Recorder
+
+    def document_unchanged(self) -> bool:
+        return self.commit_count is not None and self.recorder.frame_commits.get(id(self.page)) == self.commit_count
+
+
+class _VisibilityWait(_TimedOutCall):
+    __slots__ = ()
+
+
+class _FillTimeout(_TimedOutCall):
+    __slots__ = ()
+
+
+_TimedOutCallT = TypeVar("_TimedOutCallT", bound=_TimedOutCall)
+_ReadT = TypeVar("_ReadT")
 
 
 @dataclass(slots=True)
@@ -389,46 +430,83 @@ def _waits_until_visible(kwargs: dict[str, Any]) -> bool:
     return kwargs.get("state") in (None, "visible")
 
 
-def _stamp_visibility_wait(
-    exc: BaseException, recorder: _Recorder, page: Page | None, match_set: Callable[[], _MatchSet | None]
+def _stamp_timed_out_call(
+    exc: BaseException,
+    kind: type[_TimedOutCall],
+    recorder: _Recorder,
+    page: Page | None,
+    match_set: Callable[[], _MatchSet | None],
+    activity: int,
 ) -> None:
     with suppress(Exception):
         if is_driver_timeout_error(exc):
-            BaseException.__getattribute__(exc, "__dict__")[VISIBILITY_WAIT_ATTRIBUTE] = _VisibilityWait(
+            BaseException.__getattribute__(exc, "__dict__")[TIMED_OUT_CALL_ATTRIBUTE] = kind(
                 match_set=match_set(),
                 page=page,
-                activity=recorder.activity,
+                activity=activity,
                 commit_count=recorder.frame_commits.get(id(page)),
                 recorder=recorder,
             )
 
 
-def _stamped_visibility_wait(exc: BaseException) -> _VisibilityWait | None:
+def _stamped_timed_out_call(exc: BaseException, kind: type[_TimedOutCallT]) -> _TimedOutCallT | None:
     try:
-        stamped = BaseException.__getattribute__(exc, "__dict__").get(VISIBILITY_WAIT_ATTRIBUTE)
+        stamped = BaseException.__getattribute__(exc, "__dict__").get(TIMED_OUT_CALL_ATTRIBUTE)
     except Exception:
         return None
-    return stamped if isinstance(stamped, _VisibilityWait) else None
+    return stamped if isinstance(stamped, kind) else None
 
 
 def visibility_wait_superseded(exc: BaseException) -> bool:
     """Whether the block made another call, or could have made one unseen, after the wait that raised ``exc``."""
-    wait = _stamped_visibility_wait(exc)
+    wait = _stamped_timed_out_call(exc, _VisibilityWait)
     return wait is not None and wait.activity != wait.recorder.activity
+
+
+def fill_timeout_superseded(exc: BaseException) -> bool:
+    """Whether the block made another call after the fill that raised ``exc``, still has one running, or waited."""
+    fill = _stamped_timed_out_call(exc, _FillTimeout)
+    return fill is not None and (
+        fill.activity != fill.recorder.activity or fill.recorder.open_calls > 0 or block_waited_after_fill_timeout(exc)
+    )
+
+
+def block_waited_after_fill_timeout(exc: BaseException) -> bool:
+    fill = _stamped_timed_out_call(exc, _FillTimeout)
+    return fill is not None and (
+        time.monotonic() - fill.recorder.last_call_returned_at > FILL_TIMEOUT_BLOCK_DELAY_SECONDS
+    )
 
 
 async def observe_visibility_wait(exc: BaseException, *, superseded: bool) -> VisibilityWaitObservation | None:
     """Read the matches of the timed-out visibility wait that raised ``exc``; None when no such wait did."""
-    wait = _stamped_visibility_wait(exc)
+    wait = _stamped_timed_out_call(exc, _VisibilityWait)
     if wait is None:
         return None
     if superseded:
         return _VISIBILITY_WAIT_UNAVAILABLE
-    task = asyncio.ensure_future(_read_visibility_wait(wait))
+    observation = await _read_within(_read_visibility_wait(wait), VISIBILITY_WAIT_OBSERVATION_SECONDS)
+    return observation or _VISIBILITY_WAIT_UNAVAILABLE
+
+
+async def observe_fill_timeout(exc: BaseException, *, superseded: bool) -> FillTimeoutObservation | None:
+    """Read what the timed-out ``locator.fill`` that raised ``exc`` matches; None when no such fill did."""
+    fill = _stamped_timed_out_call(exc, _FillTimeout)
+    if fill is None:
+        return None
+    if superseded:
+        return _FILL_TIMEOUT_UNAVAILABLE
+    observation = await _read_within(_settled_sample(fill, _sample_fill_target), FILL_TIMEOUT_OBSERVATION_SECONDS)
+    return observation or _FILL_TIMEOUT_UNAVAILABLE
+
+
+async def _read_within(reads: Coroutine[Any, Any, _ReadT], seconds: float) -> _ReadT | None:
+    """None when ``reads`` failed or did not end in time."""
+    task = asyncio.ensure_future(reads)
     try:
-        await asyncio.wait({task}, timeout=VISIBILITY_WAIT_OBSERVATION_SECONDS)
+        await asyncio.wait({task}, timeout=seconds)
         if not task.done() or task.cancelled() or task.exception() is not None:
-            return _VISIBILITY_WAIT_UNAVAILABLE
+            return None
         return task.result()
     finally:
         if not task.done():
@@ -437,19 +515,24 @@ async def observe_visibility_wait(exc: BaseException, *, superseded: bool) -> Vi
             task.add_done_callback(lambda late: late.cancelled() or late.exception())
 
 
+async def _settled_sample(
+    timed_out: _TimedOutCall, sample: Callable[[_MatchSet], Awaitable[_ReadT | None]]
+) -> _ReadT | None:
+    match_set = timed_out.match_set
+    if match_set is None or not timed_out.document_unchanged():
+        return None
+    first = await sample(match_set)
+    # The reads of one sample are separate driver calls, so a page that is still changing shows as two that differ.
+    if first is None or await sample(match_set) != first or not timed_out.document_unchanged():
+        return None
+    return first
+
+
 async def _read_visibility_wait(wait: _VisibilityWait) -> VisibilityWaitObservation:
-    match_set = wait.match_set
-
-    def same_document() -> bool:
-        return wait.commit_count is not None and wait.recorder.frame_commits.get(id(wait.page)) == wait.commit_count
-
-    if match_set is None or not same_document():
+    settled = await _settled_sample(wait, _sample_match_set)
+    if settled is None:
         return _VISIBILITY_WAIT_UNAVAILABLE
-    first = await _sample_match_set(match_set)
-    # The reads of one sample are separate driver calls, so a list that is still changing shows as two that differ.
-    if first is None or await _sample_match_set(match_set) != first or not same_document():
-        return _VISIBILITY_WAIT_UNAVAILABLE
-    total, examined, selected_visible = first
+    total, examined, selected_visible = settled
     return VisibilityWaitObservation(
         status="truncated" if total > len(examined) else "observed",
         match_count=total,
@@ -459,29 +542,89 @@ async def _read_visibility_wait(wait: _VisibilityWait) -> VisibilityWaitObservat
     )
 
 
+async def _count_matches(matches: Locator, budget_seconds: float) -> int | None:
+    started = time.monotonic()
+    async with asyncio.TaskGroup() as reads:
+        count = reads.create_task(matches.count())
+        if ">> internal:control=enter-frame" in matches._impl_obj._selector:
+            # count() looks in the first matching frame only. This refuses several, as the timed-out call does.
+            reads.create_task(matches.first.is_visible())
+    # A count this slow leaves no time for the remaining reads, and the page would keep working on reads nobody
+    # waits for.
+    return None if time.monotonic() - started > budget_seconds / 4 else count.result()
+
+
 async def _sample_match_set(match_set: _MatchSet) -> tuple[int, list[bool], bool | None] | None:
     picked, matches, index = match_set.picked, match_set.matches, match_set.index
-    started = time.monotonic()
-    total = await matches.count()
-    # Two samples of two steps each no longer fit, and the page would keep working on reads nobody waits for.
-    if time.monotonic() - started > VISIBILITY_WAIT_OBSERVATION_SECONDS / 4:
+    total = await _count_matches(matches, VISIBILITY_WAIT_OBSERVATION_SECONDS)
+    if total is None:
         return None
-    if index is None:
-        position = 0 if total == 1 else -1
-    else:
-        position = index if index >= 0 else total + index
-    selected = 0 <= position < total
+    position = match_set.selected_position(total)
     examined = min(total, VISIBILITY_WAIT_EXAMINED_MATCHES)
     async with asyncio.TaskGroup() as reads:
         picked_count = reads.create_task(picked.count()) if index is not None else None
         visible = [reads.create_task(matches.nth(place).is_visible()) for place in range(examined)]
-        if selected and position >= examined:
+        if position is not None and position >= examined:
             visible.append(reads.create_task(picked.is_visible()))
     # The driver is the authority on what the selector picks.
-    if picked_count is not None and picked_count.result() != selected:
+    if picked_count is not None and picked_count.result() != (position is not None):
         return None
     values = [read.result() for read in visible]
-    return total, values[:examined], values[min(position, examined)] if selected else None
+    return total, values[:examined], None if position is None else values[min(position, examined)]
+
+
+async def _sample_fill_target(match_set: _MatchSet) -> FillTimeoutObservation | None:
+    total = await _count_matches(match_set.matches, FILL_TIMEOUT_OBSERVATION_SECONDS)
+    if total is None:
+        return None
+    selected = match_set.selected_position(total) is not None
+    if match_set.index is None and not selected:
+        return FillTimeoutObservation(status="observed", match_count=total)
+    # One element for all three states, so a page that swaps the field cannot mix two of them. The singular
+    # element_handle() would first run the locator handlers the block registered, which can act on the page.
+    handles = await match_set.picked.element_handles()
+    try:
+        # The driver is the authority on what the selector picks.
+        if len(handles) != selected:
+            return None
+        return await _fill_target_states(handles[0], total) if handles else FillTimeoutObservation("observed", total)
+    finally:
+        await _dispose(handles)
+
+
+async def _fill_target_states(handle: ElementHandle, total: int) -> FillTimeoutObservation | None:
+    async with asyncio.TaskGroup() as reads:
+        visible = reads.create_task(handle.is_visible())
+        enabled = reads.create_task(handle.is_enabled())
+        editable = reads.create_task(_editable_unless_refused(handle))
+    # A disabled element is never editable, so the page changed between the two reads.
+    if editable.result() and not enabled.result():
+        return None
+    return FillTimeoutObservation(
+        status="truncated" if editable.result() is None else "observed",
+        match_count=total,
+        selected_visible=visible.result(),
+        selected_enabled=enabled.result(),
+        selected_editable=editable.result(),
+    )
+
+
+async def _editable_unless_refused(handle: ElementHandle) -> bool | None:
+    """None when the driver answers for ``handle`` but not whether it is editable, as for a button."""
+    try:
+        return await handle.is_editable()
+    except Exception as exc:
+        if not is_driver_error(exc) or is_driver_timeout_error(exc):
+            raise
+        # Raises for an element that has left the page, which is_editable() refuses with the same error type.
+        await handle.is_enabled()
+        return None
+
+
+async def _dispose(handles: Sequence[ElementHandle]) -> None:
+    for handle in handles:
+        with suppress(Exception):
+            await handle.dispose()
 
 
 def _stamp_document_failure(exc: BaseException, receipt: DocumentFailureReceipt | None) -> None:
@@ -740,6 +883,7 @@ class _Recorder:
         self.document_failure_generation = 0
         # Documents committed in any frame of a page; a page missing here cannot tell whether its document changed.
         self.frame_commits: dict[int, int] = {}
+        self.main_frame_commits: dict[int, int] = {}
         self._document_attempt_count = 0
         self._document_listeners: list[tuple[Page, str, Callable[..., None]]] = []
         self._pending_document_binding: deque[tuple[BaseException, int, int, _DocumentAttempt]] = deque(maxlen=8)
@@ -753,6 +897,9 @@ class _Recorder:
         self.failure_operation_generation = 0
         # Calls the block has started and ended, and unwrapped driver objects it has taken.
         self.activity = 0
+        self.open_calls = 0
+        # After the screenshot of the call, so only the block's own time counts from here.
+        self.last_call_returned_at = 0.0
         self._next_action_order = 0
         self._on_action = on_action
         self._on_pending_action = on_pending_action
@@ -842,7 +989,7 @@ class _Recorder:
         with suppress(Exception):
             if not isinstance(page.main_frame, _FrameIdentified):
                 handlers += [
-                    ("framenavigated", lambda _frame: self._on_frame_navigated(page)),
+                    ("framenavigated", lambda frame: self._on_frame_navigated(page, frame)),
                     ("framenavigated", lambda frame: self._on_main_frame_navigated(page, frame)),
                     ("domcontentloaded", lambda _page: self._on_document_milestone(page, "domcontentloaded")),
                     ("load", lambda _page: self._on_document_milestone(page, "load")),
@@ -853,6 +1000,7 @@ class _Recorder:
                 self._document_listeners.append((page, event, handler))
                 if event == "framenavigated":
                     self.frame_commits.setdefault(id(page), 0)
+                    self.main_frame_commits.setdefault(id(page), 0)
 
     def detach_document_observers(self) -> None:
         listeners, self._document_listeners = self._document_listeners, []
@@ -926,8 +1074,10 @@ class _Recorder:
             attempt.committed_at = time.monotonic()
             self._committed_attempts[id(page)] = attempt
 
-    def _on_frame_navigated(self, page: Page) -> None:
+    def _on_frame_navigated(self, page: Page, frame: Frame) -> None:
         self.frame_commits[id(page)] += 1
+        if frame is page.main_frame:
+            self.main_frame_commits[id(page)] += 1
 
     def _on_document_milestone(self, page: Page, milestone: Literal["domcontentloaded", "load"]) -> None:
         with suppress(Exception):
@@ -1099,6 +1249,7 @@ class _Recorder:
             if navigation_page is not None
             else None
         )
+        self.open_calls += 1
         try:
             result = await call()
             if record_boolean_response and isinstance(result, bool):
@@ -1121,7 +1272,18 @@ class _Recorder:
                     captured = ""
                 action.response = captured or type(exc).__name__
             self.last_exception = exc
-            _stamp_failure_page(exc, failure_locator, failure_page if failure_page is not None else document_page)
+            failing_page = failure_page if failure_page is not None else document_page
+            _stamp_failure_page(exc, failure_locator, failing_page)
+            if name == "locator.fill" and failure_locator is not None:
+                # The activity already includes this call's own end, which is counted below.
+                _stamp_timed_out_call(
+                    exc,
+                    _FillTimeout,
+                    self,
+                    failing_page,
+                    partial(_locator_match_set, failure_locator),
+                    self.activity + 1,
+                )
             # A navigation's own failure is reported by its nav code, never as an associated document.
             if action_type in _NAVIGATION_ACTION_TYPES:
                 _stamp_document_failure(exc, None)
@@ -1146,6 +1308,7 @@ class _Recorder:
             raise
         finally:
             self.activity += 1
+            self.open_calls -= 1
             if navigation_page is not None and navigation_slot is not None:
                 self.close_navigation_slot(navigation_page, navigation_slot)
             if pending_handle is not None:
@@ -1163,6 +1326,7 @@ class _Recorder:
                     await self._on_action(action)
                 except Exception:
                     LOG.warning("Code block action sink failed", action_type=action_type)
+            self.last_call_returned_at = time.monotonic()
         return result
 
 
@@ -1235,7 +1399,7 @@ def _bind_document_failure_on_raise(
 ) -> Any:
     def fail(exc: BaseException) -> None:
         if visibility_match_set is not None:
-            _stamp_visibility_wait(exc, recorder, page, visibility_match_set)
+            _stamp_timed_out_call(exc, _VisibilityWait, recorder, page, visibility_match_set, recorder.activity)
         recorder.bind_document_failure(exc, generation, page)
         _stamp_failure_page(exc, failed_locator, page)
         if failed_locator is not None and generation == recorder.failure_operation_generation:
@@ -1250,11 +1414,13 @@ def _bind_document_failure_on_raise(
         return value
 
     async def resolve() -> Any:
+        recorder.open_calls += 1
         try:
             try:
                 return await value
             finally:
                 recorder.activity += 1
+                recorder.open_calls -= 1
         except BaseException as exc:
             fail(exc)
             raise
@@ -1842,6 +2008,9 @@ class RecordingPage:
         if recorder.document_failure_generation == recorder.failure_operation_generation:
             return replace(receipt, relation="context")
         return None
+
+    def _main_frame_commits(self) -> int | None:
+        return self.__recorder.main_frame_commits.get(id(self.__page))
 
     def _detach_document_observers(self) -> None:
         self.__recorder.detach_document_observers()

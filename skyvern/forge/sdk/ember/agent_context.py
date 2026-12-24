@@ -133,6 +133,8 @@ class RegisteredArtifactEntry:
     char_count: int | None = None
     truncated: bool | None = None
     text_layer_problem: str | None = None
+    row_count: int | None = None
+    empty_columns: tuple[str, ...] | None = None
     error: RegisteredDownloadTextError | None = None
 
 

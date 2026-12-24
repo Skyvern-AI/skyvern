@@ -27,7 +27,13 @@ from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.action_deadline import cancellation_pending
 from skyvern.webeye.actions.actions import Action, ActionStatus, ActionType
 from skyvern.webeye.browser_diagnostics import schedule_control_endpoint_diagnostics
-from skyvern.webeye.utils.page import ScreenshotMode, SkyvernFrame, screenshot_failure_outcome
+from skyvern.webeye.utils.page import (
+    ScreenshotMode,
+    ScreenshotOutcome,
+    SkyvernFrame,
+    UnansweredRawCapture,
+    screenshot_failure_outcome,
+)
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -160,6 +166,8 @@ class CodeBlockActionRecording:
         self._step: Step | None = None
         self._workflow_run_block: WorkflowRunBlock | None = None
         self._screenshot_tasks: list[asyncio.Task[None]] = []
+        # Each held capture with the page's main-frame commit count from before it was sent.
+        self._unanswered_captures: list[tuple[UnansweredRawCapture, int | None]] = []
         self._control_endpoint_probes = 0
         self._last_control_endpoint_probe: float | None = None
         self._recorded_action_metadata: dict[int, dict[str, object]] = {}
@@ -283,6 +291,20 @@ class CodeBlockActionRecording:
             # it raises would replace the in-flight one that names the failing tab.
             await self._persist_action(action, metadata)
             return
+        main_frame_commits = self.recording_page._main_frame_commits()
+        if main_frame_commits is not None and any(
+            commits == main_frame_commits and not capture.answered() for capture, commits in self._unanswered_captures
+        ):
+            # The browser has not answered an earlier capture of this document yet, so a new one would likely stall the
+            # same way. A held request can stay unanswered for good once its document is replaced.
+            LOG.info(
+                "Code block screenshot capture skipped",
+                workflow_run_block_id=self._workflow_run_block_id,
+                outcome=ScreenshotOutcome.SKIPPED,
+            )
+            await self._persist_action(action, metadata)
+            return
+        await self._release_unanswered_captures()
         # The capture shares the CDP channel with the user's page calls, so it must run synchronously
         # in the user-await chain (a backgrounded capture races the next action and clips a mid-nav frame);
         # only the page-free S3 upload is deferred off the critical path.
@@ -304,6 +326,7 @@ class CodeBlockActionRecording:
                 engine_selection=self._engine_selection,
                 animations="allow",
                 record_health=False,
+                on_unanswered=lambda capture: self._unanswered_captures.append((capture, main_frame_commits)),
             )
         except Exception as e:
             # A fixed label, never the exception's class name: user code can raise a class named after a parameter.
@@ -376,6 +399,17 @@ class CodeBlockActionRecording:
                 action_order=metadata.get("action_order"),
             )
 
+    async def _release_unanswered_captures(self) -> None:
+        captures, self._unanswered_captures = self._unanswered_captures, []
+        cancelled = False
+        for capture, _ in captures:
+            try:
+                await capture.release()
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def _drain_screenshots(self) -> None:
         if self._screenshot_tasks:
             await asyncio.gather(*self._screenshot_tasks, return_exceptions=True)
@@ -383,6 +417,7 @@ class CodeBlockActionRecording:
     async def persist(self, recorded: list[Action]) -> None:
         # Drain first so each action's screenshot_artifact_id is set on the in-memory row before its final
         # upsert backfills the screenshot the streamed write couldn't include.
+        await self._release_unanswered_captures()
         await self._drain_screenshots()
         if not recorded or not self._recording_enabled or self._task is None or self._step is None:
             return
@@ -391,6 +426,12 @@ class CodeBlockActionRecording:
 
     async def finalize(self, success: bool) -> None:
         # Finalize both task and step on every exit path (incl. CancelledError via a finally); idempotent.
+        try:
+            await self._finalize(success)
+        finally:
+            await self._release_unanswered_captures()
+
+    async def _finalize(self, success: bool) -> None:
         self.recording_page._detach_document_observers()
         if self._task is None or self._finalized:
             return

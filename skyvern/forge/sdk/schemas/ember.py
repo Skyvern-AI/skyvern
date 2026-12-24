@@ -39,6 +39,7 @@ from skyvern.forge.sdk.ember.context import (
     TurnNarrativePayload,
 )
 from skyvern.forge.sdk.ember.run_outcome import RunOutcomeReasonCode, RunOutcomeRole, RunOutcomeVerdict
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     EmberCancelSource,
     EmberRequestBrowserAllocations,
@@ -660,6 +661,10 @@ class EmberChatRequest(BaseModel):
     supports_skill_write_card: bool = Field(
         False, description="The client can display the organization skill save and delete approval card."
     )
+    supports_workflow_copy_card: bool = Field(
+        False,
+        description="The client can display the saved-workflow copy card and send the converted copy to approve it.",
+    )
     supports_connection_card: bool = Field(
         False, description="The client can display the account connection card for an integration list entry."
     )
@@ -692,6 +697,9 @@ class EmberChatRequest(BaseModel):
     )
     supports_credential_generation: bool = Field(
         False, description="The client can render a registration card and post its Generate and save answer."
+    )
+    supports_credential_email_setup: bool = Field(
+        False, description="The client can render the credential_email_setup card and post its check_email_setup reads."
     )
     supports_credential_pause: bool = Field(
         False,
@@ -796,6 +804,12 @@ class EmberCredentialDeletionRequest(BaseModel):
     credential_ids: list[str] = Field(min_length=1)
 
 
+class EmberWorkflowCopyRequest(BaseModel):
+    workflow_copilot_chat_id: str = Field(validation_alias=_CHAT_ID_ALIASES)
+    interaction_id: str
+    yaml_definition: str
+
+
 CredentialSiteAnswer = Literal["add", "no"]
 
 
@@ -813,11 +827,12 @@ class EmberCredentialResponseRequest(BaseModel):
         ..., validation_alias=_CHAT_ID_ALIASES, description="chat ID from the matching credential_required frame"
     )
     resume_token: str = Field(..., description="One-time resume token from the matching credential_required frame")
-    action: Literal["connected", "skip", "signing_in", "signed_in"] = Field(
+    action: Literal["connected", "skip", "signing_in", "signed_in", "check_email_setup"] = Field(
         ...,
         description=(
             "The user's response to the credential card: 'signing_in' when they start signing in themselves in "
-            "the live browser, 'signed_in' when they finish"
+            "the live browser, 'signed_in' when they finish. 'check_email_setup' answers nothing: it reads the "
+            "email-code setup of the login an email-setup card names"
         ),
     )
     credential_id: str | None = Field(None, description="Saved credential ID; required when action is 'connected'")
@@ -923,14 +938,17 @@ class EmberCredentialResponseResult(BaseModel):
         "site_question",
         "site_changed_not_connected",
         "site_change_unknown",
+        "email_setup",
     ] = Field(
         ...,
         description=(
             "'site_question' asks the user first; 'site_changed_not_connected' saved the site after the pause "
-            "ended; 'site_change_unknown' could not confirm the save, and the paused turn reads the login back"
+            "ended; 'site_change_unknown' could not confirm the save, and the paused turn reads the login back; "
+            "'email_setup' answers a check_email_setup read and leaves the card open"
         ),
     )
     site_question: EmberCredentialSiteQuestion | None = None
+    email_setup: ManagedAddressSetup | None = None
     expires_at: datetime | None = Field(None, description="The pause's new deadline after 'signing_in'")
     host: str | None = Field(None, description="The sign-in site the browser cookies were read for")
     browser_profile_id: str | None = Field(None, description="The profile saved from the user's sign-in")
@@ -1463,6 +1481,7 @@ class EmberCredentialRequiredUpdate(BaseModel):
         "login_credentials_unresolved",
         "credential_missing_totp",
         "credential_rejected_by_site",
+        "credential_email_setup",
         "credential_registration",
     ] = Field(..., description="Typed signal that triggered the pause")
     message: str = Field(..., description="The agent's explanatory text at the moment of pausing")

@@ -83,6 +83,7 @@ from skyvern.forge.sdk.schemas.credentials import (
     SecretCredential,
     VaultPasskey,
 )
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.feedback import AgentFeedback, FeedbackEvent
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.google_credential_authorization import (
@@ -171,6 +172,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
     from skyvern.forge.sdk.workflow.models.code_block_recorder import (
         DocumentFailureReceipt,
+        FillTimeoutObservation,
         NavigationObservation,
         RecordingPage,
         VisibilityWaitObservation,
@@ -499,8 +501,9 @@ class CodeBlockEngineFailure:
     # Unredacted; associated_navigation_output masks it where it is persisted.
     document_failure: DocumentFailureReceipt | None = None
     navigation_observation: NavigationObservation | None = None
-    # Read by the worker, for the block row only.
+    # Both read by the worker, for the block row only.
     visibility_wait_observation: VisibilityWaitObservation | None = None
+    fill_timeout_observation: FillTimeoutObservation | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None
@@ -1339,6 +1342,12 @@ class AgentFunction:
         """Cloud may hide OSS email-forwarding routes until its ingress is configured."""
         return True
 
+    async def managed_address_setup(
+        self, principal: RequestPrincipal | None, credential: Credential, has_seed: bool
+    ) -> ManagedAddressSetup:
+        """Read whether ``credential`` has its own Skyvern-minted address; open source mints none."""
+        return ManagedAddressSetup(status="unavailable", reason="not_offered")
+
     async def ensure_email_forwarding_management_available(self, organization_id: str) -> bool:
         """Whether the organization may use the shared email-forwarding management routes."""
         return await self.ensure_email_forwarding_available(organization_id)
@@ -1574,6 +1583,7 @@ class AgentFunction:
         principal: RequestPrincipal | None = None,
         workflow_run_id: str | None = None,
         requested_by: str | None = None,
+        propagate_lookup_errors: bool = False,
     ) -> None:
         """Cloud checks folder use before releasing a credential secret; OSS has no credential-folder ACLs."""
 
