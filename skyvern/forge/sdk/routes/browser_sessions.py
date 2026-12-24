@@ -10,7 +10,6 @@ from urllib.parse import urlparse
 
 import structlog
 from fastapi import Depends, HTTPException, Path, Query, Request, Response, status
-from fastapi.responses import ORJSONResponse
 from pydantic import ValidationError
 
 from skyvern import analytics
@@ -98,6 +97,7 @@ from skyvern.schemas.browser_sessions import (
 )
 from skyvern.schemas.proxy_pinning import should_generate_proxy_session_id
 from skyvern.schemas.runs import ProxyLocation
+from skyvern.utils.json_response import CompactJSONResponse
 from skyvern.webeye.external_cdp_sessions import (
     close_expired_external_cdp_sessions,
     connect_external_cdp_browser,
@@ -538,7 +538,7 @@ async def close_browser_session(
         examples=["pbs_123456"],
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> ORJSONResponse:
+) -> CompactJSONResponse:
     # Keep the owned-row read for 404; the manager still runs for completed rows because it owns the revocation barrier.
     browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
         browser_session_id,
@@ -557,7 +557,7 @@ async def close_browser_session(
         organization_id=current_org.organization_id,
         close_stage="ack",
     )
-    return ORJSONResponse(
+    return CompactJSONResponse(
         content={"message": "Browser session closed"},
         status_code=200,
         media_type="application/json",
@@ -648,7 +648,7 @@ async def extend_browser_session(
             "back with a GET."
         )
         await _redact_browser_session_addresses([unconfirmed], current_org.organization_id)
-        return ORJSONResponse(status_code=202, content=unconfirmed.model_dump(mode="json"))
+        return CompactJSONResponse(status_code=202, content=unconfirmed.model_dump(mode="json"))
     # No storage: an extension needs neither the download nor the recording listing, and each costs an S3 call.
     response = await BrowserSessionResponse.from_browser_session(extension.session)
     if extension.granted_minutes < request.additional_minutes:
