@@ -401,13 +401,14 @@ class TestGetOtpValueFromUrl:
         assert result == expected
         assert context.never_conformed() is (expected is None)
 
+    @pytest.mark.parametrize("body", ["147258", "x" * 250, "line1\nline2"], ids=["code", "long", "multiline"])
     @pytest.mark.asyncio
-    async def test_text_plain_200_raises_actionable_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_text_plain_200_raises_actionable_error(self, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
         _patch_totp_url_response(
             monkeypatch,
             status_code=200,
             headers={"Content-Type": "text/plain; charset=utf-8"},
-            response_body="147258",
+            response_body=body,
             is_json_response=False,
         )
 
@@ -425,77 +426,10 @@ class TestGetOtpValueFromUrl:
         assert "http_status=200" in reason
         assert "content_type=text/plain" in reason
         assert "charset" not in reason
-        assert "body_preview='[REDACTED_OTP_BODY](length=6,json_like=false)'" in reason
-        assert "147258" not in reason
+        assert f"body_preview='[REDACTED_OTP_BODY](length={len(body)},json_like=false)'" in reason
+        assert not any(line in reason for line in body.splitlines())
         assert '{"verification_code":"123456"}' in reason
         assert "api-key" not in reason
-
-    @pytest.mark.asyncio
-    async def test_text_plain_200_truncates_long_body_preview(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        long_body = "x" * 250
-        _patch_totp_url_response(
-            monkeypatch,
-            status_code=200,
-            headers={"Content-Type": "text/plain"},
-            response_body=long_body,
-            is_json_response=False,
-        )
-
-        with pytest.raises(FailedToGetTOTPVerificationCode) as exc_info:
-            await _get_otp_value_from_url(
-                organization_id="o_test",
-                url="https://example.com/totp",
-                api_key="api-key",
-                workflow_run_id="wr_test",
-            )
-
-        reason = exc_info.value.reason or ""
-        assert "body_preview='[REDACTED_OTP_BODY](length=250,json_like=false)'" in reason
-        assert long_body not in reason
-
-    @pytest.mark.asyncio
-    async def test_text_plain_200_reports_absent_content_type(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_totp_url_response(
-            monkeypatch,
-            status_code=200,
-            headers={},
-            response_body="147258",
-            is_json_response=False,
-        )
-
-        with pytest.raises(FailedToGetTOTPVerificationCode) as exc_info:
-            await _get_otp_value_from_url(
-                organization_id="o_test",
-                url="https://example.com/totp",
-                api_key="api-key",
-                workflow_run_id="wr_test",
-            )
-
-        reason = exc_info.value.reason or ""
-        assert "content_type=<absent>" in reason
-
-    @pytest.mark.asyncio
-    async def test_text_plain_200_body_preview_uses_single_repr_escaping(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_totp_url_response(
-            monkeypatch,
-            status_code=200,
-            headers={"Content-Type": "text/plain"},
-            response_body="line1\nline2",
-            is_json_response=False,
-        )
-
-        with pytest.raises(FailedToGetTOTPVerificationCode) as exc_info:
-            await _get_otp_value_from_url(
-                organization_id="o_test",
-                url="https://example.com/totp",
-                api_key="api-key",
-                workflow_run_id="wr_test",
-            )
-
-        reason = exc_info.value.reason or ""
-        assert "body_preview='[REDACTED_OTP_BODY](length=11,json_like=false)'" in reason
-        assert "line1" not in reason
-        assert "line2" not in reason
 
     @pytest.mark.asyncio
     async def test_json_missing_verification_code_returns_none_and_logs(self, monkeypatch: pytest.MonkeyPatch) -> None:

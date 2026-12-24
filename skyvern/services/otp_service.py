@@ -44,6 +44,7 @@ from skyvern.forge.sdk.services.credentials import (
     wait_for_fresh_totp_window,
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
+from skyvern.services.otp_site_check import OTPCaller, record_code_site
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.phone_validation import normalize_identifier
 from skyvern.utils.url_validators import (
@@ -89,6 +90,8 @@ class RawOTPVerificationContext:
     other_credential_row_ids: set[str] = field(default_factory=set)
     # A strict request reads only codes bound to this run's request, so "nothing stored" would overstate.
     strict_request: bool = False
+    # The stored row whose value the last read returned. It holds the message, so it stays out of the repr.
+    delivered_row: TOTPCode | RawTOTPCode | None = field(default=None, repr=False)
 
 
 _OTP_NOUN_BY_TYPE = {
@@ -1267,6 +1270,8 @@ async def resolve_otp_value(
     email_context: EmailOTPVerificationContext | None = None,
     raw_context: RawOTPVerificationContext | None = None,
     webhook_context: WebhookOTPVerificationContext | None = None,
+    page_url: str | None = None,
+    otp_caller: OTPCaller = "other",
 ) -> OTPValue | None:
     """Resolve the OTP value to use for a verification step.
 
@@ -1279,7 +1284,8 @@ async def resolve_otp_value(
     those propagate so callers can build the right terminate action. Returns
     None when no source is configured. ``min_remaining_seconds`` > 0 makes a
     credential-generated code wait for a TOTP step with at least that long left;
-    polled and payload codes never wait.
+    polled and payload codes never wait. ``page_url`` and ``otp_caller`` are only recorded, never
+    used to choose a code.
     """
     otp_value = extract_totp_from_navigation_inputs(task.navigation_payload)
     otp_value = _exclude_rejected_otp(otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task.task_id)
@@ -1333,6 +1339,8 @@ async def resolve_otp_value(
             email_context=email_context,
             raw_context=raw_context,
             webhook_context=webhook_context,
+            page_url=page_url,
+            otp_caller=otp_caller,
         )
 
     _warn_if_scope_suppresses_legacy_credential(task, expected_otp_type, allowed_credential_parameter_keys)
@@ -1402,6 +1410,8 @@ async def poll_otp_value(
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
     leave_wrong_kind_webhook_value_unclaimed: bool = False,
+    page_url: str | None = None,
+    otp_caller: OTPCaller = "other",
 ) -> OTPValue | None:
     """Poll until an OTP of ``expected_otp_type`` arrives or the wall-clock budget expires.
 
@@ -1656,6 +1666,18 @@ async def poll_otp_value(
                 otp_type=otp_value.get_otp_type().value,
                 otp_length=len(otp_value.value),
             )
+            if otp_value.get_otp_type() == OTPType.TOTP:
+                record_code_site(
+                    raw_otp_context.delivered_row if source == "stored_code" else None,
+                    code=otp_value.value,
+                    poll_source=source,
+                    otp_caller=otp_caller,
+                    start_url=task_url,
+                    page_url=page_url,
+                    organization_id=organization_id,
+                    task_id=task_id,
+                    workflow_run_id=workflow_run_id,
+                )
             return otp_value
 
 
@@ -1951,6 +1973,7 @@ async def _get_otp_value_from_db(
                 workflow_run_id=workflow_run_id,
             )
             return None
+        context.delivered_row = claimed
         return claimed_value
 
     # Email/SMS deliveries can arrive through /v1/credentials/totp without run
@@ -2039,6 +2062,7 @@ async def _get_otp_value_from_db(
             if expected_otp_type is None or stored_otp_value.get_otp_type() == expected_otp_type:
                 if not _forwarded_magic_link_matches_task_site(stored_otp_value, parsed_row.source, task_url):
                     continue
+                context.delivered_row = parsed_row
                 return stored_otp_value
             context.observed_otp_types.add(stored_otp_value.get_otp_type())
             if surfacing is not None and parsed_row.code in surfacing.spent_values:
@@ -2130,5 +2154,6 @@ async def _get_otp_value_from_db(
                 otp_type=expected_otp_type,
                 content_length=len(row.content),
             )
+        context.delivered_row = row
         return otp_value
     return None

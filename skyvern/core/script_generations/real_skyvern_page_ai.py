@@ -35,6 +35,7 @@ from skyvern.forge.sdk.workflow.context_manager import register_secret_derived_o
 from skyvern.schemas.workflows import BlockStatus
 from skyvern.services import script_service
 from skyvern.services.otp_service import poll_otp_value
+from skyvern.services.otp_site_check import read_page_url
 from skyvern.services.script_reviewer_v3.cohort import is_v3_cohort
 from skyvern.services.script_reviewer_v3.midrun import v3_review_in_flight
 from skyvern.services.script_reviewer_v3.redaction import redact_sensitive_content, redact_sensitive_value
@@ -434,6 +435,8 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         totp_identifier=totp_identifier,
                         totp_verification_url=totp_url,
                         expected_otp_type=OTPType.TOTP,
+                        page_url=read_page_url(self.page),
+                        otp_caller="script_ai_input",
                     )
                 if otp_value and otp_value.get_otp_type() == OTPType.TOTP:
                     verification_code = otp_value.value
