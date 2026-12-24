@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import BinaryIO, cast
 
@@ -104,6 +105,7 @@ _ZIP_TAIL_BYTES = 8 * 1024
 _ZIP_LOCAL_HEADER_MAX_BYTES = 30 + 2 * 65535
 _ZIP_THREAD_LIMITER: RunVar[CapacityLimiter] = RunVar("s3_zip_thread_limiter")
 _STRONG_ETAG = re.compile(r'"[^"\r\n]*"')
+_RESTORED_UNTIL = re.compile(r'ongoing-request="false", expiry-date="([^"]+)"')
 
 
 def _archive_thread_limiter() -> CapacityLimiter:
@@ -522,7 +524,11 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                     )
                     return uri, False
             sc = info.get("StorageClass", S3StorageClass.STANDARD)
-            return uri, sc in (S3StorageClass.GLACIER, S3StorageClass.DEEP_ARCHIVE)
+            if sc not in (S3StorageClass.GLACIER, S3StorageClass.DEEP_ARCHIVE):
+                return uri, False
+            # A restored object keeps its archive storage class; only Restore tells that it can be read, and until when.
+            until = _RESTORED_UNTIL.search(info.get("Restore") or "")
+            return uri, until is None or parsedate_to_datetime(until[1]) <= datetime.now(timezone.utc)
 
         pairs = await asyncio.gather(*[_check(uri) for uri in uris])
         return dict(pairs)

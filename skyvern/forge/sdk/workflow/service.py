@@ -2193,6 +2193,20 @@ def _collect_enterprise_gated_workflow_features(
     return feature_names
 
 
+async def _readable_recording_urls(
+    recordings: list[Artifact], remember_artifact_rows: Callable[[Sequence[Artifact]], None] | None
+) -> tuple[list[str], bool]:
+    """Links of the readable recordings, and whether all are archived: storage archives and restores each file alone."""
+    archived = await asyncio.gather(*(app.ARTIFACT_MANAGER.is_recording_archived(r) for r in recordings))
+    readable = [r for r, is_archived in zip(recordings, archived, strict=True) if not is_archived]
+    if not readable:
+        return [], True
+    urls = await app.ARTIFACT_MANAGER.get_share_links_with_bundle_support(readable)
+    if remember_artifact_rows is not None:
+        remember_artifact_rows(readable)
+    return [url for url in urls if url is not None], False
+
+
 def _select_recording_urls_in_window(
     recordings: Sequence[FileInfo],
     lower_bound: datetime,
@@ -18806,24 +18820,11 @@ class WorkflowService:
             )
         )
         if historical_artifacts is not None and run_recording_artifacts:
-            archived = await app.ARTIFACT_MANAGER.is_recording_archived(run_recording_artifacts[0])
-            urls = (
-                []
-                if archived
-                else await app.ARTIFACT_MANAGER.get_share_links_with_bundle_support(run_recording_artifacts)
-            )
-            if remember_artifact_rows is not None and not archived:
-                remember_artifact_rows(run_recording_artifacts)
-            return [url for url in urls if url is not None], archived
+            return await _readable_recording_urls(run_recording_artifacts, remember_artifact_rows)
         # "/run_recordings/" mirrors run_recording_clips.RUN_RECORDING_PATH_SEGMENT.
         clip_artifacts = [a for a in run_recording_artifacts if a.uri and "/run_recordings/" in a.uri]
         if clip_artifacts:
-            recording_archived = await app.ARTIFACT_MANAGER.is_recording_archived(clip_artifacts[0])
-            if not recording_archived:
-                urls = await app.ARTIFACT_MANAGER.get_share_links_with_bundle_support(clip_artifacts)
-                if remember_artifact_rows is not None:
-                    remember_artifact_rows(clip_artifacts)
-                recording_urls = [u for u in urls if u is not None]
+            recording_urls, recording_archived = await _readable_recording_urls(clip_artifacts, remember_artifact_rows)
 
         # Fall back to the shared browser-session recording (windowed, then unbounded for a
         # persistent session whose continuous recording finalizes long after the run ends).
@@ -18876,12 +18877,9 @@ class WorkflowService:
             and not clip_artifacts
             and closes_on_completion
         ):
-            recording_archived = await app.ARTIFACT_MANAGER.is_recording_archived(run_recording_artifacts[0])
-            if not recording_archived:
-                urls = await app.ARTIFACT_MANAGER.get_share_links_with_bundle_support(run_recording_artifacts)
-                if remember_artifact_rows is not None:
-                    remember_artifact_rows(run_recording_artifacts)
-                recording_urls = [u for u in urls if u is not None]
+            recording_urls, recording_archived = await _readable_recording_urls(
+                run_recording_artifacts, remember_artifact_rows
+            )
 
         return recording_urls, recording_archived
 

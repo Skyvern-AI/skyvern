@@ -594,7 +594,7 @@ class BaseStorage(ABC):
     async def check_archived_uris(self, uris: list[str]) -> dict[str, bool]:
         """Check whether each URI points to an archived (non-retrievable) S3 object.
 
-        Returns a mapping of URI -> True if the object is in GLACIER or DEEP_ARCHIVE.
+        Returns a mapping of URI -> True if the object is in GLACIER or DEEP_ARCHIVE without an unexpired restored copy.
         Default implementation returns False for all URIs (local/Azure storage is never archived).
         """
         return {uri: False for uri in uris}
