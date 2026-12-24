@@ -4255,8 +4255,24 @@ async def test_click_progress_ignores_retained_partial_rename(tmp_path, mock_scr
     assert (tmp_path / "previous.pdf").stat().st_mtime == 100
 
 
+class _PageWithUnreadableURL:
+    @property
+    def url(self) -> str:
+        raise RuntimeError("the page is gone")
+
+
 @pytest.mark.asyncio
-async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("page", "page_url"),
+    [
+        (SimpleNamespace(url="https://sso.example.org/mfa"), "https://sso.example.org/mfa"),
+        (_PageWithUnreadableURL(), None),
+    ],
+    ids=["readable_page", "unreadable_page"],
+)
+async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(
+    monkeypatch: pytest.MonkeyPatch, page: object, page_url: str | None
+) -> None:
     import skyvern.core.script_generations.script_skyvern_page as module
     from skyvern.forge import app
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
@@ -4277,7 +4293,7 @@ async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(monke
 
     monkeypatch.setattr(module, "poll_otp_value", poll)
     script_page = ScriptSkyvernPage.__new__(ScriptSkyvernPage)
-    script_page.page = SimpleNamespace()
+    script_page.page = page
 
     with skyvern_context.scoped(
         SkyvernContext(
@@ -4293,4 +4309,5 @@ async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(monke
     typed = InputTextAction(element_id="otp", text=value, workflow_run_id="wr_1")
     assert value == "482913"
     assert polled_with["otp_request_id"] == "otpr_script_value"
+    assert (polled_with["page_url"], polled_with["otp_caller"]) == (page_url, "cached_script")
     assert skyvern_context.action_for_multi_field_totp_persistence(typed, codes).totp_code_required

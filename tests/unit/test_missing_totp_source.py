@@ -20,7 +20,7 @@ from skyvern.forge.agent import _build_totp_timeout_reasoning
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import TOTPCodeModel
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
-from skyvern.services import otp_service
+from skyvern.services import otp_service, otp_site_check
 from skyvern.services.otp_service import poll_otp_value
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import TerminateAction, VerificationCodeAction
@@ -452,8 +452,11 @@ async def test_otp_diagnostics_never_carry_a_code_value(
         # The CUA path never passes a rejected hash, so for that row it would simply deliver the code.
         if not rejected:
             (action,) = await _bounded(
-                generate_cua_fallback_actions(task, _make_step(), assistant_message=None, reasoning=None)
+                generate_cua_fallback_actions(
+                    task, _make_step(), assistant_message=None, reasoning=None, page_url="https://sso.example.org/mfa"
+                )
             )
+            await asyncio.gather(*otp_site_check._pending)
             if expected_fact is None:
                 assert isinstance(action, VerificationCodeAction)
                 assert action.verification_code == _CODE
@@ -463,6 +466,12 @@ async def test_otp_diagnostics_never_carry_a_code_value(
             texts += [action.reasoning or "", action.intention or ""]
 
     timeouts = [record for record in logs if record["event"].startswith("Polling otp value timed out")]
+    site_logs = [
+        (record["otp_caller"], record["run_page_domain"], record["run_page_evidence"])
+        for record in logs
+        if record["event"] == "Login code site comparison"
+    ]
+    assert site_logs == ([("cua", "example.org", "domain")] if expected_fact is None else [])
     assert len(timeouts) == (0 if expected_fact is None else 1 if rejected else 2)
     assert all(record["otp_sources_checked"] == sources_checked for record in timeouts)
     for text in texts:
