@@ -16,6 +16,7 @@ from playwright._impl._errors import TargetClosedError
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
+from structlog.testing import capture_logs
 
 from skyvern.forge import app
 from skyvern.forge.sdk.cache.local import LocalCache
@@ -27,7 +28,7 @@ from skyvern.forge.sdk.streaming.user_control import (
     release_user_control,
     user_controls_browser_session,
 )
-from tests.unit.conftest import requires_chromium
+from tests.unit.conftest import requires_full_chromium
 
 
 class _FakeSession:
@@ -56,6 +57,7 @@ class _FakeSession:
 class _FakeContext:
     def __init__(self, session: _FakeSession) -> None:
         self._session = session
+        self.pages: list[object] = []
 
     async def new_cdp_session(self, page: object) -> _FakeSession:
         return self._session
@@ -784,13 +786,13 @@ class _ScriptedWebSocket(_FakeWebSocket):
 
 
 @pytest.mark.asyncio
-@requires_chromium
+@requires_full_chromium
 @pytest.mark.skipif(
     sys.platform != "linux", reason="macOS draws a <select> list as a native menu CDP keys cannot reach"
 )
 async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared() -> None:
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
+        browser = await playwright.chromium.launch(headless=True, channel="chromium")
         try:
             context = await browser.new_context()
             page = await context.new_page()
@@ -804,6 +806,7 @@ async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared(
                 <select id="exp" autocomplete="cc-exp-month"><option value="">MM</option><option>01</option></select>
                 <label for="color">Color</label>
                 <select id="color"><option>Red</option><option>Blue</option></select>
+                <select id="blocked" onmousedown="event.preventDefault()"><option>Never listed</option></select>
                 """
             )
             tap = PageTap(context)
@@ -820,7 +823,7 @@ async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared(
                 )
             )
 
-            async def open_list(selector: str) -> dict:
+            async def press(selector: str) -> None:
                 box = await page.locator(selector).bounding_box()
                 assert box is not None
                 for event_type in ("mousePressed", "mouseReleased"):
@@ -836,6 +839,9 @@ async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared(
                             }
                         )
                     )
+
+            async def open_list(selector: str) -> dict:
+                await press(selector)
                 async with asyncio.timeout(10):
                     while not any(message.get("kind") == "selectPopup" for message in websocket.sent_json):
                         await asyncio.sleep(0.05)
@@ -861,12 +867,37 @@ async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared(
             await websocket.queue.put(json.dumps({"type": "selectOption", "index": 1}))
             await settle("#exp", "01")
 
+            # Chrome closes a list at once in a background tab, so the press has to bring the tab forward.
+            other_page = await context.new_page()
+            await other_page.bring_to_front()
+            with capture_logs() as logs:
+                await open_list("#color")
+                await websocket.queue.put(json.dumps({"type": "selectOption", "index": 1}))
+                await settle("#color", "Blue")
+
+                await press("#blocked")
+                async with asyncio.timeout(10):
+                    while not any(entry["event"] == "CDP input: select list not mirrored" for entry in logs):
+                        await asyncio.sleep(0.05)
+            # Whole lines are compared: option text, the page address and the pick must stay out of them.
+            assert [entry for entry in logs if entry["event"].startswith("CDP input: select list")] == [
+                {"event": "CDP input: select list mirrored", "log_level": "info", "browser_session_id": "pbs_test"},
+                {
+                    "event": "CDP input: select list not mirrored",
+                    "log_level": "info",
+                    "browser_session_id": "pbs_test",
+                    "open_tabs": 2,
+                    "brought_to_front": True,
+                    "reason": "list_not_open",
+                },
+            ]
+
             await open_list("#color")
             await websocket.queue.put(json.dumps({"type": "selectDismiss"}))
             await websocket.queue.put(None)
             await loop_task
             assert not await page.evaluate("document.querySelector('#color').matches(':open')")
-            assert await page.locator("#color").input_value() == "Red"
+            assert await page.locator("#color").input_value() == "Blue"
 
             await tap.flush()
             payloads = [event.payload for event in tap.drain_events()]

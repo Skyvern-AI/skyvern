@@ -281,7 +281,7 @@ class ActivePageCdpInputSession:
         self.log_id_value = entity_id
         self.refresh_interval = refresh_interval
         self.cdp_session: CDPSession | None = None
-        self.page: object | None = None
+        self.page: Page | None = None
         self.next_refresh_at = 0.0
         self.page_resolution_failed = False
         self.runs_on_macos: bool | None = None
@@ -292,7 +292,11 @@ class ActivePageCdpInputSession:
         hardware_is_mac = await _hardware_is_mac(self.page)
         if hardware_is_mac is not None:
             self.runs_on_macos = hardware_is_mac
-            LOG.info("CDP input: select gate decided by hardware report", runs_on_macos=hardware_is_mac)
+            LOG.info(
+                "CDP input: select gate decided by hardware report",
+                **{self.log_id_key: self.log_id_value},
+                runs_on_macos=hardware_is_mac,
+            )
             return hardware_is_mac
         user_agent_is_mac = await _user_agent_is_mac(cdp_session)
         LOG.info("CDP input: select gate decided by user agent", runs_on_macos=user_agent_is_mac)
@@ -527,7 +531,7 @@ async def _find_open_select(
     x: int,
     y: int,
     runs_on_macos: t.Callable[[CDPSession], t.Awaitable[bool]],
-    log_context: dict[str, str],
+    failure_context: t.Callable[[], dict[str, object]],
 ) -> tuple[dict, str] | None:
     found = await cdp_session.send(
         "Runtime.evaluate",
@@ -558,9 +562,22 @@ async def _find_open_select(
         if isinstance(popup, dict):
             return {"kind": "selectPopup", **popup}, object_id
         await asyncio.sleep(_SELECT_OPEN_POLL_SECONDS)
-    LOG.info("CDP input: select list not mirrored", **log_context, reason="list_not_open")
+    LOG.info("CDP input: select list not mirrored", **failure_context(), reason="list_not_open")
     await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
     return None
+
+
+async def _bring_shared_tab_to_front(cdp_session: CDPSession, page: Page | None) -> bool:
+    # Chrome closes a popup as soon as it opens in a background tab, and the tab in view can be one: after a
+    # reconnect, or when a page opened it behind another.
+    if page is None or len(page.context.pages) < 2:
+        return False
+    try:
+        await cdp_session.send("Page.bringToFront")
+    except Exception:
+        LOG.debug("CDP input: could not bring the tab to the front", exc_info=True)
+        return False
+    return True
 
 
 async def _press_key(cdp_session: CDPSession, key: str, virtual_key_code: int) -> None:
@@ -1212,7 +1229,7 @@ async def _run_input_loop(
     dropped_log_count = 0
     no_active_page_log_count = 0
     dispatch_semaphore = asyncio.Semaphore(_MAX_IN_FLIGHT_INPUT_DISPATCHES)
-    dispatch_tasks: set[asyncio.Task[None]] = set()
+    dispatch_tasks: set[asyncio.Task[None] | asyncio.Task[bool]] = set()
     copy_task: asyncio.Task[None] | None = None
     dispatch_failure_close_started = False
     control_holder = uuid.uuid4().hex
@@ -1228,12 +1245,20 @@ async def _run_input_loop(
         open_select = None
         await _close_select_popup(select_session, object_id, index, log_id_key, log_id_value)
 
-    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
+    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int, front_task: asyncio.Task[bool]) -> None:
         nonlocal open_select
+
+        def failure_context() -> dict[str, object]:
+            page = input_session.page
+            return {
+                log_id_key: log_id_value,
+                "open_tabs": len(page.context.pages) if page is not None else None,
+                # Playwright's focus emulation makes document.visibilityState "visible" even in a background tab.
+                "brought_to_front": front_task.done() and front_task.result(),
+            }
+
         try:
-            opened = await _find_open_select(
-                cdp_session, x, y, input_session.browser_runs_on_macos, {log_id_key: log_id_value}
-            )
+            opened = await _find_open_select(cdp_session, x, y, input_session.browser_runs_on_macos, failure_context)
         except Exception:
             LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
             return
@@ -1243,6 +1268,7 @@ async def _run_input_loop(
         open_select = (cdp_session, object_id)
         with contextlib.suppress(Exception):
             await websocket.send_json(popup)
+            LOG.info("CDP input: select list mirrored", **{log_id_key: log_id_value})
 
     async def dispatch_pipelined_event(
         cdp_session: CDPSession,
@@ -1453,6 +1479,9 @@ async def _run_input_loop(
                     # Scheduled ahead of the mouse event so its command is written first on the same session.
                     guard_step = None
                     if validated["type"] == "mousePressed":
+                        front_task = asyncio.create_task(_bring_shared_tab_to_front(cdp_session, input_session.page))
+                        dispatch_tasks.add(front_task)
+                        front_task.add_done_callback(dispatch_tasks.discard)
                         guard_step = drag_guard.press(cdp_session)
                     elif validated["type"] == "mouseReleased":
                         guard_step = drag_guard.release(cdp_session, validated["x"], validated["y"])
@@ -1471,7 +1500,7 @@ async def _run_input_loop(
                     if select_watch is not None:
                         select_watch.cancel()
                     select_watch = asyncio.create_task(
-                        watch_for_select_popup(cdp_session, validated["x"], validated["y"])
+                        watch_for_select_popup(cdp_session, validated["x"], validated["y"], front_task)
                     )
                     dispatch_tasks.add(select_watch)
                     select_watch.add_done_callback(dispatch_tasks.discard)
@@ -1507,8 +1536,8 @@ async def _run_input_loop(
             _input_dispatch_seconds.record(time.monotonic() - dispatch_started, attributes)
     finally:
         pending_tasks = tuple(dispatch_tasks)
-        for task in pending_tasks:
-            task.cancel()
+        for pending_task in pending_tasks:
+            pending_task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
         # A list left open when the viewer goes away would stay open for the agent and other viewers.
