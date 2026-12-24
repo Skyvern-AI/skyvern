@@ -409,6 +409,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
     UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY,
     AWSSecretParameter,
+    AzureVaultCredentialParameter,
     ContextParameter,
     CredentialParameter,
     OutputParameter,
@@ -418,6 +419,8 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     is_secret_input_parameter,
 )
 from skyvern.forge.sdk.workflow.page_derived_templates import (
+    LOOP_VALUE_ROOTS,
+    RUN_OUTPUT_ROOTS,
     PageDerivedCapture,
     PageDerivedRender,
     loop_source_is_page_derived,
@@ -505,7 +508,9 @@ from skyvern.utils.secret_redaction import (
 from skyvern.utils.strings import generate_random_string
 from skyvern.utils.templating import (
     TransformedPlaceholderError,
+    WorkflowSandboxedEnvironment,
     get_available_keys,
+    get_jinja_template_variable_roots,
     get_missing_variables,
     is_full_template_reference,
     reject_jinja_transformations_on_variable,
@@ -585,7 +590,7 @@ if TYPE_CHECKING:
         DownloadClaimOutcome,
         RunDesktop,
     )
-    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
+    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.webeye.browser_engine import BrowserEngineSelection
     from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
@@ -975,9 +980,9 @@ def render_failure_record(exc: BaseException, redact: Callable[[str], str]) -> d
 
 
 if settings.WORKFLOW_TEMPLATING_STRICTNESS == "strict":
-    jinja_sandbox_env = SandboxedEnvironment(undefined=StrictUndefined)
+    jinja_sandbox_env = WorkflowSandboxedEnvironment(undefined=StrictUndefined)
 else:
-    jinja_sandbox_env = SandboxedEnvironment()
+    jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 
 # Date format used for the built-in {{current_date}} reserved parameter.
@@ -4241,6 +4246,34 @@ async def _execute_parameter_observing_block_safe(
     raise propagated_error from None
 
 
+def _holds_loop_output(value: Any, workflow_id: str) -> bool:
+    if isinstance(value, dict):
+        output_parameter = value.get("output_parameter")
+        if isinstance(output_parameter, dict) and output_parameter.get("workflow_id") == workflow_id:
+            return True
+        return any(_holds_loop_output(item, workflow_id) for item in value.values())
+    return isinstance(value, list) and any(_holds_loop_output(item, workflow_id) for item in value)
+
+
+def _names_a_loop(template: str, workflow: Workflow | None) -> bool:
+    if workflow is None:
+        return True
+    definition = workflow.workflow_definition
+    loops = [one for one in get_all_blocks(definition.blocks) if isinstance(one, (ForLoopBlock, WhileLoopBlock))]
+    names = set(RUN_OUTPUT_ROOTS)
+    for loop in loops:
+        names |= {loop.label, loop.output_parameter.key}
+    for parameter in definition.parameters:
+        source = parameter
+        while isinstance(source, ContextParameter):
+            source = source.source
+        if source.key in names:
+            names.add(parameter.key)
+    if any(isinstance(loop, ForLoopBlock) and loop.loop_over and loop.loop_over.key in names for loop in loops):
+        names |= LOOP_VALUE_ROOTS
+    return not names.isdisjoint(get_jinja_template_variable_roots(template))
+
+
 class ForLoopBlock(Block):
     # There is a mypy bug with Literal. Without the type: ignore, mypy will raise an error:
     # Parameter 1 of Literal[...] cannot be of type "Any"
@@ -4501,7 +4534,11 @@ class ForLoopBlock(Block):
                     "loop_variable_reference", value_template, workflow_run_context
                 )
                 parameter_value = json.loads(value_json)
-                if parameter_value is not None:
+                # The output of an earlier loop holds records, not loop values: the extraction picks the values from it.
+                if parameter_value is not None and not (
+                    _holds_loop_output(parameter_value, self.output_parameter.workflow_id)
+                    and _names_a_loop(value_template, workflow_run_context.workflow)
+                ):
                     return parameter_value
             except Exception:
                 pass
@@ -5017,7 +5054,7 @@ class ForLoopBlock(Block):
                 each_loop_output_values.append(
                     {
                         "loop_value": loop_over_value,
-                        "output_parameter": block_output.output_parameter,
+                        "output_parameter": block_output.output_parameter.model_dump(mode="json"),
                         "output_value": output_value,
                     }
                 )
@@ -5755,7 +5792,7 @@ class WhileLoopBlock(Block):
 
                 each_loop_output_values.append(
                     {
-                        "output_parameter": block_output.output_parameter,
+                        "output_parameter": block_output.output_parameter.model_dump(mode="json"),
                         "output_value": output_value,
                     }
                 )
@@ -19360,10 +19397,14 @@ class LoginBlock(BaseTaskBlock):
         empty login form."""
         if not self.skip_saved_profile and workflow_run.browser_profile_id:
             return None
-        unresolved_keys: list[str] = []
+        values = workflow_run_context.values
+        unresolved: list[PARAMETER_TYPE] = []
         for parameter in self.parameters:
             if parameter.parameter_type.is_login_credential():
-                return None
+                if parameter.key not in values or values[parameter.key] is not None:
+                    return None
+                unresolved.append(parameter)
+                continue
             if (
                 not isinstance(parameter, WorkflowParameter)
                 or parameter.workflow_parameter_type != WorkflowParameterType.CREDENTIAL_ID
@@ -19371,15 +19412,28 @@ class LoginBlock(BaseTaskBlock):
                 continue
             if workflow_run_context.get_resolved_credential_parameter_id(parameter.key):
                 return None
-            if workflow_run_context.values.get(parameter.key):
+            if values.get(parameter.key):
                 return None
-            unresolved_keys.append(parameter.key)
+            unresolved.append(parameter)
 
-        if unresolved_keys:
-            return (
-                f"No credential was provided for the '{unresolved_keys[0]}' parameter, so this login block "
-                "has nothing to sign in with. Send a credential id under that exact parameter key in the run request."
+        if unresolved:
+            first = unresolved[0]
+            reason = (
+                f"No credential was provided for the '{first.key}' parameter, so this login block "
+                "has nothing to sign in with. "
             )
+            if isinstance(first, AzureVaultCredentialParameter):
+                empty = {
+                    name
+                    for key in (first.username_key, first.password_key)
+                    for name in get_jinja_template_variable_roots(key) or {key}
+                    if name in values and values[name] in (None, "")
+                }
+                where = (
+                    f"the run inputs that were left empty: {', '.join(sorted(empty))}" if empty else "that parameter"
+                )
+                return f"{reason}Enter the names of its Azure Key Vault secrets in {where}."
+            return reason + "Send a credential id under that exact parameter key in the run request."
 
         # The task's sign-in values come only from the block's own parameters, so a block binding nothing but
         # its url (which get_all_parameters injects) never receives the workflow's credential.
@@ -22214,9 +22268,9 @@ class JinjaBranchCriteria(BranchCriteria):
         else:
             template_data = context.build_template_data()
             sandbox_env = (
-                SandboxedEnvironment(undefined=StrictUndefined)
+                WorkflowSandboxedEnvironment(undefined=StrictUndefined)
                 if settings.WORKFLOW_TEMPLATING_STRICTNESS == "strict"
-                else SandboxedEnvironment()
+                else WorkflowSandboxedEnvironment()
             )
 
             try:

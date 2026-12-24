@@ -20,7 +20,6 @@ import structlog
 from cachetools import TTLCache
 from jinja2 import Template, TemplateError
 from jinja2 import meta as jinja2_meta
-from jinja2.sandbox import SandboxedEnvironment
 from onepassword import ItemFieldType
 
 from skyvern.config import settings
@@ -128,7 +127,11 @@ from skyvern.utils.secret_redaction import (
     is_redactable_secret_value,
 )
 from skyvern.utils.strings import canonical_uuid_or_original, generate_random_string, normalize_dns_name
-from skyvern.utils.templating import get_jinja_template_variable_roots, get_missing_variables
+from skyvern.utils.templating import (
+    WorkflowSandboxedEnvironment,
+    get_jinja_template_variable_roots,
+    get_missing_variables,
+)
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import SendEmailBlock
@@ -281,7 +284,7 @@ class BlockOutcome:
     failure_reason: str | None
 
 
-jinja_sandbox_env = SandboxedEnvironment()
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 RANDOM_SECRET_ID_PREFIX = "placeholder_"
 
@@ -342,6 +345,13 @@ def resolve_credential_parameter_binding(
     if not credential_id:
         raise InvalidCredentialId(credential_id)
     return credential_id
+
+
+def is_azure_login_left_empty(
+    parameter: AzureVaultCredentialParameter, resolve: Callable[[str | None], object]
+) -> bool:
+    """Whether the run names none of the login's secrets, so it starts without that login."""
+    return not any(resolve(key) for key in (parameter.username_key, parameter.password_key, parameter.totp_secret_key))
 
 
 _BROAD_DERIVED_SPAN_CHARS = 1024
@@ -834,6 +844,13 @@ class WorkflowRunContext:
                     await workflow_run_context.register_onepassword_credential_parameter_value(
                         secret_parameter, organization
                     )
+            elif isinstance(secret_parameter, AzureVaultCredentialParameter) and is_azure_login_left_empty(
+                secret_parameter, workflow_run_context._resolve_parameter_value
+            ):
+                await workflow_run_context._enforce_scoped_credential_use(organization.organization_id)
+                # Null, as a blank saved login is. No vault is read, so no credential fetch is logged.
+                workflow_run_context.parameters[secret_parameter.key] = secret_parameter
+                workflow_run_context.values[secret_parameter.key] = None
             elif isinstance(secret_parameter, AzureVaultCredentialParameter):
                 async with record_credential_fetch(secret_parameter, CredentialVaultType.AZURE_VAULT):
                     await workflow_run_context.register_azure_vault_credential_parameter_value(

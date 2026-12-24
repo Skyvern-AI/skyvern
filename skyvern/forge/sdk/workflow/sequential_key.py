@@ -1,13 +1,18 @@
+import json
 from collections.abc import Mapping
+from contextlib import suppress
 from hashlib import sha256
 from typing import Any, Literal, NamedTuple, get_args
 from urllib.parse import quote
 
 from jinja2 import meta
 
-from skyvern.exceptions import InvalidCredentialId
+from skyvern.exceptions import InvalidCredentialId, InvalidWorkflowParameter
 from skyvern.forge.sdk.workflow.browser_profile_key import render_browser_profile_key
-from skyvern.forge.sdk.workflow.context_manager import resolve_credential_parameter_binding
+from skyvern.forge.sdk.workflow.context_manager import (
+    is_azure_login_left_empty,
+    resolve_credential_parameter_binding,
+)
 from skyvern.forge.sdk.workflow.definition_limits import (
     WorkflowDefinitionLimitError,
     render_bounded_identity_template,
@@ -33,6 +38,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.utils.templating import whole_field_input
 
 _MAX_RAW_REUSE_IDENTITY_BYTES = 256
 
@@ -247,6 +253,41 @@ def _resolve_account_binding(
     return None
 
 
+def _inputs_as_the_run_reads_them(workflow: Workflow, values: Mapping[str, Any]) -> dict[str, Any]:
+    """Run setup has the inputs as they were sent, where an empty JSON field or a switch that is off can look filled.
+    Inputs that are already converted stay as they are."""
+    read = dict(values)
+    for declared in workflow.workflow_definition.parameters:
+        if isinstance(declared, WorkflowParameter) and declared.key in values:
+            sent = values[declared.key]
+            stored = json.dumps(sent) if isinstance(sent, (bool, dict, list)) else sent
+            # An already converted JSON text is not valid JSON.
+            with suppress(InvalidWorkflowParameter):
+                read[declared.key] = declared.workflow_parameter_type.convert_value(stored)
+    return read
+
+
+def _is_azure_login_sent_empty(
+    workflow: Workflow, parameter: AzureVaultCredentialParameter, values: Mapping[str, Any]
+) -> bool:
+    """Whether each of the login's names is exactly one input that was sent empty. A computed name does not count, nor
+    does an input that shares its name with a block, because the run can read another value there. Raises ValueError
+    if the login then has no user name, or one that cannot be read before the run starts."""
+    read = _inputs_as_the_run_reads_them(workflow, values)
+    labels = {block.label for block in get_all_blocks(workflow.workflow_definition.blocks)}
+    sent_empty = {key for key, value in read.items() if value == "" and key not in labels}
+    if is_azure_login_left_empty(parameter, lambda name: name and whole_field_input(name) not in sent_empty):
+        return True
+    name = parameter.username_key
+    try:
+        user_name = read[name] if name in read else render_bounded_identity_template(name, read)
+    except Exception as exc:
+        raise ValueError("Azure login has a user name that cannot be read before the run starts") from exc
+    if not user_name:
+        raise ValueError("Azure login has no user name in this run")
+    return False
+
+
 def _runtime_only_parameter_keys(workflow: Workflow) -> set[str]:
     return {
         parameter.key
@@ -266,6 +307,10 @@ def resolve_run_account_bindings(
     bindings = [
         _resolve_account_binding(parameter, parameters, selections.get(parameter.key), runtime_only_keys)
         for parameter in run_account_parameters(workflow)
+        if not (
+            isinstance(parameter, AzureVaultCredentialParameter)
+            and _is_azure_login_sent_empty(workflow, parameter, parameters)
+        )
     ]
     return [binding for binding in bindings if binding is not None]
 
@@ -285,8 +330,8 @@ def resolve_credential_profile_parts(
     parameter_values: Mapping[str, Any],
     selections: Mapping[str, str],
 ) -> tuple[list[str], list[str]]:
-    """(pool selections raw, in definition order; each non-pool account that differs from the no-input resolution).
-    Raises ValueError like resolve_run_account_bindings."""
+    """(pool selections raw, in definition order; each non-pool account that differs from the no-input resolution,
+    and each Azure login sent empty). Raises ValueError like resolve_run_account_bindings."""
     runtime_only_keys = _runtime_only_parameter_keys(workflow)
     defaults = {
         parameter.key: parameter.default_value
@@ -296,6 +341,17 @@ def resolve_credential_profile_parts(
     pooled_parts: list[str] = []
     account_bindings: list[RunAccountBinding] = []
     for parameter in run_account_parameters(workflow):
+        if isinstance(parameter, AzureVaultCredentialParameter) and _is_azure_login_sent_empty(
+            workflow, parameter, parameter_values
+        ):
+            if workflow.browser_profile_key and not render_browser_profile_key(
+                workflow.browser_profile_key, dict(parameter_values)
+            ):
+                # Run setup refuses an empty profile key, but a run without this login must start.
+                raise ValueError("Browser profile key is empty like the Azure login")
+            # The workflow's general profile can hold the session of an account that this login once named.
+            account_bindings.append(RunAccountBinding(parameter.key, "az", "none", False))
+            continue
         binding = _resolve_account_binding(
             parameter, parameter_values, selections.get(parameter.key), runtime_only_keys
         )

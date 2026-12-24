@@ -215,7 +215,7 @@ from skyvern.forge.sdk.ember.repair_origin_run import (
     browser_session_settings,
     build_test_preview_run,
 )
-from skyvern.forge.sdk.ember.request_policy import login_credential_input_defaults
+from skyvern.forge.sdk.ember.request_policy import blank_required_login_inputs
 from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
 from skyvern.forge.sdk.ember.run_outcome import (
     TERMINAL_CHALLENGE_RUN_OUTCOME_REASON_CODE,
@@ -8094,12 +8094,11 @@ def blank_login_credential_input_keys(
     unbound_keys: Sequence[str],
     dispatched_input_values: Mapping[str, Any],
 ) -> list[str]:
-    blank: list[str] = []
-    for key, default_value in login_credential_input_defaults(workflow_yaml).items():
+    def is_blank(key: str, default_value: Any) -> bool:
         value = dispatched_input_values.get(key)
-        if key in unbound_keys or not (default_value if value is None else value):
-            blank.append(key)
-    return blank
+        return key in unbound_keys or not (default_value if value is None else value)
+
+    return blank_required_login_inputs(workflow_yaml, is_blank)
 
 
 def _build_recorded_build_test_outcome(

@@ -16,7 +16,6 @@ from urllib.parse import quote
 import libcst as cst
 import structlog
 from fastapi import HTTPException
-from jinja2.sandbox import SandboxedEnvironment
 from opentelemetry import metrics
 
 from skyvern.config import settings
@@ -145,7 +144,7 @@ from skyvern.schemas.steps import AgentStepOutput
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, FileDownloadTarget, FileStorageType, FileType
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.script_file_paths import SCRIPT_FILE_PATH_ERROR, normalize_script_file_path
-from skyvern.utils.templating import reject_jinja_transformations_on_variable
+from skyvern.utils.templating import WorkflowSandboxedEnvironment, reject_jinja_transformations_on_variable
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, DecisiveAction, reasoning_is_turn_scoped
@@ -159,7 +158,7 @@ from skyvern.webeye.scraper.scraped_page import ElementTreeFormat
 from skyvern.webeye.typed_logins import begin_block
 
 LOG = structlog.get_logger()
-jinja_sandbox_env = SandboxedEnvironment()
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 IN_PROCESS_SCRIPT_EXECUTION_COUNTER = "skyvern.script.in_process_execution"
 
@@ -1248,7 +1247,7 @@ def _append_to_loop_output(
     context.loop_output_values[-1].append(
         {
             "loop_value": loop_value,
-            "output_parameter": output_parameter,
+            "output_parameter": output_parameter.model_dump(mode="json"),
             "output_value": output,
         }
     )
