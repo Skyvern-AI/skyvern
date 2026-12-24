@@ -107,9 +107,9 @@ from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     BLOCKING_LAYER_DATA_KEY,
     CLICK_DISPATCHED_DATA_KEY,
+    CLICK_TOOL_NAMES,
     CREDENTIAL_RELEASE_BOUND_GUARD,
     DOWNLOAD_FAILURE_MAX_LINES,
-    DROP_TARGET_DATA_KEY,
     EFFECT_UNKNOWN_DATA_KEY,
     FILL_TOOLS,
     GUARD_END_DATA_KEY,
@@ -121,6 +121,7 @@ from skyvern.forge.taskv3.loop import (
     REQUEST_RECORD_DATA_KEY,
     REQUEST_RECORD_PAGE_TEXT_HEADER,
     REQUEST_RECORD_PAGE_TEXT_KEY,
+    SUBMIT_TARGET_DATA_KEY,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
@@ -622,6 +623,95 @@ def _normalize_selector(selector: str) -> str:
     return f'[id="{match.group(1)}"]'
 
 
+def _quoted_text(selector: str) -> str | None:
+    """X of a typed `text="X"`, unescaped as the driver unescapes it; None for any other selector."""
+    stripped = selector.strip()
+    body = stripped.removeprefix("text=")
+    if body == stripped or not _ANY_QUOTED_RE.fullmatch(body):
+        return None
+    return re.sub(r"\\(.)", r"\1", body[1:-1], flags=re.DOTALL)
+
+
+_WHOLE_TEXT_ENGINE = "internal:text="
+
+
+def _whole_text_selector(text: str) -> str:
+    """The selector the driver's `get_by_text(text, exact=True)` builds: the smallest elements whose whole text is `text`.
+    The driver compares a quoted `text=` with one text node at a time, so it misses text split across child elements."""
+    return f"{_WHOLE_TEXT_ENGINE}{json.dumps(text)}s"
+
+
+_DRAWN_WHOLE_TEXT = ">>visible=true"
+
+_HOLDS_ANOTHER_CONTROL = -1
+
+# The driver joins hidden children's text too, so a match is judged by its innerText and by what a press on it would reach.
+# Best effort against a hostile page: this runs in the page's own world, where all it reads, `el.control` too, can be forged.
+_WHOLE_TEXT_MATCH_JS = r"""(els, [text, controls, holdsAnother]) => {
+  const norm = (s) => (s || '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const want = norm(text);
+  const upTo = (node, top) => {
+    const path = [];
+    for (let n = node; n && n !== top; n = n.assignedSlot || n.parentNode || n.host) path.push(n);
+    return path;
+  };
+  const boxOf = (el) => [...el.getClientRects()].find((r) => r.width && r.height);
+  // From what is at the point the driver aims at, the centre of the part of the box on screen, up to el. Null if el is
+  // not under that point.
+  const pathAt = (el) => {
+    const r = boxOf(el);
+    if (!r) return null;
+    const x = (Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2;
+    const y = (Math.max(r.top, 0) + Math.min(r.bottom, innerHeight)) / 2;
+    let hit = null;
+    for (let root = document; root; root = hit.shadowRoot) {
+      const inner = root.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    const path = upTo(hit, el);
+    return hit && !path.includes(document) ? path : null;
+  };
+  // Scrolled only when the box is cut off or covered, as the driver does, because a scroll can close an open menu.
+  const pressPath = (el) => {
+    const r = boxOf(el);
+    const whole = r && r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth;
+    const path = whole ? pathAt(el) : null;
+    if (path) return path;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return pathAt(el);
+  };
+  // A component's own button is drawn around the slotted text, so a control that holds all of the text is not another.
+  const landsOnAnother = (el) => {
+    const path = pressPath(el);
+    if (!path) return false;
+    const words = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) if (norm(walk.currentNode.data)) words.push(upTo(walk.currentNode, el));
+    const another = (n) => n.nodeType === 1 && n !== el.control && n.matches(controls) && !words.every((w) => w.includes(n));
+    return path.some(another);
+  };
+  const showsPart = (control) => !['', want].includes(norm(control.innerText));
+  let at = null;
+  for (const [i, el] of els.entries()) {
+    if (norm(el.innerText) !== want) continue;
+    if (!controls || !([...el.querySelectorAll(controls)].some(showsPart) || landsOnAnother(el))) return i;
+    at = holdsAnother;
+  }
+  return at;
+}"""
+
+
+async def _whole_text_match(realm: Any, text: str, *, pressed: bool) -> int | None:
+    """The position among `realm`'s drawn whole-text matches of the first that shows `text`, or None. For a `pressed`
+    one, matches where the press could land on another control are passed over: `_HOLDS_ANOTHER_CONTROL` if all are."""
+    found = await realm.eval_on_selector_all(
+        _whole_text_selector(text) + _DRAWN_WHOLE_TEXT,
+        _WHOLE_TEXT_MATCH_JS,
+        [text, _INTERACTIVE_HIT_SEL if pressed else None, _HOLDS_ANOTHER_CONTROL],
+    )
+    return None if found is None else int(found)
+
+
 # patchright/playwright report an invalid CSS selector with one of these message markers; matching the
 # message (not the exception type) survives the patchright/playwright fork boundary. Version-coupled
 # strings: a unit test RED-proofs the exact wording so a library upgrade that reworded them fails loudly.
@@ -658,9 +748,11 @@ _SELECTOR_GUARD_TOOL_NAMES = frozenset(
     }
 )
 
+_READING_TOOL_NAMES = frozenset({"get_html", "scroll", "wait"})
+
 # The acting tools whose OK result notes what a typed positional selector chose between. The layer, toggle and
 # address probes pass through the same wrapper under their own names and never carry it.
-_POSITIONAL_NOTE_TOOL_NAMES = frozenset(_SELECTOR_GUARD_TOOL_NAMES - {"get_html", "scroll", "wait"})
+_POSITIONAL_NOTE_TOOL_NAMES = frozenset(_SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES)
 # The whole note read is bounded, so a slow page costs the action at most this.
 _POSITIONAL_NOTE_TIMEOUT_SECONDS = 1.0
 
@@ -19166,8 +19258,9 @@ def build_browser_tools(
         # action will actually land on -- consulted only where the per-root lookup finds nothing.
         # Only a composed selector needs it, and hostAnchored composes with a space, so anything
         # without one keeps its single round trip. A quoted space costs a spare lookup, never a miss.
+        # The whole-text form is the driver's own, so no page lookup can read it, with a space or without.
         ctl = secrets.token_hex(3)[:5]
-        if " " not in selector:
+        if " " not in selector and not selector.startswith(_WHOLE_TEXT_ENGINE):
             return {"sel": selector, "el": None, "ctl": ctl}
         try:
             element = await page.query_selector(selector)
@@ -20650,13 +20743,14 @@ def build_browser_tools(
                 if invalid is None:
                     raise
                 return invalid
-            target_realm, target_error = await _realm_for_typed_selector(_current_page(), target)
-            durable_target = target
+            typed_target = target
+            target_realm, target, target_error = await _realm_for_typed_selector(_current_page(), target, "drag")
             if target_error is None and not await _holders(target_realm, target):
                 raise ToolRefusal(
                     f"{args['target']} matches nothing on the page. Re-observe and drop onto a ref from the observation.",
                     error_class="stale_selector",
                 )
+            durable_target = await _watchable(target_realm, typed_target, target)
         if target_error is not None:
             raise ToolRefusal.of(target_error)
         # Playwright drags within one frame; a drop target in another document is unreachable.
@@ -20670,7 +20764,9 @@ def build_browser_tools(
         await _require_single_target(realm, target)
         await input_dispatch.drag(realm, selector, target, timeout=_ACTION_TIMEOUT_MS)
         # A drop handler can submit, so the drop target is what the pending-submit gate watches.
-        result = ToolResult.ok(f"dragged {selector} onto {args['target']}", data={DROP_TARGET_DATA_KEY: durable_target})
+        result = ToolResult.ok(
+            f"dragged {selector} onto {args['target']}", data={SUBMIT_TARGET_DATA_KEY: durable_target}
+        )
         await _note_frame_work("drop", realm, durable_target, result)
         return result
 
@@ -27684,8 +27780,9 @@ def build_browser_tools(
         entry["reresolved"] = True
         return selector, None
 
-    async def _realm_for_typed_selector(page: Any, selector: str) -> tuple[Any, ToolResult | None]:
-        """Which realm a selector the MODEL typed resolves in: the page, or one child frame.
+    async def _realm_for_typed_selector(page: Any, selector: str, tool_name: str) -> tuple[Any, str, ToolResult | None]:
+        """Which realm a selector the MODEL typed resolves in, the page or one child frame, and the selector that
+        names its element there: the typed one, unless only the whole text of an element matches a quoted `text=`.
 
         The page is tried first and answers for every main-frame element, so the common path is
         unchanged and pays one query it already paid. Only a selector the page cannot see reaches the
@@ -27705,7 +27802,7 @@ def build_browser_tools(
             if await _answers(page):
                 found.append(page)
         except Exception:
-            return page, None
+            return page, selector, None
         # The frames are checked even when the page matched. Returning early on a page hit reads as
         # "prefer the main frame", which is a silent pick between documents -- and it is most reachable
         # for the selectors the tools themselves mint, since `[data-tv3-menu="1"]` and friends are
@@ -27724,6 +27821,25 @@ def build_browser_tools(
                 # same zero, and only one of them is evidence.
                 LOG.debug("taskv3 could not query a child frame for a typed selector", exc_info=True)
                 unreadable += 1
+        named = selector
+        # When the text press_key names cannot take focus, its key goes to whatever has it, so it keeps the typed form.
+        text = None if found or tool_name == "press_key" else _quoted_text(selector)
+        holds_another = False
+        if text is not None:
+            for realm in (page, *frames):
+                try:
+                    match = await _whole_text_match(realm, text, pressed=tool_name not in _READING_TOOL_NAMES)
+                except Exception:
+                    LOG.debug("taskv3 could not read a typed text as a whole", exc_info=True)
+                    if realm is page:
+                        return page, selector, None
+                    unreadable += 1
+                    continue
+                if match == _HOLDS_ANOTHER_CONTROL:
+                    holds_another = True
+                elif match is not None:
+                    found.append(realm)
+                    named = f"{_whole_text_selector(text)}{_DRAWN_WHOLE_TEXT}>>nth={match}"
         uninspected = skipped + unjudged + unreadable
         if uninspected:
             # Refused even when the page matched. Gating this on "nothing matched" made a page hit
@@ -27732,19 +27848,51 @@ def build_browser_tools(
             # can name a different element in the frame that was capped, hidden-judged or navigating, and
             # the main-frame hit is then a wrong-document commit rather than a resolution. Costs a
             # re-observe on a page with more frames than the cap; the alternative costs the wrong click.
-            return None, ToolResult.error(
-                f"{selector} could not be confirmed to name one element: {uninspected} frame(s) of this "
-                "page were not readable, and a selector like this is numbered separately in every "
-                "document — re-observe and act on a ref, which names exactly one.",
-                error_class="ambiguous_frame",
+            return (
+                None,
+                selector,
+                ToolResult.error(
+                    f"{selector} could not be confirmed to name one element: {uninspected} frame(s) of this "
+                    "page were not readable, and a selector like this is numbered separately in every "
+                    "document — re-observe and act on a ref, which names exactly one.",
+                    error_class="ambiguous_frame",
+                ),
             )
         if len(found) > 1:
-            return None, ToolResult.error(
-                f"{selector} matches elements in {len(found)} different documents of this page, so it "
-                "does not name one element — re-observe and act on a ref, which names exactly one.",
-                error_class="ambiguous_frame",
+            return (
+                None,
+                selector,
+                ToolResult.error(
+                    f"{selector} matches elements in {len(found)} different documents of this page, so it "
+                    "does not name one element — re-observe and act on a ref, which names exactly one.",
+                    error_class="ambiguous_frame",
+                ),
             )
-        return (found[0] if found else page), None
+        if holds_another and not found:
+            return (
+                None,
+                selector,
+                ToolResult.error(
+                    f"{selector} is the text of an element with another control inside, where the press could land, so "
+                    "it does not name one control — re-observe and act on a ref, which names exactly one.",
+                    error_class="ambiguous_selector",
+                ),
+            )
+        return (found[0] if found else page), named, None
+
+    async def _watchable(realm: Any, typed: str, named: str) -> str:
+        """The selector the pending-submit watch can find a pressed control by after the press.
+
+        A whole-text match gets the act token mark=N uses: the typed form finds nothing there, and its text may change.
+        """
+        if named == typed:
+            return typed
+        try:
+            handle = await realm.query_selector(named)
+            return (await _resolve_handle_selector(realm, handle) if handle else None) or typed
+        except Exception:
+            LOG.debug("taskv3 could not tag a whole-text match", exc_info=True)
+            return typed
 
     # Which tools leave work a reload would discard, and which leave something that may still be in
     # flight. The loop decides what counts as a submit; this only records WHERE the click landed.
@@ -27828,7 +27976,7 @@ def build_browser_tools(
                         page_acquired()
                     if error is not None:
                         return error
-                    realm, realm_error = await _realm_for_typed_selector(page, selector)
+                    realm, named, realm_error = await _realm_for_typed_selector(page, selector, tool_name)
                     if realm_error is not None:
                         raise ToolRefusal.of(realm_error)
                     # The routed page is handed on, because the realm decision was made ABOUT it: the
@@ -27847,8 +27995,25 @@ def build_browser_tools(
                         note = None
                         if tool_name in _POSITIONAL_NOTE_TOOL_NAMES:
                             note = await _positional_note(realm, selector, _mask_refs)
-                        result = await handler(args)
-                        await _note_frame_work(tool_name, realm, args.get("selector"), result)
+                        pressed = None
+                        if named == selector:
+                            result = await handler(args)
+                        else:
+                            LOG.info(
+                                "taskv3 typed text named an element by its whole text",
+                                tool=tool_name,
+                                tool_call_seq=current_tool_call_seq(),
+                            )
+                            if tool_name in CLICK_TOOL_NAMES:
+                                pressed = await _watchable(realm, selector, named)
+                            result = await handler({**args, "selector": named})
+                            # The model reads back the selector it wrote.
+                            content = result.content.replace(repr(named), repr(selector)).replace(named, selector)
+                            data = result.data
+                            if pressed is not None:
+                                data = {**(data or {}), SUBMIT_TARGET_DATA_KEY: pressed}
+                            result = dataclasses.replace(result, content=content, data=data)
+                        await _note_frame_work(tool_name, realm, pressed or args.get("selector"), result)
                         if note is not None and result.status == "ok":
                             LOG.info(
                                 "taskv3 positional selector note",
@@ -28459,10 +28624,7 @@ def build_browser_tools(
             )
         if _tool_spec.name in PREFLIGHT_TOOL_NAMES:
             _tool_spec.handler = _with_preflight(_tool_spec.name, _tool_spec.handler, page_provider, _prefetched_page)
-        if (
-            _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - {"get_html", "scroll", "wait"}
-            or _tool_spec.name == "navigate"
-        ):
+        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES or _tool_spec.name == "navigate":
             _tool_spec.handler = _with_live_row_release(_tool_spec.name, _tool_spec.handler)
         if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES:
             # Outside preflight (it builds its action from the normalized selector), inside act_by_mark
