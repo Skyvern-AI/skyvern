@@ -266,6 +266,21 @@ class WorkflowsRepository(BaseRepository):
             async with self.acquire_workflow_creation_lock(workflow_permanent_id):
                 yield
 
+    @db_operation("lock_unchanged_workflow")
+    async def lock_unchanged_workflow(self, workflow: Workflow) -> bool:
+        """Whether the row is still as it was read. Inside ``version_write_transaction`` it then stays so until the
+        end. An update in place takes only the lock on the row, not the one of that transaction."""
+        folder = select(FolderModel.folder_id).filter_by(folder_id=workflow.folder_id)
+        row = select(WorkflowModel.workflow_id).filter_by(
+            workflow_id=workflow.workflow_id, modified_at=workflow.modified_at
+        )
+        async with self.Session() as session:
+            # Workflow writers lock the folder first, then the row, and then insert the next version.
+            if workflow.folder_id:
+                await session.execute(folder.with_for_update())
+            # Rows that point at this one can still be inserted, such as a one-time code.
+            return await session.scalar(row.with_for_update(key_share=True)) is not None
+
     async def _latest_version_definition(
         self, session: Any, workflow_permanent_id: str, organization_id: str | None
     ) -> object | None:
