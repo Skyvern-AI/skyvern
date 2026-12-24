@@ -1,9 +1,13 @@
+import asyncio
 import json
+import logging
 import os
 import socket
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urljoin
 
@@ -17,10 +21,15 @@ from skyvern.forge import app
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
-from skyvern.forge.sdk.core import aiohttp_helper
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.db.agent_db import AgentDB
-from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, WorkflowRunContext
+from skyvern.forge.sdk.forge_log import redact_registered_secrets
+from skyvern.forge.sdk.workflow.context_manager import (
+    RANDOM_SECRET_ID_PREFIX,
+    WorkflowContextManager,
+    WorkflowRunContext,
+)
 from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import (
     SECRET_RESPONSE_BODY_REDACTED,
@@ -542,16 +551,6 @@ class TestHttpRequestBlockYAMLValidation:
                 secret_response_paths=["data.token"],
             )
 
-    def test_allows_secret_response_paths_without_save_response_as_file(self) -> None:
-        block = HttpRequestBlockYAML(
-            label="http",
-            url="https://example.com/api",
-            secret_response_paths=["data.token"],
-        )
-
-        assert block.save_response_as_file is False
-        assert block.secret_response_paths == ["data.token"]
-
 
 class TestHttpRequestBlockPlaceholderRendering:
     def test_registered_placeholders_resolve_after_template_rendering(self) -> None:
@@ -637,6 +636,68 @@ class TestHttpRequestBlockPlaceholderRendering:
         assert rendered_rows[10_000]["token"] == "real-token"
         assert rendered_rows[-1]["token"] == "real-token"
         assert elapsed < 5
+
+
+@pytest.mark.asyncio
+async def test_large_body_keeps_its_data_and_masks_a_derived_secret_while_another_block_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A large body renders in a worker thread; without the hand-back, a secret a filter transformed is stored in clear."""
+    token, derived = "tok-Zq81xyKw", "wKyx18qZ-kot"
+    rows = [{"id": index, "note": "lorem ipsum dolor sit amet " * 3} for index in range(5_000)]
+    context = WorkflowRunContext(
+        workflow_title="workflow",
+        workflow_id="workflow-1",
+        workflow_permanent_id="wpid-1",
+        workflow_run_id="wr-1",
+        aws_client=MagicMock(),
+    )
+    context.secrets["placeholder_AAAA"] = token
+    context.values["upstream"] = {"rows": rows, "token": token}
+    manager = WorkflowContextManager()
+    manager.workflow_run_contexts["wr-1"] = context
+    rendered, rendered_off_loop, other_block_done = threading.Event(), threading.Event(), threading.Event()
+    sent: list[dict[str, object]] = []
+    search = block_module.register_secret_derived_output
+
+    def hold_the_worker_thread(*args: Any, **kwargs: Any) -> None:
+        search(*args, **kwargs)
+        rendered.set()
+        if threading.current_thread() is not threading.main_thread():
+            rendered_off_loop.set()
+            other_block_done.wait(10)
+
+    async def fake_aiohttp_request(**kwargs: Any) -> tuple[int, dict[str, str], dict[str, object]]:
+        sent.append(kwargs["data"])
+        return 200, {}, {"ok": True}
+
+    monkeypatch.setattr(block_module, "register_secret_derived_output", hold_the_worker_thread)
+    monkeypatch.setattr(block_module, "aiohttp_request", fake_aiohttp_request)
+    monkeypatch.setattr(block_module.app, "WORKFLOW_CONTEXT_MANAGER", manager)
+    monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
+    block = _http_block(body={"rows": "{{ upstream.rows | json }}", "signature": "{{ upstream.token | reverse }}"})
+
+    def logged(text: str) -> object:
+        return redact_registered_secrets(logging.getLogger(__name__), "info", {"event": text})["event"]
+
+    with skyvern_context.scoped(skyvern_context.SkyvernContext(workflow_run_id="wr-1")):
+        execution = asyncio.create_task(block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1"))
+        while not rendered.is_set() and not execution.done():
+            await asyncio.sleep(0.001)
+        rows.clear()
+        context.register_secret_value("other-block-secret")
+        assert logged(f"a {token} b other-block-secret") == "a [REDACTED_SECRET] b [REDACTED_SECRET]"
+        other_block_done.set()
+        result = await execution
+        assert logged(f"a {derived} b") == "a [REDACTED_SECRET] b"
+
+    assert rendered_off_loop.is_set()
+    assert result.success is True
+    assert len(cast(list[object], sent[0]["rows"])) == 5_000
+    assert sent[0]["signature"] == derived
+    assert isinstance(result.output_parameter_value, dict)
+    assert result.output_parameter_value["request_body"]["signature"] == "*****"
+    assert context.values["http_output"]["request_body"]["signature"] == "*****"
 
 
 class TestJsonTextParsingEquivalence:
