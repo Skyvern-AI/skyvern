@@ -3664,14 +3664,14 @@ class WorkflowContextManager:
             )
 
     def shared_browser_secret_values(self, browser_state: "BrowserState", workflow_run_id: str | None) -> set[str]:
-        """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when no
-        other run used it: the run's own scrub covers its own values."""
+        """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when only
+        this run used it and has no input marked redacted: then its own scrub covers its values."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION or not (
             settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS or self.artifact_redaction_enabled(workflow_run_id)
         ):
             return set()
         runs = self._runs_by_browser.get(browser_state, [])
-        if all(run.run_id == workflow_run_id for run in runs):
+        if all(run.run_id == workflow_run_id for run in runs) and not self.redacted_values_for_run(workflow_run_id):
             return set()
         # The run's own scrub comes later. A shorter value replaced inside its sign-in link, or inside a password of a
         # run that it started, would hide the rest from it.

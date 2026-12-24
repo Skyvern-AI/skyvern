@@ -2470,11 +2470,9 @@ class RealBrowserManager(BrowserManager):
             run_id = workflow_run_id or None
             secret_values = contexts.shared_browser_secret_values(browser_state, run_id)
             inputs_by_run = contexts.redacted_values_for_browser(browser_state, run_id)
-            # The run's own scrub, which comes later, covers its own inputs.
-            own_inputs = contexts.redacted_values_for_run(run_id)
-            if not secret_values and inputs_by_run <= {own_inputs, frozenset()}:
+            if not secret_values and not any(inputs_by_run):
                 return browser_log
-            # Another run's input can be a part of a sign-in link, which the run's own scrub would then miss.
+            # An input can be a part of a sign-in link, which the run's own scrub would then miss.
             secret_values |= contexts.runtime_secret_values_for_artifacts()
             placeholder_ids = contexts.registered_placeholder_ids_for_run(run_id)
             return await asyncio.to_thread(

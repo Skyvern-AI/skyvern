@@ -12,7 +12,7 @@ import hmac
 import json
 import re
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple, overload
 
 import structlog
@@ -30,6 +30,7 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
 )
 from skyvern.utils.redacted_input_values import (
+    redacted_value_address_finder,
     redacted_value_pattern_source,
     scrub_redacted_values_from_bytes,
     scrub_text_bytes,
@@ -443,16 +444,18 @@ async def scrub_run_bytes(kind: ArtifactType, data: bytes, workflow_run_id: str 
 def scrub_shared_console_log(
     data: bytes,
     secret_values: set[str],
-    inputs_by_run: Iterable[frozenset[str]],
+    inputs_by_run: Collection[frozenset[str]],
     placeholder_ids: frozenset[str],
 ) -> bytes:
-    """For a log that several runs wrote into; the storing run's own scrub comes later. Each run's inputs get their own
-    pattern, since a date in one can match the start of a longer value in another."""
+    """For a log that all runs of a browser wrote into; the storing run's own scrub comes later. Each run's inputs get
+    their own pattern, since a date in one can match the start of a longer value in another."""
     text = redact_multi_field_totp_artifact_bytes(data).decode("utf-8", errors="replace")
     sources = [source for values in inputs_by_run if (source := redacted_value_pattern_source(values))]
     inputs = [re.compile(source, re.IGNORECASE) for source in sources]
     kept_ids = placeholder_ids if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB else None
-    return redact_every_match(text, secret_values, inputs, kept_ids).encode()
+    # The browser writes whole addresses into its log, and a page can split a value over the boxes of one.
+    address_spans = redacted_value_address_finder(inputs_by_run) if any(inputs_by_run) else None
+    return redact_every_match(text, secret_values, inputs, kept_ids, address_spans).encode()
 
 
 # Run text the repositories scrub on write, as `table.column`. Columns read back as a later block's input
