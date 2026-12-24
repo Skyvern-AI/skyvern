@@ -3,16 +3,19 @@
 The model reads these values; only stored copies, logs and the screen are covered, so this errs toward too much.
 """
 
+import base64
 import calendar
 import functools
 import html
 import json
 import re
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator
 from datetime import datetime
 from typing import Any
 
+from skyvern.utils.raw_secret_redaction import percent_decoded
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.strings import page_tree_forms
 
@@ -73,6 +76,46 @@ _ARIA_STATE_VALUES = frozenset({"true", "false"})
 _HTML_TAG_RE = re.compile(r"""(</?[A-Za-z][\w:-]*)(?=[\s/>])((?:"[^"]*"|'[^']*'|[^'"<>])*>)""")
 # A name counts as an attribute's only before a quoted value, which is how stored page HTML writes every value.
 _HTML_ATTRIBUTE_RE = re.compile(r"""([^\s"'<>/=]+)(?:(\s*=\s*)("[^"]*"|'[^']*'))?""")
+
+# What a recording says about the request itself: a value such as "Post" or a date must not change these.
+_HAR_PLAIN_KEYS = frozenset(
+    "_failureText _frameref _resourceType expires httpVersion id method name pageref serverIPAddress startedDateTime "
+    "version".split()
+)
+# The browser or the server's software writes these headers, and a "US" or a "10" in them is no value.
+_HAR_PLAIN_HEADER_RE = re.compile(
+    r":(authority|method|scheme|status)|accept(-encoding|-language)?|date|expires|host|if-(un)?modified-since"
+    r"|last-modified|retry-after|sec-(ch|fetch)-[\w-]+|server|user-agent|\w+-mitigated",
+    re.IGNORECASE,
+)
+# ":path" repeats the request's own address.
+_HAR_HIDDEN_HEADERS = frozenset({":path", "cookie", "set-cookie"})
+_HAR_DROPPED_KEYS = frozenset({"_webSocketMessages", "encoding"})
+_HAR_ADDRESS_KEYS = frozenset({"redirectURL", "url"})
+# Without brackets, which a path cannot hold, and not the word that `redact_har_bytes` numbers from 1 as well.
+_HAR_ADDRESS_PLACEHOLDER = "REDACTED_INPUT"
+# Scheme, "//", host with port, first "/", path, query, fragment. Every text matches as a whole.
+_HAR_ADDRESS_RE = re.compile(
+    r"((?:https?|wss?):)?(?:(//)(?:[^/?#]*@)?([\w.:\[\]\-]*)(?=[/?#]|\Z))?(/?)([^?#]*)(\?[^#]*)?(#.*)?",
+    re.IGNORECASE | re.DOTALL,
+)
+_HAR_ADDRESS_START_RE = re.compile(r"(?:(?:https?|wss?):)?/", re.IGNORECASE)
+# A link with its path as the group. Without a scheme its host needs a dot, so a date such as 3/9/1984 is no link.
+_HAR_LINK_RE = re.compile(r"(?:(?:\w+:)?//[^/?#\s]+|[\w\-]+(?:\.[\w\-]+)+(?::\d+)?)/+([^?#]*)(?:[?#].*)?", re.DOTALL)
+_HAR_FIELD_NAME_RE = re.compile(r"(?=.*[A-Za-z])[\w.$:\[\]\-]{1,128}")
+_HAR_INNER_QUERY_RE = re.compile(r"""([?&][^\s?&#="'<>]*=)[^\s&#"'<>]+""")
+# A path part with a space, a comma or a letter beyond ASCII is text that somebody typed, often only its beginning, and
+# one with a "=" is a field. A number can be one part of a longer one; a single digit is mostly a step or a version.
+_HAR_TYPED_PART_RE = re.compile(r"""[\s+,'"=]|[^\x00-\x7f]|^[\W_]*\d[\W_]*\d[\d\W_]*$""")
+_HAR_JSON_RE = re.compile(r"""\{\s*"|\[\s*[\[{"]""")
+# In base64, a text that starts with "{" starts with "e", and one that starts with "[" starts with "W". The lookahead
+# also finds a start inside the letters after an earlier one, as in "events/eyJ".
+_HAR_BASE64_START_RE = re.compile(r"(?<![A-Za-z0-9])(?=([eW][\w+/\-]{7,31}))", re.ASCII)
+_HAR_DECODED_JSON_START_RE = re.compile(rb"""\{\s*(?:"|$)|\[\s*(?:["\[{\d\-]|true|false|null|$)""")
+# Everything between two words, and the name before a "=".
+_HAR_GAP_RE = re.compile(r"(?:^|[;,&?|/\s]+)[\w.$:\[\]\-]*=|[\W_]+")
+# A shorter value stands inside other words and numbers by chance.
+_HAR_MIN_INNER_LENGTH = 4
 
 
 def redacted_value_leaves(value: Any) -> Iterator[str]:
@@ -295,3 +338,139 @@ def scrub_redacted_values_from_bytes(
                 return data
             return json.dumps(walked, ensure_ascii=False).encode("utf-8", "backslashreplace")
     return scrub_text_bytes(data, scrub, html_document=html_document)
+
+
+def _solid(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text).lower()
+
+
+def _holds_json(text: str) -> bool:
+    if _HAR_JSON_RE.search(text):
+        return True
+    starts = _HAR_BASE64_START_RE.findall(text)
+    # Whole groups of four characters, which decode without the rest.
+    decoded = (base64.b64decode(start[: len(start) // 4 * 4], altchars=b"-_") for start in starts)
+    return any(_HAR_DECODED_JSON_START_RE.match(start) for start in decoded)
+
+
+def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> bytes:
+    """A page can split one value over several boxes, and nothing tells a part from other text. So every form, query and
+    cookie value is taken out, and the matcher covers the rest. Raises for a recording that is not JSON."""
+    marked = {value.strip() for value in values}
+    marked |= {percent_decoded(value) for value in marked}
+    # The host of an address always stays, so the path of a marked link is a value of its own.
+    paths = {link[1].rstrip("/") for value in marked if (link := _HAR_LINK_RE.fullmatch(value))}
+    marked |= paths | {percent_decoded(path) for path in paths}
+    pattern = _compiled_pattern(frozenset(marked.union(_HAR_GAP_RE.sub("-", value).strip("-") for value in marked)))
+    inner_values = {solid for value in marked if len(solid := _solid(value)) >= _HAR_MIN_INNER_LENGTH} - _NEVER_MATCHED
+    numbers: dict[tuple[str | int, ...], int] = {}
+
+    @functools.cache
+    def finds(text: str) -> Counter[str]:
+        """How often each value stands in the text. A text that holds JSON is one as a whole."""
+        decoded = percent_decoded(text)
+        # With "-" in every gap, a value is also found when it is split over a path, escaped twice, or written with "_".
+        words = _HAR_GAP_RE.sub("-", decoded)
+        # Equal forms are read once and still count twice, so that a path can be compared with its parts.
+        forms = Counter((text, decoded, words)).items()
+        found = Counter(hit for form, times in forms if pattern for hit in pattern.findall(form) * times)
+        for solid in (_solid(decoded), _solid(words)):
+            # Beside letters too, as in "U123456789".
+            found.update({value: solid.count(value) for value in inner_values if value in solid})
+        if _holds_json(decoded):
+            found[decoded] += 1
+        return found
+
+    def clean(text: str) -> str:
+        return REDACTED_SECRET_PLACEHOLDER if finds(text) else text
+
+    def clean_name(name: str) -> str:
+        # A shorter value, such as a state's code, stands in many names.
+        is_value = any(len(_solid(hit)) >= _HAR_MIN_INNER_LENGTH for hit in finds(name))
+        return REDACTED_SECRET_PLACEHOLDER if is_value else name
+
+    def is_field_name(name: str) -> bool:
+        return _HAR_FIELD_NAME_RE.fullmatch(percent_decoded(name)) is not None
+
+    def numbered(*original: str | int) -> str:
+        # Two addresses stay two, and a redirect's target still equals its request.
+        return f"{_HAR_ADDRESS_PLACEHOLDER}_{numbers.setdefault(original, len(numbers) + 1)}"
+
+    def clean_path(path: str) -> str:
+        parts = path.split("/")
+        if finds(path) - sum(map(finds, parts), Counter()):
+            # A value stands across several parts.
+            return "/".join(part and numbered(path) for part in parts)
+        return "/".join(
+            numbered(part) if finds(part) or _HAR_TYPED_PART_RE.search(percent_decoded(part)) else part
+            for part in parts
+        )
+
+    def clean_fields(fields: str) -> str:
+        """For a query or a fragment, with the character that starts it."""
+        has_value = re.search(r"=[^=&]", fields)
+        occurrences: Counter[str] = Counter()
+
+        def clean_field(field: str) -> str:
+            name, equals, value = field.partition("=")
+            if not (has_value and equals and is_field_name(name) and clean_name(name) == name):
+                name, equals, value = "", "", field
+            occurrences[name] += 1
+            # Each box has its own number, because a shared one would tell which boxes hold the same digit.
+            return name + equals + (value and numbered(name, occurrences[name], value))
+
+        return fields[:1] + "&".join(map(clean_field, fields[1:].split("&")))
+
+    def clean_address(address: re.Match[str]) -> str:
+        scheme, slashes, host, root, path, query, fragment = address.groups("")
+        if slashes and not scheme and "." not in host:
+            # Such a "//" can also start a path, whose first part is no host.
+            host, root, path = "", "", host + root + path
+        return scheme + slashes + host + root + clean_path(path) + clean_fields(query) + clean_fields(fragment)
+
+    def walk(node: Any, key: str = "") -> Any:
+        if isinstance(node, list):
+            # The two lists of fields are written anew below.
+            return [] if key in ("params", "queryString") else [walk(item, key) for item in node]
+        if isinstance(node, dict):
+            return walk_object(node, key)
+        if not isinstance(node, str) or not node or key in _HAR_PLAIN_KEYS:
+            return node
+        if key == "text":
+            return REDACTED_SECRET_PLACEHOLDER
+        if key == "mimeType":
+            media_type, semicolon, parameters = node.partition(";")
+            return media_type + semicolon + clean(parameters)
+        if key == "path":
+            return clean_path(node)
+        if key in _HAR_ADDRESS_KEYS or (key == "value" and _HAR_ADDRESS_START_RE.match(node)):
+            return _HAR_ADDRESS_RE.sub(clean_address, node, count=1)
+        return _HAR_INNER_QUERY_RE.sub(rf"\1{REDACTED_SECRET_PLACEHOLDER}", clean(node))
+
+    def walk_object(node: dict[str, Any], key: str) -> dict[str, Any]:
+        if key == "cookies":
+            node = node | {"name": clean_name(node["name"]), "value": REDACTED_SECRET_PLACEHOLDER}
+        elif key == "headers" and node["name"].lower() in _HAR_HIDDEN_HEADERS:
+            node = node | {"value": REDACTED_SECRET_PLACEHOLDER}
+        is_plain = key == "headers" and _HAR_PLAIN_HEADER_RE.fullmatch(node["name"])
+        cleaned = {
+            name: item if is_plain and name == "value" else walk(item, name)
+            for name, item in node.items()
+            if name not in _HAR_DROPPED_KEYS
+        }
+        if "queryString" in node:
+            query = cleaned["url"].partition("#")[0].partition("?")[2]
+            fields = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            cleaned["queryString"] = [{"name": name, "value": value} for name, value in fields]
+        params = node.get("params") or []
+        if any(field["value"].strip("=") for field in params) and all(is_field_name(field["name"]) for field in params):
+            cleaned["params"] = [
+                {"name": clean_name(field["name"]), "value": field["value"] and REDACTED_SECRET_PLACEHOLDER}
+                for field in params
+            ]
+        elif params:
+            # Other data that was sent under a form's content type, such as JSON, holds values in its names.
+            cleaned["text"] = REDACTED_SECRET_PLACEHOLDER
+        return cleaned
+
+    return json.dumps(walk(json.loads(data))).encode()
