@@ -470,6 +470,11 @@ async def test_browser_session_read_responses_only_reveal_connect_token_to_autho
             "from_browser_session",
             AsyncMock(return_value=response),
         ),
+        patch.object(
+            browser_sessions_mod.BrowserSessionResponse,
+            "from_browser_sessions",
+            AsyncMock(return_value=[response]),
+        ),
     ):
         if endpoint == "read":
             result = await browser_sessions_mod.get_browser_session(
@@ -952,10 +957,10 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
 @pytest.mark.parametrize("endpoint", ["history", "active"])
 @pytest.mark.asyncio
 async def test_fan_out_listings_keep_each_sessions_storage_listings_sequential(endpoint: str) -> None:
-    """These endpoints already gather across sessions, so overlapping a session's two listings would
-    only raise the request's peak pool checkouts from N to 2N."""
+    """Overlapping the two listings per session would double the number of concurrent storage listings."""
     sessions = [MagicMock(browser_profile_id=None, persistent_browser_session_id=f"pbs_{index}") for index in range(2)]
     app_mock = MagicMock()
+    app_mock.AGENT_FUNCTION.browser_session_ids_with_live_view = AsyncMock(return_value=set())
     app_mock.AGENT_FUNCTION.enforce_browser_session_credential_use = AsyncMock()
     app_mock.AGENT_FUNCTION.redact_inaccessible_browser_session_artifacts = AsyncMock(return_value=False)
     app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(return_value=set())
@@ -971,6 +976,7 @@ async def test_fan_out_listings_keep_each_sessions_storage_listings_sequential(e
 
     with (
         patch.object(browser_sessions_mod, "app", app_mock),
+        patch("skyvern.webeye.schemas.app", app_mock),
         patch.object(browser_sessions_mod.BrowserSessionResponse, "from_browser_session", from_browser_session),
     ):
         if endpoint == "history":
