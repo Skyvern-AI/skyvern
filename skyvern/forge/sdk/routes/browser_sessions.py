@@ -1082,6 +1082,12 @@ async def get_browser_session_action_logs(
     )
     if browser_session is None:
         raise _browser_session_not_found()
+    if not await app.AGENT_FUNCTION.can_access_browser_session_artifacts(
+        get_request_principal(), current_org.organization_id, browser_session_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail={"code": "browser_session_artifacts_forbidden"}
+        )
 
     created_after, artifact_id_after = _decode_action_log_cursor(cursor)
     artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type_after(
