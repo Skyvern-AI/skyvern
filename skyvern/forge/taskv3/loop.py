@@ -152,6 +152,8 @@ ToolErrorClass = Literal[
     "unusable_one_time_code_value",
     # A secret or one-time code was not entered: Chrome loaded the page past a certificate error.
     "unverified_connection",
+    # A saved secret was not entered: the field could not be marked, so a page read would have shown the secret.
+    "secret_field_unmarked",
     # The handler raised instead of returning; classified by `_raised_error_class`.
     "driver_timeout",
     "timeout_other",

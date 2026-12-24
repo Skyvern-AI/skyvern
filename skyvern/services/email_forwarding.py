@@ -35,6 +35,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.services.email_origin import OriginEvidence, check_origin, registrable_domain, without_bounce_tag
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN, normalize_email_address
+from skyvern.utils.strings import escape_ampersands
 
 LOG = structlog.get_logger()
 MAX_INBOUND_EMAIL_BYTES = 10 * 1024 * 1024
@@ -551,8 +552,9 @@ def extract_email_body(message: NormalizedInboundEmail) -> tuple[str, list[dict[
     html_parser = _HTMLTextExtractor()
     if message.html:
         started = time.thread_time()
-        for offset in range(0, len(message.html), _HTML_PARSE_CHUNK_SIZE):
-            html_parser.feed(message.html[offset : offset + _HTML_PARSE_CHUNK_SIZE])
+        html = escape_ampersands(message.html)
+        for offset in range(0, len(html), _HTML_PARSE_CHUNK_SIZE):
+            html_parser.feed(html[offset : offset + _HTML_PARSE_CHUNK_SIZE])
             if time.thread_time() - started > _MAX_MIME_PARSE_CPU_SECONDS:
                 raise InboundEmailLimitExceeded("HTML CPU")
         html_parser.close()

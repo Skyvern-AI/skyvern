@@ -159,7 +159,12 @@ from skyvern.forge.taskv3.loop import (
     set_request_record_on_error,
     telemetry_hash,
 )
-from skyvern.forge.taskv3.pre_submit_capture import WRITE_FIELD_STATE_JS, UrlDisplay, hide_url_query
+from skyvern.forge.taskv3.pre_submit_capture import (
+    SAVED_SECRET_FIELD_ATTR,
+    WRITE_FIELD_STATE_JS,
+    UrlDisplay,
+    hide_url_query,
+)
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
@@ -772,11 +777,12 @@ _INERT_DIAGNOSIS_TOOL_NAMES = frozenset({"click", "hover", "type", "select_combo
 # page happens to duplicate, so `_rendered_target` stops paying a visibility round trip per match.
 _RENDERED_TARGET_MATCH_CAP = 12
 
-# A field whose value is never shown: a password input, a one-time-code box, or a field the page declares
-# `current-password`, which survives a show-password toggle (not `new-password`: pages put that on ordinary fields to
-# stop autofill). Needs OTP_INPUT_PRIVACY_JS in scope.
+# A field whose value is never shown: a password input, a one-time-code box, a field a saved secret was typed into
+# (whatever the page made of the value), or a field the page declares `current-password`, which survives a
+# show-password toggle (not `new-password`: pages put that on ordinary fields to stop autofill). Needs
+# OTP_INPUT_PRIVACY_JS in scope.
 _FIELD_SECRET_TEST_JS = (
-    "(el) => el.type === 'password' || isOtpInputValueSecret(el)"
+    f"(el) => el.type === 'password' || isOtpInputValueSecret(el) || el.hasAttribute('{SAVED_SECRET_FIELD_ATTR}')"
     " || /(^|\\s)current-password(\\s|$)/i.test(el.getAttribute('autocomplete') || '')"
 )
 _FIELD_VALUE_IS_SECRET_JS = "(el) => {" + OTP_INPUT_PRIVACY_JS + "return (" + _FIELD_SECRET_TEST_JS + ")(el);}"
@@ -8874,6 +8880,68 @@ _IS_PASSWORD_INPUT_JS = """(el) => {
 }"""
 _SECRET_FIELD_PROBE_TIMEOUT_MS = 2000
 
+# Keeps the saved-secret mark in step with what a write is about to do to the field. A replacing ordinary write only
+# starts a watch: the mark is off while the field holds a value without the old one, and back on if the old one is put
+# back. Each secret write or append renews the token, which ends a watch started earlier. A secret write also leaves the
+# value it found and a function under its token, for _settle_saved_secret_marks to use when the call ends.
+_TRACK_SAVED_SECRET_FIELD_JS = (
+    "(el, {secret, replaces, token}) => {const attr = '"
+    + SAVED_SECRET_FIELD_ATTR
+    + r"""';
+  if (!el.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) {
+    el = el.closest('label')?.control || el;
+  }
+  if (!['INPUT', 'TEXTAREA'].includes(el.tagName)) return;
+  const watched = el.getAttribute(attr);
+  if (secret) {
+    const held = el.value;
+    const kinds = ['keydown', 'beforeinput', 'input', 'change', 'paste'];
+    const places = [window, el];
+    let sent = false;
+    const note = () => { sent = true; };
+    const settle = ({now, failed, restore}) => {
+      delete window[Symbol.for(token)];
+      for (const place of places) for (const kind of kinds) place.removeEventListener(kind, note, true);
+      if (now !== el) {
+        if ((sent || !failed) && !el.isConnected && !now.hasAttribute(attr)) now.setAttribute(attr, token);
+        return;
+      }
+      if (!restore || sent || el.value !== held || el.getAttribute(attr) !== token) return;
+      if (watched === null) el.removeAttribute(attr); else el.setAttribute(attr, watched);
+    };
+    window[Symbol.for(token)] = {held, settle};
+    for (const place of places) for (const kind of kinds) place.addEventListener(kind, note, true);
+  }
+  if (secret || (!replaces && watched !== null)) { el.setAttribute(attr, token); return; }
+  if (watched === null) return;
+  const old = el.value;
+  if (!old) { el.removeAttribute(attr); return; }
+  let marked = true;
+  const follow = () => {
+    if (el.getAttribute(attr) !== (marked ? watched : null)) { el.removeEventListener('input', follow); return; }
+    marked = el.value.includes(old);
+    if (marked) el.setAttribute(attr, watched); else el.removeAttribute(attr);
+  };
+  el.addEventListener('input', follow);
+}"""
+)
+# Ends a secret write's bookkeeping: a field the page put in place of the marked one is marked too, and a field that a
+# failed call neither typed into nor changed gets its earlier mark back.
+_SETTLE_SAVED_SECRET_MARK_JS = r"""(el, {token, failed, restore}) => {
+  if (!['INPUT', 'TEXTAREA'].includes(el.tagName)) el = el.closest('label')?.control || el;
+  if (!['INPUT', 'TEXTAREA'].includes(el.tagName)) return;
+  window[Symbol.for(token)]?.settle({now: el, failed, restore});
+}"""
+_VALUE_BEFORE_SECRET_WRITE_JS = "(el, token) => window[Symbol.for(token)]?.held ?? null"
+
+UNMARKED_SECRET_FIELD = (
+    "Nothing was typed: this field could not be marked to keep the saved secret hidden in later page reads, so the "
+    "secret was not sent to the page."
+)
+
+# The widths tool messages cut a quoted value or row to.
+_QUOTED_VALUE_WIDTHS = (60, 120)
+
 # Getters read through the prototypes: a <form> exposes its named controls as own properties, so
 # <input name="matches"> makes form.matches that input.
 _PROTO_GETTERS_JS = r"""  const _getter = (proto, name) => {
@@ -16564,6 +16632,97 @@ def build_browser_tools(
                 return
         await apply_secret_visual_mask_to_locator(field, timeout=timeout)
 
+    def _is_saved_secret_to_hide(text: str) -> bool:
+        # Whatever Mask Secrets is set to. A login identifier stays readable, so the model can check it.
+        ctx = skyvern_context.current()
+        if ctx is None:
+            return False
+        identifiers = app.WORKFLOW_CONTEXT_MANAGER.login_identifier_secret_ids_for_run(ctx.workflow_run_id)
+        for token in sorted(identifiers, key=len, reverse=True):
+            text = text.replace(token, "")
+        return app.WORKFLOW_CONTEXT_MANAGER.is_secret_text(ctx.workflow_run_id, text)
+
+    # What the running call typed from a saved secret, mapped to the text the model sent for it. Sequential dispatch
+    # (see _prefetched_page) keeps it to one call.
+    _typed_saved_secrets: dict[str, str] = {}
+    # The marks the running call set, as (page, selector, token).
+    _saved_secret_marks: list[tuple[Any, str, str]] = []
+
+    def _quoted_held(held: object) -> str:
+        # What a field holds after a saved secret went in may be that secret, cut or reformatted.
+        hides = held and _typed_saved_secrets and held not in _typed_saved_secrets
+        return "a hidden value" if hides else repr(held)
+
+    def _with_saved_secret_quotes(handler: ToolHandler) -> ToolHandler:
+        """Messages quote the value a call typed; one that came from a saved secret is quoted as the model sent it."""
+
+        @functools.wraps(handler)
+        async def wrapped(args: dict[str, Any]) -> ToolResult:
+            _typed_saved_secrets.clear()
+            _saved_secret_marks.clear()
+            try:
+                try:
+                    result = await handler(args)
+                except Exception:
+                    await _settle_saved_secret_marks(failed=True)
+                    raise
+                await _settle_saved_secret_marks(failed=result.status != "ok")
+                content = result.content
+                for value, sent in _typed_saved_secrets.items():
+                    for shown in {value, *(value[:width] for width in _QUOTED_VALUE_WIDTHS)}:
+                        content = content.replace(repr(shown), repr(sent))
+                return result if content == result.content else dataclasses.replace(result, content=content)
+            finally:
+                _typed_saved_secrets.clear()
+                _saved_secret_marks.clear()
+
+        return wrapped
+
+    async def _settle_saved_secret_marks(*, failed: bool) -> None:
+        for page, selector, token in reversed(tuple(_saved_secret_marks)):
+            try:
+                async with asyncio.timeout(_SECRET_FIELD_PROBE_TIMEOUT_MS / 1000):
+                    field = page.locator(selector)
+                    if await field.count() or await _follow_replaced_field(page, selector):
+                        # Compared here, so the page never receives a secret the call refused to type.
+                        held = await field.first.evaluate(_VALUE_BEFORE_SECRET_WRITE_JS, token) if failed else None
+                        restore = held is not None and not any(value in held for value in _typed_saved_secrets)
+                        change = {"token": token, "failed": failed, "restore": restore}
+                        await field.first.evaluate(_SETTLE_SAVED_SECRET_MARK_JS, change)
+            except Exception as exc:
+                LOG.info("taskv3 saved-secret mark not settled", failed=failed, error=type(exc).__name__)
+
+    def _saved_secret_mark(page: Any, selector: str) -> dict[str, Any]:
+        token = secrets.token_hex(4)
+        _saved_secret_marks.append((page, selector, token))
+        return {"secret": True, "replaces": True, "token": token}
+
+    async def _track_saved_secret_field(page: Any, selector: str, *, secret: bool, replaces: bool) -> None:
+        if not secret:
+            # Never waits for a field that is not there. Failing leaves a marked field marked, which hides an
+            # ordinary value and shows no secret.
+            change = {"secret": False, "replaces": replaces, "token": secrets.token_hex(4)}
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_SECRET_FIELD_PROBE_TIMEOUT_MS / 1000):
+                    field = page.locator(selector)
+                    if await field.count():
+                        await field.first.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, change)
+            return
+        change = _saved_secret_mark(page, selector)
+        field = page.locator(selector).first
+        # A field that re-renders mid-evaluation fails the first attempt. A second failure stops the write: a secret
+        # in an unmarked field would be readable.
+        try:
+            await field.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, change, timeout=_ACTION_TIMEOUT_MS)
+        except Exception:
+            try:
+                await field.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, change, timeout=_SECRET_FIELD_PROBE_TIMEOUT_MS)
+            except Exception as exc:
+                if _locator_never_resolved(exc) or _invalid_selector_result(selector, exc) is not None:
+                    # No such field: reported as for any other write.
+                    raise
+                raise ToolRefusal(UNMARKED_SECRET_FIELD, error_class="secret_field_unmarked") from exc
+
     async def _check_totp_code_release(
         marker: str, code: str, parameter_key: str, *, operation: str, page: Any, selector: str | None
     ) -> None:
@@ -16607,6 +16766,7 @@ def build_browser_tools(
         page: Any = None,
         selector: str | None = None,
         url_is_target: bool = False,
+        replaces: bool = True,
     ) -> str:
         # Workflow credential values reach the model only as secret placeholders; resolve them to the
         # real value at fill time (the same boundary the step engine uses). Fail open to the literal.
@@ -16685,6 +16845,10 @@ def build_browser_tools(
                 and app.WORKFLOW_CONTEXT_MANAGER.is_secret_text(ctx.workflow_run_id, text)
             ):
                 await _mask_typed_secret_field(page.locator(selector).first)
+            saved_secret = resolved != text and _is_saved_secret_to_hide(text)
+            if saved_secret and resolved:
+                _typed_saved_secrets[resolved] = text
+            await _track_saved_secret_field(page, selector, secret=saved_secret, replaces=replaces)
         return resolved
 
     # INVARIANT: holds at most one page, written by the preflight wrapper (or, ahead of it, the
@@ -22229,6 +22393,9 @@ def build_browser_tools(
                 or await _holders(realm, selector) != 1
             ):
                 return False
+            if _saved_secret_marks:
+                # Before any of the secret is typed into it; a failure here leaves the replacement untyped.
+                await node.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, _saved_secret_mark(page, selector))
             adopted = node
         except Exception:
             LOG.debug("taskv3 replaced-field follow failed", selector=selector, exc_info=True)
@@ -22406,14 +22573,15 @@ def build_browser_tools(
             committed = added[0] if len(added) == 1 else (held.strip() if not added and held and held.strip() else None)
             if committed is not None and _label_names_value(committed, value):
                 return ToolResult.ok(
-                    f"selected {value!r} for {selector} (committed value: {committed!r}); the widget committed it "
-                    f"itself when Enter searched for {typed!r}"
+                    f"selected {value!r} for {selector} (committed value: {_quoted_held(committed)}); the widget "
+                    f"committed it itself when Enter searched for {typed!r}"
                 )
             if committed is not None:
                 return ToolResult.error(
-                    f"pressing Enter in {selector} to search for {typed!r} made the widget commit {committed!r} "
-                    f"itself, not {value!r} — the field now holds {committed!r}; if that is not acceptable, remove "
-                    "it, then call select_combobox again with press_enter=true and a search that returns several rows",
+                    f"pressing Enter in {selector} to search for {typed!r} made the widget commit "
+                    f"{_quoted_held(committed)} itself, not {value!r} — the field now holds "
+                    f"{_quoted_held(committed)}; if that is not acceptable, remove it, then "
+                    "call select_combobox again with press_enter=true and a search that returns several rows",
                     error_class="enter_committed_other",
                 )
             return None
@@ -22555,9 +22723,9 @@ def build_browser_tools(
             # only a click-caused surface may absorb the mismatch (mirrors pre_surface_hit upstream).
             if surface_vouched_pre_click or not await _surface_confirms(page, selector, committed):
                 return ToolResult.error(
-                    f"selected {committed!r} for {selector}, but its still-open list did not just sit there: "
-                    f"closing it with Escape changed the value to {after!r} — the commit did not survive; "
-                    "re-observe and retry",
+                    f"selected {_quoted_held(committed)} for {selector}, but its still-open list did not just sit "
+                    f"there: closing it with Escape changed the value to {_quoted_held(after)} — the commit did "
+                    "not survive; re-observe and retry",
                     error_class="commit_reverted",
                 )
         try:
@@ -23718,7 +23886,10 @@ def build_browser_tools(
         if not selector:
             return ToolResult.error("type needs a selector, or mark=N from the last look().")
         selector = await _typing_target(page, selector)
-        text = await _resolve_text(args.get("text", ""), operation="type", page=page, selector=selector)
+        clear = args.get("clear", True)
+        text = await _resolve_text(
+            args.get("text", ""), operation="type", page=page, selector=selector, replaces=bool(clear)
+        )
         # A secret source resolved the text, or it is a value a tool delivered as secret (a one-time code typed as is).
         resolved_secret = text != args.get("text", "")
         typed_secret = resolved_secret or _is_runtime_secret(text)
@@ -23729,7 +23900,6 @@ def build_browser_tools(
         # The tab's URL, like click's: the re-ask's URL rule reads where an Enter submission started.
         # A run-local key, compared with the keys tool results carry: see click's url_before.
         url_before = _url_key(await _url(_current_page())) if press_enter else None
-        clear = args.get("clear", True)
         if clear and not press_enter:
             cell_result = await _type_into_grid_cell(page, selector, text, echo=not typed_secret)
             if cell_result is not None:
@@ -23776,6 +23946,13 @@ def build_browser_tools(
                                         page.locator(f'[data-tv3-dateseg="{label}"]').first,
                                         timeout=_CODE_BOX_ENABLE_WAIT_MS,
                                     )
+                        for label in labels:
+                            await _track_saved_secret_field(
+                                page,
+                                f'[data-tv3-dateseg="{label}"]',
+                                secret=resolved_secret and _is_saved_secret_to_hide(args.get("text", "")),
+                                replaces=True,
+                            )
                         return await _fill_date_segment_group(page, selector, date_components, labels)
                     if segment_digits is not None:
                         blocked = await _segmented_write_blocked(page, selector)
@@ -24802,7 +24979,7 @@ def build_browser_tools(
                 return with_tier_note(
                     ToolResult.ok(
                         f"typed into {selector}; it is a typeahead — selected {suggestion!r} "
-                        f"(committed value: {pick.committed!r})"
+                        f"(committed value: {_quoted_held(pick.committed)})"
                     ),
                     pick.tier,
                     _model_text(text, 60),
@@ -24816,7 +24993,7 @@ def build_browser_tools(
                 # at the click showed it too or the field was unreadable before the click.
                 return unconfirmed_ok(
                     f"typed into {selector}; it is a typeahead — selected {suggestion!r}, and the "
-                    f"field now shows {pick.shared_surface!r}, which cannot be tied to this pick alone, "
+                    f"field now shows {_quoted_held(pick.shared_surface)}, which cannot be tied to this pick alone, "
                     "so the commit could not be verified — re-observe to confirm the value before "
                     "relying on it"
                 )
@@ -25478,13 +25655,13 @@ def build_browser_tools(
                         now = now.replace("\u0001", " ").strip()
                 if _exact_tier_key(now) == want_key:
                     return ToolResult.error(
-                        f"typing {query!r} into the list's search box changed {selector} to {now!r} without a "
-                        "verified pick — check that it holds the option you want",
+                        f"typing {query!r} into the list's search box changed {selector} to "
+                        f"{_quoted_held(now)} without a verified pick — check that it holds the option you want",
                         error_class="filter_changed_field",
                     )
                 return ToolResult.error(
-                    f"typing {query!r} into the list's search box changed {selector} to {now!r}; that is not "
-                    f"{value!r} — correct it",
+                    f"typing {query!r} into the list's search box changed {selector} to "
+                    f"{_quoted_held(now)}; that is not {value!r} — correct it",
                     error_class="filter_changed_field",
                 )
 
@@ -25901,7 +26078,7 @@ def build_browser_tools(
         _log_committed_pick(matched, value, verdict, "open_pick", tier, row is not None)
         if verdict is CommitStatus.OK:
             return with_tier_note(
-                ToolResult.ok(f"selected {matched!r} for {selector} (committed value: {committed!r})"),
+                ToolResult.ok(f"selected {matched!r} for {selector} (committed value: {_quoted_held(committed)})"),
                 tier,
                 _model_text(value, 60),
             )
@@ -26047,14 +26224,16 @@ def build_browser_tools(
                     )
                     if closed is not None:
                         return closed
-                return ToolResult.ok(f"selected {opt_txt!r} for {selector} (committed value: {committed!r})")
+                return ToolResult.ok(
+                    f"selected {opt_txt!r} for {selector} (committed value: {_quoted_held(committed)})"
+                )
             if not committed and observed_row:
                 return _observed_row_result(f"selected suggestion {opt_txt!r} for {selector}", observed_row, opt_txt)
             if not committed and shared_surface:
                 # The widget renders only a short form of the label ("+1"), and either another row visible
                 # at the click showed it too or the field was unreadable before the click.
                 return unconfirmed_ok(
-                    f"selected {opt_txt!r} for {selector}; the field now shows {shared_surface!r}, which "
+                    f"selected {opt_txt!r} for {selector}; the field now shows {_quoted_held(shared_surface)}, which "
                     "cannot be tied to this pick alone, so the commit could not be verified — re-observe "
                     "to confirm the value before relying on it"
                 )
@@ -26184,7 +26363,8 @@ def build_browser_tools(
                                 note=rung_pick.note,
                                 rows_unread=bool(rung_pick.overflow),
                                 live_token=live_token,
-                                live_search=rung,
+                                # A shortened query is a piece of the value.
+                                live_search=None if value in _typed_saved_secrets else rung,
                                 choice=rung_pick.refusal,
                             )
                     return rung_pick.candidates
@@ -26366,7 +26546,7 @@ def build_browser_tools(
                     search_retry = (
                         f" — call select_combobox again with one of these exact labels as value, "
                         f"and search={ladder_rung!r}, the query that rendered them"
-                        if ladder_rung
+                        if ladder_rung and value not in _typed_saved_secrets
                         else ""
                     )
                     if offered and offered_total > len(offered):
@@ -27171,7 +27351,13 @@ def build_browser_tools(
         value = await _resolve_text(args["value"], operation="select_combobox", page=page, selector=selector)
         search = args.get("search")
         search_text = (
-            await _resolve_text(str(search), operation="select_combobox", page=page, selector=selector)
+            await _resolve_text(
+                str(search),
+                operation="select_combobox",
+                page=page,
+                selector=selector,
+                replaces=value not in _typed_saved_secrets,
+            )
             if search
             else None
         )
@@ -28597,6 +28783,8 @@ def build_browser_tools(
     for _tool_spec in tools:
         # Innermost, so every wrapper below sees a refused call as a result.
         _tool_spec.handler = _with_refusal_result(_tool_spec.handler)
+        if _tool_spec.name in ("type", "select_option", "select_combobox"):
+            _tool_spec.handler = _with_saved_secret_quotes(_tool_spec.handler)
         if _tool_spec.name in (
             "click",
             "hover",
