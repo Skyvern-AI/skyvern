@@ -7,6 +7,7 @@ import base64
 import calendar
 import functools
 import html
+import itertools
 import json
 import re
 import urllib.parse
@@ -107,6 +108,7 @@ _HAR_INNER_QUERY_RE = re.compile(r"""([?&][^\s?&#="'<>]*=)[^\s&#"'<>]+""")
 # A path part with a space, a comma or a letter beyond ASCII is text that somebody typed, often only its beginning, and
 # one with a "=" is a field. A number can be one part of a longer one; a single digit is mostly a step or a version.
 _HAR_TYPED_PART_RE = re.compile(r"""[\s+,'"=]|[^\x00-\x7f]|^[\W_]*\d[\W_]*\d[\d\W_]*$""")
+_HAR_FIELD_VALUE_RE = re.compile(r"=[^=&]")
 _HAR_JSON_RE = re.compile(r"""\{\s*"|\[\s*[\[{"]""")
 # In base64, a text that starts with "{" starts with "e", and one that starts with "[" starts with "W". The lookahead
 # also finds a start inside the letters after an earlier one, as in "events/eyJ".
@@ -116,6 +118,22 @@ _HAR_DECODED_JSON_START_RE = re.compile(rb"""\{\s*(?:"|$)|\[\s*(?:["\[{\d\-]|tru
 _HAR_GAP_RE = re.compile(r"(?:^|[;,&?|/\s]+)[\w.$:\[\]\-]*=|[\W_]+")
 # A shorter value stands inside other words and numbers by chance.
 _HAR_MIN_INNER_LENGTH = 4
+# Signs that a text can have right behind an address, such as the ":" before the line number of a script.
+_SIGNS_AFTER_ADDRESS = r"`'),.;:\]}\\"
+# Where an address in a text ends: at its closing quote, also an escaped one, or without a quote at the " line=" or
+# " lineNumber=" that the browser engines write behind it, or else before such signs.
+_ADDRESS_IN_TEXT_RE = re.compile(
+    rf"""(?<![a-z\d+.\-])(?:(?<=(["'])))?[a-z\d+.\-]+://[^\s"<>]*"""
+    rf"""(?:(?(1)(?<!\\)(?=\\*\1)|(?= line(?:Number)?=))|(?<![{_SIGNS_AFTER_ADDRESS}]))""",
+    re.IGNORECASE,
+)
+_ADDRESS_LOGIN_RE = re.compile(r"""://([^\s"<>/?#]+)@""")
+# In a text, the sign after a number or a "=" can already belong to what follows the address, as in "/4321):failed".
+_TYPED_PART_IN_TEXT_RE = re.compile(_HAR_TYPED_PART_RE.pattern + r"|^[\W_]*\d[\W_]*\d[\d\W_]*?[^\w.\-]")
+_FIELD_VALUE_IN_TEXT_RE = re.compile(rf"=[^=&{_SIGNS_AFTER_ADDRESS}]")
+# A piece of an address and, if it has to go, what its placeholder stands for.
+_AddressPiece = tuple[str, tuple[str | int, ...] | None]
+_MAX_TEXTS_REMEMBERED = 10_000
 
 
 def redacted_value_leaves(value: Any) -> Iterator[str]:
@@ -203,7 +221,7 @@ def _value_patterns(value: str) -> set[str]:
     return patterns
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=512)
 def _compiled_pattern(values: frozenset[str]) -> re.Pattern[str] | None:
     patterns: set[str] = set()
     for value in values:
@@ -353,80 +371,134 @@ def _holds_json(text: str) -> bool:
     return any(_HAR_DECODED_JSON_START_RE.match(start) for start in decoded)
 
 
-def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> bytes:
-    """A page can split one value over several boxes, and nothing tells a part from other text. So every form, query and
-    cookie value is taken out, and the matcher covers the rest. Raises for a recording that is not JSON."""
-    marked = {value.strip() for value in values}
-    marked |= {percent_decoded(value) for value in marked}
-    # The host of an address always stays, so the path of a marked link is a value of its own.
-    paths = {link[1].rstrip("/") for value in marked if (link := _HAR_LINK_RE.fullmatch(value))}
-    marked |= paths | {percent_decoded(path) for path in paths}
-    pattern = _compiled_pattern(frozenset(marked.union(_HAR_GAP_RE.sub("-", value).strip("-") for value in marked)))
-    inner_values = {solid for value in marked if len(solid := _solid(value)) >= _HAR_MIN_INNER_LENGTH} - _NEVER_MATCHED
-    numbers: dict[tuple[str | int, ...], int] = {}
+def _value_finder(values_by_run: Iterable[Collection[str]]) -> Callable[[str], Counter[str]]:
+    """The returned function tells how often each value stands in a text. A text that holds JSON is one as a whole."""
+    patterns: list[re.Pattern[str]] = []
+    inner_values: set[str] = set()
+    for values in values_by_run:
+        marked = {value.strip() for value in values}
+        marked |= {percent_decoded(value) for value in marked}
+        # The host of an address always stays, so the path of a marked link is a value of its own.
+        paths = {link[1].rstrip("/") for value in marked if (link := _HAR_LINK_RE.fullmatch(value))}
+        marked |= paths | {percent_decoded(path) for path in paths}
+        inner_values |= {solid for value in marked if len(solid := _solid(value)) >= _HAR_MIN_INNER_LENGTH}
+        marked |= {_HAR_GAP_RE.sub("-", value).strip("-") for value in marked}
+        # Compiled patterns stay in memory, so a new run in a browser session must not change those of the others.
+        if pattern := _compiled_pattern(frozenset(marked)):
+            patterns.append(pattern)
+    inner_values -= _NEVER_MATCHED
 
-    @functools.cache
+    @functools.lru_cache(maxsize=_MAX_TEXTS_REMEMBERED)
     def finds(text: str) -> Counter[str]:
-        """How often each value stands in the text. A text that holds JSON is one as a whole."""
         decoded = percent_decoded(text)
         # With "-" in every gap, a value is also found when it is split over a path, escaped twice, or written with "_".
         words = _HAR_GAP_RE.sub("-", decoded)
         # Equal forms are read once and still count twice, so that a path can be compared with its parts.
         forms = Counter((text, decoded, words)).items()
-        found = Counter(hit for form, times in forms if pattern for hit in pattern.findall(form) * times)
-        for solid in (_solid(decoded), _solid(words)):
+        found = Counter(hit for form, times in forms for pattern in patterns for hit in pattern.findall(form) * times)
+        for solid, times in Counter((_solid(decoded), _solid(words))).items():
             # Beside letters too, as in "U123456789".
-            found.update({value: solid.count(value) for value in inner_values if value in solid})
+            found.update({value: solid.count(value) * times for value in inner_values if value in solid})
         if _holds_json(decoded):
             found[decoded] += 1
         return found
 
+    return finds
+
+
+def _clean_name(name: str, finds: Callable[[str], Counter[str]]) -> str:
+    # A shorter value, such as a state's code, stands in many names.
+    is_value = any(len(_solid(hit)) >= _HAR_MIN_INNER_LENGTH for hit in finds(name))
+    return REDACTED_SECRET_PLACEHOLDER if is_value else name
+
+
+def _is_field_name(name: str) -> bool:
+    return _HAR_FIELD_NAME_RE.fullmatch(percent_decoded(name)) is not None
+
+
+def _path_pieces(
+    path: str, finds: Callable[[str], Counter[str]], typed: re.Pattern[str] = _HAR_TYPED_PART_RE
+) -> Iterator[_AddressPiece]:
+    parts = path.split("/")
+    in_parts: Counter[str] = Counter()
+    holds_value = []
+    for part in parts:
+        found = finds(part)
+        in_parts.update(found)
+        holds_value.append(bool(found))
+    # A value can stand across several parts.
+    across = bool(finds(path) - in_parts)
+    for index, part in enumerate(parts):
+        yield "/" if index else "", None
+        goes = across or holds_value[index] or typed.search(percent_decoded(part))
+        yield part, (path if across else part,) if goes else None
+
+
+def _field_pieces(
+    fields: str, finds: Callable[[str], Counter[str]], field_value: re.Pattern[str] = _HAR_FIELD_VALUE_RE
+) -> Iterator[_AddressPiece]:
+    """For a query or a fragment, with the character that starts it."""
+    has_value = field_value.search(fields)
+    occurrences: Counter[str] = Counter()
+    for index, field in enumerate(fields[1:].split("&")):
+        name, equals, value = field.partition("=")
+        if not (has_value and equals and _is_field_name(name) and _clean_name(name, finds) == name):
+            name, equals, value = "", "", field
+        occurrences[name] += 1
+        yield ("&" if index else fields[:1]) + name + equals, None
+        # Each box has its own number, because a shared one would tell which boxes hold the same digit.
+        yield value, (name, occurrences[name], value)
+
+
+def redacted_value_address_finder(
+    values_by_run: Collection[frozenset[str]],
+) -> Callable[[str], Iterator[tuple[int, int]]]:
+    """The returned function tells where the addresses in a text hold what `scrub_redacted_values_from_har` takes out of
+    one."""
+    finds = _value_finder(values_by_run)
+
+    def spans(text: str) -> Iterator[tuple[int, int]]:
+        for found in _ADDRESS_IN_TEXT_RE.finditer(text):
+            if address := _HAR_ADDRESS_RE.match(text, *found.span()):
+                path, query, fragment = address.group(5), address.group(6) or "", address.group(7) or ""
+                position = address.start(5)
+                for piece, key in itertools.chain(
+                    _path_pieces(path, finds, _TYPED_PART_IN_TEXT_RE),
+                    _field_pieces(query, finds, _FIELD_VALUE_IN_TEXT_RE),
+                    _field_pieces(fragment, finds, _FIELD_VALUE_IN_TEXT_RE),
+                ):
+                    if piece and key:
+                        yield position, position + len(piece)
+                    position += len(piece)
+        for login in _ADDRESS_LOGIN_RE.finditer(text):
+            yield login.span(1)
+
+    return spans
+
+
+def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> bytes:
+    """A page can split one value over several boxes, and nothing tells a part from other text. So every form, query and
+    cookie value is taken out, and the matcher covers the rest. Raises for a recording that is not JSON."""
+    finds = _value_finder([values])
+    numbers: dict[tuple[str | int, ...], int] = {}
+
     def clean(text: str) -> str:
         return REDACTED_SECRET_PLACEHOLDER if finds(text) else text
 
-    def clean_name(name: str) -> str:
-        # A shorter value, such as a state's code, stands in many names.
-        is_value = any(len(_solid(hit)) >= _HAR_MIN_INNER_LENGTH for hit in finds(name))
-        return REDACTED_SECRET_PLACEHOLDER if is_value else name
-
-    def is_field_name(name: str) -> bool:
-        return _HAR_FIELD_NAME_RE.fullmatch(percent_decoded(name)) is not None
-
-    def numbered(*original: str | int) -> str:
+    def numbered(pieces: Iterable[_AddressPiece]) -> str:
         # Two addresses stay two, and a redirect's target still equals its request.
-        return f"{_HAR_ADDRESS_PLACEHOLDER}_{numbers.setdefault(original, len(numbers) + 1)}"
-
-    def clean_path(path: str) -> str:
-        parts = path.split("/")
-        if finds(path) - sum(map(finds, parts), Counter()):
-            # A value stands across several parts.
-            return "/".join(part and numbered(path) for part in parts)
-        return "/".join(
-            numbered(part) if finds(part) or _HAR_TYPED_PART_RE.search(percent_decoded(part)) else part
-            for part in parts
+        return "".join(
+            f"{_HAR_ADDRESS_PLACEHOLDER}_{numbers.setdefault(key, len(numbers) + 1)}" if piece and key else piece
+            for piece, key in pieces
         )
-
-    def clean_fields(fields: str) -> str:
-        """For a query or a fragment, with the character that starts it."""
-        has_value = re.search(r"=[^=&]", fields)
-        occurrences: Counter[str] = Counter()
-
-        def clean_field(field: str) -> str:
-            name, equals, value = field.partition("=")
-            if not (has_value and equals and is_field_name(name) and clean_name(name) == name):
-                name, equals, value = "", "", field
-            occurrences[name] += 1
-            # Each box has its own number, because a shared one would tell which boxes hold the same digit.
-            return name + equals + (value and numbered(name, occurrences[name], value))
-
-        return fields[:1] + "&".join(map(clean_field, fields[1:].split("&")))
 
     def clean_address(address: re.Match[str]) -> str:
         scheme, slashes, host, root, path, query, fragment = address.groups("")
         if slashes and not scheme and "." not in host:
             # Such a "//" can also start a path, whose first part is no host.
             host, root, path = "", "", host + root + path
-        return scheme + slashes + host + root + clean_path(path) + clean_fields(query) + clean_fields(fragment)
+        pieces = itertools.chain(_path_pieces(path, finds), _field_pieces(query, finds), _field_pieces(fragment, finds))
+        return scheme + slashes + host + root + numbered(pieces)
 
     def walk(node: Any, key: str = "") -> Any:
         if isinstance(node, list):
@@ -442,7 +514,7 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
             media_type, semicolon, parameters = node.partition(";")
             return media_type + semicolon + clean(parameters)
         if key == "path":
-            return clean_path(node)
+            return numbered(_path_pieces(node, finds))
         if key in _HAR_ADDRESS_KEYS or (key == "value" and _HAR_ADDRESS_START_RE.match(node)):
             return _HAR_ADDRESS_RE.sub(clean_address, node, count=1)
         return _HAR_INNER_QUERY_RE.sub(rf"\1{REDACTED_SECRET_PLACEHOLDER}", clean(node))
@@ -450,7 +522,7 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
     def walk_object(node: dict[str, Any], key: str) -> dict[str, Any]:
         field_name = node.get("name") or ""
         if key == "cookies":
-            node = node | {"name": clean_name(field_name), "value": REDACTED_SECRET_PLACEHOLDER}
+            node = node | {"name": _clean_name(field_name, finds), "value": REDACTED_SECRET_PLACEHOLDER}
         elif key == "headers" and field_name.lower() in _HAR_HIDDEN_HEADERS:
             node = node | {"value": REDACTED_SECRET_PLACEHOLDER}
         is_plain = key == "headers" and _HAR_PLAIN_HEADER_RE.fullmatch(field_name)
@@ -467,9 +539,11 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
         params = [
             {"name": field.get("name") or "", "value": field.get("value") or ""} for field in node.get("params") or []
         ]
-        if any(field["value"].strip("=") for field in params) and all(is_field_name(field["name"]) for field in params):
+        if any(field["value"].strip("=") for field in params) and all(
+            _is_field_name(field["name"]) for field in params
+        ):
             cleaned["params"] = [
-                {"name": clean_name(field["name"]), "value": field["value"] and REDACTED_SECRET_PLACEHOLDER}
+                {"name": _clean_name(field["name"], finds), "value": field["value"] and REDACTED_SECRET_PLACEHOLDER}
                 for field in params
             ]
         elif params:

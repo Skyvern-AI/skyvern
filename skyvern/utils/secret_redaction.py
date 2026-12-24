@@ -37,6 +37,8 @@ from skyvern.utils.strings import page_tree_forms
 LOG = structlog.get_logger()
 
 REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
+# As long as the placeholder, with the letters and digits of a credential.
+_WORD_LIKE_PLACEHOLDER = ("x0" * len(REDACTED_SECRET_PLACEHOLDER))[: len(REDACTED_SECRET_PLACEHOLDER)]
 # Brackets are not valid in a URL path, and path matchers built on `[A-Za-z0-9_.-]+` must still match a scrubbed one.
 _PATH_SEGMENT_PLACEHOLDER = REDACTED_SECRET_PLACEHOLDER.strip("[]")
 _PATH_PLACEHOLDER_RE = re.compile(re.escape(_PATH_SEGMENT_PLACEHOLDER) + r"(?:_[0-9]+)?")
@@ -1564,25 +1566,40 @@ def redact_every_match(
     secret_values: Collection[str],
     other_patterns: Iterable[re.Pattern[str]],
     placeholder_ids: Collection[str] | None,
+    address_spans: Callable[[str], Iterable[tuple[int, int]]] | None,
 ) -> str:
     """For values that do not know each other, so one can stand inside or across another. All are looked up in the text
     as it came: what is left of a value after another one was replaced would no longer be found. For the same reason the
-    credential shapes go with them, unless ``placeholder_ids`` is None."""
+    credential shapes go with them, unless ``placeholder_ids`` is None, and what ``address_spans`` finds."""
     # The matcher tries every form at every position, so it gets only the forms that the text holds.
     forms = {form for value in secret_values for form in expand_secret_encodings(value) if form and form in text}
     patterns = [*([_compiled_secret_pattern(frozenset(forms))] if forms else []), *other_patterns]
-    replaced = _sorted_ints(_packed_spans(span for pattern in patterns for span in _every_match(pattern, text)))
+    matches = _packed_spans(span for pattern in patterns for span in _every_match(pattern, text))
     # These also match a value that a URL holds only partly encoded, or after an escape such as `%20`.
-    alone = _saved_value_spans(text, *_saved_value_patterns(frozenset(secret_values)))
-    found = replaced + _packed_spans(alone)
+    alone = _packed_spans(_saved_value_spans(text, *_saved_value_patterns(frozenset(secret_values))))
+    replaced = _sorted_ints(matches if address_spans is None else matches + alone)
+    found = matches + alone
+    # An address and a credential seem to end at a space or a quote, which a value inside them can hold, so both are
+    # also looked up with the placeholders in place.
+    scrubbed = _replace_packed_spans(text, replaced)
+    with_placeholders = [scrubbed]
+    if address_spans is not None:
+        found += _packed_spans(address_spans(text))
+        if replaced:
+            found += _spans_before(_packed_spans(address_spans(scrubbed)), replaced)
+        # The "[" of a placeholder can look like the start of a list, and a word like a part of a name that follows it,
+        # so each finds what the other one misses.
+        with_placeholders.append(scrubbed.replace(REDACTED_SECRET_PLACEHOLDER, _WORD_LIKE_PLACEHOLDER))
     if found and placeholder_ids is not None:
-        # A credential seems to end at a space or a quote, which a value inside it can hold, so the shapes are also read
-        # with the placeholders in place.
-        scrubbed = _replace_packed_spans(text, replaced)
-        with scan_budget(len(text) + len(scrubbed)):
+        with scan_budget(len(text) + len(with_placeholders) * len(scrubbed)):
             found += _credential_shape_spans(text, placeholder_ids)
-            found += _spans_before(_credential_shape_spans(scrubbed, placeholder_ids), replaced)
-    return _replace_packed_spans(text, _sorted_ints(found))
+            if replaced:
+                for seen in with_placeholders:
+                    found += _spans_before(_credential_shape_spans(seen, placeholder_ids), replaced)
+    found = _sorted_ints(found)
+    if address_spans is not None and found and secret_values:
+        found = _with_saved_values_they_cut(text, found, secret_values, placeholder_ids or ())
+    return _replace_packed_spans(text, found)
 
 
 def _spans_before(spans: array, replaced: array) -> array:
