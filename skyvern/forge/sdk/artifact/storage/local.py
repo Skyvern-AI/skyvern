@@ -34,6 +34,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
     BaseStorage,
     BrowserProfileSnapshot,
+    BrowserSessionArtifactLookup,
     download_checksums_by_uri,
     resolve_download_attempt_fail_open,
 )
@@ -725,7 +726,11 @@ class LocalStorage(BaseStorage):
         return []
 
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         return []
 
@@ -735,7 +740,11 @@ class LocalStorage(BaseStorage):
         return []
 
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         """Get recording files with URLs for a browser session from local storage.
 

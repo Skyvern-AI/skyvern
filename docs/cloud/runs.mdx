@@ -47,6 +47,8 @@ The defaults work for most runs. The settings you are most likely to change:
 | **Webhook Callback URL** | Skyvern posts the run's result to this URL when it finishes. |
 | **Proxy Location** | The country the browser's traffic comes from. Defaults to a US residential proxy. |
 
+If **Webhook Callback URL** holds a Skyvern address that starts a run or fires a trigger, a warning appears under the field: the address starts a Skyvern agent, but a callback can't start one. The run form points you to the **Another agent finishes** trigger on the other agent. **Agent Settings** calls the field **Send the result to a URL** and shows the same warning there. For a saved agent, it points you to **Start another agent** above the field. The value still saves.
+
 **Advanced Settings** holds browser options: **Browser Type**, **Browser Session ID** (run in an open session), **Reuse browser session**, **Browser Profile** (start with saved cookies and logins), **Browser Address** (connect to your own browser over CDP), **Extra HTTP Headers**, **CDP Connect Headers** and **Max Screenshot Scrolls**. [Browsers](/browsers) explains sessions and profiles.
 
 A saved **Extra HTTP Headers** value reads back as `***`. Leave `***` in place to run with the saved value, or type a new value to replace it for this run. **CDP Connect Headers** starts empty when the agent has saved ones; leave it empty to run with them.
@@ -140,6 +142,7 @@ Click **Runs** in the sidebar to open **Run History**, every run in your organiz
 - **Filter** by agent, by run type (**Task**, **Workflow**, **Agent (CUA)**) and by status.
 - Turn on **Hide Ember tests** to leave out the test runs Ember starts while it builds an agent. They are listed by default. From code, pass `exclude_ember_runs=true` to `GET /v1/runs`.
 - Columns are **Run ID**, **Detail**, **Status**, **Created at** and **Duration** (some organizations also see **Created by**). Runs started by a schedule carry a badge next to the ID.
+- A **Workflow** run that ended in `failed`, `terminated` or `timed_out` before it started shows why under its status, with the same headline as the run page, which can be shorter than the full reason. A run that started, and any **Task** or **Agent (CUA)** run, shows no reason there. From code, `GET /v1/runs` returns the full reason in `failure_reason` for a workflow run that ended without starting, and `null` for every other run.
 - In **Created by**, a run Ember started shows the name of the member who asked Ember, followed by **(via Ember)**, or just **Ember** when no member is recorded. Without that column, an Ember run shows **via Ember** in its **Detail** cell.
 - Click a run to open it in Studio.
 

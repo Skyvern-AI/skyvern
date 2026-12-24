@@ -3720,6 +3720,8 @@ _NATIVE_FILL_TAGS = frozenset({"input", "textarea"})
 # these separators (e.g. "•••• ••••" / "****-****").
 _SECRET_MASK_CHARS = frozenset("•●·*∗＊")
 _SECRET_MASK_SEPARATORS = re.compile(r"[\s\-./]")
+# Digits with optional spaces or dashes. Decimals are left out: a field that shows "12.00" as "12" kept it all.
+_ID_NUMBER_RE = re.compile(r"[0-9][0-9 -]{0,30}[0-9]")
 
 
 def _exact_value_input_type(input_type: str | None) -> str:
@@ -4462,6 +4464,69 @@ async def _heal_truncated_freetext_input(
     return _freetext_mismatch_failure(
         FreeTextInputMismatch(element_id=skyvern_element.get_id(), intended_length=len(text))
     )
+
+
+def _leading_digits_kept(number: str, rendered: str | None) -> int:
+    digits = re.sub(r"[ -]", "", number)
+    kept = re.sub(r"[\s-]", "", rendered or "")
+    if len(kept) > len(digits) or any(
+        char != digit and char not in _SECRET_MASK_CHARS for char, digit in zip(kept, digits)
+    ):
+        return 0
+    return len(kept)
+
+
+async def _retype_id_number_cut_by_fill(
+    *,
+    skyvern_element: SkyvernElement,
+    tag_name: str,
+    text: str,
+    engine_selection: BrowserEngineSelection | None = None,
+) -> None:
+    # Some masked fields drop the end of a number that arrives without key presses.
+    if not _ID_NUMBER_RE.fullmatch(text):
+        return
+    observed, rendered = await _observe_input_value(
+        skyvern_element=skyvern_element, tag_name=tag_name, engine_selection=engine_selection
+    )
+    filled_digits = _leading_digits_kept(text, rendered) if observed else 0
+    # A cut at a space or dash can be the field's own format, such as a five-digit ZIP code.
+    if not filled_digits or not re.match(rf"(?:[ -]*[0-9]){{{filled_digits}}}[0-9]", text):
+        return
+    retyped_digits = 0
+    try:
+        await skyvern_element.refresh_locator_if_stale()
+        await skyvern_element.input_clear()
+        await skyvern_element.press_fill(text)
+        observed, retyped = await _observe_input_value(
+            skyvern_element=skyvern_element, tag_name=tag_name, engine_selection=engine_selection
+        )
+        if not observed:
+            return
+        retyped_digits = _leading_digits_kept(text, _SECRET_MASK_SEPARATORS.sub("", retyped or ""))
+    except Exception as exc:
+        LOG.warning(
+            "Could not type a number again key by key",
+            element_id=skyvern_element.get_id(),
+            error_type=type(exc).__name__,
+        )
+    LOG.info(
+        "Field kept only the start of a filled number; typed it again key by key",
+        element_id=skyvern_element.get_id(),
+        intended_length=len(text),
+        filled_digits=filled_digits,
+        retyped_digits=retyped_digits,
+    )
+    if retyped_digits <= filled_digits:
+        try:
+            await skyvern_element.refresh_locator_if_stale()
+            await skyvern_element.input_fill(text)
+        except Exception as exc:
+            LOG.warning(
+                "Could not put a filled number back",
+                element_id=skyvern_element.get_id(),
+                error_type=type(exc).__name__,
+            )
 
 
 def _select_option_target_value(option: SelectOption) -> str | None:
@@ -11224,6 +11289,13 @@ async def _handle_input_text_action(
                         ):
                             raise
                         return [ActionSuccess()]
+                    if tag_name == InteractiveElement.INPUT and not is_contenteditable and not is_secret_value:
+                        await _retype_id_number_cut_by_fill(
+                            skyvern_element=skyvern_element,
+                            tag_name=tag_name,
+                            text=text,
+                            engine_selection=engine_selection,
+                        )
                 else:
                     await skyvern_element.input_sequentially(text=text)
                     # The residual per-character seam can lose a leading prefix or lay the value down reordered on a

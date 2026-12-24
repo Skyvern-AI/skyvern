@@ -475,6 +475,14 @@ class StoredObjectVersion:
     etag: str | None
 
 
+class BrowserSessionArtifactLookup(Protocol):
+    """Returns one session's rows of one type, oldest first, or raises when they could not be read."""
+
+    async def __call__(
+        self, *, browser_session_id: str, organization_id: str, artifact_type: ArtifactType
+    ) -> list[Artifact]: ...
+
+
 class StoredObjectStream(Protocol):
     content_length: int
 
@@ -522,6 +530,8 @@ class BrowserProfileSnapshot:
 class BaseStorage(ABC):
     # False when a URL from presign_managed_file keeps working for as long as the file exists.
     presigned_urls_expire = True
+    # True when, with the keyring set, a browser session without artifact rows has no files, so storage is not listed.
+    artifact_rows_are_complete = False
 
     @abstractmethod
     def build_uri(self, *, organization_id: str, artifact_id: str, step: Step, artifact_type: ArtifactType) -> str:
@@ -723,13 +733,21 @@ class BaseStorage(ABC):
 
     @abstractmethod
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
-        pass
+        """The lookup uses rows the caller already read. Without it, storage reads the rows itself."""
 
     @abstractmethod
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         pass
 
