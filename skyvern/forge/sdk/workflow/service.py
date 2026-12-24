@@ -2743,6 +2743,8 @@ _WORKFLOW_AUDIT_METADATA_FIELDS = {
     "is_template",
     "created_by",
     "edited_by",
+    "edited_for",
+    "requested_by",
     "created_at",
     "modified_at",
     "deleted_at",
@@ -2791,9 +2793,17 @@ def workflow_changed_fields(previous: Workflow | None, current: Workflow) -> tup
     return tuple(changed_fields)
 
 
+def _comparable_definition(workflow_definition: WorkflowDefinition) -> dict[str, Any]:
+    """The definition as data, where browser settings that a save cleared equal ones that were never set."""
+    definition = workflow_definition.model_dump(mode="json")
+    if workflow_definition.browser_settings is None:
+        definition.pop("browser_settings", None)
+    return definition
+
+
 def _workflow_definition_audit_data(workflow_definition: WorkflowDefinition) -> dict[str, Any]:
     """Drop generated metadata only from model fields, never from arbitrary user dictionaries."""
-    definition = workflow_definition.model_dump(mode="json")
+    definition = _comparable_definition(workflow_definition)
 
     def strip_model_metadata(model_value: Any, dump_value: Any) -> None:
         if isinstance(model_value, BaseModel) and isinstance(dump_value, dict):
@@ -2862,7 +2872,7 @@ def _get_workflow_definition_core_data(
 ) -> dict[str, Any]:
     """Return the workflow definition without generated or script-inert fields."""
     # Descriptions are for people; a note also changes the block before it, which reads it too.
-    workflow_dict = strip_inert_block_fields(workflow_definition.model_dump(mode="json"))
+    workflow_dict = strip_inert_block_fields(_comparable_definition(workflow_definition))
     annotate_notes_read(workflow_dict.get("blocks") or [], definition_step_notes(workflow_definition))
     fields_to_remove = list(_WORKFLOW_DEFINITION_METADATA_FIELDS)
     # Graded at finalization, not executed: its presence must not invalidate cached scripts.
@@ -21596,6 +21606,7 @@ class WorkflowService:
         return_write_result: Literal[True],
         preserved_credential_references: set[tuple[str, str, str]] | None = None,
         check_preserved_credential_use: bool = True,
+        expected_base: Workflow | None = None,
     ) -> tuple[Workflow, tuple[str, ...]]: ...
 
     @overload
@@ -21617,6 +21628,7 @@ class WorkflowService:
         return_write_result: Literal[False] = False,
         preserved_credential_references: set[tuple[str, str, str]] | None = None,
         check_preserved_credential_use: bool = True,
+        expected_base: Workflow | None = None,
     ) -> Workflow: ...
 
     async def create_workflow_from_request(
@@ -21637,6 +21649,7 @@ class WorkflowService:
         return_write_result: bool = False,
         preserved_credential_references: set[tuple[str, str, str]] | None = None,
         check_preserved_credential_use: bool = True,
+        expected_base: Workflow | None = None,
     ) -> Workflow | tuple[Workflow, tuple[str, ...]]:
         organization_id = organization.organization_id
         await self._validate_aws_secret_parameters(request.workflow_definition.parameters, organization_id)
@@ -21681,6 +21694,8 @@ class WorkflowService:
             existing_version, existing_latest_workflow = await self._latest_version_and_settings_base(
                 workflow_permanent_id, organization_id
             )
+            if expected_base is not None and existing_latest_workflow.workflow_id != expected_base.workflow_id:
+                raise WorkflowVersionConflict(workflow_permanent_id)
             # Compared with the version clients read, which skips rolled-back and test versions. Read after the
             # allocation read: a save committed before this read fails the check, and one committed after it takes
             # this save's version number first, so the insert's retry raises the conflict.
@@ -21771,6 +21786,8 @@ class WorkflowService:
                             workflow_permanent_id=existing_latest_workflow.workflow_permanent_id,
                             organization_id=organization_id,
                         )
+                    if expected_base and not await app.DATABASE.workflows.lock_unchanged_workflow(expected_base):
+                        raise WorkflowVersionConflict(expected_base.workflow_permanent_id)
                     # A writer may have committed since the earlier allocation read. Refresh under
                     # the lock so a stale insert cannot abort this transaction on the unique constraint.
                     version = await next_version_from_same_settings()
