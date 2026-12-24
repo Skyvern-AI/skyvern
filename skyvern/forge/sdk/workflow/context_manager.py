@@ -1583,17 +1583,18 @@ class WorkflowRunContext:
             reverse=True,
         )
         tokens: list[str] = []
-        scan = text
-        while scan:
-            matched = False
-            for key in known_keys:
-                if scan.startswith(key):
-                    tokens.append(key)
-                    scan = scan[len(key) :]
-                    matched = True
-                    break
-            if not matched:
-                scan = scan[1:]
+        if not known_keys:
+            return tokens
+        # Every key starts with the prefix, so only its occurrences can match. Index instead of slicing: the
+        # text can be megabytes, and re-slicing the remainder per character is quadratic.
+        position = text.find(RANDOM_SECRET_ID_PREFIX)
+        while position >= 0:
+            key = next((key for key in known_keys if text.startswith(key, position)), None)
+            if key is None:
+                position = text.find(RANDOM_SECRET_ID_PREFIX, position + 1)
+            else:
+                tokens.append(key)
+                position = text.find(RANDOM_SECRET_ID_PREFIX, position + len(key))
         return tokens
 
     def _resolve_embedded_placeholders(self, text: str) -> str | None:
