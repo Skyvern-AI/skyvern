@@ -1929,6 +1929,15 @@ class TestPypdfLimitFallback:
                 {},
                 id="to_unicode_code_length",
             ),
+            # Under the mapping cap, but over pypdf's early count of the map's tokens.
+            pytest.param(
+                {
+                    "cid_widths": b"[0 [500]]",
+                    "cid_to_unicode_char": "\n".join(f"<{code:04X}> <0041>" for code in range(70_000)),
+                },
+                {},
+                id="to_unicode_preparation",
+            ),
             # The parent stops at the depth limit, so the size cap is hit by the pypdf retry in the capped child.
             pytest.param(
                 {
