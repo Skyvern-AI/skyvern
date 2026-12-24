@@ -42,7 +42,7 @@ from urllib.parse import unquote, urlparse
 
 import structlog
 from PIL import Image, ImageDraw
-from playwright.async_api import BrowserContext, ElementHandle, Frame, Page, Request, Response
+from playwright.async_api import BrowserContext, ElementHandle, Frame, JSHandle, Page, Request, Response
 
 from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, BROWSER_PAGE_CLOSE_TIMEOUT
@@ -9061,6 +9061,68 @@ _FOCUS_IN_EDITABLE_JS = r"""(el) => {
 }"""
 
 _FOCUS_PROBE_FAILED = object()
+
+# How many of a selector's matches the page shows.
+_SHOWN_MATCHES_JS = r"""(els) => els.filter((e) => {
+  const r = e.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility === 'visible';
+}).length"""
+
+# What the page held before a click, kept page-side: the fields already there, the focused element, and the target's
+# box and ancestors, which outlive a cell whose text the click swaps for an editor.
+_BEFORE_OPENING_CLICK_JS = r"""(el) => {
+  const doc = el.ownerDocument;
+  const up = [];
+  for (let n = el.parentElement; n && n !== doc.body && up.length < 6; n = n.parentElement) up.push(n);
+  const cell = el.closest('[role=gridcell],[role=cell],td');
+  el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  const box = (cell || el).getBoundingClientRect();
+  return { fields: new Set(doc.querySelectorAll('input,textarea,[contenteditable]')), focused: doc.activeElement, up, box };
+}"""
+
+# Where typed keys go after that click, when it put them somewhere new: a field that did not exist before and stands in
+# the clicked spot, or a grid cell that took focus. `row` is the text of the row, or of the nearest ancestor holding
+# other text, with null in place of the focused part.
+_AFTER_OPENING_CLICK_JS = r"""(before) => {
+  const anchor = before.up.find((n) => n.isConnected);
+  const doc = anchor && anchor.ownerDocument;
+  const a = doc && doc.activeElement;
+  if (!a || a === doc.body || a === before.focused || !anchor.contains(a)) return null;
+  const NONTEXT = new Set(['checkbox','radio','button','submit','reset','file','image','range','color','hidden']);
+  const field = a.isContentEditable || a.tagName === 'TEXTAREA'
+    || (a.tagName === 'INPUT' && !NONTEXT.has((a.getAttribute('type') || 'text').toLowerCase()));
+  const CELL = '[role=gridcell],[role=cell],[role=rowheader],td,th';
+  const cell = a.closest(CELL);
+  if (field) {
+    const r = a.getBoundingClientRect(), b = before.box;
+    const inPlace = r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top;
+    if (before.fields.has(a) || !inPlace) return null;
+  } else if (a !== cell) return null;
+  const text = (n) => (n.innerText || '').replace(/\s+/g, ' ').trim();
+  const ROW = '[role=row],tr';
+  const row = cell && cell.closest(ROW);
+  let parts = null, column = '';
+  if (row) {
+    const own = (r, sel) => Array.from(r.querySelectorAll(sel)).filter((c) => c.closest(ROW) === r);
+    parts = own(row, CELL);
+    const grid = row.closest('[role=grid],[role=treegrid],[role=table],table');
+    const heads = grid ? Array.from(grid.querySelectorAll(ROW)).map((r) => own(r, '[role=columnheader],th'))
+      .filter((h) => h.length > 1) : [];
+    const at = cell.getAttribute('aria-colindex');
+    const byIndex = at && heads.flat().filter((h) => h.getAttribute('aria-colindex') === at).pop();
+    // Position names the column only where header and row line up one to one.
+    const spans = (c) => c.colSpan > 1 || Number(c.getAttribute('aria-colspan')) > 1;
+    const lined = heads.filter((h) => h.length === parts.length && ![...h, ...parts].some(spans)).pop();
+    const head = byIndex || (!at && lined && lined[parts.indexOf(cell)]);
+    column = head ? text(head) : '';
+  } else {
+    for (let n = a.parentElement; n && n !== doc.body; n = n.parentElement) {
+      parts = Array.from(n.children);
+      if (parts.some((c) => !c.contains(a) && text(c))) break;
+    }
+  }
+  return { field, column, row: (parts || []).map((c) => c.contains(a) ? null : text(c)) };
+}"""
 
 
 # A click-to-edit cell of an interactive grid: a focusable text cell holding no control of any kind until it is opened.
@@ -20191,6 +20253,61 @@ def build_browser_tools(
                 raise
             return await result("handle")
 
+    # The last ambiguous click's page state. A click has many exits, so the next click releases what one left behind.
+    held_click_state: list[JSHandle] = []
+
+    async def _release_click_state() -> None:
+        while held_click_state:
+            with contextlib.suppress(Exception):
+                await held_click_state.pop().dispose()
+
+    async def _before_ambiguous_click(page: Any, selector: str) -> tuple[int, JSHandle] | None:
+        """For a model-written selector that shows several elements, their count and the page state to compare after."""
+        await _release_click_state()
+        if _TV3_MARKER_ANYWHERE_RE.search(selector):
+            return None
+        try:
+            async with asyncio.timeout(2):
+                matches = page.locator(selector)
+                shown = await matches.evaluate_all(_SHOWN_MATCHES_JS)
+                if not isinstance(shown, int) or shown < 2:
+                    return None
+                held_click_state.append(await matches.first.evaluate_handle(_BEFORE_OPENING_CLICK_JS))
+                return shown, held_click_state[0]
+        except Exception:
+            return None
+
+    async def _ambiguous_click_landing(selector: str, before: tuple[int, JSHandle]) -> tuple[bool, str] | None:
+        """Whether an ambiguous click opened a field in the spot it hit, and the sentence saying where; or None."""
+        shown, handle = before
+        landed: Any = None
+        try:
+            async with asyncio.timeout(2):
+                # Polled: an editor can mount a few frames after the click.
+                for _ in range(6):
+                    landed = await handle.evaluate(_AFTER_OPENING_CLICK_JS)
+                    if isinstance(landed, dict) and landed.get("field"):
+                        break
+                    await asyncio.sleep(0.05)
+        except Exception:
+            return None
+        finally:
+            await _release_click_state()
+        if not isinstance(landed, dict):
+            return None
+        opened = landed.get("field") is True
+        column = _model_text(landed.get("column") or "", 60)
+        cells = landed.get("row") or []
+        at = cells.index(None) if None in cells else 0
+        near = cells[max(0, at - 6) : at + 7]
+        row = " | ".join("[here]" if c is None else _model_text(c, 40) for c in near)
+        where = f"the {column!r} column" if column else "the spot marked [here]"
+        did = "opened a field in" if opened else "put the focus on the cell in"
+        return opened, (
+            f"{selector} matches {shown} visible elements; the click went to the first and {did} {where} of the row "
+            f"that reads: {row}"
+        )
+
     async def click(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
         click_urls: tuple[str, str, str | None, bool] | None = None
@@ -20496,6 +20613,7 @@ def build_browser_tools(
             except Exception:
                 checked_before = None
 
+        ambiguous = await _before_ambiguous_click(page, selector)
         document_replaced = False
         label_clicked = False
         if skinned:
@@ -20859,20 +20977,36 @@ def build_browser_tools(
                     data=transition_data,
                 )
 
-        if pre is None:
-            return ToolResult.ok(base, data=transition_data)
-        menu_note_census.clear()
-        menu_pick.clear()
-        try:
-            note, commit_error = await _click_reaction(page, selector, pre, url_before, doc_planted=doc_planted)
-        except Exception:
-            LOG.debug("taskv3 click reaction probe failed", selector=selector, exc_info=True)
-            return ToolResult.ok(base, data=transition_data)
-        transition_data.update(menu_note_census)
-        transition_data.update(menu_pick)
-        if commit_error is not None:
-            return ToolResult.error(commit_error, data=transition_data)
-        return ToolResult.ok(base + "\n" + note if note else base, data=transition_data)
+        note = commit_error = None
+        if pre is not None:
+            menu_note_census.clear()
+            menu_pick.clear()
+            try:
+                note, commit_error = await _click_reaction(page, selector, pre, url_before, doc_planted=doc_planted)
+            except Exception:
+                LOG.debug("taskv3 click reaction probe failed", selector=selector, exc_info=True)
+            else:
+                transition_data.update(menu_note_census)
+                transition_data.update(menu_pick)
+            if commit_error is not None:
+                return ToolResult.error(commit_error, data=transition_data)
+        result = base + "\n" + note if note else base
+        landing_note = await _ambiguous_click_landing(selector, ambiguous) if ambiguous is not None else None
+        if landing_note is None:
+            return ToolResult.ok(result, data=transition_data)
+        opened, said = landing_note
+        if opened:
+            # An error, so the calls batched behind this one cannot type into a cell the model did not name.
+            return ToolResult.error(
+                f"{said}. The field is open and nothing was typed." + (f"\n{note}" if note else ""),
+                data={
+                    **transition_data,
+                    "stop_batch": "not run: the click before this matched several elements and opened a field in the "
+                    "first one",
+                },
+                error_class="ambiguous_selector",
+            )
+        return ToolResult.ok(f"{result}\n{said}", data=transition_data)
 
     async def hover(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
