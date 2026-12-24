@@ -3507,6 +3507,12 @@ def test_a_run_names_the_blank_inputs_its_login_credential_key_names_template(
             id="azure_vault_required_key",
         ),
         pytest.param(
+            "{parameter_type: azure_vault_credential, key: c, vault_name: v, username_key: '{{ key_input }}', "
+            "password_key: key_input}",
+            False,
+            id="azure_login_left_empty",
+        ),
+        pytest.param(
             "{parameter_type: onepassword, key: c, vault_id: v, item_id: '{{ key_input }}'}",
             True,
             id="onepassword_required_item",
