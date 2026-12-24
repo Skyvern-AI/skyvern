@@ -6498,6 +6498,7 @@ class TestRunBlocksCredentialApproval:
                         email_address=None,
                         scopes_granted=[GOOGLE_SHEETS_DATA_SCOPE],
                         scopes_requested=[GOOGLE_SHEETS_DATA_SCOPE],
+                        is_shared=True,
                     )
                 ]
             ),
