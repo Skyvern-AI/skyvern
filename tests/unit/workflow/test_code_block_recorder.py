@@ -1937,15 +1937,6 @@ def test_json_safe_recorder_output_normalizes_leaked_locator_wrappers() -> None:
     assert safe["kb"] == "<RecordingKeyboard>"  # non-locator proxy -> its own marker
 
 
-def test_json_safe_recorder_output_normalizes_leaked_locator_used_as_key() -> None:
-    """json.dumps rejects a non-primitive mapping key outright (default= is never consulted for
-    keys), so a leaked proxy key must be normalized too, not just values."""
-    locator = RecordingLocator(FakeLocator(), _Recorder(None), "#doc")
-    safe = json_safe_recorder_output({locator: "delivered"})
-    json.dumps(safe)  # a raw locator key raises TypeError: keys must be str/int/float/bool/None
-    assert safe == {"<RecordingLocator>": "delivered"}
-
-
 def test_json_safe_recorder_output_never_leaks_a_secret_bearing_selector() -> None:
     """A resolved credential can end up in a locator selector, and this runs before any masking, so
     the marker must not carry the selector at all — as a value or a key."""
@@ -1957,6 +1948,7 @@ def test_json_safe_recorder_output_never_leaks_a_secret_bearing_selector() -> No
     safe = json_safe_recorder_output({"field": as_value, as_key: "delivered"})
 
     assert secret not in json.dumps(safe)
+    assert safe["<RecordingLocator>"] == "delivered"
 
 
 def test_json_safe_recorder_output_passes_through_plain_data() -> None:

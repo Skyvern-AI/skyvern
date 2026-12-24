@@ -44,6 +44,7 @@ from skyvern.forge.sdk.ember.completion_verification import (
 )
 from skyvern.forge.sdk.ember.composition_browser_expressions import DECLARED_IFRAME_SRC_EXPRESSION
 from skyvern.forge.sdk.ember.context import EmberContext
+from skyvern.forge.sdk.ember.output_utils import project_build_test_packet_for_llm
 from skyvern.forge.sdk.ember.request_policy import (
     _classifier_fallback_policy,
     build_classifier_fallback_floor,
@@ -71,6 +72,7 @@ from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, 
 from skyvern.forge.sdk.workflow.exceptions import FileParseTimeout
 from skyvern.forge.sdk.workflow.models.block import _register_code_block_secret
 from skyvern.forge.sdk.workflow.reached_download_target import GENERATED_FILE_ARTIFACT_IDS_KEY
+from skyvern.utils.parquet_export import export_parquet_records
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.strings import boundary_delimited_present
 from tests.unit._mcp_browser_fakes import VALID_PNG_B64
@@ -424,16 +426,29 @@ async def test_artifact_producer_caps_artifact_count(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_artifact_producer_binds_from_downloaded_artifact_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    graded = [_artifact("art_graded", "receipt.txt", 30)]
-    _stub_app(monkeypatch, artifacts=[], retrieved={"art_graded": b"CONF-7712045 paid"}, by_ids=graded)
-    ctx = SimpleNamespace(registered_artifact_evidence=None, ember_total_timeout_exceeded=False)
+async def test_an_export_that_left_columns_empty_reaches_ember_saying_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a blank Parquet export being listed for Ember by name alone, like a file that holds its data."""
+    properties = {"name": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}
+    schema = {"type": "array", "items": {"type": "object", "properties": properties}}
+    files = {
+        "a_blank": export_parquet_records([{"items": [{"name": "Lamp"}]}], schema),
+        "a_filled": export_parquet_records([{"name": "Lamp"}, {"tags": ["new"]}], schema),
+    }
+    artifacts = [_artifact(key, f"{key}.parquet", len(content)) for key, content in files.items()]
+    _stub_app(monkeypatch, artifacts=[], retrieved=files, by_ids=artifacts)
+    ctx = make_ember_ctx()
     await run_execution_module._capture_registered_artifact_evidence(
-        ctx, run_id="wr_graded", organization_id="o_1", downloaded_artifact_ids=["art_graded"]
+        ctx, run_id="wr_1", organization_id="o_1", downloaded_artifact_ids=list(files)
     )
-    assert ctx.registered_artifact_evidence is not None
-    assert ctx.registered_artifact_evidence.workflow_run_id == "wr_graded"
-    assert ctx.registered_artifact_evidence.entries[0].text == "CONF-7712045 paid"
+
+    packet = project_build_test_packet_for_llm(
+        run_execution_module.build_test_evidence_packet(ctx, {"ok": True, "data": {"workflow_run_id": "wr_1"}})
+    )
+
+    assert [download.model_dump(exclude_none=True) for download in packet.downloads] == [
+        {"artifact_id": "a_blank", "file_name": "a_blank.parquet", "row_count": 1, "empty_columns": ["name", "tags"]},
+        {"artifact_id": "a_filled", "file_name": "a_filled.parquet", "row_count": 2},
+    ]
 
 
 @pytest.mark.asyncio

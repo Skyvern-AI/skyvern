@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import quote, urlparse
 
+import pyarrow.parquet as pq
 import pytest
 import yaml
 from agents import FunctionTool
@@ -122,7 +123,8 @@ from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evide
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
-from skyvern.schemas.workflows import AGENT_STEP_BLOCK_SUMMARY
+from skyvern.schemas.workflows import AGENT_STEP_BLOCK_SUMMARY, ExtractionBlockYAML
+from skyvern.utils.parquet_export import export_parquet_records
 from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.browser_state import PageCrashRecord
 from skyvern.webeye.persistent_sessions_manager import (
@@ -3808,6 +3810,22 @@ async def test_for_loop_schema_and_knowledge_state_reference_precedence_without_
     submitted = copy.deepcopy(both_inputs)
     assert _block_authoring_violations(submitted, AGENT_BLOCKS_ONLY) == []
     assert submitted == both_inputs
+
+
+@pytest.mark.asyncio
+async def test_the_offered_extraction_export_example_exports_its_own_records() -> None:
+    """Catches an example whose export schema the exporter refuses, or whose columns its data_schema never fills."""
+    async with _real_server_tools(ALL_BLOCK_FAMILIES, "get_block_schema") as (_, call):
+        data = (await call("get_block_schema", {"block_type": "extraction"}))["data"]
+
+    block = ExtractionBlockYAML.model_validate(data["example_with_export"])
+    assert block.export_enabled and isinstance(block.data_schema, dict) and block.export_data_schema is not None
+    samples = {"string": "Tea, loose", "number": 3.5, "boolean": True}
+    record = {name: samples[field["type"]] for name, field in block.data_schema["items"]["properties"].items()}
+    rows = pq.read_table(io.BytesIO(export_parquet_records([record], block.export_data_schema))).to_pylist()
+
+    assert rows == [{"name": "Tea, loose", "price": 3.5}]
+    assert set(rows[0]) < set(record)
 
 
 def _enums_in(schema: object) -> list[list[str]]:

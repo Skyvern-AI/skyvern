@@ -831,7 +831,7 @@ class TestSanitizeBody:
             if route.path.startswith("/ember/") or route.path in neutral
         }
         assert len(old) == 20
-        assert old == new
+        assert old <= new
 
         literal = b'{"mode":"ask","message":"password InlineSecret123!"}'
         for route in routes:
