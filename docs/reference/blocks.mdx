@@ -516,6 +516,10 @@ what is not supported. This table shows what to use instead.
 | `page.screenshot(path=path)` or `page.pdf(path=path)` | The same call without `path`, which returns the file's bytes. |
 | Sending a request with `page.context.request` | An [HTTP Request](#http-request) block, or `fetch()` in `page.evaluate`. |
 
+On Skyvern Cloud, `locator.drop` and `page.context.set_storage_state` are
+refused even when you pass the content instead of a file path. For a file input
+behind a drop area, use `await attach_authorized_file(page, file, selector)`.
+
 The full list for a self-hosted server is in
 [Calls that are not supported](/developers/self-hosted/overview#calls-that-are-not-supported).
 
