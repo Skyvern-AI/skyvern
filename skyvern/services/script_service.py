@@ -22,7 +22,6 @@ from skyvern.config import settings
 from skyvern.constants import (
     BROWSER_DOWNLOADING_SUFFIX,
     GET_DOWNLOADED_FILES_TIMEOUT,
-    SAVE_DOWNLOADED_FILES_TIMEOUT,
 )
 from skyvern.core.script_generations.constants import SCRIPT_TASK_BLOCKS
 from skyvern.core.script_generations.generate_script import _build_block_fn, create_or_update_script_block
@@ -59,6 +58,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 )
 from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
@@ -2856,7 +2856,7 @@ async def download(
             # so that get_downloaded_files() can find them for verification.
             save_ok = False
             try:
-                async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+                async with download_save_timeout():
                     await app.STORAGE.save_downloaded_files(
                         organization_id=org_id,
                         run_id=run_id,

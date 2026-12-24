@@ -15,11 +15,13 @@ from skyvern.forge import app
 from skyvern.forge.sdk.api.azure import AzureUri, StandardBlobTier
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
+    calculate_sha256_in_thread,
     downloads_to_save,
     get_download_dir,
     get_skyvern_temp_dir,
 )
 from skyvern.forge.sdk.api.real_azure import RealAsyncAzureStorageClient
+from skyvern.forge.sdk.artifact.download_save_budget import extend_download_save_timeout
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
@@ -687,10 +689,11 @@ class AzureStorage(BaseStorage, StreamingArtifactStorage):
         skipped_files: list[str] = []
         unchanged_file_count = 0
         entries = await downloads_to_save(download_dir, files, retry_attempt_started_at if retry_attempt else None)
+        extend_download_save_timeout([(f"{base_uri}/{key}", fpath) for key, fpath in entries], already_saved)
         for key, fpath in entries:
             file = os.path.basename(key)
             uri = f"{base_uri}/{key}"
-            checksum = calculate_sha256_for_file(fpath)
+            checksum = await calculate_sha256_in_thread(fpath)
             # Cleanup runs repeatedly over a growing download dir; re-sending bytes that are
             # already in the uploads bucket is what outgrows SAVE_DOWNLOADED_FILES_TIMEOUT.
             if already_saved.get(uri) == checksum:

@@ -22,6 +22,7 @@ from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
+    calculate_sha256_in_thread,
     downloads_to_save,
     get_download_dir,
     get_skyvern_temp_dir,
@@ -29,6 +30,7 @@ from skyvern.forge.sdk.api.files import (
     parse_uri_to_path,
     register_local_download_root,
 )
+from skyvern.forge.sdk.artifact.download_save_budget import extend_download_save_timeout
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
@@ -686,13 +688,17 @@ class LocalStorage(BaseStorage):
         )
         saved = download_checksums_by_uri(artifacts)
         skipped: list[str] = []
-        for key, path in await downloads_to_save(download_dir, files, started_at if number > 1 else None):
+        entries = await downloads_to_save(download_dir, files, started_at if number > 1 else None)
+        extend_download_save_timeout(
+            [(managed_file_uri((destination / key).resolve()), path) for key, path in entries], saved
+        )
+        for key, path in entries:
             filename = os.path.basename(key)
             source = Path(path)
             target = destination / key
             uri = managed_file_uri(target.resolve())
             try:
-                checksum = calculate_sha256_for_file(str(source))
+                checksum = await calculate_sha256_in_thread(str(source))
                 if saved.get(uri) == checksum and target.is_file():
                     await app.ARTIFACT_MANAGER.record_unchanged_download(
                         organization_id=organization_id,
@@ -703,7 +709,7 @@ class LocalStorage(BaseStorage):
                     )
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+                await asyncio.to_thread(shutil.copy2, source, target)
                 await app.ARTIFACT_MANAGER.create_download_artifact(
                     organization_id=organization_id,
                     run_id=run_id,
