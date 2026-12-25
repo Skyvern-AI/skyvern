@@ -418,6 +418,8 @@ class EmberTriggerSummary:
     account_id: str | None = None
     # The source's settings as {"label", "value"} rows in plain words, for the user-facing trigger card.
     filters: list[dict[str, str]] = field(default_factory=list)
+    # How reading its source goes, for a source that is polled: status, since, needs_person, last_polled_at, next_poll_at.
+    poll: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
