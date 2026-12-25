@@ -34,6 +34,7 @@ from skyvern.forge.log_redaction import (
     redact_bearer_tokens_in_text,
     redact_proxy_observability_value,
     redact_sensitive_fields,
+    strip_url_queries_in_printed_object,
     strip_url_queries_in_text,
     strip_url_query,
 )
@@ -147,7 +148,7 @@ def _install_codeblock_fastmcp_trace_guard() -> None:
         telemetry.get_tracer = guarded_get_tracer
 
 
-def _render_opaque_log_values(value: Any) -> Any:
+def _render_opaque_log_values(value: Any, redactor: Callable[[Any], Any]) -> Any:
     if type(value) is _GeneratedLogValue:
         # The code-block redactor retains its own policy for these strings.
         return str(value)
@@ -158,13 +159,19 @@ def _render_opaque_log_values(value: Any) -> Any:
     if type(value) in (str, int, float, bool, type(None)):
         return value
     if type(value) is dict:
-        return {_render_opaque_log_values(key): _render_opaque_log_values(item) for key, item in value.items()}
+        return {
+            _render_opaque_log_values(key, redactor): _render_opaque_log_values(item, redactor)
+            for key, item in value.items()
+        }
     if type(value) is list:
-        return [_render_opaque_log_values(item) for item in value]
+        return [_render_opaque_log_values(item, redactor) for item in value]
     if type(value) is tuple:
-        return tuple(_render_opaque_log_values(item) for item in value)
+        return tuple(_render_opaque_log_values(item, redactor) for item in value)
     try:
-        return repr(value)
+        text = redactor(repr(value))
+        # Registered secrets have their own step, but it runs later and cannot find a whole URL without its query.
+        scrub = _registered_secret_scrubber()
+        return strip_url_queries_in_printed_object(text if scrub is None else scrub(text, 0))
     except BaseException:
         return ""
 
@@ -174,7 +181,7 @@ def _redact_codeblock_log_value(value: Any) -> Any:
     if redactor is None:
         return value
     try:
-        return redactor(_render_opaque_log_values(value))
+        return redactor(_render_opaque_log_values(value, redactor))
     except BaseException:
         return ""
 
@@ -421,12 +428,13 @@ def _json_log_default(obj: Any) -> Any:
 
     structlog's fallback is repr(), which renders a Decimal as the string
     "Decimal('0.004')" — valid JSON, but a string facet no query can aggregate.
+    A printed locator, frame, or page holds the page's URL, so its query keeps only the key names.
     """
     if isinstance(obj, Decimal):
         return float(obj)
     if hasattr(obj, "__structlog__"):
         return obj.__structlog__()
-    return repr(obj)
+    return strip_url_queries_in_printed_object(repr(obj))
 
 
 _JSON_RENDERER = structlog.processors.JSONRenderer(default=_json_log_default)
@@ -1187,7 +1195,10 @@ def _registered_secret_scrubber(
             return type(node)(scrub(item, depth + 1, preserve_keys=preserve_keys) for item in node)
         # Freeze opaque renderable values before context teardown. Calling the
         # renderer later could expose a secret through repr or __structlog__.
-        return scrub(_json_log_default(node), depth + 1, preserve_keys=preserve_keys)
+        if hasattr(node, "__structlog__"):
+            return scrub(node.__structlog__(), depth + 1, preserve_keys=preserve_keys)
+        # A secret can be a whole URL, so its query is cut only after the scrub.
+        return strip_url_queries_in_printed_object(scrub(repr(node), depth + 1))
 
     return scrub
 
@@ -1265,6 +1276,7 @@ def redact_bearer_tokens(logger: logging.Logger, method_name: str, event_dict: E
 
 # Free-text fields that carry a failing request's URL: Playwright and aiohttp errors and rendered tracebacks.
 _URL_TEXT_LOG_KEYS = frozenset({"error", "exception", "error_message", "failure_reason"})
+_PRINTED_OBJECT_LOG_KEYS = frozenset({"locator", "element"})
 # Rendered from run parameters, so it can hold any value a cache-key template names; a short hash still groups lines.
 _HASHED_LOG_KEYS = frozenset({"cache_key_value"})
 
@@ -1278,6 +1290,8 @@ def strip_url_query_strings(logger: logging.Logger, method_name: str, event_dict
                 event_dict[key] = "sha256:" + hashlib.sha256(value.encode()).hexdigest()[:12]
             elif key in _URL_TEXT_LOG_KEYS and isinstance(value, str):
                 event_dict[key] = strip_url_queries_in_text(value)
+            elif key in _PRINTED_OBJECT_LOG_KEYS and isinstance(value, str):
+                event_dict[key] = strip_url_queries_in_printed_object(value)
             elif not is_url_log_key(key):
                 continue
             elif isinstance(value, str):

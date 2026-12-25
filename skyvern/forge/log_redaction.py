@@ -19,7 +19,7 @@ import json
 import re
 import typing
 from collections.abc import Mapping
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from pydantic import BaseModel
 
@@ -192,6 +192,9 @@ def strip_artifact_url_query(value: str) -> str:
 
 
 _MAX_LOGGED_QUERY_NAMES = 20
+# A second pass must read "[query:k1,k2]" as one part of the URL, so these stay encoded in a name.
+_ENCODED_IN_QUERY_NAME_RE = re.compile(r"[\s\"'<>#&=]")
+_STRIPPED_QUERY_RE = re.compile(r"\[query:[^&=]*\]")
 
 
 def is_url_log_key(key: object) -> bool:
@@ -213,13 +216,15 @@ def strip_url_query(value: str) -> str:
         return REDACTED
     netloc = parts.netloc.rpartition("@")[2]
     query = ""
-    if parts.query:
+    if _STRIPPED_QUERY_RE.fullmatch(parts.query):
+        query = parts.query
+    elif parts.query:
         names: dict[str, None] = {}
         for item in parts.query.split("&"):
             name, has_value, _raw = item.partition("=")
             if not has_value:
                 continue
-            names[unquote_plus(name)] = None
+            names[_ENCODED_IN_QUERY_NAME_RE.sub(lambda match: quote(match[0]), unquote_plus(name))] = None
             if len(names) >= _MAX_LOGGED_QUERY_NAMES:
                 break
         query = f"[query:{','.join(names)}]" if names else "[query]"
@@ -234,6 +239,18 @@ def strip_url_queries_in_text(value: str) -> str:
     if "?" not in value and "#" not in value and "@" not in value:
         return value
     return _URL_IN_TEXT_RE.sub(lambda match: strip_url_query(match.group(0)), value)
+
+
+# A quote ends a printed URL unless more of the URL follows it.
+_PRINTED_URL_REST = r"[^\s\"'<>]*(?:[\"'](?=[\w%+&=/.-])[^\s\"'<>]*)*"
+# Masking runs first, so a URL can begin with a placeholder that covers everything up to or past its question mark.
+_PRINTED_URL_OR_QUERY_RE = re.compile(
+    rf"https?://{_PRINTED_URL_REST}|[?&]([^\s\"'<>?&=]*={_PRINTED_URL_REST})", re.IGNORECASE
+)
+
+
+def strip_url_queries_in_printed_object(value: str) -> str:
+    return _PRINTED_URL_OR_QUERY_RE.sub(lambda match: strip_url_query(f"?{match[1]}" if match[1] else match[0]), value)
 
 
 def redact_bearer_tokens_in_text(value: str) -> str:
