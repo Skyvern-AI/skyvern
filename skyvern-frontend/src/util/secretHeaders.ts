@@ -34,7 +34,9 @@ export function blankMaskedHeaderValues(
   const blankedNames: Array<string> = [];
   const result: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
-    if (value === SECRET_HEADER_MASK && !keepMasked(name)) {
+    const kept = value === SECRET_HEADER_MASK && keepMasked(name);
+    // An edit of a hidden value can leave `***new` or `Bearer ***`.
+    if (value.includes(SECRET_HEADER_MASK) && !kept) {
       blankedNames.push(name);
       result[name] = "";
     } else {
