@@ -424,6 +424,16 @@ class RunSecretsNotRegistered(RuntimeError):
         )
 
 
+class EnteredCodeNotRegistered(RunSecretsNotRegistered):
+    def __init__(self, handoff_id: str) -> None:
+        super().__init__(handoff_id)
+        self.args = (
+            "The user typed a one-time code into this browser from the credential card, and Skyvern could not arrange "
+            "to hide it, so this browser cannot be read or driven for the rest of the turn without risking it. "
+            "Nothing was done. Other browsers are not affected.",
+        )
+
+
 @asynccontextmanager
 async def browser_session_turn(ctx: AgentContext, *, session_id: str | None = None) -> AsyncIterator[None]:
     """Hold a browser for one tool call, first registering any secrets its runs still owed so the

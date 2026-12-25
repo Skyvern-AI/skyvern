@@ -727,6 +727,8 @@ def create_api_app() -> FastAPI:
             "/v1/webhooks/headers",
             "/v1/workflow/copilot/chat-post",
             "/v1/ember/chat-post",
+            "/v1/workflow/copilot/credential-response",
+            "/v1/ember/credential-response",
         )
         if path not in sensitive_paths and not any(
             path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes

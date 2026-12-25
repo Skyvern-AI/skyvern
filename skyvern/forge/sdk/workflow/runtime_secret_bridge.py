@@ -73,6 +73,19 @@ async def publish_ember_runtime_secret_values(
     }
     # Copilot scrubs the values the API holds at any length, so the ones only the worker holds get no floor either.
     values = collect_secret_values_at_any_length(resolved_secrets, workflow_run_context.runtime_otp_values)
+    return await publish_ember_secret_values(
+        organization_id=organization_id, workflow_run_id=workflow_run_id, values=values
+    )
+
+
+def one_time_code_handoff_id(turn_id: str) -> str:
+    """What a code typed on a turn's credential card is handed off under, in place of a workflow run id."""
+    return f"one-time-code:{turn_id}"
+
+
+async def publish_ember_secret_values(
+    *, organization_id: str, workflow_run_id: str, values: set[str], ttl: int = _CACHE_TTL_SECONDS
+) -> bool:
     payload = json.dumps(
         {
             "organization_id": organization_id,
@@ -86,7 +99,7 @@ async def publish_ember_runtime_secret_values(
             stored = _ENCRYPTED_PREFIX + await encryptor.encrypt(payload, DEFAULT_ENCRYPT_METHOD)
         else:
             stored = _LOCAL_PREFIX + payload
-        await app.CACHE.set(_cache_key(organization_id, workflow_run_id), stored, ex=_CACHE_TTL_SECONDS)
+        await app.CACHE.set(_cache_key(organization_id, workflow_run_id), stored, ex=ttl)
     except Exception:
         LOG.warning(
             "Ember origin-run runtime secrets could not be handed off",

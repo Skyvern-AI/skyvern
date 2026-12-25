@@ -402,6 +402,7 @@ from skyvern.forge.sdk.workflow.models.code_block_recording import (
 from skyvern.forge.sdk.workflow.models.credential_release import (
     CodeBlockCredentialReleaseError,
     CredentialReleaseGuard,
+    CredentialReleaseRefusal,
     describe_refused_target,
     login_release_sites,
     redact_secrets,
@@ -819,6 +820,8 @@ def unbound_download_output(result: Any) -> dict[str, Any]:
     """A non-null payload for a block whose download never bound, carrying no registration keys."""
     payload = dict(result) if isinstance(result, dict) else ({"value": result} if result is not None else {})
     payload[UNBOUND_DOWNLOAD_OUTPUT_KEY] = True
+    # On a failed row this key means the credential guard refused a fill, which a returned value cannot claim.
+    payload.pop("credential_refusal", None)
     return payload
 
 
@@ -6691,6 +6694,20 @@ def associated_navigation_output(
     }
 
 
+def credential_refusal_output(
+    refusal: CredentialReleaseRefusal, workflow_run_context: WorkflowRunContext
+) -> dict[str, str | None]:
+    secrets = [(secret, "*") for secret in Block._registered_secret_values(workflow_run_context)]
+    parameter_key = refusal.parameter_key
+    return {
+        "outcome": refusal.outcome,
+        "origin": refusal.origin if redact_secrets(refusal.origin, secrets) == refusal.origin else None,
+        "parameter_key": (
+            parameter_key if workflow_run_context.mask_secrets_in_data(parameter_key) == parameter_key else None
+        ),
+    }
+
+
 def _context_navigation_output(
     receipt: DocumentFailureReceipt | None, workflow_run_context: WorkflowRunContext, parameters: dict[str, Any]
 ) -> dict[str, dict[str, str | int | None]]:
@@ -12006,6 +12023,13 @@ async def wrapper({default_args}):
                                     **failure_output,
                                     "fill_timeout_observation": asdict(secure_failure.fill_timeout_observation),
                                 }
+                            if secure_failure.credential_refusal is not None:
+                                failure_output = {
+                                    **failure_output,
+                                    "credential_refusal": credential_refusal_output(
+                                        secure_failure.credential_refusal, workflow_run_context
+                                    ),
+                                }
                             return await self.build_block_result(
                                 success=False,
                                 failure_reason=_with_fallback_note(secure_failure_reason, note),
@@ -12522,7 +12546,8 @@ async def wrapper({default_args}):
                 # The refusal names the credential's site and the page's site and carries no secret
                 # value; it is the observation the next authoring iteration repairs from, so it is
                 # the one exception whose own text is worth more than the generic reason.
-                failure_reason = scrub_failure_reason(f"Failed to execute code block. Reason: {e}") or ""
+                masked_refusal = workflow_run_context.mask_secrets_in_data(str(e))
+                failure_reason = scrub_failure_reason(f"Failed to execute code block. Reason: {masked_refusal}") or ""
             else:
                 # User code can raise an exception carrying a resolved secret (e.g.
                 # `raise Exception(await cred.otp())`) or a parameter value; mask both before the
@@ -12602,6 +12627,7 @@ async def wrapper({default_args}):
             inline_sign_in_form_visible = await page_shows_sign_in_form(failing_tab or page)
             inline_visibility_wait_observation = await observe_visibility_wait(e, superseded=wait_superseded)
             inline_fill_timeout_observation = await observe_fill_timeout(e, superseded=fill_superseded)
+            inline_credential_refusal = credential_release_guard.refusal_for(e)
             recorded = recorder.recorded_actions()
             if recorder.last_recorded_exception() is not e:
                 # The exception did not come from a recorded page call; add a synthetic failure row.
@@ -12693,6 +12719,7 @@ async def wrapper({default_args}):
                     or inline_navigation_observation is not None
                     or inline_visibility_wait_observation is not None
                     or inline_fill_timeout_observation is not None
+                    or inline_credential_refusal is not None
                 ):
                     # Only the block row carries these, for the run view and the run's errors list: what later
                     # blocks and loop outputs read stays the recorded value above.
@@ -12703,6 +12730,10 @@ async def wrapper({default_args}):
                         block_row_output["visibility_wait_observation"] = asdict(inline_visibility_wait_observation)
                     if inline_fill_timeout_observation is not None:
                         block_row_output["fill_timeout_observation"] = asdict(inline_fill_timeout_observation)
+                    if inline_credential_refusal is not None:
+                        block_row_output["credential_refusal"] = credential_refusal_output(
+                            inline_credential_refusal, workflow_run_context
+                        )
                     if code_failure is not None:
                         block_row_output["code_failure"] = code_failure
                 return await self.build_block_result(

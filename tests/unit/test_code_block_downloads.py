@@ -1305,7 +1305,10 @@ async def test_secure_runner_file_on_disk_with_no_registration_fails_loudly(
     _wire_block_runtime(monkeypatch)
     _wire_secure_runner(
         monkeypatch,
-        output={"downloaded_files": [{"file_name": "invoice.pdf"}]},
+        output={
+            "downloaded_files": [{"file_name": "invoice.pdf"}],
+            "credential_refusal": {"outcome": "credential_off_site", "origin": "https://example.com"},
+        },
         on_execute=lambda: _write_run_download(_isolated_download_path),
     )
 
@@ -1321,6 +1324,7 @@ async def test_secure_runner_file_on_disk_with_no_registration_fails_loudly(
     assert result.failure_reason == block_module.DOWNLOAD_BINDING_FAILURE_REASON
     persisted = _persisted_output()
     assert persisted[block_module.UNBOUND_DOWNLOAD_OUTPUT_KEY] is True
+    assert "credential_refusal" not in persisted
     # The authored key is the one that must not survive — asserting only on a key the code never
     # wrote would pass no matter what the binder did.
     assert "downloaded_files" not in persisted

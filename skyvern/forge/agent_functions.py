@@ -177,6 +177,7 @@ if TYPE_CHECKING:
         RecordingPage,
         VisibilityWaitObservation,
     )
+    from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseRefusal
     from skyvern.forge.sdk.workflow.models.tags import CallerType
     from skyvern.forge.sdk.workflow.models.workflow import (
         Workflow,
@@ -505,6 +506,8 @@ class CodeBlockEngineFailure:
     # Both read by the worker, for the block row only.
     visibility_wait_observation: VisibilityWaitObservation | None = None
     fill_timeout_observation: FillTimeoutObservation | None = None
+    # Unmasked; credential_refusal_output masks it where it is persisted, on the block row only.
+    credential_refusal: CredentialReleaseRefusal | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None

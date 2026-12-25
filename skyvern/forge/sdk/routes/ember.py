@@ -30,6 +30,7 @@ from fastapi import (
     status,
 )
 from opentelemetry import trace as otel_trace
+from playwright.async_api import BrowserContext
 from pydantic import ValidationError
 from sse_starlette import EventSourceResponse
 
@@ -93,6 +94,9 @@ from skyvern.forge.sdk.ember.credential_pause import (
     MANUAL_SIGN_IN_CLAIM_SECONDS,
     MANUAL_SIGN_IN_SAVE_TIMEOUT_SECONDS,
     CredentialPauseRejection,
+    OneTimeCodeClaim,
+    OneTimeCodeFailure,
+    OneTimeCodeSubmitted,
     SignedInProfile,
     SiteChangeClaim,
     ask_credential_site,
@@ -100,12 +104,17 @@ from skyvern.forge.sdk.ember.credential_pause import (
     claim_credential_generation,
     claim_credential_site_change,
     claim_manual_sign_in,
+    claim_one_time_code,
     credential_pause_is_active,
     credential_pause_site_url,
     email_setup_card_credential_id,
     finish_credential_generation,
     finish_credential_site_change,
     finish_manual_sign_in,
+    finish_one_time_code,
+    longest_credential_pause_seconds,
+    one_time_code_challenge,
+    one_time_code_claim_live,
     pending_credential_requests,
     read_managed_address_setup,
     resolve_credential_pause,
@@ -149,6 +158,7 @@ from skyvern.forge.sdk.ember.interruption import (
 )
 from skyvern.forge.sdk.ember.live_narrative import read_live_turn_narrative
 from skyvern.forge.sdk.ember.llm_config import resolve_main_ember_handler, resolve_raw_secret_safety_handler
+from skyvern.forge.sdk.ember.one_time_code_entry import enter_one_time_code, one_time_code_spellings
 from skyvern.forge.sdk.ember.proposal_accept import (
     _accepted_workflow_title,
     _client_sent_no_proposal_token,
@@ -312,11 +322,16 @@ from skyvern.forge.sdk.services.route_authorization import (
     EMBER_UPDATE_ACTION,
     require_request_actions,
 )
+from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.forge.sdk.workflow.authoring_yaml import runs_in_list_order, workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
+from skyvern.forge.sdk.workflow.runtime_secret_bridge import (
+    one_time_code_handoff_id,
+    publish_ember_secret_values,
+)
 from skyvern.forge.sdk.workflow.secret_encryption import (
     mask_workflow_for_api,
     preserve_workflow_definition_secrets,
@@ -333,6 +348,7 @@ from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_headers import merge_masked_headers
 from skyvern.utils.url_validators import is_blocked_host, validate_webhook_url
 from skyvern.utils.yaml_loader import safe_load_no_dates
+from skyvern.webeye.browser_state import BrowserState
 
 CHAT_HISTORY_CONTEXT_MESSAGES = 10
 
@@ -5501,6 +5517,143 @@ async def _resolve_manual_sign_in(
     return EmberCredentialResponseResult(result="signed_in", host=site, browser_profile_id=signed_in.browser_profile_id)
 
 
+_ONE_TIME_CODE_LENGTH = range(4, 33)
+# The code is entered before the claim's deadline with room left to settle the claim under it.
+_ONE_TIME_CODE_CLAIM_MARGIN_SECONDS = 10
+_ONE_TIME_CODE_CONNECT_TIMEOUT_SECONDS = 30
+_ONE_TIME_CODE_RELEASE_TIMEOUT_SECONDS = 10
+_ONE_TIME_CODE_FAILURE_RESULTS: dict[
+    OneTimeCodeFailure, Literal["code_not_accepted", "code_unavailable", "code_expired", "code_unknown"]
+] = {
+    "not_accepted": "code_not_accepted",
+    "not_submitted": "code_not_accepted",
+    "not_entered": "code_unavailable",
+    "expired": "code_expired",
+    "unknown": "code_unknown",
+}
+
+
+async def _one_time_code_for_turn_starter(
+    organization_id: str, response_request: EmberCredentialResponseRequest
+) -> str:
+    code = response_request.one_time_code.get_secret_value() if response_request.one_time_code else ""
+    # The page's own fields are compared with the code ignoring separators, so those do not count toward its length.
+    if (
+        len(code) not in _ONE_TIME_CODE_LENGTH
+        or any(map(str.isspace, code))
+        or sum(map(str.isalnum, code)) < _ONE_TIME_CODE_LENGTH.start
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Enter the one-time code as 4 to 32 characters without spaces, with at least 4 letters or digits",
+        )
+    chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
+        organization_id=organization_id, workflow_copilot_chat_id=response_request.workflow_copilot_chat_id
+    )
+    if chat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
+    turn = chat.pending_turns.get(response_request.turn_id)
+    if turn is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This Copilot turn is no longer running")
+    await _require_ember_turn_control(organization_id, turn, "answer")
+    return code
+
+
+async def _resolve_one_time_code(
+    cache: BaseCache, organization_id: str, response_request: EmberCredentialResponseRequest, code: str
+) -> EmberCredentialResponseResult:
+    pause_ids = {
+        "organization_id": organization_id,
+        "workflow_copilot_chat_id": response_request.workflow_copilot_chat_id,
+        "turn_id": response_request.turn_id,
+    }
+    challenge = await one_time_code_challenge(cache, resume_token=response_request.resume_token, **pause_ids)
+    session_id = challenge.browser_session_id
+    browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(session_id, organization_id)
+    if browser_session is None or browser_session.completed_at is not None:
+        return EmberCredentialResponseResult(result="code_unavailable")
+    browser_state: BrowserState | None = None
+    context: BrowserContext | None = None
+    try:
+        # Reached before the claim, so a browser that does not answer leaves the card's one entry unspent.
+        try:
+            # The turn's connection may be in another process; this one arms no second interceptor.
+            browser_state = await asyncio.wait_for(
+                app.PERSISTENT_SESSIONS_MANAGER.get_observer_browser_state(session_id, organization_id),
+                _ONE_TIME_CODE_CONNECT_TIMEOUT_SECONDS,
+            )
+            context = browser_state.browser_context if browser_state is not None else None
+            if context is not None:
+                await mark_user_ever_controlled(organization_id, session_id)
+        except Exception as exc:
+            LOG.warning("ember_one_time_code_browser_unreachable", error_type=type(exc).__name__)
+            context = None
+        if context is None:
+            raise CredentialPauseRejection(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not use this browser. Try again.",
+            )
+        claim = await claim_one_time_code(cache, resume_token=response_request.resume_token, **pause_ids)
+        outcome = await _enter_claimed_one_time_code(cache, claim, context, code, **pause_ids)
+    finally:
+        if browser_state is not None:
+            with contained_effect("one-time code browser release"):
+                await asyncio.wait_for(
+                    app.PERSISTENT_SESSIONS_MANAGER.release_observer_browser_state(session_id, browser_state),
+                    _ONE_TIME_CODE_RELEASE_TIMEOUT_SECONDS,
+                )
+    if isinstance(outcome, OneTimeCodeSubmitted):
+        LOG.info("ember_one_time_code_entered", result="submitted", submit_dispatched=outcome.submit_dispatched)
+        return EmberCredentialResponseResult(result="code_submitted")
+    LOG.info("ember_one_time_code_entered", result=outcome)
+    return EmberCredentialResponseResult(result=_ONE_TIME_CODE_FAILURE_RESULTS[outcome])
+
+
+async def _enter_claimed_one_time_code(
+    cache: BaseCache,
+    claim: OneTimeCodeClaim,
+    context: BrowserContext,
+    code: str,
+    *,
+    organization_id: str,
+    workflow_copilot_chat_id: str,
+    turn_id: str,
+) -> OneTimeCodeSubmitted | OneTimeCodeFailure:
+    pause_ids = {
+        "organization_id": organization_id,
+        "workflow_copilot_chat_id": workflow_copilot_chat_id,
+        "turn_id": turn_id,
+    }
+
+    async def claim_live() -> bool:
+        return await one_time_code_claim_live(cache, claim=claim, **pause_ids)
+
+    async def enter() -> OneTimeCodeSubmitted | OneTimeCodeFailure:
+        # Handed over before it is typed, so the turn can hide it from every read of the page that follows.
+        if not await publish_ember_secret_values(
+            organization_id=organization_id,
+            workflow_run_id=one_time_code_handoff_id(turn_id),
+            values=one_time_code_spellings(code),
+            ttl=longest_credential_pause_seconds(),
+        ):
+            return "not_entered"
+        return await enter_one_time_code(context, claim.challenge, code, claim_live)
+
+    # An error or a timeout can land after the code was typed, so it never reads as a code that was not used.
+    outcome: OneTimeCodeSubmitted | OneTimeCodeFailure = "unknown"
+    budget = (claim.deadline - datetime.now(UTC)).total_seconds() - _ONE_TIME_CODE_CLAIM_MARGIN_SECONDS
+    try:
+        outcome = await asyncio.wait_for(enter(), budget)
+    except Exception as exc:
+        # Browser errors can quote the typed value, so only the type is kept.
+        LOG.warning("ember_one_time_code_entry_failed", error_type=type(exc).__name__)
+    finally:
+        finished = await finish_one_time_code(cache, claim=claim, outcome=outcome, **pause_ids)
+    if not finished:
+        raise CredentialPauseRejection(status_code=status.HTTP_409_CONFLICT, detail="Credential pause already resolved")
+    return outcome
+
+
 @base_router.post(
     "/ember/credential-response",
     include_in_schema=False,
@@ -5527,6 +5680,7 @@ async def ember_credential_response(
     active pause matches, 403 on a bad token, and 409 once the pause is consumed.
     ``signing_in`` restarts the countdown once; ``signed_in`` saves the live browser's sign-in as a
     profile and answers ``no_sign_in_found`` (no cookies for the site) or ``save_failed`` without resuming.
+    ``one_time_code`` enters the code into the field the card bound and resumes only once that field leaves the page.
     ``check_email_setup`` reads the setup of the login an email-setup card names; it ignores ``credential_id``.
     """
     cache = app.AGENT_FUNCTION.ember_credential_pause_cache(response_request.turn_id)
@@ -5535,7 +5689,6 @@ async def ember_credential_response(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Credential response not supported in this environment",
         )
-
     # Validate the resume token BEFORE the credential-id lookup below: org auth
     # alone doesn't authorize this turn, and checking token validity first avoids
     # using an unauthorized-for-this-turn caller's credential_id as a small
@@ -5563,6 +5716,9 @@ async def ember_credential_response(
             return EmberCredentialResponseResult(result="accepted", expires_at=expires_at)
         if response_request.action == "signed_in":
             return await _resolve_manual_sign_in(cache, organization.organization_id, response_request)
+        if response_request.action == "one_time_code":
+            code = await _one_time_code_for_turn_starter(organization.organization_id, response_request)
+            return await _resolve_one_time_code(cache, organization.organization_id, response_request, code)
         if response_request.action == "check_email_setup":
             card_credential_id = await email_setup_card_credential_id(
                 cache,
