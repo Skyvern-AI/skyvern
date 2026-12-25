@@ -148,7 +148,7 @@ from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import SkyvernFrame, take_element_screenshot
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext
+    from playwright.async_api import BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
@@ -2802,6 +2802,10 @@ class AgentFunction:
 
     def on_browser_context_abandoned(self, browser_context: BrowserContext) -> None:
         """Creation failed after this context was created, so no run ever acquired it. OSS no-op."""
+
+    def on_raw_har_read(self, path: str, driver: Playwright | None) -> None:
+        """Nothing reads the unmasked HAR file after this. Self-hosted installations keep it.
+        The driver that wrote it may still be running after a cancelled close."""
 
     async def on_run_har_captured(
         self,

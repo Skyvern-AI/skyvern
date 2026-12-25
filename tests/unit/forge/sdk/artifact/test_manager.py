@@ -2,6 +2,7 @@ import asyncio
 import io
 import threading
 import zipfile
+from collections.abc import Callable
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +14,7 @@ from skyvern.forge.sdk.artifact.har_encryption import TASK_ARCHIVE_HAR_MEMBER, i
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from tests.unit.forge.sdk.artifact.storage.test_helpers import artifact_root
 
 
@@ -166,8 +168,13 @@ async def test_a_background_turn_flush_against_a_stalled_store_ends_at_its_deadl
 @pytest.mark.asyncio
 async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     monkeypatch: pytest.MonkeyPatch,
+    workflow_context_manager_factory: Callable[..., WorkflowContextManager],
 ) -> None:
     monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_HAR_FILES", False)
+    monkeypatch.setattr(
+        "skyvern.forge.sdk.artifact.manager.app.WORKFLOW_CONTEXT_MANAGER",
+        workflow_context_manager_factory(workflow_run_id="wr_archive"),
+    )
     manager = ArtifactManager()
     turn = _step("stp_turn_1", 1)
     manager.accumulate_llm_call_to_archive(step=turn, request=b"request")

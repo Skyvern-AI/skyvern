@@ -21140,21 +21140,37 @@ class WorkflowService:
     ) -> HarEvidence:
         """Store the browser console log, HAR, and trace of a finished run."""
         task_archive_entries: dict[str, tuple[ArtifactType, bytes]] = {}
+        try:
+            contexts = app.WORKFLOW_CONTEXT_MANAGER
+            # The lookups go by the run, and another run can have opened the browser for this one.
+            contexts.note_browser_use(browser_state, workflow_run.workflow_run_id)
+            redaction_enabled = contexts.secret_redaction_enabled_for_run(workflow_run.workflow_run_id)
+            secret_values = contexts.runtime_secret_values_for_artifacts(workflow_run.workflow_run_id)
+            if redaction_enabled:
+                secret_values = secret_values | contexts.get_secret_values_for_run(workflow_run.workflow_run_id)
+            # Opted-in runs always redact (even an empty full set); opted-out runs redact only when a
+            # runtime secret was actually registered, so the no-secrets case skips the redact call.
+            should_redact = redaction_enabled or bool(secret_values)
+            saved_values = (
+                contexts.saved_credential_values_for_run(
+                    workflow_run.workflow_run_id, whole_browser_except=secret_values
+                )
+                if should_redact and (redaction_enabled or settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS)
+                else set()
+            )
+        except Exception:
+            LOG.warning(
+                "Secret lookup failed; storing no browser diagnostics",
+                workflow_run_id=workflow_run.workflow_run_id,
+                exc_info=True,
+            )
+            return HarEvidence.unavailable(HarEvidenceAvailability.har_missing)
 
         browser_log = await app.BROWSER_MANAGER.get_browser_console_log(
             workflow_id=workflow.workflow_id,
             workflow_run_id=workflow_run.workflow_run_id,
             browser_state=browser_state,
         )
-        redaction_enabled = app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(workflow_run.workflow_run_id)
-        secret_values = (
-            app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(workflow_run.workflow_run_id)
-            if redaction_enabled
-            else app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-        )
-        # Opted-in runs always redact (even an empty full set); opted-out runs redact only when a
-        # runtime secret was actually registered, so the no-secrets case skips the redact call.
-        should_redact = redaction_enabled or bool(secret_values)
         if should_redact:
             browser_log = await asyncio.to_thread(redact_console_log_bytes, browser_log, secret_values)
         LOG.debug("Persisting browser log (bundled)", browser_log_size=len(browser_log))
@@ -21167,11 +21183,6 @@ class WorkflowService:
             browser_state=browser_state,
         )
         if should_redact:
-            saved_values = (
-                app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(workflow_run.workflow_run_id)
-                if redaction_enabled or settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS
-                else set()
-            )
             har_data = await asyncio.to_thread(redact_har_bytes, har_data, secret_values, saved_values=saved_values)
         if settings.SKYVERN_SUBMISSION_SIGNAL_SHADOW:
             submission_shadow.schedule_submission_signal_shadow(
