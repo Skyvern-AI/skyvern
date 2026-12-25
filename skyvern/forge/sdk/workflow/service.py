@@ -489,6 +489,7 @@ from skyvern.forge.sdk.workflow.status_mapping import (
     STEP_STATUS_MAP,
     TASK_STATUS_MAP,
 )
+from skyvern.forge.sdk.workflow.unsaved_downloads import unsaved_downloads_failure_reason
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
@@ -12614,6 +12615,29 @@ class WorkflowService:
             # A refused step is not a script failure: AI fallback would re-run the block into the same refusal.
             except (_WorkflowRunDispatchScopeError, StepTerminationError):
                 raise
+            except DownloadSaveIncompleteError as e:
+                LOG.warning(
+                    "Script could not save its download; not falling back to AI",
+                    block_label=block.label,
+                    unsaved_file_count=len(e.skipped_files),
+                )
+                workflow_run_blocks = await app.DATABASE.observer.get_workflow_run_blocks(
+                    workflow_run_id=workflow_run_id, organization_id=organization_id
+                )
+                script_block_row = max(
+                    (b for b in workflow_run_blocks if b.label == block.label),
+                    key=lambda b: b.created_at,
+                    default=None,
+                )
+                workflow_run_block_result = await block.build_block_result(
+                    success=False,
+                    failure_reason=unsaved_downloads_failure_reason(e.skipped_files),
+                    output_parameter_value=script_block_row.output if script_block_row else None,
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=script_block_row.workflow_run_block_id if script_block_row else None,
+                    organization_id=organization_id,
+                )
+                block_executed_with_code = True
             except Exception as e:
                 block_exec_duration_ms = round((time.monotonic() - block_exec_start) * 1000, 1)
                 script_exception = e

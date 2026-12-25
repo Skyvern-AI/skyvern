@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urljoin
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 from skyvern.forge import app
+from skyvern.forge.sdk.artifact import download_save_budget
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
@@ -38,6 +40,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     _secret_path_suffix,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.schemas.workflows import BlockResult, BlockStatus, HttpRequestBlockYAML
 
@@ -698,40 +701,6 @@ async def test_large_body_keeps_its_data_and_masks_a_derived_secret_while_anothe
     assert isinstance(result.output_parameter_value, dict)
     assert result.output_parameter_value["request_body"]["signature"] == "*****"
     assert context.values["http_output"]["request_body"]["signature"] == "*****"
-
-
-class TestJsonTextParsingEquivalence:
-    """Prove JSON/text parsing behavior matches aiohttp semantics.
-
-    The HttpRequestBlock parses responses using:
-        try:
-            response_body = json.loads(response_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            response_body = response_bytes.decode("utf-8", errors="replace")
-
-    This should behave equivalently to aiohttp's:
-        try:
-            response_body = await response.json()
-        except (aiohttp.ContentTypeError, Exception):
-            response_body = await response.text()
-    """
-
-    def _parse_response(self, response_bytes: bytes) -> str | dict | list:
-        try:
-            return json.loads(response_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return response_bytes.decode("utf-8", errors="replace")
-
-    def test_valid_json_utf8(self) -> None:
-        data = {"key": "value", "number": 42, "unicode": "日本語"}
-        response_bytes = json.dumps(data).encode("utf-8")
-        result = self._parse_response(response_bytes)
-        assert result == data
-
-    def test_invalid_json_returns_text(self) -> None:
-        response_bytes = b"not json, just text"
-        result = self._parse_response(response_bytes)
-        assert result == "not json, just text"
 
 
 class TestHttpRequestBlockCredentialSiteConfinement:
@@ -1429,3 +1398,66 @@ async def test_a_saved_response_is_a_run_file_when_the_block_returns(
     assert result.output_parameter_value["file_name"] == "eeprom.bin"
     assert result.output_parameter_value["run_file"] == "eeprom.bin"
     assert [Path(row.uri).name for row in rows] == ["eeprom.bin"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("second_save", "expected_status"),
+    [
+        (TimeoutError(), BlockStatus.failed),
+        (None, BlockStatus.completed),
+        ("slower_than_the_base_limit", BlockStatus.completed),
+    ],
+    ids=["never_saved", "second_save_works", "large_file_gets_a_longer_second_save"],
+)
+async def test_a_saved_response_that_stays_unsaved_fails_the_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_save: Exception | str | None, expected_status: BlockStatus
+) -> None:
+    """The step says "completed" while the response file it was asked to save is missing from the run (SKY-23376)."""
+
+    async def fake_download_file(_url: str, *, output_dir: str, **_kwargs: object) -> str:
+        path = Path(output_dir) / "export.zip"
+        path.write_bytes(b"PK export")
+        return str(path)
+
+    context = _make_context()
+    context.organization_id = "o_1"
+    context.materialized_file_paths = {}
+    context._failure_evidence_capture = None
+    saves = iter([TimeoutError(), second_save])
+
+    async def save_downloaded_files(*, files: dict[str, str], **_kwargs: object) -> None:
+        outcome = next(saves)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome == "slower_than_the_base_limit":
+            download_save_budget.extend_download_save_timeout(files.items(), {})
+            await asyncio.sleep(0.5)
+
+    monkeypatch.setattr(download_save_budget, "SAVE_DOWNLOADED_FILES_TIMEOUT", 0.2)
+    monkeypatch.setattr(download_save_budget, "MIN_SAVE_BYTES_PER_SECOND", 1)
+    storage = SimpleNamespace(
+        save_downloaded_files=save_downloaded_files,
+        get_current_attempt_downloaded_files=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(block_module.settings, "DOWNLOAD_PATH", str(tmp_path))
+    monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _run_id: context)
+    monkeypatch.setattr(HttpRequestBlock, "record_output_parameter_value", AsyncMock())
+    monkeypatch.setattr(HttpRequestBlock, "_generate_workflow_run_block_description", AsyncMock())
+    monkeypatch.setattr(HttpRequestBlock, "_invalidate_stale_output_on_failure", AsyncMock())
+    monkeypatch.setattr(block_module, "_block_refusal_reason", AsyncMock(return_value=None))
+    monkeypatch.setattr(block_module, "download_file", fake_download_file)
+    monkeypatch.setattr(app, "DATABASE", MagicMock())
+    app.DATABASE.workflow_runs.admit_workflow_run_block_dispatch.return_value.__aenter__.return_value.status = (
+        WorkflowRunStatus.running
+    )
+    monkeypatch.setattr(app.DATABASE.observer, "create_workflow_run_block", AsyncMock())
+    monkeypatch.setattr(app.DATABASE.observer, "update_workflow_run_block", AsyncMock())
+    monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", MagicMock())
+    monkeypatch.setattr(app, "STORAGE", storage)
+    block = _http_block(method="GET", url="https://download.example.test/export.zip", save_response_as_file=True)
+
+    result = await block.execute_safe(workflow_run_id="wr-1", organization_id="o_1")
+
+    assert result.status == expected_status, result.failure_reason
+    assert ("export.zip" in (result.failure_reason or "")) is (expected_status == BlockStatus.failed)

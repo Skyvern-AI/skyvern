@@ -681,6 +681,8 @@ class BlockResult:
     failure_category: list[dict[str, Any]] | None = None
     # Set only by an executor that can classify a failed CodeBlock; None means unclassified, not "no failure".
     codeblock_failure_kind: CodeBlockFailureKind | None = None
+    # Downloads that finished but could not be saved. Running the block again would only download them again.
+    unsaved_files: list[str] = field(default_factory=list)
 
 
 class FileType(StrEnum):

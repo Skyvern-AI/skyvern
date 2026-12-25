@@ -444,6 +444,7 @@ from skyvern.forge.sdk.workflow.secret_encryption import (
     decrypt_secret_field_value,
     is_encrypted_secret,
 )
+from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, unsaved_downloads_failure_reason
 from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
     CodeProgressRecord,
@@ -760,6 +761,26 @@ def local_download_dir_file_identities(download_run_id: str | None) -> set[tuple
         return identities
     except Exception:
         return None
+
+
+# (path, size, mtime_ns)
+RunFolderFile = tuple[Path, int, int]
+
+# The files that blocks nested in the running block left in the run's folders: the nested block already answered for
+# them, so its loop must not fail for them again.
+_files_of_nested_blocks: ContextVar[set[RunFolderFile] | None] = ContextVar("files_of_nested_blocks", default=None)
+
+
+def _files_in_run_folders(run_ids: Collection[str]) -> set[RunFolderFile] | None:
+    """The files at the top of these runs' download folders, or ``None`` when one could not be read."""
+    files: set[RunFolderFile] = set()
+    for run_id in run_ids:
+        identities = local_download_dir_file_identities(run_id)
+        if identities is None:
+            return None
+        folder = Path(get_download_dir(run_id))
+        files |= {(folder / name, size, mtime_ns) for name, size, mtime_ns in identities}
+    return files
 
 
 def current_attempt_local_download_dir_file_identities(
@@ -2465,6 +2486,45 @@ class Block(BaseModel, abc.ABC):
         except Exception:
             LOG.warning("Failed to record block outcome", block_label=self.label, exc_info=True)
 
+    async def _fail_if_download_unsaved(
+        self,
+        result: BlockResult,
+        workflow_run_id: str,
+        organization_id: str,
+        download_run_id: str,
+        landed: set[RunFolderFile],
+        files_before: set[RunFolderFile],
+        workflow_run_block_id: str,
+    ) -> BlockResult:
+        if not landed:
+            return result
+        # A code step copies its file inputs into this folder; they are not downloads the step made.
+        inputs = {
+            os.path.basename(path)
+            for _, path in self.get_workflow_run_context(workflow_run_id).materialized_file_paths.values()
+        }
+        downloads = {path for path, _, _ in landed if path.name not in inputs}
+        unsaved = await save_landed_downloads(
+            organization_id,
+            download_run_id,
+            downloads,
+            replaced=downloads & {path for path, _, _ in files_before},
+            other_run_ids=[workflow_run_id],
+        )
+        if not unsaved:
+            return result
+        # The task and step stay completed: they ended inside execute, and a completed task can't become failed.
+        # A cached download fails all three because its task and step are still running at this point.
+        failed_result = await self.build_block_result(
+            success=False,
+            failure_reason=unsaved_downloads_failure_reason(unsaved),
+            output_parameter_value=result.output_parameter_value,
+            status=BlockStatus.failed,
+            workflow_run_block_id=workflow_run_block_id,
+            organization_id=organization_id,
+        )
+        return replace(failed_result, unsaved_files=unsaved)
+
     async def _execute_to_block_result(
         self,
         workflow_run_id: str,
@@ -2607,13 +2667,39 @@ class Block(BaseModel, abc.ABC):
                 block_label=self.label,
                 block_type=self.block_type,
             )
-            result = await self.execute(
-                workflow_run_id,
-                workflow_run_block_id,
-                organization_id=organization_id,
-                browser_session_id=browser_session_id,
-                **kwargs,
+            download_run_id = (
+                resolve_run_download_id(skyvern_context.current(), fallback_run_id=workflow_run_id) or workflow_run_id
             )
+            run_folders = {download_run_id, workflow_run_id}
+            files_before = _files_in_run_folders(run_folders)
+            landed: set[RunFolderFile] = set()
+            files_of_parent = _files_of_nested_blocks.get()
+            files_of_nested: set[RunFolderFile] = set()
+            nested_token = _files_of_nested_blocks.set(files_of_nested)
+            try:
+                result = await self.execute(
+                    workflow_run_id,
+                    workflow_run_block_id,
+                    organization_id=organization_id,
+                    browser_session_id=browser_session_id,
+                    **kwargs,
+                )
+            finally:
+                _files_of_nested_blocks.reset(nested_token)
+                if files_before is not None:
+                    landed = (_files_in_run_folders(run_folders) or set()) - files_before
+                    if files_of_parent is not None:
+                        files_of_parent |= landed
+            if result.success and organization_id and files_before is not None:
+                result = await self._fail_if_download_unsaved(
+                    result,
+                    workflow_run_id,
+                    organization_id,
+                    download_run_id,
+                    landed - files_of_nested,
+                    files_before,
+                    workflow_run_block_id,
+                )
             # Blocks that report failure by returning an unsuccessful BlockResult never reach the
             # except branch, and build_block_result does not touch WorkflowRunContext, so invalidate
             # stale loop output here too.
