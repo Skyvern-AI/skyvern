@@ -130,6 +130,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 )
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.page_derived_templates import loop_source_is_page_derived
+from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, unsaved_downloads_failure_reason
 from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.scripts import (
@@ -2855,6 +2856,7 @@ async def download(
             # Upload downloaded files from local filesystem to remote storage
             # so that get_downloaded_files() can find them for verification.
             save_ok = False
+            save_complete = True
             try:
                 async with download_save_timeout():
                     await app.STORAGE.save_downloaded_files(
@@ -2863,8 +2865,7 @@ async def download(
                     )
                 save_ok = True
             except DownloadSaveIncompleteError as exc:
-                # A partial save still verifies: the files that saved are readable, and if the new
-                # download is the one that was skipped, verification fails into the AI fallback.
+                # A partial save still verifies, because the files that saved are readable.
                 LOG.warning(
                     "Some downloaded files were skipped during cached-download save",
                     organization_id=org_id,
@@ -2872,6 +2873,7 @@ async def download(
                     skipped_file_count=len(exc.skipped_files),
                 )
                 save_ok = True
+                save_complete = False
             except asyncio.TimeoutError:
                 LOG.warning(
                     "Timeout saving downloaded files after cached download, skipping verification",
@@ -2885,6 +2887,16 @@ async def download(
                     organization_id=org_id,
                     workflow_run_id=run_id,
                 )
+
+            if not (save_ok and save_complete) and org_id and run_id:
+                unsaved = await save_landed_downloads(
+                    org_id,
+                    run_id,
+                    [Path(path) for path in newly_downloaded_files],
+                    replaced=[Path(path) for path in replaced_downloaded_files],
+                )
+                if unsaved:
+                    raise DownloadSaveIncompleteError(unsaved)
 
             # Verify a new file was actually downloaded.
             # Retry briefly — file may not be visible in storage immediately after the click.
@@ -2940,6 +2952,20 @@ async def download(
 
         except ScriptTerminationException as e:
             await _handle_script_termination(e, "download block", workflow_run_block_id, task_id, step_id, cache_key)
+            raise
+        except DownloadSaveIncompleteError as e:
+            # An AI fallback would download the same file again and meet the same storage failure.
+            if workflow_run_block_id:
+                await _update_workflow_block(
+                    workflow_run_block_id,
+                    BlockStatus.failed,
+                    task_id=task_id,
+                    task_status=TaskStatus.failed,
+                    step_id=step_id,
+                    step_status=StepStatus.failed,
+                    label=cache_key,
+                    failure_reason=unsaved_downloads_failure_reason(e.skipped_files),
+                )
             raise
         except Exception as e:
             if destination_delivery_started:
@@ -3059,6 +3085,8 @@ async def download(
         )
         if not download_result.success:
             _raise_if_browser_connection_lost(download_result)
+            if download_result.unsaved_files:
+                raise DownloadSaveIncompleteError(download_result.unsaved_files)
             # Halt the script on a failed download/delivery instead of ignoring the result, matching
             # the cached path; otherwise later generated statements would run after the failure.
             raise ScriptTerminationException(download_result.failure_reason or "File download block failed")
