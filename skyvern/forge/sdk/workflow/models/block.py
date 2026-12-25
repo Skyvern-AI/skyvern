@@ -2644,7 +2644,7 @@ class Block(BaseModel, abc.ABC):
                     workflow_run_id=workflow_run_id,
                     block_label=self.label,
                     block_type=self.block_type,
-                    refusal_reason=refusal_reason,
+                    failure_reason=refusal_reason,
                 )
                 await self._invalidate_stale_output_on_failure(
                     workflow_run_id, current_index, include_missing_value_guard=True

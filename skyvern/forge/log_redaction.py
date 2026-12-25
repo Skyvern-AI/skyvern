@@ -7,7 +7,7 @@ it from here would break logging on a core ``pip install skyvern``.
 Public surface (imported by ``forge_log``, ``request_logging`` and the copilot
 tracing modules): ``REDACTED``, ``SENSITIVE_HEADERS``, ``SENSITIVE_FIELDS``,
 ``is_sensitive_key``, ``strip_artifact_url_query``, ``redact_bearer_tokens_in_text``,
-``redact_sensitive_fields``, ``is_proxy_observability_key``,
+``redact_sensitive_fields``, ``llm_response_log_metadata``, ``is_proxy_observability_key``,
 ``register_proxy_observability_renderer`` and ``redact_proxy_observability_value``.
 ``ProxyObservabilityField`` and ``RedactedProxyLogValue`` are defined in
 ``skyvern.schemas.proxy_pinning``.
@@ -194,7 +194,7 @@ def strip_artifact_url_query(value: str) -> str:
 _MAX_LOGGED_QUERY_NAMES = 20
 # A second pass must read "[query:k1,k2]" as one part of the URL, so these stay encoded in a name.
 _ENCODED_IN_QUERY_NAME_RE = re.compile(r"[\s\"'<>#&=]")
-_STRIPPED_QUERY_RE = re.compile(r"\[query:[^&=]*\]")
+_STRIPPED_QUERY_RE = re.compile(r"\[query:[^\s\"'<>#&=]*\]")
 
 
 def is_url_log_key(key: object) -> bool:
@@ -232,7 +232,9 @@ def strip_url_query(value: str) -> str:
     return f"{stripped}?{query}" if query else stripped
 
 
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+# A quote ends a URL unless more of the same URL follows it.
+_URL_REST = r"[^\s\"'<>]*(?:[\"'](?!https?://)(?=[\w%+&=/.-])[^\s\"'<>]*)*"
+_URL_IN_TEXT_RE = re.compile(rf"https?://{_URL_REST}", re.IGNORECASE)
 
 
 def strip_url_queries_in_text(value: str) -> str:
@@ -241,16 +243,29 @@ def strip_url_queries_in_text(value: str) -> str:
     return _URL_IN_TEXT_RE.sub(lambda match: strip_url_query(match.group(0)), value)
 
 
-# A quote ends a printed URL unless more of the URL follows it.
-_PRINTED_URL_REST = r"[^\s\"'<>]*(?:[\"'](?=[\w%+&=/.-])[^\s\"'<>]*)*"
 # Masking runs first, so a URL can begin with a placeholder that covers everything up to or past its question mark.
-_PRINTED_URL_OR_QUERY_RE = re.compile(
-    rf"https?://{_PRINTED_URL_REST}|[?&]([^\s\"'<>?&=]*={_PRINTED_URL_REST})", re.IGNORECASE
-)
+_QUERY_AFTER_MASK_RE = re.compile(r"(\[(?:REDACTED_SECRET|redacted)\])[?#]?(?=[^\s\"'<>?&=/#]{1,100}=)")
+_PRINTED_URL_OR_QUERY_RE = re.compile(rf"https?://{_URL_REST}|[?&]([^\s\"'<>?&=]*={_URL_REST})", re.IGNORECASE)
+
+
+def _strip_printed_url_or_query(match: re.Match[str]) -> str:
+    if match[1] is None:
+        return strip_url_query(match[0])
+    return match[0][0] + strip_url_query(f"?{match[1]}")[1:]
 
 
 def strip_url_queries_in_printed_object(value: str) -> str:
-    return _PRINTED_URL_OR_QUERY_RE.sub(lambda match: strip_url_query(f"?{match[1]}" if match[1] else match[0]), value)
+    return _PRINTED_URL_OR_QUERY_RE.sub(_strip_printed_url_or_query, _QUERY_AFTER_MASK_RE.sub(r"\1?", value))
+
+
+def llm_response_log_metadata(response: typing.Any) -> dict[str, str | int]:
+    """Return content-free metadata suitable for logging an LLM response."""
+    metadata: dict[str, str | int] = {"response_type": type(response).__name__}
+    if isinstance(response, dict):
+        metadata["response_keys_count"] = len(response)
+    elif isinstance(response, (list, str)):
+        metadata["response_length"] = len(response)
+    return metadata
 
 
 def redact_bearer_tokens_in_text(value: str) -> str:

@@ -592,15 +592,12 @@ async def _discover_workflow_entrypoint_impl(
         data_payload = result.get("data")
         data = data_payload if isinstance(data_payload, Mapping) else {}
         candidate_url = data.get("candidate_url")
-        failure_reason = data.get("failure_reason")
-        if not isinstance(failure_reason, str) or not failure_reason:
-            error = result.get("error")
-            failure_reason = error if isinstance(error, str) and error else None
         LOG.info(
             "discover_workflow_entrypoint completed",
             ok=result.get("ok"),
             candidate_url=_redact_discovery_url_for_log(candidate_url if isinstance(candidate_url, str) else None),
-            failure_reason=failure_reason,
+            failure_code=data.get("failure_reason"),
+            failure_reason=result.get("error"),
             site_or_url_kind=site_or_url_kind,
         )
         return result
