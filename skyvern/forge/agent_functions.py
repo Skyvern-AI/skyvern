@@ -2038,6 +2038,12 @@ class AgentFunction:
     def build_proxy_session_extra_http_headers(self, proxy_session_id: str | None) -> dict[str, str] | None:
         return None
 
+    def has_legacy_proxy_session_header(self, extra_http_headers: dict[str, str] | None) -> bool:
+        return False
+
+    def proxy_session_id_from_headers(self, extra_http_headers: dict[str, str] | None) -> str | None:
+        return None
+
     def has_proxy_session_extra_http_headers(self, extra_http_headers: dict[str, str] | None) -> bool:
         return False
 

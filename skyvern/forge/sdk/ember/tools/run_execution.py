@@ -2423,7 +2423,8 @@ class _RunExecution:
     build_outcome: RecordedBuildTestOutcome | None = None
     parameter_values: dict[str, Any] | None = dataclass_field(default=None, repr=False)
     browser_seed_source: BrowserSeedSource | None = None
-    missed_fixed_ip: bool = False
+    # None: the fixed IP was asked for but the browser's IP could not be confirmed.
+    missed_fixed_ip: bool | None = False
     dispatched_to_worker: bool = False
     dispatched_input_values: dict[str, Any] = dataclass_field(default_factory=dict, repr=False)
     recorded_settings: OriginExecutionSettings | None = dataclass_field(default=None, repr=False)
@@ -2442,6 +2443,7 @@ class _RunExecution:
 _MISSED_FIXED_IP = (
     "This test's browser had another IP address than the saved login's fixed one. A normal run uses the fixed one."
 )
+_UNCONFIRMED_FIXED_IP = "Could not confirm whether this test's browser used the saved login's fixed IP address."
 
 
 class _ExecutionResult(dict[str, Any]):
@@ -2455,6 +2457,8 @@ class _ExecutionResult(dict[str, Any]):
         )
         if execution.missed_fixed_ip:
             data["fixed_ip"] = _MISSED_FIXED_IP
+        elif execution.missed_fixed_ip is None:
+            data["fixed_ip"] = _UNCONFIRMED_FIXED_IP
         if execution.browser_seed_source is not None:
             data["browser_start"] = {
                 "kind": "separate_saved_profile_context",
@@ -4140,13 +4144,15 @@ async def _seed_profile_applied(organization_id: str, session_id: str, browser_p
     return session is not None and session.browser_profile_id == browser_profile_id and session.browser_profile_loaded
 
 
-async def _missed_fixed_ip(organization_id: str, session_id: str, proxy_session_id: str) -> bool:
+async def _missed_fixed_ip(organization_id: str, session_id: str, proxy_session_id: str) -> bool | None:
     try:
         session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(session_id, organization_id)
     except Exception:
         LOG.warning("Could not confirm the build-test browser's fixed IP", exc_info=True)
-        return False
-    return session is not None and session.proxy_session_id != proxy_session_id
+        return None
+    if session is None:
+        return None
+    return session.proxy_session_id != proxy_session_id
 
 
 def _saved_profile_start_failure(
@@ -5237,6 +5243,9 @@ async def _run_blocks_with_minted_browser_claim(
     try:
         if fixed_ip is not None and run_session_id is not None:
             execution.missed_fixed_ip = await _missed_fixed_ip(ctx.organization_id, run_session_id, fixed_ip)
+            # A browser this call minted must carry the fixed IP. Any other browser runs and reports the miss.
+            if execution.missed_fixed_ip and used_fresh_run_session:
+                return _saved_profile_start_failure("fixed_ip_incompatible", requested_block_labels=block_labels)
         execution.recorded_settings = await browser_execution_settings(workflow, ctx, run_session_id, fixed_ip)
 
         seeded_runtime_workflow = await _workflow_with_runtime_frontier_starter_url_seed(

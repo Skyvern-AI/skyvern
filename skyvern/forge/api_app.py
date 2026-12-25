@@ -218,7 +218,14 @@ def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
         **cors_middleware_kwargs(
             settings.ALLOWED_ORIGINS,
             settings.ALLOWED_ORIGIN_REGEX,
-            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More", "X-Total-Count", "X-Total-Count-Capped"],
+            expose_headers=[
+                "X-Next-Cursor",
+                "Retry-After",
+                "X-Has-More",
+                "X-Total-Count",
+                "X-Total-Count-Capped",
+                "X-Evidence-Omitted-Count",
+            ],
         ),
     )
 

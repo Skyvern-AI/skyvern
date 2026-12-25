@@ -46,6 +46,7 @@ from skyvern.forge.sdk.ember.agent_context import (
 from skyvern.forge.sdk.ember.browser_downloads import start_reporting_downloads
 from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BROWSER_TOOLS_UNAVAILABLE_ERROR,
+    FIXED_IP_RECOVERY,
     SELECTED_BROWSER_NOT_REPLACED_ERROR,
     SUPERSEDED_BY_NEWER_TEST_REASON,
     BuildTestConnectFailure,
@@ -1335,6 +1336,8 @@ def browser_session_acquisition_failure_sentence(failure: BuildTestConnectFailur
         return f"Browser session did not start: no available browser can start a session with {failure.diagnostic}."
     if failure.state == "browser_start_capacity":
         return build_test_connect_failure_sentence(failure)
+    if failure.state == "fixed_ip_incompatible":
+        return f"Browser session did not start: the saved login's fixed IP cannot be used here. {FIXED_IP_RECOVERY}"
     return "Failed to create browser session"
 
 
@@ -1653,9 +1656,6 @@ def _login_ip_seed(ctx: AgentContext) -> BuildTestBrowserSeed | None:
 async def ensure_browser_session(ctx: AgentContext) -> dict[str, Any] | None:
     async with browser_session_recovery(ctx):
         failure = await _provision_browser_session(ctx, seed=_login_ip_seed(ctx))
-        if failure is not None and failure.state == "fixed_ip_incompatible":
-            ctx.login_fixed_ip = None
-            failure = await _provision_browser_session(ctx)
         return None if failure is None else _browser_session_acquisition_failure_result(failure)
 
 
@@ -1664,14 +1664,6 @@ async def ensure_build_test_browser_session(
 ) -> dict[str, Any] | None:
     async with browser_session_recovery(ctx):
         failure = await _provision_browser_session(ctx, seed=seed, proxy_location=proxy_location)
-        if failure is not None and failure.state == "fixed_ip_incompatible" and seed and seed.proxy_session_id:
-            LOG.info("Starting the build-test browser again without the saved login's fixed IP")
-            # An ISP location or the profile's own address would ask for a fixed IP and be refused again.
-            failure = await _provision_browser_session(
-                ctx,
-                seed=replace(seed, proxy_session_id=None, inherit_profile_proxy=False),
-                proxy_location=None if proxy_location == ProxyLocation.RESIDENTIAL_ISP else proxy_location,
-            )
         return None if failure is None else _build_test_connect_failure_result(failure)
 
 
@@ -1985,7 +1977,6 @@ async def _replace_studio_browser(
         if isinstance(exc, SkyvernHTTPException) and app.AGENT_FUNCTION.is_fixed_ip_browser_session_incompatibility(
             exc
         ):
-            ctx.login_fixed_ip = None
             return BuildTestConnectFailure(state="fixed_ip_incompatible", retry_action=None)
         LOG.warning("Failed to create a replacement studio browser", exc_info=True)
         return BuildTestConnectFailure(state="provisioning_unavailable")
@@ -2207,8 +2198,6 @@ async def replace_browser_session(
             return BuildTestConnectFailure(state="provisioning_unavailable")
         await retire_browser_session_id(ctx, old_session_id)
         failure = await _provision_browser_session(ctx, seed=_login_ip_seed(ctx))
-        if failure is not None and failure.state == "fixed_ip_incompatible":
-            ctx.login_fixed_ip = None
         new_session_id = ctx.browser_session_id
         if failure is not None or not new_session_id:
             ctx.browser_session_id = old_session_id

@@ -206,7 +206,7 @@ from skyvern.forge.sdk.services.request_principal import (
     human_user_id,
     reject_non_admin_api_key_secret_access,
 )
-from skyvern.forge.sdk.services.request_reads import capture_run_status_links, note_artifact_reads
+from skyvern.forge.sdk.services.request_reads import RunStatusLinkCapture, capture_run_status_links, note_artifact_reads
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key_from_digest
@@ -6982,6 +6982,30 @@ async def _build_workflow_run_with_workflow_id(
     )
 
 
+async def _read_workflow_and_run(
+    workflow_run_id: str, current_org: Organization, cap_output_values: bool
+) -> tuple[WorkflowRunWithWorkflowResponse, RunStatusLinkCapture]:
+    # The route needs run read access; the agent definition it also returns needs agent read access.
+    if not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow.read"):
+        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Your role can't read this agent.")
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
+        response = await run_service.coalesce_in_flight(
+            run_service.build_workflow_and_run_from_workflow_run_id,
+            current_org.organization_id,
+            workflow_run_id,
+            cap_output_values,
+        )
+    response = _copy_for_redaction(response)
+    await _redact_browser_session_addresses([response], current_org.organization_id)
+    response.workflow = response.workflow.model_copy(deep=True)
+    await _redact_inaccessible_workflow_credential_ids([response.workflow])
+    response = response.model_copy(update={"workflow": mask_workflow_for_api(response.workflow)})
+    return response, captured
+
+
 @base_router.get(
     "/workflows/runs/{workflow_run_id}",
     include_in_schema=False,
@@ -6996,24 +7020,9 @@ async def get_workflow_and_run_from_workflow_run_id(
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> WorkflowRunWithWorkflowResponse:
     analytics.capture("skyvern-oss-agent-workflow-run-get")
-    # The route needs run read access; the agent definition it also returns needs agent read access.
-    if not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow.read"):
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Your role can't read this agent.")
-    with (
-        browser_session_artifact_read(get_request_principal()),
-        capture_run_status_links(splits_large_outputs=True) as captured,
-    ):
-        response = await run_service.coalesce_in_flight(
-            run_service.build_workflow_and_run_from_workflow_run_id,
-            current_org.organization_id,
-            workflow_run_id,
-            caps_run_response_values(x_user_agent),
-        )
-    response = _copy_for_redaction(response)
-    await _redact_browser_session_addresses([response], current_org.organization_id)
-    response.workflow = response.workflow.model_copy(deep=True)
-    await _redact_inaccessible_workflow_credential_ids([response.workflow])
-    response = response.model_copy(update={"workflow": mask_workflow_for_api(response.workflow)})
+    response, captured = await _read_workflow_and_run(
+        workflow_run_id, current_org, caps_run_response_values(x_user_agent)
+    )
     note_returned_run_status_links(response, captured)
     if captured.large_outputs is not None:
         return captured.large_outputs.response(response)  # type: ignore[return-value]
