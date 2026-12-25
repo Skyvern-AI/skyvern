@@ -9,8 +9,9 @@ sentinels gives back the primary string byte for byte, and otherwise the field f
 
 from __future__ import annotations
 
+import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -29,6 +30,9 @@ OPEN = "\ue010"
 CLOSE = "\ue011"
 # Injected into the marked render's context only; the context key wins over any same-named template value.
 _MARK = "skyvern_page_derived_mark"
+_MARK_DATA = "skyvern_page_derived_data_mark"
+# Jinja's own line breaks, which set a template node's line number.
+JINJA_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 
 RUN_META_ROOTS = frozenset(
     "workflow_title workflow_id workflow_permanent_id workflow_run_id current_date browser_session_id current_index".split()
@@ -51,7 +55,15 @@ _BINDING_NODES = (nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With)
 
 _IMMUTABLE_TWINS: dict[SandboxedEnvironment, ImmutableWorkflowSandboxedEnvironment] = {}
 
-RootClass = Literal["output_key", "block_label", "loop_value", "run_outputs", "unknown", "parent_run_parameter"]
+RootClass = Literal[
+    "output_key",
+    "block_label",
+    "loop_value",
+    "run_outputs",
+    "unknown",
+    "parent_run_parameter",
+    "script_parameter_payload",
+]
 # Roots whose origin is not known to be page or customer: the field gets the unverified-origin qualifier.
 UNVERIFIED_ROOT_CLASSES: frozenset[RootClass] = frozenset({"unknown", "parent_run_parameter"})
 Status = Literal["none", "marked", "sole", "unmarked"]
@@ -68,8 +80,8 @@ class PageDerivedRender:
     root_classes: dict[str, RootClass] = field(default_factory=dict)
 
 
-# A workflow task goal that never went through the block capture (the script-run AI fallback, prompt-branch
-# evaluation, code-block self-heal) may carry page text, so it fails closed.
+# A workflow task goal that never went through the block capture (a script-run AI fallback with no matching render,
+# prompt-branch evaluation, code-block self-heal) may carry page text, so it fails closed.
 NO_RENDER_RECORD = PageDerivedRender(status="unmarked", reason="no_render_record")
 
 
@@ -165,7 +177,7 @@ def _spans(marked: str, open_: str, close: str) -> tuple[tuple[bool, str], ...]:
     return tuple(segments)
 
 
-def _reads(node: nodes.Node, names: set[str]) -> bool:
+def _reads(node: nodes.Node, names: Collection[str]) -> bool:
     # find_all yields descendants only, so a bare `{{ name }}` has to be checked on the node itself.
     return any(isinstance(n, nodes.Name) and n.name in names for n in (node, *node.find_all(nodes.Name)))
 
@@ -181,14 +193,17 @@ def _bound_values(node: nodes.Node) -> list[nodes.Node]:
     return list(node.values)
 
 
-def _instrument(ast: nodes.Template, page_roots: set[str]) -> None:
+def _instrument(ast: nodes.Template, page_roots: set[str], data_line: int = 0) -> None:
+    def marker(child: nodes.Expr) -> str | None:
+        if data_line and child.lineno >= data_line:
+            return _MARK_DATA
+        return _MARK if _reads(child, page_roots) else None
+
     for output in ast.find_all(nodes.Output):
         output.nodes = [
             child
-            if isinstance(child, nodes.TemplateData) or not _reads(child, page_roots)
-            else nodes.Call(
-                nodes.Name(_MARK, "load", lineno=child.lineno), [child], [], None, None, lineno=child.lineno
-            )
+            if isinstance(child, nodes.TemplateData) or (name := marker(child)) is None
+            else nodes.Call(nodes.Name(name, "load", lineno=child.lineno), [child], [], None, None, lineno=child.lineno)
             for child in output.nodes
         ]
 
@@ -211,10 +226,18 @@ def render_page_derived(
     template_data: dict[str, Any],
     ctx: WorkflowRunContext,
     block_label: str | None,
+    appended_data: tuple[int, Mapping[str, RootClass]] | None = None,
 ) -> PageDerivedRender:
-    """Classify ``raw``'s roots and, when any is page-derived, produce the checked marked render."""
+    """Classify ``raw``'s roots and, when any is page-derived, produce the checked marked render.
+
+    ``appended_data`` is ``(first source line, roots)`` of data appended to the text: every expression from that line
+    on is marked as data, whatever it reads, and the text before it reads as it does alone."""
+    data_line, data_roots = appended_data or (0, {})
     ast = env.parse(raw)
-    root_classes = classify_roots(meta.find_undeclared_variables(ast), ctx, block_label, env)
+    names = meta.find_undeclared_variables(ast)
+    page_classes = classify_roots(names, ctx, block_label, env)
+    data_classes = {name: cls for name, cls in data_roots.items() if name not in page_classes}
+    root_classes = {**data_classes, **page_classes}
     if not root_classes:
         return PageDerivedRender(status="none")
 
@@ -224,8 +247,12 @@ def render_page_derived(
     # A subclass may override sandbox policy that the immutable twin would silently drop.
     if type(env) is not WorkflowSandboxedEnvironment:
         return unmarked("unsupported_environment")
-    page_roots = set(root_classes)
-    if any(True for _ in ast.find_all(_UNSUPPORTED_NODES)) or any(
+    page_roots = set(page_classes)
+    # Appended data is marked by line, so only page roots read before it can hide in a construct.
+    read_before_data = {
+        n.name for n in ast.find_all(nodes.Name) if n.name in page_roots and not (data_line and n.lineno >= data_line)
+    }
+    if (read_before_data and any(True for _ in ast.find_all(_UNSUPPORTED_NODES))) or any(
         _reads(bound, page_roots) for node in ast.find_all(_BINDING_NODES) for bound in _bound_values(node)
     ):
         return unmarked("unsupported_construct")
@@ -243,12 +270,23 @@ def render_page_derived(
             forged = True
         return open_ + text + close if text else ""
 
-    _instrument(ast, page_roots)
+    data_marks = 0
+
+    def mark_data(value: Any) -> str:
+        # An empty value still gets its (empty) span, so the first data span always opens the appended data.
+        nonlocal forged, data_marks
+        text = "" if isinstance(value, Undefined) else str(value)
+        if open_ in text or close in text:
+            forged = True
+        data_marks += 1
+        return open_ + text + close
+
+    _instrument(ast, page_roots, data_line)
     twin = _immutable_twin(env)
     ast.set_environment(twin)
     try:
         # A mutating call raises SecurityError here, which fails closed below.
-        marked = twin.from_string(ast).render({**template_data, _MARK: mark})
+        marked = twin.from_string(ast).render({**template_data, _MARK: mark, _MARK_DATA: mark_data})
     except Exception:
         return unmarked("marked_render_error")
     if forged:
@@ -259,5 +297,25 @@ def render_page_derived(
         return unmarked("render_mismatch")
     if "".join(text for _, text in segments) != primary:
         return unmarked("render_mismatch")
-    sole = any(is_page for is_page, _ in segments) and all(is_page or not text.strip() for is_page, text in segments)
+    before_data = list(segments)
+    if data_marks:
+        # Appended data renders last, so its spans are the final ones; the literal text that opens its first line is
+        # the appender's, not the owner's.
+        first_data = [i for i, (is_page, _) in enumerate(segments) if is_page][-data_marks]
+        before_data = list(segments[:first_data])
+        opening = JINJA_NEWLINE_RE.split(raw)[data_line - 1].split(env.variable_start_string, 1)[0]
+        if before_data and not before_data[-1][0] and before_data[-1][1].endswith(opening):
+            before_data[-1] = (False, before_data[-1][1][: len(before_data[-1][1]) - len(opening)])
+    sole = any(is_page for is_page, _ in before_data) and all(
+        is_page or not text.strip() for is_page, text in before_data
+    )
+    kept: list[tuple[bool, str]] = []
+    for is_page, text in segments:
+        if not text:
+            continue
+        if kept and not is_page and not kept[-1][0]:
+            kept[-1] = (False, kept[-1][1] + text)
+        else:
+            kept.append((is_page, text))
+    segments = tuple(kept)
     return PageDerivedRender(status="sole" if sole else "marked", segments=segments, root_classes=root_classes)

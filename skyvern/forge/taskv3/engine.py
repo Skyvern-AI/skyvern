@@ -64,7 +64,14 @@ from skyvern.forge.taskv3.goal_check import (
     run_terminate_premise,
     run_unlisted_reask,
 )
-from skyvern.forge.taskv3.goal_composition import CodeTypedValue, StartingPage, build_user_prompt, typed_value_rows
+from skyvern.forge.taskv3.goal_composition import (
+    CodeTypedValue,
+    GoalSources,
+    StartingPage,
+    build_user_prompt,
+    mint_presented,
+    typed_value_rows,
+)
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
 from skyvern.forge.taskv3.llm_call_params import build_call_kwargs
 from skyvern.forge.taskv3.loop import (
@@ -186,7 +193,7 @@ How to work:
 - Before calling finish with status=completed, re-check with `observe` that the goal's effect is present in the page's SETTLED, loaded content (no loading indicators or empty panels standing in for it), that every required field holds its intended value, and that the only remaining step is the final submit; fix anything missing first. Call `finish(status, reason, extracted_output)` when the goal is achieved, or when you have established that it cannot be achieved; the finish tool's own description says which status each outcome takes.
 
 Rules:
-- Fill fields from the task's data and satisfy required fields rather than failing over a missing value: prefer the provided values, and for an ordinary required field with no exact value, enter the most reasonable value you can. If a required date-of-birth field needs a month and day and the task gives only the birth year, enter 01/01/<year>. Never invent a street address or phone number. Do not invent sensitive or identifying values (government IDs, financial details, or legal/eligibility attestations); if one of those is required and not provided, stop and report it rather than guessing. Leave optional fields blank when you have no basis to fill them.
+- Fill fields from the task's data, preferring the provided values and the values the form already holds. Where an instruction forbids guessing for a field, none of the fallbacks below applies to that field (one naming the field beats a general one). Otherwise satisfy required fields rather than failing over a missing value: for an ordinary required field with no exact value, enter the most reasonable value you can. If a required date-of-birth field needs a month and day and the task gives only the birth year, enter 01/01/<year>. Do not invent sensitive or identifying values: an identifier, a street address, phone number or other contact detail, a fact of work or education history, a health or demographic fact, or a legal/eligibility attestation that the task does not provide (an operator default in the task message counts as provided) is entered only as its instructions direct or, after the form's decline option and leaving an optional field blank, as they explicitly allow generating (answering every question is not permission), and never where an instruction at least as specific forbids it or says not to enter or disclose that field. Never invent government IDs, financial or payment details beyond a pay expectation, or credentials and secrets, whatever the instructions say; enter them only as the task gives them. If a required field gets no value under these rules, stop and report the field and why: the instructions forbid generating it, nothing gives or allows it, or it is a kind never generated. Leave optional fields blank when you have no basis to fill them.
 - A page message rejecting your submission and inviting you to try again is not an instruction to loop: retry at most once, and if the outcome is unchanged, finish honestly naming the rejection as the reason.
 - When a submit is refused, find the page's own message in `observe`: a `text:` line that reads as a rejection or validation message, or a field marked `*invalid`. Fix the named field if the task's data allows; otherwise finish and quote that message as the reason. A captcha widget that is merely present on the page is not evidence that it blocked the submission.
 - Do not submit forms or take irreversible actions unless the goal explicitly instructs it."""
@@ -403,8 +410,14 @@ async def run_task_v3_agent_loop(
     unlisted_reask_criteria: tuple[str, str | None] | None = None,
     # The criteria may carry page-derived text, so the re-ask shows them as untrusted data.
     unlisted_reask_criteria_untrusted: bool = False,
-    # The workflow system prompt reads a page-derived value, so the re-ask shows it as untrusted data.
+    # The workflow system prompt reads a page-derived value: the re-ask shows it as untrusted data, and the answer
+    # audit reads it with the page text, never as the owner's instructions.
     unlisted_reask_instructions_untrusted: bool = False,
+    # The acting model's goal when a goal field read a page-derived value, with those parts presented; every other
+    # reader keeps `goal`.
+    presented_goal: str | None = None,
+    # The goal by author, for the answer audit, when a goal field read a page-derived value.
+    goal_sources: GoalSources | None = None,
     # Off on a customer's own model key: the check is only our measurement, so it must not bill theirs.
     terminate_premise_check: bool = True,
     single_action_block: bool = False,
@@ -446,6 +459,8 @@ async def run_task_v3_agent_loop(
     else:
         refs = mask_opaque_urls(parameters)
         model_goal = refs.mint_in_text(goal)
+        if presented_goal is not None:
+            presented_goal = mint_presented(presented_goal, refs.mint_in_text)
         extra_system_guidance = refs.mint_in_text(extra_system_guidance)
         goal_instructions = refs.mint_in_text(goal_instructions)
         if unlisted_reask_criteria is not None:
@@ -731,7 +746,7 @@ async def run_task_v3_agent_loop(
                 excluded={otp.value for otp in iter_totp_from_navigation_inputs(parameters)} if parameters else (),
             )
             result = await run_unlisted_reask(
-                # The goal as the loop's model read it, minus code-typed rows; the re-ask fences it whole.
+                # The raw goal, not the acting model's presented copy, minus code-typed rows; fenced whole.
                 goal=model_goal,
                 complete_criterion=unlisted_reask_criteria[0],
                 terminate_criterion=unlisted_reask_criteria[1],
@@ -882,6 +897,33 @@ async def run_task_v3_agent_loop(
         )
         defaults_text = context_task_text or ""
     declaring = application_context is not None
+
+    def _audit_goal_sources() -> GoalSources | None:
+        # Page text a goal field or the workflow system prompt read is not the owner's word: the judge reads it apart
+        # from the instructions, where it can state a fact but never direct or allow an answer.
+        if goal_sources is None and not (unlisted_reask_instructions_untrusted and goal_instructions):
+            return None
+        owner = (
+            {name: [refs.mint_in_text(part) for part in parts] for name, parts in goal_sources.owner.items()}
+            if goal_sources is not None
+            else {"goal": [model_goal]}
+        )
+        page = (
+            {name: [refs.mint_in_text(part) for part in parts] for name, parts in goal_sources.page.items()}
+            if goal_sources is not None
+            else {}
+        )
+        if goal_instructions:
+            (page if unlisted_reask_instructions_untrusted else owner)["workflow_system_prompt"] = [goal_instructions]
+        return GoalSources(owner, page)
+
+    audit_sources = None if page_free else _audit_goal_sources()
+    # Only the keywords that are set: an override written against the old signature keeps working on runs that set none.
+    audit_options: dict[str, Any] = {}
+    if declaring:
+        audit_options["declaring"] = True
+    if audit_sources is not None:
+        audit_options["goal_sources"] = audit_sources
     # Read before each wrapped call: a declaring run's audit stays out of the way until this turns true.
     armed = application_context.audit_armed if application_context else None
     # The judge sees the data and the customer's instructions as the model does.
@@ -890,11 +932,14 @@ async def run_task_v3_agent_loop(
         if page_free
         else await app.AGENT_FUNCTION.task_v3_answer_basis_audit(
             refs.masked,
-            goal="\n\n".join(part for part in (model_goal, goal_instructions) if part),
+            goal="\n\n".join(
+                part
+                for part in (model_goal, "" if unlisted_reask_instructions_untrusted else goal_instructions)
+                if part
+            ),
             organization_id=organization_id,
             step=step,
-            # Passed only when set, so an AgentFunction override written against the old signature keeps working.
-            **({"declaring": True} if declaring else {}),
+            **audit_options,
         )
     )
     arm_fields = {"audit_mode_arm": current_run_arm(ANSWER_AUDIT_LOG_ONLY_FLAG)}
@@ -910,14 +955,14 @@ async def run_task_v3_agent_loop(
     )
     # Only the acting model gets typed rows: the judge and re-ask read `model_goal` on their own model, and an oversized
     # judge prompt fails open. Rows stay unminted because resolve_typed_text was chained to refs above.
-    prompt_goal = model_goal
+    prompt_goal = presented_goal if presented_goal is not None and not page_free else model_goal
     if code_typed_values:
         # The goal is message 1 of every turn and an over-limit request is refused without retry, so typed rows get
         # what the smallest dispatchable model's input limit leaves after the rest of the request, the tool schemas,
         # and the page-read characters the loop retains (at approx_count_tokens' 4 characters per token).
         rest = (
             build_user_prompt(
-                model_goal,
+                prompt_goal,
                 refs.masked,
                 model_starting_url,
                 starting_url_is_current=starting_url_is_current,
@@ -936,7 +981,7 @@ async def run_task_v3_agent_loop(
             - count_tokens(json.dumps([tool.to_openai_tool() for tool in tools]))
             - approx_count_tokens("x" * PERCEPTION_RETAIN_CHARS_HIGH)
         )
-        prompt_goal = "\n".join([model_goal, *typed_value_rows(code_typed_values, budget)])
+        prompt_goal = "\n".join([prompt_goal, *typed_value_rows(code_typed_values, budget)])
     user_prompt = build_user_prompt(
         prompt_goal,
         refs.masked,

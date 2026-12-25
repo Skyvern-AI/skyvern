@@ -3522,8 +3522,11 @@ class ForgeAgent:
             taskv3_runaway_backstops,
         )
         from skyvern.forge.taskv3.goal_composition import (
+            PAGE_SYSTEM_PROMPT_QUALIFIER,
+            PAGE_TEXT_NOTE,
             GoalDirectives,
             compose_goal,
+            goal_sources,
             present_page_derived,
             render_block_context,
         )
@@ -3731,20 +3734,23 @@ class ForgeAgent:
             "terminate_criterion": task.terminate_criterion,
         }
 
-        goal = compose_goal(
-            goal_fields["navigation_goal"] or "",
-            GoalDirectives(
-                data_extraction_goal=goal_fields["data_extraction_goal"],
-                extracted_information_schema=task.extracted_information_schema,
-                complete_criterion=goal_fields["complete_criterion"],
-                terminate_criterion=goal_fields["terminate_criterion"],
-                # Validation only: that is the task type whose criteria a decision-maker weighs against
-                # each other in both engines, and the only one this was measured on (SKY-16193).
-                criteria_precedence=task.task_type == TaskType.validation,
-                framing=framing,
-                code_progress=recovery_code_progress,
-            ),
-        )
+        def _compose(fields: dict[str, str | None]) -> str:
+            return compose_goal(
+                fields["navigation_goal"] or "",
+                GoalDirectives(
+                    data_extraction_goal=fields["data_extraction_goal"],
+                    extracted_information_schema=task.extracted_information_schema,
+                    complete_criterion=fields["complete_criterion"],
+                    terminate_criterion=fields["terminate_criterion"],
+                    # Validation only: that is the task type whose criteria a decision-maker weighs against
+                    # each other in both engines, and the only one this was measured on (SKY-16193).
+                    criteria_precedence=task.task_type == TaskType.validation,
+                    framing=framing,
+                    code_progress=recovery_code_progress,
+                ),
+            )
+
+        goal = _compose(goal_fields)
         block_renders = task_block.page_derived_renders if task_block is not None else {}
         page_derived_renders = {
             name: render
@@ -3762,6 +3768,20 @@ class ForgeAgent:
             if workflow_run_context is not None and task.workflow_system_prompt
             else {}
         )
+        # Only the acting model reads the page-derived parts as presented, and only the answer audit reads the goal by
+        # author; the task row, the completion judge and the re-ask keep the raw goal.
+        presented_goal = (
+            f"{PAGE_TEXT_NOTE}\n\n"
+            + _compose(
+                {
+                    name: presented_fields[name].text if name in presented_fields else value
+                    for name, value in goal_fields.items()
+                }
+            )
+            if presented_fields
+            else None
+        )
+        audit_goal_sources = goal_sources(goal_fields, presented_fields) if presented_fields else None
         if presented_fields or system_prompt_page_roots:
             withheld = {
                 name: shown.reason or shown.presentation
@@ -4753,7 +4773,11 @@ class ForgeAgent:
                 if workflow_owned_recovery and recovery_capture_publisher is not None and not page_free_validation
                 else []
             )
-            workflow_system_guidance = task.workflow_system_prompt
+            workflow_system_guidance = (
+                PAGE_SYSTEM_PROMPT_QUALIFIER + task.workflow_system_prompt
+                if task.workflow_system_prompt and system_prompt_page_roots
+                else task.workflow_system_prompt
+            )
             block_type = str(task_block.block_type) if task_block is not None else None
             extraction_requested = bool(task.data_extraction_goal or task.extracted_information_schema)
             # Not on validation: there the criterion is the question itself, and its terminate is the answer.
@@ -4863,6 +4887,8 @@ class ForgeAgent:
                     presented_fields.keys() & {"complete_criterion", "terminate_criterion"}
                 ),
                 unlisted_reask_instructions_untrusted=bool(system_prompt_page_roots),
+                presented_goal=presented_goal,
+                goal_sources=audit_goal_sources,
                 terminate_premise_check=not is_custom_llm_key(llm_caller.original_llm_key),
                 # Unfenced across both populations, unlike the settle probe above: that fence exists
                 # to keep a RENDERING wait off the bare arm, and this asks a different question. The
