@@ -208,6 +208,10 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/api/v2/otp-bound/tasks/",
                 "/api/v1/otp-bound/workflows/wpid_1/run",
                 "/v1/otp-bound/workflows/runs/wr_1/retry",
+                "/v1/agents/wpid_1/validate",
+                "/v1/desktop-machines/dm_1/workflow-runs",
+                "/v1/prompts/improve",
+                "/v1/scripts/s_1/review",
             )
         ),
         (
@@ -219,6 +223,13 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
         (
             "POST",
             "/v1/workflows",
+            '{"title":"t","parameters":{"name":"Jane Doe"}}',
+            {"title": REDACTED, "parameters": REDACTED},
+        ),
+        ("PUT", "/api/v1/workflows/wpid_1", '{"title":"sample"}', {"title": REDACTED}),
+        (
+            "POST",
+            "/v1/folders",
             '{"title":"t","parameters":{"name":"Jane Doe"}}',
             {"title": "t", "parameters": {"name": "Jane Doe"}},
         ),
