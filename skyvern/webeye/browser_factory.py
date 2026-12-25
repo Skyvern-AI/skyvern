@@ -870,6 +870,13 @@ class BrowserContextFactory:
         return str(uuid.uuid4())
 
     @staticmethod
+    def records_har() -> bool:
+        if settings.BROWSER_HAR_RECORDING_ENABLED:
+            return True
+        context = current()
+        return context is not None and context.organization_id in settings.BROWSER_HAR_RECORDING_FOR
+
+    @staticmethod
     def update_chromium_browser_preferences(
         user_data_dir: str,
         download_dir: str,
@@ -900,7 +907,7 @@ class BrowserContextFactory:
         today = datetime.utcnow().strftime("%Y-%m-%d")
         video_dir = get_current_run_dir(settings.VIDEO_PATH) or f"{settings.VIDEO_PATH}/{today}"
         har_dir: str | None = None
-        if settings.BROWSER_HAR_RECORDING_ENABLED:
+        if BrowserContextFactory.records_har():
             har_folder = get_current_run_dir(settings.HAR_PATH) or f"{settings.HAR_PATH}/{today}"
             har_dir = f"{har_folder}/{BrowserContextFactory.get_subdir()}.har"
 

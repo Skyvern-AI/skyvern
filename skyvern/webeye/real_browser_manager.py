@@ -2413,10 +2413,10 @@ class RealBrowserManager(BrowserManager):
         workflow_id: str = "",
         workflow_run_id: str = "",
     ) -> bytes:
-        if not settings.BROWSER_HAR_RECORDING_ENABLED:
+        path = browser_state.browser_artifacts.har_path if browser_state else None
+        if not settings.BROWSER_HAR_RECORDING_ENABLED and not path:
             return b""
         if browser_state:
-            path = browser_state.browser_artifacts.har_path
             if path and os.path.exists(path=path):
                 with open(path, "rb") as f:
                     har_data = f.read()
