@@ -2813,8 +2813,8 @@ class AgentFunction:
         """Creation failed after this context was created, so no run ever acquired it. OSS no-op."""
 
     def on_raw_har_read(self, path: str, driver: Playwright | None) -> None:
-        """Nothing reads the unmasked HAR file after this. Self-hosted installations keep it.
-        The driver that wrote it may still be running after a cancelled close."""
+        """Nothing reads the unmasked HAR file after this, but the driver that wrote it may still be running after a
+        cancelled close. Self-hosted installations keep the file."""
 
     async def on_run_har_captured(
         self,

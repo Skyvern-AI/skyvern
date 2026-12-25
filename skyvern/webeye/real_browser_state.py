@@ -2365,13 +2365,20 @@ class RealBrowserState(BrowserState):
             drop_stale_recording()
 
     @staticmethod
-    def _take_network_recording(artifacts: BrowserArtifacts, driver: Playwright | None = None) -> None:
+    async def _take_network_recording(artifacts: BrowserArtifacts, driver: Playwright | None = None) -> None:
         if not (path := artifacts.har_path):
             return
-        if artifacts._network_recording is not None:
-            with contextlib.suppress(OSError):
-                artifacts._network_recording = Path(path).read_bytes()
-        app.AGENT_FUNCTION.on_raw_har_read(path, driver)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                if artifacts._network_recording is not None:
+                    recording = await asyncio.to_thread(Path(path).read_bytes)
+                    # A run can take the recording during the read.
+                    if artifacts._network_recording is not None:
+                        artifacts._network_recording = recording
+        except OSError:
+            LOG.warning("Failed to read the network recording", exc_info=True)
+        finally:
+            app.AGENT_FUNCTION.on_raw_har_read(path, driver)
 
     def _recording_close_guard(self) -> contextlib.AbstractAsyncContextManager[None]:
         # A second close would read the network recording, and stop its driver, while the first one still writes it.
@@ -2393,10 +2400,10 @@ class RealBrowserState(BrowserState):
                         await persist_session_cookies(context, artifacts._local_profile_working_dir, strict=True)
                     self._expect_runtime_end("context_recreation", context)
                     await context.close()
-                    self._take_network_recording(artifacts)
                     artifacts._local_profile_context_closed = True
+                    self.browser_context = None
+                    await self._take_network_recording(artifacts)
                 self._sessionless_init_script_registrations = []
-                self.browser_context = None
                 await self.set_working_page(None)
                 return True
         except Exception:
@@ -2588,7 +2595,7 @@ class RealBrowserState(BrowserState):
                 # A driver that is still writing can recreate the file after deletion. A cancelled close skips the
                 # driver's stop, so the hook gets the driver too, unless the caller keeps it.
                 if artifacts is not None:
-                    self._take_network_recording(artifacts, None if release_driver is False else driver)
+                    await self._take_network_recording(artifacts, None if release_driver is False else driver)
 
     async def _close(
         self,
