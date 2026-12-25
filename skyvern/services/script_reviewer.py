@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import re
 from typing import Literal, Sequence
@@ -72,65 +71,6 @@ async def load_filtered_run_param_values(workflow_run_id: str) -> dict[str, str]
 
 class AutoFixMissingElseGoalError(ValueError):
     """Raised when an auto-injected else-branch element_fallback would need a navigation_goal but none exists."""
-
-
-@dataclasses.dataclass(frozen=True)
-class BlockReviewResult:
-    """Result of reviewing a single block, carrying the code and LLM artifacts."""
-
-    code: str
-    original_prompt: str
-    """The initial prompt sent to the LLM, containing full fallback episode context,
-    DOM snapshots, and review instructions."""
-    final_prompt: str
-    """The prompt that produced the accepted code. Same as original_prompt on first
-    attempt; on retry this is the retry prompt with validation error context."""
-    llm_response_raw: str
-
-
-async def store_review_artifacts(
-    organization_id: str,
-    script_id: str,
-    script_version: int,
-    review_results: dict[str, BlockReviewResult],
-) -> None:
-    """Store reviewer prompt/response artifacts for each reviewed block.
-
-    Failures are logged as warnings but never propagate — artifact persistence
-    must not block the review pipeline.
-    """
-    for block_label, result in review_results.items():
-        try:
-            await app.ARTIFACT_MANAGER.create_script_file_artifact(
-                organization_id=organization_id,
-                script_id=script_id,
-                script_version=script_version,
-                file_path=f"review/{block_label}_prompt.txt",
-                data=result.original_prompt.encode("utf-8"),
-            )
-            # Store retry prompt separately if the reviewer retried (validation failure)
-            if result.final_prompt != result.original_prompt:
-                await app.ARTIFACT_MANAGER.create_script_file_artifact(
-                    organization_id=organization_id,
-                    script_id=script_id,
-                    script_version=script_version,
-                    file_path=f"review/{block_label}_retry_prompt.txt",
-                    data=result.final_prompt.encode("utf-8"),
-                )
-            await app.ARTIFACT_MANAGER.create_script_file_artifact(
-                organization_id=organization_id,
-                script_id=script_id,
-                script_version=script_version,
-                file_path=f"review/{block_label}_response.json",
-                data=result.llm_response_raw.encode("utf-8"),
-            )
-        except Exception:
-            LOG.warning(
-                "Failed to store reviewer artifacts",
-                block_label=block_label,
-                script_id=script_id,
-                exc_info=True,
-            )
 
 
 # Exhaustive allowlist of valid page.* API references.
@@ -546,10 +486,10 @@ class ScriptReviewer:
         historical_episodes: list[ScriptFallbackEpisode] | None = None,
         run_parameter_values: dict[str, str] | None = None,
         user_instructions: str | None = None,
-    ) -> dict[str, BlockReviewResult] | None:
+    ) -> dict[str, str] | None:
         """Review fallback episodes and generate updated code for affected blocks.
 
-        Returns {block_label: BlockReviewResult} or None if review fails.
+        Returns {block_label: updated_code} or None if review fails.
         """
         if not episodes:
             return None
@@ -620,7 +560,7 @@ class ScriptReviewer:
                 episodes_by_block[episode.block_label] = []
             episodes_by_block[episode.block_label].append(episode)
 
-        updated_blocks: dict[str, BlockReviewResult] = {}
+        updated_blocks: dict[str, str] = {}
 
         for block_label, block_episodes in episodes_by_block.items():
             try:
@@ -661,14 +601,14 @@ class ScriptReviewer:
         user_instructions: str,
         episodes: list[ScriptFallbackEpisode] | None = None,
         run_parameter_values: dict[str, str] | None = None,
-    ) -> dict[str, BlockReviewResult] | None:
+    ) -> dict[str, str] | None:
         """Review script blocks using user-provided instructions.
 
         When episodes are available, they are included as context for the LLM.
         When no episodes are available, the reviewer works from the existing code
         and the user's instructions alone.
 
-        Returns {block_label: BlockReviewResult} or None if review fails.
+        Returns {block_label: updated_code} or None if review fails.
         """
         if episodes:
             return await self.review_fallback_episodes(
@@ -697,7 +637,7 @@ class ScriptReviewer:
             )
             return None
 
-        updated_blocks: dict[str, BlockReviewResult] = {}
+        updated_blocks: dict[str, str] = {}
         for block_label, existing_code in block_codes.items():
             try:
                 result = await self._review_block(
@@ -1049,11 +989,10 @@ class ScriptReviewer:
         preloaded_code: str | None = None,
         historical_run_params: dict[str, dict[str, str]] | None = None,
         block_criteria: dict[str, str | dict[str, str] | None] | None = None,
-    ) -> BlockReviewResult | None:
+    ) -> str | None:
         """Review a single block's fallback episodes and generate updated code.
 
-        Returns a BlockReviewResult with the code, prompt, and raw LLM response,
-        or None if review fails.
+        Returns the updated code, or None if review fails.
         """
         LOG.info(
             "ScriptReviewer: starting block review",
@@ -1550,15 +1489,7 @@ class ScriptReviewer:
                         marker_ids=applied_marker_ids[:10],
                     )
 
-                return BlockReviewResult(
-                    code=updated_code,
-                    original_prompt=reviewer_prompt,
-                    final_prompt=current_prompt,
-                    llm_response_raw=json.dumps(
-                        llm_response if not isinstance(llm_response, str) else {"raw": llm_response},
-                        default=str,
-                    ),
-                )
+                return updated_code
 
             except Exception:
                 LOG.exception(

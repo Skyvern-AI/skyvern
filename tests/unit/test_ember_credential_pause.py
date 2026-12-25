@@ -140,7 +140,9 @@ from skyvern.forge.sdk.schemas.credentials import (
     PasswordCredential,
     TotpType,
 )
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.ember import (
+    CredentialRegistration,
     EmberCredentialGenerateRequest,
     EmberCredentialGenerateResult,
     EmberCredentialPauseResolvedUpdate,
@@ -582,6 +584,7 @@ async def test_response_racing_in_at_the_timeout_instant_is_rescued(monkeypatch:
         *,
         cache: _FakeCache,
         watch_steer: bool = True,
+        keep_missing_login: bool = False,
     ) -> None:
         # Simulates resolve_credential_pause's lock-protected write landing in
         # the same instant the waiter's own poll loop concludes None.
@@ -1248,19 +1251,25 @@ async def test_route_404_when_no_active_pause_record(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_route_403_when_resume_token_mismatches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A leaked/guessed turn+chat id without the frame's token is rejected."""
+@pytest.mark.parametrize(
+    ("wrong_field", "expected_status"),
+    [
+        ({"resume_token": "tok-wrong"}, status.HTTP_403_FORBIDDEN),
+        ({"chat_id": "chat-foreign"}, status.HTTP_404_NOT_FOUND),
+    ],
+)
+async def test_route_rejects_a_response_with_a_wrong_token_or_chat(
+    monkeypatch: pytest.MonkeyPatch, wrong_field: dict[str, str], expected_status: int
+) -> None:
+    """A leaked or guessed turn id without the frame's own token and chat cannot answer the pause."""
     cache = _FakeCache()
-    _seed_active_pause(cache, "org-1", "chat-1", "turn-1", "tok-real")
+    _seed_active_pause(cache, "org-1", "chat-1", "turn-1", "tok-1")
     monkeypatch.setattr(app._inst, "CACHE", cache, raising=False)
     organization = SimpleNamespace(organization_id="org-1")
 
     with pytest.raises(HTTPException) as excinfo:
-        await ember_credential_response(
-            _response_request(action="skip", resume_token="tok-wrong"),
-            organization=organization,
-        )
-    assert excinfo.value.status_code == status.HTTP_403_FORBIDDEN
+        await ember_credential_response(_response_request(action="skip", **wrong_field), organization=organization)
+    assert excinfo.value.status_code == expected_status
     assert credential_response_cache_key("org-1", "chat-1", "turn-1") not in cache.store
 
 
@@ -1283,22 +1292,6 @@ async def test_route_rejects_bad_token_before_looking_up_credential_id(monkeypat
         )
     assert excinfo.value.status_code == status.HTTP_403_FORBIDDEN
     lookup.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_route_404_when_chat_id_does_not_match_the_pause(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The pause is keyed by chat+turn: a response with the right turn but a foreign chat misses it."""
-    cache = _FakeCache()
-    _seed_active_pause(cache, "org-1", "chat-1", "turn-1", "tok-1")
-    monkeypatch.setattr(app._inst, "CACHE", cache, raising=False)
-    organization = SimpleNamespace(organization_id="org-1")
-
-    with pytest.raises(HTTPException) as excinfo:
-        await ember_credential_response(
-            _response_request(action="skip", chat_id="chat-foreign"),
-            organization=organization,
-        )
-    assert excinfo.value.status_code == status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.asyncio
@@ -1591,24 +1584,28 @@ def _tool_ctx(
     return ctx
 
 
-async def _ask(ctx: EmberContext, login_page_url: str = "https://portal.example.com/login") -> dict[str, Any]:
-    return await _request_credential(login_page_url, "This site needs a sign-in.", ctx)
+async def _ask(
+    ctx: EmberContext, login_page_url: str = "https://portal.example.com/login", *, generate: bool = False
+) -> dict[str, Any]:
+    registration = CredentialRegistration(**_REGISTRATION) if generate else None
+    return await _request_credential(login_page_url, "This site needs a sign-in.", ctx, registration=registration)
 
 
-def test_connected_resume_stamps_the_single_ask_origin() -> None:
-    policy = _ask_origin_policy("https://portal.example.com/login")
+@pytest.mark.parametrize(
+    ("ask_urls", "stamped"),
+    [
+        (["https://portal.example.com/login"], {"cred_1": "https://portal.example.com/login"}),
+        (["https://portal.example.com/login", "https://other.example.com/login"], {}),
+    ],
+)
+def test_connected_resume_stamps_an_origin_only_when_the_ask_names_one(
+    ask_urls: list[str], stamped: dict[str, str]
+) -> None:
+    policy = _ask_origin_policy(*ask_urls)
 
     credential_pause_module.apply_connected_credential_to_policy(make_ember_context(), policy, _make_credential())
 
-    assert policy.live_page_admitted_urls == {"cred_1": "https://portal.example.com/login"}
-
-
-def test_connected_resume_stamps_nothing_when_the_ask_spans_several_origins() -> None:
-    policy = _ask_origin_policy("https://portal.example.com/login", "https://other.example.com/login")
-
-    credential_pause_module.apply_connected_credential_to_policy(make_ember_context(), policy, _make_credential())
-
-    assert policy.live_page_admitted_urls == {}
+    assert policy.live_page_admitted_urls == stamped
 
 
 @pytest.mark.asyncio
@@ -2159,15 +2156,20 @@ async def test_the_card_requires_a_real_sign_in_url(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ask", ["ordinary", "generate_on_a_redacted_turn", "generate_unsupported_by_client"])
 async def test_the_tool_reports_unavailable_with_a_prose_fallback_when_the_card_cannot_render(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, ask: str
 ) -> None:
     ctx = _tool_ctx(monkeypatch)
     ctx.client_supports_credential_pause = False
+    if ask == "generate_on_a_redacted_turn":
+        ctx.client_supports_credential_generation = True
+        ctx.request_policy = _redacted_secret_policy("https://portal.example.com/login")
 
-    result = await _ask(ctx)
+    result = await _ask(ctx, generate=ask != "ordinary")
 
     assert result["status"] == "unavailable"
+    assert "registration" not in result["detail"]
     assert "Credentials page" in result["fallback"]
     assert ctx.request_policy.credential_ask_login_page_urls == []
     ctx.stream.send.assert_not_awaited()
@@ -2426,12 +2428,15 @@ async def test_a_raw_secret_turn_opens_no_card_without_a_site_the_user_gave(
     monkeypatch: pytest.MonkeyPatch, site_urls: tuple[str, ...], handling: str, model_url: str
 ) -> None:
     ctx = _tool_ctx(monkeypatch, _answered_cache("connected", "cred_1"))
+    ctx.client_supports_credential_generation = True
     ctx.request_policy = _redacted_secret_policy(*site_urls)
     ctx.request_policy.raw_secret_handling = handling
 
     result = await _ask(ctx, model_url)
+    generate_result = await _ask(ctx, model_url, generate=True)
 
     assert result["ok"] is False
+    assert generate_result == result
     ctx.stream.send.assert_not_awaited()
     assert ctx.credential_pause_used is False
     assert ctx.request_policy.credential_ask_login_page_urls == []
@@ -2572,23 +2577,134 @@ async def test_a_credential_with_no_authenticator_raises_an_update_card_naming_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("email_code_setup", [False, True])
 async def test_an_update_card_answered_with_another_credential_is_not_honored(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, email_code_setup: bool
 ) -> None:
     cache = _FakeCache()
     ctx = _tool_ctx(monkeypatch, cache)
+    ctx.client_supports_credential_email_setup = True
     credential = wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
     ctx.request_policy.resolved_credentials = [credential]
     policy_before = deepcopy(ctx.request_policy)
-    app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=[_make_credential("cred_2")])
-    ctx.stream.send = AsyncMock(side_effect=_answer_each_card(cache, [("connected", "cred_2")]))
+    app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=[_make_credential("cred_1")])
+    monkeypatch.setattr(app.AGENT_FUNCTION, "managed_address_setup", AgentFunction().managed_address_setup)
+    answer_wrong = _answer_each_card(cache, [("connected", "cred_2")])
+    answer_skip = _answer_each_card(cache, [("skip", None)])
+    refusals: list[int] = []
 
-    result = await _call_ask_tool(ctx, credential_id="cred_1")
+    async def send(card: EmberCredentialRequiredUpdate | EmberCredentialPauseResolvedUpdate) -> bool:
+        if card.type == EmberStreamMessageType.CREDENTIAL_REQUIRED:
+            with pytest.raises(CredentialPauseRejection) as rejected:
+                await answer_wrong(card)
+            refusals.append(rejected.value.status_code)
+        return await answer_skip(card)
 
-    assert result["status"] == "unanswered"
-    assert "credential_id" not in result
+    ctx.stream.send = AsyncMock(side_effect=send)
+
+    result = await _call_ask_tool(ctx, credential_id="cred_1", email_code_setup=email_code_setup)
+
+    assert (refusals, result["status"]) == ([status.HTTP_409_CONFLICT], "skipped")
     assert ctx.request_policy == policy_before
-    assert _sent_resolutions(ctx) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("on_answer", "status_after", "reason_after", "expected"),
+    [
+        ("use", "ready", None, ("answered", "ready", None)),
+        ("use", "setup_required", "address_detached", ("answered", "setup_required", "address_detached")),
+        ("use", "unavailable", "address_disabled", ("answered", "unavailable", "address_disabled")),
+        ("use", "unavailable", "check_failed", ("answered", "unavailable", "check_failed")),
+        ("use_while_reloading", "ready", None, ("answered", "ready", None)),
+        ("lose_access", "ready", None, ("not_chosen", "unavailable", "login_not_accessible")),
+        ("lose_permission", "ready", None, ("not_chosen", "unavailable", "login_not_accessible")),
+        ("skip", "ready", None, ("skipped", "ready", None)),
+        ("expire", "ready", None, ("unanswered", "ready", None)),
+    ],
+)
+async def test_an_email_setup_card_chooses_the_login_only_when_the_user_answers_with_it(
+    monkeypatch: pytest.MonkeyPatch,
+    on_answer: str,
+    status_after: str,
+    reason_after: str | None,
+    expected: tuple[str, str, str | None],
+) -> None:
+    """Catches binding a login the user skipped, lost access to, or left, and misreporting its address."""
+    cache = _FakeCache()
+    ctx = _tool_ctx(monkeypatch, cache)
+    ctx.client_supports_credential_email_setup = True
+    if on_answer == "expire":
+        ctx.ember_config = EmberConfig(credential_pause_enabled=True, credential_pause_timeout_seconds=1)
+    ctx.stream.is_disconnected = AsyncMock(return_value=on_answer == "use_while_reloading")
+    ctx.client_supports_credential_pause_recovery = True
+    ctx.credential_recovery_token_digest = credential_pause_module.credential_recovery_token_digest("a" * 64)
+    ctx.request_policy.choose_credential(_make_credential("cred_earlier"))
+    login = _make_credential("cred_1").model_copy(
+        update={"has_totp_seed": False, "totp_type": TotpType.EMAIL, "totp_identifier": "box-1@example.test"}
+    )
+    _stub_credential_lookup(monkeypatch, login)
+    setup = ManagedAddressSetup(status="setup_required")
+
+    async def managed_address_setup(*_: object) -> ManagedAddressSetup:
+        return setup
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "managed_address_setup", managed_address_setup)
+    policy_before = deepcopy(ctx.request_policy)
+    checked: list[EmberCredentialResponseResult] = []
+    after_reload: list[EmberCredentialRequiredUpdate] = []
+
+    async def send(card: EmberCredentialRequiredUpdate | EmberCredentialPauseResolvedUpdate) -> bool:
+        nonlocal setup
+        if card.type != EmberStreamMessageType.CREDENTIAL_REQUIRED:
+            return True
+        checked.append(
+            await ember_credential_response(
+                _response_request(action="check_email_setup", resume_token=card.resume_token, credential_id="cred_2"),
+                organization=SimpleNamespace(organization_id="org-1"),
+            )
+        )
+        after_reload.extend(
+            await credential_pause_module.pending_credential_requests("org-1", "chat-1", ["turn-1"], "a" * 64)
+        )
+        setup = ManagedAddressSetup(status=status_after, reason=reason_after)
+        if on_answer != "expire":
+            answer = ("skip", None) if on_answer == "skip" else ("connected", "cred_1")
+            await _answer_each_card(cache, [answer])(card)
+        if on_answer == "lose_access":
+            app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=[])
+        elif on_answer == "lose_permission":
+            refuse = AsyncMock(side_effect=PermissionError("folder"))
+            monkeypatch.setattr(app.AGENT_FUNCTION, "enforce_credential_use", refuse)
+        return True
+
+    ctx.stream.send = AsyncMock(side_effect=send)
+
+    result = await _call_ask_tool(ctx, credential_id="cred_1", email_code_setup=True)
+
+    [card] = _sent_cards(ctx)
+    assert (card.reason, card.credential_refs) == ("credential_email_setup", ["cred_1"])
+    assert after_reload == [card]
+    [read] = checked
+    assert (read.result, read.email_setup) == (
+        "email_setup",
+        ManagedAddressSetup(status="setup_required", code_method="email"),
+    )
+    reported = result["email_code_setup"]
+    assert (result["status"], reported["setup_status"], reported["reason"]) == expected
+    assert "box-1@example.test" not in json.dumps(result) + card.model_dump_json() + read.model_dump_json()
+    if result["status"] != "answered":
+        assert ctx.request_policy == policy_before
+        assert credential_pause_module.credential_pause_receipt(ctx) is None
+    else:
+        assert ctx.request_policy.current_turn_named_credential_ids == {"cred_1"}
+        assert ctx.request_policy.latest_chosen_credential_id() == "cred_1"
+        assert ctx.request_policy.live_page_admitted_urls == policy_before.live_page_admitted_urls
+        assert ctx.credential_pause_used
+        assert credential_pause_module.credential_pause_receipt(ctx)["credentialId"] == "cred_1"
+    if on_answer == "expire":
+        on_answer = "use"
+        assert (await _call_ask_tool(ctx, credential_id="cred_1", email_code_setup=True))["status"] == "answered"
 
 
 @pytest.mark.asyncio
@@ -3967,7 +4083,10 @@ async def test_registration_ask_on_an_origin_recovery_handback_after_a_generate_
 
     handback = await _call_ask_tool(ctx, login_page_url=f"{_IDP_ORIGIN}/login", registration=_REGISTRATION)
 
-    assert handback["status"] == "already_generated"
+    ctx.request_policy = _redacted_secret_policy("https://portal.example.com/login")
+    redacted_reask = await _call_ask_tool(ctx, registration=_REGISTRATION)
+
+    assert (handback["status"], redacted_reask["status"]) == ("already_generated", "already_generated")
     assert len(_sent_cards(ctx)) == 1
     assert (vault.stored, len(vault.passwords)) == (1, 1)
     assert ctx.credential_origin_recovery == _PENDING
@@ -4066,58 +4185,79 @@ async def test_registration_card_answered_with_a_saved_login_does_not_report_it_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("registration", "expected"),
+    ("arguments", "expected"),
     [
-        ({**_REGISTRATION, "password_length": 23}, "unsupported_constraints"),
-        ({**_REGISTRATION, "password_length": 129}, "unsupported_constraints"),
-        ({**_REGISTRATION, "username": " "}, None),
+        ({"registration": {**_REGISTRATION, "password_length": 23}}, "unsupported_constraints"),
+        ({"registration": {**_REGISTRATION, "password_length": 129}}, "unsupported_constraints"),
+        ({"registration": {**_REGISTRATION, "username": " "}}, None),
+        ({"registration": _REGISTRATION, "credential_id": "cred_1"}, None),
     ],
 )
 async def test_registration_ask_outside_the_typed_bounds_raises_no_card(
-    monkeypatch: pytest.MonkeyPatch, registration: dict[str, Any], expected: str | None
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any], expected: str | None
 ) -> None:
     ctx = _tool_ctx(monkeypatch)
     ctx.client_supports_credential_generation = True
 
-    result = await _call_ask_tool(ctx, registration=registration)
+    result = await _call_ask_tool(ctx, **arguments)
 
-    assert result.get("status") == expected
+    assert (result["ok"], result.get("status")) == (expected is not None, expected)
     assert "fallback" not in result and "next" not in result
     assert _sent_cards(ctx) == []
     assert ctx.credential_pause_used is False
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_pending", [False, True])
 async def test_registration_ask_is_unavailable_when_the_client_cannot_generate(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, recovery_pending: bool
 ) -> None:
-    ctx = _tool_ctx(monkeypatch)
+    ctx = _recovery_ctx(monkeypatch, _FakeCache()) if recovery_pending else _tool_ctx(monkeypatch)
     ctx.client_supports_credential_generation = False
+    origin = _IDP_ORIGIN if recovery_pending else "https://portal.example.com"
 
-    result = await _call_ask_tool(ctx, registration=_REGISTRATION)
+    result = await _call_ask_tool(ctx, login_page_url=f"{origin}/signup?plan=1", registration=_REGISTRATION)
 
-    assert result["status"] == "unavailable"
+    assert (result["ok"], result["status"]) == (True, "unavailable")
     assert "fallback" not in result and "next" not in result
+    assert "secret" not in result["detail"]
     assert _sent_cards(ctx) == []
+    assert ctx.credential_origin_recovery == (_PENDING if recovery_pending else None)
+    assert ctx.credential_origin_refusals == set()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conflict", ["credential_id", "raw_secret"])
-async def test_registration_ask_is_refused_beside_a_credential_id_or_on_a_secret_turn(
-    monkeypatch: pytest.MonkeyPatch, conflict: str
+async def test_a_generate_ask_on_a_redacted_turn_creates_nothing_and_the_ordinary_card_then_connects(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx = _tool_ctx(monkeypatch)
+    """Catches generation left on for a redacted turn, or its refusal using up the ordinary card."""
+    cache = _FakeCache()
+    ctx = _tool_ctx(monkeypatch, cache)
     ctx.client_supports_credential_generation = True
-    extra: dict[str, Any] = {}
-    if conflict == "credential_id":
-        extra["credential_id"] = "cred_1"
-    else:
-        ctx.request_policy = _redacted_secret_policy("https://portal.example.com/login")
+    ctx.request_policy = _redacted_secret_policy("https://portal.example.com/signup?invite=abc")
+    saved = _make_credential("cred_saved", "Saved login")
+    _registration_database(monkeypatch, saved)
+    vault = _RegistrationVault(saved)
+    vault.install(monkeypatch)
+    ctx.stream.send.side_effect = _answer_each_card(cache, [("connected", "cred_saved")])
+    signup_url = "https://portal.example.com/signup?invite=abc"
 
-    result = await _call_ask_tool(ctx, registration=_REGISTRATION, **extra)
+    refused = await _call_ask_tool(ctx, login_page_url=signup_url, registration=_REGISTRATION)
 
-    assert result["ok"] is False
+    assert (refused["ok"], refused["status"]) == (True, "unavailable")
+    assert "registration" in refused["detail"] and "secret" in refused["detail"]
+    assert "portal.example" not in str(refused)
+    assert "fallback" not in refused and "next" not in refused
     assert _sent_cards(ctx) == []
+    assert ctx.credential_pause_used is False
+    assert ctx.request_policy.credential_ask_login_page_urls == []
+
+    connected = await _call_ask_tool(ctx, login_page_url=signup_url)
+
+    [card] = _sent_cards(ctx)
+    assert (card.registration, card.login_page_urls) == (None, ["https://portal.example.com"])
+    assert (connected["status"], connected["credential_id"]) == ("connected", "cred_saved")
+    assert (vault.prepared, vault.stored, vault.passwords) == (0, 0, [])
 
 
 def _readback_credential(credential_id: str, **update: Any) -> Credential:

@@ -133,6 +133,7 @@ from skyvern.forge.sdk.db.utils import (
     convert_to_workflow_run,
     convert_to_workflow_run_output_parameter,
     convert_to_workflow_run_parameter,
+    load_workflow_definition,
     prefer_capped_columns,
     serialize_proxy_location,
 )
@@ -155,7 +156,6 @@ from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, Workf
 from skyvern.forge.sdk.workflow.models.workflow import (
     MIXED_RUN_DEFINITION_DIGEST,
     Workflow,
-    WorkflowDefinition,
     WorkflowRun,
     WorkflowRunOutputParameter,
     WorkflowRunParameter,
@@ -3304,7 +3304,11 @@ class WorkflowRunsRepository(BaseRepository):
                     workflow_definition = None
                     if workflow is not None:
                         try:
-                            workflow_definition = WorkflowDefinition.model_validate(workflow.workflow_definition)
+                            workflow_definition = load_workflow_definition(
+                                workflow.workflow_definition,
+                                workflow_id=workflow.workflow_id,
+                                created_at=workflow.created_at,
+                            )
                         except ValidationError:
                             pass
                     await clear_credential_selections_for_retry(
@@ -3467,7 +3471,9 @@ class WorkflowRunsRepository(BaseRepository):
             return convert_to_workflow_run(workflow_run)
 
     @db_operation("get_blocking_sequential_workflow_run")
-    async def get_blocking_sequential_workflow_run(self, workflow_run_id: str) -> WorkflowRun | None:
+    async def get_blocking_sequential_workflow_run(
+        self, workflow_run_id: str, *, sequential_key: str | None = None
+    ) -> WorkflowRun | None:
         # Sequential-execution gate: returns the earliest-queued run that shares this run's
         # sequential identity and is still in flight (queued/running/paused) and was queued
         # before it, or None when this run is clear to start. A direct scan over all
@@ -3476,11 +3482,13 @@ class WorkflowRunsRepository(BaseRepository):
         # Ordering uses queued_at, not created_at: it is stamped at enqueue (before Temporal
         # submission) so it reflects submit order. The no-double-start guarantee rests on the
         # strict total order over (queued_at, workflow_run_id) below, not on any lock.
+        # ``sequential_key`` asks the same question as if the run held that key.
         async with self.Session() as session:
             run = (await session.scalars(select(WorkflowRunModel).filter_by(workflow_run_id=workflow_run_id))).first()
             if run is None:
                 return None
 
+            run_sequential_key = sequential_key or run.sequential_key
             self_forced = False
             if run.browser_session_id and not run.debug_session_id:
                 try:
@@ -3538,11 +3546,11 @@ class WorkflowRunsRepository(BaseRepository):
                             ),
                         )
                     )
-                elif run.sequential_key:
+                elif run_sequential_key:
                     lanes.append(
                         and_(
                             WorkflowRunModel.workflow_permanent_id == run.workflow_permanent_id,
-                            WorkflowRunModel.sequential_key == run.sequential_key,
+                            WorkflowRunModel.sequential_key == run_sequential_key,
                             or_(
                                 WorkflowRunModel.browser_session_id.is_(None),
                                 WorkflowRunModel.sequential_credential_id.isnot(None),
@@ -3554,10 +3562,10 @@ class WorkflowRunsRepository(BaseRepository):
                 lane_queries = [query.filter_by(browser_session_id=run.browser_session_id)]
             elif run.browser_address:
                 lane_queries = [query.filter_by(browser_address=run.browser_address)]
-            elif run.sequential_key:
+            elif run_sequential_key:
                 keyed = query.filter_by(
                     workflow_permanent_id=run.workflow_permanent_id,
-                    sequential_key=run.sequential_key,
+                    sequential_key=run_sequential_key,
                 )
                 # A non-forced run splits the existing lane into index-eligible candidates.
                 lane_queries = [keyed] if self_forced else list(_noncredential_lane_variants(keyed))
@@ -4508,6 +4516,56 @@ class WorkflowRunsRepository(BaseRepository):
                 query = query.filter(WorkflowRunModel.organization_id == organization_id)
             workflow_runs = (await session.scalars(query)).all()
             return [convert_to_workflow_run(run) for run in workflow_runs]
+
+    @db_operation("get_small_workflow_run_output_parameters")
+    async def get_small_workflow_run_output_parameters(
+        self, workflow_run_id: str, max_text_length: int
+    ) -> list[WorkflowRunOutputParameter] | None:
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            length: ColumnElement[int] = func.length(cast(model.value, Text))
+            if session.bind.dialect.name == "postgresql":
+                length = case((func.pg_column_size(model.value) > max_text_length, max_text_length + 1), else_=length)
+            total = (
+                select(func.coalesce(func.sum(length), 0).label("size"))
+                .where(model.workflow_run_id == workflow_run_id)
+                .subquery()
+            )
+            query = (
+                select(total.c.size, model)
+                .select_from(total)
+                .outerjoin(model, and_(model.workflow_run_id == workflow_run_id, total.c.size <= max_text_length))
+                .order_by(model.created_at)
+            )
+            rows = (await session.execute(query)).all()
+            if rows[0][0] > max_text_length:
+                return None
+            return [
+                convert_to_workflow_run_output_parameter(parameter, self.debug_enabled)
+                for _, parameter in rows
+                if parameter is not None
+            ]
+
+    @db_operation("stream_workflow_run_output_texts", expected_errors=(OSError,))
+    async def stream_workflow_run_output_texts(
+        self, workflow_run_id: str, receive: Callable[[str, datetime, str | None], Awaitable[None]]
+    ) -> None:
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            try:
+                rows = await session.stream(
+                    select(model.output_parameter_id, model.created_at, cast(model.value, Text))
+                    .where(model.workflow_run_id == workflow_run_id)
+                    .order_by(model.created_at)
+                    .execution_options(yield_per=1)
+                )
+                async for output_parameter_id, created_at, text in rows:
+                    await receive(output_parameter_id, created_at, text)
+                    del text
+            finally:
+                if session.bind.dialect.name == "postgresql":
+                    # A pooled Postgres connection keeps a receive buffer as large as its largest row.
+                    await session.invalidate()
 
     @db_operation("get_workflow_run_output_parameters")
     async def get_workflow_run_output_parameters(

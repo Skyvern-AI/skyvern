@@ -98,6 +98,10 @@ class FakeUploadedFilesRepository:
             and row.deleted_at is None
         ]
 
+    async def get_attachable_uploaded_file_ids(self, file_ids: list[str], organization_id: str) -> set[str]:
+        rows = await self.get_uploaded_files_by_ids(file_ids, organization_id)
+        return {row.file_id for row in rows if row.run_id is None}
+
     async def get_uploaded_files_for_run(self, run_id: str) -> list[UploadedFile]:
         return [row for row in self.rows.values() if row.run_id == run_id and row.deleted_at is None]
 

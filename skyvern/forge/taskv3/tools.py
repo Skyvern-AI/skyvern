@@ -42,13 +42,17 @@ from urllib.parse import unquote, urlparse
 
 import structlog
 from PIL import Image, ImageDraw
-from playwright.async_api import BrowserContext, Download, ElementHandle, Frame, Page, Request, Response
+from playwright.async_api import BrowserContext, ElementHandle, Frame, JSHandle, Page, Request, Response
 
 from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, BROWSER_PAGE_CLOSE_TIMEOUT
 from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge import app
-from skyvern.forge.sdk.api.files import normalize_download_identity, resolve_run_download_id
+from skyvern.forge.sdk.api.files import (
+    normalize_download_identity,
+    resolve_run_download_id,
+    wait_for_pending_renames,
+)
 from skyvern.forge.sdk.artifact.storage.base import (
     get_download_retry_started_at,
     is_cell_download_session,
@@ -103,9 +107,10 @@ from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     BLOCKING_LAYER_DATA_KEY,
     CLICK_DISPATCHED_DATA_KEY,
+    CLICK_TOOL_NAMES,
     CREDENTIAL_RELEASE_BOUND_GUARD,
     DOWNLOAD_FAILURE_MAX_LINES,
-    DROP_TARGET_DATA_KEY,
+    EFFECT_UNKNOWN_DATA_KEY,
     FILL_TOOLS,
     GUARD_END_DATA_KEY,
     OPENED_LIST_ERROR_CLASSES,
@@ -116,6 +121,7 @@ from skyvern.forge.taskv3.loop import (
     REQUEST_RECORD_DATA_KEY,
     REQUEST_RECORD_PAGE_TEXT_HEADER,
     REQUEST_RECORD_PAGE_TEXT_KEY,
+    SUBMIT_TARGET_DATA_KEY,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
@@ -137,6 +143,7 @@ from skyvern.forge.taskv3.loop import (
     _may_submit,
     current_tool_call_seq,
     current_turn,
+    driver_last_reported,
     mark_is_filler,
     record_click_dispatched,
     record_click_path,
@@ -152,7 +159,12 @@ from skyvern.forge.taskv3.loop import (
     set_request_record_on_error,
     telemetry_hash,
 )
-from skyvern.forge.taskv3.pre_submit_capture import WRITE_FIELD_STATE_JS, UrlDisplay, hide_url_query
+from skyvern.forge.taskv3.pre_submit_capture import (
+    SAVED_SECRET_FIELD_ATTR,
+    WRITE_FIELD_STATE_JS,
+    UrlDisplay,
+    hide_url_query,
+)
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
@@ -164,6 +176,7 @@ from skyvern.forge.taskv3.run_arms import (
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
+from skyvern.webeye import certificate_retry
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS, ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
@@ -188,7 +201,7 @@ from skyvern.webeye.frame_documents import (
     save_frame_document,
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
-from skyvern.webeye.native_downloads import NativeDownloadAttempt
+from skyvern.webeye.native_downloads import NativeDownloadAttempt, suggested_download_name
 from skyvern.webeye.navigation import (
     SelfGetNavigationTarget,
     StartUrlSiteError,
@@ -615,6 +628,95 @@ def _normalize_selector(selector: str) -> str:
     return f'[id="{match.group(1)}"]'
 
 
+def _quoted_text(selector: str) -> str | None:
+    """X of a typed `text="X"`, unescaped as the driver unescapes it; None for any other selector."""
+    stripped = selector.strip()
+    body = stripped.removeprefix("text=")
+    if body == stripped or not _ANY_QUOTED_RE.fullmatch(body):
+        return None
+    return re.sub(r"\\(.)", r"\1", body[1:-1], flags=re.DOTALL)
+
+
+_WHOLE_TEXT_ENGINE = "internal:text="
+
+
+def _whole_text_selector(text: str) -> str:
+    """The selector the driver's `get_by_text(text, exact=True)` builds: the smallest elements whose whole text is `text`.
+    The driver compares a quoted `text=` with one text node at a time, so it misses text split across child elements."""
+    return f"{_WHOLE_TEXT_ENGINE}{json.dumps(text)}s"
+
+
+_DRAWN_WHOLE_TEXT = ">>visible=true"
+
+_HOLDS_ANOTHER_CONTROL = -1
+
+# The driver joins hidden children's text too, so a match is judged by its innerText and by what a press on it would reach.
+# Best effort against a hostile page: this runs in the page's own world, where all it reads, `el.control` too, can be forged.
+_WHOLE_TEXT_MATCH_JS = r"""(els, [text, controls, holdsAnother]) => {
+  const norm = (s) => (s || '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const want = norm(text);
+  const upTo = (node, top) => {
+    const path = [];
+    for (let n = node; n && n !== top; n = n.assignedSlot || n.parentNode || n.host) path.push(n);
+    return path;
+  };
+  const boxOf = (el) => [...el.getClientRects()].find((r) => r.width && r.height);
+  // From what is at the point the driver aims at, the centre of the part of the box on screen, up to el. Null if el is
+  // not under that point.
+  const pathAt = (el) => {
+    const r = boxOf(el);
+    if (!r) return null;
+    const x = (Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2;
+    const y = (Math.max(r.top, 0) + Math.min(r.bottom, innerHeight)) / 2;
+    let hit = null;
+    for (let root = document; root; root = hit.shadowRoot) {
+      const inner = root.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    const path = upTo(hit, el);
+    return hit && !path.includes(document) ? path : null;
+  };
+  // Scrolled only when the box is cut off or covered, as the driver does, because a scroll can close an open menu.
+  const pressPath = (el) => {
+    const r = boxOf(el);
+    const whole = r && r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth;
+    const path = whole ? pathAt(el) : null;
+    if (path) return path;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return pathAt(el);
+  };
+  // A component's own button is drawn around the slotted text, so a control that holds all of the text is not another.
+  const landsOnAnother = (el) => {
+    const path = pressPath(el);
+    if (!path) return false;
+    const words = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) if (norm(walk.currentNode.data)) words.push(upTo(walk.currentNode, el));
+    const another = (n) => n.nodeType === 1 && n !== el.control && n.matches(controls) && !words.every((w) => w.includes(n));
+    return path.some(another);
+  };
+  const showsPart = (control) => !['', want].includes(norm(control.innerText));
+  let at = null;
+  for (const [i, el] of els.entries()) {
+    if (norm(el.innerText) !== want) continue;
+    if (!controls || !([...el.querySelectorAll(controls)].some(showsPart) || landsOnAnother(el))) return i;
+    at = holdsAnother;
+  }
+  return at;
+}"""
+
+
+async def _whole_text_match(realm: Any, text: str, *, pressed: bool) -> int | None:
+    """The position among `realm`'s drawn whole-text matches of the first that shows `text`, or None. For a `pressed`
+    one, matches where the press could land on another control are passed over: `_HOLDS_ANOTHER_CONTROL` if all are."""
+    found = await realm.eval_on_selector_all(
+        _whole_text_selector(text) + _DRAWN_WHOLE_TEXT,
+        _WHOLE_TEXT_MATCH_JS,
+        [text, _INTERACTIVE_HIT_SEL if pressed else None, _HOLDS_ANOTHER_CONTROL],
+    )
+    return None if found is None else int(found)
+
+
 # patchright/playwright report an invalid CSS selector with one of these message markers; matching the
 # message (not the exception type) survives the patchright/playwright fork boundary. Version-coupled
 # strings: a unit test RED-proofs the exact wording so a library upgrade that reworded them fails loudly.
@@ -651,9 +753,11 @@ _SELECTOR_GUARD_TOOL_NAMES = frozenset(
     }
 )
 
+_READING_TOOL_NAMES = frozenset({"get_html", "scroll", "wait"})
+
 # The acting tools whose OK result notes what a typed positional selector chose between. The layer, toggle and
 # address probes pass through the same wrapper under their own names and never carry it.
-_POSITIONAL_NOTE_TOOL_NAMES = frozenset(_SELECTOR_GUARD_TOOL_NAMES - {"get_html", "scroll", "wait"})
+_POSITIONAL_NOTE_TOOL_NAMES = frozenset(_SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES)
 # The whole note read is bounded, so a slow page costs the action at most this.
 _POSITIONAL_NOTE_TIMEOUT_SECONDS = 1.0
 
@@ -673,15 +777,15 @@ _INERT_DIAGNOSIS_TOOL_NAMES = frozenset({"click", "hover", "type", "select_combo
 # page happens to duplicate, so `_rendered_target` stops paying a visibility round trip per match.
 _RENDERED_TARGET_MATCH_CAP = 12
 
-# A field whose value is never shown: a password input, a one-time-code box, or a field the page declares
-# `current-password`, which survives a show-password toggle (not `new-password`: pages put that on ordinary fields to
-# stop autofill). Needs OTP_INPUT_PRIVACY_JS in scope.
+# A field whose value is never shown: a password input, a one-time-code box, a field a saved secret was typed into
+# (whatever the page made of the value), or a field the page declares `current-password`, which survives a
+# show-password toggle (not `new-password`: pages put that on ordinary fields to stop autofill). Needs
+# OTP_INPUT_PRIVACY_JS in scope.
 _FIELD_SECRET_TEST_JS = (
-    "(el) => el.type === 'password' || isOtpInputValueSecret(el)"
+    f"(el) => el.type === 'password' || isOtpInputValueSecret(el) || el.hasAttribute('{SAVED_SECRET_FIELD_ATTR}')"
     " || /(^|\\s)current-password(\\s|$)/i.test(el.getAttribute('autocomplete') || '')"
 )
 _FIELD_VALUE_IS_SECRET_JS = "(el) => {" + OTP_INPUT_PRIVACY_JS + "return (" + _FIELD_SECRET_TEST_JS + ")(el);}"
-
 # One element's facts for a positional-selector note: tag, accessible name, current value or selection, and
 # whether it is one of `picks`. Returned uncut so Python masks hidden values before the display cut; a
 # password's or a one-time-code box's value is never read, as in observe and get_html.
@@ -2942,7 +3046,7 @@ _WITH_POINTER_ROOTS_JS = (
   } catch (e) {}
   // The visibility gates a pointer root must pass, shared by the scan and by a dropped control's label election.
   const rootable = (el, r) => r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible'
-    && !offCanvas(el, r) && painted(el, r) && !offRight(el, r);
+    && !offCanvas(el, r) && painted(el, r) && !offRight(el, r) && !(state.offscreen && state.offscreen(el));
   const nameOf = (el) => {
     let name = '';
     if (hasTextDescendant.has(el)) {
@@ -2969,6 +3073,34 @@ _WITH_POINTER_ROOTS_JS = (
       }
     }
     return name;
+  };
+  // Any visible drawing in `wrapper` outside `el`, whatever its cursor. The wrapper's fill or border is not an icon.
+  const drawsBeside = (wrapper, el) => {
+    for (let a = parentOf.call(el), inner = el; a; inner = a, a = parentOf.call(a)) {
+      if (/url\(/i.test(getComputedStyle(a).backgroundImage)
+          || paintsPseudo(a, '::before') || paintsPseudo(a, '::after')) return true;
+      for (let kid = firstElementChildOf.call(a); kid; kid = nextElementSiblingOf.call(kid)) {
+        if (kid === inner) continue;
+        if (graphicCounts.get(kid) > 0) return true;
+        const r = bcr.call(kid);
+        if (r.width > 0 && r.height > 0
+            && (paintsInk(kid) || (matches.call(kid, GRAPHIC_SELECTOR) && ownPaint(kid).visible))) return true;
+      }
+      if (a === wrapper) return false;
+    }
+    return false;
+  };
+  // The page can name an icon on the focusable wrapper drawn as that icon and holding nothing else. A wrapper with
+  // text, a control, another named part or a second icon is a card or toolbar, and its name is not the icon's.
+  const focusableWrapperName = (el) => {
+    for (let a = parentOf.call(el), i = 0; a && i < 64; a = parentOf.call(a), i++) {
+      if (hasTextDescendant.has(a) || hasListableDescendant.has(a) || hasNamedDescendant.has(a)) return '';
+      if (!(parseInt(getAttr.call(a, 'tabindex'), 10) >= 0)) continue;
+      const kind = iconKind(a, bcr.call(a));
+      if ((kind !== 'graphic' && kind !== 'css') || drawsBeside(a, el)) return '';
+      return String(getAttr.call(a, 'aria-label') || getAttr.call(a, 'title') || '');
+    }
+    return '';
   };
   // A pointer can land on the label: its centre hit-tests to it. A point outside the viewport cannot be tested here,
   // and the click scrolls it in first, so it is not held against the label.
@@ -3099,8 +3231,9 @@ _WITH_POINTER_ROOTS_JS = (
           state.covered.add(el);
           continue;
         }
-        // An icon names itself through its graphic (an <img alt>, an <svg><title>). Read only as the icon's label:
-        // as a name it would move the icon out of the icon budget and into the 40 slots named roots share.
+        // An icon names itself through its graphic (an <img alt>, an <svg><title>), else through its focusable wrapper.
+        // Read only as the icon's label: as a name it would move the icon out of the icon budget and into the 40 slots
+        // named roots share.
         let graphicName = '';
         if (icon) {
           try {
@@ -3114,6 +3247,7 @@ _WITH_POINTER_ROOTS_JS = (
                 break;
               }
             }
+            if (!graphicName.trim()) graphicName = focusableWrapperName(el);
           } catch (e) { graphicName = ''; }
         }
         state.roots.set(el, (name || graphicName.trim()).replace(/\s+/g, ' ').slice(0, retain));
@@ -3145,6 +3279,22 @@ _WITH_POINTER_ROOTS_JS = (
 )
 
 
+# Whether an element sits inside a rich-text editor, or inside a component in one. What sits there is submitted by the
+# page as it stands, so the snapshots and observe write nothing on it.
+_IN_EDITOR_JS = r"""(el) => {
+  try {
+    if (el.ownerDocument.designMode === 'on') return true;
+    for (let n = el; n; ) {
+      const up = n.parentElement;
+      if (up !== null && up.closest('[contenteditable]:not([contenteditable="false" i])') !== null) return true;
+      const root = n.getRootNode();
+      n = root.nodeType === 11 ? root.host : null;
+    }
+    return false;
+  } catch (e) { return false; }
+}"""
+
+
 # Document-plus-shadow equivalents of the DOM query APIs. Every reaction/commit probe below judges
 # what a Playwright action just did, and Playwright's selector engine pierces open shadow roots — so
 # a document-only probe reports "not an option" / "menu closed" / "did not commit" about elements
@@ -3153,6 +3303,9 @@ _PIERCED_QUERY_JS = (
     r"""
   const _shadowRoots = """
     + _SHADOW_ROOTS_JS
+    + r""";
+  const inEditor = """
+    + _IN_EDITOR_JS
     + r""";
   // Walked once per invocation: a probe calls these helpers several times, and the roots cannot
   // change between those calls.
@@ -3434,12 +3587,24 @@ _PIERCED_QUERY_JS = (
   // in reaction". Inside a shadow root we write nothing at all: stamping there makes a component
   // watching its own root re-render, destroying the marks just made and leaving the finders reading
   // a static list as a reaction. The WeakSet is the best carrier that costs no mutation, at one
-  // disclosed price -- a component that re-creates its own content by cloning reads as all-new.
+  // disclosed price -- a component that re-creates its own content by cloning reads as all-new. Text inside
+  // an editor takes the WeakSet too, because the page submits it with whatever attributes it carries.
   // Absent (a navigation cleared window) means "no snapshot", never "everything is new".
   const preMark = (el, inShadow) => {
-    if (inShadow) window.__tv3_pre.add(el);
+    const edited = inEditor(el);
+    if (inShadow || edited) window.__tv3_pre.add(el);
     else el.setAttribute('data-tv3-pre', '1');
+    if (!edited) return;
+    const key = textKey(el);
+    const same = window.__tv3_pre_text.get(key);
+    if (same) same.push(el);
+    else window.__tv3_pre_text.set(key, [el]);
   };
+  const textKey = (el) => el.tagName + ' ' + (el.textContent || '').replace(/\s+/g, ' ').trim();
+  // An editor redraws its content as new nodes. One is a redraw when an element with its tag and text was there before
+  // and has left the page; while that element stays, the same text elsewhere is new.
+  const redrawn = (el) => window.__tv3_pre_text instanceof Map && inEditor(el)
+    && (window.__tv3_pre_text.get(textKey(el)) || []).some((was) => !was.isConnected);
   // instanceof, not truthiness: a page that pre-defines __tv3_pre as an accessor keeps its own
   // object through preReset, and a `has: () => false` impostor would make every element read as a
   // reaction -- defeating the one distinction this guard exists to draw.
@@ -3451,13 +3616,14 @@ _PIERCED_QUERY_JS = (
   const preReset = () => {
     pQSA('[data-tv3-pre]').forEach((e) => e.removeAttribute('data-tv3-pre'));
     window.__tv3_pre = new WeakSet();
+    window.__tv3_pre_text = new Map();
     focusReset();
   };
   // A third class beside pre-existing and typing-revealed: rows a list rendered in reaction to the
   // FOCUS click. They are options the widget offered, not a filter it applied to the typed value, so
   // a match among them is picked under the open->observe->pick contract, not the typeahead's.
   const focusMark = (el, inShadow) => {
-    if (inShadow) { if (window.__tv3_focus instanceof WeakSet) window.__tv3_focus.add(el); }
+    if (inShadow || inEditor(el)) { if (window.__tv3_focus instanceof WeakSet) window.__tv3_focus.add(el); }
     else el.setAttribute('data-tv3-focus', '1');
   };
   const focusHas = (el) => {
@@ -3911,6 +4077,16 @@ _FIND_SUGGESTION_BODY_JS = (
       openNarrowed = rec.list.querySelectorAll(rowSel).length < rec.rows;
     }
   } catch (e) { openNarrowed = false; }
+  // What an editable field holds is its value, however new the nodes are, unless a row or list declared inside the
+  // field, or the popup the field points at, holds it.
+  const fieldPopups = declaredTargets(field);
+  const ownText = (e) => {
+    if (!field || !e.isContentEditable || !pContains(field, e)) return false;
+    for (let a = e; a !== field; a = composedParentElement(a)) {
+      if (a.matches(rowSel + ',' + LIST_SEL + ',[role="menuitem"]') || fieldPopups.includes(a)) return false;
+    }
+    return true;
+  };
   const cands = [];
   const skippedEls = [];
   for (const el of pScopeAll()) {
@@ -3965,7 +4141,7 @@ _FIND_SUGGESTION_BODY_JS = (
         stemOnly = [...want].some((w) => haveStems.has(stem(w)));
       }
     }
-    if (score <= 0 && !stemOnly) continue;
+    if ((score <= 0 && !stemOnly) || ownText(el)) continue;
     // Last, so a skipped node is one that scored (a wrapper around a region included). The nav veto keeps anything
     // navigational (it would leave the form) from being clicked unless it is explicitly an option.
     const skip = admitRow(el, txt, {
@@ -5684,7 +5860,7 @@ PENDING_MARKER_JS = (
 # What the probe reports when a child frame could not be read in time. A non-empty string is what the
 # finish gate treats as "still in flight", so this is the fail-closed answer expressed in the contract
 # the caller already has, rather than a third return type every caller would have to learn.
-PENDING_MARKER_UNKNOWN_FRAME = "a frame of this page did not respond in time to confirm it is not still submitting"
+PENDING_MARKER_UNKNOWN_FRAME = "unknown, because its frame did not respond in time"
 
 
 _ARIA_BUSY_SUFFIX = " (aria-busy)"
@@ -5781,6 +5957,191 @@ _SCROLL_SETTLE_JS = """async () => {
   }
 }"""
 
+# What makes a box the containing block of a fixed descendant, from its computed style.
+_FIXED_BLOCK_JS = r"""(cs) => [cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
+  || /paint|layout|strict|content/.test(cs.contain || '') || cs.contentVisibility === 'auto'
+  || /transform|translate|rotate|scale|perspective|filter/.test(cs.willChange || '')"""
+
+_CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/auto do not count, since a click's own
+  // auto-scroll reaches them. The rect is read only after the overflow test, because this runs per ancestor.
+  const clipsAway = (cs, ancestor, box, countClip) => {
+    // A caller whose box may be a positioned descendant passes countClip=false, so `clip` cannot drop it.
+    const axisClips = (v) => v === 'hidden' || (countClip && v === 'clip');
+    const clipX = axisClips(cs.overflowX);
+    const clipY = axisClips(cs.overflowY);
+    if (!clipX && !clipY) return false;
+    const ar = ancestor.getBoundingClientRect();
+    const bw = (v) => parseFloat(v) || 0;
+    // The clip edge is the padding box, not the border box getBoundingClientRect returns. `overflow-clip-margin`
+    // moves that edge only on an axis that is `clip`, since it has no effect under `hidden`.
+    const clipAxisX = !!countClip && cs.overflowX === 'clip';
+    const clipAxisY = !!countClip && cs.overflowY === 'clip';
+    const ocm = clipAxisX || clipAxisY ? cs.overflowClipMargin || '' : '';
+    const toBorderBox = ocm.indexOf('border-box') !== -1;
+    const toContentBox = ocm.indexOf('content-box') !== -1;
+    const mm = ocm.match(/(\d+(?:\.\d+)?)px/);
+    const m = mm ? parseFloat(mm[1]) : 0;
+    const inset = (axisIsClip, border, padding) => {
+      if (!axisIsClip) return bw(border);
+      if (toBorderBox) return 0;
+      return bw(border) + (toContentBox ? bw(padding) : 0);
+    };
+    const mx = clipAxisX ? m : 0;
+    const my = clipAxisY ? m : 0;
+    const edgeL = ar.left + inset(clipAxisX, cs.borderLeftWidth, cs.paddingLeft) - mx;
+    const edgeR = ar.right - inset(clipAxisX, cs.borderRightWidth, cs.paddingRight) + mx;
+    const edgeT = ar.top + inset(clipAxisY, cs.borderTopWidth, cs.paddingTop) - my;
+    const edgeB = ar.bottom - inset(clipAxisY, cs.borderBottomWidth, cs.paddingBottom) + my;
+    return (
+      (clipX && (box.right <= edgeL || box.left >= edgeR)) ||
+      (clipY && (box.bottom <= edgeT || box.top >= edgeB))
+    );
+  };
+"""
+
+# Every page reader's "not on screen" test: aria-hidden="true" or inert on the element or an ancestor, AND wholly
+# outside an ancestor's clip edge, since either alone also fits a scrolled list or a modal's backdrop. Never throws.
+_OFFSCREEN_MARKED_JS = (
+    r"""(() => {
+"""
+    + _CLIPS_AWAY_JS
+    + r"""
+  const getter = (proto, name) => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    return d && d.get ? d.get : function () { return this[name]; };
+  };
+  const slotOf = getter(Element.prototype, 'assignedSlot');
+  const parentOf = getter(Node.prototype, 'parentNode');
+  const typeOf = getter(Node.prototype, 'nodeType');
+  const hostOf = getter(ShadowRoot.prototype, 'host');
+  const rectsOf = Element.prototype.getClientRects;
+  const boxOf = Element.prototype.getBoundingClientRect;
+  const matches = Element.prototype.matches;
+  // Matched by selector, not getAttribute: this runs in the page realm on every action, where a call to the page's
+  // getAttribute is indistinguishable from the name probe trusting the page.
+  const markSel = '[aria-hidden="true" i],[inert]';
+  const up = (n) => {
+    const t = typeOf.call(n);
+    // An open modal or popover paints above the page, so nothing outside it clips it or speaks for it.
+    if (t === 1 && matches.call(n, ':modal,:popover-open')) return null;
+    return t === 1 ? slotOf.call(n) || parentOf.call(n) : t === 11 ? hostOf.call(n) : null;
+  };
+  const marks = new WeakMap();
+  const marked = (el) => {
+    const path = [];
+    let hit = false;
+    for (let n = el; n; n = up(n)) {
+      const known = marks.get(n);
+      if (known === true || known === false) { hit = known; break; }
+      path.push(n);
+      if (typeOf.call(n) === 1 && matches.call(n, markSel)) { hit = true; break; }
+    }
+    for (const n of path) marks.set(n, hit);
+    return hit;
+  };
+  const scrollWidthOf = getter(Element.prototype, 'scrollWidth');
+  const clientWidthOf = getter(Element.prototype, 'clientWidth');
+  const scrollHeightOf = getter(Element.prototype, 'scrollHeight');
+  const clientHeightOf = getter(Element.prototype, 'clientHeight');
+  const shadowOf = getter(Element.prototype, 'shadowRoot');
+  const fixedBlockOf = """
+    + _FIXED_BLOCK_JS
+    + r""";
+  const clipping = (v) => v === 'hidden' || v === 'clip';
+  const scrolling = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';
+  const styles = new WeakMap();
+  const styleOf = (n) => {
+    let s = styles.get(n);
+    if (s && s.cs) return s;
+    const cs = getComputedStyle(n);
+    const ox = cs.overflowX, oy = cs.overflowY;
+    s = { cs, position: cs.position, contents: cs.display === 'contents', clips: clipping(ox) || clipping(oy),
+      scrollX: scrolling(ox), scrollY: scrolling(oy), fixedBlock: null };
+    styles.set(n, s);
+    return s;
+  };
+  const fixedBlock = (s) => {
+    if (s.fixedBlock === null) s.fixedBlock = !!fixedBlockOf(s.cs);
+    return s.fixedBlock;
+  };
+  const verdicts = new WeakMap();
+  const offscreenMarked = (el) => {
+    try {
+      if (typeOf.call(el) !== 1 || !marked(el)) return false;
+      const known = verdicts.get(el);
+      if (known === true || known === false) return known;
+      let out = false;
+      // No client rects (display:contents, detached) is a zero box at the origin, which is not a position.
+      if (rectsOf.call(el).length) {
+        const r = boxOf.call(el);
+        const box = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        // Only ancestors on the containing-block chain clip a box: a fixed box escapes all up to one that contains
+        // fixed boxes, an absolute one all up to a positioned one.
+        let flow = styleOf(el).position;
+        for (let a = up(el), steps = 0; a && a !== document.body && a !== document.documentElement && steps < 40; a = up(a), steps++) {
+          if (typeOf.call(a) !== 1) continue;
+          const s = styleOf(a);
+          if (s.contents) continue;
+          if (flow === 'fixed' && !fixedBlock(s)) continue;
+          if (flow === 'absolute' && s.position === 'static' && !fixedBlock(s)) continue;
+          if (s.clips && clipsAway(s.cs, a, box, true)) { out = true; break; }
+          // A scroll container can bring the box anywhere in its own box on an axis it scrolls, so an outer clip
+          // on that axis is tested against the container instead.
+          if (s.scrollX || s.scrollY) {
+            if (s.rect === undefined) {
+              const sx = s.scrollX && scrollWidthOf.call(a) > clientWidthOf.call(a);
+              const sy = s.scrollY && scrollHeightOf.call(a) > clientHeightOf.call(a);
+              s.rect = sx || sy ? boxOf.call(a) : null;
+              s.sx = sx;
+              s.sy = sy;
+            }
+            if (s.rect && s.sx) { box.left = s.rect.left; box.right = s.rect.right; }
+            if (s.rect && s.sy) { box.top = s.rect.top; box.bottom = s.rect.bottom; }
+          }
+          flow = s.position;
+        }
+      }
+      verdicts.set(el, out);
+      return out;
+    } catch (e) {
+      return false;
+    }
+  };
+  offscreenMarked.marked = (el) => { try { return marked(el); } catch (e) { return false; } };
+  // Whether `n` can be the clip ancestor that flags a descendant, so a walk can skip subtrees below no such node.
+  const canClip = (n) => typeOf.call(n) === 1 && n !== document.body && n !== document.documentElement
+    && (!!shadowOf.call(n) || styleOf(n).clips);
+  offscreenMarked.canClip = (n) => { try { return canClip(n); } catch (e) { return true; } };
+  offscreenMarked.clipAbove = (el) => {
+    try {
+      for (let a = up(el), i = 0; a && i < 40; a = up(a), i++) if (canClip(a)) return true;
+      return false;
+    } catch (e) { return true; }
+  };
+  offscreenMarked.selector = markSel;
+  // Open shadow hosts whose shadow tree holds a mark, found once per instance.
+  let hosts = null;
+  offscreenMarked.markedHosts = () => {
+    if (hosts) return hosts;
+    hosts = [];
+    try {
+      const all = (root, sel) => (typeOf.call(root) === 9 ? Document : DocumentFragment).prototype.querySelectorAll.call(root, sel);
+      const scan = (root, depth) => {
+        for (const el of all(root, '*')) {
+          const sr = shadowOf.call(el);
+          if (!sr) continue;
+          if (all(sr, offscreenMarked.selector).length) hosts.push(el);
+          if (depth < 16) scan(sr, depth + 1);
+        }
+      };
+      scan(document, 0);
+    } catch (e) { /* a host this cannot list keeps its slotted text */ }
+    return hosts;
+  };
+  return offscreenMarked;
+})()"""
+)
+
 # Enumerate the same interactive controls observe() does, across open shadow roots, keeping only the
 # ones with pixels on screen (a visible box intersecting the viewport). Tag each with a transient
 # data-tv3-look index and return its CSS-px rect so the marks can be drawn on the screenshot. The
@@ -5798,6 +6159,9 @@ _LOOK_ENUM_JS = (
     + r""";
   const _shownText = """
     + _SHOWN_TEXT_JS
+    + r""";
+  const _offscreenMarked = """
+    + _OFFSCREEN_MARKED_JS
     + r""";
   // Interpolated from the Python pattern so the two spellings of "opaque" cannot drift apart.
   const _OPAQUE = /"""
@@ -5831,7 +6195,7 @@ _LOOK_ENUM_JS = (
           ? el.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true})
           : true;
       } catch (e) {}
-      if (!shown) continue;
+      if (!shown || _offscreenMarked(el)) continue;
       if (n >= """
     + str(_LOOK_MAX_MARKS)
     + r""") { truncated = true; break; }
@@ -6594,12 +6958,16 @@ class _DocumentProvenance:
 # How long a ref or mark may take to resolve before it is reported stale. Successful resolutions stay well under it;
 # it ends an address read that never settles instead of letting it hold the tool call.
 _ADDRESS_RESOLVE_TIMEOUT_MS = 300_000
-# Whole-call ceiling for click and type: the resolve bound plus room for the action, its typing and its readback.
+# Whole-call ceiling for click and type: the resolve bound plus room for the action and its readback. It also ends the
+# typing of a very long text.
 _ACT_TOOL_TIMEOUT_MS = _ADDRESS_RESOLVE_TIMEOUT_MS + 180_000
-# Playwright's type() timeout covers every key. A slow rich-text editor was measured at ~80ms a key, including
-# the delay between keys, so a key gets ~3x that; the cap keeps a field that never takes keys from stalling the run.
-_PER_KEY_TIMEOUT_MS = 250
-_TYPING_TIMEOUT_CAP_MS = 120_000
+# Playwright's timeout for a text covers every character. The slowest browser measured needs ~190 ms a character, so a
+# character gets ~2.5x that.
+_PER_KEY_TIMEOUT_MS = 500
+_STILL_TYPING = (
+    "an earlier call in this batch ran out of time, and the browser may still be typing its text into whichever field "
+    "has the focus — re-observe before re-queuing these"
+)
 # How long a click on a matched suggestion row waits to land before the pick is reported as not clicked.
 _SUGGESTION_ROW_CLICK_TIMEOUT_MS = 3000
 # How long the driver may take to click the own label of a hidden radio or checkbox. It outlasts the driver's retry
@@ -6613,7 +6981,7 @@ _CODE_BOX_SEPARATOR_RE = re.compile(r"[\s-]")
 
 
 def _typing_timeout_ms(text: str) -> int:
-    return min(_ACTION_TIMEOUT_MS + _PER_KEY_TIMEOUT_MS * len(text), _TYPING_TIMEOUT_CAP_MS)
+    return _ACTION_TIMEOUT_MS + _PER_KEY_TIMEOUT_MS * len(text)
 
 
 # The page-visible name of the element an action is about to touch, computed the way observe already
@@ -6998,66 +7366,12 @@ _INTERACTIVE_HIT_SEL = (
 _PAINT_VISIBLE_JS = (
     _SCROLL_GEOMETRY_JS
     + r"""
-  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
+"""
+    + _CLIPS_AWAY_JS
+    + r"""  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
   // pointer-events:none is still seen even though clicks pass through it, so the paint scan
   // (layerShowsPaint) passes forPaint=true to keep such a child in view. Every other caller omits it
   // and keeps the interaction-strict default.
-  // The ONE definition of "this ancestor clips that box away", called by both readers of it: the
-  // visibility walk below, which asks it of a control's whole box, and the covered diagnosis, which
-  // asks it of the single point its verdict was made at. 'hidden' and 'clip' count; scroll/auto do
-  // not, because those stay reachable via the ordinary auto-scroll a click does on its own and
-  // treating them as clipped would wrongly drop a control that only needs that. 'clip' is the
-  // clearer of the two: it establishes no scroll container at all, so nothing can ever bring its
-  // outside content back, where 'hidden' is at least programmatically scrollable. The axes are
-  // independent:
-  // setting overflow-x:hidden alone computes overflow-y to 'auto' (the CSS interop rule for a
-  // hidden/visible pair), so a control merely scrolled out vertically must not be treated as
-  // X-clipped just because the container clips X. The ancestor's rect is read only AFTER the
-  // overflow test, because the visibility walk calls this per ancestor on its hot path and an
-  // unconditional getBoundingClientRect there is a layout read per step for nothing.
-  const clipsAway = (cs, ancestor, box, countClip) => {
-    // `countClip` is the caller's, not the rule's. The covered DIAGNOSIS counts `clip`, because it
-    // is asking whether a control can be recovered and `clip` establishes no scroll container at
-    // all. The visibility walk does NOT: it feeds control enumeration, the paint scan and the
-    // layer readings, and a rect test that mistakes a positioned descendant for a clipped one costs
-    // a real layer its dismiss button there. That flaw is older than `clip` and answers only NO, so
-    // the conservative reading is to leave that walk exactly as it was and pay for `clip` only
-    // where a wrong answer is caught by the hit-stack check the diagnosis makes anyway.
-    const axisClips = (v) => v === 'hidden' || (countClip && v === 'clip');
-    const clipX = axisClips(cs.overflowX);
-    const clipY = axisClips(cs.overflowY);
-    if (!clipX && !clipY) return false;
-    const ar = ancestor.getBoundingClientRect();
-    const bw = (v) => parseFloat(v) || 0;
-    // The clip edge is the PADDING box, not the border box getBoundingClientRect returns: on a
-    // bordered container a point in the border band is inside the rect and outside the edge the
-    // browser clips at. `overflow-clip-margin` re-bases that edge and grows it, but it has no
-    // effect under `hidden` -- so both ride PER AXIS with that axis being `clip`, or an
-    // `overflow-x:clip; overflow-y:hidden` element with a content-box margin would move the Y edge
-    // off the padding box where `hidden` actually clips.
-    const clipAxisX = !!countClip && cs.overflowX === 'clip';
-    const clipAxisY = !!countClip && cs.overflowY === 'clip';
-    const ocm = clipAxisX || clipAxisY ? cs.overflowClipMargin || '' : '';
-    const toBorderBox = ocm.indexOf('border-box') !== -1;
-    const toContentBox = ocm.indexOf('content-box') !== -1;
-    const mm = ocm.match(/(\d+(?:\.\d+)?)px/);
-    const m = mm ? parseFloat(mm[1]) : 0;
-    const inset = (axisIsClip, border, padding) => {
-      if (!axisIsClip) return bw(border);
-      if (toBorderBox) return 0;
-      return bw(border) + (toContentBox ? bw(padding) : 0);
-    };
-    const mx = clipAxisX ? m : 0;
-    const my = clipAxisY ? m : 0;
-    const edgeL = ar.left + inset(clipAxisX, cs.borderLeftWidth, cs.paddingLeft) - mx;
-    const edgeR = ar.right - inset(clipAxisX, cs.borderRightWidth, cs.paddingRight) + mx;
-    const edgeT = ar.top + inset(clipAxisY, cs.borderTopWidth, cs.paddingTop) - my;
-    const edgeB = ar.bottom - inset(clipAxisY, cs.borderBottomWidth, cs.paddingBottom) + my;
-    return (
-      (clipX && (box.right <= edgeL || box.left >= edgeR)) ||
-      (clipY && (box.bottom <= edgeT || box.top >= edgeB))
-    );
-  };
   const visible = (n, forPaint) => {
     const r = n.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
@@ -8566,6 +8880,68 @@ _IS_PASSWORD_INPUT_JS = """(el) => {
 }"""
 _SECRET_FIELD_PROBE_TIMEOUT_MS = 2000
 
+# Keeps the saved-secret mark in step with what a write is about to do to the field. A replacing ordinary write only
+# starts a watch: the mark is off while the field holds a value without the old one, and back on if the old one is put
+# back. Each secret write or append renews the token, which ends a watch started earlier. A secret write also leaves the
+# value it found and a function under its token, for _settle_saved_secret_marks to use when the call ends.
+_TRACK_SAVED_SECRET_FIELD_JS = (
+    "(el, {secret, replaces, token}) => {const attr = '"
+    + SAVED_SECRET_FIELD_ATTR
+    + r"""';
+  if (!el.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) {
+    el = el.closest('label')?.control || el;
+  }
+  if (!['INPUT', 'TEXTAREA'].includes(el.tagName)) return;
+  const watched = el.getAttribute(attr);
+  if (secret) {
+    const held = el.value;
+    const kinds = ['keydown', 'beforeinput', 'input', 'change', 'paste'];
+    const places = [window, el];
+    let sent = false;
+    const note = () => { sent = true; };
+    const settle = ({now, failed, restore}) => {
+      delete window[Symbol.for(token)];
+      for (const place of places) for (const kind of kinds) place.removeEventListener(kind, note, true);
+      if (now !== el) {
+        if ((sent || !failed) && !el.isConnected && !now.hasAttribute(attr)) now.setAttribute(attr, token);
+        return;
+      }
+      if (!restore || sent || el.value !== held || el.getAttribute(attr) !== token) return;
+      if (watched === null) el.removeAttribute(attr); else el.setAttribute(attr, watched);
+    };
+    window[Symbol.for(token)] = {held, settle};
+    for (const place of places) for (const kind of kinds) place.addEventListener(kind, note, true);
+  }
+  if (secret || (!replaces && watched !== null)) { el.setAttribute(attr, token); return; }
+  if (watched === null) return;
+  const old = el.value;
+  if (!old) { el.removeAttribute(attr); return; }
+  let marked = true;
+  const follow = () => {
+    if (el.getAttribute(attr) !== (marked ? watched : null)) { el.removeEventListener('input', follow); return; }
+    marked = el.value.includes(old);
+    if (marked) el.setAttribute(attr, watched); else el.removeAttribute(attr);
+  };
+  el.addEventListener('input', follow);
+}"""
+)
+# Ends a secret write's bookkeeping: a field the page put in place of the marked one is marked too, and a field that a
+# failed call neither typed into nor changed gets its earlier mark back.
+_SETTLE_SAVED_SECRET_MARK_JS = r"""(el, {token, failed, restore}) => {
+  if (!['INPUT', 'TEXTAREA'].includes(el.tagName)) el = el.closest('label')?.control || el;
+  if (!['INPUT', 'TEXTAREA'].includes(el.tagName)) return;
+  window[Symbol.for(token)]?.settle({now: el, failed, restore});
+}"""
+_VALUE_BEFORE_SECRET_WRITE_JS = "(el, token) => window[Symbol.for(token)]?.held ?? null"
+
+UNMARKED_SECRET_FIELD = (
+    "Nothing was typed: this field could not be marked to keep the saved secret hidden in later page reads, so the "
+    "secret was not sent to the page."
+)
+
+# The widths tool messages cut a quoted value or row to.
+_QUOTED_VALUE_WIDTHS = (60, 120)
+
 # Getters read through the prototypes: a <form> exposes its named controls as own properties, so
 # <input name="matches"> makes form.matches that input.
 _PROTO_GETTERS_JS = r"""  const _getter = (proto, name) => {
@@ -8685,6 +9061,68 @@ _FOCUS_IN_EDITABLE_JS = r"""(el) => {
 }"""
 
 _FOCUS_PROBE_FAILED = object()
+
+# How many of a selector's matches the page shows.
+_SHOWN_MATCHES_JS = r"""(els) => els.filter((e) => {
+  const r = e.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility === 'visible';
+}).length"""
+
+# What the page held before a click, kept page-side: the fields already there, the focused element, and the target's
+# box and ancestors, which outlive a cell whose text the click swaps for an editor.
+_BEFORE_OPENING_CLICK_JS = r"""(el) => {
+  const doc = el.ownerDocument;
+  const up = [];
+  for (let n = el.parentElement; n && n !== doc.body && up.length < 6; n = n.parentElement) up.push(n);
+  const cell = el.closest('[role=gridcell],[role=cell],td');
+  el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  const box = (cell || el).getBoundingClientRect();
+  return { fields: new Set(doc.querySelectorAll('input,textarea,[contenteditable]')), focused: doc.activeElement, up, box };
+}"""
+
+# Where typed keys go after that click, when it put them somewhere new: a field that did not exist before and stands in
+# the clicked spot, or a grid cell that took focus. `row` is the text of the row, or of the nearest ancestor holding
+# other text, with null in place of the focused part.
+_AFTER_OPENING_CLICK_JS = r"""(before) => {
+  const anchor = before.up.find((n) => n.isConnected);
+  const doc = anchor && anchor.ownerDocument;
+  const a = doc && doc.activeElement;
+  if (!a || a === doc.body || a === before.focused || !anchor.contains(a)) return null;
+  const NONTEXT = new Set(['checkbox','radio','button','submit','reset','file','image','range','color','hidden']);
+  const field = a.isContentEditable || a.tagName === 'TEXTAREA'
+    || (a.tagName === 'INPUT' && !NONTEXT.has((a.getAttribute('type') || 'text').toLowerCase()));
+  const CELL = '[role=gridcell],[role=cell],[role=rowheader],td,th';
+  const cell = a.closest(CELL);
+  if (field) {
+    const r = a.getBoundingClientRect(), b = before.box;
+    const inPlace = r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top;
+    if (before.fields.has(a) || !inPlace) return null;
+  } else if (a !== cell) return null;
+  const text = (n) => (n.innerText || '').replace(/\s+/g, ' ').trim();
+  const ROW = '[role=row],tr';
+  const row = cell && cell.closest(ROW);
+  let parts = null, column = '';
+  if (row) {
+    const own = (r, sel) => Array.from(r.querySelectorAll(sel)).filter((c) => c.closest(ROW) === r);
+    parts = own(row, CELL);
+    const grid = row.closest('[role=grid],[role=treegrid],[role=table],table');
+    const heads = grid ? Array.from(grid.querySelectorAll(ROW)).map((r) => own(r, '[role=columnheader],th'))
+      .filter((h) => h.length > 1) : [];
+    const at = cell.getAttribute('aria-colindex');
+    const byIndex = at && heads.flat().filter((h) => h.getAttribute('aria-colindex') === at).pop();
+    // Position names the column only where header and row line up one to one.
+    const spans = (c) => c.colSpan > 1 || Number(c.getAttribute('aria-colspan')) > 1;
+    const lined = heads.filter((h) => h.length === parts.length && ![...h, ...parts].some(spans)).pop();
+    const head = byIndex || (!at && lined && lined[parts.indexOf(cell)]);
+    column = head ? text(head) : '';
+  } else {
+    for (let n = a.parentElement; n && n !== doc.body; n = n.parentElement) {
+      parts = Array.from(n.children);
+      if (parts.some((c) => !c.contains(a) && text(c))) break;
+    }
+  }
+  return { field, column, row: (parts || []).map((c) => c.contains(a) ? null : text(c)) };
+}"""
 
 
 # A click-to-edit cell of an interactive grid: a focusable text cell holding no control of any kind until it is opened.
@@ -9600,10 +10038,13 @@ def _with_act_deadline(tool_name: str, handler: ToolHandler) -> ToolHandler:
             pass
         LOG.warning("taskv3 act tool deadline expired", tool=tool_name, deadline_ms=_ACT_TOOL_TIMEOUT_MS)
         # A click stopped part-way may already have reached the page, so it reads as dispatched, the safe side.
+        data: dict[str, bool | str] = (
+            {CLICK_DISPATCHED_DATA_KEY: True} if tool_name == "click" else {EFFECT_UNKNOWN_DATA_KEY: _STILL_TYPING}
+        )
         return ToolResult.error(
-            f"{tool_name} did not finish within {_ACT_TOOL_TIMEOUT_MS // 1000} s and was stopped; it may already "
-            "have acted on the page. Observe the page before acting again.",
-            data={CLICK_DISPATCHED_DATA_KEY: True} if tool_name == "click" else None,
+            f"{tool_name} did not finish within {_ACT_TOOL_TIMEOUT_MS // 1000} s. It may already have acted on the "
+            "page, and the browser may still be carrying it out. Observe the page before acting again.",
+            data=data,
             error_class="timeout_other",
         )
 
@@ -9844,8 +10285,12 @@ _FIND_MENU_JS = (
       return getComputedStyle(el).cursor === 'pointer' && !(up && getComputedStyle(up).cursor === 'pointer');
     } catch (e) { return false; }
   };
+  // What the page declares outranks a text match. A target outside every editor is dropped, because a toolbar button
+  // can point at the whole editor.
+  const popups = declaredTargets(trigger).filter((p) => inEditor(p));
+  const pageDeclares = (el) => declaresOption(el) || popups.some((p) => pContains(p, el));
   for (const el of pScopeAll()) {
-    if (reuse !== 'any' && (preHas(el) || focusHas(el))) continue;
+    if (reuse !== 'any' && (preHas(el) || focusHas(el) || (redrawn(el) && !pageDeclares(el)))) continue;
     const tag = el.tagName;
     const box = rowBox(el);
     if (!box) {
@@ -10937,7 +11382,11 @@ _SLOTTED_TEXT_JS = r"""(el, host, peerSelOf, width) => {
 
 # The test of what counts as a field (`_screen`, the phantom text-control drop). Needs _PROTO_GETTERS_JS, _normText,
 # _unseen, _composedParent, _visibleProxy and _offCanvas in scope.
-_FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
+_FIELD_SCREEN_JS = (
+    "  const _offscreenMarked = "
+    + _OFFSCREEN_MARKED_JS
+    + r""";
+  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
   // off-window columns on the page, so an off-canvas center inside one must not drop the control.
   const _hScrolledAncestor = (node) => {
     // Through the prototype getter: <input name="parentElement"> makes form.parentElement that input, a cycle
@@ -11061,6 +11510,7 @@ _FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): 
         s.why = 'zeroRect';
       }
     }
+    if (s.why === null && _offscreenMarked(el)) s.why = 'offScreenMarked';
     return s;
   };
   const _PHANTOM_TEXT_TYPES = /^(?:text|search|email|tel|url|number|password|date|datetime-local|month|week|time)$/;
@@ -11071,12 +11521,13 @@ _FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): 
     || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase())))
     && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed;
 """
+)
 
 # One element's rendered text: innerText where no form control is below, else child by child, and a closed dropdown
 # gives only its chosen option's text. `mark(control)` returns the marker written at a control's place, or null;
 # `omit` is a control left out whole.
 _TEXT_READER_JS = (
-    r"""(top, mark, omit) => {
+    r"""((offscreenMarked) => (top, mark, omit) => {
 """
     + _PROTO_GETTERS_JS
     + r"""
@@ -11094,15 +11545,44 @@ _TEXT_READER_JS = (
   const markOf = new Map();
   const onPath = new Set();
   const scoped = isControl(top);
+  const topOff = offscreenMarked(top);
+  if (topOff && scoped) return '';
+  const offscreen = new Set();
+  const visited = new Set();
+  const marks = offscreenMarked.marked(top) ? [top] : Array.from(qsa.call(top, offscreenMarked.selector));
+  // A slotted child is laid out inside its host's shadow tree, where a mark above its slot cannot be found from here.
+  if (marks[0] !== top) {
+    for (const host of offscreenMarked.markedHosts()) {
+      if (host !== top && !Node.prototype.contains.call(top, host)) continue;
+      for (let c = firstElementOf.call(host); c; c = nextElementOf.call(c)) marks.push(c);
+    }
+  }
+  // Past this many tests the rest is read as if unmarked, so a huge marked page stays inside the text read's deadline.
+  let tests = 20000;
+  descent: for (const m of marks) {
+    const stack = [m, offscreenMarked.clipAbove(m)];
+    while (stack.length) {
+      const under = stack.pop();
+      const el = stack.pop();
+      if (visited.has(el)) continue;
+      visited.add(el);
+      if (under && el !== top) {
+        if (--tests < 0) break descent;
+        if (offscreenMarked(el)) offscreen.add(el);
+      }
+      const next = under || offscreenMarked.canClip(el);
+      for (let c = firstElementOf.call(el); c; c = nextElementOf.call(c)) stack.push(c, next);
+    }
+  }
   const controls = Array.from(qsa.call(top, 'input,textarea,select'));
   if (scoped) controls.push(top);
-  for (const c of controls) {
-    const m = mark ? mark(c) : null;
+  for (const c of [...controls, ...offscreen]) {
+    const m = mark && !offscreen.has(c) ? mark(c) : null;
     if (m) markOf.set(c, m);
-    else if (c !== omit && !closedSelect(c)) continue;
+    else if (!offscreen.has(c) && c !== omit && !closedSelect(c)) continue;
     for (let p = _parentOf.call(c); p && !onPath.has(p); p = _parentOf.call(p)) onPath.add(p);
   }
-  if (!scoped && !onPath.has(top)) return top.innerText;
+  if (!scoped && !topOff && !onPath.has(top)) return top.innerText;
 
   const displayKind = (d) => ({
     block: d === 'table-caption' || !(d.startsWith('inline') || d.startsWith('table-') || d === 'contents' || d === 'none' || d.startsWith('ruby')),
@@ -11235,6 +11715,8 @@ _TEXT_READER_JS = (
     if (type === 3) { textNode(node); return; }
     if (type !== 1) return;
     const el = node;
+    // Only its own text goes: a fixed or absolute child can sit outside the clip that hides it.
+    if (offscreen.has(el)) { for (let c = firstElementOf.call(el); c; c = nextElementOf.call(c)) collect(c); return; }
     if (isControl(el)) { before = ' '; control(el); return; }
     const st = css(el);
     const d = st.display;
@@ -11295,6 +11777,7 @@ _TEXT_READER_JS = (
     lastSpace = false;
   };
   if (scoped) control(top);
+  else if (topOff) for (let c = firstElementOf.call(top); c; c = nextElementOf.call(c)) collect(c);
   else for (const c of kidsOf.call(top)) collect(c);
   for (const token of tokens) {
     const kind = token.kind;
@@ -11328,7 +11811,9 @@ _TEXT_READER_JS = (
     }
   }
   return out;
-}"""
+})("""
+    + _OFFSCREEN_MARKED_JS
+    + ")"
 )
 
 
@@ -12170,6 +12655,7 @@ async (__tv3TextArgs) => {
   // [role=textbox] is deliberately absent: on a div without contenteditable it names a control that
   // cannot be filled, and the ones that can are already matched by [contenteditable=true].
   const _WIDGET_ROLES = __OBSERVE_WIDGET_ROLES__;
+  const _MAY_MARK = __OBSERVE_MAY_MARK__;
   // The pointer scan and the shadow caption rule judge an added role as before it was listed, so a pointer-cursor
   // role=link stays a pointer root (named by its graphic, an icon) and never hides another control's name.
   const _qBase = '__OBSERVE_BASE_SEL__';
@@ -12201,12 +12687,14 @@ async (__tv3TextArgs) => {
     + r""";
 """
     + _FIELD_SCREEN_JS
-    + r"""  const _screenListable = (el) => {
-    try { return _screen(el, false).why === null; } catch (e) { return false; }
+    + r"""  // A control dropped only as off screen still holds its pointer ancestors and labels, so its drop promotes none.
+  const _screenListable = (el) => {
+    try { const why = _screen(el, false).why; return why === null || why === 'offScreenMarked'; } catch (e) { return false; }
   };
   const _pointerState = """
     + _pointer_state_js("_RETAIN_WIDTH")
     + r""";
+  _pointerState.offscreen = _offscreenMarked;
   let pointerListed = 0;
   // Anchors listed beside the root that misses them (`extra`): a budget of their own, so none takes a root's place.
   let extraListed = 0;
@@ -12347,7 +12835,7 @@ async (__tv3TextArgs) => {
   // Monotonic across observe() calls (persisted on window), and never reassigned on an element that
   // already has one, so a data-tv3 marker always denotes the same element. Resetting the counter per
   // call let a selector remembered from an earlier observe silently resolve to a different node.
-  if (!Number.isInteger(window.__tv3_next) || window.__tv3_next < 0 || window.__tv3_next > 1e9) window.__tv3_next = 0;
+  if (_MAY_MARK && (!Number.isInteger(window.__tv3_next) || window.__tv3_next < 0 || window.__tv3_next > 1e9)) window.__tv3_next = 0;
   // Unique is not enough -- it must be THIS element. A page can pre-seed a marker or exploit
   // U+0000 folding to U+FFFD so a selector matches exactly one node that is a different one.
   // Counted across every root, not just `document`: Playwright resolves a selector globally and
@@ -12637,6 +13125,7 @@ async (__tv3TextArgs) => {
       // lines carried one selector and the click landed on whichever the executor matched first.
       if (checkInconclusive && gatheredCounts.get(m) === 1) { markersReused++; return attr('data-tv3', m); }
     }
+    if (!_MAY_MARK) return null;
     // Minting below is NOT verified when a root is unreadable: takenMarkers could not include that
     // root's markers, so a decoy planted in there can collide with a fresh candidate. Dropping
     // instead was measured and is worse -- it costs every selector on the page, including elements
@@ -12666,7 +13155,7 @@ async (__tv3TextArgs) => {
     // obtain one, and a throw from either is itself a refusal. An element outside the document is
     // also refused; we have nothing to gain by marking one.
     try { rootNow = Node.prototype.getRootNode.call(el); } catch (e) { return null; }
-    if (!rootNow || rootNow.nodeType === 11) return null;
+    if (!rootNow || rootNow.nodeType === 11 || inEditor(el)) return null;
     try { if (!Node.prototype.contains.call(document, el)) return null; } catch (e) { return null; }
     pageCodeEpoch++;
     el.setAttribute('data-tv3', m);
@@ -12881,6 +13370,9 @@ async (__tv3TextArgs) => {
     lastAnchor = { sel: sel, trail: [{ scope: host, ctrl: ctrl, target: el }].concat(hostTrail) };
     return sel;
   };
+  const inEditor = """
+    + _IN_EDITOR_JS
+    + r""";
   const _slottedTextOf = """
     + _SLOTTED_TEXT_JS
     + r""";
@@ -12940,6 +13432,7 @@ async (__tv3TextArgs) => {
   let offViewportUnreachableUnnamed = 0;
   let offViewportUnnamedHostExempt = 0;
   let phantomDropped = 0;
+  let offScreenMarkedDropped = 0;
   let truncated = 0;
   let iconsTruncated = 0;
   let truncatedInComponents = 0;
@@ -13077,6 +13570,9 @@ async (__tv3TextArgs) => {
     }
     return false;
   };
+  const _fixedBlock = """
+    + _FIXED_BLOCK_JS
+    + r""";
   // Whether some scroll could bring box `b` of `node` into the viewport. Errs towards true: any
   // scroll container with overflow above the node counts, whichever way it scrolls. A fixed box does
   // not move with the ancestors above it unless one of them re-anchors it (any transform, filter,
@@ -13087,10 +13583,7 @@ async (__tv3TextArgs) => {
     for (let p = node; p; p = _layoutParentOf(p)) {
       const cs = window.getComputedStyle(p);
       if (pinned) {
-        const anchors = [cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
-          || /paint|layout|strict|content/.test(cs.contain || '') || cs.contentVisibility === 'auto'
-          || /transform|translate|rotate|scale|perspective|filter/.test(cs.willChange || '');
-        if (!anchors) continue;
+        if (!_fixedBlock(cs)) continue;
         pinned = false;
       }
       if (p !== node) {
@@ -13152,8 +13645,10 @@ async (__tv3TextArgs) => {
     if (screened.why === 'visibility') { hiddenDropped++; hiddenDroppedVisibility++; continue; }
     if (screened.why === 'pointer') { pointerDropped++; continue; }
     if (screened.why === 'zeroRect') { hiddenDropped++; hiddenDroppedZeroRect++; continue; }
+    // Counted only after the phantom and off-viewport drops below, whose more specific reason wins.
+    const offScreen = screened.why === 'offScreenMarked';
     const hidden = screened.hidden;
-    if (hidden) {
+    if (hidden && !offScreen) {
       if (hiddenKept >= 40) { dropped++; continue; }
       hiddenKept++;
     }
@@ -13219,6 +13714,7 @@ async (__tv3TextArgs) => {
         continue;
       }
     }
+    if (offScreen) { offScreenMarkedDropped++; continue; }
     // Main never listed these anchors, so one past its budget is not a cut the cap note reports.
     if (extraRoot && extraListed >= _POINTER_ROOT_CAP) continue;
     if (!extraRoot && pointerRoot && pointerListed + (_pointerState.held.has(el) ? pointerReserved : 0) >= _POINTER_ROOT_CAP) { pointerCapped++; continue; }
@@ -13227,19 +13723,21 @@ async (__tv3TextArgs) => {
     let bind = '';
     if (!selector) {
       // Observe never writes inside a shadow root: a mark there provokes the re-render that destroys
-      // it. A control no verified selector names is listed by its live handle alone, so a replaced
-      // node goes stale instead of being re-found.
-      if (host) {
+      // it. Nor inside an editor, whose content the page submits. A control no verified selector names is
+      // listed by its live handle alone, so a replaced node goes stale instead of being re-found.
+      const editorText = inEditor(el);
+      if (host || editorText) {
         anchorsMinted.length = 0;
         lastAnchor = null;
-        if (naturalWhy === 'duplicated' || naturalWhy === 'anonymous') selector = hostAnchored(el, host);
+        // Not in an editor: an edit moves another control into the position this names.
+        if (!editorText && (naturalWhy === 'duplicated' || naturalWhy === 'anonymous')) selector = hostAnchored(el, host);
         // A host marked during this attempt is accounted for whether or not the attempt produced a
         // selector: a marker nobody is bound to still has to be counted, and re-checked, after the walk.
         for (const a of anchorsMinted) { a.ctrls = []; mintedOn.push(a); anchorRecords.push(a); }
         if (selector) {
           for (const a of anchorRecords) { if (selector.indexOf(attr('data-tv3', a.m)) === 0) { a.ctrls.push({ el: el, rec: null }); anchorRecs.push(a); } }
         } else {
-          if (pointerRoot) { pointerDropped++; continue; }
+          if (pointerRoot && !editorText) { pointerDropped++; continue; }
           selector = '';
           bind = positionPath(el);
           if (!bind) { dropped++; continue; }
@@ -13247,10 +13745,15 @@ async (__tv3TextArgs) => {
       } else {
         const writtenBefore = markersWritten;
         selector = mintOn(el);
-        if (!selector) { if (pointerRoot) pointerDropped++; else dropped++; continue; }
-        mintedValue = el.getAttribute('data-tv3');
-        minted = { rec: null, el: el, m: mintedValue, fresh: markersWritten > writtenBefore };
-        mintedOn.push(minted);
+        if (!selector) {
+          if (!_MAY_MARK) bind = positionPath(el);
+          if (!bind) { if (pointerRoot) pointerDropped++; else dropped++; continue; }
+          selector = '';
+        } else {
+          mintedValue = el.getAttribute('data-tv3');
+          minted = { rec: null, el: el, m: mintedValue, fresh: markersWritten > writtenBefore };
+          mintedOn.push(minted);
+        }
       }
     }
     const secretValue = _fieldSecret(el);
@@ -14147,14 +14650,14 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
 )
 
 
-def _observe_js_returning(expression: str, retain_width: int) -> str:
+def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = True) -> str:
     # Fresh per call and generated HERE, not in the page: the record property the element rides on
     # cannot be targeted by a page that poisoned Object.prototype before this script ran, because the
     # name did not exist then. Same principle as the act token.
@@ -14163,6 +14666,7 @@ def _observe_js_returning(expression: str, retain_width: int) -> str:
     return (
         _OBSERVE_JS_TEMPLATE.replace("__OBSERVE_RETAIN_WIDTH__", str(int(retain_width)), 1)
         .replace("__OBSERVE_WIDGET_ROLES__", json.dumps(roles), 1)
+        .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
         .replace("__OBSERVE_CONTROL_SEL__", _control_selector(roles), 1)
         .replace("__OBSERVE_RETURN__", expression, 1)
@@ -14176,11 +14680,11 @@ def observe_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN) -> str:
     return _observe_js_returning("payload", retain_width)
 
 
-def observe_handles_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN) -> str:
+def observe_handles_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN, *, may_mark: bool = True) -> str:
     # One evaluate for the digest AND the live elements behind it, handed back on the returned object
     # rather than through a global: `els[N]` is the element `elements[N]` describes, it is read in the
     # same continuation that built it, and a page cannot define an accessor to intercept a local.
-    return _observe_js_returning("{ json: payload, els: outEls, frames: frameEls }", retain_width)
+    return _observe_js_returning("{ json: payload, els: outEls, frames: frameEls }", retain_width, may_mark)
 
 
 def _menu_mark_parts(options: list[dict[str, Any]], cap: int, text_cap: int = _MENU_ROW_TEXT_MAX) -> list[str]:
@@ -15040,54 +15544,10 @@ async def _page_cdp_session(page: Any) -> Any:
     return session
 
 
-_SECURITY_STATE_READ_S = 2.0
-_SECURITY_STATE_RETRY_S = 0.3
-
-
 async def _certificate_error(page: Any) -> str | None:
-    """The `net::ERR_CERT_*` code Chrome reports for the document on screen, or None; raises when Chrome cannot answer.
-    Chrome sends the tab's visible security state with its reply to Security.enable; the headless shell sends none,
-    and it shows no certificate warning to proceed past either."""
-    top = _realm_page(page)
-    for attempt in range(2):
-        # Its own session, not the cached one: a session opened before a certificate warning replaced the document is
-        # no longer attached to the page.
-        try:
-            session = await top.context.new_cdp_session(top)
-        except Exception:
-            if not attempt:
-                await asyncio.sleep(_SECURITY_STATE_RETRY_S)
-                continue
-            # An engine without CDP, which Task V3 already tolerates for document identity. Every engine the browser
-            # factory registers is Chromium, which opens one unless its page is already gone.
-            LOG.warning("taskv3 cannot read the security state on this engine", exc_info=True)
-            return None
-        states: list[dict[str, Any]] = []
-
-        # A plain function: Playwright tags each handler with an attribute, which a builtin method cannot take.
-        def listener(event: dict[str, Any]) -> None:
-            states.append(event)
-
-        session.on("Security.visibleSecurityStateChanged", listener)
-        try:
-            await asyncio.wait_for(session.send("Security.enable"), _SECURITY_STATE_READ_S)
-        except Exception:
-            if attempt:
-                raise
-            # A cross-site navigation can swap the page's target mid-read; one retry rides it out.
-            await asyncio.sleep(_SECURITY_STATE_RETRY_S)
-            continue
-        finally:
-            # A crashed tab or an open dialog can leave detach unanswered.
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(session.detach(), _SECURITY_STATE_READ_S)
-        if not states:
-            LOG.info("taskv3 got no security state for the page")
-            return None
-        certificate = (states[-1].get("visibleSecurityState") or {}).get("certificateSecurityState") or {}
-        code = certificate.get("certificateNetworkError")
-        return code if isinstance(code, str) and code else None
-    return None
+    certificate = await certificate_retry.read_certificate_state(_realm_page(page))
+    code = certificate.get("certificateNetworkError")
+    return code if isinstance(code, str) and code else None
 
 
 def _realm_page(target: Any) -> Any:
@@ -15640,6 +16100,13 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
     return kept, skipped, unjudged
 
 
+# Set while `read_page_passively` runs: the read sends no input, loads nothing, opens and closes no tab and writes
+# nothing to the DOM. Its script still keeps the element refs and the document id in variables on the page's `window`.
+_PASSIVE_READ: ContextVar[bool] = ContextVar("taskv3_passive_read", default=False)
+NO_WORKING_TAB_ERROR = (
+    "This read found no working tab and did not try to open one. A browser tool call may try to recover it."
+)
+
 # Stands in for "which document this element came from is no longer known", which is not the same as
 # "the main frame" and must not decay into it: the main frame is a real document a selector will happily
 # resolve in.
@@ -15758,6 +16225,7 @@ _OBSERVE_SUMMED_KEYS = (
     "offViewportUnreachableUnnamed",
     "offViewportUnnamedHostExempt",
     "phantomDropped",
+    "offScreenMarkedDropped",
     "markersMinted",
     "markersReused",
     "modalOpen",
@@ -16016,6 +16484,19 @@ UNCHECKED_CONNECTION_SECRET = (
 )
 
 
+# Why the browser left a refused page alone, by the retry's `no_try_reason`.
+_NOT_LOADED_AGAIN = {
+    "not_own_navigation": (
+        "it was on screen before this block's first call, and a second load could submit an earlier form again"
+    ),
+    "no_new_exit": "no other proxy exit was available",
+    "same_certificate": "this host showed the same certificate through two proxy exits before",
+    "page_moved": "the tab had moved to another page by then",
+    "blocked_hop": "an address on the way to it is not allowed",
+    "no_error_page": "the browser did not say in time which page was on screen",
+}
+
+
 def _holds_given_secrets() -> bool:
     """Whether the run was given a one-time code or another secret value the model could type in any form: whole, split
     across boxes, key by key."""
@@ -16121,7 +16602,7 @@ def build_browser_tools(
         return observe_js(_observe_retain_width())
 
     def _observe_handles_js() -> str:
-        return observe_handles_js(_observe_retain_width())
+        return observe_handles_js(_observe_retain_width(), may_mark=not _PASSIVE_READ.get())
 
     def _reads_from_this_machine(source: str) -> bool:
         """Whether a file source reads from local disk rather than naming somewhere to send to.
@@ -16213,6 +16694,97 @@ def build_browser_tools(
                 return
         await apply_secret_visual_mask_to_locator(field, timeout=timeout)
 
+    def _is_saved_secret_to_hide(text: str) -> bool:
+        # Whatever Mask Secrets is set to. A login identifier stays readable, so the model can check it.
+        ctx = skyvern_context.current()
+        if ctx is None:
+            return False
+        identifiers = app.WORKFLOW_CONTEXT_MANAGER.login_identifier_secret_ids_for_run(ctx.workflow_run_id)
+        for token in sorted(identifiers, key=len, reverse=True):
+            text = text.replace(token, "")
+        return app.WORKFLOW_CONTEXT_MANAGER.is_secret_text(ctx.workflow_run_id, text)
+
+    # What the running call typed from a saved secret, mapped to the text the model sent for it. Sequential dispatch
+    # (see _prefetched_page) keeps it to one call.
+    _typed_saved_secrets: dict[str, str] = {}
+    # The marks the running call set, as (page, selector, token).
+    _saved_secret_marks: list[tuple[Any, str, str]] = []
+
+    def _quoted_held(held: object) -> str:
+        # What a field holds after a saved secret went in may be that secret, cut or reformatted.
+        hides = held and _typed_saved_secrets and held not in _typed_saved_secrets
+        return "a hidden value" if hides else repr(held)
+
+    def _with_saved_secret_quotes(handler: ToolHandler) -> ToolHandler:
+        """Messages quote the value a call typed; one that came from a saved secret is quoted as the model sent it."""
+
+        @functools.wraps(handler)
+        async def wrapped(args: dict[str, Any]) -> ToolResult:
+            _typed_saved_secrets.clear()
+            _saved_secret_marks.clear()
+            try:
+                try:
+                    result = await handler(args)
+                except Exception:
+                    await _settle_saved_secret_marks(failed=True)
+                    raise
+                await _settle_saved_secret_marks(failed=result.status != "ok")
+                content = result.content
+                for value, sent in _typed_saved_secrets.items():
+                    for shown in {value, *(value[:width] for width in _QUOTED_VALUE_WIDTHS)}:
+                        content = content.replace(repr(shown), repr(sent))
+                return result if content == result.content else dataclasses.replace(result, content=content)
+            finally:
+                _typed_saved_secrets.clear()
+                _saved_secret_marks.clear()
+
+        return wrapped
+
+    async def _settle_saved_secret_marks(*, failed: bool) -> None:
+        for page, selector, token in reversed(tuple(_saved_secret_marks)):
+            try:
+                async with asyncio.timeout(_SECRET_FIELD_PROBE_TIMEOUT_MS / 1000):
+                    field = page.locator(selector)
+                    if await field.count() or await _follow_replaced_field(page, selector):
+                        # Compared here, so the page never receives a secret the call refused to type.
+                        held = await field.first.evaluate(_VALUE_BEFORE_SECRET_WRITE_JS, token) if failed else None
+                        restore = held is not None and not any(value in held for value in _typed_saved_secrets)
+                        change = {"token": token, "failed": failed, "restore": restore}
+                        await field.first.evaluate(_SETTLE_SAVED_SECRET_MARK_JS, change)
+            except Exception as exc:
+                LOG.info("taskv3 saved-secret mark not settled", failed=failed, error=type(exc).__name__)
+
+    def _saved_secret_mark(page: Any, selector: str) -> dict[str, Any]:
+        token = secrets.token_hex(4)
+        _saved_secret_marks.append((page, selector, token))
+        return {"secret": True, "replaces": True, "token": token}
+
+    async def _track_saved_secret_field(page: Any, selector: str, *, secret: bool, replaces: bool) -> None:
+        if not secret:
+            # Never waits for a field that is not there. Failing leaves a marked field marked, which hides an
+            # ordinary value and shows no secret.
+            change = {"secret": False, "replaces": replaces, "token": secrets.token_hex(4)}
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_SECRET_FIELD_PROBE_TIMEOUT_MS / 1000):
+                    field = page.locator(selector)
+                    if await field.count():
+                        await field.first.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, change)
+            return
+        change = _saved_secret_mark(page, selector)
+        field = page.locator(selector).first
+        # A field that re-renders mid-evaluation fails the first attempt. A second failure stops the write: a secret
+        # in an unmarked field would be readable.
+        try:
+            await field.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, change, timeout=_ACTION_TIMEOUT_MS)
+        except Exception:
+            try:
+                await field.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, change, timeout=_SECRET_FIELD_PROBE_TIMEOUT_MS)
+            except Exception as exc:
+                if _locator_never_resolved(exc) or _invalid_selector_result(selector, exc) is not None:
+                    # No such field: reported as for any other write.
+                    raise
+                raise ToolRefusal(UNMARKED_SECRET_FIELD, error_class="secret_field_unmarked") from exc
+
     async def _check_totp_code_release(
         marker: str, code: str, parameter_key: str, *, operation: str, page: Any, selector: str | None
     ) -> None:
@@ -16256,6 +16828,7 @@ def build_browser_tools(
         page: Any = None,
         selector: str | None = None,
         url_is_target: bool = False,
+        replaces: bool = True,
     ) -> str:
         # Workflow credential values reach the model only as secret placeholders; resolve them to the
         # real value at fill time (the same boundary the step engine uses). Fail open to the literal.
@@ -16334,6 +16907,10 @@ def build_browser_tools(
                 and app.WORKFLOW_CONTEXT_MANAGER.is_secret_text(ctx.workflow_run_id, text)
             ):
                 await _mask_typed_secret_field(page.locator(selector).first)
+            saved_secret = resolved != text and _is_saved_secret_to_hide(text)
+            if saved_secret and resolved:
+                _typed_saved_secrets[resolved] = text
+            await _track_saved_secret_field(page, selector, secret=saved_secret, replaces=replaces)
         return resolved
 
     # INVARIANT: holds at most one page, written by the preflight wrapper (or, ahead of it, the
@@ -16386,6 +16963,8 @@ def build_browser_tools(
     _call_page: list[Any] = []
     _call_tabs: list[Any] = []
     _told_tabs: list[Any] = []
+    # The refused certificates a result has named to the model.
+    _told_refusals: list[certificate_retry.Refusal] = []
     # Original selector -> the one a handler actually acts on, recorded only where a handler rewrites
     # it: a bare `#id` that names a shadow HOST resolves to the mirrored control inside the root, and
     # the driver then waits on THAT element. The guard only sees the original, so without this the
@@ -16416,7 +16995,7 @@ def build_browser_tools(
         # once, not twice (each resolution is a must_get_working_page with its recovery path).
         page = _prefetched_page.pop() if _prefetched_page else await page_provider()
         if page is None:
-            return None, ToolResult.error(PAGE_UNAVAILABLE_ERROR)
+            return None, ToolResult.error(NO_WORKING_TAB_ERROR if _PASSIVE_READ.get() else PAGE_UNAVAILABLE_ERROR)
         _acted_page[:] = [page]
         if not _call_tabs:
             _call_page[:] = [page]
@@ -16424,6 +17003,9 @@ def build_browser_tools(
             # The tabs open before the first call are where the block starts, not news.
             if not _told_tabs:
                 _told_tabs[:] = _call_tabs
+                # A page refused before the block can hold an earlier block's form, which a reload would send.
+                for tab in _call_tabs or [page]:
+                    certificate_retry.hold_error_page(tab)
         # Before any action on the page, so the provenance of every document it then loads is seen as it commits.
         await _provenance_of(page)
         # Per call, not per rewrite: only some handlers rewrite their selector, so clearing this where
@@ -16698,7 +17280,7 @@ def build_browser_tools(
         changed the page under the first one."""
         observation = await _read_settled_observation(page)
         first = FlutterSemanticsState.from_raw(observation.data.get("flutter"))
-        if not first.needs_activation:
+        if not first.needs_activation or _PASSIVE_READ.get():
             return observation
         keep_first = False
         try:
@@ -17135,6 +17717,12 @@ def build_browser_tools(
                 "note: this page draws its interface on a canvas; observe switched on its accessibility tree so its "
                 "controls could be listed"
             )
+        elif _PASSIVE_READ.get() and (canvas := FlutterSemanticsState.from_raw(data.get("flutter"))).needs_activation:
+            if not canvas.tree:
+                lines.append(
+                    "note: this page draws its interface on a canvas and its accessibility tree is off, so its controls "
+                    "are not listed; switching it on takes a click, which this read did not make"
+                )
         elif observation.semantics is SemanticsActivation.NOT_ACTIVATED:
             lines.append(
                 "note: this page draws its interface on a canvas and its accessibility tree did not come up, so its "
@@ -17494,6 +18082,9 @@ def build_browser_tools(
         )
         for e, body, near in zip(elements, bodies, near_suffixes, strict=True):
             lines.append(f"ref={e['ref']} {body}{near}")
+        off_screen_marked = int(data.get("offScreenMarkedDropped") or 0)
+        if off_screen_marked:
+            lines.append(f"{off_screen_marked} more controls are in the page but not shown on screen")
         icons_cut = int(data.get("iconsTruncated") or 0)
         if icons_cut:
             lines.append(
@@ -17525,6 +18116,7 @@ def build_browser_tools(
             "off_viewport_unreachable_unnamed": int(data.get("offViewportUnreachableUnnamed") or 0),
             "off_viewport_unnamed_host_exempt": int(data.get("offViewportUnnamedHostExempt") or 0),
             "phantom_dropped": phantom_dropped,
+            "off_screen_marked_dropped": off_screen_marked,
             "iframes_in_component_roots": iframe_info.get("inComponents") or 0,
             "undiscovered_roots": data.get("undiscoveredRoots") or 0,
             "listed_by_handle_only": sum(1 for e in elements if not e.get("selector")),
@@ -18062,6 +18654,9 @@ def build_browser_tools(
                     return result
                 ran_on = _call_page[0]
                 tabs = await _open_tabs(ran_on)
+                if tabs and tabs[-1] not in _told_tabs:
+                    result = await _load_refused_page_again(tabs[-1], result, "the new tab's")
+                    tabs = await _open_tabs(ran_on)
                 if not tabs:
                     return result
                 # Calls run on the newest open tab; a blank one may be a download's leftover that is closed next.
@@ -18085,6 +18680,61 @@ def build_browser_tools(
                     content=f"{result.content}\n{line}",
                     data={"screenshot_at": len(result.content), **(result.data or {})},
                 )
+
+            spec.handler = wrapped
+
+    async def _load_refused_page_again(page: Any, result: ToolResult, whose: str) -> ToolResult:
+        """Load a page that the browser refused for its certificate once more through another exit, and say so in
+        `result`."""
+        if _page_is_closed(page) or _PASSIVE_READ.get():
+            return result
+        commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
+        refusal = await certificate_retry.reload_refused_page(page, place="agent_page", timeout=commit_timeout_ms)
+        if refusal is None or refusal in _told_refusals:
+            return result
+        _told_refusals.append(refusal)
+        line = f"The browser refused {whose} certificate ({certificate_retry.CERTIFICATE_REFUSED})."
+        again = " The page was loaded again through another proxy exit"
+        data: dict[str, Any] = {}
+        if refusal.outcome == "loaded":
+            reached, _, readiness_seconds = await _wait_for_readiness(page, readiness_budget_ms)
+            data["page_state_changed"] = True
+            if _page_is_closed(page):
+                line += f"{again}, and then its tab closed."
+            else:
+                line += f"{again} and is now at {await _tab_url(page)}"
+                line += "." if reached == "load" else f"; no load event was seen in {readiness_seconds:.0f}s."
+                if reached not in ("load", "domcontentloaded"):
+                    data["readiness_incomplete"] = True
+        elif refusal.outcome == "download":
+            line += f"{again}, and a file download started."
+        elif refusal.outcome == "refused_again":
+            line += f"{again}, and its certificate was refused again."
+        elif refusal.outcome == "not_loaded":
+            code = f" ({refusal.next_error_code})" if refusal.next_error_code else ""
+            line += f"{again}, and that load failed{code}."
+        elif why := _NOT_LOADED_AGAIN.get(refusal.no_try_reason or ""):
+            line += f" The page was not loaded again: {why}."
+        return dataclasses.replace(result, content=f"{result.content}\n{line}", data={**(result.data or {}), **data})
+
+    async def _load_refused_pages_again(result: ToolResult) -> ToolResult:
+        """`_load_refused_page_again` for the page that this call ran on, and for a tab that it opened."""
+        if not _call_tabs:
+            return result
+        result = await _load_refused_page_again(_call_page[0], result, "this page's")
+        tabs = await _open_tabs(_call_page[0])
+        if tabs and tabs[-1] not in _told_tabs:
+            result = await _load_refused_page_again(tabs[-1], result, "the new tab's")
+        return result
+
+    def _apply_certificate_retry(specs: list[ToolSpec]) -> None:
+        """Wrap every tool so its result covers a page that the browser refused for its certificate."""
+        for spec in specs:
+
+            async def wrapped(args: dict[str, Any], _handler: ToolHandler = spec.handler) -> ToolResult:
+                result = await _handler(args)
+                page = _current_page()
+                return result if page is None else await _load_refused_page_again(page, result, "this page's")
 
             spec.handler = wrapped
 
@@ -18834,8 +19484,9 @@ def build_browser_tools(
         # action will actually land on -- consulted only where the per-root lookup finds nothing.
         # Only a composed selector needs it, and hostAnchored composes with a space, so anything
         # without one keeps its single round trip. A quoted space costs a spare lookup, never a miss.
+        # The whole-text form is the driver's own, so no page lookup can read it, with a space or without.
         ctl = secrets.token_hex(3)[:5]
-        if " " not in selector:
+        if " " not in selector and not selector.startswith(_WHOLE_TEXT_ENGINE):
             return {"sel": selector, "el": None, "ctl": ctl}
         try:
             element = await page.query_selector(selector)
@@ -19602,6 +20253,61 @@ def build_browser_tools(
                 raise
             return await result("handle")
 
+    # The last ambiguous click's page state. A click has many exits, so the next click releases what one left behind.
+    held_click_state: list[JSHandle] = []
+
+    async def _release_click_state() -> None:
+        while held_click_state:
+            with contextlib.suppress(Exception):
+                await held_click_state.pop().dispose()
+
+    async def _before_ambiguous_click(page: Any, selector: str) -> tuple[int, JSHandle] | None:
+        """For a model-written selector that shows several elements, their count and the page state to compare after."""
+        await _release_click_state()
+        if _TV3_MARKER_ANYWHERE_RE.search(selector):
+            return None
+        try:
+            async with asyncio.timeout(2):
+                matches = page.locator(selector)
+                shown = await matches.evaluate_all(_SHOWN_MATCHES_JS)
+                if not isinstance(shown, int) or shown < 2:
+                    return None
+                held_click_state.append(await matches.first.evaluate_handle(_BEFORE_OPENING_CLICK_JS))
+                return shown, held_click_state[0]
+        except Exception:
+            return None
+
+    async def _ambiguous_click_landing(selector: str, before: tuple[int, JSHandle]) -> tuple[bool, str] | None:
+        """Whether an ambiguous click opened a field in the spot it hit, and the sentence saying where; or None."""
+        shown, handle = before
+        landed: Any = None
+        try:
+            async with asyncio.timeout(2):
+                # Polled: an editor can mount a few frames after the click.
+                for _ in range(6):
+                    landed = await handle.evaluate(_AFTER_OPENING_CLICK_JS)
+                    if isinstance(landed, dict) and landed.get("field"):
+                        break
+                    await asyncio.sleep(0.05)
+        except Exception:
+            return None
+        finally:
+            await _release_click_state()
+        if not isinstance(landed, dict):
+            return None
+        opened = landed.get("field") is True
+        column = _model_text(landed.get("column") or "", 60)
+        cells = landed.get("row") or []
+        at = cells.index(None) if None in cells else 0
+        near = cells[max(0, at - 6) : at + 7]
+        row = " | ".join("[here]" if c is None else _model_text(c, 40) for c in near)
+        where = f"the {column!r} column" if column else "the spot marked [here]"
+        did = "opened a field in" if opened else "put the focus on the cell in"
+        return opened, (
+            f"{selector} matches {shown} visible elements; the click went to the first and {did} {where} of the row "
+            f"that reads: {row}"
+        )
+
     async def click(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
         click_urls: tuple[str, str, str | None, bool] | None = None
@@ -19907,6 +20613,7 @@ def build_browser_tools(
             except Exception:
                 checked_before = None
 
+        ambiguous = await _before_ambiguous_click(page, selector)
         document_replaced = False
         label_clicked = False
         if skinned:
@@ -20270,20 +20977,36 @@ def build_browser_tools(
                     data=transition_data,
                 )
 
-        if pre is None:
-            return ToolResult.ok(base, data=transition_data)
-        menu_note_census.clear()
-        menu_pick.clear()
-        try:
-            note, commit_error = await _click_reaction(page, selector, pre, url_before, doc_planted=doc_planted)
-        except Exception:
-            LOG.debug("taskv3 click reaction probe failed", selector=selector, exc_info=True)
-            return ToolResult.ok(base, data=transition_data)
-        transition_data.update(menu_note_census)
-        transition_data.update(menu_pick)
-        if commit_error is not None:
-            return ToolResult.error(commit_error, data=transition_data)
-        return ToolResult.ok(base + "\n" + note if note else base, data=transition_data)
+        note = commit_error = None
+        if pre is not None:
+            menu_note_census.clear()
+            menu_pick.clear()
+            try:
+                note, commit_error = await _click_reaction(page, selector, pre, url_before, doc_planted=doc_planted)
+            except Exception:
+                LOG.debug("taskv3 click reaction probe failed", selector=selector, exc_info=True)
+            else:
+                transition_data.update(menu_note_census)
+                transition_data.update(menu_pick)
+            if commit_error is not None:
+                return ToolResult.error(commit_error, data=transition_data)
+        result = base + "\n" + note if note else base
+        landing_note = await _ambiguous_click_landing(selector, ambiguous) if ambiguous is not None else None
+        if landing_note is None:
+            return ToolResult.ok(result, data=transition_data)
+        opened, said = landing_note
+        if opened:
+            # An error, so the calls batched behind this one cannot type into a cell the model did not name.
+            return ToolResult.error(
+                f"{said}. The field is open and nothing was typed." + (f"\n{note}" if note else ""),
+                data={
+                    **transition_data,
+                    "stop_batch": "not run: the click before this matched several elements and opened a field in the "
+                    "first one",
+                },
+                error_class="ambiguous_selector",
+            )
+        return ToolResult.ok(f"{result}\n{said}", data=transition_data)
 
     async def hover(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
@@ -20318,13 +21041,14 @@ def build_browser_tools(
                 if invalid is None:
                     raise
                 return invalid
-            target_realm, target_error = await _realm_for_typed_selector(_current_page(), target)
-            durable_target = target
+            typed_target = target
+            target_realm, target, target_error = await _realm_for_typed_selector(_current_page(), target, "drag")
             if target_error is None and not await _holders(target_realm, target):
                 raise ToolRefusal(
                     f"{args['target']} matches nothing on the page. Re-observe and drop onto a ref from the observation.",
                     error_class="stale_selector",
                 )
+            durable_target = await _watchable(target_realm, typed_target, target)
         if target_error is not None:
             raise ToolRefusal.of(target_error)
         # Playwright drags within one frame; a drop target in another document is unreachable.
@@ -20338,7 +21062,9 @@ def build_browser_tools(
         await _require_single_target(realm, target)
         await input_dispatch.drag(realm, selector, target, timeout=_ACTION_TIMEOUT_MS)
         # A drop handler can submit, so the drop target is what the pending-submit gate watches.
-        result = ToolResult.ok(f"dragged {selector} onto {args['target']}", data={DROP_TARGET_DATA_KEY: durable_target})
+        result = ToolResult.ok(
+            f"dragged {selector} onto {args['target']}", data={SUBMIT_TARGET_DATA_KEY: durable_target}
+        )
         await _note_frame_work("drop", realm, durable_target, result)
         return result
 
@@ -21801,6 +22527,9 @@ def build_browser_tools(
                 or await _holders(realm, selector) != 1
             ):
                 return False
+            if _saved_secret_marks:
+                # Before any of the secret is typed into it; a failure here leaves the replacement untyped.
+                await node.evaluate(_TRACK_SAVED_SECRET_FIELD_JS, _saved_secret_mark(page, selector))
             adopted = node
         except Exception:
             LOG.debug("taskv3 replaced-field follow failed", selector=selector, exc_info=True)
@@ -21978,14 +22707,15 @@ def build_browser_tools(
             committed = added[0] if len(added) == 1 else (held.strip() if not added and held and held.strip() else None)
             if committed is not None and _label_names_value(committed, value):
                 return ToolResult.ok(
-                    f"selected {value!r} for {selector} (committed value: {committed!r}); the widget committed it "
-                    f"itself when Enter searched for {typed!r}"
+                    f"selected {value!r} for {selector} (committed value: {_quoted_held(committed)}); the widget "
+                    f"committed it itself when Enter searched for {typed!r}"
                 )
             if committed is not None:
                 return ToolResult.error(
-                    f"pressing Enter in {selector} to search for {typed!r} made the widget commit {committed!r} "
-                    f"itself, not {value!r} — the field now holds {committed!r}; if that is not acceptable, remove "
-                    "it, then call select_combobox again with press_enter=true and a search that returns several rows",
+                    f"pressing Enter in {selector} to search for {typed!r} made the widget commit "
+                    f"{_quoted_held(committed)} itself, not {value!r} — the field now holds "
+                    f"{_quoted_held(committed)}; if that is not acceptable, remove it, then "
+                    "call select_combobox again with press_enter=true and a search that returns several rows",
                     error_class="enter_committed_other",
                 )
             return None
@@ -22127,9 +22857,9 @@ def build_browser_tools(
             # only a click-caused surface may absorb the mismatch (mirrors pre_surface_hit upstream).
             if surface_vouched_pre_click or not await _surface_confirms(page, selector, committed):
                 return ToolResult.error(
-                    f"selected {committed!r} for {selector}, but its still-open list did not just sit there: "
-                    f"closing it with Escape changed the value to {after!r} — the commit did not survive; "
-                    "re-observe and retry",
+                    f"selected {_quoted_held(committed)} for {selector}, but its still-open list did not just sit "
+                    f"there: closing it with Escape changed the value to {_quoted_held(after)} — the commit did "
+                    "not survive; re-observe and retry",
                     error_class="commit_reverted",
                 )
         try:
@@ -23290,7 +24020,10 @@ def build_browser_tools(
         if not selector:
             return ToolResult.error("type needs a selector, or mark=N from the last look().")
         selector = await _typing_target(page, selector)
-        text = await _resolve_text(args.get("text", ""), operation="type", page=page, selector=selector)
+        clear = args.get("clear", True)
+        text = await _resolve_text(
+            args.get("text", ""), operation="type", page=page, selector=selector, replaces=bool(clear)
+        )
         # A secret source resolved the text, or it is a value a tool delivered as secret (a one-time code typed as is).
         resolved_secret = text != args.get("text", "")
         typed_secret = resolved_secret or _is_runtime_secret(text)
@@ -23301,7 +24034,6 @@ def build_browser_tools(
         # The tab's URL, like click's: the re-ask's URL rule reads where an Enter submission started.
         # A run-local key, compared with the keys tool results carry: see click's url_before.
         url_before = _url_key(await _url(_current_page())) if press_enter else None
-        clear = args.get("clear", True)
         if clear and not press_enter:
             cell_result = await _type_into_grid_cell(page, selector, text, echo=not typed_secret)
             if cell_result is not None:
@@ -23348,6 +24080,13 @@ def build_browser_tools(
                                         page.locator(f'[data-tv3-dateseg="{label}"]').first,
                                         timeout=_CODE_BOX_ENABLE_WAIT_MS,
                                     )
+                        for label in labels:
+                            await _track_saved_secret_field(
+                                page,
+                                f'[data-tv3-dateseg="{label}"]',
+                                secret=resolved_secret and _is_saved_secret_to_hide(args.get("text", "")),
+                                replaces=True,
+                            )
                         return await _fill_date_segment_group(page, selector, date_components, labels)
                     if segment_digits is not None:
                         blocked = await _segmented_write_blocked(page, selector)
@@ -23465,6 +24204,7 @@ def build_browser_tools(
                 return _covered_error(selector, occluder)
             record_type_caret_held()
         written = text
+        variant = f"native_{field_type}" if field_type in _ENTRY_VARIANT_TYPES else "native_other"
         flutter_field = bool(clear and text and not box_text) and await _is_flutter_text_field(page, selector)
         if clear:
             if (
@@ -23491,6 +24231,10 @@ def build_browser_tools(
                         "after the field was focused, so nothing was typed. Re-observe the field before typing again.",
                         error_class="text_not_held",
                     )
+            if not await page.is_visible(selector):
+                # Waited for on its own, or a field that never shows would hold the run for a limit sized by the text.
+                # The check comes first because it costs one browser message and the wait costs nine.
+                await page.locator(selector).first.wait_for(timeout=_ACTION_TIMEOUT_MS)
             # A field that registers its value only from key events gets the last character as a real key.
             cut = len(written) - 1
             key_last = bool(
@@ -23506,7 +24250,10 @@ def build_browser_tools(
                 await before_typing(page, selector, written)
                 # fill("") on an empty field still sends Delete, which drops a chip or re-mounts some inputs.
                 if cut or await _read_field_value(page, selector) != "":
-                    await input_dispatch.fill(page, selector, written[:cut], timeout=_ACTION_TIMEOUT_MS)
+                    if (timed_out := await _one_step_write(page, selector, written[:cut])) is not None:
+                        record_entry_variant(variant)
+                        timed_out.content += " The last character was not sent."
+                        return timed_out
                 # A field re-mounted by the prefix write is followed to its replacement. One that cannot be followed
                 # gets no whole fill, which would wait out the timeout on the detached node.
                 with contextlib.suppress(Exception):
@@ -23526,14 +24273,16 @@ def build_browser_tools(
                     with contextlib.suppress(Exception):
                         sent = await _type_keys_before_deadline(written[cut:], press_end=caret == "end_key")
             if gone and not sent:
-                record_entry_variant(f"native_{field_type}" if field_type in _ENTRY_VARIANT_TYPES else "native_other")
+                record_entry_variant(variant)
                 return ToolResult.error(
                     f"typed into {selector}, but the field left the page before its last character could be typed, "
                     "so the text is NOT entered. Re-observe the field before typing again.",
                     error_class="text_not_held",
                 )
             if not sent:
-                await input_dispatch.fill(page, selector, written, timeout=_ACTION_TIMEOUT_MS)
+                if (timed_out := await _one_step_write(page, selector, written)) is not None:
+                    record_entry_variant(variant)
+                    return timed_out
             if box_text and await _read_field_value(page, selector) != text:
                 return ToolResult.error(
                     f"typed into {selector}, but it takes one character and does not hold the typed text "
@@ -23616,7 +24365,7 @@ def build_browser_tools(
                 page,
                 selector,
                 written,
-                variant=f"native_{field_type}" if field_type in _ENTRY_VARIANT_TYPES else "native_other",
+                variant=variant,
                 echo=not typed_secret,
             )
             if clear and text and not box_text
@@ -23956,6 +24705,29 @@ def build_browser_tools(
                 return sent
         return len(text)
 
+    async def _one_step_write(page: input_dispatch.Realm, selector: str, text: str) -> ToolResult | None:
+        try:
+            await input_dispatch.fill(page, selector, text, timeout=_typing_timeout_ms(text))
+            return None
+        except Exception as exc:
+            if not is_driver_timeout_error(exc):
+                raise
+            reason = driver_last_reported(exc, str(exc))
+        held = await _read_held_text(page, selector, text)
+        if held is None:
+            state = "could not be read"
+        elif held == text:
+            state = "held exactly what was sent"
+        else:
+            state = "did not hold the whole text"
+        # The driver's own text stays out: its limit tells the length of a secret.
+        return ToolResult.error(
+            f"typing into {selector} ran out of time, and the browser may still be typing. Right after that, the field "
+            f"{state}." + (f" The driver last reported: {reason}." if reason else ""),
+            data={EFFECT_UNKNOWN_DATA_KEY: _STILL_TYPING},
+            error_class="text_not_held",
+        )
+
     async def _appended_text_not_held(
         field: Any, selector: str, text: str, before: tuple[str, bool], *, text_is_secret: bool
     ) -> ToolResult | None:
@@ -24084,9 +24856,15 @@ def build_browser_tools(
             await _field_release_url(page, selector) != release_url
         ):
             return not_entered
-        await input_dispatch.fill(page, selector, text, timeout=_ACTION_TIMEOUT_MS)
+        if (timed_out := await _one_step_write(page, selector, text)) is not None:
+            return timed_out
         await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
         return entry_outcome(selector, EntryMatch.SAME, shown=None) if (await read())[1] else not_entered
+
+    async def _read_held_text(page: Any, selector: str, typed: str) -> str | None:
+        # `typed` with line breaks can only be compared with a read that keeps them.
+        read = await _read_typed_text(page.locator(selector).first) if "\n" in typed else None
+        return read[0] if read else await _read_field_value(page, selector)
 
     async def _entry_read_back(
         page: Any, selector: str, text: str, *, variant: str, echo: bool, before: str | None = None
@@ -24094,7 +24872,7 @@ def build_browser_tools(
         # The one exit for a write no other check read: a single read, and one re-read only on a mismatch, since a
         # page may finish formatting a beat after the write.
         record_entry_variant(variant)
-        held = await _read_field_value(page, selector)
+        held = await _read_held_text(page, selector, text)
         if held == text:
             return entry_outcome(selector, EntryMatch.SAME, shown=None)
         try:
@@ -24106,7 +24884,7 @@ def build_browser_tools(
         match = compare_text(text, held, before, exact=exact)
         if match is not None and match not in (EntryMatch.SAME, EntryMatch.REFORMATTED):
             await asyncio.sleep(0.15)
-            held = await _read_field_value(page, selector)
+            held = await _read_held_text(page, selector, text)
             match = compare_text(text, held, before, exact=exact)
         shown = _masked_echo(held) if held is not None and not exact else None
         result = entry_outcome(selector, match, shown=shown)
@@ -24170,6 +24948,7 @@ def build_browser_tools(
         one_time_code = await _is_one_time_code_field(page, selector, text)
         release_url = await _field_release_url(page, selector) if one_time_code else None
         collateral: list[list[str]] = []
+        lines_before = await _read_held_text(page, selector, text) if "\n" in text else None
         try:
             pick, pre_value, pre_own, reach = await _type_and_commit(
                 page, selector, text, rounds=3, focus_fallback=True, collateral=collateral
@@ -24207,7 +24986,7 @@ def build_browser_tools(
                 date_error, settled, _ = await _settle_date_group(
                     page, selector, text.strip(), date_group, echo=not text_is_secret
                 )
-                held = await _read_field_value(page, selector)
+                held = await _read_held_text(page, selector, text)
                 # A segment shows its value padded ("9" as "09"); the settle already compared the group by integer,
                 # and a confirmed segment there is the write landing.
                 landed = _typed_text_landed(held, text) or (
@@ -24334,7 +25113,7 @@ def build_browser_tools(
                 return with_tier_note(
                     ToolResult.ok(
                         f"typed into {selector}; it is a typeahead — selected {suggestion!r} "
-                        f"(committed value: {pick.committed!r})"
+                        f"(committed value: {_quoted_held(pick.committed)})"
                     ),
                     pick.tier,
                     _model_text(text, 60),
@@ -24348,7 +25127,7 @@ def build_browser_tools(
                 # at the click showed it too or the field was unreadable before the click.
                 return unconfirmed_ok(
                     f"typed into {selector}; it is a typeahead — selected {suggestion!r}, and the "
-                    f"field now shows {pick.shared_surface!r}, which cannot be tied to this pick alone, "
+                    f"field now shows {_quoted_held(pick.shared_surface)}, which cannot be tied to this pick alone, "
                     "so the commit could not be verified — re-observe to confirm the value before "
                     "relying on it"
                 )
@@ -24413,7 +25192,7 @@ def build_browser_tools(
             # The settle above already read the group back against its own segment values.
             return ToolResult.ok(f"typed into {selector}")
         return await _entry_read_back(
-            page, selector, text, variant="text", echo=not text_is_secret, before=pre_value or None
+            page, selector, text, variant="text", echo=not text_is_secret, before=lines_before or pre_value or None
         )
 
     async def _anchor_typeable(page: Any, selector: str) -> bool:
@@ -25010,13 +25789,13 @@ def build_browser_tools(
                         now = now.replace("\u0001", " ").strip()
                 if _exact_tier_key(now) == want_key:
                     return ToolResult.error(
-                        f"typing {query!r} into the list's search box changed {selector} to {now!r} without a "
-                        "verified pick — check that it holds the option you want",
+                        f"typing {query!r} into the list's search box changed {selector} to "
+                        f"{_quoted_held(now)} without a verified pick — check that it holds the option you want",
                         error_class="filter_changed_field",
                     )
                 return ToolResult.error(
-                    f"typing {query!r} into the list's search box changed {selector} to {now!r}; that is not "
-                    f"{value!r} — correct it",
+                    f"typing {query!r} into the list's search box changed {selector} to "
+                    f"{_quoted_held(now)}; that is not {value!r} — correct it",
                     error_class="filter_changed_field",
                 )
 
@@ -25433,7 +26212,7 @@ def build_browser_tools(
         _log_committed_pick(matched, value, verdict, "open_pick", tier, row is not None)
         if verdict is CommitStatus.OK:
             return with_tier_note(
-                ToolResult.ok(f"selected {matched!r} for {selector} (committed value: {committed!r})"),
+                ToolResult.ok(f"selected {matched!r} for {selector} (committed value: {_quoted_held(committed)})"),
                 tier,
                 _model_text(value, 60),
             )
@@ -25579,14 +26358,16 @@ def build_browser_tools(
                     )
                     if closed is not None:
                         return closed
-                return ToolResult.ok(f"selected {opt_txt!r} for {selector} (committed value: {committed!r})")
+                return ToolResult.ok(
+                    f"selected {opt_txt!r} for {selector} (committed value: {_quoted_held(committed)})"
+                )
             if not committed and observed_row:
                 return _observed_row_result(f"selected suggestion {opt_txt!r} for {selector}", observed_row, opt_txt)
             if not committed and shared_surface:
                 # The widget renders only a short form of the label ("+1"), and either another row visible
                 # at the click showed it too or the field was unreadable before the click.
                 return unconfirmed_ok(
-                    f"selected {opt_txt!r} for {selector}; the field now shows {shared_surface!r}, which "
+                    f"selected {opt_txt!r} for {selector}; the field now shows {_quoted_held(shared_surface)}, which "
                     "cannot be tied to this pick alone, so the commit could not be verified — re-observe "
                     "to confirm the value before relying on it"
                 )
@@ -25716,7 +26497,8 @@ def build_browser_tools(
                                 note=rung_pick.note,
                                 rows_unread=bool(rung_pick.overflow),
                                 live_token=live_token,
-                                live_search=rung,
+                                # A shortened query is a piece of the value.
+                                live_search=None if value in _typed_saved_secrets else rung,
                                 choice=rung_pick.refusal,
                             )
                     return rung_pick.candidates
@@ -25898,7 +26680,7 @@ def build_browser_tools(
                     search_retry = (
                         f" — call select_combobox again with one of these exact labels as value, "
                         f"and search={ladder_rung!r}, the query that rendered them"
-                        if ladder_rung
+                        if ladder_rung and value not in _typed_saved_secrets
                         else ""
                     )
                     if offered and offered_total > len(offered):
@@ -26275,7 +27057,9 @@ def build_browser_tools(
         # here the wait is bounded by the readiness budget and what it reached is reported either way.
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
         try:
-            response = await page.goto(url, timeout=commit_timeout_ms, wait_until="commit")
+            response = await certificate_retry.goto(
+                page, url, place="agent_navigate", timeout=commit_timeout_ms, wait_until="commit"
+            )
         except Exception as exc:
             # The driver's own net:: code, which is a closed vocabulary and carries no URL, so the
             # loop's log line keeps naming why a navigation failed now that this returns rather than
@@ -26326,6 +27110,11 @@ def build_browser_tools(
         status = f" (HTTP {response.status})" if response is not None else ""
         shown_landed = await _display_url(page, landed)
         note = _withheld_note(landed, shown_landed)
+        if certificate_retry.loaded_again(page):
+            note += (
+                f"; the first load was refused for its certificate ({certificate_retry.CERTIFICATE_REFUSED}), and this is "
+                "a second load through another proxy exit"
+            )
         # Reported, never adjudicated: the tool says which lifecycle level the document reached and how
         # long it waited, and the model decides whether to observe, wait, or move on.
         readiness = _readiness_note(reached, readiness_seconds)
@@ -26696,7 +27485,13 @@ def build_browser_tools(
         value = await _resolve_text(args["value"], operation="select_combobox", page=page, selector=selector)
         search = args.get("search")
         search_text = (
-            await _resolve_text(str(search), operation="select_combobox", page=page, selector=selector)
+            await _resolve_text(
+                str(search),
+                operation="select_combobox",
+                page=page,
+                selector=selector,
+                replaces=value not in _typed_saved_secrets,
+            )
             if search
             else None
         )
@@ -26871,7 +27666,9 @@ def build_browser_tools(
                 async with asyncio.timeout(OBSERVE_SCREENSHOT_TIMEOUT_SECONDS):
                     # Playwright runs one screenshot per page at a time; without its own timeout a cancelled
                     # capture keeps the driver busy for 30s and queues every later observe and look behind it.
-                    png = await top.screenshot(timeout=OBSERVE_SCREENSHOT_TIMEOUT_SECONDS * 1000)
+                    # Hiding the caret, the default, writes a style onto every field.
+                    caret = {"caret": "initial"} if _PASSIVE_READ.get() else {}
+                    png = await top.screenshot(timeout=OBSERVE_SCREENSHOT_TIMEOUT_SECONDS * 1000, **caret)
                     image, width, height = await asyncio.to_thread(_scaled_viewport, png)
                 line = (
                     f"screenshot: attached (observe) to your next turn, the viewport as rendered now "
@@ -27303,8 +28100,9 @@ def build_browser_tools(
         entry["reresolved"] = True
         return selector, None
 
-    async def _realm_for_typed_selector(page: Any, selector: str) -> tuple[Any, ToolResult | None]:
-        """Which realm a selector the MODEL typed resolves in: the page, or one child frame.
+    async def _realm_for_typed_selector(page: Any, selector: str, tool_name: str) -> tuple[Any, str, ToolResult | None]:
+        """Which realm a selector the MODEL typed resolves in, the page or one child frame, and the selector that
+        names its element there: the typed one, unless only the whole text of an element matches a quoted `text=`.
 
         The page is tried first and answers for every main-frame element, so the common path is
         unchanged and pays one query it already paid. Only a selector the page cannot see reaches the
@@ -27324,7 +28122,7 @@ def build_browser_tools(
             if await _answers(page):
                 found.append(page)
         except Exception:
-            return page, None
+            return page, selector, None
         # The frames are checked even when the page matched. Returning early on a page hit reads as
         # "prefer the main frame", which is a silent pick between documents -- and it is most reachable
         # for the selectors the tools themselves mint, since `[data-tv3-menu="1"]` and friends are
@@ -27343,6 +28141,25 @@ def build_browser_tools(
                 # same zero, and only one of them is evidence.
                 LOG.debug("taskv3 could not query a child frame for a typed selector", exc_info=True)
                 unreadable += 1
+        named = selector
+        # When the text press_key names cannot take focus, its key goes to whatever has it, so it keeps the typed form.
+        text = None if found or tool_name == "press_key" else _quoted_text(selector)
+        holds_another = False
+        if text is not None:
+            for realm in (page, *frames):
+                try:
+                    match = await _whole_text_match(realm, text, pressed=tool_name not in _READING_TOOL_NAMES)
+                except Exception:
+                    LOG.debug("taskv3 could not read a typed text as a whole", exc_info=True)
+                    if realm is page:
+                        return page, selector, None
+                    unreadable += 1
+                    continue
+                if match == _HOLDS_ANOTHER_CONTROL:
+                    holds_another = True
+                elif match is not None:
+                    found.append(realm)
+                    named = f"{_whole_text_selector(text)}{_DRAWN_WHOLE_TEXT}>>nth={match}"
         uninspected = skipped + unjudged + unreadable
         if uninspected:
             # Refused even when the page matched. Gating this on "nothing matched" made a page hit
@@ -27351,19 +28168,58 @@ def build_browser_tools(
             # can name a different element in the frame that was capped, hidden-judged or navigating, and
             # the main-frame hit is then a wrong-document commit rather than a resolution. Costs a
             # re-observe on a page with more frames than the cap; the alternative costs the wrong click.
-            return None, ToolResult.error(
-                f"{selector} could not be confirmed to name one element: {uninspected} frame(s) of this "
-                "page were not readable, and a selector like this is numbered separately in every "
-                "document — re-observe and act on a ref, which names exactly one.",
-                error_class="ambiguous_frame",
+            return (
+                None,
+                selector,
+                ToolResult.error(
+                    f"{selector} could not be confirmed to name one element: {uninspected} frame(s) of this "
+                    "page were not readable, and a selector like this is numbered separately in every "
+                    "document — re-observe and act on a ref, which names exactly one.",
+                    error_class="ambiguous_frame",
+                ),
             )
         if len(found) > 1:
-            return None, ToolResult.error(
-                f"{selector} matches elements in {len(found)} different documents of this page, so it "
-                "does not name one element — re-observe and act on a ref, which names exactly one.",
-                error_class="ambiguous_frame",
+            return (
+                None,
+                selector,
+                ToolResult.error(
+                    f"{selector} matches elements in {len(found)} different documents of this page, so it "
+                    "does not name one element — re-observe and act on a ref, which names exactly one.",
+                    error_class="ambiguous_frame",
+                ),
             )
-        return (found[0] if found else page), None
+        if holds_another and not found:
+            return (
+                None,
+                selector,
+                ToolResult.error(
+                    f"{selector} is the text of an element with another control inside, where the press could land, so "
+                    "it does not name one control — re-observe and act on a ref, which names exactly one.",
+                    error_class="ambiguous_selector",
+                ),
+            )
+        return (found[0] if found else page), named, None
+
+    async def _watchable(realm: Any, typed: str, named: str) -> str:
+        """The selector the pending-submit watch can find a pressed control by after the press.
+
+        A whole-text match gets the act token mark=N uses: the typed form finds nothing there, and its text may change.
+        """
+        if named == typed:
+            return typed
+        handle = tagged = None
+        try:
+            handle = await realm.query_selector(named)
+            tagged = await _resolve_handle_selector(realm, handle) if handle else None
+        except Exception:
+            LOG.debug("taskv3 whole-text match could not be read", exc_info=True)
+        finally:
+            if handle is not None:
+                with contextlib.suppress(Exception):
+                    await handle.dispose()
+        if tagged is None:
+            LOG.warning("taskv3 pending-submit watch cannot follow a whole-text match", matched=handle is not None)
+        return tagged or typed
 
     # Which tools leave work a reload would discard, and which leave something that may still be in
     # flight. The loop decides what counts as a submit; this only records WHERE the click landed.
@@ -27447,7 +28303,7 @@ def build_browser_tools(
                         page_acquired()
                     if error is not None:
                         return error
-                    realm, realm_error = await _realm_for_typed_selector(page, selector)
+                    realm, named, realm_error = await _realm_for_typed_selector(page, selector, tool_name)
                     if realm_error is not None:
                         raise ToolRefusal.of(realm_error)
                     # The routed page is handed on, because the realm decision was made ABOUT it: the
@@ -27466,8 +28322,25 @@ def build_browser_tools(
                         note = None
                         if tool_name in _POSITIONAL_NOTE_TOOL_NAMES:
                             note = await _positional_note(realm, selector, _mask_refs)
-                        result = await handler(args)
-                        await _note_frame_work(tool_name, realm, args.get("selector"), result)
+                        pressed = None
+                        if named == selector:
+                            result = await handler(args)
+                        else:
+                            LOG.info(
+                                "taskv3 typed text named an element by its whole text",
+                                tool=tool_name,
+                                tool_call_seq=current_tool_call_seq(),
+                            )
+                            if tool_name in CLICK_TOOL_NAMES:
+                                pressed = await _watchable(realm, selector, named)
+                            result = await handler({**args, "selector": named})
+                            # The model reads back the selector it wrote.
+                            content = result.content.replace(repr(named), repr(selector)).replace(named, selector)
+                            data = result.data
+                            if pressed is not None:
+                                data = {**(data or {}), SUBMIT_TARGET_DATA_KEY: pressed}
+                            result = dataclasses.replace(result, content=content, data=data)
+                        await _note_frame_work(tool_name, realm, pressed or args.get("selector"), result)
                         if note is not None and result.status == "ok":
                             LOG.info(
                                 "taskv3 positional selector note",
@@ -28044,6 +28917,8 @@ def build_browser_tools(
     for _tool_spec in tools:
         # Innermost, so every wrapper below sees a refused call as a result.
         _tool_spec.handler = _with_refusal_result(_tool_spec.handler)
+        if _tool_spec.name in ("type", "select_option", "select_combobox"):
+            _tool_spec.handler = _with_saved_secret_quotes(_tool_spec.handler)
         if _tool_spec.name in (
             "click",
             "hover",
@@ -28078,10 +28953,7 @@ def build_browser_tools(
             )
         if _tool_spec.name in PREFLIGHT_TOOL_NAMES:
             _tool_spec.handler = _with_preflight(_tool_spec.name, _tool_spec.handler, page_provider, _prefetched_page)
-        if (
-            _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - {"get_html", "scroll", "wait"}
-            or _tool_spec.name == "navigate"
-        ):
+        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES or _tool_spec.name == "navigate":
             _tool_spec.handler = _with_live_row_release(_tool_spec.name, _tool_spec.handler)
         if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES:
             # Outside preflight (it builds its action from the normalized selector), inside act_by_mark
@@ -28122,6 +28994,8 @@ def build_browser_tools(
         download_spec.toggle_probe = click_spec.toggle_probe
         download_spec.address_probe = click_spec.address_probe
         tools.insert(tools.index(click_spec) + 1, download_spec)
+    # Innermost, so the download wait sees a file that the second load of a refused page starts.
+    _apply_certificate_retry(tools)
     # Inside the download signal, so download lines and failures follow the page-text delta.
     _apply_text_delta(tools)
     _apply_download_signal(
@@ -28135,6 +29009,7 @@ def build_browser_tools(
         download_baseline=download_baseline,
         navigation_watch=navigation_watch,
         uses_cell_downloads=uses_cell_downloads,
+        load_refused_pages_again=_load_refused_pages_again,
     )
     # Outside the download signal, so a tab is reported as download's wait left it.
     _apply_opened_tab(tools)
@@ -28458,6 +29333,19 @@ class BlankWorkingPageGuard:
             LOG.warning("taskv3 blank working page restore failed", attempts=self._failures, exc_info=True)
 
 
+def reading_passively() -> bool:
+    return _PASSIVE_READ.get()
+
+
+async def read_page_passively(observe: ToolSpec) -> ToolResult:
+    """`observe` without the steps that change the page."""
+    token = _PASSIVE_READ.set(True)
+    try:
+        return await observe.handler({})
+    finally:
+        _PASSIVE_READ.reset(token)
+
+
 def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard | None) -> None:
     """Repair before the handler runs, so the tool acts on -- and the model perceives -- a live
     document. Applied by the engine to the COMPLETE dispatch list, not just the browser tools: the
@@ -28479,7 +29367,8 @@ def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard |
             args: dict[str, Any],
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
         ) -> ToolResult:
-            await guard.ensure_live()
+            if not _PASSIVE_READ.get():
+                await guard.ensure_live()
             return await _handler(args)
 
         tool_spec.handler = wrapped
@@ -28493,7 +29382,6 @@ DOWNLOAD_NO_SESSION_FILE_YET = "No file has reached the browser session's storag
 _DOWNLOAD_FAILURE_URL_MAX = 120
 DOWNLOAD_TARGET_DATA_KEY = "download_target"
 DOWNLOAD_SAVE_FAILED_DATA_KEY = "download_save_failed"
-_DOWNLOAD_NAME_WAIT_SECONDS = 1.0
 
 
 def _frame_document_type(document: FrameDocument) -> str:
@@ -28588,19 +29476,31 @@ def _download_head_sentence(head: bytes) -> str:
     return f"Its first bytes: {json.dumps(run, ensure_ascii=False)}" if run else "Its first bytes are blank."
 
 
-def _download_file_fact(name: str, size: int | None, head: bytes | None) -> str:
-    display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
+def _shown_download_name(name: str, suggested_name: str | None = None) -> str:
+    """The file's name on disk, after the browser's own suggestion for it when the two differ."""
+    saved, suggested = (_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", text) for text in (name, suggested_name or name))
+    shown = _model_text(saved, _DOWNLOAD_FAILURE_URL_MAX)
+    return shown if suggested == saved else f"{_model_text(suggested, _DOWNLOAD_FAILURE_URL_MAX)}, saved as {shown}"
+
+
+def _download_file_fact(name: str, size: int | None, head: bytes | None, suggested_name: str | None = None) -> str:
+    display = _shown_download_name(name, suggested_name)
     if size == 0 or head == b"":
         return f"{display} (0 B)"
     fact = display if size is None else f"{display} ({_human_download_size(size)})"
     return fact if head is None else f"{fact}. {_download_head_sentence(head)}"
 
 
-def downloaded_line(name: str, size: int | None, head: bytes | None = None, in_session: bool = False) -> str:
+def downloaded_line(
+    name: str,
+    size: int | None,
+    head: bytes | None = None,
+    in_session: bool = False,
+    suggested_name: str | None = None,
+) -> str:
     if in_session:
-        display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
-        return f"Downloaded: {display} (in the browser session's storage)"
-    return f"Downloaded: {_download_file_fact(name, size, head)}"
+        return f"Downloaded: {_shown_download_name(name)} (in the browser session's storage)"
+    return f"Downloaded: {_download_file_fact(name, size, head, suggested_name)}"
 
 
 def held_download_copy_fact(handle: str, copy: HeldDownloadCopy, head: bytes | None = None) -> str:
@@ -28627,7 +29527,8 @@ class HeldDownloadCopies(Protocol):
 class DownloadFailureWatch:
     """Records, on a download block, xhr/fetch requests and documents a call started that came back 4xx/5xx or failed,
     and browser downloads the interceptor could not save, into `facts` for the next tool result to report. With
-    `report_failures` off it only names downloads."""
+    `report_failures` off it reports none of these and keeps only what each frame received and the click's own
+    `target_capture`."""
 
     def __init__(
         self,
@@ -28671,10 +29572,6 @@ class DownloadFailureWatch:
         self._tally_seen: dict[str, int] = {}
         # From before the block's start URL when it downloaded, so a save that already failed is still reported.
         self._tally_before = tally_before
-        # A browser that owns its downloads stores each under a generated id; the page's own name, keyed by that id.
-        self._page_names: dict[str, str] = {}
-        self._naming: set[asyncio.Task[None]] = set()
-        self._named_pages: weakref.WeakSet[Any] = weakref.WeakSet()
 
         def on_request(request: Request) -> None:
             try:
@@ -28719,8 +29616,6 @@ class DownloadFailureWatch:
             "response": on_response,
             "requestfinished": on_finished,
             "requestfailed": on_failed,
-            # A tab the action opens can start the download itself.
-            "page": self._name_downloads_on,
         }
 
     def finish_download_target(self) -> None:
@@ -28728,37 +29623,6 @@ class DownloadFailureWatch:
             self.target_capture = None
             with contextlib.suppress(Exception):
                 capture.disable()
-
-    def _name_downloads_on(self, tab: Page) -> None:
-        if tab not in self._named_pages:
-            tab.on("download", self._on_download)
-            self._named_pages.add(tab)
-
-    def _on_download(self, download: Download) -> None:
-        task = asyncio.ensure_future(self._name_download(download))
-        self._naming.add(task)
-        task.add_done_callback(self._naming.discard)
-
-    async def _name_download(self, download: Download) -> None:
-        with contextlib.suppress(Exception):
-            path = await download.path()
-            if path:
-                self._page_names[os.path.basename(path)] = download.suggested_filename
-
-    async def page_names(self, stored: list[str]) -> dict[str, str]:
-        """The page's own name for each of `stored` the browser saved under a generated id, waiting briefly for a
-        download whose saved path is not known yet."""
-
-        def known(name: str) -> str | None:
-            return self._page_names.get(name) or self._page_names.get(os.path.splitext(name)[0])
-
-        deadline = time.monotonic() + _DOWNLOAD_NAME_WAIT_SECONDS
-        while self._naming and any(known(name) is None for name in stored):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.wait(set(self._naming), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-        return {name: page_name for name in stored if (page_name := known(name))}
 
     def _describe(self, request: Request) -> str:
         url = request.url
@@ -28843,8 +29707,6 @@ class DownloadFailureWatch:
             elif not self._unattached_logged:
                 self._unattached_logged = True
                 LOG.info("taskv3 download failure watch cannot attach", context_type=type(context).__name__)
-            # After the context attach, whose close() drops every page listener.
-            self._name_downloads_on(working_page)
             ensure_frame_document_recorder(context)
         except Exception:
             LOG.info("taskv3 download failure watch could not attach", exc_info=True)
@@ -28894,12 +29756,6 @@ class DownloadFailureWatch:
 
     def close(self) -> None:
         self.finish_download_target()
-        for working_page in list(self._named_pages):
-            with contextlib.suppress(Exception):
-                working_page.remove_listener("download", self._on_download)
-        self._named_pages = weakref.WeakSet()
-        for task in list(self._naming):
-            task.cancel()
         if self._context is None:
             return
         for event, hook in self._hooks.items():
@@ -29233,10 +30089,12 @@ def _apply_download_signal(
     download_baseline: Collection[str] = (),
     navigation_watch: DownloadFailureWatch | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
+    load_refused_pages_again: Callable[[ToolResult], Awaitable[ToolResult]] | None = None,
 ) -> None:
     """Wrap every tool so the next wrapped result reports files landing in `downloads_dir` and failures `failure_watch`
     saw. A billable call, or one that leaves a download in flight, first awaits `download_wait` so it names its file.
-    `download` alone first waits through `download_until` for a file, or for a frame document that was not saved."""
+    `download` alone first waits through `download_until` for a file, or for a frame document that was not saved, and
+    `load_refused_pages_again` runs in that wait, because the file can come from the second load."""
     local_dir = Path(downloads_dir) if downloads_dir else None
     # Exclude only the old partial's final name. A baseline identity is not an observed rename source.
     prior_local_partial_names = {
@@ -29245,6 +30103,7 @@ def _apply_download_signal(
         if path.endswith(BROWSER_DOWNLOADING_SUFFIX) and Path(path).parent == local_dir
     }
     seen_completed: set[str] = set()
+    name_by_file: dict[tuple[int, int, int, int], str] = {}
     seen_started: set[str] = set()
     # A session partial already present at block start remains an older file once it settles.
     seen_session = {
@@ -29274,18 +30133,22 @@ def _apply_download_signal(
             )
         except OSError:
             return [], []
-        # An observed old completion can be the source of a later extension rename.
+        # An observed old completion can be the source of a later rename.
         seen_completed.update(prior_local_partial_names.intersection(names))
         completed = [
             n for n in names if not n.endswith(BROWSER_DOWNLOADING_SUFFIX) and n not in prior_local_partial_names
         ]
         in_progress = [n for n in names if n.endswith(BROWSER_DOWNLOADING_SUFFIX)]
-        # The browser saves a download with no extension and its handler adds one a moment later. A listing between
-        # the two has seen the file, so the renamed file is that download, not a new one.
-        for name in completed:
-            stem, extension = os.path.splitext(name)
-            if extension and stem in seen_completed and stem not in names:
+        # The browser saves a download as `<guid>` and its handler gives it its real name a moment later. A listing
+        # between the two has seen the file, so the renamed file is that download, not a new one.
+        for name in names:
+            try:
+                file = skyvern_context._file_identity(os.path.join(downloads_dir, name))
+            except OSError:
+                continue
+            if name_by_file.get(file) in seen_completed:
                 seen_completed.add(name)
+            name_by_file[file] = name
         return completed, in_progress
 
     def _in_browser_session() -> bool:
@@ -29425,9 +30288,7 @@ def _apply_download_signal(
     def _masked_path(url: str) -> str:
         return _download_url_path(opaque_refs.mask(url, cut=True) if opaque_refs is not None else url)
 
-    def _with_file_lines(
-        result: ToolResult, compactable: bool, page_names: Mapping[str, str], session_files: list[str]
-    ) -> tuple[ToolResult, bool]:
+    def _with_file_lines(result: ToolResult, compactable: bool, session_files: list[str]) -> tuple[ToolResult, bool]:
         """`result` with this call's file lines, and whether the call itself reported a file."""
         # A tool that stages its own file into downloads_dir (file_upload) names it in
         # result.data; only that exact file is absorbed silently — an unrelated download
@@ -29443,16 +30304,17 @@ def _apply_download_signal(
             seen_started.add(_download_signal_identity(name))
             if name == staged_name:
                 continue
+            path = os.path.join(downloads_dir or "", name)
             try:
-                size = os.path.getsize(os.path.join(downloads_dir or "", name))
+                size = os.path.getsize(path)
             except OSError:
                 size = 0
-            display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
-            shown = downloaded_line(display, size, read_download_head(os.path.join(downloads_dir or "", name)))
-            row_lines[shown] = downloaded_line(display, size)
+            suggested_name = suggested_download_name(path)
+            shown = downloaded_line(name, size, read_download_head(path), suggested_name=suggested_name)
+            row_lines[shown] = downloaded_line(name, size, suggested_name=suggested_name)
             new_lines.append(shown)
-            block_files.append(f"{display}, {_human_download_size(size)}")
-            landed_files.append(os.path.join(downloads_dir or "", name))
+            block_files.append(f"{_shown_download_name(name, suggested_name)}, {_human_download_size(size)}")
+            landed_files.append(path)
         for uri in session_files:
             if uri in seen_session:
                 continue
@@ -29461,9 +30323,8 @@ def _apply_download_signal(
             # A blob: download is written to downloads_dir as well; its local line already names it.
             if not name or name in seen_completed or name.endswith(BROWSER_DOWNLOADING_SUFFIX):
                 continue
-            display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
-            new_lines.append(downloaded_line(display, None, in_session=True))
-            block_files.append(f"{display}, in the browser session's storage")
+            new_lines.append(downloaded_line(name, None, in_session=True))
+            block_files.append(f"{_shown_download_name(name)}, in the browser session's storage")
             landed_files.append(uri)
         for name in in_progress:
             identity = _download_signal_identity(name)
@@ -29605,7 +30466,6 @@ def _apply_download_signal(
                     failure_watch.end()
                 raise
             failures: list[str] = []
-            page_names: Mapping[str, str] = {}
             if failure_watch is not None:
                 failures = await failure_watch.settle(call, wait=_may_submit(_tool_name, args), deliver=False)
             # A file a tool staged itself (file_upload) is not a download to wait for.
@@ -29614,22 +30474,26 @@ def _apply_download_signal(
             clicked = result.status == "ok" or bool((result.data or {}).get(CLICK_DISPATCHED_DATA_KEY))
             waited_from = time.monotonic()
             if downloading and kind == "control" and clicked and download_until is not None:
+
+                async def arrived() -> bool:
+                    nonlocal result
+                    if load_refused_pages_again is not None:
+                        result = await load_refused_pages_again(result)
+                    return await _download_arrived(
+                        page_before,
+                        not_shown_before,
+                        partial_before,
+                        session_downloading_before,
+                        landed_before,
+                        session_before,
+                    )
+
                 # The wait is still this call, so a page or frame load that fails during it is reported like the
                 # click's own: the watch tracks a document only while a call is open.
                 if failure_watch is not None:
                     await failure_watch.begin()
                 try:
-                    await download_until(
-                        functools.partial(
-                            _download_arrived,
-                            page_before,
-                            not_shown_before,
-                            partial_before,
-                            session_downloading_before,
-                            landed_before,
-                            session_before,
-                        )
-                    )
+                    await download_until(arrived)
                 finally:
                     if failure_watch is not None:
                         failure_watch.end()
@@ -29644,9 +30508,9 @@ def _apply_download_signal(
                     failures.extend(failure_watch.facts.deliver())
             if failure_watch is not None:
                 failures = failure_watch.facts.deliver() + failures
-                landed = [name for name in _list_split()[0] if name not in seen_completed]
-                if landed:
-                    page_names = await failure_watch.page_names(landed)
+            # A file can land or get its name in this wait, so everything below reads the folder after it.
+            if local_dir is not None:
+                await wait_for_pending_renames(local_dir)
             session_files = await _new_session_files()
             new_hidden: list[FrameDocument] = []
             route = "refetch" if kind == "frame" else "browser"
@@ -29660,10 +30524,12 @@ def _apply_download_signal(
                 got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             if downloading and kind == "control" and clicked and got_a_file is not True:
                 new_hidden = await _new_documents_not_shown(page_before, not_shown_before)
+                # The file lines read the folder after that look, so this does too.
+                got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             reported: bool | None = None
             files_before = len(block_files)
             try:
-                result, reported = _with_file_lines(result, _compactable, page_names, session_files or [])
+                result, reported = _with_file_lines(result, _compactable, session_files or [])
             except Exception:
                 LOG.warning("taskv3 download signal computation failed", tool=_tool_name, exc_info=True)
             # A page can claim a download that never reached the run, so each look also says what did. Before the

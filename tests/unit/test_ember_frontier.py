@@ -6641,7 +6641,7 @@ def _run_rows(workflow: Workflow, run_id: str, statuses: dict[str, str], value: 
     )
 
 
-async def _custody_turn(monkeypatch: pytest.MonkeyPatch) -> tuple[EmberContext, Workflow]:
+async def _custody_turn(monkeypatch: pytest.MonkeyPatch, fixed_ip: str | None = None) -> tuple[EmberContext, Workflow]:
     """A Copilot test that seeded Filter_Company_Tasks and ran the edited mapping, and the user's run of the
     version before the edit; the new turn inherits neither."""
     monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
@@ -6699,17 +6699,28 @@ async def _custody_turn(monkeypatch: pytest.MonkeyPatch) -> tuple[EmberContext, 
             ),
         ],
         parameters={"wr_named_test": [token], "wr_user": [token]},
-        sessions=[recorded_session("pbs_chat", proxy_location="RESIDENTIAL"), recorded_session("pbs_user")],
+        sessions=[
+            recorded_session(
+                "pbs_chat",
+                proxy_location="RESIDENTIAL_ISP" if fixed_ip else "RESIDENTIAL",
+                proxy_session_id=fixed_ip,
+            ),
+            recorded_session("pbs_user"),
+        ],
+        fixed_ip=fixed_ip,
     )
     return make_ember_ctx(workflow_id="w_candidate", browser_session_id="pbs_chat"), candidate
 
 
-@pytest.mark.parametrize("named_run_id", ["wr_named_test", "wr_user", None])
+@pytest.mark.parametrize(
+    ("named_run_id", "fixed_ip"),
+    [("wr_named_test", None), ("wr_named_test", "abc1234567"), ("wr_user", None), (None, None)],
+)
 @pytest.mark.asyncio
 async def test_a_new_turn_tests_downstream_blocks_on_outputs_from_the_run_it_names(
-    monkeypatch: pytest.MonkeyPatch, named_run_id: str | None
+    monkeypatch: pytest.MonkeyPatch, named_run_id: str | None, fixed_ip: str | None
 ) -> None:
-    ctx, candidate = await _custody_turn(monkeypatch)
+    ctx, candidate = await _custody_turn(monkeypatch, fixed_ip)
     definition = candidate.workflow_definition
 
     async with use_named_output_source(ctx, named_run_id):
@@ -6719,7 +6730,7 @@ async def test_a_new_turn_tests_downstream_blocks_on_outputs_from_the_run_it_nam
             assert "Filter_Company_Tasks" not in named.snapshot.outputs
         labels, seed, start, _ = _plan_frontier(ctx, list(_CUSTODY_SUFFIX), definition, definition)
         selected = dict(ctx.frontier_selected_output_sources)
-        candidate_settings = await run_execution_module.browser_execution_settings(candidate, ctx, "pbs_chat")
+        candidate_settings = await run_execution_module.browser_execution_settings(candidate, ctx, "pbs_chat", fixed_ip)
         dispatch_refusal = frontier_module.selected_output_run_refusal(
             ctx,
             selected,

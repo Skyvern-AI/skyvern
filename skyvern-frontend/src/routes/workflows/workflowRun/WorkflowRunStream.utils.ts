@@ -15,7 +15,30 @@ function isWorkflowRunFinalStatus(status: string) {
   return WORKFLOW_RUN_FINAL_STATUSES.has(status);
 }
 
-function diagnosticForStatus(status: string): StreamDiagnostic {
+function startingDiagnostic(computer: boolean): StreamDiagnostic {
+  return {
+    title: computer
+      ? "Connecting to the computer"
+      : "Waking up the browser stream",
+    detail: "Opening the stream and waiting for the first frame...",
+    pending: true,
+  };
+}
+
+function connectedDiagnostic(computer: boolean): StreamDiagnostic {
+  return {
+    title: "Hooked up to the stream",
+    detail: computer
+      ? "Waiting for the computer's screen."
+      : "Just waiting for the backend to hand us a browser.",
+    pending: true,
+  };
+}
+
+function diagnosticForStatus(
+  status: string,
+  computer = false,
+): StreamDiagnostic {
   switch (status) {
     case "not_found":
       return {
@@ -23,6 +46,13 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
         detail: "The backend can't find it for your org.",
       };
     case "timeout":
+      if (computer) {
+        return {
+          title: "No picture from the computer",
+          detail: "The run started, but its screen isn't showing here.",
+          hint: "Refresh the page to try again.",
+        };
+      }
       return {
         title: "The browser's gone strangely quiet",
         detail: "The run started, but no active page showed up to stream.",
@@ -44,7 +74,9 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
         };
       }
       return {
-        title: "Waiting for browser frames",
+        title: computer
+          ? "Waiting for the computer's screen"
+          : "Waiting for browser frames",
         detail: `The stream is connected and the run status is ${status}.`,
         pending: true,
       };
@@ -53,6 +85,8 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
 
 export {
   WORKFLOW_RUN_STREAM_SUBJECT,
+  connectedDiagnostic,
   diagnosticForStatus,
   isWorkflowRunFinalStatus,
+  startingDiagnostic,
 };

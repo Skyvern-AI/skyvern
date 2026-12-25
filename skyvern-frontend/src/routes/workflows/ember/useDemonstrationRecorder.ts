@@ -2,11 +2,13 @@ import { isAxiosError } from "axios";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getClient } from "@/api/AxiosClient";
+import { queryClient } from "@/api/QueryClient";
 import { getSseClient } from "@/api/sse";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { getErrorDetail } from "@/util/getErrorDetail";
 
+import { adoptDebugSession } from "../hooks/useDebugSessionQuery";
 import {
   EMBER_API_PREFIX,
   type EmberAttachedFile,
@@ -45,11 +47,22 @@ type DemonstrationDone = {
   files: EmberAttachedFile[];
 };
 
+type CredentialFill = {
+  action: "fill_credential";
+  credential_id: string;
+  selector: string;
+  field: "password" | "totp";
+};
+
+// Empty until the server names the browser that the recording goes on in.
+type BrowserRestart = { browserSessionId?: string };
+
 type UseDemonstrationRecorderOptions = {
   workflowPermanentId: string | undefined;
   browserSessionId: string | null | undefined;
   onDone: (demonstration: DemonstrationDone) => boolean | Promise<boolean>;
   onStartFailed: () => void;
+  onMacStartFailed: () => void;
   deleteFile: (fileId: string) => Promise<unknown>;
 };
 
@@ -62,6 +75,7 @@ export function useDemonstrationRecorder({
   browserSessionId,
   onDone,
   onStartFailed,
+  onMacStartFailed,
   deleteFile,
 }: UseDemonstrationRecorderOptions) {
   const credentialGetter = useCredentialGetter();
@@ -72,6 +86,16 @@ export function useDemonstrationRecorder({
   const [actionCount, setActionCount] = useState(0);
   const [sensitiveField, setSensitiveField] =
     useState<EmberDemonstrationSensitiveFieldUpdate | null>(null);
+  // The fill that waits while the person decides whether the browser restarts with the login's fixed IP address.
+  const [restartQuestion, setRestartQuestion] = useState<CredentialFill | null>(
+    null,
+  );
+  // Logins that are filled without that question, because the person kept the browser or it could not restart.
+  const keptLoginsRef = useRef(new Set<string>());
+  // Set from the person's yes until the recording resumes, so the old stream's end does not look like a pause.
+  const restartingRef = useRef(false);
+  const [restart, setRestart] = useState<BrowserRestart | null>(null);
+  const restarting = restart !== null;
   const [fileRequest, setFileRequest] =
     useState<EmberDemonstrationFileRequestedUpdate | null>(null);
   // Every file uploaded for this demonstration, so a discard can delete them.
@@ -100,6 +124,12 @@ export function useDemonstrationRecorder({
   const streamControllerRef = useRef<AbortController | null>(null);
   const demonstrationIdRef = useRef<string | null>(null);
   const phaseRef = useRef<DemonstrationPhase>("idle");
+  // The person chose to show their computer, so the recording outlives the editor's browser.
+  const computerRef = useRef(false);
+  // Only the browser is left to record, so losing it must stop even a computer recording.
+  const macOffRef = useRef(false);
+  // The recording goes on, but the editor's current browser is not the one it started with.
+  const [browserLost, setBrowserLost] = useState(false);
   const insertionRef = useRef<EmberDemonstrationInsertion>();
   const [insertion, setInsertionState] = useState<
     EmberDemonstrationInsertion | undefined
@@ -115,6 +145,8 @@ export function useDemonstrationRecorder({
   onDoneRef.current = onDone;
   const onStartFailedRef = useRef(onStartFailed);
   onStartFailedRef.current = onStartFailed;
+  const onMacStartFailedRef = useRef(onMacStartFailed);
+  onMacStartFailedRef.current = onMacStartFailed;
   const deleteFileRef = useRef(deleteFile);
   deleteFileRef.current = deleteFile;
   const sessionRef = useRef({ workflowPermanentId, browserSessionId });
@@ -122,11 +154,17 @@ export function useDemonstrationRecorder({
   const updateBusy = useCallback((next: boolean) => {
     busyRef.current = next;
     setBusy(next);
+    // The recorder stays busy through a restart, so whatever ends one ends the other.
+    if (!next) {
+      restartingRef.current = false;
+      setRestart(null);
+    }
   }, []);
 
   const updatePhase = useCallback((next: DemonstrationPhase) => {
     phaseRef.current = next;
     setPhase(next);
+    if (next !== "recording") setRestartQuestion(null);
   }, []);
 
   const updateDemonstrationId = useCallback((next: string | null) => {
@@ -143,6 +181,7 @@ export function useDemonstrationRecorder({
     setActions([]);
     setActionCount(0);
     setSensitiveField(null);
+    keptLoginsRef.current.clear();
     setFileRequest(null);
     setAwaitingFileOutcome(false);
     uploadedFileIdsRef.current = [];
@@ -155,20 +194,26 @@ export function useDemonstrationRecorder({
     setLimitReached(false);
     setBrowserRestarted(false);
     updateBusy(false);
+    computerRef.current = false;
+    macOffRef.current = false;
+    setBrowserLost(false);
     setInsertion(undefined);
   }, [setInsertion, updateBusy, updateDemonstrationId, updatePhase]);
 
   const handleStreamFrame = useCallback(
     (frame: EmberDemonstrationUpdate): boolean => {
       switch (frame.type) {
-        case "demonstration_started":
+        case "demonstration_started": {
           updateDemonstrationId(frame.demonstration_id);
           setActionCount(frame.action_count);
           setCanFillCredentials(frame.can_fill_credentials);
-          setMacAvailable(!!frame.can_record_desktop && canRecordMac());
+          const recordable = !!frame.can_record_desktop && canRecordMac();
+          setMacAvailable(recordable);
+          if (!recordable) macOffRef.current = true;
           updatePhase("recording");
           updateBusy(false);
           return false;
+        }
         case "demonstration_action":
           actionsRef.current = [
             ...actionsRef.current.filter((action) => action.seq !== frame.seq),
@@ -202,6 +247,7 @@ export function useDemonstrationRecorder({
             setHasSkippedSensitiveField(true);
           }
           setSensitiveField(frame);
+          setRestartQuestion(null);
           return false;
         case "demonstration_notice":
           if (frame.level === "error") {
@@ -245,6 +291,7 @@ export function useDemonstrationRecorder({
       const controller = new AbortController();
       streamControllerRef.current = controller;
       updateBusy(true);
+      setBrowserLost(false);
       if (resumeId) updateDemonstrationId(resumeId);
       try {
         const client = await getSseClient(credentialGetter);
@@ -255,6 +302,7 @@ export function useDemonstrationRecorder({
             workflow_permanent_id: workflowPermanentId,
             browser_session_id: browserSessionId,
             ...(resumeId ? { demonstration_id: resumeId } : {}),
+            ...(!resumeId && computerRef.current ? { computer: true } : {}),
             ...(!resumeId && insertionRef.current
               ? { insertion: insertionRef.current }
               : {}),
@@ -281,7 +329,7 @@ export function useDemonstrationRecorder({
       } finally {
         if (streamControllerRef.current === controller) {
           streamControllerRef.current = null;
-          updateBusy(false);
+          if (!restartingRef.current) updateBusy(false);
         }
       }
     },
@@ -299,7 +347,11 @@ export function useDemonstrationRecorder({
   const start = useCallback(
     ({
       insertion: startInsertion,
-    }: { insertion?: EmberDemonstrationInsertion } = {}) => {
+      computer = false,
+    }: {
+      insertion?: EmberDemonstrationInsertion;
+      computer?: boolean;
+    } = {}) => {
       if (busyRef.current) return;
       actionsRef.current = [];
       setActions([]);
@@ -311,6 +363,8 @@ export function useDemonstrationRecorder({
       setRecordsMac(false);
       setHasSkippedSensitiveField(false);
       setLimitReached(false);
+      computerRef.current = computer;
+      macOffRef.current = false;
       setInsertion(startInsertion);
       void openStream();
     },
@@ -320,9 +374,10 @@ export function useDemonstrationRecorder({
   const resume = useCallback(
     (id: string) => {
       if (busyRef.current) return;
+      if (!macWanted) macOffRef.current = true;
       void openStream(id);
     },
-    [openStream],
+    [macWanted, openStream],
   );
 
   const sendControl = useCallback(
@@ -348,7 +403,7 @@ export function useDemonstrationRecorder({
       if (busyRef.current) return;
       updateBusy(true);
       try {
-        await sendControl(request);
+        return await sendControl(request);
       } catch (error) {
         toast({
           title: "Could not update the demonstration",
@@ -373,7 +428,8 @@ export function useDemonstrationRecorder({
   const addNote = useCallback(
     async (text: string) => {
       // A dictation pause or click can land after Done started; the recorder would refuse that note anyway.
-      if (phaseRef.current !== "recording") return false;
+      if (phaseRef.current !== "recording" || restartingRef.current)
+        return false;
       const request = sendControl({ action: "note", text });
       pendingNotesRef.current.add(request);
       try {
@@ -401,14 +457,95 @@ export function useDemonstrationRecorder({
         (sensitiveField.field !== "password" && sensitiveField.field !== "totp")
       )
         return;
-      void runControl({
+      const fill: CredentialFill = {
         action: "fill_credential",
         credential_id: credentialId,
         selector: sensitiveField.selector,
         field: sensitiveField.field,
+      };
+      void runControl(
+        keptLoginsRef.current.has(credentialId)
+          ? fill
+          : { ...fill, restart_browser: "ask" },
+      ).then((result) => {
+        if (
+          result?.restart_browser_question &&
+          phaseRef.current === "recording"
+        )
+          setRestartQuestion(fill);
       });
     },
     [runControl, sensitiveField],
+  );
+
+  // Notes and Mac steps still on their way belong to the recording, so they go in before it stops.
+  const flushRecording = useCallback(async () => {
+    await Promise.allSettled(pendingNotesRef.current);
+    await finishMacRef.current?.().catch(() => undefined);
+    await macFlushRef.current?.catch(() => undefined);
+    macFlushRef.current = null;
+  }, []);
+
+  const answerRestartQuestion = useCallback(
+    async (agreed: boolean) => {
+      const id = demonstrationIdRef.current;
+      if (!id || !restartQuestion || busyRef.current) return;
+      if (!agreed) {
+        keptLoginsRef.current.add(restartQuestion.credential_id);
+        setRestartQuestion(null);
+        setSensitiveField(null);
+        await runControl(restartQuestion);
+        return;
+      }
+      restartingRef.current = true;
+      updateBusy(true);
+      await flushRecording();
+      if (demonstrationIdRef.current !== id) return;
+      setRestart({});
+      try {
+        const result = await sendControl(
+          { ...restartQuestion, restart_browser: "yes" },
+          id,
+        );
+        if (demonstrationIdRef.current !== id) return;
+        if (!result.browser_session_id) {
+          // The browser had the address by now, so the login was filled instead.
+          setRestartQuestion(null);
+          updateBusy(false);
+          return;
+        }
+        if (result.browser_session_id === browserSessionId) {
+          keptLoginsRef.current.add(restartQuestion.credential_id);
+          toast({
+            title: "Couldn't restart the browser with this login's IP address",
+            description: "This browser stays open, and you can go on.",
+          });
+        }
+        // The old stream can still hold its last frame, which would say the same.
+        setSensitiveField(null);
+        updatePhase("stopped");
+        setRestart({ browserSessionId: result.browser_session_id });
+        adoptDebugSession(queryClient, workflowPermanentId);
+      } catch (error) {
+        if (demonstrationIdRef.current !== id) return;
+        toast({
+          title: "Couldn't restart the browser",
+          description: getErrorDetail(error) ?? "Try again.",
+          variant: "destructive",
+        });
+        updateBusy(false);
+      }
+    },
+    [
+      browserSessionId,
+      flushRecording,
+      restartQuestion,
+      runControl,
+      sendControl,
+      updateBusy,
+      updatePhase,
+      workflowPermanentId,
+    ],
   );
 
   // The server stores the file for this demonstration and queues the attach itself, so the
@@ -469,10 +606,7 @@ export function useDemonstrationRecorder({
     updateBusy(true);
     try {
       if (phaseRef.current === "recording") {
-        await Promise.allSettled(pendingNotesRef.current);
-        await finishMacRef.current?.().catch(() => undefined);
-        await macFlushRef.current?.catch(() => undefined);
-        macFlushRef.current = null;
+        await flushRecording();
         const stopped = await sendControl({ action: "stop" }, id);
         const stream = streamControllerRef.current;
         streamControllerRef.current = null;
@@ -521,7 +655,7 @@ export function useDemonstrationRecorder({
       if (phaseRef.current === "idle") updatePhase("stopped");
       updateBusy(false);
     }
-  }, [clear, sendControl, updateBusy, updatePhase]);
+  }, [clear, flushRecording, sendControl, updateBusy, updatePhase]);
 
   // Discarded uploads were never sent with a message, so nothing else would delete them.
   const discardUploads = useCallback(() => {
@@ -560,15 +694,43 @@ export function useDemonstrationRecorder({
   useEffect(() => {
     const previous = sessionRef.current;
     const sameWorkflow = previous.workflowPermanentId === workflowPermanentId;
+    const id = demonstrationIdRef.current;
+    if (sameWorkflow && id && restartingRef.current) {
+      // Studio can show the new browser before or after the answer that names it.
+      if (!restart?.browserSessionId || !browserSessionId) return;
+      if (browserSessionId === restart.browserSessionId) {
+        restartingRef.current = false;
+        sessionRef.current = { workflowPermanentId, browserSessionId };
+        void openStream(id);
+        return;
+      }
+      if (browserSessionId === previous.browserSessionId) return;
+      updateBusy(false);
+    }
+    if (sameWorkflow && id && browserSessionId === previous.browserSessionId)
+      return;
     // A stream readiness gap reports a null session, so only a different real session is a restart.
     sessionRef.current = {
       workflowPermanentId,
       browserSessionId:
         browserSessionId ?? (sameWorkflow ? previous.browserSessionId : null),
     };
-    const id = demonstrationIdRef.current;
     const restarted =
       !!browserSessionId && browserSessionId !== previous.browserSessionId;
+    if (
+      sameWorkflow &&
+      computerRef.current &&
+      // A paused recording can still resume on the new browser.
+      (streamControllerRef.current ? !macOffRef.current : id)
+    ) {
+      if (restarted) {
+        setBrowserLost(true);
+        setSensitiveField(null);
+        setFileRequest(null);
+        setAwaitingFileOutcome(false);
+      }
+      return;
+    }
     // Done keeps the recording (phase idle, busy) until its send settles.
     if (sameWorkflow && id && phaseRef.current === "idle" && busyRef.current) {
       if (restarted) setBrowserRestarted(true);
@@ -640,6 +802,7 @@ export function useDemonstrationRecorder({
         setActions(actionsRef.current);
         setCanFillCredentials(response.data.can_fill_credentials);
         setLimitReached(!response.data.can_resume);
+        computerRef.current = response.data.computer === true;
         setInsertion(response.data.insertion ?? undefined);
         updatePhase("stopped");
       } catch (error) {
@@ -647,14 +810,13 @@ export function useDemonstrationRecorder({
           setUnavailable(true);
       }
     })();
-    return () => {
-      controller.abort();
-      streamControllerRef.current?.abort();
-    };
+    return () => controller.abort();
   }, [
     browserSessionId,
     clear,
     credentialGetter,
+    openStream,
+    restart,
     sendControl,
     setInsertion,
     updateBusy,
@@ -673,7 +835,8 @@ export function useDemonstrationRecorder({
   const sendControlRef = useRef(sendControl);
   sendControlRef.current = sendControl;
   useEffect(() => {
-    if (phase !== "recording" || !macAvailable || !macWanted) return;
+    if (phase !== "recording" || restarting || !macAvailable || !macWanted)
+      return;
     if (!demonstrationId) return;
     const id = demonstrationId;
     let stopped = false;
@@ -790,6 +953,7 @@ export function useDemonstrationRecorder({
           macFlushRef.current = forward(takeHeld(), true);
           setRecordsMac(false);
           setMacWanted(false);
+          macOffRef.current = true;
           toast({ title: "Stopped recording this Mac" });
         })
         .catch(() => undefined);
@@ -806,6 +970,8 @@ export function useDemonstrationRecorder({
         if (error instanceof MacStartCancelled) return;
         end();
         setMacWanted(false);
+        macOffRef.current = true;
+        onMacStartFailedRef.current();
         toast({
           title: "Could not record this Mac",
           description: error instanceof Error ? error.message : undefined,
@@ -820,9 +986,10 @@ export function useDemonstrationRecorder({
       setRecordsMac(false);
       void polling.then(stopMacRecording).catch(() => undefined);
     };
-  }, [demonstrationId, macAvailable, macWanted, phase]);
+  }, [demonstrationId, macAvailable, macWanted, phase, restarting]);
 
   const setRecordMac = useCallback((on: boolean) => {
+    macOffRef.current = !on;
     if (on) {
       setMacWanted(true);
       return;
@@ -837,7 +1004,11 @@ export function useDemonstrationRecorder({
     phase,
     actions,
     actionCount,
-    sensitiveField,
+    // The login for it is already picked while the question is open, and the question ends with its field.
+    sensitiveField: restartQuestion ? null : sensitiveField,
+    restartQuestion: sensitiveField && !restarting ? restartQuestion : null,
+    answerRestartQuestion,
+    restarting,
     fileRequest,
     fileBusy: busy || awaitingFileOutcome,
     canFillCredentials,
@@ -848,6 +1019,7 @@ export function useDemonstrationRecorder({
     hasSkippedSensitiveField,
     limitReached,
     browserRestarted,
+    browserLost,
     insertion,
     unavailable,
     busy,

@@ -35,7 +35,7 @@ class RawArtifactsClient:
         Returns
         -------
         HttpResponse[typing.Optional[typing.Any]]
-            Raw artifact content
+            The decoded value when the content is valid JSON, otherwise the raw content as bytes
         """
         _response = self._client_wrapper.httpx_client.request(
             f"v1/artifacts/{jsonable_encoder(artifact_id)}/content",
@@ -46,13 +46,17 @@ class RawArtifactsClient:
             if _response is None or not _response.text.strip():
                 return HttpResponse(response=_response, data=None)
             if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    typing.Optional[typing.Any],
-                    parse_obj_as(
-                        type_=typing.Optional[typing.Any],  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
+                try:
+                    _data = typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    )
+                except ValueError:
+                    # Screenshots, recordings and text are not JSON.
+                    _data = _response.content
                 return HttpResponse(response=_response, data=_data)
             if _response.status_code == 403:
                 raise ForbiddenError(
@@ -124,7 +128,7 @@ class AsyncRawArtifactsClient:
         Returns
         -------
         AsyncHttpResponse[typing.Optional[typing.Any]]
-            Raw artifact content
+            The decoded value when the content is valid JSON, otherwise the raw content as bytes
         """
         _response = await self._client_wrapper.httpx_client.request(
             f"v1/artifacts/{jsonable_encoder(artifact_id)}/content",
@@ -135,13 +139,17 @@ class AsyncRawArtifactsClient:
             if _response is None or not _response.text.strip():
                 return AsyncHttpResponse(response=_response, data=None)
             if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    typing.Optional[typing.Any],
-                    parse_obj_as(
-                        type_=typing.Optional[typing.Any],  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
+                try:
+                    _data = typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    )
+                except ValueError:
+                    # Screenshots, recordings and text are not JSON.
+                    _data = _response.content
                 return AsyncHttpResponse(response=_response, data=_data)
             if _response.status_code == 403:
                 raise ForbiddenError(

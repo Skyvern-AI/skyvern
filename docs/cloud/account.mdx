@@ -167,7 +167,7 @@ Each person in an organization is an **Admin**, a **Member** or a **Billing Admi
 | **Member** | Build, run and edit agents, manage credentials, view runs and results, and reach Billing and API keys, subject to the limits below. |
 | **Billing Admin** | The same access as a Member until role-based access control is on, except that signing in from an MCP client is refused with `403` and `MCP sign-in requires an organization Admin or Member role.` After that, only Billing, unless an Admin gives them another role. |
 
-**Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. A Member can also share [a Google account they connected](/cloud/integrations#manage-a-connected-account), or make it personal. A Member can't grant themselves more access or switch role-based access control on.
+**Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. A Member can also share [a Google or Microsoft account they connected](/cloud/integrations#manage-a-connected-account), or make it personal. A Member can't grant themselves more access or switch role-based access control on.
 
 With it on, the member list and the **Permissions** tab use four roles: **Admin**, **Developer**, **Builder** and **Read-only**. A Member becomes a Builder and an Admin stays an Admin. A Billing Admin keeps billing access only, so the member list still shows **Billing Admin** for them and for a pending Billing Admin invitation. An Admin can change what Developer, Builder and Read-only may do on **Permissions**.
 
@@ -179,7 +179,7 @@ These limits also apply whether or not you enable role-based access control:
 - A browser session alone can't perform admin-only actions; those need a signed-in session.
 
 <Warning>
-Until an Admin turns on role-based access control, every Admin and Member can get the organization API key from **Settings → API keys**, and signing in to the CLI gives them a full-access key of their own. An MCP sign-in, by an Admin or a Member, doesn't return it. The key can do everything an Admin can except manage API keys, event triggers and member roles, or share a Google account with the organization. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
+Until an Admin turns on role-based access control, every Admin and Member can get the organization API key from **Settings → API keys**, and signing in to the CLI gives them a key of their own that carries only what the CLI, its MCP server and the SDK call. An MCP sign-in, by an Admin or a Member, doesn't return the organization API key. That key can do almost everything an Admin can. For example, it can't manage API keys, event triggers or member roles, or share a Google account with the organization. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
 </Warning>
 
 ### API versions and deprecations
@@ -290,18 +290,16 @@ One credit is $0.001. Credits are charged for what the browser and the AI do:
 
 | Usage | Credits |
 |---|---|
-| Action (a click, a keystroke, an extraction) | 30 ($0.03) |
-| Cached action, replayed from code without the AI | 15 ($0.015) |
-| Browser uptime | 200 per hour ($0.20) |
-| One-time code read from an email or text message | 10 ($0.01) |
-| Agent block tool call, including reads of the run's data (not counting `finish`) | 30 ($0.03) |
-| Text Prompt or PDF Fill block | 30 ($0.03) per block |
+| Action (a click, a keystroke, an extraction), including one replayed from cached code | 15 ($0.015) |
+| Browser uptime | 180 per hour ($0.18) |
+| Agent block tool call, including reads of the run's data (not counting `finish`) | 15 ($0.015) |
+| Text Prompt or PDF Fill block | 15 ($0.015) per block |
 
 A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
 
-A Code block that performs no browser actions is charged one cached action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
+A Code block that performs no browser actions is charged one action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
 
-Under **Credit Usage** you see credits used and remaining for the current period, your daily burn rate, and when your balance will run out at that rate. Expand **Usage Breakdown** to split usage into **Regular Actions**, **Cached Actions**, **Browser Uptime** and **OTP Parses**.
+Settings → Billing shows your plan credits, the credits you used, and the credits you have left in the current period. Click **Usage breakdown** to open **Credit usage**, with your daily burn rate and when your balance will run out at that rate. **Usage Breakdown** there splits usage into **Actions** and **Browser Uptime**. During a trial, **Credit Usage** is on the page itself.
 
 <Tip>
 Specific prompts use fewer actions. "Extract the monthly price from the pricing table on /pricing" goes straight there; "Find information about pricing" makes the AI explore.
@@ -332,11 +330,11 @@ A card whose billing postal code check fails starts no trial. Your card is saved
 
 The schedule limit counts every schedule in the organization, paused ones included; a one-time schedule counts until it runs. Creating one over the limit returns `409` with `Maximum of N schedules reached for your plan`.
 
-Trial credits don't reset and end with the trial. Click **Subscribe** on the Hobby or Pro card to start a plan. Once you're subscribed, the page shows your **Current Plan** with **Manage Subscription** to change or cancel it (**Reactivate Subscription** while a cancellation is pending). Next to it, Hobby shows **Upgrade to Pro** with **Upgrade Now**, and Pro shows **Upgrade to Enterprise** with **Book a Demo**. For a full feature comparison, see [skyvern.com/pricing](https://www.skyvern.com/pricing).
+Trial credits don't reset and end with the trial. To start a plan, pick a size under **Monthly credits** and click the button below the list. Once you're subscribed, the same list changes your size or moves you from Hobby to Pro. On the same plan, a larger size starts at once and charges you the difference; a smaller size starts at renewal. For more credits than the list offers, choose **More**, then **Talk to sales about a larger plan**. To cancel your plan, use **Manage subscription** at the top of the page (**Reactivate subscription** while a cancellation is pending). For a full feature comparison, see [skyvern.com/pricing](https://www.skyvern.com/pricing).
 
 ### Extra credits and payment
 
-On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. In the portal's billing profile you can change your name, email, phone, billing address and **Tax ID**. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
+On a paid plan, **Looking to top up?** under the size list opens a one-time purchase of extra credits (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. The bottom of the page shows your card, with **Payment methods**, **Billing details** and **View invoices**. Each opens the billing portal. In the portal's billing profile you can change your name, email, phone, billing address and **Tax ID**. During a trial, **Payment Method** shows your saved card and a **Manage Payment Methods** button, which opens the same portal. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
 
 ### Runs refused for credits
 
@@ -374,6 +372,8 @@ When someone leaves, remove them here and [rotate the API key](#rotate-your-key)
   | **Artifact URL Expiry (minutes)** | How long download links for PDFs and exported files stay valid. Blank means 720 minutes (12 hours). Screenshot and recording links always expire after 1 hour. | 60-10,080 (7 days) |
 
 - **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama, OpenRouter or Gemini models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
+
+  **Smart LLM** and **Fast LLM** are pickers with a **Search models** box: type part of a name or ID to narrow the list. Under **Custom LLMs**, **Provider** set to **OpenRouter** turns **Model ID** into the same picker, listing OpenRouter's public model catalog; you can still type an ID the list doesn't offer.
 
   Under **Advanced parameters** on a custom model, Skyvern refuses names it sets itself and names that would send the call somewhere other than its **API Base**: `model`, `messages`, `api_key`, `api_base`, `api_version`, `model_info`, `custom_llm_provider`, `drop_params`, `stream`, `tools`, `base_url`, `fallbacks`, `context_window_fallback_dict`, `model_list`, `deployment_id` and `azure`. Change a saved model's **Provider** or **API Base** and Skyvern asks for the **API Key**, and any header values under `extra_headers`, again, because the stored ones belong to the old endpoint.
 - **Labels** appears when labels are turned on for your organization.
@@ -415,7 +415,7 @@ Use a signed-in session, a role granted `audit.export`, or your organization API
 - `GET /v1/audit-events/export` exports changes.
 - `GET /v1/audit-events/runs/export` exports runs.
 
-Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
+Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Set timezone-aware `since` and `until` to filter by time, up to six years back. Both endpoints clamp an earlier `since` to that cutoff; a range entirely before it returns no rows. Change events are purged after six years. The changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. With any of these filters, one request covers at most the 90 days before `until`, and an earlier `since` is moved up to that point; to search further back, repeat the request with an earlier `until`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
 
 Pages default to 100 rows and contain at most 500 (`limit`). For the next page, pass the JSON `next` value or CSV `X-Next-Cursor` header as `cursor`. Keep the same filters and time bounds while paging.
 

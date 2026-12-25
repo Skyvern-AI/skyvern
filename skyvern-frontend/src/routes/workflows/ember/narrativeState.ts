@@ -555,9 +555,6 @@ export interface ConnectionCard {
   scopeProfile: string | null;
   requiredScopes: string[];
   reconnectConnectionId: string | null;
-  credentialBackends?: ("native" | "nango")[];
-  // The step runs only on a Connected Gmail account, so a Google sign-in account is neither offered nor connected.
-  connectedGmailOnly?: boolean;
 }
 
 export function connectionCardKey(card: ConnectionCard): string {
@@ -921,15 +918,6 @@ export function parseConnectionCards(value: unknown): ConnectionCard[] {
         row.reconnectConnectionId.length > 0
           ? row.reconnectConnectionId
           : null,
-      ...(Array.isArray(row.credentialBackends)
-        ? {
-            credentialBackends: row.credentialBackends.filter(
-              (backend): backend is "native" | "nango" =>
-                backend === "native" || backend === "nango",
-            ),
-          }
-        : {}),
-      ...(row.connectedGmailOnly === true ? { connectedGmailOnly: true } : {}),
     };
     const key = connectionCardKey(card);
     if (seen.has(key)) continue;
@@ -1035,6 +1023,7 @@ const ACTIVITY_TOOL_DISPLAY_LABELS: Record<string, string> = {
   resume_account_group: "Reviewing a resume with you",
   check_back_on_run_group: "Scheduling a later look at the group runs",
   delete_saved_credentials: "Reviewing a credential deletion with you",
+  copy_saved_workflow: "Reviewing an agent copy with you",
 };
 
 // What kind of work a call did, for the activity log's per-step rollup. Keyed
@@ -1105,6 +1094,7 @@ const TOOL_CALL_KINDS: Record<string, ToolCallKind> = {
   resume_account_group: "other",
   check_back_on_run_group: "other",
   delete_saved_credentials: "other",
+  copy_saved_workflow: "other",
 };
 
 export function toolCallKind(toolName: string): ToolCallKind {

@@ -1,9 +1,11 @@
+import asyncio
 import base64
 import binascii
 import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
@@ -37,6 +39,16 @@ GMAIL_SEND_TIMEOUT_SECONDS = 120.0
 GMAIL_MAX_MESSAGE_BYTES = 35 * 1024 * 1024
 # Gmail limits the requests that a mailbox takes at a time, but names no number.
 _READS_AT_ONCE = 4
+# About 1,200 recipients with their names. Some longer lists take very long to read.
+_MAX_RECIPIENTS_CHARS = 64 * 1024
+_QUOTED = r'"(?:[^"\\]|\\.)*"'
+# A comma in a quoted name, a comment or angle brackets does not end a recipient.
+_WHOLE_RECIPIENTS = re.compile(
+    rf'(?:(?:[^",(<]|{_QUOTED}|\((?:[^()]|\([^()]*\))*\)|<(?:[^"<>]|{_QUOTED})*>)*,)*', re.DOTALL
+)
+# Each side needs a letter or a digit. U+FFFD, or "?" in the domain, stands for text that could not be read.
+_COMPLETE_ADDRESS = re.compile(r"[^\s@\ufffd]*[^\W_][^\s@\ufffd]*@[^\s@?\ufffd]*[^\W_][^\s@?\ufffd]*")
+_MAX_ADDRESS_CHARS = 320
 # google.rpc.Code names: the only provider text kept from a rejected send.
 _GOOGLE_RPC_CODES = frozenset(
     {
@@ -70,18 +82,56 @@ _REJECTED_STATUS_ERROR_CODES = {
 }
 
 
+@dataclass(frozen=True)
+class GmailLabel:
+    id: str
+    name: str
+    is_system: bool
+
+
+# A folder field holds a system label's ID or another label's full name, as _resolve_label_id reads it.
+_PICKABLE_SYSTEM_LABELS = {
+    "INBOX": "Inbox",
+    "STARRED": "Starred",
+    "IMPORTANT": "Important",
+    "SENT": "Sent",
+    "SPAM": "Spam",
+    "TRASH": "Trash",
+}
+
+
+async def list_labels(client: httpx.AsyncClient, access_token: str) -> list[GmailLabel]:
+    payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
+    return [
+        GmailLabel(id=item["id"], name=item["name"], is_system=item.get("type") == "system")
+        for item in payload.get("labels") or []
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("name"), str)
+    ]
+
+
+async def list_label_choices(access_token: str, client: httpx.AsyncClient | None = None) -> list[tuple[str, str]]:
+    """The value a folder field stores and the name a person reads, for each label a step can use."""
+    if client is None:
+        async with httpx.AsyncClient(timeout=20.0) as owned_client:
+            labels = await list_labels(owned_client, access_token)
+    else:
+        labels = await list_labels(client, access_token)
+    ids = {label.id for label in labels}
+    # A person's label with a system label's name would resolve to the system label, so it is left out.
+    names = (label.name for label in labels if not label.is_system and not is_gmail_system_label(label.name))
+    return [
+        *((label_id, name) for label_id, name in _PICKABLE_SYSTEM_LABELS.items() if label_id in ids),
+        *((name, name) for name in sorted(names, key=str.casefold)),
+    ]
+
+
 async def _resolve_label_id(client: httpx.AsyncClient, access_token: str, label: str) -> str:
     normalized = label.strip() or "INBOX"
     if is_gmail_system_label(normalized):
         return normalized.upper()
-    payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
-    for item in payload.get("labels") or []:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name")
-        label_id = item.get("id")
-        if isinstance(name, str) and isinstance(label_id, str) and name.casefold() == normalized.casefold():
-            return label_id
+    for item in await list_labels(client, access_token):
+        if item.name.casefold() == normalized.casefold():
+            return item.id
     raise GmailAPIError(status=404, code="folder_not_found", message=f"Gmail folder not found: {label}")
 
 
@@ -189,6 +239,22 @@ def first_header(payload: dict[str, Any], name: str) -> str:
     )
 
 
+def _sender(header: str) -> tuple[str, str]:
+    """The name and the address. Both are empty if Python cannot read them."""
+    with suppress(Exception):
+        return parseaddr(header)
+    return "", ""
+
+
+def _recipients(header: str) -> list[str]:
+    if len(header) > _MAX_RECIPIENTS_CHARS:
+        whole = _WHOLE_RECIPIENTS.match(header, 0, _MAX_RECIPIENTS_CHARS)
+        header = whole[0][:-1] if whole else ""
+    with suppress(Exception):
+        return [address for _, address in getaddresses([header]) if address]
+    return []
+
+
 def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
     domain = from_email.rpartition("@")[2]
     mailbox_domain = first_header(payload, "delivered-to").strip().lower().rpartition("@")[2]
@@ -253,7 +319,7 @@ def _group_sender(payload: dict[str, Any], headers: dict[str, str], from_email: 
         or f"<{from_email.replace('@', '.')}>" not in (headers.get("list-id") or "").lower()
     ):
         return None
-    return parseaddr(headers.get("x-original-from") or "")[1] or None
+    return _sender(headers.get("x-original-from") or "")[1] or None
 
 
 def _date_header_to_iso(value: str | None) -> str | None:
@@ -261,11 +327,11 @@ def _date_header_to_iso(value: str | None) -> str | None:
         return None
     try:
         parsed = parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).isoformat()
 
 
 def _message_from_gmail(
@@ -277,7 +343,7 @@ def _message_from_gmail(
     raw_payload = message.get("payload")
     payload = raw_payload if isinstance(raw_payload, dict) else {}
     headers = _headers(payload)
-    from_name, from_email = parseaddr(headers.get("from") or "")
+    from_name, from_email = _sender(headers.get("from") or "")
     body_text = ""
     body_html = None
     if include_body:
@@ -298,8 +364,8 @@ def _message_from_gmail(
         group_sender_email=_group_sender(payload, headers, from_email.lower()),
         is_from_colleague=_is_from_colleague(payload, headers, from_email.lower()),
         from_name=from_name or None,
-        to=[address for _, address in getaddresses([headers.get("to") or ""]) if address],
-        cc=[address for _, address in getaddresses([headers.get("cc") or ""]) if address],
+        to=_recipients(headers.get("to") or ""),
+        cc=_recipients(headers.get("cc") or ""),
         date=_date_header_to_iso(headers.get("date")),
         snippet=message.get("snippet") if isinstance(message.get("snippet"), str) else "",
         body_text=body_text,
@@ -313,6 +379,17 @@ def _message_from_gmail(
 
 def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
+
+
+def complete_address(address: str) -> str | None:
+    """The address, or None if it is not complete. A bare domain names nobody."""
+    address = address.strip()
+    return address if len(address) <= _MAX_ADDRESS_CHARS and _COMPLETE_ADDRESS.fullmatch(address) else None
+
+
+def sender_address(message: EmailMessage) -> str | None:
+    """Who sent an email, or None without a complete address."""
+    return complete_address(message.group_sender_email or message.from_email)
 
 
 def is_listed_sender(message: EmailMessage, senders: Collection[str]) -> bool:
@@ -342,8 +419,10 @@ async def known_sender(read: Callable[..., Awaitable[dict[str, Any]]], message: 
     sender = _quote_gmail_value(message.group_sender_email or message.from_email)
     if sender is None:
         return KnownSender.no_address
-    if (await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})).get("messages"):
-        return KnownSender.written_to
+    if sender_address(message):
+        sent = await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})
+        if sent.get("messages"):
+            return KnownSender.written_to
     if not message.thread_id:
         return None
     thread = await read(
@@ -428,7 +507,10 @@ async def list_folder_messages(
                 return EmailMessage(id=message_id, attachment_list_error="message_too_large")
             if not passes(message):
                 return None
-            normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
+            # Reading a large email takes seconds, and other work waits for this event loop.
+            normalized = await asyncio.to_thread(
+                _message_from_gmail, message, include_body, include_attachments=include_attachments
+            )
             if normalized:
                 retained_body_bytes += body_bytes(normalized)
                 if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:

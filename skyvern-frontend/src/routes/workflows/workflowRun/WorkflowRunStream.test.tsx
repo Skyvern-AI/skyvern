@@ -9,9 +9,11 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { StreamStateChangeHandler } from "@/routes/streaming/streamState";
+import { getWebSocketProtocols } from "@/util/env";
 import { WorkflowRunStream } from "./WorkflowRunStream";
 
-vi.mock("@/util/env", () => ({
+vi.mock("@/util/env", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/util/env")>()),
   getWebSocketProtocols: vi.fn(async () => ["skyvern.v1", "apikey.test"]),
 }));
 
@@ -160,13 +162,22 @@ describe("WorkflowRunStream lifecycle", () => {
 
   it("reports and retries a close that arrives after frames (SKY-14617)", async () => {
     const socket = await streamOneFrame();
+    vi.mocked(getWebSocketProtocols).mockResolvedValueOnce(["skyvern.v1"]);
 
     act(() => {
       socket.emit("close", { code: 1006, reason: "" });
     });
     await act(async () => vi.advanceTimersByTimeAsync(1000));
-
+    expect(FakeStreamSocket.instances).toHaveLength(1);
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
     expect(FakeStreamSocket.instances).toHaveLength(2);
+
+    act(() => {
+      FakeStreamSocket.instances[1]!.emit("message", {
+        data: "Invalid credential provided",
+      });
+    });
+    expect(screen.queryByTestId("stream-frame")).toBeNull();
   });
 
   it("treats timeout as terminal, matching BrowserSessionStream", async () => {

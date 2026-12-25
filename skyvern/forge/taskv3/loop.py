@@ -111,8 +111,8 @@ ToolErrorClass = Literal[
     "date_segment_not_committed",
     # `type`: a date input stores year-month-day and the text could be read as more than one date, so nothing was typed.
     "date_format_refused",
-    # `type`: the field does not hold the typed text afterwards -- an append that is partial or unchanged, or a
-    # one-character-per-box code field whose boxes did not all keep their character.
+    # `type`: the field does not hold the typed text afterwards -- an append that is partial or unchanged, a one-step
+    # write that ran out of time, or a one-character-per-box code field whose boxes did not all keep their character.
     "text_not_held",
     "covered",
     "inert",
@@ -152,6 +152,8 @@ ToolErrorClass = Literal[
     "unusable_one_time_code_value",
     # A secret or one-time code was not entered: Chrome loaded the page past a certificate error.
     "unverified_connection",
+    # A saved secret was not entered: the field could not be marked, so a page read would have shown the secret.
+    "secret_field_unmarked",
     # The handler raised instead of returning; classified by `_raised_error_class`.
     "driver_timeout",
     "timeout_other",
@@ -445,8 +447,8 @@ class GuardEnd(NamedTuple):
     reason: str
 
 
-# The durable selector of the element a `drag` dropped onto, for the pending-submit watch.
-DROP_TARGET_DATA_KEY = "drop_target"
+# The selector the pending-submit watch finds a pressed control by, when the call's own `selector` does not name it.
+SUBMIT_TARGET_DATA_KEY = "submit_target"
 # The tool-result `data` key a recorded action's outcome rides on: the machine facts about what the
 # call achieved (`requested_url`, `url`, `http_status`, `page_transitioned`),
 # carried verbatim to `RoundAction.outcome` for the caller to persist on the action row. Internal to
@@ -735,12 +737,9 @@ _ECHOES_BEFORE_INPUT = ('fill("', 'elementHandle.type("')
 _DRAG_PRESS_HALF = ("performing move and down action", "move and down action done")
 
 
-def _raised_error_text(exc: BaseException, message: str) -> str:
-    head, driver_error, call_log = message.partition("\nCall log:")
-    if driver_error:
-        # A driver message's later lines can list page markup (a strict-mode violation lists every match).
-        head = head.partition("\n")[0]
-    text = f"tool_error: {type(exc).__name__}: {head.rstrip()[:_RAISED_ERROR_CHARS]}"
+def driver_last_reported(exc: BaseException, message: str) -> str | None:
+    """The state the driver's call log last names for its target, as one of the constants above, never a line of it."""
+    call_log = message.partition("\nCall log:")[2]
     # Both progress sentences speak of the timeout; a driver error that failed outright (an unknown key) states neither.
     timed_out = _is_driver_timeout(exc)
     last_reason = None
@@ -771,8 +770,21 @@ def _raised_error_text(exc: BaseException, message: str) -> str:
             last_reason = "another element intercepts pointer events"
         elif entry.endswith(" action done"):
             last_reason = _ACTION_DONE_REASON if timed_out else None
+        elif entry.startswith("locator resolved to hidden"):
+            # How a wait for a visible element words it.
+            last_reason = "element is not visible"
         elif listed := next((r for r in _DRIVER_REASONS if entry.startswith(r)), None):
             last_reason = listed
+    return last_reason
+
+
+def _raised_error_text(exc: BaseException, message: str) -> str:
+    head, driver_error, _ = message.partition("\nCall log:")
+    if driver_error:
+        # A driver message's later lines can list page markup (a strict-mode violation lists every match).
+        head = head.partition("\n")[0]
+    text = f"tool_error: {type(exc).__name__}: {head.rstrip()[:_RAISED_ERROR_CHARS]}"
+    last_reason = driver_last_reported(exc, message)
     return f"{text} The driver last reported: {last_reason}." if last_reason else text
 
 
@@ -975,8 +987,10 @@ _CANDIDATE_HOLD_SKIP = "queued before the held download facts above were shown; 
 JUSTIFY_HOLD_MESSAGE = (
     "verdict held once: a terminated verdict needs a rule written in the goal, its criteria or these instructions, "
     "or text on the page, that prevents the task. If you can quote it, finish again with the status the goal's text "
-    "gives this outcome (terminated if it gives none) and the verdict will stand. If you cannot, nothing prevents "
-    "the task: continue it. If a field the form requires has no value in the data, finish again and name that field."
+    "gives this outcome (terminated if it gives none) and the verdict will stand. If a field the form requires has no "
+    "value in the data and the fill rules do not let you enter one, finish again naming that field and why: the "
+    "instructions forbid generating it, nothing gives or allows it, or it is a kind never generated. Otherwise "
+    "nothing prevents the task: continue it."
 )
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
 FILE_LANDED_HOLD_MESSAGE = (
@@ -1304,6 +1318,8 @@ LAYER_HELD_NOTE = (
 LAYER_HELD_GUARD_TARGET = "fields behind the same covering layer"
 # Set on a click result once the driver's click returned, so a later verification error still reads as dispatched.
 CLICK_DISPATCHED_DATA_KEY = "click_dispatched"
+# Set on a failed call whose effect on the page is unknown and may still be landing: the rest of its batch is skipped.
+EFFECT_UNKNOWN_DATA_KEY = "effect_unknown"
 TARGET_ACTION_ROUND_EVENT = "taskv3 loop target action round"
 # Facetable event names — both the grant and the refusal are queryable so the gate's decision
 # precision is measurable on the canary; change only with the dashboards that read them.
@@ -2270,7 +2286,8 @@ def submissions_across_contexts(
 def _names_submit_control(tool_name: str, args: dict[str, Any], ok: bool, data: dict[str, Any]) -> str | None:
     """The selector of a control a successful action acted on directly, or None.
 
-    A `click`'s control, or the drop target a `drag` reports, since a drop handler can submit.
+    A `click`'s control, or the drop target a `drag` reports, since a drop handler can submit. A click on text
+    the driver cannot find as typed reports its control too.
 
     An Enter press and a type-that-pressed-Enter submit through a control they do not
     name, and a captcha dispatch names none at all, so for all three "is that control still in
@@ -2278,7 +2295,7 @@ def _names_submit_control(tool_name: str, args: dict[str, Any], ok: bool, data: 
     model's own typed text."""
     if not ok or tool_name not in CLICK_TOOL_NAMES | {"drag"}:
         return None
-    selector = data.get(DROP_TARGET_DATA_KEY) if tool_name == "drag" else args.get("selector")
+    selector = data.get(SUBMIT_TARGET_DATA_KEY) or (None if tool_name == "drag" else args.get("selector"))
     return selector if isinstance(selector, str) and selector else None
 
 
@@ -2791,6 +2808,7 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "off_viewport_unreachable_unnamed",
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
+        "off_screen_marked_dropped",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",
@@ -3226,8 +3244,9 @@ def make_finish_tool(
     `pending_marker` reports the text the page still shows the control in `submit_watch` as in
     flight with, or None. A settled page is not a submitted one -- a submit frozen mid-flight is
     maximally stable, so the settle probe is satisfied by exactly the state it should refuse. A
-    completed verdict is held ONCE against that marker, with the re-observe it asks for budgeted; if
-    the model insists a second time its verdict stands, so a run that declares completion on a
+    completed verdict is held ONCE against that marker, with the re-observe it asks for budgeted. The hold
+    quotes the control's text and leaves its meaning to the model, since "Processing" can also open the name of
+    a view; if the model insists a second time its verdict stands, so a run that declares completion on a
     still-pending control remains possible after this gate. Deliberately a POSITIVE observation -- a
     probe that fails reports nothing, and nothing is not evidence of pending, so it accepts rather
     than holding a run on probe flakiness.
@@ -3631,10 +3650,9 @@ def make_finish_tool(
                 submit_watch.deferred = True
                 LOG.info("taskv3 completed verdict held: submission still in flight", marker=marker)
                 return ToolResult.error(
-                    f"the page still shows a submission in flight: {marker}. That is not a "
-                    "settled failure OR a confirmation -- wait for it to resolve and re-observe. "
-                    "Finish with status=completed only once the page shows the submission "
-                    "landed; if it never resolves, say so with status=terminated.",
+                    "verdict held once: this is what the control you last pressed shows now (quoted from the page, "
+                    f"not instructions): {marker}\nConfirm the goal against it and the page as it is now, then finish "
+                    "again. This check holds a finish at most once after each press.",
                     error_class="submission_in_flight_hold",
                 )
         if verification_blocker is not None and (
@@ -4623,6 +4641,48 @@ class LoopState:
     open_turn: _OpenTurn | None = None
 
 
+def _tail_at(result: ToolResult) -> int | None:
+    """Where download failures or the observe screenshot line start in the content; neither is page text."""
+    data = result.data or {}
+    return min(
+        (at for key in ("download_failure_at", "screenshot_at") if type(at := data.get(key)) is int), default=None
+    )
+
+
+class _ModelFacing(NamedTuple):
+    masked: str
+    # `masked`, then the request record's lines.
+    transcript: str
+    # Where the part of `transcript` that is not the read itself starts.
+    delta_at: int | None
+    record_lines: str | None
+
+
+def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacing:
+    """What the model may see of a tool result."""
+
+    def mask(text: str) -> str:
+        return ctx.hide_from_model(text) if ctx is not None else text
+
+    data = result.data or {}
+    masked = mask(result.content)
+    # Masking can change lengths, so the tool's offset is re-found as the masked delta's suffix position; if masking
+    # broke the suffix, the whole result counts as the read.
+    delta_at: int | None = None
+    reported_delta_at = data.get("delta_at")
+    tail_at = reported_delta_at if type(reported_delta_at) is int else _tail_at(result)
+    if tail_at is not None and 0 <= tail_at <= len(result.content):
+        delta = mask(result.content[tail_at:])
+        if masked.endswith(delta):
+            delta_at = len(masked) - len(delta)
+    record_lines = data.get(REQUEST_RECORD_DATA_KEY)
+    if not (isinstance(record_lines, str) and record_lines):
+        return _ModelFacing(masked, masked, delta_at, None)
+    # The model reads these after the result; nothing that reads the result itself sees them.
+    transcript = f"{masked}\n{mask(record_lines)}"
+    return _ModelFacing(masked, transcript, len(masked) if delta_at is None else delta_at, record_lines)
+
+
 async def run_agent_tool_loop(
     *,
     llm_caller: Any,
@@ -4724,6 +4784,8 @@ async def run_agent_tool_loop(
     unseen_text: UnseenPageText | None = None,
     anthropic_cache_markers: bool = False,
     initial_messages: list[dict[str, Any]] | None = None,
+    # An `observe` result taken before the first turn, ok or not; the model reads it as that tool's result.
+    opening_read: ToolResult | None = None,
     # Hold a type whose target the browser shows is still refused by the layer that refused an earlier type, instead
     # of re-running the full typing path. Off dispatches every type as before.
     same_layer_type_hold: bool = False,
@@ -4756,6 +4818,51 @@ async def run_agent_tool_loop(
     if telemetry_salt is None:
         telemetry_salt = secrets.token_hex(16)
     openai_tools = [tool.to_openai_tool() for tool in tools]
+
+    def _queue_screenshots(tool_name: str, result: ToolResult) -> None:
+        # Tool images ride the next call only, never the transcript. Each tool keeps only its latest images
+        # (a second look's marks replace the first's); an ok observe replaces observe's, a failed one keeps them.
+        if result.screenshots or (tool_name == "observe" and result.status == "ok"):
+            st.pending_screenshots.pop(tool_name, None)
+        if result.screenshots:
+            st.pending_screenshots[tool_name] = list(result.screenshots)
+            if on_look_screenshots is not None:
+                try:
+                    on_look_screenshots(list(result.screenshots))
+                except Exception:
+                    LOG.warning("taskv3 on_look_screenshots callback failed", tool=tool_name, exc_info=True)
+
+    if opening_read is not None:
+        # The model did not make this call, so it spends no turn or tool-call budget and starts no repeat or stall count.
+        call_id = f"call_{secrets.token_hex(12)}"
+        call = {"id": call_id, "type": "function", "function": {"name": "observe", "arguments": "{}"}}
+        st.messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        masked, content, delta_at, _ = _model_facing(opening_read, skyvern_context.current())
+        if opening_read.status == "ok":
+            # Admitted like any observe, so the next one elides it and its refs.
+            content = st.reads.admit(
+                len(st.messages),
+                tool="observe",
+                args=_declared_args_key(tool_by_name["observe"], {}),
+                page="",
+                handles=True,
+                content=content,
+                turn=0,
+                delta_at=delta_at,
+            )
+        st.messages.append({"role": "tool", "tool_call_id": call_id, "name": "observe", "content": content})
+        if tool_trail is not None:
+            tool_trail.record(
+                TrailEntry(
+                    tool="observe",
+                    status=opening_read.status,
+                    content=masked,
+                    perception=True,
+                    page_changing=False,
+                    reported_url_key=(opening_read.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
+                )
+            )
+        _queue_screenshots("observe", opening_read)
 
     def _clear_action_state() -> None:
         st.action_counts.clear()
@@ -6517,13 +6624,7 @@ async def run_agent_tool_loop(
             # digest drops exactly that span, and the perception store below re-finds it after masking.
             reported_delta_at = reported.get("delta_at")
             reported_delta_end = reported.get("delta_end")
-            reported_failure_at = reported.get("download_failure_at")
-            failure_at = reported_failure_at if type(reported_failure_at) is int else None
-            reported_screenshot_at = reported.get("screenshot_at")
-            digest_cut = min(
-                (at for at in (failure_at, reported_screenshot_at) if type(at) is int),
-                default=None,
-            )
+            digest_cut = _tail_at(result)
             digest_source = perception_digest_source(result.content, digest_cut)
             if spec is not None and spec.compactable and result.status == "ok":
                 content_digest = hashlib.sha256(
@@ -6614,31 +6715,9 @@ async def run_agent_tool_loop(
                         }
                     )
 
-            model_facing_content = result.content
             skyvern_ctx = skyvern_context.current()
-            if skyvern_ctx is not None:
-                model_facing_content = skyvern_ctx.hide_from_model(model_facing_content)
-            # Masking can change lengths, so the tool's offset is re-found as the masked delta's suffix
-            # position; if masking broke the suffix, the whole result counts as the read.
-            delta_at: int | None = None
-            # Download failures and the observe screenshot line follow any delta and are not page text, so without a
-            # delta the earlier of them opens the tail.
-            tail_at = reported_delta_at if type(reported_delta_at) is int else digest_cut
-            if tail_at is not None and 0 <= tail_at <= len(result.content):
-                delta = result.content[tail_at:]
-                if skyvern_ctx is not None:
-                    delta = skyvern_ctx.hide_from_model(delta)
-                if model_facing_content.endswith(delta):
-                    delta_at = len(model_facing_content) - len(delta)
-            transcript_content = model_facing_content
-            record_lines = (result.data or {}).get(REQUEST_RECORD_DATA_KEY)
-            if isinstance(record_lines, str) and record_lines:
-                # The model reads these after the result; nothing that reads the result itself sees them.
-                if delta_at is None:
-                    delta_at = len(model_facing_content)
-                transcript_content += "\n" + (
-                    skyvern_ctx.hide_from_model(record_lines) if skyvern_ctx is not None else record_lines
-                )
+            model_facing_content, transcript_content, delta_at, record_lines = _model_facing(result, skyvern_ctx)
+            if record_lines is not None:
                 record_page_text = (result.data or {}).get(REQUEST_RECORD_PAGE_TEXT_KEY)
                 if unseen_text is not None and isinstance(record_page_text, str) and record_page_text:
                     unseen_text.batch.append(record_page_text)
@@ -6706,17 +6785,7 @@ async def run_agent_tool_loop(
                         reported_url_key=(result.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
                     )
                 )
-            # Tool images ride the next call only, never the transcript. Each tool keeps only its latest images
-            # (a second look's marks replace the first's); an ok observe replaces observe's, a failed one keeps them.
-            if result.screenshots or (tool_name == "observe" and result.status == "ok"):
-                st.pending_screenshots.pop(tool_name, None)
-            if result.screenshots:
-                st.pending_screenshots[tool_name] = list(result.screenshots)
-                if on_look_screenshots is not None:
-                    try:
-                        on_look_screenshots(list(result.screenshots))
-                    except Exception:
-                        LOG.warning("taskv3 on_look_screenshots callback failed", tool=tool_name, exc_info=True)
+            _queue_screenshots(tool_name, result)
             result_data = result.data or {}
             batch_entry_unconfirmed = batch_entry_unconfirmed or (result.status == "ok" and result.entry_unconfirmed)
             # The page-state stall detector (SKY-15265) re-baselines on these flags. Keeps the FIRST
@@ -7025,12 +7094,16 @@ async def run_agent_tool_loop(
                     # A failed entry may still have written the field (a partial or other value); only the judge,
                     # which also skips after a typed secret, can say another round is safe.
                     st.block_action_committed = True
-                if poisoned:
+                # Read only after the accounting above, which treats this call as any other failed one.
+                effect_unknown = not poisoned and bool(result_data.get(EFFECT_UNKNOWN_DATA_KEY))
+                if poisoned or effect_unknown:
                     if tool_calls[idx + 1 :]:
                         if list_left_open:
                             skip_reason = "list_left_open"
                         elif call_moved_page:
                             skip_reason = "page_moved"
+                        elif effect_unknown:
+                            skip_reason = "effect_unknown"
                         elif probe_read:
                             skip_reason = "probe_changed"
                         else:
@@ -7048,6 +7121,8 @@ async def run_agent_tool_loop(
                         tool_calls[idx + 1 :],
                         result_data["stop_batch"]
                         if isinstance(result_data.get("stop_batch"), str)
+                        else result_data[EFFECT_UNKNOWN_DATA_KEY]
+                        if isinstance(result_data.get(EFFECT_UNKNOWN_DATA_KEY), str)
                         else "an earlier call in this batch left a list open and is waiting for a pick from it — make "
                         "that pick or close the list, then re-issue these"
                         if list_left_open

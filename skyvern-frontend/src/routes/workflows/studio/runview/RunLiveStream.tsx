@@ -34,7 +34,7 @@ export function RunLiveStream(props: RunLiveStreamProps) {
       <StreamStatusPanel
         diagnostic={{
           title: "Retry pending",
-          detail: "The browser reconnects when the next attempt starts.",
+          detail: "The live view reconnects when the next attempt starts.",
           pending: true,
         }}
       />

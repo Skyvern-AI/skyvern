@@ -1441,7 +1441,7 @@ export function WorkflowDocEditor({
               )}
             >
               <DocEditBar
-                floating={Boolean(edit)}
+                reserve={Boolean(edit)}
                 proposalPending={Boolean(proposal)}
               />
             </div>

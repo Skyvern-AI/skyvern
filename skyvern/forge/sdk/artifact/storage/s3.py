@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import BinaryIO, cast
 
@@ -36,11 +37,13 @@ from skyvern.forge.sdk.api.aws import (
 )
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
+    calculate_sha256_in_thread,
     downloads_to_save,
     dump_download_visibility_inputs,
     get_download_dir,
     get_skyvern_temp_dir,
 )
+from skyvern.forge.sdk.artifact.download_save_budget import extend_download_save_timeout
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS_MIN,
@@ -54,6 +57,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
     BaseStorage,
     BrowserProfileSnapshot,
+    BrowserSessionArtifactLookup,
     StoredObjectChangedError,
     StoredObjectVersion,
     StreamingArtifactStorage,
@@ -104,6 +108,7 @@ _ZIP_TAIL_BYTES = 8 * 1024
 _ZIP_LOCAL_HEADER_MAX_BYTES = 30 + 2 * 65535
 _ZIP_THREAD_LIMITER: RunVar[CapacityLimiter] = RunVar("s3_zip_thread_limiter")
 _STRONG_ETAG = re.compile(r'"[^"\r\n]*"')
+_RESTORED_UNTIL = re.compile(r'ongoing-request="false", expiry-date="([^"]+)"')
 
 
 def _archive_thread_limiter() -> CapacityLimiter:
@@ -306,6 +311,7 @@ def _s3_download_object_signature(uri: str) -> str:
 
 
 class S3Storage(BaseStorage, StreamingArtifactStorage):
+    artifact_rows_are_complete = True
     _PATH_VERSION = "v1"
     # Caps concurrent head_object calls from S3 listing reads. /browser_sessions/history fans out over up to 100
     # sessions at once, so the semaphore lives on the instance and every listing call on it shares one cap.
@@ -522,7 +528,11 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                     )
                     return uri, False
             sc = info.get("StorageClass", S3StorageClass.STANDARD)
-            return uri, sc in (S3StorageClass.GLACIER, S3StorageClass.DEEP_ARCHIVE)
+            if sc not in (S3StorageClass.GLACIER, S3StorageClass.DEEP_ARCHIVE):
+                return uri, False
+            # A restored object keeps its archive storage class; only Restore tells that it can be read, and until when.
+            until = _RESTORED_UNTIL.search(info.get("Restore") or "")
+            return uri, until is None or parsedate_to_datetime(until[1]) <= datetime.now(timezone.utc)
 
         pairs = await asyncio.gather(*[_check(uri) for uri in uris])
         return dict(pairs)
@@ -837,14 +847,21 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         )
 
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         # With the keyring set, artifact rows are the source of truth: a lookup that succeeds and finds nothing
         # means no downloads, so S3 is not listed. Without a keyring (OSS default) this lists S3 and presigns, so
         # webhook consumers with no API key can still fetch the files.
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.DOWNLOAD,
@@ -1092,7 +1109,11 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         )
 
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         """Get recording files for a browser session.
 
@@ -1103,7 +1124,10 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         """
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.RECORDING,
@@ -1259,10 +1283,11 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         skipped_files: list[str] = []
         unchanged_file_count = 0
         entries = await downloads_to_save(download_dir, files, retry_attempt_started_at if retry_attempt else None)
+        extend_download_save_timeout([(f"{base_uri}/{key}", fpath) for key, fpath in entries], already_saved)
         for key, fpath in entries:
             file = os.path.basename(key)
             uri = f"{base_uri}/{key}"
-            checksum = calculate_sha256_for_file(fpath)
+            checksum = await calculate_sha256_in_thread(fpath)
             # Cleanup runs repeatedly over a growing download dir; re-sending bytes that are
             # already in the uploads bucket is what outgrows SAVE_DOWNLOADED_FILES_TIMEOUT.
             if already_saved.get(uri) == checksum:

@@ -105,6 +105,7 @@ from skyvern.exceptions import (
     ScreenshotTargetClosed,
     ScrollMadeNoProgress,
     SecretInputMismatch,
+    SecretReadbackResult,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
@@ -277,6 +278,7 @@ from skyvern.webeye.frame_documents import (
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
+from skyvern.webeye.native_downloads import suggested_download_name
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
     SelfGetNavigation,
@@ -2640,8 +2642,12 @@ def _is_empty_duplicate_download_placeholder(file_path: str, non_empty_file_path
     Empty exports can be valid artifacts, so only remove a 0-byte file when a
     file carrying a browser duplicate suffix has the same extension and
     canonical stem as a non-empty local file, such as ``report_1.pdf`` next to
-    ``report.pdf``.
+    ``report.pdf``. A file that the download listener saved is a finished
+    download, so it stays.
     """
+    if suggested_download_name(file_path) is not None:
+        return False
+
     file_dir = os.path.dirname(file_path)
     file_stem, file_suffix = os.path.splitext(os.path.basename(file_path))
     if not _has_download_duplicate_suffix(file_stem):
@@ -2688,7 +2694,8 @@ def _deduplicate_new_downloaded_file_paths(
 
     seen_checksums: dict[str, str] = {}
     deduplicated_paths: list[str] = []
-    for fp in sorted(new_file_paths):
+    # A numbered copy has a longer name than its original, so the original of two equal files stays.
+    for fp in sorted(new_file_paths, key=lambda path: (len(path), path)):
         if not os.path.isfile(fp):
             deduplicated_paths.append(fp)
             continue
@@ -3713,6 +3720,8 @@ _NATIVE_FILL_TAGS = frozenset({"input", "textarea"})
 # these separators (e.g. "•••• ••••" / "****-****").
 _SECRET_MASK_CHARS = frozenset("•●·*∗＊")
 _SECRET_MASK_SEPARATORS = re.compile(r"[\s\-./]")
+# Digits with optional spaces or dashes. Decimals are left out: a field that shows "12.00" as "12" kept it all.
+_ID_NUMBER_RE = re.compile(r"[0-9][0-9 -]{0,30}[0-9]")
 
 
 def _exact_value_input_type(input_type: str | None) -> str:
@@ -3820,6 +3829,29 @@ def _secret_readback_matches(expected: str, actual_value: str | None) -> bool:
     # Positive confirmation after clearing a known-bad value: only an exact, non-empty readable match is
     # success. An empty or still-mismatched retry read-back forces a loud failure over an unverified secret.
     return bool(actual_value) and actual_value == expected
+
+
+def _secret_readback_result(actual_value: str | None) -> SecretReadbackResult:
+    if actual_value is None:
+        return "not_confirmed"
+    return "changed_value" if actual_value else "stayed_empty"
+
+
+def _register_displayed_secret_best_effort(displayed_value: str) -> None:
+    # Redaction matches a secret's exact text, and the scraper reads the punctuated form back from the page.
+    context = skyvern_context.current()
+    if context is None or not context.workflow_run_id:
+        return
+    try:
+        run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+        if displayed_value not in run_context.secrets.values():
+            run_context.register_secret_value(displayed_value)
+    except Exception as exc:
+        LOG.warning(
+            "Failed to register a displayed credential for redaction",
+            workflow_run_id=context.workflow_run_id,
+            error_type=type(exc).__name__,
+        )
 
 
 def _is_navigation_teardown_error(exc: BaseException, engine_selection: BrowserEngineSelection | None) -> bool:
@@ -3946,7 +3978,7 @@ async def _fill_secret_with_readback(
                 "Credential field drew no frame after it was focused; nothing was entered",
                 element_id=skyvern_element.get_id(),
             )
-            return ActionFailure(SecretInputMismatch())
+            return ActionFailure(SecretInputMismatch("not_confirmed"))
     # Keep the original document's handle: a locator can resolve into a replacement, even at the same URL.
     written_element = (
         await skyvern_element.get_element_handler(timeout=FRAME_SETTLE_TIMEOUT_SECONDS * 1000)
@@ -4005,13 +4037,25 @@ async def _fill_secret_with_readback(
         # grouping separators are dropped, so a reordered, truncated or otherwise altered value still mismatches.
         return _SECRET_MASK_SEPARATORS.sub("", value) if readback_ignores_grouping and value is not None else value
 
+    def _holds_grouped_value(value: str | None) -> bool:
+        # A login field can add punctuation to a saved number ("11122233344" -> "111.222.333-44"). This is checked
+        # besides exact equality, not instead of it: a saved value can have separators of its own.
+        if value is None or is_password or date_recovered or deferred_editing:
+            return False
+        if not _secret_readback_matches(readback_expected, _SECRET_MASK_SEPARATORS.sub("", value)):
+            return False
+        _register_displayed_secret_best_effort(value)
+        return True
+
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info("Credential field navigated after fill; treating as submitted", element_id=skyvern_element.get_id())
         return None
     # Exact equality first: a value that round-trips exactly is confirmed, even one made only of mask-like
     # characters -- so an all-"*" secret is a match, never misclassified as an unreadable mask.
-    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)):
+    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)) or _holds_grouped_value(
+        actual_value
+    ):
         return None
 
     if _secret_readback_is_unreadable_mask(actual_value, is_password=is_password):
@@ -4053,15 +4097,18 @@ async def _fill_secret_with_readback(
             element_id=skyvern_element.get_id(),
         )
         return None
-    if _secret_readback_matches(readback_expected, _comparable(actual_value)):
+    if _secret_readback_matches(readback_expected, _comparable(actual_value)) or _holds_grouped_value(actual_value):
         return None
+
+    readback_result = _secret_readback_result(actual_value)
 
     LOG.warning(
         "Secret input read-back mismatch after retry",
         element_id=skyvern_element.get_id(),
+        readback_result=readback_result,
     )
     await _clear_unverified_secret(skyvern_element)
-    return ActionFailure(SecretInputMismatch())
+    return ActionFailure(SecretInputMismatch(readback_result))
 
 
 def _caret_readback_eligible(*, tag_name: str, input_type: str | None, text: str, maxlength: str | None = None) -> bool:
@@ -4417,6 +4464,69 @@ async def _heal_truncated_freetext_input(
     return _freetext_mismatch_failure(
         FreeTextInputMismatch(element_id=skyvern_element.get_id(), intended_length=len(text))
     )
+
+
+def _leading_digits_kept(number: str, rendered: str | None) -> int:
+    digits = re.sub(r"[ -]", "", number)
+    kept = re.sub(r"[\s-]", "", rendered or "")
+    if len(kept) > len(digits) or any(
+        char != digit and char not in _SECRET_MASK_CHARS for char, digit in zip(kept, digits)
+    ):
+        return 0
+    return len(kept)
+
+
+async def _retype_id_number_cut_by_fill(
+    *,
+    skyvern_element: SkyvernElement,
+    tag_name: str,
+    text: str,
+    engine_selection: BrowserEngineSelection | None = None,
+) -> None:
+    # Some masked fields drop the end of a number that arrives without key presses.
+    if not _ID_NUMBER_RE.fullmatch(text):
+        return
+    observed, rendered = await _observe_input_value(
+        skyvern_element=skyvern_element, tag_name=tag_name, engine_selection=engine_selection
+    )
+    filled_digits = _leading_digits_kept(text, rendered) if observed else 0
+    # A cut at a space or dash can be the field's own format, such as a five-digit ZIP code.
+    if not filled_digits or not re.match(rf"(?:[ -]*[0-9]){{{filled_digits}}}[0-9]", text):
+        return
+    retyped_digits = 0
+    try:
+        await skyvern_element.refresh_locator_if_stale()
+        await skyvern_element.input_clear()
+        await skyvern_element.press_fill(text)
+        observed, retyped = await _observe_input_value(
+            skyvern_element=skyvern_element, tag_name=tag_name, engine_selection=engine_selection
+        )
+        if not observed:
+            return
+        retyped_digits = _leading_digits_kept(text, _SECRET_MASK_SEPARATORS.sub("", retyped or ""))
+    except Exception as exc:
+        LOG.warning(
+            "Could not type a number again key by key",
+            element_id=skyvern_element.get_id(),
+            error_type=type(exc).__name__,
+        )
+    LOG.info(
+        "Field kept only the start of a filled number; typed it again key by key",
+        element_id=skyvern_element.get_id(),
+        intended_length=len(text),
+        filled_digits=filled_digits,
+        retyped_digits=retyped_digits,
+    )
+    if retyped_digits <= filled_digits:
+        try:
+            await skyvern_element.refresh_locator_if_stale()
+            await skyvern_element.input_fill(text)
+        except Exception as exc:
+            LOG.warning(
+                "Could not put a filled number back",
+                element_id=skyvern_element.get_id(),
+                error_type=type(exc).__name__,
+            )
 
 
 def _select_option_target_value(option: SelectOption) -> str | None:
@@ -8803,6 +8913,13 @@ async def handle_sequential_click_for_dropdown(
         LOG.info("No new interactable elements found, exiting the sequential click logic")
         return None
 
+    if len(new_interactable_element_ids) == 1:
+        only_element = scraped_page_after_open.id_to_element_dict[new_interactable_element_ids[0]]
+        # A next page at the same address with a list and one link looks like a menu whose only entry is that link.
+        if only_element.get("tagName") == "a" and only_element.get("attributes", {}).get("href"):
+            LOG.info("The only new interactable element is a link, exiting the sequential click logic")
+            return None
+
     # Settle what the click revealed before spending an LLM call on it. This walk is DOM-only, and
     # a click that opened no menu returns below either way -- so running the goal check first could
     # not change that outcome, only the bill. The check itself is unchanged for menus that do open:
@@ -11172,6 +11289,13 @@ async def _handle_input_text_action(
                         ):
                             raise
                         return [ActionSuccess()]
+                    if tag_name == InteractiveElement.INPUT and not is_contenteditable and not is_secret_value:
+                        await _retype_id_number_cut_by_fill(
+                            skyvern_element=skyvern_element,
+                            tag_name=tag_name,
+                            text=text,
+                            engine_selection=engine_selection,
+                        )
                 else:
                     await skyvern_element.input_sequentially(text=text)
                     # The residual per-character seam can lose a leading prefix or lay the value down reordered on a
@@ -11514,6 +11638,35 @@ def _find_similar_url_in_text(candidate_url: str, text: str) -> str | None:
     return matched
 
 
+def _complete_cut_url(url: str, text: str) -> str:
+    """Return the whole URL from ``text`` when ``url`` is only its beginning."""
+    start = url.rstrip("?&")
+    decoded_start = urllib.parse.unquote(start)
+    if not start.startswith(("http://", "https://")) or (decoded_start != start and decoded_start in text):
+        return url
+    places = [word.partition(start) for word in re.split(r"[\s\"<>\\`|]+", text) if start in word]
+    # In the query of another link, what follows can belong to that link.
+    missing_ends = {"" if "?" in before else end.rstrip(".,:;!?*)]}'_~") for before, _, end in places}
+    if not missing_ends or "" in missing_ends:
+        return url
+    missing_end = next(iter(missing_ends))
+    name, value = r"[\w.~%-]+=", r"[\w.~%=+/:@-]*"
+    # A longer path names another file, so a copy without a query gets a whole query or nothing.
+    # A period or colon and one capitalized word can be the next sentence, glued to a whole link.
+    first = r"(?![.:][A-Z][a-z]*$)" if "?" in start else rf"\?{name}"
+    if (
+        len(missing_ends) == 1
+        and "://" not in missing_end
+        and re.fullmatch(rf"{first}{value}(?:&{name}{value})*", missing_end, re.ASCII)
+    ):
+        return start + missing_end
+    LOG.warning(
+        "LLM-returned file_url is only the beginning of a user-provided URL and is not completed",
+        possible_ends=len(missing_ends),
+    )
+    return url
+
+
 async def _wait_for_upload_processing(page: Page, engine_selection: BrowserEngineSelection | None = None) -> None:
     """Wait for page readiness signals after a file upload.
 
@@ -11565,13 +11718,13 @@ async def handle_upload_file_action(
     # ************************************************************************************************************** #
     file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
     decoded_url = urllib.parse.unquote(file_url)
+    user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
     if (
         file_url not in str(task.navigation_payload)
         and file_url not in str(task.navigation_goal)
         and decoded_url not in str(task.navigation_payload)
         and decoded_url not in str(task.navigation_goal)
     ):
-        user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
         recovered_url = _find_similar_url_in_text(file_url, user_sources) or _find_similar_url_in_text(
             decoded_url, user_sources
         )
@@ -11589,6 +11742,15 @@ async def handle_upload_file_action(
                 file_url=action.file_url,
             )
             return [ActionFailure(ImaginaryFileUrl(action.file_url))]
+
+    whole_url = _complete_cut_url(file_url, user_sources)
+    if whole_url != file_url:
+        LOG.warning(
+            "LLM-returned file_url lacks the end of a user-provided URL; using the whole URL",
+            action=action,
+            missing_chars=len(whole_url) - len(file_url),
+        )
+        file_url = whole_url
 
     dom = DomUtil(scraped_page=scraped_page, page=page)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)

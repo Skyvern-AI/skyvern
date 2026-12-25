@@ -26,6 +26,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent
+from skyvern.forge.request_logging import set_request_organization
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -33,6 +34,7 @@ from skyvern.forge.sdk.services.org_auth_service import (
     _API_KEY_VALIDATION_MAX_RETRIES,
     _API_KEY_VALIDATION_RETRY_DELAY_SECONDS,
     _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE,
+    record_api_key_hint,
     resolve_org_from_api_key,
     revalidate_api_key_state,
 )
@@ -468,6 +470,7 @@ async def validate_mcp_api_key(
             await asyncio.sleep(_RETRY_DELAY_SECONDS)
         try:
             if cached_api_key_validation is not None:
+                record_api_key_hint(api_key)
                 await revalidate_api_key_state(
                     get_auth_db(),
                     organization_id=cached_api_key_validation.organization_id,
@@ -736,6 +739,7 @@ class MCPAPIKeyMiddleware:
     ) -> None:
         scope.setdefault("state", {})
         scope["state"]["organization_id"] = organization_id
+        set_request_organization(organization_id)
         scope["state"]["state_owner_id"] = state_owner_id or organization_id
         scope["user"] = AuthenticatedUser(
             AccessToken(

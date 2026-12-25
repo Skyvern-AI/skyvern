@@ -58,6 +58,8 @@ import {
   DriveFileListInput,
 } from "@/routes/workflows/components/DriveFileCombobox";
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
+import { GmailLabelCombobox } from "@/routes/workflows/components/GmailLabelCombobox";
+import { refusedAsLabelTarget } from "@/routes/workflows/components/gmailLabelRules";
 import {
   MicrosoftOAuthCredentialSelector,
   MICROSOFT_MAIL_REQUIRED_SCOPES,
@@ -109,7 +111,6 @@ import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import { BuildModeOnly } from "../BuildModeOnly";
 import { NodeHeader } from "../components/NodeHeader";
 import { IntegrationAccountPicker } from "./IntegrationAccountPicker";
-import { knownAccountBackends } from "./knownAccounts";
 import {
   emailInboxDataFromAction,
   sendEmailDataFromAction,
@@ -118,12 +119,10 @@ import {
   triggerEmailInputs,
 } from "./emailProviderBlocks";
 import {
-  actionAcceptsAccount,
   builtInBlockFor,
   editableInputs,
   fieldLabel,
   hasRichActionFields,
-  isGenericActionAvailable,
   isTemplate,
   schemaType,
   type IntegrationActionSpec,
@@ -752,8 +751,7 @@ function EmailInboxActionFields({
         label: data.label,
         editable: data.editable,
         credentialId: data.connectionId,
-        credentialSource:
-          knownAccountBackends().get(data.connectionId) ?? "native",
+        credentialSource: "native",
         folder: stringInput(data.inputs.folder, "INBOX"),
         prompt: stringInput(data.inputs.prompt),
         sender: stringInput(data.inputs.sender),
@@ -801,6 +799,13 @@ function EmailInboxActionFields({
   const labelField = editableInputs(action.inputs).find(
     ([key]) => key === "organize_label",
   );
+  const updateOrganizeLabel = (value: unknown) =>
+    update((current) => {
+      const inputs = { ...current.inputs };
+      if (value === undefined) delete inputs.organize_label;
+      else inputs.organize_label = value;
+      return { inputs };
+    });
   return (
     <Accordion type="multiple" defaultValue={["data", "filters"]}>
       <AccordionItem value="data" className="border-b-0">
@@ -849,22 +854,31 @@ function EmailInboxActionFields({
                   {labelField[1].description}
                 </p>
               ) : null}
-              <InputField
-                nodeId={blockId}
-                name={labelField[0]}
-                schema={labelField[1]}
-                value={data.inputs.organize_label}
-                disabled={!data.editable}
-                required
-                onChange={(value) =>
-                  update((current) => {
-                    const inputs = { ...current.inputs };
-                    if (value === undefined) delete inputs.organize_label;
-                    else inputs.organize_label = value;
-                    return { inputs };
-                  })
-                }
-              />
+              {editorData.emailClient === "outlook" ? (
+                <InputField
+                  nodeId={blockId}
+                  name={labelField[0]}
+                  schema={labelField[1]}
+                  value={data.inputs.organize_label}
+                  disabled={!data.editable}
+                  required
+                  onChange={updateOrganizeLabel}
+                />
+              ) : (
+                <GmailLabelCombobox
+                  name={labelField[0]}
+                  ariaLabel={fieldLabel(labelField[0], labelField[1])}
+                  nodeId={blockId}
+                  credentialId={editorData.credentialId}
+                  value={stringInput(data.inputs.organize_label)}
+                  disabled={!data.editable}
+                  allowTemplate={false}
+                  isHidden={refusedAsLabelTarget}
+                  onChange={(value) =>
+                    updateOrganizeLabel(value === "" ? undefined : value)
+                  }
+                />
+              )}
             </div>
           ) : null}
         </AccordionContent>
@@ -1056,7 +1070,7 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
       item.id === data.actionId ||
       (data.storedAsEmailBlock || entry.id === "outlook"
         ? isEmailAction(entry, item)
-        : isGenericActionAvailable(item) && !builtInBlockFor(item)),
+        : !builtInBlockFor(item)),
   );
   const groups =
     entry.id === "google_drive"
@@ -1171,17 +1185,6 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                       }
                     }
                   }
-                  // Reading by ID, the triggering email, known senders and the inbox filters need Skyvern's own Google sign-in.
-                  if (knownAccountBackends().get(connectionId) === "nango") {
-                    delete inputs.message_id;
-                    delete inputs.trigger_email;
-                    delete inputs.skip_known_senders;
-                    for (const input of Object.values(
-                      GMAIL_INBOX_FILTER_INPUTS,
-                    )) {
-                      delete inputs[input];
-                    }
-                  }
                   update({ connectionId, inputs });
                 }}
               />
@@ -1228,12 +1231,6 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                       : undefined,
                   }
                 : {}),
-              ...(actionAcceptsAccount(
-                next,
-                knownAccountBackends().get(data.connectionId),
-              )
-                ? {}
-                : { connectionId: "" }),
             });
           }}
         >

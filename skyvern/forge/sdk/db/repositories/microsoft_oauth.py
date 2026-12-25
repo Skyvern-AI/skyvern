@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import datetime
 from dataclasses import dataclass, field
+from typing import Literal
 
 import structlog
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import Select, and_, false, func, not_, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.models import MicrosoftOAuthCredentialModel, OutlookSendDispatchModel
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
+from skyvern.forge.sdk.services.request_principal import synthetic_user_id
 from skyvern.schemas.emails import GmailSendErrorCode
-from skyvern.settings_manager import SettingsManager
 from skyvern.utils.run_data_scrub import scrub_run_text
 
 LOG = structlog.get_logger()
@@ -79,6 +82,37 @@ class PowerBIReconnectAccessDenied(PermissionError):
     pass
 
 
+class MicrosoftAccountOwnerRequired(PermissionError):
+    pass
+
+
+class SharedAccountScopeDenied(PermissionError):
+    pass
+
+
+@dataclass(frozen=True)
+class MicrosoftCredentialAccess:
+    """Covers every Microsoft account except Power BI, which keeps its own owner check."""
+
+    organization_id: str
+    user_id: str | None
+    action: Literal["list", "use", "manage"]
+    shared_credential_ids: Select[tuple[str]] | None = None
+
+    def has_person(self) -> bool:
+        return bool(
+            self.user_id and self.user_id == self.user_id.strip() and self.user_id != f"{self.organization_id}_user"
+        )
+
+    def predicate(self) -> ColumnElement[bool]:
+        allowed: ColumnElement[bool] = (
+            MicrosoftOAuthCredentialModel.initiating_user_id == self.user_id if self.has_person() else false()
+        )
+        if self.action in {"list", "use"} and self.shared_credential_ids is not None:
+            allowed = or_(allowed, MicrosoftOAuthCredentialModel.id.in_(self.shared_credential_ids))
+        return and_(MicrosoftOAuthCredentialModel.organization_id == self.organization_id, allowed)
+
+
 @dataclass(frozen=True)
 class PendingConsentContext:
     credential_id: str
@@ -129,6 +163,36 @@ class ActiveCustodyConnection:
 
 
 class MicrosoftOAuthRepository(BaseRepository):
+    def _can_create(self, organization_id: str, access: MicrosoftCredentialAccess | None) -> bool:
+        return access is None or (access.organization_id == organization_id and access.has_person())
+
+    def _access_filter(
+        self,
+        organization_id: str,
+        access: MicrosoftCredentialAccess | None,
+        action: Literal["list", "use", "manage"],
+    ) -> ColumnElement[bool]:
+        if access is None:
+            return true()
+        if access.organization_id != organization_id or access.action != action:
+            return false()
+        return access.predicate()
+
+    def _has_sharing_row(self, organization_id: str) -> ColumnElement[bool]:
+        return false()
+
+    def _in_personal_workspace(self, organization_id: str) -> ColumnElement[bool]:
+        return false()
+
+    def _recorded_owner(self, organization_id: str) -> ColumnElement[str | None]:
+        # An account connected with an organization API key holds the organization's synthetic user, which is no person.
+        return func.nullif(
+            func.nullif(MicrosoftOAuthCredentialModel.initiating_user_id, ""), synthetic_user_id(organization_id)
+        )
+
+    async def _record_shared(self, session: AsyncSession, organization_id: str, credential_id: str) -> None:
+        raise NotImplementedError
+
     @db_operation("get_outlook_send_dispatch")
     async def get_outlook_send_dispatch(self, workflow_run_id: str, execution_key: str) -> OutlookSendDispatch | None:
         async with self.Session() as session:
@@ -207,7 +271,7 @@ class MicrosoftOAuthRepository(BaseRepository):
             await session.commit()
             return result.rowcount > 0
 
-    @db_operation("insert_pending_credential")
+    @db_operation("insert_pending_credential", expected_errors=(MicrosoftAccountOwnerRequired,))
     async def insert_pending_credential(
         self,
         credential_id: str,
@@ -219,7 +283,11 @@ class MicrosoftOAuthRepository(BaseRepository):
         consent_expires_at: datetime.datetime,
         consent_code_verifier: str,
         consent_app_origin: str | None = None,
+        *,
+        access: MicrosoftCredentialAccess | None = None,
     ) -> MicrosoftOAuthCredentialBase:
+        if not _is_powerbi_connection(scopes_requested, []) and not self._can_create(organization_id, access):
+            raise MicrosoftAccountOwnerRequired("Sign in to connect a Microsoft account")
         async with self.Session() as session:
             model = MicrosoftOAuthCredentialModel(
                 id=credential_id,
@@ -286,6 +354,8 @@ class MicrosoftOAuthRepository(BaseRepository):
             ReconnectIdentityUnavailableError,
             IncompatibleScopeProfileError,
             PowerBIReconnectAccessDenied,
+            MicrosoftAccountOwnerRequired,
+            SharedAccountScopeDenied,
         ),
     )
     async def begin_reauthorization(
@@ -302,27 +372,46 @@ class MicrosoftOAuthRepository(BaseRepository):
         requested_scopes: list[str] | None = None,
         consent_app_origin: str | None = None,
         requesting_user_id: str | None = None,
+        *,
+        access: MicrosoftCredentialAccess | None = None,
+        can_share: bool = True,
     ) -> MicrosoftOAuthCredentialBase | None:
+        has_sharing_row = self._has_sharing_row(organization_id)
+        # Anyone may reconnect a shared account that has no recorded owner, and becomes its owner.
+        may_reconnect = or_(
+            self._access_filter(organization_id, access, "manage"),
+            and_(self._recorded_owner(organization_id).is_(None), has_sharing_row),
+        )
         async with self.Session() as session:
-            row = (
+            found = (
                 await session.execute(
-                    select(MicrosoftOAuthCredentialModel)
+                    select(
+                        MicrosoftOAuthCredentialModel,
+                        may_reconnect.label("may_reconnect"),
+                        and_(has_sharing_row, not_(self._in_personal_workspace(organization_id))).label("is_shared"),
+                    )
                     .where(
                         MicrosoftOAuthCredentialModel.id == credential_id,
                         MicrosoftOAuthCredentialModel.organization_id == organization_id,
                         MicrosoftOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
                     )
-                    .with_for_update()
+                    .with_for_update(of=MicrosoftOAuthCredentialModel)
                 )
-            ).scalar_one_or_none()
-            if row is None:
+            ).one_or_none()
+            if found is None:
                 return None
+            row, allowed, is_shared = found
+            existing_is_powerbi = _is_powerbi_connection(row.scopes_requested, row.scopes_granted)
+            if not existing_is_powerbi:
+                if not self._can_create(organization_id, access):
+                    raise MicrosoftAccountOwnerRequired("Sign in to reconnect a Microsoft account")
+                if not allowed:
+                    return None
             if not row.tenant_id or not row.object_id:
                 raise ReconnectIdentityUnavailableError(
                     "This Microsoft connection has no recorded account identity. Create a new connection instead."
                 )
 
-            existing_is_powerbi = _is_powerbi_connection(row.scopes_requested, row.scopes_granted)
             profile_scopes = requested_scopes or (powerbi_scopes if existing_is_powerbi else outlook_scopes)
             requested_is_powerbi = _is_powerbi_connection(profile_scopes, [])
             if requested_is_powerbi != existing_is_powerbi:
@@ -339,6 +428,19 @@ class MicrosoftOAuthRepository(BaseRepository):
                 raise PowerBIReconnectAccessDenied("Only the owner can reconnect this Power BI connection")
 
             granted_scopes = list(row.scopes_granted or [])
+            if (
+                is_shared
+                and not can_share
+                and any(
+                    _has_scope(profile_scopes, scope) and not _has_scope(granted_scopes, scope)
+                    for scope in ("Mail.Send", "Mail.ReadWrite")
+                )
+            ):
+                raise SharedAccountScopeDenied(
+                    "Make this account personal first, then enable sending."
+                    if _has_scope(profile_scopes, "Mail.Send") and not _has_scope(granted_scopes, "Mail.Send")
+                    else "Make this account personal first, then enable email organization."
+                )
             if existing_is_powerbi:
                 # Credential reads reject a Power BI row whose requested scopes include anything outside the profile.
                 profile_by_name = {scope.rsplit("/", 1)[-1]: scope for scope in powerbi_scopes}
@@ -376,14 +478,11 @@ class MicrosoftOAuthRepository(BaseRepository):
         tenant_id: str | None,
         object_id: str | None,
         now: datetime.datetime,
+        *,
+        share: bool = False,
     ) -> MicrosoftOAuthCredentialBase:
         async with self.Session() as session:
-            existing_owner = (
-                func.nullif(MicrosoftOAuthCredentialModel.initiating_user_id, "")
-                if SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
-                or _has_scope(scopes_granted, "Mail.ReadWrite")
-                else MicrosoftOAuthCredentialModel.initiating_user_id
-            )
+            existing_owner = self._recorded_owner(organization_id)
             stmt = (
                 update(MicrosoftOAuthCredentialModel)
                 .where(
@@ -426,6 +525,9 @@ class MicrosoftOAuthRepository(BaseRepository):
                     raise InvalidConsentNonceError("OAuth consent nonce already consumed")
                 raise InvalidConsentNonceError("OAuth consent nonce expired")
             result = MicrosoftOAuthCredentialBase.model_validate(promoted, from_attributes=True)
+            if share:
+                await self._record_shared(session, organization_id, result.id)
+                result.is_shared = True
             await session.commit()
             LOG.info(
                 "Promoted pending Microsoft OAuth credential",
@@ -436,51 +538,60 @@ class MicrosoftOAuthRepository(BaseRepository):
 
     @db_operation("list_active_for_org")
     async def list_active_for_org(
-        self, organization_id: str, user_id: str | None = None
+        self, organization_id: str, user_id: str | None = None, *, access: MicrosoftCredentialAccess | None = None
     ) -> list[MicrosoftOAuthCredentialBase]:
-        return await self._list_for_org_in_states(organization_id, [STATE_ACTIVE], user_id)
+        return await self._list_for_org_in_states(organization_id, [STATE_ACTIVE], user_id, access)
 
     @db_operation("list_visible_for_org")
     async def list_visible_for_org(
-        self, organization_id: str, user_id: str | None = None
+        self, organization_id: str, user_id: str | None = None, *, access: MicrosoftCredentialAccess | None = None
     ) -> list[MicrosoftOAuthCredentialBase]:
-        return await self._list_for_org_in_states(organization_id, [STATE_ACTIVE, STATE_ERROR], user_id)
-
-    @db_operation("outlook_send_visible_owners")
-    async def outlook_send_visible_owners(self, organization_id: str, user_id: str) -> dict[str, bool]:
-        async with self.Session() as session:
-            rows = await session.execute(
-                select(MicrosoftOAuthCredentialModel.id, MicrosoftOAuthCredentialModel.initiating_user_id).where(
-                    MicrosoftOAuthCredentialModel.organization_id == organization_id,
-                    MicrosoftOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
-                    or_(
-                        MicrosoftOAuthCredentialModel.initiating_user_id == user_id,
-                        MicrosoftOAuthCredentialModel.initiating_user_id.is_(None),
-                        MicrosoftOAuthCredentialModel.initiating_user_id == "",
-                    ),
-                )
-            )
-            return {credential_id: owner == user_id for credential_id, owner in rows}
+        return await self._list_for_org_in_states(organization_id, [STATE_ACTIVE, STATE_ERROR], user_id, access)
 
     async def _list_for_org_in_states(
-        self, organization_id: str, states: list[str], user_id: str | None
+        self,
+        organization_id: str,
+        states: list[str],
+        user_id: str | None,
+        access: MicrosoftCredentialAccess | None,
     ) -> list[MicrosoftOAuthCredentialBase]:
         async with self.Session() as session:
-            stmt = (
-                select(MicrosoftOAuthCredentialModel)
-                .where(
-                    MicrosoftOAuthCredentialModel.organization_id == organization_id,
-                    MicrosoftOAuthCredentialModel.state.in_(states),
+            rows = (
+                await session.execute(
+                    select(
+                        MicrosoftOAuthCredentialModel,
+                        self._access_filter(organization_id, access, "list").label("allowed"),
+                        self._has_sharing_row(organization_id).label("has_sharing_row"),
+                        self._in_personal_workspace(organization_id).label("in_personal_workspace"),
+                    )
+                    .where(
+                        MicrosoftOAuthCredentialModel.organization_id == organization_id,
+                        MicrosoftOAuthCredentialModel.state.in_(states),
+                    )
+                    .order_by(MicrosoftOAuthCredentialModel.created_at.desc())
                 )
-                .order_by(MicrosoftOAuthCredentialModel.created_at.desc())
+            ).all()
+        credentials: list[MicrosoftOAuthCredentialBase] = []
+        for row, allowed, has_sharing_row, in_personal_workspace in rows:
+            if _is_powerbi_connection(row.scopes_requested, row.scopes_granted):
+                if _can_manage_credential(
+                    row.scopes_requested, row.scopes_granted, row.initiating_user_id, organization_id, user_id
+                ):
+                    credentials.append(MicrosoftOAuthCredentialBase.model_validate(row, from_attributes=True))
+                continue
+            if not allowed:
+                continue
+            credential = MicrosoftOAuthCredentialBase.model_validate(row, from_attributes=True)
+            credential.is_shared = bool(access is None or has_sharing_row or in_personal_workspace)
+            credential.can_make_personal = bool(
+                has_sharing_row
+                and not in_personal_workspace
+                and access
+                and access.user_id
+                and access.user_id == credential.initiating_user_id
             )
-            rows = (await session.execute(stmt)).scalars().all()
-            return [
-                MicrosoftOAuthCredentialBase.model_validate(row, from_attributes=True)
-                for row in rows
-                if not _is_powerbi_connection(row.scopes_requested, row.scopes_granted)
-                or (user_id is not None and user_id != f"{organization_id}_user" and row.initiating_user_id == user_id)
-            ]
+            credentials.append(credential)
+        return credentials
 
     @db_operation("list_for_org")
     async def list_for_org(self, organization_id: str) -> list[MicrosoftOAuthCredentialBase]:
@@ -566,6 +677,8 @@ class MicrosoftOAuthRepository(BaseRepository):
         organization_id: str,
         credential_id: str,
         user_id: str | None,
+        *,
+        access: MicrosoftCredentialAccess | None = None,
     ) -> bool:
         async with self.Session() as session:
             row = await session.execute(
@@ -573,6 +686,7 @@ class MicrosoftOAuthRepository(BaseRepository):
                     MicrosoftOAuthCredentialModel.scopes_requested,
                     MicrosoftOAuthCredentialModel.scopes_granted,
                     MicrosoftOAuthCredentialModel.initiating_user_id,
+                    self._access_filter(organization_id, access, "manage").label("allowed"),
                 ).where(
                     MicrosoftOAuthCredentialModel.id == credential_id,
                     MicrosoftOAuthCredentialModel.organization_id == organization_id,
@@ -582,8 +696,53 @@ class MicrosoftOAuthRepository(BaseRepository):
             values = row.one_or_none()
             if values is None:
                 return False
-            requested, granted, owner_user_id = values
+            requested, granted, owner_user_id, allowed = values
+            if not _is_powerbi_connection(requested, granted):
+                return bool(allowed)
             return _can_manage_credential(requested, granted, owner_user_id, organization_id, user_id)
+
+    async def _account_access(
+        self, organization_id: str, credential_id: str, access: MicrosoftCredentialAccess
+    ) -> tuple[MicrosoftOAuthCredentialBase, bool, bool] | None:
+        shared = (
+            MicrosoftOAuthCredentialModel.id.in_(access.shared_credential_ids)
+            if access.shared_credential_ids is not None
+            else false()
+        )
+        async with self.Session() as session:
+            found = (
+                await session.execute(
+                    select(
+                        MicrosoftOAuthCredentialModel,
+                        self._access_filter(organization_id, access, access.action).label("allowed"),
+                        shared.label("shared"),
+                    ).where(
+                        MicrosoftOAuthCredentialModel.id == credential_id,
+                        MicrosoftOAuthCredentialModel.organization_id == organization_id,
+                        MicrosoftOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    )
+                )
+            ).one_or_none()
+            if found is None or _is_powerbi_connection(found[0].scopes_requested, found[0].scopes_granted):
+                return None
+            return (
+                MicrosoftOAuthCredentialBase.model_validate(found[0], from_attributes=True),
+                bool(found[1]),
+                bool(found[2]),
+            )
+
+    @db_operation("get_authorized_credential")
+    async def get_authorized_credential(
+        self, organization_id: str, credential_id: str, *, access: MicrosoftCredentialAccess
+    ) -> tuple[MicrosoftOAuthCredentialBase, bool] | None:
+        """The account and whether the whole organization may use it, when ``access`` allows it. Never Power BI."""
+        found = await self._account_access(organization_id, credential_id, access)
+        return (found[0], found[2]) if found is not None and found[1] else None
+
+    @db_operation("is_hidden")
+    async def is_hidden(self, organization_id: str, credential_id: str, *, access: MicrosoftCredentialAccess) -> bool:
+        found = await self._account_access(organization_id, credential_id, access)
+        return found is not None and not found[1]
 
     @db_operation("load_active_custody_connection")
     async def load_active_custody_connection(
@@ -799,6 +958,8 @@ class MicrosoftOAuthRepository(BaseRepository):
         organization_id: str,
         credential_id: str,
         now: datetime.datetime,
+        *,
+        only_if: ColumnElement[bool] | None = None,
     ) -> str | None:
         async with self.Session() as session:
             stmt = (
@@ -807,6 +968,7 @@ class MicrosoftOAuthRepository(BaseRepository):
                     MicrosoftOAuthCredentialModel.id == credential_id,
                     MicrosoftOAuthCredentialModel.organization_id == organization_id,
                     MicrosoftOAuthCredentialModel.state != STATE_REVOKED,
+                    true() if only_if is None else only_if,
                 )
                 .values(
                     state=STATE_REVOKED,

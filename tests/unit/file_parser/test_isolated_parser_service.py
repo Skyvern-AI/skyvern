@@ -82,12 +82,14 @@ async def test_isolated_parser_contract_and_fail_closed_boundaries(
     Image.new("RGB", (2, 2), "white").save(image_path)
     image_result = await parse(image_path)
     assert image_result.kind == "images"
+    assert image_result.metadata["page_grids"] == [[1, 1]]
     assert image_result.images and image_result.images[0].startswith(b"\x89PNG\r\n\x1a\n")
 
     tiff_path = tmp_path / "pages.tiff"
     tiff_pages = [Image.new("RGB", (2, 2), color) for color in ("red", "blue")]
     tiff_pages[0].save(tiff_path, format="TIFF", save_all=True, append_images=tiff_pages[1:])
     tiff_result = await parse(tiff_path)
+    assert tiff_result.metadata["page_grids"] == [[1, 1], [1, 1]]
     assert tiff_result.images is not None and len(tiff_result.images) == 2
     assert [Image.open(io.BytesIO(page)).getpixel((0, 0)) for page in tiff_result.images] == [
         (255, 0, 0),
@@ -102,6 +104,7 @@ async def test_isolated_parser_contract_and_fail_closed_boundaries(
     pdf_result = await parse(pdf_path)
     assert pdf_result.file_type == "pdf"
     assert pdf_result.kind == "images"
+    assert pdf_result.metadata["page_grids"] == [[1, 1]]
 
     zip_path = tmp_path / "files.zip"
     with zipfile.ZipFile(zip_path, "w") as archive:

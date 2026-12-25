@@ -44,6 +44,7 @@ from skyvern.forge.sdk.services.credentials import (
     wait_for_fresh_totp_window,
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
+from skyvern.services.otp_site_check import OTPCaller, record_code_site
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.phone_validation import normalize_identifier
 from skyvern.utils.url_validators import (
@@ -89,6 +90,8 @@ class RawOTPVerificationContext:
     other_credential_row_ids: set[str] = field(default_factory=set)
     # A strict request reads only codes bound to this run's request, so "nothing stored" would overstate.
     strict_request: bool = False
+    # The stored row whose value the last read returned. It holds the message, so it stays out of the repr.
+    delivered_row: TOTPCode | RawTOTPCode | None = field(default=None, repr=False)
 
 
 _OTP_NOUN_BY_TYPE = {
@@ -186,13 +189,13 @@ def otp_sources_checked(
                     inbox_facts.append(f"{label} inbox list not refreshed")
                     connected_everywhere_empty = False
                 elif not source.needs_reconnect_count:
-                    absent_inbox_facts.append(f"no {label} inbox connected")
+                    absent_inbox_facts.append(f"no {label} inbox available to this run")
             else:
                 connected_everywhere_empty = False
                 connected = set(source.credential_ids)
                 inboxes = len(connected)
                 # Counted here rather than pruned on refresh: the message sets also drive dedupe,
-                # and forgetting a key would re-parse a message the caller already paid for.
+                # and forgetting a key would parse the same message again.
                 messages = sum(1 for credential_id, _ in source.seen_message_keys if credential_id in connected)
                 unreadable = sum(1 for credential_id, _ in source.unreadable_message_keys if credential_id in connected)
                 capped = source.messages_evicted
@@ -239,7 +242,7 @@ def otp_sources_checked(
     if not lead_facts and connected_everywhere_empty and store_empty:
         labels = [label for label, _ in sources]
         named = f"{', '.join(labels[:-1])} or {labels[-1]}"
-        return f"No {named} inbox is connected and no {noun} has been stored."
+        return f"No {noun} has been stored and no {named} inbox is available to this run."
     if not lead_facts and not raw_context.store_queried and all(fact.endswith("not checked") for fact in inbox_facts):
         return "No delivery source was checked before the wait ended."
     if not raw_context.store_queried:
@@ -406,10 +409,6 @@ class _TOTPWebhookRequestError(Exception):
 
 class TOTPWebhookRedirectRefused(Exception):
     """Carries a fixed, URL-free message, so it is safe to surface in a failure reason."""
-
-
-class InsufficientCreditsForOTPParse(Exception):
-    """Control-flow signal indicating that paid OTP extraction was not attempted."""
 
 
 class OTPValue(BaseModel):
@@ -620,17 +619,10 @@ async def parse_otp_login(
     enforced_otp_type: OTPType | None = None,
     reading: int = 1,
 ) -> OTPValue | None:
-    # Gate the paid extraction before spending on the LLM: an org that is out of
-    # credits should not incur the secondary-LLM cost only to be charged for it.
-    if reading == 1 and not await app.AGENT_FUNCTION.has_sufficient_credit_for_otp_parse(organization_id):
-        LOG.info("Skipping OTP parse; organization has insufficient credits", organization_id=organization_id)
-        raise InsufficientCreditsForOTPParse
     # A bare magic-link URL is the entire message: store it verbatim and skip the LLM entirely, so a
-    # high-entropy token is never re-transcribed (the rn->m corruption that breaks its signature). Still
-    # a billable parse — charge as usual so the customer's per-parse bill is unchanged by the fast path.
+    # high-entropy token is never re-transcribed (the rn->m corruption that breaks its signature).
     stripped_content = content.strip()
     if enforced_otp_type in (None, OTPType.MAGIC_LINK) and _BARE_URL_PATTERN.match(stripped_content):
-        await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
         return OTPValue(value=_clean_url(stripped_content), type=OTPType.MAGIC_LINK)
     prompt_content, candidates = _number_otp_candidates(content) if enforced_otp_type else (content, {})
     prompt = prompt_engine.load_prompt(
@@ -641,10 +633,6 @@ async def parse_otp_login(
     resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
         prompt=prompt, prompt_name="parse-otp-login", organization_id=organization_id
     )
-    # The LLM call succeeded, so the extraction work is billable once, regardless of
-    # whether a code is ultimately found. Charging is best-effort and never raises.
-    if reading == 1:
-        await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
     try:
         otp_result = OTPResultParsedByLLM.model_validate(resp)
     except ValidationError as e:
@@ -1267,6 +1255,8 @@ async def resolve_otp_value(
     email_context: EmailOTPVerificationContext | None = None,
     raw_context: RawOTPVerificationContext | None = None,
     webhook_context: WebhookOTPVerificationContext | None = None,
+    page_url: str | None = None,
+    otp_caller: OTPCaller = "other",
 ) -> OTPValue | None:
     """Resolve the OTP value to use for a verification step.
 
@@ -1279,7 +1269,8 @@ async def resolve_otp_value(
     those propagate so callers can build the right terminate action. Returns
     None when no source is configured. ``min_remaining_seconds`` > 0 makes a
     credential-generated code wait for a TOTP step with at least that long left;
-    polled and payload codes never wait.
+    polled and payload codes never wait. ``page_url`` and ``otp_caller`` are only recorded, never
+    used to choose a code.
     """
     otp_value = extract_totp_from_navigation_inputs(task.navigation_payload)
     otp_value = _exclude_rejected_otp(otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task.task_id)
@@ -1333,6 +1324,8 @@ async def resolve_otp_value(
             email_context=email_context,
             raw_context=raw_context,
             webhook_context=webhook_context,
+            page_url=page_url,
+            otp_caller=otp_caller,
         )
 
     _warn_if_scope_suppresses_legacy_credential(task, expected_otp_type, allowed_credential_parameter_keys)
@@ -1402,6 +1395,8 @@ async def poll_otp_value(
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
     leave_wrong_kind_webhook_value_unclaimed: bool = False,
+    page_url: str | None = None,
+    otp_caller: OTPCaller = "other",
 ) -> OTPValue | None:
     """Poll until an OTP of ``expected_otp_type`` arrives or the wall-clock budget expires.
 
@@ -1656,6 +1651,18 @@ async def poll_otp_value(
                 otp_type=otp_value.get_otp_type().value,
                 otp_length=len(otp_value.value),
             )
+            if otp_value.get_otp_type() == OTPType.TOTP:
+                record_code_site(
+                    raw_otp_context.delivered_row if source == "stored_code" else None,
+                    code=otp_value.value,
+                    poll_source=source,
+                    otp_caller=otp_caller,
+                    start_url=task_url,
+                    page_url=page_url,
+                    organization_id=organization_id,
+                    task_id=task_id,
+                    workflow_run_id=workflow_run_id,
+                )
             return otp_value
 
 
@@ -1813,8 +1820,6 @@ async def _get_otp_value_from_url(
     if isinstance(content, str) and len(content) > 10:
         try:
             otp_value = await parse_otp_login(content, organization_id, enforced_otp_type=expected_otp_type)
-        except InsufficientCreditsForOTPParse:
-            return None
         except Exception as e:
             otp_value = None
             LOG.warning(
@@ -1951,6 +1956,7 @@ async def _get_otp_value_from_db(
                 workflow_run_id=workflow_run_id,
             )
             return None
+        context.delivered_row = claimed
         return claimed_value
 
     # Email/SMS deliveries can arrive through /v1/credentials/totp without run
@@ -2039,6 +2045,7 @@ async def _get_otp_value_from_db(
             if expected_otp_type is None or stored_otp_value.get_otp_type() == expected_otp_type:
                 if not _forwarded_magic_link_matches_task_site(stored_otp_value, parsed_row.source, task_url):
                     continue
+                context.delivered_row = parsed_row
                 return stored_otp_value
             context.observed_otp_types.add(stored_otp_value.get_otp_type())
             if surfacing is not None and parsed_row.code in surfacing.spent_values:
@@ -2074,9 +2081,6 @@ async def _get_otp_value_from_db(
                 enforced_otp_type=expected_otp_type,
                 reading=context.readings[cache_key] + 1,
             )
-        except InsufficientCreditsForOTPParse:
-            # Unlike a transient failure, a later tick cannot parse this row either, so its link is the best answer.
-            return link_to_surface
         except Exception as e:
             LOG.warning(
                 "Raw OTP reparse failed" if is_raw else "Parsed OTP content reparse failed",
@@ -2130,5 +2134,6 @@ async def _get_otp_value_from_db(
                 otp_type=expected_otp_type,
                 content_length=len(row.content),
             )
+        context.delivered_row = row
         return otp_value
     return None

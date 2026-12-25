@@ -36,9 +36,18 @@ const UI_SESSION_FAILURE_DETAIL = {
     "Could not verify your sign-in. Retry shortly.",
 };
 
+// Keep the values in step with skyvern/cli/credential_placeholders.py.
+const API_KEY_PLACEHOLDER = /^(PLACEHOLDER|YOUR_API_KEY|__.*PLACEHOLDER.*__)$/;
+
+function usableApiKey(value) {
+  const key = value?.trim();
+  return key && !API_KEY_PLACEHOLDER.test(key) ? key : null;
+}
+
 function resolveOrganizationApiKey(env = process.env) {
-  const key = env.SKYVERN_API_KEY?.trim() || env.VITE_SKYVERN_API_KEY?.trim();
-  return key || null;
+  return (
+    usableApiKey(env.SKYVERN_API_KEY) || usableApiKey(env.VITE_SKYVERN_API_KEY)
+  );
 }
 
 function resolveOidcRuntimeConfig(env = process.env) {

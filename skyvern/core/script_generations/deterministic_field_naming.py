@@ -272,7 +272,7 @@ def pick_field_name_for_action(
     intention = (action.get("intention") or "").lower()
     for key in sorted(upstream_schema_keys, key=len, reverse=True):
         if key.lower() in intention:
-            safe_key = sanitize_intention_to_field_name(key, fallback=key)
+            safe_key = sanitize_intention_to_field_name(key, fallback=key if key.isidentifier() else "unknown_field")
             return FieldPick(field_name=safe_key, rule="upstream_schema")
 
     # Rule 3: deterministic fallback derived from intention.

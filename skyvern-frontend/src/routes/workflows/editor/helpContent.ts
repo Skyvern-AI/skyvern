@@ -129,19 +129,24 @@ export const helpTooltips = {
     ...baseHelpTooltipContent,
     emailClient: "Choose Gmail or Outlook as the inbox provider.",
     credentialId: "The connected email account used to read inbox messages.",
-    folder: "Gmail label e.g. INBOX / Outlook folder e.g. inbox.",
-    prompt: "Describe which emails to keep. Leave blank to keep all.",
-    sender: "Only include emails from this sender.",
-    subject: "Only include emails matching this subject.",
-    newerThanDays: "Only include emails newer than this many days.",
-    maxResults: "Maximum number of emails to return.",
-    includeBody: "Include email body text in matching results.",
+    folder:
+      "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox.",
+    prompt:
+      "An AI model reads each email the filters find and keeps it if it fits. It adds time and cost and can be wrong; an email it cannot check is left out. Empty keeps all.",
+    sender:
+      "Read only emails from this address. Outlook needs the full address; Gmail also finds part of it.",
+    subject: "Read only emails with this text in the subject.",
+    newerThanDays:
+      "Read only emails received in this many days. Gmail counts whole days.",
+    maxResults: "1 to 100, newest first.",
+    includeBody:
+      "Return the text of each email. Without it, the AI check sees only the sender, subject and preview.",
     downloadAttachments:
-      "Download non-inline attachments from matched emails for downstream blocks.",
+      "Saved files can be uploaded or sent by a later step. Pictures inside the email text are skipped.",
     unreadOnly:
       "Read only unread emails. With Mark email read, the next run skips emails this run handled.",
     skipLabel:
-      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times Max Results (at most 250), so add a received-after time for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled.",
+      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 250 at most, so add a received-after time for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled.",
     receivedSinceRunStart:
       "Read only emails that arrived after this run started, such as a confirmation sent by an earlier step.",
     receivedAfter:

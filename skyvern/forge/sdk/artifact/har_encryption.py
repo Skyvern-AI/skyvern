@@ -1,4 +1,4 @@
-"""HAR recordings sealed with the artifact file envelope, bound to the task archive that holds them."""
+"""HAR recordings sealed with the artifact file envelope, bound to their storage URI."""
 
 import io
 import tempfile
@@ -86,7 +86,7 @@ def open_retrieved_artifact(artifact: Artifact, data: bytes) -> bytes:
 
 
 def may_hold_sealed_har(artifact: Artifact) -> bool:
-    # Once HARs have been sealed, keep SKYVERN_ENCRYPT_HAR_FILES on; the PostHog flag is the switch that stops sealing.
+    # Once HARs have been sealed, keep SKYVERN_ENCRYPT_HAR_FILES on; disable capture to stop recording.
     return settings.SKYVERN_ENCRYPT_HAR_FILES and artifact.artifact_type in (
         ArtifactType.HAR,
         ArtifactType.TASK_ARCHIVE,

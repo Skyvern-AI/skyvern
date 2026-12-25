@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
-import { newWssBaseUrl, getWebSocketProtocols } from "@/util/env";
+import {
+  newWssBaseUrl,
+  getWebSocketProtocols,
+  hasWebSocketCredential,
+} from "@/util/env";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import {
@@ -30,6 +34,7 @@ import {
   startDebugReport,
 } from "@/routes/streaming/streamStats";
 import {
+  STREAM_ERROR_DIAGNOSTIC,
   STREAM_STARTING_DIAGNOSTIC,
   StreamStatusPanel,
   type StreamDiagnostic,
@@ -317,6 +322,7 @@ function BrowserSessionStream({
     userIsControlling,
     setUserIsControlling,
     inputReady,
+    inputOutage,
     containerRef,
     handlers,
     navigate,
@@ -333,6 +339,7 @@ function BrowserSessionStream({
     clientId,
     inputWsUrl,
     interactive: controllable,
+    pictureShown: streamImgSrc.length > 0,
     viewportWidth,
     viewportHeight,
     onClipboardPaste: controllable ? onClipboardPaste : undefined,
@@ -409,14 +416,6 @@ function BrowserSessionStream({
 
   useEffect(() => startDebugReport(), []);
 
-  // Once control can't be offered (input socket torn down), forget any prior
-  // grab so re-enabling doesn't silently restore control without a new click.
-  useEffect(() => {
-    if (!controllable) {
-      setUserIsControlling(false);
-    }
-  }, [controllable, setUserIsControlling]);
-
   useEffect(() => {
     let cancelled = false;
     streamImgSrcRef.current = "";
@@ -449,8 +448,18 @@ function BrowserSessionStream({
     };
 
     async function connect() {
-      const protocols = await getWebSocketProtocols(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter).catch(
+        (error) => {
+          console.error("Failed to get stream credentials", error);
+          return [];
+        },
+      );
       if (cancelled) {
+        return;
+      }
+      // A missing token can be temporary. Connecting without it ends the stream for good.
+      if (!hasWebSocketCredential(protocols)) {
+        retryOrGiveUp(STREAM_ERROR_DIAGNOSTIC);
         return;
       }
 
@@ -587,6 +596,10 @@ function BrowserSessionStream({
           // The backend only sends non-JSON text to reject credentials, and
           // retrying that would just burn the reconnect budget in silence.
           streamFinishedRef.current = true;
+          clearPendingFrame();
+          hasFrameRef.current = false;
+          streamImgSrcRef.current = "";
+          setStreamImgSrc("");
           setIsStopped(true);
           setDiagnostic({
             title: "The stream said something funny",
@@ -599,10 +612,7 @@ function BrowserSessionStream({
         if (!isCurrentSocket()) {
           return;
         }
-        setDiagnostic({
-          title: "The stream hit a snag",
-          detail: "The connection ran into a network or server error.",
-        });
+        setDiagnostic(STREAM_ERROR_DIAGNOSTIC);
       });
 
       socket.addEventListener("close", (event) => {
@@ -614,8 +624,12 @@ function BrowserSessionStream({
 
         // Prefer the reason the server gave over "the socket closed": after a clean
         // close those are the same event, and only the former says anything useful.
-        const closeDiagnostic =
-          streamEndedDiagnosticRef.current ?? diagnosticForClose(event);
+        retryOrGiveUp(
+          streamEndedDiagnosticRef.current ?? diagnosticForClose(event),
+        );
+      });
+
+      function retryOrGiveUp(closeDiagnostic: StreamDiagnostic) {
         if (!cancelled && !hasFrameRef.current && !streamFinishedRef.current) {
           setDiagnostic(closeDiagnostic);
         }
@@ -666,7 +680,7 @@ function BrowserSessionStream({
             reconnect_attempts: reconnectAttemptsRef.current,
           });
         }
-      });
+      }
     }
     void connect();
 
@@ -747,6 +761,7 @@ function BrowserSessionStream({
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
+        inputOutage={showControlButtons ? inputOutage : null}
         containerRef={containerRef}
         showControlButtons={showControlButtons && !demonstrating}
         handlers={handlers}

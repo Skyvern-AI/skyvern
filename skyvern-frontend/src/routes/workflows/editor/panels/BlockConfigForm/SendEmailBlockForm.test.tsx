@@ -258,7 +258,7 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
 
     render(<SendEmailBlockForm blockId="b1" />);
 
-    expect(screen.getByText("Recipients")).toBeDefined();
+    expect(screen.getByText("To")).toBeDefined();
     expect(screen.getByText("Subject")).toBeDefined();
     expect(screen.getByText("Body")).toBeDefined();
     expect(screen.getByText("File Attachments")).toBeDefined();
@@ -435,10 +435,10 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
     fireEvent.click(screen.getByText("Advanced Settings"));
 
     expect(screen.getByPlaceholderText("smtp.example.com")).toBeDefined();
-    expect(screen.getByText("SMTP Host")).toBeDefined();
-    expect(screen.getByText("SMTP Port")).toBeDefined();
-    expect(screen.getByText("SMTP Username")).toBeDefined();
-    expect(screen.getByText("SMTP Password")).toBeDefined();
+    expect(screen.getByText("SMTP host")).toBeDefined();
+    expect(screen.getByText("SMTP port")).toBeDefined();
+    expect(screen.getByText("SMTP username")).toBeDefined();
+    expect(screen.getByText("SMTP password")).toBeDefined();
     expect(screen.getByText("Sender (From)")).toBeDefined();
   });
 

@@ -124,14 +124,14 @@ const END_TO_END_REAL_ACTIONS =
 
 // Read from the staged proposal, which every gate has, so the Test confirmation names the account on each of them.
 // eslint-disable-next-line react-refresh/only-export-components
-export function proposalUsesConnectedGmail(
+export function proposalUsesGmail(
   proposedWorkflow: WorkflowApiResponse | null,
 ): boolean {
   let found = false;
   visitWorkflowBlocks(
     proposedWorkflow?.workflow_definition?.blocks ?? [],
     (block) => {
-      // The steps a Test click approves Connected Gmail for; a saved Gmail app action runs as integration_action.
+      // The steps a Test click approves a personal Gmail account for; a saved Gmail app action runs as integration_action.
       found =
         block.block_type === "send_email" ||
         block.block_type === "email_inbox" ||
@@ -203,8 +203,8 @@ const GATE_STATUS: Record<
 
 interface ReviewGateCardProps {
   turn?: TurnNarrativeState;
-  // The staged proposal has a step that can use a Connected Gmail account, which a Test click approves once.
-  usesConnectedGmail?: boolean;
+  // The staged proposal has a step that can use a personal Gmail account, which a Test click approves once.
+  usesGmail?: boolean;
   // What the staged proposal's code blocks do that the person should know before accepting it.
   codeWarnings?: readonly CodeBlockWarning[];
   pending: boolean;
@@ -561,7 +561,7 @@ function ResolvedReviewCard({
 
 export function ReviewGateCard({
   turn,
-  usesConnectedGmail = false,
+  usesGmail = false,
   codeWarnings = [],
   pending,
   verdict,
@@ -943,8 +943,8 @@ export function ReviewGateCard({
                 <>
                   <p className="pb-2 text-xs leading-snug text-foreground dark:text-slate-200">
                     {END_TO_END_REAL_ACTIONS}
-                    {usesConnectedGmail
-                      ? " If a step uses your Connected Gmail account, this run can use it, once."
+                    {usesGmail
+                      ? " If a step uses your personal Gmail account, this run can use it, once."
                       : null}
                   </p>
                   <div className="flex items-center gap-2">

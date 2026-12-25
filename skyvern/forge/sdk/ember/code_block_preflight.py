@@ -17,7 +17,6 @@ from typing import Callable, Iterable, Iterator, Mapping
 
 from jinja2 import StrictUndefined, TemplateSyntaxError, UndefinedError
 from jinja2.exceptions import SecurityError
-from jinja2.sandbox import SandboxedEnvironment
 
 from skyvern.forge.sdk.ember.code_block_synthesis import is_root_locator_selector
 from skyvern.forge.sdk.workflow.code_block_security import (
@@ -28,7 +27,7 @@ from skyvern.forge.sdk.workflow.code_block_security import (
 from skyvern.forge.sdk.workflow.code_block_sensitive_code import sensitive_code_message
 from skyvern.forge.sdk.workflow.models._jinja import _json_finalize, _json_type_filter
 from skyvern.utils.strings import join_phrases
-from skyvern.utils.templating import get_missing_variables
+from skyvern.utils.templating import WorkflowSandboxedEnvironment, get_missing_variables
 
 RENDER_TEMPLATE_SYNTAX_REASON_CODE = "RENDER_TEMPLATE_SYNTAX"
 RENDER_UNDEFINED_NAME_REASON_CODE = "RENDER_UNDEFINED_NAME"
@@ -105,7 +104,7 @@ class WrapperScopeFacts:
 
 # Mirrors the runtime's strict-mode template formatter (jinja_json_finalize_strict_env)
 # regardless of the WORKFLOW_TEMPLATING_STRICTNESS deployment setting.
-_render_check_env = SandboxedEnvironment(undefined=StrictUndefined, finalize=_json_finalize)
+_render_check_env = WorkflowSandboxedEnvironment(undefined=StrictUndefined, finalize=_json_finalize)
 _render_check_env.filters["json"] = _json_type_filter
 
 _CURRENT_DATE_BINDING = "current_date"

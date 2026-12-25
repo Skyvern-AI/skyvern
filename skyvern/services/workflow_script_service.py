@@ -10,7 +10,6 @@ from typing import Any, NamedTuple
 import structlog
 from cachetools import TTLCache
 from jinja2 import StrictUndefined
-from jinja2.sandbox import SandboxedEnvironment
 
 from skyvern.config import settings
 from skyvern.core.script_generations.constants import engine_only_loop_child_types
@@ -40,11 +39,12 @@ from skyvern.services.script_reviewer_v3.mint_audit import (
 )
 from skyvern.services.script_reviewer_v3.mint_review import fire_and_forget_mint_review
 from skyvern.services.script_version_persist_bridge import register_script_version_persist_handlers
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
 
 LOG = structlog.get_logger()
-jinja_sandbox_env = SandboxedEnvironment()
-strict_jinja_sandbox_env = SandboxedEnvironment(undefined=StrictUndefined)
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
+strict_jinja_sandbox_env = WorkflowSandboxedEnvironment(undefined=StrictUndefined)
 
 # Block types that produce cached ScriptBlock functions. Other block types
 # (goto/code/etc.) are deterministic already and get inlined into main.py

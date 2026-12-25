@@ -93,7 +93,7 @@ function DebuggerRunTimeline({
         </div>
         <div
           className="flex items-center justify-center rounded bg-slate-elevation3 px-4 py-3 text-xs"
-          title="Credits consumed by this run (live + cached)"
+          title="Credits consumed by this run"
         >
           Credits:{" "}
           {(

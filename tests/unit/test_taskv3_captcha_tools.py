@@ -72,13 +72,24 @@ async def test_solve_captcha_page_unavailable_is_error(monkeypatch: pytest.Monke
     ladder.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("outcome", "claims_solved"),
+    [
+        pytest.param(_SOLVED, True, id="checkbox-click"),
+        pytest.param(ChallengeOutcome(ChallengeStatus.SOLVED, arm="token"), False, id="token-written-not-rechecked"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_solve_captcha_solved_returns_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=_SOLVED))
+async def test_solve_captcha_solved_returns_ok(
+    monkeypatch: pytest.MonkeyPatch, outcome: ChallengeOutcome, claims_solved: bool
+) -> None:
+    """Catches a token write the page was not rechecked for being told to the agent as "captcha solved"."""
+    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=outcome))
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
     result = await tools[0].handler({})
-    assert result.status == "ok"
-    assert "solved" in result.content.lower()
+    assert (result.status, result.ok_class) == ("ok", "solved")
+    assert ("captcha solved" in result.content) is claims_solved
+    assert ("unconfirmed" in result.content) is not claims_solved
     assert captcha_tools._RECAPTCHA_RESPONSE_LIFETIME not in result.content
 
 

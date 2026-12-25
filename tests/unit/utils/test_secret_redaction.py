@@ -1205,6 +1205,7 @@ def test_multi_box_artifact_retention_masks_representations_only_with_state(monk
                 WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
                     artifact_redaction_enabled=Mock(return_value=True),
                     get_secret_values_for_run=Mock(return_value={"other-secret"} if state == "none" else set()),
+                    saved_credential_values_for_run=Mock(return_value=set()),
                 )
             ),
         )
@@ -1239,6 +1240,7 @@ def test_artifact_otp_floor_is_independent_of_credential_masking(monkeypatch, en
     manager = SimpleNamespace(
         artifact_redaction_enabled=Mock(return_value=enabled),
         get_secret_values_for_run=Mock(return_value={"password-secret"}),
+        saved_credential_values_for_run=Mock(return_value=set()),
     )
     monkeypatch.setattr(run_data_scrub, "app", SimpleNamespace(WORKFLOW_CONTEXT_MANAGER=manager))
     with skyvern_context.scoped(context):

@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { PowerBIAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { usePageSlots } from "@/store/PageSlots";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
@@ -73,14 +73,13 @@ function PowerBIQueryEditorBody({
           </Label>
           <HelpTooltip content="Choose a connected Power BI account with dataset-read access." />
         </div>
-        <CredentialSourceSelector
-          provider="powerbi"
+        <PowerBIAccountSelector
           nodeId={blockId}
           credentialSource={data.credentialSource ?? "native"}
           connectionId={data.connectionId}
           disabled={!canEdit}
-          onChange={(credentialSource, connectionId) =>
-            update({ credentialSource, connectionId })
+          onChange={(connectionId) =>
+            update({ credentialSource: "native", connectionId })
           }
         />
       </div>

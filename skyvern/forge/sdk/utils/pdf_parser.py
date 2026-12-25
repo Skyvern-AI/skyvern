@@ -5,7 +5,7 @@ This module provides robust PDF parsing that tries pypdf first and falls back
 to pdfplumber if pypdf fails, ensuring maximum compatibility with various PDF formats.
 A page tree past pypdf's depth limit is first read again with pypdf in a capped child.
 For image-based/scanned PDFs where text extraction yields no content, pages can be
-rendered as images via render_pdf_pages_as_images for vision-LLM OCR. A text layer that
+rendered as images via render_pdf_pages_for_model for vision-LLM OCR. A text layer that
 is non-empty but glyph-scrambled needs the same OCR fallback; scrambled_text_layer_reason
 identifies it.
 """
@@ -13,12 +13,19 @@ identifies it.
 import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, NamedTuple, TypeVar, TypeVarTuple, Unpack
 
 import structlog
 from pypdf import PdfReader
 
-from skyvern.constants import FILE_PARSE_STEP_TIMEOUT_SECONDS, MAX_FILE_PARSE_INPUT_TOKENS, MAX_PDF_OCR_PAGES
+from skyvern.constants import (
+    FILE_PARSE_STEP_TIMEOUT_SECONDS,
+    MAX_FILE_PARSE_INPUT_TOKENS,
+    MAX_PDF_OCR_PAGES,
+    PDF_OCR_FALLBACK_RENDER_RESOLUTION,
+    PDF_OCR_RENDER_RESOLUTION,
+)
 from skyvern.exceptions import PDFParsingError
 from skyvern.forge.sdk.utils import docx_child, pdfplumber_child, pypdf_child
 from skyvern.forge.sdk.utils.capped_subprocess import CappedSubprocessError, run_in_capped_subprocess
@@ -40,6 +47,13 @@ _CHARS_PER_TOKEN_STOP = 8
 class PdfExtractStats:
     page_count: int = 0
     truncated: bool = False
+    pages_included: int = 0
+
+
+class RenderedPages(NamedTuple):
+    pictures: list[bytes]
+    grids: list[tuple[int, int]]  # (rows, columns) for each rendered page; pictures holds rows * columns for it
+    total_pages: int  # of the document, also when max_pages stopped the render
 
 
 class _ResultLimit(NamedTuple):
@@ -48,7 +62,7 @@ class _ResultLimit(NamedTuple):
 
 
 # A result is capped in pickled bytes, but the parent holds it decoded: word dicts take 5.9x for real words and up to
-# 6.4x for crafted ones on Python 3.11, text with astral characters up to 6x, and page PNGs 1x because they are read
+# 6.4x for crafted ones on Python 3.11, text with astral characters up to 6x, and page images 1x because they are read
 # straight into their final buffer.
 _PAGE_COUNT_RESULT = _ResultLimit(64 * 1024, 6)
 _TEXT_RESULT = _ResultLimit(32 * 1024 * 1024, 6)
@@ -206,7 +220,7 @@ def _join_within_token_limit(page_texts: list[str], max_tokens: int) -> tuple[st
     for i, page_text in enumerate(page_texts):
         if page_text:
             if max_tokens:
-                page_tokens = count_tokens(page_text)
+                page_tokens = count_tokens(page_text + "\n")
                 if current_tokens + page_tokens > max_tokens:
                     return extracted_text, i
                 current_tokens += page_tokens
@@ -234,7 +248,7 @@ def extract_pdf_file(
         file_path: Path to the PDF file to parse
         file_identifier: Optional identifier for logging (e.g., URL or filename).
                         If not provided, uses file_path.
-        stats: Optional out-param that receives the page count and whether a limit cut the text.
+        stats: Optional out-param that receives the total and included page counts and whether a limit cut the text.
 
     Returns:
         Extracted text from all pages of the PDF
@@ -263,7 +277,7 @@ def extract_pdf_file(
         for i in range(page_count):
             page_text = reader.pages[i].extract_text() or ""
             if max_tokens:
-                page_tokens = count_tokens(page_text)
+                page_tokens = count_tokens(page_text + "\n")
                 if current_tokens + page_tokens > max_tokens:
                     LOG.warning(
                         "PDF text exceeds token limit, truncating at page boundary",
@@ -272,10 +286,13 @@ def extract_pdf_file(
                         total_pages=page_count,
                         max_tokens=max_tokens,
                     )
+                    stats.pages_included = i
                     stats.truncated = True
                     break
                 current_tokens += page_tokens
             extracted_text += page_text + "\n"
+        else:
+            stats.pages_included = page_count
 
         # Sanitize text to remove characters that cannot be stored in PostgreSQL
         extracted_text = sanitize_postgres_text(extracted_text)
@@ -349,6 +366,7 @@ def extract_pdf_file(
                         page_texts, page_count, read_every_page = more_texts, more_page_count, more_read_every_page
                         extracted_text, truncated_at_page = _join_within_token_limit(page_texts, max_tokens)
                 stats.page_count = page_count
+                stats.pages_included = truncated_at_page if truncated_at_page is not None else len(page_texts)
                 stats.truncated = truncated_at_page is not None or not read_every_page
                 if truncated_at_page is not None:
                     LOG.warning(
@@ -547,44 +565,35 @@ def validate_pdf_file(
         raise parsing_error
 
 
-def render_pdf_pages_as_images(
+def _render_pdf_pages(
     file_path: str,
-    file_identifier: str | None = None,
-    max_pages: int | None = MAX_PDF_OCR_PAGES,
-    resolution: int = 150,
-    timeout_seconds: float | None = None,
+    log_identifier: str,
+    max_pages: int | None,
+    resolution: int,
+    *,
+    for_model: bool,
+    timeout_seconds: float = FILE_PARSE_STEP_TIMEOUT_SECONDS,
     memory_limit_bytes: int | None = None,
     max_result_bytes: int | None = None,
-    max_page_pixels: int | None = None,
-) -> list[bytes]:
-    """Render PDF pages as PNG images using pdfplumber.
-
-    Returns a list of PNG byte buffers, one per page. Defaults to a bounded page
-    cap; pass ``max_pages=None`` to deliberately render every page. Intended for
-    vision-LLM fallback when text extraction returns nothing (e.g. scanned /
-    image-based PDFs). A page over ``max_page_pixels`` at ``resolution`` is
-    rendered at the lower resolution that fits it.
-    """
-    identifier = file_identifier or file_path
-    log_identifier = identifier.partition("?")[0]
+) -> RenderedPages:
     if max_result_bytes is None:
         from skyvern.config import settings  # noqa: PLC0415
 
         max_result_bytes = settings.PDFPLUMBER_MAX_RESULT_BYTES
-    page_images, total_pages = _run_parser_child(
+    pictures, grids, total_pages = _run_parser_child(
         pdfplumber_child.page_images,
         file_path,
         max_pages,
         resolution,
         max_result_bytes,
-        max_page_pixels,
+        for_model,
         result=_ResultLimit(max_result_bytes, _PAGE_IMAGES_MEMORY_FACTOR),
         log_identifier=log_identifier,
         started_at=time.monotonic(),
         budget_seconds=timeout_seconds,
         memory_limit_bytes=memory_limit_bytes,
     )
-    if len(page_images) < total_pages:
+    if len(grids) < total_pages:
         LOG.warning(
             "PDF has more pages than max_pages for image rendering, truncating",
             file_identifier=log_identifier,
@@ -595,9 +604,83 @@ def render_pdf_pages_as_images(
     LOG.info(
         "Rendered PDF pages as images for vision-LLM fallback",
         file_identifier=log_identifier,
-        pages_rendered=len(page_images),
+        pages_rendered=len(grids),
     )
-    return page_images
+    return RenderedPages(pictures, grids, total_pages)
+
+
+def render_pdf_pages_as_images(
+    file_path: str,
+    file_identifier: str | None = None,
+    max_pages: int | None = MAX_PDF_OCR_PAGES,
+    resolution: int = 150,
+) -> list[bytes]:
+    """Return one PNG per page at the requested resolution. Pass max_pages=None to render every page."""
+    log_identifier = (file_identifier or file_path).partition("?")[0]
+    return _render_pdf_pages(file_path, log_identifier, max_pages, resolution, for_model=False).pictures
+
+
+def render_pdf_pages_for_model(
+    file_path: str,
+    file_identifier: str | None = None,
+    max_pages: int | None = MAX_PDF_OCR_PAGES,
+    timeout_seconds: float = FILE_PARSE_STEP_TIMEOUT_SECONDS,
+    memory_limit_bytes: int | None = None,
+    max_result_bytes: int | None = None,
+) -> RenderedPages:
+    log_identifier = (file_identifier or file_path).partition("?")[0]
+    render = partial(
+        _render_pdf_pages,
+        file_path,
+        log_identifier,
+        max_pages,
+        for_model=True,
+        memory_limit_bytes=memory_limit_bytes,
+        max_result_bytes=max_result_bytes,
+    )
+    started_at = time.monotonic()
+    try:
+        return render(PDF_OCR_RENDER_RESOLUTION, timeout_seconds=timeout_seconds)
+    except CappedSubprocessError as exc:
+        remaining = timeout_seconds - (time.monotonic() - started_at)
+        # A timeout used the budget. After no_headroom, a lower resolution would reserve the same memory.
+        if exc.kind in {"timeout", "no_headroom"} or remaining <= 0:
+            raise
+        LOG.warning(
+            "PDF pages could not be rendered for OCR at the higher resolution, rendering them at the lower one",
+            file_identifier=log_identifier,
+            failure_kind=exc.kind,
+            resolution=PDF_OCR_RENDER_RESOLUTION,
+            fallback_resolution=PDF_OCR_FALLBACK_RENDER_RESOLUTION,
+            remaining_seconds=round(remaining, 1),
+        )
+    return render(PDF_OCR_FALLBACK_RENDER_RESOLUTION, timeout_seconds=remaining)
+
+
+def pages_not_read_note(
+    total_pages: int,
+    *,
+    failed: Collection[int] = (),
+    read_in_part: Collection[int] = (),
+    first_page_over_token_limit: int | None = None,
+    pages_rendered: int | None = None,
+) -> str | None:
+    sentences = []
+    for pages, reason in ((failed, "could not be read."), (read_in_part, "could only be read in part.")):
+        if pages:
+            label = "Page" if len(pages) == 1 else "Pages"
+            sentences.append(f"{label} {', '.join(map(str, pages))} {reason}")
+    last = total_pages if pages_rendered is None else pages_rendered
+    if first_page_over_token_limit is not None:
+        first = first_page_over_token_limit
+        label = f"Page {first}" if first == last else f"Pages {first} to {last}"
+        sentences.append(f"{label} did not fit: the text is longer than this step can return.")
+    if last < total_pages:
+        label = f"Page {total_pages}" if last + 1 == total_pages else f"Pages {last + 1} to {total_pages}"
+        sentences.append(f"{label} could not be read: this step reads only the first {last} pages of a scanned PDF.")
+    if not sentences:
+        return None
+    return f"This file has {total_pages} {'page' if total_pages == 1 else 'pages'}. " + " ".join(sentences)
 
 
 def extract_upright_pdf_words(file_path: str, page_indexes: Collection[int]) -> dict[int, list[dict[str, Any]]]:

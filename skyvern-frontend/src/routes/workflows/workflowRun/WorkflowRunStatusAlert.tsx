@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
+import { inDesktopApp } from "@/routes/workflows/studio/panes";
 import { useStudioPaneCompact } from "@/routes/workflows/studio/StudioShellContext";
 import { cn } from "@/util/utils";
 
@@ -115,6 +116,7 @@ function WorkflowRunStatusAlert({ visible, watched, onWatchedChange }: Props) {
   }
 
   const watchedCount = statusesWatched.size;
+  const showsNotification = permission !== "unsupported";
   const watchedSummary = [
     ...liveStatuses
       .filter((s) => statusesWatched.has(s))
@@ -138,8 +140,8 @@ function WorkflowRunStatusAlert({ visible, watched, onWatchedChange }: Props) {
         content={
           <span className="block max-w-[260px]">
             {watchedCount > 0
-              ? `Plays a sound and shows a desktop notification when this run is ${watchedSummary}.`
-              : "Play a sound and show a desktop notification when this run reaches a status you pick."}
+              ? `Plays a sound${showsNotification ? " and shows a desktop notification" : ""} when this run is ${watchedSummary}.`
+              : `Play a sound${showsNotification ? " and show a desktop notification" : ""} when this run reaches a status you pick.`}
           </span>
         }
       >
@@ -203,7 +205,9 @@ function WorkflowRunStatusAlert({ visible, watched, onWatchedChange }: Props) {
               {permission === "denied"
                 ? "Desktop notifications are blocked for this site. Allow them in your browser settings to be notified."
                 : permission === "unsupported"
-                  ? "This browser cannot show desktop notifications."
+                  ? inDesktopApp()
+                    ? "The Skyvern app can't show desktop notifications."
+                    : "This browser cannot show desktop notifications."
                   : "Allow desktop notifications when your browser asks."}
             </p>
           </>

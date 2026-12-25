@@ -610,7 +610,6 @@ async def test_task_v2_cannot_complete_after_its_browser_was_lost(
     test_app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final = mark_failed
     test_app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled = AsyncMock(side_effect=cancel_run)
     test_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = mark_completed = AsyncMock()
-    test_app.WORKFLOW_SERVICE.generate_script_if_needed = finalize_script = AsyncMock()
     test_app.WORKFLOW_SERVICE.create_workflow_from_request = AsyncMock(return_value=workflow)
     test_app.AGENT_FUNCTION.has_code_block_access = AsyncMock(return_value=False)
     test_app.AGENT_FUNCTION.validate_task_execution = AsyncMock()
@@ -658,8 +657,6 @@ async def test_task_v2_cannot_complete_after_its_browser_was_lost(
     assert prompts.count("task_v2_summary") == (
         lost_during in (None, "expected_teardown", "summary", "completion_screenshots")
     )
-    # A cached script is finalized only from a TaskV2 that completed.
-    assert finalize_script.await_count == (lost_during in (None, "expected_teardown"))
     if lost_during in (None, "expected_teardown"):
         assert task_v2.status == TaskV2Status.completed
         mark_completed.assert_awaited_once_with("wr_test")

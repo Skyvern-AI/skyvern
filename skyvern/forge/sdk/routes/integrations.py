@@ -11,6 +11,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     status_payload,
 )
 from skyvern.forge.sdk.routes.google_drive import google_drive_router
+from skyvern.forge.sdk.routes.google_gmail import google_gmail_router
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import org_auth_service
@@ -22,12 +23,11 @@ from skyvern.forge.sdk.services.request_principal import get_request_principal, 
 async def list_integrations(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
 ) -> list[dict[str, Any]]:
-    user_id = human_user_id(get_request_principal(), current_org.organization_id)
-    entries = await integration_entries_for_org(current_org.organization_id, include_unavailable=True, user_id=user_id)
+    entries = await integration_entries_for_org(current_org.organization_id, include_unavailable=True)
     # Every entry the gates allow, so a hidden or gated app is never offered again as a request.
     known = [
         *entries,
-        *integration_entries(powerbi_available=True, gmail_available=True, google_drive_available=True),
+        *integration_entries(powerbi_available=True),
     ]
     entries += await app.AGENT_FUNCTION.more_integration_entries(known)
     return [page_payload(entry) for entry in entries]
@@ -44,5 +44,6 @@ async def list_integration_accounts(
     return [payload for entry in entries if (payload := status_payload(entry)) is not None]
 
 
-base_router.include_router(google_drive_router, prefix="/integrations/google/drive", include_in_schema=False)
-legacy_base_router.include_router(google_drive_router, prefix="/integrations/google/drive", include_in_schema=False)
+for _router in (base_router, legacy_base_router):
+    _router.include_router(google_drive_router, prefix="/integrations/google/drive", include_in_schema=False)
+    _router.include_router(google_gmail_router, prefix="/integrations/google/gmail", include_in_schema=False)

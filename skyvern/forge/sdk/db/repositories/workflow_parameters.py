@@ -64,11 +64,13 @@ from skyvern.forge.sdk.ember.ask_user import (
     QuestionInteraction,
     QuestionResponse,
     claim_credential_deletion,
-    credential_deletion_lease_expired,
-    fail_unrecorded_credential_deletion,
+    claim_workflow_copy,
     finish_credential_deletion,
+    finish_workflow_copy,
+    question_claim_lease_expired,
     question_wait_is_live,
     resolve_question_response,
+    settle_unrecorded_claim,
 )
 from skyvern.forge.sdk.ember.completion_criteria_store import criteria_from_json, criterion_authority_projection
 from skyvern.forge.sdk.ember.context import ProposalDisposition, TurnNarrativePayload
@@ -299,7 +301,7 @@ def _prune_pending_turns(pending_turns: object) -> dict[str, Any]:
         for question in entry.get("question_interactions") or []:
             if not isinstance(question, dict):
                 continue
-            review = question.get("credential_delete_review") or {}
+            review = question.get("credential_delete_review") or question.get("workflow_copy_review") or {}
             for stamp in (question.get("resolved_at"), review.get("claimed_at")):
                 activity_at = _parse_pending_turn_timestamp(stamp)
                 if activity_at is not None:
@@ -1417,14 +1419,14 @@ class WorkflowParametersRepository(BaseRepository):
         chat.pending_turns = {**(chat.pending_turns or {}), entry.turn_id: entry.model_dump(mode="json")}
 
     @staticmethod
-    def _expire_credential_deletion_leases(entry: EmberPendingTurn, now: datetime) -> bool:
+    def _expire_question_claims(entry: EmberPendingTurn, now: datetime) -> bool:
         expired = [
-            item.interaction_id for item in entry.question_interactions if credential_deletion_lease_expired(item, now)
+            item.interaction_id for item in entry.question_interactions if question_claim_lease_expired(item, now)
         ]
         if expired:
-            LOG.warning("ember_credential_deletion_lease_expired", interaction_ids=expired)
+            LOG.warning("ember_question_claim_lease_expired", interaction_ids=expired)
             entry.question_interactions = [
-                fail_unrecorded_credential_deletion(item) if item.interaction_id in expired else item
+                settle_unrecorded_claim(item) if item.interaction_id in expired else item
                 for item in entry.question_interactions
             ]
         return bool(expired)
@@ -1435,7 +1437,7 @@ class WorkflowParametersRepository(BaseRepository):
 
     @classmethod
     def _expire_absent_question_client(cls, entry: EmberPendingTurn, now: datetime) -> bool:
-        expired = cls._expire_credential_deletion_leases(entry, now)
+        expired = cls._expire_question_claims(entry, now)
         for item in entry.question_interactions:
             if item.awaiting_answer and now >= entry.question_client_deadline(item):
                 item.status = "interrupted"
@@ -1763,6 +1765,28 @@ class WorkflowParametersRepository(BaseRepository):
         approved_ids: list[str],
         confirmed_by: str | None,
     ) -> QuestionInteraction:
+        return await self._claim_question(
+            organization_id,
+            chat_id,
+            interaction_id,
+            lambda item: claim_credential_deletion(item, approved_ids, confirmed_by),
+        )
+
+    @db_operation("claim_ember_workflow_copy")
+    async def claim_ember_workflow_copy(
+        self, organization_id: str, chat_id: str, interaction_id: str, from_starter: bool
+    ) -> QuestionInteraction:
+        return await self._claim_question(
+            organization_id, chat_id, interaction_id, lambda item: claim_workflow_copy(item, from_starter)
+        )
+
+    async def _claim_question(
+        self,
+        organization_id: str,
+        chat_id: str,
+        interaction_id: str,
+        claim: Callable[[QuestionInteraction], QuestionInteraction],
+    ) -> QuestionInteraction:
         async with self.Session() as session:
             chat = await self._locked_question_chat(session, organization_id, chat_id)
             entry, item = self._question_in_pending(chat, interaction_id)
@@ -1774,7 +1798,7 @@ class WorkflowParametersRepository(BaseRepository):
                 await session.commit()
                 raise ValueError("The question's execution was interrupted")
             try:
-                claimed = claim_credential_deletion(item, approved_ids, confirmed_by)
+                claimed = claim(item)
             except ValueError:
                 if expired:
                     self._store_question_turn(chat, entry)
@@ -1792,7 +1816,7 @@ class WorkflowParametersRepository(BaseRepository):
         self, organization_id: str, chat_id: str, interaction_id: str, outcomes: list[CredentialDeleteOutcome]
     ) -> QuestionInteraction:
         """Resolve a claimed deletion with its outcomes, in the pending turn or, once that turn ended, its row."""
-        return await self._settle_credential_deletion(
+        return await self._settle_question_claim(
             organization_id, chat_id, interaction_id, lambda item: finish_credential_deletion(item, outcomes)
         )
 
@@ -1800,28 +1824,45 @@ class WorkflowParametersRepository(BaseRepository):
     async def fail_ember_credential_deletion(
         self, organization_id: str, chat_id: str, interaction_id: str
     ) -> QuestionInteraction:
-        return await self._settle_credential_deletion(
-            organization_id, chat_id, interaction_id, fail_unrecorded_credential_deletion
+        return await self._settle_question_claim(organization_id, chat_id, interaction_id, settle_unrecorded_claim)
+
+    @db_operation("record_ember_workflow_copy")
+    async def record_ember_workflow_copy(
+        self,
+        organization_id: str,
+        chat_id: str,
+        interaction_id: str,
+        *,
+        copy_workflow_permanent_id: str | None = None,
+        failure: str | None = None,
+    ) -> QuestionInteraction:
+        return await self._settle_question_claim(
+            organization_id,
+            chat_id,
+            interaction_id,
+            lambda item: finish_workflow_copy(
+                item, copy_workflow_permanent_id=copy_workflow_permanent_id, failure=failure
+            ),
         )
 
     @db_operation("expire_copilot_credential_deletion_leases")
-    async def expire_ember_credential_deletion_leases(
+    async def expire_ember_question_claims(
         self, organization_id: str, chat_id: str, interactions: list[QuestionInteraction]
     ) -> list[QuestionInteraction]:
         now = datetime.now(timezone.utc)
-        expired = [item.interaction_id for item in interactions if credential_deletion_lease_expired(item, now)]
+        expired = [item.interaction_id for item in interactions if question_claim_lease_expired(item, now)]
         if not expired:
             return interactions
-        LOG.warning("ember_credential_deletion_lease_expired", interaction_ids=expired)
+        LOG.warning("ember_question_claim_lease_expired", interaction_ids=expired)
         settled = {
-            interaction_id: await self._settle_credential_deletion(
-                organization_id, chat_id, interaction_id, fail_unrecorded_credential_deletion
+            interaction_id: await self._settle_question_claim(
+                organization_id, chat_id, interaction_id, settle_unrecorded_claim
             )
             for interaction_id in expired
         }
         return [settled.get(item.interaction_id, item) for item in interactions]
 
-    async def _settle_credential_deletion(
+    async def _settle_question_claim(
         self,
         organization_id: str,
         chat_id: str,
@@ -1839,7 +1880,7 @@ class WorkflowParametersRepository(BaseRepository):
                     raise
                 item = stored
             if item.status != "pending":
-                LOG.warning("ember_credential_deletion_settled_after_resolution", interaction_id=interaction_id)
+                LOG.warning("ember_question_claim_settled_after_resolution", interaction_id=interaction_id)
                 return item
             resolved = settle(item)
             if entry is not None:
@@ -1909,7 +1950,7 @@ class WorkflowParametersRepository(BaseRepository):
             except NotFoundError:
                 return None
             now = datetime.now(timezone.utc)
-            changed = self._expire_credential_deletion_leases(entry, now)
+            changed = self._expire_question_claims(entry, now)
             item = self._question_in_entry(entry, interaction_id)
             if item.awaiting_answer and not (stale_only and question_wait_is_live(entry.question_heartbeat_at, now)):
                 item.status = "interrupted"
@@ -1928,7 +1969,7 @@ class WorkflowParametersRepository(BaseRepository):
                 entry = EmberPendingTurn.model_validate(raw)
                 if entry.cancel_token != cancel_token:
                     continue
-                self._expire_credential_deletion_leases(entry, datetime.now(timezone.utc))
+                self._expire_question_claims(entry, datetime.now(timezone.utc))
                 for item in entry.question_interactions:
                     if item.awaiting_answer:
                         item.status = "cancelled"
@@ -2175,12 +2216,12 @@ class WorkflowParametersRepository(BaseRepository):
                     **terminal.turn_outcome,
                     "request_browser_allocations": entry.request_browser_allocations.model_dump(mode="json"),
                 }
-            # The turn's row was written from an earlier read, so a deletion claimed then may have resolved since, and
+            # The turn's row was written from an earlier read, so a question claimed then may have resolved since, and
             # a single run may have been linked or unlinked since.
             claimed = [
                 item
                 for item in entry.question_interactions
-                if (item.credential_delete_review is not None and item.credential_delete_review.claimed_at is not None)
+                if item.claimed_at is not None
                 or (item.account_group_review is not None and item.account_group_review.single_run)
             ]
             if claimed:

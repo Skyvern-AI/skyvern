@@ -129,7 +129,7 @@ test("shows retry waits through the theme-aware status panel", () => {
   const panel = screen.getByRole("status");
   expect(panel.textContent).toContain("Retry pending");
   expect(panel.textContent).toContain(
-    "The browser reconnects when the next attempt starts.",
+    "The live view reconnects when the next attempt starts.",
   );
   expect(panel.className).toContain("bg-white");
   expect(panel.className).toContain("text-neutral-600");

@@ -63,11 +63,15 @@ WRITE_FIELD_STATE_JS = """(el, c, rule) => {
   return !!el.value;
 }"""
 
+# On a field Task V3 typed a saved secret into, so its value stays hidden when the page cuts or reformats it.
+SAVED_SECRET_FIELD_ATTR = "data-skyvern-secret-field"
+
 # The secret match deliberately over-includes (`passport`, `bypass` lose their value) because under-inclusion writes a
 # plaintext password where it is kept; `autocomplete` survives a show-password toggle.
 PASSWORD_SHAPED_FIELD_JS = (
     "(el) => el.type === 'password' || /password/i.test(el.getAttribute('autocomplete') || '')"
     " || /pass|pwd/i.test(el.name + ' ' + el.id)"
+    f" || el.hasAttribute('{SAVED_SECRET_FIELD_ATTR}')"
 )
 
 # Serialisation carries attributes, not live state, so the live values are copied onto an INERT

@@ -70,7 +70,6 @@ from skyvern.forge.sdk.db.models import GoogleOAuthCredentialModel, WorkflowRunB
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.integrations.catalog import action_released
 from skyvern.forge.sdk.integrations.connected_accounts import (
-    OrgConnection,
     _run_accounts_key,
     record_run_connection_ids,
     settable_connected_account_fields,
@@ -1518,43 +1517,6 @@ async def test_a_ember_runs_record_holds_whatever_the_workers_setting_and_a_brok
     monkeypatch.setattr(settings, "EMBER_NARROW_AGENT_STEP_ACCOUNTS", True)
     assert await offered("wr_dangling") == []
     assert await offered(f"wr_hop_{agent_step_loop._MAX_PARENT_RUN_HOPS + 1}") == []
-
-
-@pytest.mark.asyncio
-async def test_a_run_creators_connected_gmail_account_is_never_offered_to_the_agent_step(
-    monkeypatch: pytest.MonkeyPatch, database: AgentDB
-) -> None:
-    async with database.Session() as session:
-        session.add(
-            GoogleOAuthCredentialModel(
-                id="goc_a",
-                organization_id=ORG,
-                credential_name="goc_a",
-                email_address="goc_a@example.com",
-                state="active",
-                scopes_granted=[SHEETS_SCOPE],
-            )
-        )
-        await session.execute(
-            update(WorkflowRunModel).where(WorkflowRunModel.workflow_run_id == RUN).values(created_by="user-1")
-        )
-        await session.commit()
-
-    async def own_connected_gmail(organization_id: str, user_id: str) -> list[OrgConnection]:
-        return (
-            [OrgConnection("ngc_owned", "nango", "Connected Gmail", None, "active", ())] if user_id == "user-1" else []
-        )
-
-    monkeypatch.setattr(app.AGENT_FUNCTION, "own_connected_gmail_connections", own_connected_gmail)
-    monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
-    model = _ScriptedModel([VALID_FINISH])
-
-    await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, tools=["gmail__read_inbox"])
-
-    # A Nango hop token exists only for a saved block, so the agent step cannot use the account (ADR 0033), and the
-    # model is pointed at the saved block rather than told the account lacks a permission.
-    assert not any(isinstance(tool, FunctionTool) and tool.name == "gmail__read_inbox" for tool in model.tools[0])
-    assert "saved Gmail: Read inbox block" in model.inputs[0][0]
 
 
 def _account_call(tool: str, account: str) -> Any:

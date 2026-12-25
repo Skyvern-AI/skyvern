@@ -597,6 +597,7 @@ _DRAIN_KEPT_NATIVE_TOOLS = {
     "ask_user",
     "cancel_account_group",
     "check_back_on_run_group",
+    "copy_saved_workflow",
     "delete_saved_credentials",
     "discover_workflow_entrypoint",
     "extend_browser_session",

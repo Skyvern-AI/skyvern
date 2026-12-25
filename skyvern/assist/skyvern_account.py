@@ -134,6 +134,18 @@ class SkyvernAccount:
             )
         return found
 
+    async def parameters(self, workflow_id: str) -> list[dict[str, Any]]:
+        row = await self.request("GET", f"v1/workflows/{quote(workflow_id, safe='')}")
+        self.titles[workflow_id] = row.get("title") or workflow_id
+        return workflow_parameters(row)
+
+    async def skill_files(self, name: str) -> dict[str, str]:
+        row = await self.request("GET", f"api/v1/agent_skills/{quote(name, safe='')}")
+        files = row.get("files")
+        if not files:
+            raise AccountError(f"You don't have access to what the skill {name} says.")
+        return files
+
     async def runs(self, workflow_id: str, status: str) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"page": 1, "page_size": MAX_RUNS}
         if status:
@@ -369,6 +381,8 @@ def account_tools(
         workflow_id = workflow_id.strip()
         try:
             machine_id, where = await account.resolve_target(run_on)
+            if workflow_id not in account.titles:
+                await account.parameters(workflow_id)
             title = account.titles.get(workflow_id) or workflow_id
             if not await confirm(f"Run {title} on {where}{describe_parameters(parameters or {})}"):
                 return "declined: the person said no. Do not start this run."

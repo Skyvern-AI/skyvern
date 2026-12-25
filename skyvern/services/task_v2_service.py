@@ -1388,11 +1388,6 @@ async def run_task_v2_helper(
                     context=context,
                     screenshots=scraped_page.screenshots,
                 )
-                if task_v2.run_with == "code" and task_v2.status == TaskV2Status.completed:
-                    await app.WORKFLOW_SERVICE.generate_script_if_needed(
-                        workflow=workflow,
-                        workflow_run=workflow_run,
-                    )
                 break
 
             if should_terminate is True:
@@ -1713,12 +1708,6 @@ async def run_task_v2_helper(
                     screenshots=completion_screenshots,
                     completed_block=(block, block_result),
                 )
-                if task_v2.run_with == "code" and task_v2.status == TaskV2Status.completed:
-                    await app.WORKFLOW_SERVICE.generate_script_if_needed(
-                        workflow=workflow,
-                        workflow_run=workflow_run,
-                        finalize=True,  # Force regeneration to ensure field mappings have complete action data
-                    )
                 break
 
             if should_terminate:

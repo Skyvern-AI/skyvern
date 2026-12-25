@@ -1,9 +1,10 @@
 import asyncio
 import base64
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage as MimeMessage
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
@@ -52,6 +53,12 @@ _RECONNECT_ERROR_CODES = {
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 5.0
+# Microsoft Graph refuses an upload session under 3 MB and a request over 4 MB, and base64 grows a file by a third.
+# From this size the session is tried first, and a refused one falls back to a single request.
+_SINGLE_REQUEST_MAX_BYTES = 2_900_000
+_UPLOAD_SESSION_MIN_BYTES = 3 * 1024 * 1024
+# Microsoft Graph refuses an upload request over 4 MB.
+_UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024
 _WELL_KNOWN_FOLDERS = OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS | {"inbox", "archive", "clutter"}
 _MAX_OTP_SEARCH_PAGES = 4
 _MAX_OTP_SEARCH_FETCHED = 100
@@ -92,23 +99,31 @@ class OutlookAPIError(RuntimeError):
         self.organized_count = 0
 
 
+class OutlookDraftFailed(RuntimeError):
+    """The email never reached its send request, so nothing was sent."""
+
+    def __init__(self, error_code: GmailSendErrorCode, provider_status: int | None = None) -> None:
+        super().__init__(error_code.value)
+        self.result = GmailSendResult(GmailSendOutcome.FAILED, error_code=error_code, provider_status=provider_status)
+
+
 async def send_raw_message(
     access_token: str, mime_bytes: bytes, client: httpx.AsyncClient | None = None
 ) -> GmailSendResult:
-    async def post(client_: httpx.AsyncClient) -> httpx.Response:
-        return await client_.post(
+    async with mail_client(client, timeout_seconds=None) as http:
+        return await _request_send(
+            http,
             f"{GRAPH_API_BASE}/me/sendMail",
             content=base64.b64encode(mime_bytes),
             headers={"Authorization": f"Bearer {access_token}", "Content-Type": "text/plain"},
-            timeout=120.0,
         )
 
+
+async def _request_send(
+    client: httpx.AsyncClient, url: str, *, headers: dict[str, str], content: bytes = b""
+) -> GmailSendResult:
     try:
-        if client is not None:
-            response = await post(client)
-        else:
-            async with httpx.AsyncClient() as owned_client:
-                response = await post(owned_client)
+        response = await client.post(url, content=content, headers=headers, timeout=120.0)
     except httpx.HTTPError:
         return GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
     if response.status_code == 202:
@@ -126,6 +141,202 @@ async def send_raw_message(
         error_code=error or GmailSendErrorCode.OUTCOME_UNKNOWN,
         provider_status=response.status_code,
     )
+
+
+async def _write_before_send(
+    client: httpx.AsyncClient, method: str, url: str, *, repeatable: bool = True, **request: Any
+) -> httpx.Response:
+    """One write that precedes the send request. A write that is not repeatable is retried only when Graph refused it."""
+    retryable = _RETRYABLE_STATUSES if repeatable else {429}
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        retry_after = None
+        try:
+            response = await client.request(method, url, timeout=120.0, **request)
+        except httpx.HTTPError:
+            if not repeatable or attempt == _MAX_ATTEMPTS:
+                raise OutlookDraftFailed(GmailSendErrorCode.INTERNAL_ERROR) from None
+        else:
+            status = response.status_code
+            if response.is_success:
+                return response
+            if status not in retryable or attempt == _MAX_ATTEMPTS:
+                error_code = GmailSendErrorCode.PROVIDER_REJECTED
+                if status in (401, 403):
+                    error_code = GmailSendErrorCode.RECONNECT
+                elif status == 429:
+                    error_code = GmailSendErrorCode.RATE_LIMITED
+                elif status >= 500:
+                    error_code = GmailSendErrorCode.INTERNAL_ERROR
+                raise OutlookDraftFailed(error_code, status)
+            retry_after = response.headers.get("Retry-After")
+        await asyncio.sleep(_compute_backoff(attempt, retry_after))
+    raise OutlookDraftFailed(GmailSendErrorCode.INTERNAL_ERROR)
+
+
+def _response_text(response: httpx.Response, key: str) -> str:
+    try:
+        value = response.json().get(key)
+    except (ValueError, AttributeError):
+        value = None
+    if not isinstance(value, str) or not value:
+        raise OutlookDraftFailed(GmailSendErrorCode.INTERNAL_ERROR, response.status_code)
+    return value
+
+
+def _draft_json(message: MimeMessage) -> dict[str, Any]:
+    body = message.get_body(preferencelist=("html", "plain"))
+    draft: dict[str, Any] = {
+        "subject": str(message["Subject"] or ""),
+        "body": {
+            "contentType": "html" if body is not None and body.get_content_subtype() == "html" else "text",
+            "content": body.get_content() if body is not None else "",
+        },
+        "internetMessageHeaders": [
+            {"name": name, "value": str(value)} for name, value in message.items() if name.lower().startswith("x-")
+        ],
+    }
+    for header, field in (("To", "toRecipients"), ("Cc", "ccRecipients"), ("Bcc", "bccRecipients")):
+        draft[field] = [
+            {"emailAddress": {"address": address, **({"name": name} if name else {})}}
+            for name, address in getaddresses(message.get_all(header, []))
+            if address
+        ]
+    return draft
+
+
+async def _attach_to_draft(client: httpx.AsyncClient, draft_url: str, auth: dict[str, str], part: MimeMessage) -> None:
+    content = part.get_payload(decode=True)
+    if not isinstance(content, bytes):
+        raise OutlookDraftFailed(GmailSendErrorCode.ATTACHMENT_INVALID)
+    name = part.get_filename() or "attachment"
+
+    async def attach_in_one_request() -> None:
+        attachment = {
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": name,
+            "contentType": part.get_content_type(),
+            "contentBytes": base64.b64encode(content).decode(),
+        }
+        await _write_before_send(
+            client, "POST", f"{draft_url}/attachments", repeatable=False, headers=auth, json=attachment
+        )
+
+    if len(content) < _SINGLE_REQUEST_MAX_BYTES:
+        await attach_in_one_request()
+        return
+    item = {
+        "attachmentType": "file",
+        "name": name,
+        "size": len(content),
+        "contentType": part.get_content_type(),
+    }
+    try:
+        session = await _write_before_send(
+            client, "POST", f"{draft_url}/attachments/createUploadSession", headers=auth, json={"AttachmentItem": item}
+        )
+    except OutlookDraftFailed as exc:
+        if len(content) >= _UPLOAD_SESSION_MIN_BYTES or exc.result.provider_status != 400:
+            raise
+        await attach_in_one_request()
+        return
+    # The upload URL carries its own authorization, and Microsoft asks for no Authorization header on it.
+    upload_url = _response_text(session, "uploadUrl")
+    start = failures = 0
+    while start < len(content):
+        chunk = content[start : start + _UPLOAD_CHUNK_BYTES]
+        try:
+            await _write_before_send(
+                client,
+                "PUT",
+                upload_url,
+                repeatable=False,
+                content=chunk,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{len(content)}",
+                },
+            )
+        except OutlookDraftFailed as exc:
+            failures += 1
+            status = exc.result.provider_status
+            if failures == _MAX_ATTEMPTS or (status is not None and status not in _RETRYABLE_STATUSES - {429}):
+                raise
+            await asyncio.sleep(_compute_backoff(failures, None))
+            start = await _next_upload_start(client, upload_url, start, len(content))
+        else:
+            start += len(chunk)
+            failures = 0
+
+
+async def _next_upload_start(client: httpx.AsyncClient, upload_url: str, start: int, size: int) -> int:
+    """Where to resume after a chunk whose response was lost: Graph refuses a range that it already holds."""
+    try:
+        response = await client.get(upload_url, timeout=120.0)
+        expected = int(str(response.json()["nextExpectedRanges"][0]).split("-")[0])
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        return start
+    return expected if response.is_success and start <= expected < size else start
+
+
+async def _delete_draft(client: httpx.AsyncClient, draft_url: str, auth: dict[str, str]) -> None:
+    try:
+        await _write_before_send(client, "DELETE", draft_url, headers=auth)
+    except OutlookDraftFailed as exc:
+        LOG.warning("Outlook draft of an unsent email could not be deleted", provider_status=exc.result.provider_status)
+
+
+async def _run_to_end(operation: Coroutine[Any, Any, None]) -> None:
+    """Finish a cleanup even when the caller is cancelled again; the caller re-raises what it was handling."""
+    task = asyncio.ensure_future(operation)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+
+
+async def create_draft_with_attachments(
+    access_token: str, message: MimeMessage, client: httpx.AsyncClient | None = None
+) -> str:
+    """Create a draft holding the whole email and return its id. A failure or cancellation deletes the draft."""
+    auth = {"Authorization": f"Bearer {access_token}"}
+    async with mail_client(client, timeout_seconds=None) as http:
+        creating = asyncio.ensure_future(
+            _write_before_send(
+                http, "POST", f"{GRAPH_API_BASE}/me/messages", repeatable=False, headers=auth, json=_draft_json(message)
+            )
+        )
+
+        async def discard() -> None:
+            # A cancellation can land while the create request is in flight, and only its response names the draft.
+            try:
+                draft_id = _response_text(await creating, "id")
+            except OutlookDraftFailed:
+                return
+            await _delete_draft(http, _draft_url(draft_id), auth)
+
+        try:
+            draft_id = _response_text(await asyncio.shield(creating), "id")
+            for part in message.iter_attachments():
+                await _attach_to_draft(http, _draft_url(draft_id), auth, part)
+        except BaseException:
+            await _run_to_end(discard())
+            raise
+        return draft_id
+
+
+def _draft_url(draft_id: str) -> str:
+    return f"{GRAPH_API_BASE}/me/messages/{quote(draft_id, safe='')}"
+
+
+async def send_draft(access_token: str, draft_id: str, client: httpx.AsyncClient | None = None) -> GmailSendResult:
+    auth = {"Authorization": f"Bearer {access_token}"}
+    async with mail_client(client, timeout_seconds=None) as http:
+        result = await _request_send(http, f"{_draft_url(draft_id)}/send", headers=auth)
+        # An unknown outcome keeps the draft: it may still be on its way out.
+        if result.outcome == GmailSendOutcome.FAILED:
+            await _run_to_end(_delete_draft(http, _draft_url(draft_id), auth))
+        return result
 
 
 def _compute_backoff(attempt: int, retry_after: str | None) -> float:

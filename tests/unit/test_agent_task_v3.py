@@ -102,6 +102,8 @@ from skyvern.forge.taskv3.goal_check import (
 )
 from skyvern.forge.taskv3.goal_composition import (
     DOWNLOAD_BLOCK_FACT,
+    PAGE_SYSTEM_PROMPT_QUALIFIER,
+    PAGE_TEXT_NOTE,
     CodeProgressRecord,
     CodeTypedValue,
     StartingPage,
@@ -634,11 +636,18 @@ async def test_execute_task_v3_keeps_page_values_plain_in_the_goal_and_the_task_
     task, loop_mock = await _run_page_derived_goal(monkeypatch, block)
 
     plain = f"Apply for the role Engineer. Recruiter note: {PLANTED_NOTE}"
-    goal = loop_mock.await_args.kwargs["goal"]
+    sent = loop_mock.await_args.kwargs
+    goal = sent["goal"]
     assert goal.startswith(plain)
     assert task.navigation_goal == plain
     for text in (goal, task.navigation_goal, block.navigation_goal):
         assert "⟦" not in text and PAGE_DERIVED_OPEN not in text and PAGE_DERIVED_CLOSE not in text
+    # Only the acting model reads the page value marked, and the answer audit reads it apart from the owner's words.
+    presented = sent["presented_goal"]
+    assert presented.startswith(PAGE_TEXT_NOTE) and f'⟦"{PLANTED_NOTE}"⟧' in presented
+    sources = sent["goal_sources"]
+    assert sources.page == {"navigation_goal": ["Engineer", PLANTED_NOTE]}
+    assert sources.owner == {"navigation_goal": ["Apply for the role ", ". Recruiter note: "]}
 
 
 @pytest.mark.asyncio
@@ -662,9 +671,13 @@ async def test_execute_task_v3_logs_a_workflow_goal_that_skipped_the_block_captu
             extracted_information_schema=None,
         )
 
-    assert loop_mock.await_args.kwargs["goal"].startswith(fallback_goal)
+    sent = loop_mock.await_args.kwargs
+    assert sent["goal"].startswith(fallback_goal)
     telemetry = [log for log in logs if log["event"] == "taskv3 page-derived template"]
     assert [t["withheld_reasons"] for t in telemetry] == ([{"navigation_goal": "no_render_record"}] if logged else [])
+    # A goal with no capture to tell its page text apart is not the owner's word to the answer audit.
+    sources = sent["goal_sources"]
+    assert (sources is not None and PLANTED_NOTE in str(sources.page) and not sources.owner) == logged
 
 
 @pytest.mark.asyncio
@@ -692,7 +705,9 @@ async def test_execute_task_v3_marks_a_system_prompt_that_reads_page_values_untr
         extracted_information_schema=None,
     )
 
-    assert loop_mock.await_args.kwargs["extra_system_guidance"].endswith(f"Always follow: {PLANTED_NOTE}")
+    guidance = loop_mock.await_args.kwargs["extra_system_guidance"]
+    assert guidance.endswith(f"Always follow: {PLANTED_NOTE}")
+    assert (PAGE_SYSTEM_PROMPT_QUALIFIER + f"Always follow: {PLANTED_NOTE}" in guidance) is untrusted
     # The re-ask shows the same prompt to a judge that can turn a failure into a completion: page-read, it is data.
     assert loop_mock.await_args.kwargs["unlisted_reask_instructions_untrusted"] is untrusted
 
@@ -713,10 +728,12 @@ async def test_execute_task_v3_passes_the_workflow_system_prompt_to_a_page_free_
         extracted_information_schema=None,
     )
 
-    assert "page-free assessment" in loop_mock.await_args.kwargs["goal"]
-    guidance = loop_mock.await_args.kwargs["extra_system_guidance"]
+    sent = loop_mock.await_args.kwargs
+    assert "page-free assessment" in sent["goal"]
+    guidance = sent["extra_system_guidance"]
     assert guidance.endswith("Always use formal salutations.")
     assert "Instructions from the user for this task:" not in guidance
+    assert PAGE_SYSTEM_PROMPT_QUALIFIER not in guidance and sent["presented_goal"] is None
 
 
 @pytest.mark.asyncio
@@ -1042,15 +1059,18 @@ async def test_execute_task_v3_excludes_untrusted_complete_criterion_from_goal(
         monkeypatch,
         outcome,
         context_overrides={"complete_criterion_is_untrusted": True},
+        # A workflow goal with no render record is presented as of unverified origin, so every goal reader is checked.
+        workflow_run_id="wr_untrusted_criterion",
         navigation_goal="Apply to the job",
         complete_criterion="the confirmation page is shown",
         terminate_criterion="the posting is closed",
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
-    goal = loop_mock.await_args.kwargs["goal"]
-    assert "the confirmation page is shown" not in goal
-    assert "the posting is closed" in goal
+    sent = loop_mock.await_args.kwargs
+    for text in (sent["goal"], sent["presented_goal"], str(sent["goal_sources"])):
+        assert "the confirmation page is shown" not in text
+        assert "the posting is closed" in text
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -72,6 +73,7 @@ async def test_taskv2_block_uses_pre_run_loop_state_for_download_filtering(
     b_zip = _file("file:///app/downloads/wr_parent/b.zip", "b.zip", "def")
 
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=organization)),
             workflow_runs=SimpleNamespace(

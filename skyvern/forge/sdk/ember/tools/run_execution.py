@@ -6,12 +6,12 @@ import base64
 import codecs
 import copy
 import hashlib
+import io
 import json
 import os
 import re
 import tempfile
 import time
-import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 from urllib.parse import urlparse
 
+import pyarrow.parquet as pq
 import structlog
 from fastapi import HTTPException
 
@@ -212,8 +213,9 @@ from skyvern.forge.sdk.ember.repair_origin_run import (
     SelectedOutputSource,
     bank_completed_outputs,
     browser_session_settings,
+    build_test_preview_run,
 )
-from skyvern.forge.sdk.ember.request_policy import login_credential_input_defaults
+from skyvern.forge.sdk.ember.request_policy import blank_required_login_inputs
 from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
 from skyvern.forge.sdk.ember.run_outcome import (
     TERMINAL_CHALLENGE_RUN_OUTCOME_REASON_CODE,
@@ -2421,6 +2423,7 @@ class _RunExecution:
     build_outcome: RecordedBuildTestOutcome | None = None
     parameter_values: dict[str, Any] | None = dataclass_field(default=None, repr=False)
     browser_seed_source: BrowserSeedSource | None = None
+    missed_fixed_ip: bool = False
     dispatched_to_worker: bool = False
     dispatched_input_values: dict[str, Any] = dataclass_field(default_factory=dict, repr=False)
     recorded_settings: OriginExecutionSettings | None = dataclass_field(default=None, repr=False)
@@ -2436,6 +2439,11 @@ class _RunExecution:
         return ctx.staged_workflow == self.source_at_start
 
 
+_MISSED_FIXED_IP = (
+    "This test's browser had another IP address than the saved login's fixed one. A normal run uses the fixed one."
+)
+
+
 class _ExecutionResult(dict[str, Any]):
     def __init__(self, result: Mapping[str, Any], execution: _RunExecution):
         super().__init__(result)
@@ -2445,6 +2453,8 @@ class _ExecutionResult(dict[str, Any]):
             execution.snapshot.workflow,
             provenance=execution.snapshot.provenance,
         )
+        if execution.missed_fixed_ip:
+            data["fixed_ip"] = _MISSED_FIXED_IP
         if execution.browser_seed_source is not None:
             data["browser_start"] = {
                 "kind": "separate_saved_profile_context",
@@ -2796,8 +2806,28 @@ def _artifact_file_name(artifact: Artifact) -> str:
     return artifact_filename_from_uri(artifact.uri) or artifact.artifact_id
 
 
-def _is_supported_document(artifact: Artifact) -> bool:
-    return os.path.splitext(_artifact_file_name(artifact))[1].lower() in SUPPORTED_DOCUMENT_EXTENSIONS
+def _artifact_suffix(artifact: Artifact) -> str:
+    return os.path.splitext(_artifact_file_name(artifact))[1].lower()
+
+
+def _parquet_shape(content: bytes) -> tuple[int, tuple[str, ...] | None]:
+    """The row count and the columns with no value in any row, from the file's footer alone."""
+    metadata = pq.read_metadata(io.BytesIO(content))
+    if not metadata.num_rows:
+        return 0, None
+    filled = {
+        column.path_in_schema
+        for group in map(metadata.row_group, range(metadata.num_row_groups))
+        for column in map(group.column, range(metadata.num_columns))
+        if (stats := column.statistics) is None or not stats.has_null_count or stats.null_count < column.num_values
+    }
+    # A list or object column is stored as one path per leaf, each under the column's own name.
+    empty = tuple(
+        name
+        for name in metadata.schema.to_arrow_schema().names
+        if not any(path == name or path.startswith(f"{name}.") for path in filled)
+    )
+    return metadata.num_rows, empty or None
 
 
 async def _read_registered_download_text(suffix: str, content: bytes) -> DocumentText | RegisteredDownloadTextError:
@@ -2909,27 +2939,31 @@ async def _capture_registered_artifact_evidence(
         artifacts = []
     entries: list[RegisteredArtifactEntry] = []
     notices: list[str] = []
-    documents = [artifact for artifact in artifacts if _is_supported_document(artifact)]
+    documents = [artifact for artifact in artifacts if _artifact_suffix(artifact) in SUPPORTED_DOCUMENT_EXTENSIONS]
+    parquet_files = [artifact for artifact in artifacts if _artifact_suffix(artifact) == ".parquet"]
     if len(documents) > _MAX_REGISTERED_ARTIFACTS:
         notices.append(DOWNLOAD_TEXT_PAST_FILE_LIMIT)
-    readable_ids = {artifact.artifact_id for artifact in documents[:_MAX_REGISTERED_ARTIFACTS]}
+    readable_ids = {
+        artifact.artifact_id
+        for artifact in (*documents[:_MAX_REGISTERED_ARTIFACTS], *parquet_files[:_MAX_REGISTERED_ARTIFACTS])
+    }
     total_chars = 0
     stopped: str | None = None
     for artifact in artifacts:
-        file_name = _artifact_file_name(artifact)
-        suffix = os.path.splitext(file_name)[1].lower()
-        entry = RegisteredArtifactEntry(artifact_id=artifact.artifact_id, file_name=file_name)
+        suffix = _artifact_suffix(artifact)
+        is_parquet = suffix == ".parquet"
+        entry = RegisteredArtifactEntry(artifact_id=artifact.artifact_id, file_name=_artifact_file_name(artifact))
         if artifact.artifact_id not in readable_ids:
             entries.append(entry)
             continue
-        if withhold_text:
+        if withhold_text and not is_parquet:
             append_omission_notice(notices, DOWNLOAD_TEXT_WITHHELD)
             entries.append(entry)
             continue
         if stopped is None and ctx.ember_total_timeout_exceeded:
             stopped = DOWNLOAD_TEXT_AFTER_TIME_LIMIT
         skipped = stopped
-        if skipped is None and total_chars >= _MAX_REGISTERED_ARTIFACT_TEXT_CHARS:
+        if skipped is None and not is_parquet and total_chars >= _MAX_REGISTERED_ARTIFACT_TEXT_CHARS:
             skipped = DOWNLOAD_TEXT_PAST_CHAR_LIMIT
         if (
             skipped is None
@@ -2954,6 +2988,10 @@ async def _capture_registered_artifact_evidence(
             entries.append(entry)
             continue
         try:
+            if is_parquet:
+                row_count, empty_columns = _parquet_shape(artifact_bytes)
+                entries.append(replace(entry, row_count=row_count, empty_columns=empty_columns))
+                continue
             read = await _read_registered_download_text(suffix, artifact_bytes)
         except FileParseTimeout:
             # ponytail: the timed-out parse thread keeps running, so later files are not parsed behind it.
@@ -4084,28 +4122,13 @@ async def acquire_build_test_browser_session(
         )
 
 
-def _build_test_seed_preview_run(workflow: Workflow, organization_id: str) -> WorkflowRun:
-    now = datetime.now(UTC)
-    return WorkflowRun(
-        workflow_run_id=f"copilot_seed_preview_{uuid.uuid4().hex}",
-        workflow_id=workflow.workflow_id,
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        organization_id=organization_id,
-        status=WorkflowRunStatus.created,
-        extra_http_headers=workflow.extra_http_headers,
-        proxy_location=workflow.proxy_location,
-        created_at=now,
-        modified_at=now,
-    )
-
-
 async def browser_execution_settings(
-    workflow: Workflow, ctx: AgentContext, session_id: str | None
+    workflow: Workflow, ctx: AgentContext, session_id: str | None, fixed_ip: str | None = None
 ) -> OriginExecutionSettings | None:
     """Actual session settings; absent or unreadable session facts remain unproven."""
     if session_id is None:
         return None
-    return await browser_session_settings(workflow, ctx.organization_id, session_id)
+    return await browser_session_settings(workflow, ctx.organization_id, session_id, fixed_ip=fixed_ip)
 
 
 async def _seed_profile_applied(organization_id: str, session_id: str, browser_profile_id: str) -> bool:
@@ -4115,6 +4138,15 @@ async def _seed_profile_applied(organization_id: str, session_id: str, browser_p
         LOG.warning("Could not confirm the build-test browser loaded its saved profile", exc_info=True)
         return False
     return session is not None and session.browser_profile_id == browser_profile_id and session.browser_profile_loaded
+
+
+async def _missed_fixed_ip(organization_id: str, session_id: str, proxy_session_id: str) -> bool:
+    try:
+        session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(session_id, organization_id)
+    except Exception:
+        LOG.warning("Could not confirm the build-test browser's fixed IP", exc_info=True)
+        return False
+    return session is not None and session.proxy_session_id != proxy_session_id
 
 
 def _saved_profile_start_failure(
@@ -4975,7 +5007,7 @@ async def _run_blocks_with_minted_browser_claim(
             origin_is_copilot_run=ctx.repair_origin_is_copilot_run,
         )
     )
-    browser_seed: BuildTestBrowserSeed | None = None
+    seed_profile_id: str | None = None
     browser_seed_source: BrowserSeedSource | None = None
     if (
         use_fresh_session
@@ -4987,7 +5019,7 @@ async def _run_blocks_with_minted_browser_claim(
         # one a normal run of this workflow would load.
         try:
             engine_enabled = await app.AGENT_FUNCTION.is_browser_memory_engine_enabled_for_org(ctx.organization_id)
-            preview_run = _build_test_seed_preview_run(snapshot.workflow, ctx.organization_id)
+            preview_run = build_test_preview_run(snapshot.workflow, ctx.organization_id)
             preview = await app.WORKFLOW_SERVICE.preview_run_seed(
                 workflow=snapshot.workflow,
                 workflow_run=preview_run,
@@ -5030,17 +5062,16 @@ async def _run_blocks_with_minted_browser_claim(
                 return _saved_profile_start_failure("unsaved_browser_profile_pick", requested_block_labels=block_labels)
         if preview is not None:
             seed_profile_id, browser_seed_source = preview
-            proxy_session_id = (
-                await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
-                    workflow=snapshot.workflow,
-                    workflow_run=preview_run,
-                    parameter_values=data,
-                    seed_profile_id=seed_profile_id,
-                )
-                if engine_enabled
-                else None
-            )
-            browser_seed = BuildTestBrowserSeed(browser_profile_id=seed_profile_id, proxy_session_id=proxy_session_id)
+    fixed_ip = None
+    if machine is None and ctx.turn_origin != TurnOrigin.code_block_ai_fallback:
+        fixed_ip = await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
+            workflow=snapshot.workflow,
+            workflow_run=build_test_preview_run(snapshot.workflow, ctx.organization_id),
+            parameter_values=data,
+        )
+    browser_seed = None
+    if use_fresh_session and (seed_profile_id is not None or fixed_ip is not None):
+        browser_seed = BuildTestBrowserSeed(browser_profile_id=seed_profile_id, proxy_session_id=fixed_ip)
     resumes_a_build_test_browser = resume_session_id is not None and resume_session_id != ctx.browser_session_id
     if explicit_blank or use_fresh_session or resumes_a_build_test_browser:
         # Keep the authored profile configured, but never save a build test's browser over it: the
@@ -5110,7 +5141,7 @@ async def _run_blocks_with_minted_browser_claim(
             run_proxy_location = snapshot.workflow.proxy_location
             if run_proxy_location is None and settings.RUNTIME_PROXY_DEFAULT_NONE_ENABLED:
                 run_proxy_location = runtime_proxy_location(None)
-            run_session_id = await claim_build_test_prestart(ctx, run_proxy_location)
+            run_session_id = None if browser_seed else await claim_build_test_prestart(ctx, run_proxy_location)
             if run_session_id is None:
                 acquisition_ctx = replace(
                     ctx, browser_session_id=None, running_browser_pin=None, running_browser_lease_generation=None
@@ -5124,9 +5155,9 @@ async def _run_blocks_with_minted_browser_claim(
                 if session_err is not None:
                     return _with_build_test_acquisition_context(session_err, requested_block_labels=block_labels)
                 run_session_id = acquisition_ctx.browser_session_id
-        if browser_seed is not None:
+        if seed_profile_id is not None:
             if not run_session_id or not await _seed_profile_applied(
-                ctx.organization_id, run_session_id, browser_seed.browser_profile_id
+                ctx.organization_id, run_session_id, seed_profile_id
             ):
                 if run_session_id:
                     await close_browser_session_quietly(ctx.organization_id, run_session_id)
@@ -5204,7 +5235,9 @@ async def _run_blocks_with_minted_browser_claim(
     # happen before this call's own cancellation is delivered.
     turn_deadline = ctx.model_stream_deadline
     try:
-        execution.recorded_settings = await browser_execution_settings(workflow, ctx, run_session_id)
+        if fixed_ip is not None and run_session_id is not None:
+            execution.missed_fixed_ip = await _missed_fixed_ip(ctx.organization_id, run_session_id, fixed_ip)
+        execution.recorded_settings = await browser_execution_settings(workflow, ctx, run_session_id, fixed_ip)
 
         seeded_runtime_workflow = await _workflow_with_runtime_frontier_starter_url_seed(
             runtime_workflow,
@@ -5481,12 +5514,12 @@ async def _run_blocks_with_minted_browser_claim(
                 "ok": False,
                 "error": "The prepared run did not retain the requested separate browser; execution was not started.",
             }
-        if browser_seed is not None:
+        if seed_profile_id is not None:
             # A session-bound run skips the engine's own seed stamp; its mid-run login handling reads this one.
             try:
                 await app.DATABASE.workflow_runs.update_workflow_run(
                     workflow_run_id=workflow_run.workflow_run_id,
-                    browser_profile_id=browser_seed.browser_profile_id,
+                    browser_profile_id=seed_profile_id,
                     browser_seed_source=browser_seed_source,
                     browser_sink_profile_id=None,
                 )
@@ -5693,7 +5726,6 @@ async def _run_blocks_with_minted_browser_claim(
         await _send_run_started_update(ctx, workflow_run.workflow_run_id)
         # Only a test copy the user's Test click approved gets a Gmail capability; other blocks record why not.
         await app.AGENT_FUNCTION.prepare_gmail_hop_tokens(workflow_run=workflow_run, workflow=snapshot.workflow)
-        await app.AGENT_FUNCTION.prepare_google_drive_hop_tokens(workflow_run=workflow_run, workflow=snapshot.workflow)
 
         if dispatch_to_worker:
             # Submit through the cloud executor (Temporal). The run was created against the
@@ -6591,6 +6623,61 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+_QUOTA_UNREADABLE_NOTE = "The account's credits could not be read just now, so no credit numbers are shown."
+_RUN_CREDITS_NOTE_TIMEOUT_SECONDS = 2
+_RUN_CREDIT_AMOUNT_KEYS = ("live_credits_used", "cached_credits_used", "credits_used")
+
+
+def _run_timing_and_credits(run: WorkflowRun) -> dict[str, str | int]:
+    facts: dict[str, str | int] = {}
+    started_at = _as_utc(run.started_at) if run.started_at is not None else None
+    finished_at = _as_utc(run.finished_at) if run.finished_at is not None else None
+    if started_at is not None:
+        facts["started_at"] = started_at.isoformat()
+    if finished_at is not None:
+        facts["finished_at"] = finished_at.isoformat()
+    if (
+        WorkflowRunStatus(run.status).is_final()
+        and started_at is not None
+        and finished_at is not None
+        and finished_at >= started_at
+    ):
+        facts["execution_duration_seconds"] = round((finished_at - started_at).total_seconds())
+    facts["live_credits_used"] = run.credits_used
+    facts["cached_credits_used"] = run.cached_credits_used
+    facts["credits_used"] = run.credits_used + run.cached_credits_used
+    return facts
+
+
+async def _run_credits_note(organization_id: str) -> str | None:
+    try:
+        usage = await asyncio.wait_for(
+            app.AGENT_FUNCTION.get_organization_usage_quota(organization_id=organization_id),
+            _RUN_CREDITS_NOTE_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        LOG.warning(
+            "Run credits withheld: organization usage unreadable", organization_id=organization_id, exc_info=True
+        )
+        return _QUOTA_UNREADABLE_NOTE
+    return usage.credits_note
+
+
+def _gate_run_credits(data: Mapping[str, Any], credits_note: str | None) -> dict[str, Any]:
+    run_final = WorkflowRunStatus(data["overall_status"]).is_final()
+    gated: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in _RUN_CREDIT_AMOUNT_KEYS:
+            gated[key] = value
+        elif credits_note is not None:
+            gated.setdefault("credits_note", credits_note)
+        else:
+            gated[key] = value
+            if key == "credits_used" and not run_final:
+                gated["credits_accrued_so_far"] = True
+    return gated
+
+
 async def _run_selection_facts(
     run: WorkflowRun,
     *,
@@ -6759,7 +6846,7 @@ async def _get_run_results(
         "browser_session_id": run.browser_session_id,
         "browser_family": browser_facts[workflow_run_id].browser_family,
         "overall_status": run.status,
-        "credits_used": _run_credits_used(run),
+        **_run_timing_and_credits(run),
         "requested_block_labels": [result["label"] for result in results if result.get("label")],
         "executed_block_labels": [
             result["label"]
@@ -8007,12 +8094,11 @@ def blank_login_credential_input_keys(
     unbound_keys: Sequence[str],
     dispatched_input_values: Mapping[str, Any],
 ) -> list[str]:
-    blank: list[str] = []
-    for key, default_value in login_credential_input_defaults(workflow_yaml).items():
+    def is_blank(key: str, default_value: Any) -> bool:
         value = dispatched_input_values.get(key)
-        if key in unbound_keys or not (default_value if value is None else value):
-            blank.append(key)
-    return blank
+        return key in unbound_keys or not (default_value if value is None else value)
+
+    return blank_required_login_inputs(workflow_yaml, is_blank)
 
 
 def _build_recorded_build_test_outcome(
@@ -8875,6 +8961,8 @@ def _packet_downloads(
                 char_count=entry.char_count if entry else None,
                 truncated=entry.truncated if entry else None,
                 text_layer_problem=entry.text_layer_problem if entry else None,
+                row_count=entry.row_count if entry else None,
+                empty_columns=list(entry.empty_columns) if entry and entry.empty_columns else None,
                 error=entry.error if entry else None,
             )
         )
@@ -9147,6 +9235,7 @@ def build_test_evidence_packet(
             execution_source=data.get("execution_source"),
             loop_inputs=data.get(LOOP_INPUTS_KEY),
             browser_start=data.get("browser_start"),
+            fixed_ip=_packet_string(data.get("fixed_ip")),
             workflow_run_id=run_id,
             browser_session_id=_packet_string(data.get("browser_session_id")),
             browser_family=_packet_string(data.get("browser_family")),

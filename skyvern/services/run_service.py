@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Hashable
+from contextlib import suppress
 from datetime import datetime, timedelta
 from time import monotonic_ns
 from typing import Any, TypeVar, TypeVarTuple
@@ -11,6 +12,7 @@ from opentelemetry import trace
 from skyvern.config import settings
 from skyvern.exceptions import OrganizationNotFound, TaskNotFound, WorkflowRunNotFound
 from skyvern.forge import app
+from skyvern.forge.request_logging import mark_request_load_shed
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.services.browser_session_artifacts import (
@@ -26,8 +28,14 @@ from skyvern.forge.sdk.services.request_reads import (
     request_reads,
     run_status_link_capture,
 )
+from skyvern.forge.sdk.workflow.large_outputs import (
+    LargeOutputs,
+    LargeOutputsBusy,
+    LargeOutputsFound,
+    LargeOutputsNotSplit,
+    large_outputs_place,
+)
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus, WorkflowRunWithWorkflowResponse
-from skyvern.forge.sdk.workflow.private_settings import workflow_for_reader
 from skyvern.forge.sdk.workflow.response_value_caps import (
     truncate_oversized_response_text,
     truncate_oversized_response_value,
@@ -95,7 +103,7 @@ async def build_workflow_and_run_from_workflow_run_id(
         "browser_session_id"
     )
 
-    workflow_run_status_api_response["workflow"] = workflow_for_reader(workflow, organization_id)
+    workflow_run_status_api_response["workflow"] = workflow
 
     if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED:
         workflow_run_status_api_response["started_by"] = await app.AGENT_FUNCTION.workflow_run_started_by(
@@ -110,25 +118,49 @@ async def build_workflow_and_run_from_workflow_run_id(
 async def coalesce_in_flight(build: Callable[[*Ts], Coroutine[Any, Any, T]], *args: *Ts) -> T:
     """Overlapping calls of one build with equal arguments await a single run of it, and a finished result is never
     reused. A caller that joins an in-flight build can get a result older than its own request."""
+    caller = run_status_link_capture.get()
+    splits_large_outputs = caller is not None and caller.splits_large_outputs
     # A signed response must never be shared across callers with different artifact permissions.
-    key = (build, browser_session_artifact_read_scope(), *args)
+    key = (build, browser_session_artifact_read_scope(), splits_large_outputs, *args)
     task = _IN_FLIGHT.get(key)
     if task is None or task.done():
 
-        async def build_with_status_links() -> tuple[T, RunStatusLinks | None]:
+        async def build_with_status_links() -> tuple[T, RunStatusLinks | None, LargeOutputs | None]:
             # create_task copies the creator's context. Only the individual waiters own collectors.
             token = request_reads.set(None)
             try:
-                with capture_run_status_links() as capture, defer_file_link_issuance():
-                    result = await build(*args)
-                return result, capture.links
+                with capture_run_status_links(splits_large_outputs) as capture, defer_file_link_issuance():
+                    try:
+                        result = await build(*args)
+                        return result, capture.links, None
+                    except LargeOutputsFound as exc:
+                        organization_id = exc.organization_id
+
+                    async def rebuild(large_outputs: LargeOutputs) -> tuple[T, RunStatusLinks | None, LargeOutputs]:
+                        app.AGENT_FUNCTION.forget_authorization_decisions()
+                        capture.links, capture.large_outputs = None, large_outputs
+                        try:
+                            return await build(*args), capture.links, large_outputs
+                        except BaseException:
+                            # The exception can keep this object until a full garbage collection.
+                            large_outputs.close()
+                            raise
+
+                    async with large_outputs_place(organization_id) as large_outputs:
+                        try:
+                            with suppress(LargeOutputsNotSplit):
+                                return await rebuild(large_outputs)
+                            await large_outputs.reserve_large_memory()
+                            return await rebuild(LargeOutputs(in_process=True))
+                        finally:
+                            capture.large_outputs = None
             finally:
                 request_reads.reset(token)
 
         task = asyncio.create_task(build_with_status_links())
         _IN_FLIGHT[key] = task
 
-        def _forget(done: asyncio.Task[tuple[T, RunStatusLinks | None]]) -> None:
+        def _forget(done: asyncio.Task[tuple[T, RunStatusLinks | None, LargeOutputs | None]]) -> None:
             if _IN_FLIGHT.get(key) is done:
                 del _IN_FLIGHT[key]
             if not done.cancelled():
@@ -137,10 +169,19 @@ async def coalesce_in_flight(build: Callable[[*Ts], Coroutine[Any, Any, T]], *ar
 
         task.add_done_callback(_forget)
     # Shielded so one poller disconnecting does not cancel the build the other pollers are waiting on.
-    result, links = await asyncio.shield(task)
-    capture = run_status_link_capture.get()
-    if capture is not None:
-        capture.links = links
+    try:
+        result, links, large_outputs = await asyncio.shield(task)
+    except LargeOutputsBusy:
+        mark_request_load_shed()
+        raise
+    finally:
+        # A failed task keeps its exception, and the exception keeps this frame.
+        del task
+    if caller is not None:
+        caller.links = links
+        caller.large_outputs = large_outputs
+        if large_outputs is not None:
+            app.AGENT_FUNCTION.forget_authorization_decisions()
     return result
 
 
@@ -242,6 +283,8 @@ async def get_run_response(
             created_at=task_v1_response.created_at,
             modified_at=task_v1_response.modified_at,
             app_url=f"{settings.SKYVERN_APP_URL.rstrip('/')}/tasks/{task_v1_response.task_id}",
+            browser_session_id=task_v1_response.browser_session_id,
+            max_screenshot_scrolls=task_v1_response.max_screenshot_scrolls,
             recording_url=task_v1_response.recording_url,
             recording_archived=task_v1_response.recording_archived,
             screenshot_urls=task_v1_response.action_screenshot_urls,

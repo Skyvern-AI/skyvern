@@ -28,6 +28,7 @@ import {
   type CredentialRequiredReason,
   type ManualSignInOffer,
 } from "./CredentialCard";
+import type { ManagedAddressSetup } from "../emberTypes";
 
 const { getClientMock, credsData, credsFail, clientGet } = vi.hoisted(() => {
   const data = {
@@ -1930,9 +1931,9 @@ describe("CredentialCard missing-authenticator ask", () => {
     expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
     expect(onSkip).toHaveBeenCalled();
-  });
 
-  it("does not claim 2FA was added when the editor saves", () => {
+    // A save from the editor does not prove 2FA was added.
+    cleanup();
     render(
       <CredentialCard
         frame={frame}
@@ -1947,6 +1948,124 @@ describe("CredentialCard missing-authenticator ask", () => {
     ).toBeTruthy();
     expect(screen.queryByText(/added|updated/)).toBeNull();
   });
+
+  // Catches an email-setup card that a stale or refused status still lets the user answer or edit, or that
+  // answers by itself when the editor closes.
+  it.each([
+    {
+      setup: { status: "ready", code_method: "email" },
+      line: /gets its codes at a Skyvern address/,
+      editor: "View address",
+    },
+    {
+      setup: { status: "setup_required", code_method: "none" },
+      line: /no Skyvern address yet/,
+      editor: "Set up Skyvern address",
+    },
+    {
+      setup: {
+        status: "setup_required",
+        reason: "other_code_method",
+        code_method: "authenticator",
+      },
+      line: /turn that method off and save/,
+      editor: "Set up Skyvern address",
+    },
+    {
+      setup: { status: "unavailable", reason: "plan", code_method: "none" },
+      line: /need the Pro plan/,
+      editor: "Use another code method",
+    },
+    {
+      setup: {
+        status: "unavailable",
+        reason: "address_disabled",
+        code_method: "email",
+      },
+      line: /is turned off/,
+      editor: "Use another code method",
+    },
+    {
+      setup: {
+        status: "setup_required",
+        reason: "address_revoked",
+        code_method: "none",
+      },
+      line: /You can create a new one/,
+      editor: "Set up Skyvern address",
+    },
+    {
+      setup: {
+        status: "unavailable",
+        reason: "login_not_accessible",
+        code_method: "unknown",
+      },
+      line: /no longer have access/,
+      editor: null,
+    },
+  ] as const)(
+    "email setup card offers what $setup.status $setup.reason allows and re-reads it on reload",
+    async ({ setup, line, editor }) => {
+      const record = { credential_id: "cred_hn", name: "HN login" };
+      credsData.current = [record];
+      const onConnect = vi.fn();
+      const onUpdateCredential = vi.fn();
+      const onCheckEmailSetup = vi
+        .fn<() => Promise<ManagedAddressSetup>>()
+        .mockResolvedValueOnce(setup)
+        .mockRejectedValueOnce(new Error("network"));
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const queryClient = new QueryClient();
+      const card = (reloadKey: number) => (
+        <QueryClientProvider client={queryClient}>
+          <CredentialCard
+            frame={CREDENTIAL_REQUIRED_FRAME_BY_REASON.credential_email_setup}
+            mode="inline-pause"
+            reloadKey={reloadKey}
+            onConnect={onConnect}
+            onSkip={vi.fn()}
+            onUpdateCredential={onUpdateCredential}
+            onCheckEmailSetup={onCheckEmailSetup}
+          />
+        </QueryClientProvider>
+      );
+      const isDisabled = (name: string) =>
+        (screen.getByRole("button", { name }) as HTMLButtonElement).disabled;
+      const { rerender } = render(card(0));
+      expect(isDisabled("Use this login")).toBe(true);
+      expect((await screen.findAllByText(line)).length).toBeGreaterThan(0);
+      await screen.findByText(/'HN login'/);
+
+      if (editor) {
+        fireEvent.click(screen.getByRole("button", { name: editor }));
+        expect(onUpdateCredential.mock.calls).toEqual([[record]]);
+        expect(onConnect.mock.calls).toEqual([]);
+        fireEvent.click(screen.getByRole("button", { name: "Use this login" }));
+        expect(onConnect.mock.calls).toEqual([["cred_hn", "HN login"]]);
+      } else {
+        expect(isDisabled("Use this login")).toBe(true);
+        expect(screen.queryByRole("button", { name: /address|method/ })).toBe(
+          null,
+        );
+      }
+
+      const editorButton = editor
+        ? screen.getByRole<HTMLButtonElement>("button", { name: editor })
+        : null;
+      rerender(card(1));
+      if (editorButton) {
+        // Closing the editor hands keyboard focus back to this button while the card re-checks.
+        expect([editorButton.isConnected, editorButton.disabled]).toEqual([
+          true,
+          false,
+        ]);
+        fireEvent.click(editorButton);
+        expect(onUpdateCredential.mock.calls).toHaveLength(1);
+      }
+      expect(await screen.findByRole("button", { name: "Retry" })).toBeTruthy();
+      expect(isDisabled("Use this login")).toBe(true);
+    },
+  );
 
   it("asks to update a credential the site rejected, and says so once saved or skipped", async () => {
     const onUpdateCredential = vi.fn();

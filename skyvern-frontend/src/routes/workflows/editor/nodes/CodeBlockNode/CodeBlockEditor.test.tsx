@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
+import CloudContext from "@/store/CloudContext";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { WorkflowParameterValueType } from "@/routes/workflows/types/workflowTypes";
 import {
@@ -58,6 +59,7 @@ const node = {
 
 const updateNodeData = vi.fn();
 let workflowErrorCodeMapping: Record<string, string> | null = null;
+let workflowAiFallback = true;
 let extraNodes: Array<{ id: string; type: string; data: { label: string } }> =
   [];
 
@@ -66,7 +68,10 @@ vi.mock("@xyflow/react", () => ({
     {
       id: "start",
       type: "start",
-      data: { errorCodeMapping: workflowErrorCodeMapping },
+      data: {
+        errorCodeMapping: workflowErrorCodeMapping,
+        aiFallback: workflowAiFallback,
+      },
     },
     ...extraNodes,
     node,
@@ -164,6 +169,7 @@ beforeEach(() => {
   useWorkflowParametersStore.setState({ parameters: [] });
   updateNodeData.mockClear();
   workflowErrorCodeMapping = null;
+  workflowAiFallback = true;
 });
 
 afterEach(cleanup);
@@ -432,11 +438,13 @@ describe("CodeBlockEditor returned data schema", () => {
   });
 });
 
-function renderEditor(readOnly: boolean = false) {
+function renderEditor(readOnly: boolean = false, isCloud: boolean = true) {
   return render(
-    <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
-      <CodeBlockEditor blockId="cb1" />
-    </WorkflowScopeContext.Provider>,
+    <CloudContext.Provider value={isCloud}>
+      <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
+        <CodeBlockEditor blockId="cb1" />
+      </WorkflowScopeContext.Provider>
+    </CloudContext.Provider>,
   );
 }
 
@@ -655,8 +663,7 @@ describe("CodeBlockEditor for a code-first block", () => {
     expect(screen.getByText("Inputs")).toBeTruthy();
     expect(screen.getByText("Code Input")).toBeTruthy();
     expect(screen.getByTestId("code-editor")).toBeTruthy();
-    // The goal lives in the plain view only.
-    expect(screen.queryByText("Goal")).toBeNull();
+    expect(screen.getByText("Goal")).toBeTruthy();
   });
 
   test("uses the parameter-autocomplete textarea for the goal", () => {
@@ -681,6 +688,7 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "Open {{ url }}",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
     },
   };
 
@@ -699,6 +707,7 @@ describe("CodeBlockEditor for a code-first block", () => {
         prompt: "Open {{ url }}",
         userOwnedGoal: null,
         goalNeedsRegeneration: null,
+        codeEditedByHand: null,
       },
     });
     expect(useEmberActionStore.getState().pendingBuild).toBeNull();
@@ -729,6 +738,7 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "Open {{ url }}",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
       goalBeforeEdit: null,
     });
   });
@@ -763,6 +773,7 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "Open {{ url }}",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
       goalBeforeEdit: null,
     });
   });
@@ -860,18 +871,8 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "   ",
       userOwnedGoal: false,
       goalNeedsRegeneration: false,
-      goalBeforeEdit: null,
+      goalBeforeEdit: pendingGoalData.goalBeforeEdit,
     });
-  });
-
-  test("clearing a goal the person never owned writes no ownership fields", () => {
-    node.data = { ...baseData, ...codeFirstData };
-    renderEditor();
-
-    const [goalTextarea] = screen.getAllByTestId("block-input-textarea");
-    fireEvent.change(goalTextarea!, { target: { value: "" } });
-
-    expect(updateNodeData).toHaveBeenCalledWith("cb1", { prompt: "" });
   });
 
   test("with no goal change pending there is no banner and the build button is back", () => {
@@ -1142,17 +1143,32 @@ describe("CodeBlockEditor for a block without a goal", () => {
     expect(screen.getByText("View")).toBeTruthy();
     expect(screen.getByText("Inputs")).toBeTruthy();
     expect(screen.getByText("Code Input")).toBeTruthy();
-    expect(screen.queryByText("Goal")).toBeNull();
+    expect(screen.getByText("Goal")).toBeTruthy();
   });
 
-  test("reaches the goal and steps by switching to the plain view", () => {
-    renderEditor();
-    fireEvent.click(screen.getByRole("button", { name: "Plain" }));
+  // Bug: nothing in the editor said that AI fallback cannot start in a block without a Goal.
+  test("a blank Goal says what it is for in both views, only where AI fallback can run", () => {
+    const noteIsShown = () =>
+      screen.queryByText(/^Without a Goal, AI fallback can't/) !== null;
+    const noteIn = (
+      prompt: string | null,
+      { isCloud = true, aiFallback = true } = {},
+    ) => {
+      cleanup();
+      node.data = { ...baseData, prompt };
+      workflowAiFallback = aiFallback;
+      renderEditor(false, isCloud);
+      return (["Plain", "Code"] as const).map((name) => {
+        fireEvent.click(screen.getByRole("button", { name }));
+        return noteIsShown();
+      });
+    };
 
-    expect(screen.getByText("Goal")).toBeTruthy();
-    expect(
-      screen.getByText("No browser steps found in this code."),
-    ).toBeTruthy();
+    expect(noteIn(null)).toEqual([true, true]);
+    expect(noteIn("  ")).toEqual([true, true]);
+    expect(noteIn("Open the page")).toEqual([false, false]);
+    expect(noteIn(null, { aiFallback: false })).toEqual([false, false]);
+    expect(noteIn(null, { isCloud: false })).toEqual([false, false]);
   });
 
   test("opens on the code even when a goal-less block carries derived steps", () => {
@@ -1173,7 +1189,7 @@ describe("CodeBlockEditor for a block without a goal", () => {
 
     expect(screen.getByText("Code Input")).toBeTruthy();
     expect(screen.getByText("Inputs")).toBeTruthy();
-    expect(screen.queryByText("Goal")).toBeNull();
+    expect(screen.getByText("Goal")).toBeTruthy();
   });
 });
 

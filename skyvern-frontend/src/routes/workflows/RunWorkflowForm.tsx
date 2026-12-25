@@ -65,7 +65,6 @@ import {
   isIntegrationActionNode,
   type IntegrationCatalogEntryWithActions,
 } from "./editor/nodes/IntegrationActionNode/types";
-import { knownAccountBackends } from "./editor/nodes/IntegrationActionNode/knownAccounts";
 import { validateIntegrationActionNode } from "./editor/nodes/IntegrationActionNode/validate";
 import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
@@ -601,7 +600,6 @@ function RunWorkflowForm({
           validateIntegrationActionNode(
             node,
             catalog.isError ? undefined : catalog.data,
-            knownAccountBackends(),
             true,
           ),
         )

@@ -73,7 +73,7 @@ async def _invoke_no_call_continuation(
         for text in (assistant_texts or [])
     ]
     previous_response = SimpleNamespace(id="resp_prev", output=output)
-    scraped_page = SimpleNamespace(screenshots=[SCREENSHOT_BYTES], window_dimension=None)
+    scraped_page = SimpleNamespace(screenshots=[SCREENSHOT_BYTES], window_dimension=None, url=task.url)
 
     create_mock = AsyncMock(return_value=SimpleNamespace(id="resp_new", output=[], usage=_fake_usage()))
     monkeypatch.setattr(
@@ -154,7 +154,7 @@ async def _capture_cua_tools(
         pending_safety_checks=[],
     )
     previous_response = SimpleNamespace(id="resp_prev", output=[computer_call])
-    scraped_page = SimpleNamespace(screenshots=[SCREENSHOT_BYTES], window_dimension=window_dimension)
+    scraped_page = SimpleNamespace(screenshots=[SCREENSHOT_BYTES], window_dimension=window_dimension, url=task.url)
 
     create_mock = AsyncMock(return_value=SimpleNamespace(id="resp_new", output=[], usage=_fake_usage()))
     monkeypatch.setattr(

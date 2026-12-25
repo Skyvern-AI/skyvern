@@ -16,6 +16,7 @@ from skyvern.forge.sdk.api.email import (
     _NON_TEXT_HTML_TAGS,
 )
 from skyvern.services.email.response_limits import EMAIL_MAX_RETAINED_BODY_BYTES
+from skyvern.utils.strings import escape_ampersands
 
 try:
     from opentelemetry.instrumentation import utils as instrumentation
@@ -193,7 +194,7 @@ def addressed_body_text(decoded: str, mime_type: str) -> str:
     if mime_type != "text/html":
         return decoded
     parser = _AddressedHTML()
-    parser.feed(decoded)
+    parser.feed(escape_ampersands(decoded))
     parser.close()
     lines = [_INLINE_WHITESPACE.sub(" ", line).strip() for line in "".join(parser.chunks).splitlines()]
     text = _EXCESS_BLANK_LINES.sub("\n\n", "\n".join(lines)).strip()
@@ -203,13 +204,15 @@ def addressed_body_text(decoded: str, mime_type: str) -> str:
 
 
 @asynccontextmanager
-async def mail_client(client: httpx.AsyncClient | None) -> AsyncIterator[httpx.AsyncClient]:
+async def mail_client(
+    client: httpx.AsyncClient | None, timeout_seconds: float | None = ADDRESSED_SEARCH_TIMEOUT_SECONDS
+) -> AsyncIterator[httpx.AsyncClient]:
     with private_logging_scope(), ExitStack() as stack:
         if instrumentation is not None:
             stack.enter_context(instrumentation.suppress_instrumentation())
             stack.enter_context(instrumentation.suppress_http_instrumentation())
         async with (
-            asyncio.timeout(ADDRESSED_SEARCH_TIMEOUT_SECONDS),
+            asyncio.timeout(timeout_seconds),
             nullcontext(client) if client is not None else httpx.AsyncClient(timeout=20.0) as http_client,
         ):
             yield http_client

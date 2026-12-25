@@ -71,6 +71,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run = MagicMock(return_value=False)
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled = MagicMock(return_value=False)
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run = MagicMock(return_value=set())
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.secret_values_for_drop_check = MagicMock(return_value=set())
@@ -83,6 +84,8 @@ def create_forge_stub_app() -> ForgeApp:
     # making every wr_ alias read as a live sharer. Default to "no run is live" so tests must opt a run
     # into liveness explicitly (non-PBS ownership signal).
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.note_browser_use = MagicMock(return_value=None)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.shared_browser_secret_values = MagicMock(return_value=set())
     # Sync card-provenance predicate — an auto-mocked AsyncMock is truthy and would read every typed
     # secret as card data.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text = MagicMock(return_value=False)
@@ -122,6 +125,8 @@ def create_forge_stub_app() -> ForgeApp:
     ):
         setattr(fake_app_module.AGENT_FUNCTION, hook, getattr(base_agent_function, hook))
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
+    # Auto-mocked, this reads as the proxy provider failing to reach every host a tunnel failure names.
+    fake_app_module.AGENT_FUNCTION.proxy_unreachable_target_status = base_agent_function.proxy_unreachable_target_status
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
     fake_app_module.AGENT_FUNCTION.get_computer_surface = base_agent_function.get_computer_surface

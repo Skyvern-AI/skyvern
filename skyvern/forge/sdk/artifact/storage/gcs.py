@@ -14,18 +14,21 @@ from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
+    calculate_sha256_in_thread,
     downloads_to_save,
     get_download_dir,
     get_skyvern_temp_dir,
 )
 from skyvern.forge.sdk.api.gcp import STORAGE_CLASS_STANDARD, GcsUri
 from skyvern.forge.sdk.api.real_gcp import RealAsyncGcsStorageClient
+from skyvern.forge.sdk.artifact.download_save_budget import extend_download_save_timeout
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
     SENSITIVE_SHARE_URL_EXPIRY_HOURS,
     BaseStorage,
     BrowserProfileSnapshot,
+    BrowserSessionArtifactLookup,
     StoredObjectVersion,
     StreamingArtifactStorage,
     _file_infos_from_artifacts,
@@ -443,12 +446,19 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         return [f for f in files if f.endswith(BROWSER_DOWNLOADING_SUFFIX) == in_progress]
 
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         # Artifact-first when the keyring is configured. Unlike S3, GCS still lists blobs when there are no rows.
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.DOWNLOAD,
@@ -528,7 +538,11 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         )
 
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         """Get recording files for a browser session.
 
@@ -538,7 +552,10 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         """
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
-                artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                lookup: BrowserSessionArtifactLookup = (
+                    artifact_lookup or app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type
+                )
+                artifacts = await lookup(
                     browser_session_id=browser_session_id,
                     organization_id=organization_id,
                     artifact_type=ArtifactType.RECORDING,
@@ -681,10 +698,11 @@ class GcsStorage(BaseStorage, StreamingArtifactStorage):
         skipped_files: list[str] = []
         unchanged_file_count = 0
         entries = await downloads_to_save(download_dir, files, retry_attempt_started_at if retry_attempt else None)
+        extend_download_save_timeout([(f"{base_uri}/{key}", fpath) for key, fpath in entries], already_saved)
         for key, fpath in entries:
             file = os.path.basename(key)
             uri = f"{base_uri}/{key}"
-            checksum = calculate_sha256_for_file(fpath)
+            checksum = await calculate_sha256_in_thread(fpath)
             # Cleanup runs repeatedly over a growing download dir; re-sending bytes that are
             # already in the uploads bucket is what outgrows SAVE_DOWNLOADED_FILES_TIMEOUT.
             if already_saved.get(uri) == checksum:

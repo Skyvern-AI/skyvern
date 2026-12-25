@@ -29,8 +29,6 @@ from skyvern.forge.sdk.services.file_download_utils import publish_unique_downlo
 
 DRIVE_UPLOAD_API_BASE = "https://www.googleapis.com/upload/drive/v3"
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
-DRIVE_STREAM_CHUNK_BYTES = 256 * 1024
-DRIVE_STREAM_METADATA_BYTES = 4 * 1024
 DRIVE_MULTIPART_UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 # Reserve headroom for JSON metadata and MIME boundaries below the 5 MiB multipart request cap.
 DRIVE_MULTIPART_FILE_MAX_BYTES = DRIVE_MULTIPART_UPLOAD_MAX_BYTES - 10 * 1024

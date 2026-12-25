@@ -6,16 +6,11 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GoogleOAuthCredential } from "@/api/types";
 import { broadcastMicrosoftPopupResult } from "@/hooks/useMicrosoftConnectInPlace";
-import {
-  type ConnectedGmailFlow,
-  type PageSlots,
-  PageSlotsProvider,
-} from "@/store/PageSlots";
+import { type PageSlots, PageSlotsProvider } from "@/store/PageSlots";
 
 import type { ConnectionCard as ConnectionCardData } from "../narrativeState";
 
@@ -26,14 +21,12 @@ const {
   messages,
   googleCredentials,
   microsoftCredentials,
-  microsoftSendCredentials,
   microsoftListResponse,
   startAuthorize,
 } = vi.hoisted(() => ({
   messages: [] as unknown[],
   googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
   microsoftCredentials: { current: [] as Record<string, unknown>[] },
-  microsoftSendCredentials: { current: [] as Record<string, unknown>[] },
   microsoftListResponse: { current: new Promise<unknown>(() => {}) },
   startAuthorize: vi.fn(),
 }));
@@ -63,10 +56,8 @@ vi.mock("@/hooks/useCurrentOrgId", () => ({ useCurrentOrgId: () => "o_1" }));
 
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal()),
-  useMicrosoftOAuthCredentials: (options?: { outlookSendOnly?: boolean }) => ({
-    credentials: options?.outlookSendOnly
-      ? microsoftSendCredentials.current
-      : microsoftCredentials.current,
+  useMicrosoftOAuthCredentials: () => ({
+    credentials: microsoftCredentials.current,
     isLoading: false,
     startAuthorize,
   }),
@@ -139,7 +130,6 @@ afterEach(() => {
   messages.length = 0;
   googleCredentials.current = [];
   microsoftCredentials.current = [];
-  microsoftSendCredentials.current = [];
   startAuthorize.mockReset();
   sessionStorage.clear();
   vi.restoreAllMocks();
@@ -533,9 +523,11 @@ describe("ConnectionCard", () => {
         id: "moac_teammate",
         credential_name: "Teammate",
         email_address: "teammate@example.com",
+        is_shared: true,
+        connected_by_you: false,
+        shared_by: "user_teammate",
       },
     ];
-    microsoftSendCredentials.current = [mine];
     const outlookCard: ConnectionCardData = {
       integrationId: "outlook",
       integrationName: "Outlook",
@@ -602,7 +594,7 @@ describe("ConnectionCard", () => {
     );
     rerender(sendCard());
     expect(screen.queryByText("Choose an Outlook account")).toBeNull();
-    // A send run uses only accounts its owner connected, so a teammate's read-only account is not offered.
+    // Only the person who connected an account can add a permission to it.
     expect(screen.queryByText(/Teammate/)).toBeNull();
     expect(
       screen.getByText(
@@ -679,311 +671,28 @@ describe("ConnectionCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await screen.findByRole("button", { name: "Waiting for sign-in…" });
     broadcastMicrosoftPopupResult("n", "moac_new");
-    microsoftSendCredentials.current = [mine, created];
+    microsoftCredentials.current = [mine, created];
     rerender(sendCard());
     expect(screen.getByText("Connected")).toBeTruthy();
     expect(picks).toEqual([]);
     await act(async () => finishVerification());
     await waitFor(() => expect(picks).toEqual(["moac_new"]));
   });
-  it("lists a Connected Drive account while Drive availability settles, and keeps a reconnect on the native sign-in", async () => {
+  it("reconnects a saved Gmail account with Google sign-in", () => {
     startAuthorize.mockClear();
-    const start = vi.fn();
-    const flow: ConnectedGmailFlow = {
-      status: "default",
-      canConnect: true,
-      busy: false,
-      failure: null,
-      connections: [],
-      start,
-    };
-    const gmailCard = {
-      integrationId: "gmail",
-      integrationName: "Gmail",
-      provider: "google" as const,
-      scopeProfile: "gmail",
-      requiredScopes: [GMAIL],
-      reconnectConnectionId: null,
-    };
-    const slots = {
-      connectedGmailFlow: ({
-        children,
-      }: {
-        children: (value: ConnectedGmailFlow) => React.ReactNode;
-      }) => <>{children(flow)}</>,
-    };
-    const open = vi.spyOn(window, "open");
-
-    let driveFlow: ConnectedGmailFlow = {
-      ...flow,
-      connections: [{ connection_id: "ngc_drive", name: "Broker Drive" }],
-    };
-    function BrokerDriveFlow({
-      children,
-    }: {
-      children: (value: ConnectedGmailFlow) => ReactNode;
-    }) {
-      return <>{children(driveFlow)}</>;
-    }
-    const driveSlots = { connectedGoogleDriveFlow: BrokerDriveFlow };
-    const picks: string[] = [];
-    const driveCard = (
-      <PageSlotsProvider value={driveSlots}>
-        <ConnectionCard
-          card={{
-            integrationId: "google_drive",
-            integrationName: "Google Drive",
-            provider: "google",
-            scopeProfile: "google_drive",
-            requiredScopes: ["https://www.googleapis.com/auth/drive"],
-            reconnectConnectionId: null,
-            credentialBackends: ["native", "nango"],
-          }}
-          onSelect={(connectionId) => picks.push(connectionId)}
-        />
-      </PageSlotsProvider>
-    );
-    const drive = render(driveCard);
-    expect(
-      screen.queryByRole("button", { name: "Connect Connected Google Drive" }),
-    ).toBeNull();
-    expect(screen.getByText("Broker Drive")).toBeTruthy();
-    drive.unmount();
-    // While the flow is still deciding, the card holds one disabled Connect, so no click can start native sign-in.
-    driveFlow = { ...driveFlow, status: "loading" };
-    const loadingDrive = render(driveCard);
-    expect(
-      screen.queryByRole("button", { name: "Connect Connected Google Drive" }),
-    ).toBeNull();
-    expect(
-      (screen.getByRole("button", { name: "Connect" }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
-    loadingDrive.unmount();
-    driveFlow = { ...driveFlow, status: "unknown", canConnect: false };
-    const unknownDrive = render(driveCard);
-    expect(
-      screen.getByText(/Could not check Google Drive connection availability/),
-    ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
-    unknownDrive.unmount();
-    driveFlow = { ...driveFlow, status: "unavailable", canConnect: true };
-
-    const nativeOnlyCard = (
-      <PageSlotsProvider value={driveSlots}>
-        <ConnectionCard
-          card={{
-            integrationId: "google_drive",
-            integrationName: "Google Drive",
-            provider: "google",
-            scopeProfile: "google_drive",
-            requiredScopes: ["https://www.googleapis.com/auth/drive"],
-            reconnectConnectionId: null,
-            credentialBackends: ["native"],
-          }}
-          turnId="t1"
-        />
-      </PageSlotsProvider>
-    );
-    const nativeOnly = render(nativeOnlyCard);
-    expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Connect Connected Google Drive" }),
-    ).toBeNull();
-    expect(screen.queryByText("Broker Drive")).toBeNull();
-    nativeOnly.unmount();
-    // A sign-in this card left unfinished earlier does not bring back a retry that cannot work.
-    sessionStorage.setItem(
-      "skyvern-ember-connection-outcome:t1:google_drive:new",
-      JSON.stringify({ attempt: "not_completed" }),
-    );
-    driveFlow = { ...driveFlow, status: "loading" };
-    const savedWhileLoading = render(nativeOnlyCard);
-    expect(
-      (screen.getByRole("button", { name: "Connect" }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-    expect(screen.queryByText("The connection was not completed.")).toBeNull();
-    savedWhileLoading.unmount();
-    driveFlow = { ...driveFlow, status: "unknown" };
-    const savedWhileUnknown = render(nativeOnlyCard);
-    expect(
-      screen.getByText(/Could not check Google Drive connection availability/),
-    ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-    expect(screen.queryByText("The connection was not completed.")).toBeNull();
-    savedWhileUnknown.unmount();
-    sessionStorage.clear();
-
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
     googleCredentials.current = [row("goac_gmail", [GMAIL], "error")];
     render(
-      <PageSlotsProvider value={slots}>
-        <ConnectionCard
-          card={{ ...gmailCard, reconnectConnectionId: "goac_gmail" }}
-        />
-      </PageSlotsProvider>,
+      <ConnectionCard
+        card={{ ...GMAIL_CARD, reconnectConnectionId: "goac_gmail" }}
+      />,
     );
-    open.mockReturnValue(null);
     fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
-    expect(start).not.toHaveBeenCalled();
     expect(open).toHaveBeenCalledOnce();
     open.mockRestore();
     googleCredentials.current = [];
   });
-  it.each(["default", "unavailable"] as const)(
-    "offers an existing Connected Gmail account (flow %s) and never picks one on its own",
-    async (status) => {
-      // A native account that also fits makes two choices, so nothing is picked without a sign-in.
-      googleCredentials.current = [row("goac_old", [GMAIL])];
-      const onSelect = vi.fn();
-      let flow: ConnectedGmailFlow = {
-        status,
-        canConnect: true,
-        busy: false,
-        failure: null,
-        connections: [{ connection_id: "nc_existing", name: "nc_existing" }],
-        start: vi.fn(),
-      };
-      const Slot = ({
-        children,
-      }: {
-        children: (value: ConnectedGmailFlow) => React.ReactNode;
-      }) => <>{children(flow)}</>;
-      const tree = () => (
-        <PageSlotsProvider value={{ connectedGmailFlow: Slot }}>
-          <ConnectionCard card={GMAIL_CARD} onSelect={onSelect} />
-        </PageSlotsProvider>
-      );
-      const { rerender } = render(tree());
-      expect(screen.queryByText("Connected")).toBeNull();
-      expect(screen.getByText("nc_existing")).toBeTruthy();
-
-      // An account that shows up in the list without this card's sign-in is not picked.
-      flow = {
-        ...flow,
-        connections: [
-          ...flow.connections,
-          { connection_id: "nc_new", name: "nc_new" },
-        ],
-      };
-      rerender(tree());
-      expect(screen.getByText("Connected")).toBeTruthy();
-      expect(onSelect).not.toHaveBeenCalled();
-    },
-  );
-  it("offers a user's one Connected Gmail account instead of Connect, and sends it only when clicked", () => {
-    const onSelect = vi.fn();
-    const flow: ConnectedGmailFlow = {
-      status: "default",
-      canConnect: false,
-      busy: false,
-      failure: null,
-      connections: [
-        {
-          connection_id: "ngc_existing",
-          name: "Connected Gmail",
-          email_address: "o***@example.com",
-        },
-      ],
-      start: vi.fn(),
-    };
-    const Slot = ({
-      children,
-    }: {
-      children: (value: ConnectedGmailFlow) => React.ReactNode;
-    }) => <>{children(flow)}</>;
-    const tree = (selected: string | null) => (
-      <PageSlotsProvider value={{ connectedGmailFlow: Slot }}>
-        <ConnectionCard
-          card={{ ...GMAIL_CARD, connectedGmailOnly: true }}
-          onSelect={onSelect}
-          selectedConnectionId={selected}
-        />
-      </PageSlotsProvider>
-    );
-    const { rerender } = render(tree(null));
-
-    expect(
-      screen.getByText(
-        (_, node) =>
-          node?.textContent ===
-          "Your Connected Gmail account o***@example.com is shown below. Pick it to use it here. To use a different Gmail account, reconnect or disconnect it on the Integrations page.",
-      ),
-    ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Admin required" })).toBeNull();
-    expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.click(
-      screen.getByRole("button", { name: /o\*\*\*@example.com/ }),
-    );
-    expect(onSelect.mock.calls).toEqual([["ngc_existing"]]);
-
-    // Once the chat holds the pick, the one account shows as in use with no picker.
-    rerender(tree("ngc_existing"));
-    expect(
-      screen.getByText(
-        (_, node) =>
-          node?.textContent ===
-          "Using your Connected Gmail account o***@example.com. To use a different Gmail account, reconnect or disconnect it on the Integrations page.",
-      ),
-    ).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: /o\*\*\*@example.com/ }),
-    ).toBeNull();
-  });
-  it("never falls back to native sign-in on a Connected-Gmail-only card whose flow cannot connect", () => {
-    const blocked: ConnectedGmailFlow = {
-      status: "unavailable",
-      canConnect: false,
-      busy: false,
-      failure:
-        "This account cannot be reconnected, and a new Connected Gmail account cannot be added.",
-      failureLink: "/integrations",
-      connections: [],
-      start: vi.fn(),
-    };
-    render(
-      <PageSlotsProvider
-        value={{
-          connectedGmailFlow: ({
-            children,
-          }: {
-            children: (value: ConnectedGmailFlow) => React.ReactNode;
-          }) => <>{children(blocked)}</>,
-        }}
-      >
-        <ConnectionCard
-          card={{
-            integrationId: "gmail",
-            integrationName: "Gmail",
-            provider: "google",
-            scopeProfile: "gmail",
-            requiredScopes: [GMAIL],
-            reconnectConnectionId: null,
-            connectedGmailOnly: true,
-          }}
-        />
-      </PageSlotsProvider>,
-    );
-
-    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
-    expect(screen.getByText("Account connection unavailable.")).toBeTruthy();
-    expect(screen.queryByText("Connect an account to use Gmail.")).toBeNull();
-    expect(screen.getByRole("alert").textContent).toContain(blocked.failure);
-    expect(
-      screen
-        .getByRole("link", { name: "Open the Integrations page" })
-        .getAttribute("href"),
-    ).toBe("/integrations");
-    const unavailable = screen.getByRole("button", {
-      name: "Unavailable",
-    }) as HTMLButtonElement;
-    expect(unavailable.disabled).toBe(true);
-    expect(unavailable.title).toBe(blocked.failure);
-  });
-  it("keeps the start failure visible when a 409 meets a Connected Gmail flow that cannot connect", async () => {
+  it("keeps the start failure visible on a 409", async () => {
     startAuthorize.mockReset();
     startAuthorize.mockRejectedValue({ response: { status: 409 } });
     const popup = {
@@ -995,44 +704,13 @@ describe("ConnectionCard", () => {
     const open = vi
       .spyOn(window, "open")
       .mockReturnValue(popup as unknown as Window);
-    const start = vi.fn();
-    const flow: ConnectedGmailFlow = {
-      status: "unavailable",
-      canConnect: false,
-      busy: false,
-      failure: null,
-      connections: [],
-      start,
-    };
-    render(
-      <PageSlotsProvider
-        value={{
-          connectedGmailFlow: ({
-            children,
-          }: {
-            children: (value: ConnectedGmailFlow) => React.ReactNode;
-          }) => <>{children(flow)}</>,
-        }}
-      >
-        <ConnectionCard
-          card={{
-            integrationId: "gmail",
-            integrationName: "Gmail",
-            provider: "google",
-            scopeProfile: "gmail",
-            requiredScopes: [GMAIL],
-            reconnectConnectionId: null,
-          }}
-        />
-      </PageSlotsProvider>,
-    );
+    render(<ConnectionCard card={GMAIL_CARD} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
 
     expect(
       await screen.findByText("Could not start the connection."),
     ).toBeTruthy();
-    expect(start).not.toHaveBeenCalled();
     open.mockRestore();
     startAuthorize.mockReset();
   });

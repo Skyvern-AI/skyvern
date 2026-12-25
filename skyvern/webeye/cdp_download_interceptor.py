@@ -837,6 +837,7 @@ def _payload_is_html_login_masquerade(
 # cannot be that type, so saving it under the claimed name yields an unopenable "successful" file.
 _PDF_HEADER_RE = re.compile(rb"%PDF-\d\.\d")
 _PDF_HEADER_SEARCH_BYTES = 1024
+_PDF_INDIRECT_OBJECT_RE = re.compile(rb"\b\d+\s+\d+\s+obj\b")
 _OLE_COMPOUND_FILE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # legacy Excel .xls and other OLE docs
 
 # Exactly one canonical format per download; the filename extension wins over Content-Type. Only
@@ -868,16 +869,18 @@ _DOWNLOAD_FORMAT_BY_CONTENT_TYPE = {
 
 
 def _looks_like_pdf(data: bytes) -> bool:
-    """True when a versioned PDF header starts within the first 1024 bytes.
-
-    PDF readers permit a short binary preamble before the header, but printable prose before it is
-    not a valid preamble and can otherwise make an error body that quotes the marker look like PDF.
-    """
+    """True when a versioned PDF header starts within the first 1024 bytes, as PDF readers accept. After a printable
+    preamble, the header must also start a line and an indirect object must follow within the sniffed bytes: no JSON
+    line starts with "%", and prose that quotes the marker has no object after it."""
     match = _PDF_HEADER_RE.search(data[: _PDF_HEADER_SEARCH_BYTES + 7])
+    if match is None or match.start() >= _PDF_HEADER_SEARCH_BYTES:
+        return False
+    preamble = data[: match.start()]
+    if all(byte <= 0x20 or byte >= 0x7F for byte in preamble):
+        return True
     return (
-        match is not None
-        and match.start() < _PDF_HEADER_SEARCH_BYTES
-        and all(byte <= 0x20 or byte >= 0x7F for byte in data[: match.start()])
+        preamble.endswith((b"\n", b"\r"))
+        and _PDF_INDIRECT_OBJECT_RE.search(data, match.end(), _PAYLOAD_SNIFF_BYTES) is not None
     )
 
 

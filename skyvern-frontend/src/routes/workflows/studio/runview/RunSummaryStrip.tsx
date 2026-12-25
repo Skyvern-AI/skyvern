@@ -174,7 +174,7 @@ export function RunSummaryStrip({
               <span aria-hidden="true">·</span>
               <span
                 className="whitespace-nowrap tabular-nums"
-                title="Credits consumed by this run (live + cached)"
+                title="Credits consumed by this run"
               >
                 {credits.toLocaleString()} credits
               </span>

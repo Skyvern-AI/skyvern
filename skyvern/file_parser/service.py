@@ -16,13 +16,7 @@ from typing import Any, cast
 
 import grpc
 
-from skyvern.constants import (
-    FILE_PARSER_MAX_CELLS,
-    FILE_PARSER_MAX_DECODED_BYTES,
-    FILE_PARSER_MAX_ROWS,
-    PDF_OCR_MAX_PAGE_IMAGE_BYTES,
-    PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX,
-)
+from skyvern.constants import FILE_PARSER_MAX_CELLS, FILE_PARSER_MAX_DECODED_BYTES, FILE_PARSER_MAX_ROWS
 from skyvern.file_parser.parser import (
     PARSE_RESOURCE_LIMIT_MESSAGE,
     ParserFailure,
@@ -146,8 +140,6 @@ class FileParserService(FileParserServicerBase):
                     pdf_memory_bytes=_bounded(start.pdf_memory_bytes, MAX_PARSER_PDF_MEMORY_BYTES, "pdf_memory_bytes"),
                     pdf_result_bytes=_bounded(start.pdf_result_bytes, MAX_PARSER_PDF_RESULT_BYTES, "pdf_result_bytes"),
                     timeout_seconds=MAX_PARSER_TIMEOUT_SECONDS,
-                    max_page_image_bytes=PDF_OCR_MAX_PAGE_IMAGE_BYTES,
-                    max_page_image_edge_px=PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX,
                     max_table_rows=self._table_limits.max_rows,
                     max_table_cells=self._table_limits.max_cells,
                     max_table_decoded_bytes=self._table_limits.max_decoded_bytes,

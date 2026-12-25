@@ -30,15 +30,8 @@ export type IntegrationActionSpec = {
   outputs?: JsonSchema;
   needs?: string[];
   acts?: boolean;
-  credentialBackends?: CredentialBackend[];
   runsVia?: string;
 };
-
-export function isGenericActionAvailable(
-  action: IntegrationActionSpec,
-): boolean {
-  return action.inputs.properties?.credential_source?.const !== "nango";
-}
 
 const BUILT_IN_BLOCKS = {
   send_email: "sendEmail",
@@ -83,8 +76,6 @@ export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   oauthProvider?: string;
   requiredScopes?: string[];
   capabilityScopes?: string[];
-  credentialBackend?: string;
-  additionalCredentialBackends?: string[];
   actions?: IntegrationActionSpec[];
   triggers?: Array<{ id: string; name: string }>;
 };
@@ -189,27 +180,15 @@ export function isTemplate(value: unknown): boolean {
   return typeof value === "string" && /\{\{|\{%/.test(value);
 }
 
-export type CredentialBackend = "native" | "nango";
-
-// An account's backend comes from looking it up among loaded accounts, never from its id (ADR 0033 rule 3).
-// An unknown account, or an action that declares no credentialBackends, is left to the server.
-export function actionAcceptsAccount(
-  action: IntegrationActionSpec | undefined,
-  backend: CredentialBackend | undefined,
-): boolean {
-  const backends = action?.credentialBackends;
-  return !backends || backend === undefined || backends.includes(backend);
-}
-
 export type AccountFit = "yes" | "no" | "unknown";
 
 export function hasRichActionFields(integrationId: string, actionId: string) {
   return (
-    (integrationId === "gmail" && actionId === "read_inbox") ||
     (integrationId === "google_sheets" &&
       (actionId === "read_rows" || actionId === "write_rows")) ||
     ((integrationId === "gmail" || integrationId === "outlook") &&
       [
+        "read_inbox",
         "send_email",
         "label_email",
         "archive_email",

@@ -173,7 +173,8 @@ def _make_aged_run_dir(runs_org: Path, run_id: str, *, age_hours: float) -> Path
 
 def test_sweep_reaps_aged_run_and_download_temp_dirs_only(tmp_path, monkeypatch):
     # TEMP_PATH stays excluded from the sweep EXCEPT runs/<org>/<run> (single-tenant and keyed by run
-    # identity, SKY-14159) and the top-level download folders. Everything else keeps the mtime exemption.
+    # identity, SKY-14159) and the top-level folders of downloads and of large run outputs. Everything else
+    # keeps the mtime exemption.
     temp_dir, log_dir, _ = _patch_paths(monkeypatch, tmp_path)
     _set_backend(monkeypatch, _RemoteStorage())
 
@@ -182,6 +183,8 @@ def test_sweep_reaps_aged_run_and_download_temp_dirs_only(tmp_path, monkeypatch)
     stale_run = _make_aged_run_dir(runs_org, "wr_dead", age_hours=72)
     fresh_run = _make_entry(runs_org, "wr_live", age_hours=1)
     stale_download = _make_aged_run_dir(temp_dir, "skyvern_downloads_dead", age_hours=72)
+    stale_outputs = _make_aged_run_dir(temp_dir, "large-outputs-dead", age_hours=72)
+    fresh_outputs = _make_entry(temp_dir, "large-outputs-live", age_hours=1)
     # An old folder holding a freshly written file is still in use.
     active_download = _make_entry(temp_dir, "skyvern_downloads_live", age_hours=72)
     outside = _make_aged_run_dir(tmp_path, "outside", age_hours=72)
@@ -190,9 +193,11 @@ def test_sweep_reaps_aged_run_and_download_temp_dirs_only(tmp_path, monkeypatch)
 
     removed = sweep_stale_temp_artifacts(max_age_hours=48)
 
-    assert removed == 2
+    assert removed == 3
     assert not stale_run.exists()
     assert not stale_download.exists()
+    assert not stale_outputs.exists()
+    assert fresh_outputs.exists()
     assert fresh_run.exists()
     assert active_download.exists()
     assert (outside / "payload.bin").exists()

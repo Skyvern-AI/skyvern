@@ -91,6 +91,7 @@ import {
   getBrowserSessionRemainingMs,
 } from "../hooks/debugSessionLease";
 import { useBlockSidebarWidthStore } from "@/store/BlockSidebarWidthStore";
+import { useTemplateEditStore } from "@/store/TemplateEditStore";
 import { useWorkflowSettingsStore } from "@/store/WorkflowSettingsStore";
 import { useStudioPaneDefaults } from "../studio/StudioPaneDefaultsContext";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
@@ -134,6 +135,7 @@ import {
   reflectYamlDraftDirtiness,
   useWorkflowHasChangesStore,
   usePendingWorkflowSaveRecovery,
+  refreshGalleryIfTemplate,
   useWorkflowSave,
   type WorkflowSaveData,
 } from "@/store/WorkflowHasChangesStore";
@@ -146,6 +148,7 @@ import {
 } from "./workflowYamlDocument";
 import {
   applyYamlCommitMetadata,
+  isDefaultTitle,
   useWorkflowTitleStore,
 } from "@/store/WorkflowTitleStore";
 import { isMacPlatform } from "@/util/platform";
@@ -165,6 +168,7 @@ import {
   confirmCodeCacheDeletion,
   useSaveWorkflow,
 } from "./hooks/useSaveWorkflow";
+import { GLOBAL_AGENT_SAVE_MESSAGE } from "./hooks/useGuardedWorkflowSave";
 import {
   useWorkspaceDeferredEditCleanup,
   useWorkspaceMountInitialization,
@@ -180,9 +184,9 @@ import { WorkflowParametersPanel } from "./panels/WorkflowParametersPanel";
 import { WorkflowComparisonPanel } from "./panels/WorkflowComparisonPanel";
 import {
   getElements,
-  convert,
   useWorkflowGraphState,
   blockDeleteTarget,
+  buildWorkflowSaveData,
   getAffectedBlocks,
   nodeAdderNode,
   createNode,
@@ -230,7 +234,7 @@ import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
 import { getInitialParameters } from "./utils";
 import { EmberChat, type WorkflowUpdateOptions } from "../ember/EmberChat";
 import { useStudioRunId } from "../studio/useStudioRunId";
-import { SYSTEM_RUN_FOCUS_PARAM } from "../studio/panes";
+import { inDesktopApp, SYSTEM_RUN_FOCUS_PARAM } from "../studio/panes";
 import { emberRunId } from "./emberRunId";
 import {
   shouldOpenEmberPaneForHandoff,
@@ -617,6 +621,16 @@ function Workspace({
   // Global/read-only workflows can't be edited in place (the header offers
   // "Make a Copy"), so the YAML editor must not open or commit for them.
   const isGlobalWorkflow = useIsGlobalWorkflow();
+  useLayoutEffect(() => {
+    if (!isGlobalWorkflow) return;
+    const { setSaveBlockedReason } = useWorkflowHasChangesStore.getState();
+    setSaveBlockedReason(GLOBAL_AGENT_SAVE_MESSAGE);
+    return () => setSaveBlockedReason(null);
+  }, [isGlobalWorkflow]);
+  useEffect(
+    () => () => useTemplateEditStore.setState({ workflowPermanentId: null }),
+    [workflowPermanentId],
+  );
   const postHog = usePostHog();
   const captureProductEvent = useCallback(
     (event: string, properties: Record<string, unknown>) =>
@@ -635,13 +649,17 @@ function Workspace({
     updateNodes,
     updateEdges,
     highlightBlock,
-  } = useWorkflowGraphState(initialNodes, initialEdges);
+  } = useWorkflowGraphState(
+    initialNodes,
+    initialEdges,
+    !isGlobalWorkflow && !workflow.deleted_at,
+  );
   useSyncRunValidationStore(nodes);
   const {
     undo: applyUndo,
     redo: applyRedo,
     captureImmediately: captureWorkflowEditImmediately,
-    captureNextAsUserEdit: captureNextWorkflowEditAsUserEdit,
+    captureEmberUpdate,
     canUndo: canUndoWorkflowEdit,
     canRedo: canRedoWorkflowEdit,
     historyApplyTrigger,
@@ -673,6 +691,8 @@ function Workspace({
     });
   };
   const restoreLiveEditorState = (snapshot: EditorStateSnapshot) => {
+    // First, because the restore clears the unsaved mark of a pending edit.
+    captureEmberUpdate();
     const result = restoreEditorState(snapshot, {
       workflowPermanentId: workflow.workflow_permanent_id,
       setNodes: (nodes) => setNodes(nodes, false),
@@ -1132,8 +1152,14 @@ function Workspace({
 
   useBrowserLoadingFlag(shouldFetchDebugSession, readyBrowserSessionId);
 
+  // The desktop app keeps this browser out of sight, and it renews itself.
+  const debugBrowserHidden = inDesktopApp() && !studioPanes.includes("browser");
   useEffect(() => {
-    if (!liveBrowserSession || liveBrowserSession.completed_at) {
+    if (
+      !liveBrowserSession ||
+      liveBrowserSession.completed_at ||
+      debugBrowserHidden
+    ) {
       debugSessionExpiryWarningKeyRef.current = null;
       return;
     }
@@ -1174,7 +1200,7 @@ function Workspace({
       title: "Browser session expiring soon",
       description: `This debug browser expires in ${remainingTime}. Skyvern renews it automatically while this view is open, but may open a replacement browser if this lease can no longer be renewed.`,
     });
-  }, [liveBrowserSession, liveBrowserSessionNowMs]);
+  }, [liveBrowserSession, liveBrowserSessionNowMs, debugBrowserHidden]);
 
   const hasLoopBlock = nodes.some((node) => node.type === "loop");
   const hasHttpBlock = nodes.some((node) => node.type === "http_request");
@@ -1911,15 +1937,18 @@ function Workspace({
       return false;
     if (!options?.fromYamlCommit) reconcileYamlDraftAfterGraphChange();
     useWorkflowYamlEditorStore.getState().bumpRevision();
-    const settings = options?.settings ?? apiWorkflowToSettings(workflowData);
-
-    const elements = getElements(
-      workflowData.workflow_definition.blocks,
-      settings,
-      true,
-      workflowEffectiveDefaultEngine(workflowData, queryClient),
-      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
-    );
+    const savedSettings = apiWorkflowToSettings(workflowData);
+    const elementsWith = (settings: WorkflowSettings) =>
+      getElements(
+        workflowData.workflow_definition.blocks,
+        settings,
+        true,
+        workflowEffectiveDefaultEngine(workflowData, queryClient),
+        {
+          emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined,
+        },
+      );
+    const elements = elementsWith(options?.settings ?? savedSettings);
 
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
     const wpid = workflowPermanentId ?? "__global__";
@@ -1936,7 +1965,7 @@ function Workspace({
         ),
       );
       updateEdges(elements.edges);
-      if (options?.midTurnDraft) captureNextWorkflowEditAsUserEdit();
+      captureEmberUpdate();
       useWorkflowParametersStore
         .getState()
         .setParameters(getInitialParameters(workflowData), options);
@@ -1981,18 +2010,20 @@ function Workspace({
         options.keepLocalGraph ?? false,
         options,
       );
-      if (options.keepLocalGraph) {
-        const definition = convert(workflowData).workflow_definition;
+      if (options.userDriven) {
         useWorkflowSnapshotStore.setState({
-          snapshot: {
-            blocks: definition.blocks,
-            parameters: definition.parameters,
-            settings: apiWorkflowToSettings(workflowData),
+          snapshot: buildWorkflowSaveData({
+            ...elementsWith(savedSettings),
+            parameters: getInitialParameters(workflowData),
+            parameterBaseline: workflowData.workflow_definition.parameters,
             title: workflowData.title,
             description: workflowData.description,
-          },
-          userHasEdited: true,
-          contentDirty: true,
+            workflow: workflowData,
+          }),
+          ...(options.keepLocalGraph && {
+            userHasEdited: true,
+            contentDirty: true,
+          }),
         });
       }
       invalidateSavedWorkflow();
@@ -3172,163 +3203,173 @@ function Workspace({
       )}
 
       <DemonstrateFromBlockStatus />
-      {withStudioPaneBoundary(
-        EMBER_PANE_CRASH_LABEL,
-        <EmberChat
-          templateGuidance={templateGuidance}
-          onTemplateGuidanceShown={handleTemplateGuidanceShown}
-          organizationId={workflow.organization_id}
-          captureProductEvent={captureProductEvent}
-          captureEditorState={captureLiveEditorState}
-          restoreEditorState={restoreLiveEditorState}
-          onWorkflowPersisted={(workflowPermanentId) =>
-            useWorkflowHasChangesStore
-              .getState()
-              .recordPersistedSave(workflowPermanentId)
-          }
-          isOpen={embedded ? studioEmberOpen : showBrowser && isEmberOpen}
-          docked={embedded}
-          chromeless={embedded}
-          portalTarget={embedded ? studioEmberPortalEl : undefined}
-          onClose={() => setIsEmberOpen(false)}
-          onMessageCountChange={setEmberMessageCount}
-          buttonRef={emberButtonRef}
-          liveBrowserSessionId={
-            emberChatBrowserReady ? debugBrowserSessionId : null
-          }
-          onTurnActivityChange={setIsEmberTurnActive}
-          workflowRunId={emberRunId({ embedded, studioRunId })}
-          requiresLiveBrowser={emberRequiresLiveBrowser}
-          isLiveBrowserReady={emberChatBrowserReady}
-          browserStartFailure={browserStartFailure}
-          initialMessage={initialEmberMessage ?? undefined}
-          initialAttachments={routeInitialEmberAttachments}
-          initialAction={initialEmberAction ?? undefined}
-          onInitialMessageConsumed={handleInitialEmberMessageConsumed}
-          onRequestOpen={openEmber}
-          onRecordTask={startRecordingAtEnd}
-          canRecordTask={authoringActionAvailability.canRecordTask}
-          runOwnsBrowser={Boolean(viewerState?.active_run_session_id)}
-          authoringUnavailableReason={
-            authoringActionAvailability.unavailableReason
-          }
-          onBlockSelect={highlightBlock}
-          onReviewWorkflow={async (pendingWorkflow, settle, baseline) => {
-            const saveData = workflowChangesStore.getSaveData?.();
-            if (!saveData) return;
-
-            try {
-              // While a turn streams, the draft is staged on the canvas, so the
-              // live save data would compare the proposal against itself; the
-              // chat's pre-submit snapshot is "Current" then. Without a snapshot
-              // (reload, chat switch) nothing was staged, so the live canvas —
-              // including unsaved edits — is the right baseline.
-              const parseHeaders = (
-                value: string | null,
-                label: string,
-              ): Record<string, string> | null | undefined => {
-                try {
-                  return value ? parseHeaderJson(value) : null;
-                } catch (error) {
-                  toast({
-                    title: "Error",
-                    description: `Invalid JSON format in ${label}: ${getJsonParseErrorDetail(
-                      value ?? "",
-                      error,
-                    )}`,
-                    variant: "destructive",
-                  });
-                  return undefined;
-                }
-              };
-              let baseVersion: WorkflowVersion;
-              if (baseline) {
-                baseVersion = baseline;
-              } else {
-                const extraHttpHeaders = parseHeaders(
-                  saveData.settings.extraHttpHeaders,
-                  "extra http headers",
-                );
-                if (extraHttpHeaders === undefined) return;
-                const cdpConnectHeaders = parseHeaders(
-                  saveData.settings.cdpConnectHeaders,
-                  "cdp connect headers",
-                );
-                if (cdpConnectHeaders === undefined) return;
-                baseVersion = canvasWorkflowVersionFromSaveData(saveData, {
-                  extraHttpHeaders,
-                  cdpConnectHeaders,
-                });
+      {isGlobalWorkflow
+        ? null
+        : withStudioPaneBoundary(
+            EMBER_PANE_CRASH_LABEL,
+            <EmberChat
+              isNewAgent={
+                workflow.workflow_definition.blocks.length === 0 &&
+                isDefaultTitle(workflow.title)
               }
-              // Both hold canvas (YAML-shaped) blocks; round-trip them through
-              // the converter so they match the proposal's shape.
-              const client = await getClient(credentialGetter, "sans-api-v1");
-              const currentVersion = await convertWorkflowReviewBaseline(
-                client,
-                {
-                  ...baseVersion,
-                  workflow_definition: {
-                    ...baseVersion.workflow_definition,
-                    version: saveData.workflowDefinitionVersion,
-                  },
-                },
-              );
+              templateGuidance={templateGuidance}
+              onTemplateGuidanceShown={handleTemplateGuidanceShown}
+              organizationId={workflow.organization_id}
+              captureProductEvent={captureProductEvent}
+              captureEditorState={captureLiveEditorState}
+              restoreEditorState={restoreLiveEditorState}
+              onWorkflowPersisted={(workflowPermanentId) => {
+                useWorkflowHasChangesStore
+                  .getState()
+                  .recordPersistedSave(workflowPermanentId);
+                refreshGalleryIfTemplate(queryClient, workflowPermanentId);
+              }}
+              isOpen={embedded ? studioEmberOpen : showBrowser && isEmberOpen}
+              docked={embedded}
+              chromeless={embedded}
+              portalTarget={embedded ? studioEmberPortalEl : undefined}
+              onClose={() => setIsEmberOpen(false)}
+              onMessageCountChange={setEmberMessageCount}
+              buttonRef={emberButtonRef}
+              liveBrowserSessionId={
+                emberChatBrowserReady ? debugBrowserSessionId : null
+              }
+              onTurnActivityChange={setIsEmberTurnActive}
+              workflowRunId={emberRunId({ embedded, studioRunId })}
+              requiresLiveBrowser={emberRequiresLiveBrowser}
+              isLiveBrowserReady={emberChatBrowserReady}
+              browserStartFailure={browserStartFailure}
+              initialMessage={initialEmberMessage ?? undefined}
+              initialAttachments={routeInitialEmberAttachments}
+              initialAction={initialEmberAction ?? undefined}
+              onInitialMessageConsumed={handleInitialEmberMessageConsumed}
+              onRequestOpen={openEmber}
+              onRecordTask={startRecordingAtEnd}
+              canRecordTask={authoringActionAvailability.canRecordTask}
+              runOwnsBrowser={Boolean(viewerState?.active_run_session_id)}
+              authoringUnavailableReason={
+                authoringActionAvailability.unavailableReason
+              }
+              onBlockSelect={highlightBlock}
+              onReviewWorkflow={async (pendingWorkflow, settle, baseline) => {
+                const saveData = workflowChangesStore.getSaveData?.();
+                if (!saveData) return;
 
-              // Approve / Reject settle through the chat so the server-side
-              // proposal is cleared (revision-checked) and the canvas updated
-              // exactly as the chat's own buttons do. A refused decision keeps the
-              // panel open; an Accept failure renders on the chat's review gate,
-              // so the panel closes to reveal it.
-              const handleEmberReviewClose = bindEmberReviewClose(
-                () => settle("reject"),
-                async (status) => {
-                  if (status === "approve" && !(await settle("approve"))) {
-                    return;
+                try {
+                  // While a turn streams, the draft is staged on the canvas, so the
+                  // live save data would compare the proposal against itself; the
+                  // chat's pre-submit snapshot is "Current" then. Without a snapshot
+                  // (reload, chat switch) nothing was staged, so the live canvas —
+                  // including unsaved edits — is the right baseline.
+                  const parseHeaders = (
+                    value: string | null,
+                    label: string,
+                  ): Record<string, string> | null | undefined => {
+                    try {
+                      return value ? parseHeaderJson(value) : null;
+                    } catch (error) {
+                      toast({
+                        title: "Error",
+                        description: `Invalid JSON format in ${label}: ${getJsonParseErrorDetail(
+                          value ?? "",
+                          error,
+                        )}`,
+                        variant: "destructive",
+                      });
+                      return undefined;
+                    }
+                  };
+                  let baseVersion: WorkflowVersion;
+                  if (baseline) {
+                    baseVersion = baseline;
+                  } else {
+                    const extraHttpHeaders = parseHeaders(
+                      saveData.settings.extraHttpHeaders,
+                      "extra http headers",
+                    );
+                    if (extraHttpHeaders === undefined) return;
+                    const cdpConnectHeaders = parseHeaders(
+                      saveData.settings.cdpConnectHeaders,
+                      "cdp connect headers",
+                    );
+                    if (cdpConnectHeaders === undefined) return;
+                    baseVersion = canvasWorkflowVersionFromSaveData(saveData, {
+                      extraHttpHeaders,
+                      cdpConnectHeaders,
+                    });
+                  }
+                  // Both hold canvas (YAML-shaped) blocks; round-trip them through
+                  // the converter so they match the proposal's shape.
+                  const client = await getClient(
+                    credentialGetter,
+                    "sans-api-v1",
+                  );
+                  const currentVersion = await convertWorkflowReviewBaseline(
+                    client,
+                    {
+                      ...baseVersion,
+                      workflow_definition: {
+                        ...baseVersion.workflow_definition,
+                        version: saveData.workflowDefinitionVersion,
+                      },
+                    },
+                  );
+
+                  // Approve / Reject settle through the chat so the server-side
+                  // proposal is cleared (revision-checked) and the canvas updated
+                  // exactly as the chat's own buttons do. A refused decision keeps the
+                  // panel open; an Accept failure renders on the chat's review gate,
+                  // so the panel closes to reveal it.
+                  const handleEmberReviewClose = bindEmberReviewClose(
+                    () => settle("reject"),
+                    async (status) => {
+                      if (status === "approve" && !(await settle("approve"))) {
+                        return;
+                      }
+                      setWorkflowPanelState({
+                        active: false,
+                        content: "history",
+                        data: {
+                          showComparison: false,
+                          version1: undefined,
+                          version2: undefined,
+                        },
+                      });
+                      setIsEmberOpen(true);
+                    },
+                  );
+
+                  // Hide chat and show comparison. The comparison renders on the
+                  // editor canvas, so surface the Editor pane when docked in the studio.
+                  setIsEmberOpen(false);
+                  if (embedded) {
+                    openStudioPane("editor");
                   }
                   setWorkflowPanelState({
                     active: false,
                     content: "history",
                     data: {
-                      showComparison: false,
-                      version1: undefined,
-                      version2: undefined,
+                      version1: currentVersion,
+                      version2: pendingWorkflow,
+                      showComparison: true,
+                      mode: "ember",
+                      onEmberReviewClose: handleEmberReviewClose,
                     },
                   });
-                  setIsEmberOpen(true);
-                },
-              );
-
-              // Hide chat and show comparison. The comparison renders on the
-              // editor canvas, so surface the Editor pane when docked in the studio.
-              setIsEmberOpen(false);
-              if (embedded) {
-                openStudioPane("editor");
-              }
-              setWorkflowPanelState({
-                active: false,
-                content: "history",
-                data: {
-                  version1: currentVersion,
-                  version2: pendingWorkflow,
-                  showComparison: true,
-                  mode: "ember",
-                  onEmberReviewClose: handleEmberReviewClose,
-                },
-              });
-            } catch (error) {
-              console.error("Failed to prepare agent comparison", error);
-              toast({
-                title: "Comparison failed",
-                description:
-                  "Failed to prepare agent for comparison. Please try again.",
-                variant: "destructive",
-              });
-            }
-          }}
-          onWorkflowUpdate={handleEmberWorkflowUpdate}
-        />,
-        studioEmberPortalEl,
-      )}
+                } catch (error) {
+                  console.error("Failed to prepare agent comparison", error);
+                  toast({
+                    title: "Comparison failed",
+                    description:
+                      "Failed to prepare agent for comparison. Please try again.",
+                    variant: "destructive",
+                  });
+                }
+              }}
+              onWorkflowUpdate={handleEmberWorkflowUpdate}
+            />,
+            studioEmberPortalEl,
+          )}
       <ConfirmDialog
         open={deleteBlockDialogState.open}
         onOpenChange={(open) => {

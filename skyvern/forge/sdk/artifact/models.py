@@ -68,7 +68,7 @@ class ArtifactType(StrEnum):
     # Step archive: one ZIP per step containing all step artifacts (text + screenshots)
     STEP_ARCHIVE = "step_archive"
 
-    # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, console log, trace, final screenshot)
+    # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, trace)
     TASK_ARCHIVE = "task_archive"
 
     SEARCH_RESPONSE = "search_response"

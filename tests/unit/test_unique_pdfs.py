@@ -997,6 +997,7 @@ async def test_outputs_labels_and_timeline_show_one_canonical_copy_of_equal_pdfs
         pytest.param("fallback_refetch", "unchanged_skip", "host", id="fallback_saved_then_unchanged_upload"),
         pytest.param("fallback_empty", "with_receipt", "task", id="fallback_refetch_empty"),
         pytest.param("native_finalize", "with_receipt", "host", id="native_finalize_rename"),
+        pytest.param("native_finalize_same_name", "with_receipt", "host", id="native_finalize_already_named"),
     ],
 )
 @pytest.mark.asyncio
@@ -1022,8 +1023,8 @@ async def test_a_configured_download_keeps_its_name_from_completion_to_every_vie
     skyvern_context.set(producing)
     try:
         await storage.save_downloaded_files("o_1", "wr_1")
-        if producer == "native_finalize":
-            _write(run_dir / "download-1a2b.pdf", INVOICE, 1)
+        if producer.startswith("native_finalize"):
+            _write(run_dir / ("stmt.pdf" if producer.endswith("same_name") else "download-1a2b.pdf"), INVOICE, 1)
             with patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=run_dir):
                 await ForgeAgent()._finalize_downloaded_files_for_task(
                     cast(Any, SimpleNamespace(task_id="tsk_1", workflow_run_id="wr_1", browser_session_id=None)),
@@ -1213,8 +1214,6 @@ async def test_a_failed_name_credit_for_an_unchanged_download_leaves_the_rest_of
     storage, database = await _install_s3_producer(monkeypatch, rows, sqlite_engine_factory)
     uploaded: list[str] = []
     storage.async_client.upload_file_from_path = AsyncMock(side_effect=lambda uri, **_: uploaded.append(Path(uri).name))
-    listdir = os.listdir
-    monkeypatch.setattr(os, "listdir", lambda path: sorted(listdir(path)))
     await storage.save_downloaded_files("o_1", "wr_1")
     _write(run_dir / "b.pdf", STATEMENT, 1)
     method = "promote_configured_name" if failure == "promotion" else "find_download_artifact"

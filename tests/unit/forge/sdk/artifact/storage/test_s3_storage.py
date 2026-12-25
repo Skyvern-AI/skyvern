@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import io
@@ -17,7 +18,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, BinaryIO, Self
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -40,6 +41,7 @@ import skyvern.forge.sdk.artifact.storage.s3 as s3_module
 from skyvern.config import settings
 from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge.sdk.api.aws import _STREAM_UPLOAD_IO_QUEUE_DEPTH, AsyncAWSClient, S3StorageClass, S3Uri
+from skyvern.forge.sdk.artifact import download_save_budget
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.signing import SENSITIVE_ARTIFACT_URL_EXPIRY_SECONDS
@@ -50,6 +52,8 @@ from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
 )
 from skyvern.forge.sdk.artifact.storage.gcs import GcsStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.encrypt.files import FILE_MAGIC, ArtifactDecryptionError, encrypt_file
 from skyvern.forge.sdk.models import Step
@@ -2545,16 +2549,30 @@ class TestS3SaveDownloadedFiles:
         )
 
         monkeypatch.setattr(base_module, "app", s3_module.app)
+        # A file changed within the last clock tick is read again, so let both settle.
+        await asyncio.sleep(0.05)
+        read: list[str] = []
+        file_digest = hashlib.file_digest
+
+        def _record_read(file: BinaryIO, algorithm: str) -> object:
+            read.append(os.path.basename(file.name))
+            return file_digest(file, algorithm)
+
+        monkeypatch.setattr(hashlib, "file_digest", _record_read)
         await s3_storage.save_downloaded_files(organization_id=TEST_ORGANIZATION_ID, run_id="wr_partial")
         assert sorted(uploaded) == ["a.pdf", "b.pdf"]
 
+        read.clear()
         uploaded.clear()
-        (run_dir / "b.pdf").write_bytes(b"second, edited")
+        original = (run_dir / "b.pdf").stat()
+        (run_dir / "b.pdf").write_bytes(b"edited")
+        os.utime(run_dir / "b.pdf", ns=(original.st_atime_ns, original.st_mtime_ns))
         (run_dir / "c.pdf").write_bytes(b"third")
 
         await s3_storage.save_downloaded_files(organization_id=TEST_ORGANIZATION_ID, run_id="wr_partial")
 
         assert sorted(uploaded) == ["b.pdf", "c.pdf"]
+        assert sorted(read) == ["b.pdf", "c.pdf"]
         assert len(rows) == 3
 
         uploaded.clear()
@@ -2566,6 +2584,47 @@ class TestS3SaveDownloadedFiles:
 
         assert sorted(uploaded) == ["a.pdf", "b.pdf", "c.pdf"]
         assert len(rows) == 6
+
+    @pytest.mark.parametrize("run_seconds_left, saved", [(None, ["a.pdf", "b.pdf"]), (0.6, [])])
+    async def test_save_time_grows_with_unsaved_bytes_up_to_the_run_limit(
+        self,
+        s3_storage: S3Storage,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        run_seconds_left: float | None,
+        saved: list[str],
+    ) -> None:
+        """A fixed save limit loses a large download; an uncapped one outlasts the run (SKY-23376)."""
+        self._seed_run_dir(tmp_path, monkeypatch)
+        rows: list[str] = []
+
+        async def _slow_upload(**kwargs: object) -> None:
+            await asyncio.sleep(1)
+
+        async def _create_row(*, filename: str, **kwargs: object) -> None:
+            rows.append(filename)
+
+        monkeypatch.setattr(s3_storage.async_client, "upload_file_from_path", _slow_upload)
+        fake_app = SimpleNamespace(
+            ARTIFACT_MANAGER=SimpleNamespace(create_download_artifact=_create_row),
+            WORKFLOW_CONTEXT_MANAGER=WorkflowContextManager(),
+            DATABASE=SimpleNamespace(
+                workflow_run_attempts=FakeWorkflowRunAttemptsRepository(),
+                workflow_runs=SimpleNamespace(get_workflow_run=AsyncMock(return_value=None)),
+            ),
+        )
+        monkeypatch.setattr(s3_module, "app", fake_app)
+        monkeypatch.setattr(base_module, "app", fake_app)
+        monkeypatch.setattr(download_save_budget, "SAVE_DOWNLOADED_FILES_TIMEOUT", 0.5)
+        monkeypatch.setattr(download_save_budget, "MIN_SAVE_BYTES_PER_SECOND", 1)
+        deadline = None if run_seconds_left is None else asyncio.get_running_loop().time() + run_seconds_left
+
+        with skyvern_context.scoped(SkyvernContext(max_elapsed_deadline=deadline)):
+            with contextlib.suppress(TimeoutError):
+                async with download_save_budget.download_save_timeout():
+                    await s3_storage.save_downloaded_files(organization_id=TEST_ORGANIZATION_ID, run_id="wr_partial")
+
+        assert rows == saved
 
     async def test_retry_save_skips_stale_files_and_versions_fresh_redownloads(
         self, s3_storage: S3Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

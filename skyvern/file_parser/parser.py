@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import codecs
 import csv
-import io
 import json
 import os
 import sys
@@ -10,28 +9,18 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path, PurePosixPath
-from time import monotonic
 from typing import Any, Literal
 
 import docx
 import filetype
 import pandas as pd
 from charset_normalizer import from_bytes
-from PIL import Image
 
-from skyvern.constants import (
-    MAX_DECODED_IMAGE_PIXELS,
-    MAX_IMAGE_BLOCKS,
-    MAX_TOTAL_DECODED_IMAGE_PIXELS,
-    PDF_OCR_FALLBACK_RENDER_RESOLUTION,
-    PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
-    PDF_OCR_RENDER_RESOLUTION,
-)
-from skyvern.forge.sdk.utils.capped_subprocess import CappedSubprocessError
+from skyvern.forge.sdk.utils.model_pictures import image_file_pictures
 from skyvern.forge.sdk.utils.pdf_parser import (
     PdfExtractStats,
     extract_pdf_file,
-    render_pdf_pages_as_images,
+    render_pdf_pages_for_model,
     scrambled_text_layer_reason,
     validate_pdf_file,
 )
@@ -73,8 +62,6 @@ class ParserLimits:
     pdf_memory_bytes: int
     pdf_result_bytes: int
     timeout_seconds: float
-    max_page_image_bytes: int
-    max_page_image_edge_px: int
     max_table_rows: int
     max_table_cells: int
     max_table_decoded_bytes: int
@@ -425,47 +412,6 @@ def _parse_docx(file_path: Path, max_tokens: int) -> tuple[str, bool, int]:
         raise ParserFailure(f"Failed to parse DOCX file: {exc}") from exc
 
 
-def _page_image_over_caps(image: bytes, limits: ParserLimits) -> bool:
-    width = int.from_bytes(image[16:20], "big")
-    height = int.from_bytes(image[20:24], "big")
-    return len(image) > limits.max_page_image_bytes or max(width, height) > limits.max_page_image_edge_px
-
-
-def _render_pdf_pages(file_path: Path, limits: ParserLimits) -> list[bytes]:
-    started_at = monotonic()
-    try:
-        images = render_pdf_pages_as_images(
-            str(file_path),
-            file_identifier=file_path.name,
-            max_pages=limits.max_pdf_ocr_pages,
-            resolution=PDF_OCR_RENDER_RESOLUTION,
-            timeout_seconds=limits.timeout_seconds,
-            memory_limit_bytes=limits.pdf_memory_bytes,
-            max_result_bytes=limits.pdf_result_bytes,
-            max_page_pixels=PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
-        )
-    except CappedSubprocessError as exc:
-        remaining = limits.timeout_seconds - (monotonic() - started_at)
-        if exc.kind in {"timeout", "no_headroom"} or remaining <= 0:
-            raise
-    else:
-        if not any(_page_image_over_caps(image, limits) for image in images):
-            return images
-        remaining = limits.timeout_seconds - (monotonic() - started_at)
-        if remaining <= 0:
-            return images
-    return render_pdf_pages_as_images(
-        str(file_path),
-        file_identifier=file_path.name,
-        max_pages=limits.max_pdf_ocr_pages,
-        resolution=PDF_OCR_FALLBACK_RENDER_RESOLUTION,
-        timeout_seconds=remaining,
-        memory_limit_bytes=limits.pdf_memory_bytes,
-        max_result_bytes=limits.pdf_result_bytes,
-        max_page_pixels=PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
-    )
-
-
 def _parse_pdf(
     file_path: Path, force_ocr: bool, limits: ParserLimits
 ) -> tuple[ParserKind, list[ParserPart], dict[str, Any]]:
@@ -484,15 +430,6 @@ def _parse_pdf(
             ocr_reason = "token_limit" if stats.truncated else "empty"
         else:
             ocr_reason = scrambled_text_layer_reason(extracted_text)
-        if ocr_reason is None:
-            return (
-                "text",
-                [ParserPart("content.txt", data=extracted_text.encode())],
-                {
-                    "truncated": stats.truncated,
-                    "total_pages": stats.page_count,
-                },
-            )
     else:
         validate_pdf_file(
             str(file_path),
@@ -500,62 +437,39 @@ def _parse_pdf(
             memory_limit_bytes=limits.pdf_memory_bytes,
         )
 
-    images = _render_pdf_pages(file_path, limits)
-    if not images:
-        return (
-            "text",
-            [ParserPart("content.txt", data=extracted_text.encode())],
-            {
-                "truncated": stats.truncated,
-                "total_pages": stats.page_count,
-            },
+    if ocr_reason is not None:
+        rendered = render_pdf_pages_for_model(
+            str(file_path),
+            file_identifier=file_path.name,
+            max_pages=limits.max_pdf_ocr_pages,
+            timeout_seconds=limits.timeout_seconds,
+            memory_limit_bytes=limits.pdf_memory_bytes,
+            max_result_bytes=limits.pdf_result_bytes,
         )
+        if rendered.pictures:
+            return (
+                "images",
+                [ParserPart(f"page-{index}", data=image) for index, image in enumerate(rendered.pictures, 1)],
+                {
+                    "ocr_reason": ocr_reason,
+                    "total_pages": rendered.total_pages,
+                    "page_grids": [list(grid) for grid in rendered.grids],
+                },
+            )
     return (
-        "images",
-        [ParserPart(f"page-{index}.png", data=image) for index, image in enumerate(images, 1)],
-        {
-            "ocr_reason": ocr_reason,
-            "total_pages": stats.page_count or None,
-        },
+        "text",
+        [ParserPart("content.txt", data=extracted_text.encode())],
+        {"truncated": stats.truncated, "total_pages": stats.page_count, "pages_included": stats.pages_included},
     )
 
 
-def _normalize_image(file_path: Path, limits: ParserLimits) -> list[bytes]:
+def _normalize_image(file_path: Path) -> tuple[list[bytes], list[tuple[int, int]]]:
     try:
-        with Image.open(file_path) as image:
-            frame_count = getattr(image, "n_frames", 1)
-            if frame_count > 1 and image.format != "TIFF":
-                raise ParserFailure("Only TIFF images may contain multiple frames")
-            if frame_count > MAX_IMAGE_BLOCKS:
-                raise ParserFailure(f"Image has more than {MAX_IMAGE_BLOCKS} frames")
-            total_pixels = 0
-            total_bytes = 0
-            images: list[bytes] = []
-            for frame_index in range(frame_count):
-                image.seek(frame_index)
-                if image.mode.startswith("I") or image.mode == "F":
-                    raise ParserFailure("Image stores more than 8 bits per channel")
-                frame_pixels = image.width * image.height
-                if frame_pixels > MAX_DECODED_IMAGE_PIXELS:
-                    raise ParserFailure(f"Image decodes to more than {MAX_DECODED_IMAGE_PIXELS} pixels")
-                total_pixels += frame_pixels
-                if total_pixels > MAX_TOTAL_DECODED_IMAGE_PIXELS:
-                    raise ParserFailure(
-                        f"Image decodes to more than {MAX_TOTAL_DECODED_IMAGE_PIXELS} pixels across frames"
-                    )
-                normalized = image.convert("RGBA") if image.has_transparency_data else image.convert("RGB")
-                output = io.BytesIO()
-                normalized.save(output, format="PNG", optimize=False)
-                data = output.getvalue()
-                total_bytes += len(data)
-                if total_bytes > limits.max_output_bytes:
-                    raise ParserFailure("Decoded image exceeds the parser output limit", code="output_too_large")
-                images.append(data)
-    except ParserFailure:
-        raise
+        return image_file_pictures(file_path, reencode=True)
+    except ValueError as exc:
+        raise ParserFailure(str(exc)) from exc
     except Exception as exc:
         raise ParserFailure(f"File is not a valid image: {exc}") from exc
-    return images
 
 
 def _is_zip_junk_member(member_name: str) -> bool:
@@ -659,13 +573,13 @@ def parse_file(
         kind, parts, metadata = _parse_pdf(file_path, force_ocr, limits)
         result = ParserResult(file_type, detection_source, kind, parts, metadata)
     elif file_type == "image":
-        images = _normalize_image(file_path, limits)
+        images, grids = _normalize_image(file_path)
         result = ParserResult(
             file_type,
             detection_source,
             "images",
-            [ParserPart(f"page-{index}.png", data=image) for index, image in enumerate(images, 1)],
-            {"total_pages": len(images)},
+            [ParserPart(f"page-{index}", data=image) for index, image in enumerate(images, 1)],
+            {"total_pages": len(grids), "page_grids": [list(grid) for grid in grids]},
         )
     elif file_type == "docx":
         text, truncated, tokens = _parse_docx(file_path, limits.max_tokens)

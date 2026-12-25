@@ -78,9 +78,6 @@ Starts PostgreSQL, the API server with its browser, and the web UI.
   <Step title="Set your LLM key">
     In `.env`, enable one provider and set `LLM_KEY` to its model (see [Set up an LLM provider](#set-up-an-llm-provider)).
   </Step>
-  <Step title="Clear the UI's placeholder key">
-    In `skyvern-frontend/.env`, set `VITE_SKYVERN_API_KEY=` (empty). The UI then reads the key the server generates. If you leave `YOUR_API_KEY` there, the UI sends it as is and every request fails.
-  </Step>
   <Step title="Start">
     ```bash
     docker compose up -d
@@ -218,6 +215,38 @@ Skyvern doesn't block requests to internal addresses by default, so it reaches a
 <Warning>
 Whoever can start a task chooses the URLs Skyvern opens and fetches. If you share a server with people you don't trust, turn URL validation on.
 </Warning>
+
+## Code blocks
+
+[Code blocks](/reference/blocks#code) are on by default. On a self-hosted server, their Python runs in the server's own process.
+
+<Warning>
+Skyvern refuses some page operations in a Code block, but that doesn't make it a sandbox. Let only people you trust write Code blocks, or turn them off with `CODE_BLOCK_MODE=disabled`.
+</Warning>
+
+### Calls that are not supported
+
+A Code block that uses one of these calls fails with an error that says what is not supported.
+
+| Instead of | Use |
+|---|---|
+| `download.save_as(path)` | `name = await click_and_claim_download(page, selector)`. It clicks the element, saves the file with the run's downloaded files and returns its name. |
+| Reading or writing a file through `download.path()` | `result = await read_document_text(name)`, with the name from `click_and_claim_download`. `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](/reference/blocks#file-parser) block. |
+| A file path in `page.set_input_files`, `locator.set_input_files`, `file_chooser.set_files` or `locator.drop` | `await attach_authorized_file(page, file, selector)`, where `file` is a `file_url` input or a download. Or pass the content: `{"name": "a.csv", "mimeType": "text/csv", "buffer": data}`. |
+| `path=` in `screenshot`, `pdf` or `storage_state` | The same call without `path`, which returns the content. |
+| `path=` in `add_script_tag`, `add_style_tag`, `add_init_script`, `route.fulfill` or `page.screencast.start` | The content itself, with `content=`, `script=` or `body=`. For `screencast.start`, leave `path` out. |
+| A file path in `page.context.set_storage_state` | The data itself: `{"cookies": [...], "origins": [...]}`. |
+| `page.context.request.post`, `put`, `patch`, `delete`, `head`, `fetch`, and `route.fetch` | An [HTTP Request](/reference/blocks#http-request) block, or `fetch()` in `page.evaluate`. `page.context.request.get(url)` works. |
+| `page.context.browser` | `page` or `page.context`. |
+| `page.context.new_cdp_session(page)` | `page.evaluate(...)`. |
+| `route_from_har(...)` | `page.route(...)` with `route.fulfill(body=...)`. |
+| `page.context.tracing` | No replacement. |
+| `page.goto(...)` to an address that isn't a web address, such as `file:` or `chrome:` | A web address. |
+| Reading or changing the content of a tab that shows a browser page, an extension or a local file | No replacement. Its address, title, `goto(...)` and `close()` work. |
+| Setting an attribute of a page object, such as `page.x = 1` | A variable. |
+| Reading an object's attributes in a `match` pattern, unless the block defines the class itself | An `if` statement. |
+
+A `{{ }}` reference in the code can fill in a plain value only. See [Code](/reference/blocks#code).
 
 ## Google integrations
 

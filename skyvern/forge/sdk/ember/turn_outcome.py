@@ -111,10 +111,7 @@ def connected_account_choice_context(
             "connection_id": explicit_selected_connection_id,
             "provider": explicit_selected_connection_provider,
             "state": "active",
-            # A Nango account reports no scopes, so they read as unknown rather than none.
-            "scopes_granted": None
-            if explicit_selected_connection_provider == "nango"
-            else list(explicit_selected_connection_scopes),
+            "scopes_granted": list(explicit_selected_connection_scopes),
         }
     return json.dumps(payload, separators=(",", ":"))
 

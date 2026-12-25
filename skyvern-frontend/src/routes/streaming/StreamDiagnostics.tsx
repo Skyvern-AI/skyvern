@@ -37,6 +37,11 @@ const STREAM_STARTING_DIAGNOSTIC: StreamDiagnostic = {
   pending: true,
 };
 
+const STREAM_ERROR_DIAGNOSTIC: StreamDiagnostic = {
+  title: "The stream hit a snag",
+  detail: "The connection ran into a network or server error.",
+};
+
 const EXTERNAL_BROWSER_DIAGNOSTIC: StreamDiagnostic = {
   title: "Live view is not available for a registered external browser.",
 };
@@ -128,6 +133,7 @@ function StreamStatusPanel({
 export {
   EXTERNAL_BROWSER_DIAGNOSTIC,
   SCREENSHOT_PANEL_CLASS,
+  STREAM_ERROR_DIAGNOSTIC,
   STREAM_STARTING_DIAGNOSTIC,
   StreamStatusPanel,
 };

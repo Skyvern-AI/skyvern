@@ -35,8 +35,6 @@ Every integration with a **Connect**, **Configure** or **Set up →** button is 
 | Power BI | Workspace | Run read-only DAX queries against Power BI datasets. New connections are unavailable. | **Request →** |
 | Gmail | Communication | Read emails, including verification codes, send emails, and label, archive, move or mark emails read from your agents | **Connect** |
 | Outlook | Communication | Find verification codes, read and send email, add categories, archive, move or mark email read | **Connect** |
-| Twilio | Communication | Deliver SMS 2FA codes from your Twilio numbers to runs | **Request access** |
-| Skyvern SMS Number | Communication | Get a dedicated phone number for SMS 2FA codes | **Configure**, or **Request access** where your organization doesn't have it |
 | [Email forwarding](/credentials#forward-email-to-skyvern) | Communication | Receive verification emails without connecting a mailbox, on plans that include it | **Manage forwarding** |
 | 1Password | Credentials | Use logins from your 1Password vaults | **Configure** |
 | Bitwarden | Credentials | Use logins from your Bitwarden vault | **Configure** |
@@ -67,21 +65,21 @@ Google Sheets, Google Drive, Gmail, Google Calendar and Outlook connect through 
   </Step>
 </Steps>
 
-A Google account you connect is shared with your organization: every member sees it and can pick it, and every run in the organization can use it. Its row names who connected it, as in **Shared with organization · connected by you**. To keep an account for your own runs, connect it and then choose **Make personal**, described in [Manage a connected account](#manage-a-connected-account). Other members don't see a personal account.
+A Google or Microsoft account you connect is shared with your organization: every member sees it and can pick it, and every run in the organization can use it. Its row names who connected it, as in **Shared with organization · connected by you**. To keep an account for your own runs, connect it and then choose **Make personal**, described in [Manage a connected account](#manage-a-connected-account). Other members don't see a personal account.
 
-An account whose row doesn't read **Shared with organization** is personal. That includes accounts connected in December 2026, before sharing became the default; the person who connected one can share it. With [role-based access control](/cloud/account#roles) on, a new account is shared only if your role may share accounts. In a personal workspace every run can use every connected account, so there is nothing to share.
+An account whose row doesn't read **Shared with organization** is personal. That includes Google accounts connected in December 2026, before sharing became the default, and Outlook accounts that could already send or organize mail when sharing came to Outlook; the person who connected one can share it. An Outlook account you first connect with permission to send or organize mail, from an agent's step or an Ember card, also starts personal until you share it. With [role-based access control](/cloud/account#roles) on, a new account is shared only if your role may share accounts. In a personal workspace every run can use every connected account, so there is nothing to share.
 
 A run started with an API key, or by a schedule made with one, can use only accounts shared with the organization, even when the key is tied to a member. On a personal account, a block that names the account fails, and its error says how to fix it. Email-based 2FA reads only accounts the run can use, so on a personal account it finds no code and times out.
 
 <a id="who-a-run-acts-for" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
 
-Any other run uses a personal Google account only for the person it acts for, and only if that person, signed in to the app, saved the version of the agent the run uses. A save made with an API key, a restored version or a copied agent doesn't count. The run acts for:
+Any other run uses a personal Google or Outlook account only for the person it acts for, and only if that person, signed in to the app, saved the version of the agent the run uses. A save made with an API key, a restored version or a copied agent doesn't count. The run acts for:
 
 - whoever started it in the app;
 - for a schedule, whoever last created or changed the schedule;
 - for an [event trigger](/cloud/studio#triggers), whoever created the trigger or last changed its mapping or rotated its secret.
 
-If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal account only when you approve it on the **Couldn't test** card.
+If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal Google account only when you approve it on the **Couldn't test** card.
 
 Accounts of the earlier **Connected Gmail** and **Connected Google Drive** types no longer work, and the Integrations page no longer lists them. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent. A Gmail block that still names an old account reads **Saved Gmail account is unavailable. Pick another account.** For each Gmail trigger that reads the old account, note its settings, delete it, and add it again with the new account and those settings. You can't change the account of an existing trigger. The new trigger checks only mail that arrives after it is turned on.
 
@@ -142,9 +140,17 @@ The running filter's page carries the same switch, named **Unsubscribe me from n
 
 **Daily summary**
 
-While **Send me a daily summary at** is ticked, Skyvern puts one summary into your inbox each day at the hour you pick, as an unread email with the subject **Daily Skyvern Email Filter Summary** and the number of emails archived. It covers the emails archived in the last two days that no earlier summary listed, up to 50 of them, newest first, each with its sender, its subject and a **Not spam** link that returns that email to your inbox. **See everything that was archived** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. On a day with nothing archived, the summary says so and tells you how many new emails Skyvern checked and left in your inbox. Its link then reads **See what Skyvern kept and why**.
+While **Send me a daily summary at** is ticked, Skyvern puts one summary into your inbox each day at the hour you pick, as an unread email with the subject **Daily Skyvern Email Filter Summary** and the number of emails archived. It covers the emails archived in the last two days that no earlier summary listed. Each conversation has one line that says who wrote and what they want.
 
-The running filter's page carries the same line, so you can change the hour or turn the summary off there. After a change, the next summary comes at the new hour. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
+- **Worth a look** comes first: emails that you may want back.
+- The other lines are grouped by kind, for example **Job seekers and recruiters**.
+- **Fakes that use your name or a teammate's** also shows each sender's address.
+
+**Open** shows the email in Gmail on a computer, and **Phone** on a phone. **Not spam** returns it to your inbox. Fakes have no **Not spam** link. If the sender has an unsubscribe page, **Unsubscribe** opens it.
+
+**See all archived emails** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. On a day with nothing archived, the summary says so and tells you how many new emails Skyvern checked and left in your inbox. Its link then reads **See what Skyvern kept and why**.
+
+**Send me a daily summary at** is also on the running filter's page, so you can change the hour or turn the summary off there. After a change, the next summary comes at the new hour: on the same day when that hour is still to come, even if one already came at the old hour. A second summary on one day lists no email an earlier summary listed. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
 
 **What it does in Gmail**
 
@@ -192,16 +198,15 @@ How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](
 
 ### Outlook
 
-An Outlook account starts with read access. On the account row, click **Enable email organization** to let agents add categories, archive, move or mark email read. Click **Enable sending** to let agents send mail. Approve each permission with Microsoft. The account keeps its other permissions and its existing workflows.
+An Outlook account starts with read access. On the account row, click **Enable email organization** to let agents add categories, archive, move or mark email read. Click **Enable sending** to let agents send mail. To send more than 2 MB of attachments, the account needs both. Approve each permission with Microsoft. The account keeps its other permissions and its existing workflows.
 
-A run can organize mail only in an account connected by the person the run [acts for](#who-a-run-acts-for). API-key runs and Ember test runs cannot organize Outlook mail.
+On an account shared with your organization, turning on either permission gives it to every run in the organization, including runs started with an API key. The page asks you to confirm first. If your role can't share accounts, choose **Make personal** before you turn it on.
 
-An Outlook block sends only from an account connected by the person the run [acts for](#who-a-run-acts-for), so its **Send email** picker lists only accounts you connected. A run that can't send stops before sending, with one of these messages:
+Any run in the organization can read, send and organize mail with a shared account that has the permission. With a personal account, only a run that [acts for](#who-a-run-acts-for) the person who connected it can. An Ember test run, or a run it starts, never sends or organizes Outlook mail. A run that can't send stops before sending, with one of these messages:
 
 | Run | Message |
 |---|---|
-| Started with an API key | Outlook email cannot be sent from this type of run, including API-key runs. Nothing was sent. |
-| The agent or schedule was last saved by someone else | Open and save the workflow or schedule before sending Outlook email. Nothing was sent. |
+| Can't use a personal account, such as a run started with an API key | The message says that **this Microsoft account is personal** and how to fix it, and ends with **Nothing was sent.** |
 | An Ember test run | Outlook email cannot be sent from this test run. Nothing was sent. |
 
 ### Manage a connected account
@@ -210,8 +215,8 @@ Open an integration's row under **Connected** to see its accounts. The badge on 
 
 - **Add another account**: click **Add another Gmail account** (or the matching name) to connect a second inbox or Google account.
 - **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker. A picker that lists addresses shows an account that has its integration's name, such as "Outlook 2", by its address alone. Renaming still needs a name.
-- **Share with organization** (a personal Google account): the **...** menu shows it only to the person who connected the account. With role-based access control on, their role also needs the right to share. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. Those runs may read, send and organize the account's mail and change its Drive and Sheets files. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account that someone else connected.
-- **Make personal** (a Google account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. You can share the account again with **Share with organization**.
+- **Share with organization** (a personal Google or Microsoft account): the **...** menu shows it only to the person who connected the account. With role-based access control on, their role also needs the right to share. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. With a Google account, those runs may read, send and organize its mail and change its Drive and Sheets files. With a Microsoft account, they may use every permission the account was granted, including sending email as the mailbox if you turned sending on. A Power BI account is never shared. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account that someone else connected.
+- **Make personal** (a Google or Microsoft account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. You can share the account again with **Share with organization**.
 - **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. **Send email** stays disabled for an account with no address on record; hovering it shows **Reconnect this account before enabling sending.** Reconnect the account first.
 - To organize mail in [Gmail](#gmail) or [Outlook](#outlook), click **Enable email organization**.
 - **Turn on sending** (Outlook): click **Enable sending**. See [Outlook](#outlook).
@@ -414,7 +419,7 @@ The four **Credentials** rows let agents log in with secrets you already keep el
 | 1Password | **Service Account Token** (starts with `ops_`). The dialog walks you through creating one. |
 | Bitwarden | **Email** and **Master Password** of the Bitwarden account. |
 | Azure Key Vault | **Tenant ID**, **Client ID** and **Client Secret** of an app registration that can read the vault. |
-| Custom Credential Service | **API Base URL** and **API Token** of your service. Click **Test Connection** before you save. |
+| Custom Credential Service | **API Base URL**, which must start with `https://`, and **API Token** of your service. Click **Test Connection** before you save. |
 
 For 1Password, Skyvern checks the token against 1Password before it saves it. A token that 1Password rejects, or that takes more than ten seconds to check, is not saved: the reason appears under **Service Account Token** and the token you had keeps working.
 

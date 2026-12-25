@@ -3577,6 +3577,7 @@ class RawSkyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3654,6 +3655,9 @@ class RawSkyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3682,6 +3686,7 @@ class RawSkyvern:
                 "needs_live_view": needs_live_view,
                 "bot_protection": bot_protection,
                 "enable_external_downloads": enable_external_downloads,
+                "egress_route_id": egress_route_id,
             },
             headers={
                 "content-type": "application/json",
@@ -10441,6 +10446,7 @@ class AsyncRawSkyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -10518,6 +10524,9 @@ class AsyncRawSkyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -10546,6 +10555,7 @@ class AsyncRawSkyvern:
                 "needs_live_view": needs_live_view,
                 "bot_protection": bot_protection,
                 "enable_external_downloads": enable_external_downloads,
+                "egress_route_id": egress_route_id,
             },
             headers={
                 "content-type": "application/json",

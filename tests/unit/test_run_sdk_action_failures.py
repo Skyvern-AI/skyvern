@@ -27,6 +27,7 @@ from skyvern.exceptions import (
     TaskTerminationError,
 )
 from skyvern.forge import app as forge_app
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.enums import TaskType
@@ -432,8 +433,9 @@ async def test_handler_returns_422_when_browser_state_page_is_missing(
     [
         RuntimeError("db connection pool exhausted"),
         FailedToTakeScreenshot(error_message="Page.screenshot: Target crashed"),
+        LLMProviderErrorRetryableTask("TEST_LLM"),
     ],
-    ids=["unknown-error", "renderer-crash"],
+    ids=["unknown-error", "renderer-crash", "llm-provider-outage"],
 )
 async def test_handler_propagates_server_side_failures(
     mock_request: Any, mock_organization: Any, mock_app: Any, error: Exception

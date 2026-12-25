@@ -55,7 +55,7 @@ from skyvern.forge.taskv3.goal_check import (
     TERMINATE_PREMISE_PROMPT_NAME,
     UNLISTED_REASK_PROMPT_NAME,
 )
-from skyvern.forge.taskv3.goal_composition import CodeTypedValue, StartingPage
+from skyvern.forge.taskv3.goal_composition import CodeTypedValue, GoalSources, StartingPage
 from skyvern.forge.taskv3.llm_call_params import reasoning_effort_with_summary
 from skyvern.forge.taskv3.loop import (
     BROWSER_LOST_GUARD,
@@ -1176,7 +1176,7 @@ _SIGNED_START = (
 @pytest.mark.parametrize(
     ("starting_page", "fact"),
     [
-        (StartingPage(status=404), "The starting page answered HTTP 404."),
+        (StartingPage(status=404), "The starting page first answered HTTP 404. That is the first response only."),
         (
             StartingPage(
                 error=FailedToNavigateToUrl(
@@ -2286,8 +2286,8 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     applied: list[tuple[list[str], object]] = []
     audit = object()
 
-    async def hook(parameters: Any, *, goal: str, organization_id: Any, step: Any) -> object:
-        hook_calls.append({"parameters": parameters, "goal": goal})
+    async def hook(parameters: Any, *, goal: str, organization_id: Any, step: Any, **kwargs: Any) -> object:
+        hook_calls.append({"parameters": parameters, "goal": goal, **kwargs})
         return audit
 
     def spy(tools: list[Any], answer_audit: Any, **_kwargs: Any) -> None:
@@ -2296,24 +2296,54 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_answer_basis_audit", hook)
     monkeypatch.setattr(engine_mod, "apply_answer_basis_audit", spy)
     signed = "https://files.example.test/uploads/deadbeef/resume.pdf?token=eyJhbGciOiJIUzI1NiJ9.c2lnbmVk.QQ"
-    for page_free in (False, True):
+    cover = "https://files.example.test/uploads/cafef00d/cover.pdf?token=placeholder-signature"
+    # Two URLs in one page value, the second JSON-quoted: the quoted span carries \n and \" escapes.
+    page_value = json.dumps(f"{signed}\n{json.dumps(cover)}", ensure_ascii=False)
+    page_goal = GoalSources(owner={"navigation_goal": ["Apply with the file "]}, page={"navigation_goal": [signed]})
+    callers = []
+    for page_free, untrusted, sources in (
+        (False, False, None),
+        (True, False, None),
+        (False, True, None),
+        (False, True, page_goal),
+    ):
+        callers.append(_ScriptedCaller([[("finish", {"status": "completed", "reason": "ok"})]]))
         await run_task_v3_agent_loop(
             page_provider=_fixed_page_provider(_FakePage()),
-            llm_caller=_ScriptedCaller([[("finish", {"status": "completed", "reason": "ok"})]]),
-            goal="Apply.",
+            llm_caller=callers[-1],
+            goal=f"Apply with the file {signed}",
             goal_instructions="Answer citizenship from the resume.",
             parameters={"resume": "text", "file": signed},
             page_free=page_free,
+            unlisted_reask_instructions_untrusted=untrusted,
+            presented_goal=f"PAGE NOTE Apply with the files ⟦{page_value}⟧" if sources else None,
+            goal_sources=sources,
         )
 
-    # Only the run with a page is audited, and its judge reads the instructions beside the goal and the data with
+    # Only the runs with a page are audited, and their judge reads the instructions beside the goal and the data with
     # signed URLs masked: a raw one would hand its token to the judge's model.
-    assert len(hook_calls) == 1
-    assert hook_calls[0]["parameters"] == mask_opaque_urls({"resume": "text", "file": signed}).masked
-    assert "eyJhbGci" not in str(hook_calls[0]["parameters"]) and "text" in str(hook_calls[0]["parameters"])
-    assert "Apply." in hook_calls[0]["goal"] and "Answer citizenship from the resume." in hook_calls[0]["goal"]
+    assert len(hook_calls) == 3
+    masked = mask_opaque_urls({"resume": "text", "file": signed}).masked
+    assert hook_calls[0]["parameters"] == masked and "goal_sources" not in hook_calls[0]
+    assert "eyJhbGci" not in str(hook_calls[0]) and "text" in str(hook_calls[0]["parameters"])
+    assert "Answer citizenship from the resume." in hook_calls[0]["goal"]
     assert "click" in applied[0][0] and applied[0][1] is audit
     assert applied[1][1] is None
+    # A system prompt that read a page-derived value, and a goal part copied from a page, reach the judge apart from
+    # the owner's instructions, and never in the data that decides whether the audit runs.
+    flagged, both = hook_calls[1], hook_calls[2]
+    assert flagged["parameters"] == both["parameters"] == masked
+    assert flagged["goal_sources"].page == {"workflow_system_prompt": ["Answer citizenship from the resume."]}
+    assert "Answer citizenship" not in str(flagged["goal_sources"].owner)
+    assert list(both["goal_sources"].owner) == ["navigation_goal"] and "eyJhbGci" not in str(both["goal_sources"])
+    assert set(both["goal_sources"].page) == {"navigation_goal", "workflow_system_prompt"}
+    # Only the acting model reads the presented goal.
+    first_turns = [str(caller.message_history[:2]) for caller in callers]
+    assert "PAGE NOTE" in first_turns[3] and not any("PAGE NOTE" in turn for turn in first_turns[:3])
+    # Signed URLs quoted inside a page span are masked to their own tokens; only the page-free run keeps them verbatim.
+    assert ["eyJhbGci" in turn for turn in first_turns] == [False, True, False, False]
+    assert all(OpaqueUrlRefs(masked=None, refs={}).derive(url) in first_turns[3] for url in (signed, cover))
+    assert "PAGE NOTE" not in both["goal"]
 
 
 @pytest.mark.asyncio
@@ -2758,7 +2788,7 @@ async def _system_prompt_for_run() -> str:
     return next(m for m in outcome.messages if m.get("role") == "system")["content"]
 
 
-_SYSTEM_PROMPT_SHA256 = "aa708d82a5277e0f6f554345aad8a3a2a5bc672473c4f4331e5547918ce75bc9"
+_SYSTEM_PROMPT_SHA256 = "168e61e586df46b448995f2c475be219d11fbb8801a0bac114d6bec7dbdddecc"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
 
 
@@ -2788,17 +2818,24 @@ async def test_system_prompt_adds_no_submit_pressure() -> None:
     assert "every required field holds its intended value" in contract
     no_submit = "Do not submit forms or take irreversible actions unless the goal explicitly instructs it."
     assert no_submit in system_prompt
-    # Pinned as a literal so an edit weakening SYSTEM_PROMPT cannot pass by weakening the constant too.
-    do_not_invent = (
-        "Do not invent sensitive or identifying values (government IDs, financial details, or "
-        "legal/eligibility attestations); if one of those is required and not provided, stop and report it "
-        "rather than guessing."
+    # Pinned as literals so an edit weakening SYSTEM_PROMPT cannot pass by weakening the constant too.
+    never_generated = (
+        "Never invent government IDs, financial or payment details beyond a pay expectation, or credentials and "
+        "secrets, whatever the instructions say; enter them only as the task gives them."
     )
-    assert do_not_invent in system_prompt
-    # Operator ruling 2026-09-30: the one date-of-birth default, and the contact values it never extends to.
+    assert never_generated in bullet
+    # Without the owner's direction or permission a sensitive or identifying value is still not invented, and a
+    # required one still stops.
+    assert "Do not invent sensitive or identifying values" in bullet
+    required_stop = (
+        "If a required field gets no value under these rules, stop and report the field and why: the instructions "
+        "forbid generating it, nothing gives or allows it, or it is a kind never generated."
+    )
+    assert required_stop in bullet
+    # Operator ruling 2026-09-30: the one date-of-birth default.
     birth_year_only = (
         "If a required date-of-birth field needs a month and day and the task gives only the birth year, "
-        "enter 01/01/<year>. Never invent a street address or phone number."
+        "enter 01/01/<year>."
     )
     assert birth_year_only in bullet
 

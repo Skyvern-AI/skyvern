@@ -20,7 +20,6 @@ from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.schemas.emails import (
     GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
-    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailAttachment,
     EmailMessage,
 )
@@ -163,7 +162,7 @@ async def test_execute_reads_gmail_messages(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_use_it(
+async def test_a_connected_gmail_id_in_credential_id_says_to_connect_it_directly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=None))
@@ -171,8 +170,7 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
     misplaced = await _execute_block_for_test(_make_block(folder="INBOX", credential_id="ngc_abc"))
     unknown = await _execute_block_for_test(_make_block(folder="INBOX", credential_id="goac_gone"))
 
-    assert "credential_source to nango" in (misplaced.failure_reason or "")
-    assert "connection_id" in (misplaced.failure_reason or "")
+    assert "Connect the account directly" in (misplaced.failure_reason or "")
     assert "'goac_gone'" in (unknown.failure_reason or "") and "Google account" in (unknown.failure_reason or "")
 
     accessed: list[str] = []
@@ -203,19 +201,11 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
     assert accessed == []
 
     monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "run_not_supported")
-    result = await _execute_block_for_test(
+    retired = await _execute_block_for_test(
         _make_block(credential_source="nango", connection_id="ngc_test", organize_action="archive")
     )
-    assert not result.success
-    assert "This run cannot use Connected Gmail" in (result.failure_reason or "")
-    assert "Nothing was changed" in (result.failure_reason or "")
+    assert not retired.success and "Connect the account directly" in (retired.failure_reason or "")
     assert accessed == []
-
-    trigger_on_nango = await _execute_block_for_test(
-        _make_block(credential_source="nango", connection_id="ngc_test", organize_action="archive", trigger_email=True)
-    )
-    assert not trigger_on_nango.success
-    assert trigger_on_nango.failure_reason == TRIGGER_EMAIL_NATIVE_ONLY_REASON
 
     monkeypatch.setattr(
         google_oauth_service,
@@ -850,7 +840,7 @@ async def test_fetch_gmail_by_message_id(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("message_id", ["msg_1", " "])
-@pytest.mark.parametrize("overrides", [{"email_client": "outlook"}, {"credential_source": "nango"}])
+@pytest.mark.parametrize("overrides", [{"email_client": "outlook"}])
 async def test_fetch_by_id_rejects_unsupported_connections(overrides: dict[str, str], message_id: str) -> None:
     result = await _execute_block_for_test(_make_block(message_id=message_id, **overrides))
     assert result.success is False

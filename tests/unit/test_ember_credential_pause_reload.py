@@ -97,8 +97,10 @@ async def _turn_ctx(monkeypatch, chat_id: str, recovery_token: str, *, client_de
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_detached", [True, False])
-async def test_detached_turn_keeps_a_card_raised_after_the_stream_closed(sqlite_engine, monkeypatch, client_detached):
+@pytest.mark.parametrize(("client_detached", "redacted"), [(True, False), (False, False), (True, True)])
+async def test_detached_turn_keeps_a_card_raised_after_the_stream_closed(
+    sqlite_engine, monkeypatch, client_detached, redacted
+):
     _, client, question_ctx, _ = await setup_question_chat(sqlite_engine, monkeypatch)
     monkeypatch.setattr(app, "CACHE", _FakeCache())
     monkeypatch.setattr(
@@ -112,6 +114,15 @@ async def test_detached_turn_keeps_a_card_raised_after_the_stream_closed(sqlite_
     ctx = await _turn_ctx(
         monkeypatch, question_ctx.workflow_copilot_chat_id, recovery_token, client_detached=client_detached
     )
+    if redacted:
+        ctx.request_policy.apply_raw_secret_redacted_draft()
+        refused = await _request_credential(
+            "https://portal.example.com/signup",
+            "Create the test account",
+            ctx,
+            registration=CredentialRegistration(**_REGISTRATION),
+        )
+        assert (refused["ok"], refused["status"]) == (True, "unavailable")
     client._transport.app.add_api_route("/credential-response", routes.ember_credential_response, methods=["POST"])
     async with client:
         invocation = asyncio.create_task(_request_credential("https://portal.example.com/login", "Login", ctx))
@@ -129,6 +140,7 @@ async def test_detached_turn_keeps_a_card_raised_after_the_stream_closed(sqlite_
                 headers={"X-Ember-Credential-Recovery-Token": recovery_token},
             )
             [card] = history.json()["pending_credential_requests"]
+            assert card["registration"] is None
             accepted = await client.post(
                 "/credential-response",
                 json={
@@ -468,6 +480,7 @@ async def test_signing_in_survives_a_reload_and_done_resumes_the_same_call_with_
                 "host": "portal.example.com",
                 "browser_profile_id": None,
                 "site_question": None,
+                "email_setup": None,
             }
             failed = await client.post("/credential-response", json={**body, "action": "signed_in"})
             assert failed.json()["result"] == "save_failed"

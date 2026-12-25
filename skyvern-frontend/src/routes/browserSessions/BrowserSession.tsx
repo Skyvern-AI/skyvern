@@ -8,6 +8,7 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
 
 import { cn } from "@/util/utils";
 
@@ -174,7 +175,10 @@ function BrowserSession() {
     );
   }
 
-  if (query.isError || !browserSession) {
+  // Any other failed poll keeps the live view: a server restart fails one too.
+  const sessionGone =
+    isAxiosError(query.error) && query.error.response?.status === 404;
+  if (!browserSession || sessionGone) {
     return (
       <div className="h-screen w-full gap-4 p-6">
         <div className="flex h-full w-full items-center justify-center">

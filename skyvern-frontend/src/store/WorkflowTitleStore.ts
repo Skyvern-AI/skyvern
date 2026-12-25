@@ -17,7 +17,7 @@ const DEFAULT_WORKFLOW_TITLES: readonly string[] = [
 
 // "" is the pre-hydration state, before initializeTitle runs — an unnamed agent for
 // every purpose here, so a title arriving mid-hydration is applied rather than dropped.
-const isDefaultTitle = (title: string) =>
+export const isDefaultTitle = (title: string) =>
   title.trim() === "" || DEFAULT_WORKFLOW_TITLES.includes(title.trim());
 
 type MetadataEditOptions = { fromYamlCommit?: boolean; source?: "workflow" };

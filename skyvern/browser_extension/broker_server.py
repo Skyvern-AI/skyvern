@@ -44,6 +44,7 @@ from skyvern.browser_extension.broker_protocol import (
     SHEDDABLE_EVENT_METHODS,
     TAB_REQUEST_QUEUE_WAIT_SECONDS,
     encode_frame,
+    enlarge_send_buffer,
     error_frame,
     event_frame,
     is_valid_nonce,
@@ -387,6 +388,8 @@ class BrowserExtensionBrokerServer:
                     limit=OPERATION_FRAME_LIMIT + 4,
                     start_serving=False,
                 )
+                for listener in self._control_server.sockets:
+                    enlarge_send_buffer(listener)
                 os.chmod(self.paths.control_socket, 0o600)
                 self._validate_control_socket()
             except BaseException:

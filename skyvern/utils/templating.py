@@ -5,7 +5,8 @@ from collections.abc import Iterable
 from typing import Any, Callable
 
 from jinja2 import StrictUndefined, UndefinedError, meta, nodes
-from jinja2.sandbox import SandboxedEnvironment
+from jinja2.sandbox import ImmutableSandboxedEnvironment, SandboxedEnvironment
+from pydantic import BaseModel
 
 # A whole value that is one bare parameter reference. Arbitrary Jinja expressions (e.g. "{{ 7*7 }}") do not match,
 # so a secret that merely looks like a template is treated as a literal and never rendered.
@@ -22,8 +23,30 @@ def is_full_template_reference(value: str | None) -> bool:
     return isinstance(value, str) and bool(_FULL_TEMPLATE_REFERENCE_RE.fullmatch(value))
 
 
+_WHOLE_FIELD_INPUT_RE = re.compile(r"\s*\{\{\s*([^\W\d]\w*)\s*\}\}\s*|([^\W\d]\w*)")
+
+
+def whole_field_input(value: object) -> str | None:
+    """The key of the input that is the whole field ("{{ key }}" or bare), so a blank input makes the field blank."""
+    match = _WHOLE_FIELD_INPUT_RE.fullmatch(value) if isinstance(value, str) else None
+    return match.group(1) or match.group(2) if match else None
+
+
 class Constants:
     MissingVariablePattern = var_pattern = r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_.\[\]'\"]*)\s*\}\}"
+
+
+class WorkflowSandboxedEnvironment(SandboxedEnvironment):
+    """The sandbox for every template a workflow author writes: of a Pydantic model it reads the fields only."""
+
+    def is_safe_attribute(self, obj: Any, attr: str, value: Any) -> bool:
+        if isinstance(obj, BaseModel):
+            return attr in type(obj).model_fields
+        return super().is_safe_attribute(obj, attr, value)
+
+
+class ImmutableWorkflowSandboxedEnvironment(WorkflowSandboxedEnvironment, ImmutableSandboxedEnvironment):
+    pass
 
 
 _JINJA_TAG_CLOSERS = {"{%": "%}", "{#": "#}"}
@@ -101,7 +124,7 @@ def get_missing_variables(template_source: str, template_data: dict) -> set[str]
     # quick check - catch top-level undefineds. Sandboxed so that rendering
     # untrusted source below cannot reach attribute-access SSTI gadgets
     # (e.g. {{ ''.__class__.__mro__ }}) — SandboxedEnvironment raises SecurityError.
-    env = SandboxedEnvironment(undefined=StrictUndefined)
+    env = WorkflowSandboxedEnvironment(undefined=StrictUndefined)
     ast = env.parse(template_source)
     undeclared_vars = meta.find_undeclared_variables(ast)
     missing_vars = undeclared_vars - set(template_data.keys())

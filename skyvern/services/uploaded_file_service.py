@@ -629,10 +629,9 @@ async def assert_files_attachable(*, file_ids: list[str], organization_id: str) 
     requested = list(dict.fromkeys(file_ids))
     if not requested:
         return
-    live = await app.DATABASE.uploaded_files.get_uploaded_files_by_ids(
+    attachable = await app.DATABASE.uploaded_files.get_attachable_uploaded_file_ids(
         file_ids=requested, organization_id=organization_id
     )
-    attachable = {uploaded_file.file_id for uploaded_file in live if uploaded_file.run_id is None}
     unattachable = [file_id for file_id in requested if file_id not in attachable]
     if unattachable:
         raise FileNotAttachable(unattachable)

@@ -28,7 +28,6 @@ import structlog
 from agents import FunctionTool
 from agents.tool_context import ToolContext
 from jinja2 import StrictUndefined
-from jinja2.sandbox import SandboxedEnvironment
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -86,6 +85,7 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, Workf
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.proxy_pinning import render_proxy_observability_value
 from skyvern.services import workflow_run_group_service as group_service
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.webeye.browser_engine import SKYCDP_ENGINE_NAME, BrowserEngineMetadata, BrowserEngineSelection
 from skyvern.webeye.utils import page as page_module
 from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
@@ -433,7 +433,7 @@ def use_templating_strictness(monkeypatch: pytest.MonkeyPatch, strictness: str) 
     monkeypatch.setattr(settings, "WORKFLOW_TEMPLATING_STRICTNESS", strictness)
     if strictness != "strict":
         return
-    env = SandboxedEnvironment(undefined=StrictUndefined)
+    env = WorkflowSandboxedEnvironment(undefined=StrictUndefined)
     env.filters["json"] = block_module._json_type_filter
     globals_free_env = env.overlay()
     globals_free_env.globals = {}

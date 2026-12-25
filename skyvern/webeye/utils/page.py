@@ -19,13 +19,13 @@ from html import escape
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 import structlog
 from opentelemetry import trace as otel_trace
 from PIL import Image
 from playwright._impl._errors import Error as PlaywrightError
-from playwright.async_api import ElementHandle, Frame, Locator, Page
+from playwright.async_api import CDPSession, ElementHandle, Frame, Locator, Page
 
 from skyvern.config import settings as readiness_settings
 from skyvern.constants import PAGE_CONTENT_TIMEOUT, SKYVERN_DIR
@@ -1146,6 +1146,7 @@ class _CaptureDeadline:
     animations: Literal["allow", "disabled"] = "disabled"
     record_health: bool = True
     primary_stalled: bool = False
+    on_unanswered: Callable[[UnansweredRawCapture], None] | None = None
 
     def remaining_ms(self) -> int:
         # Never 0: Playwright reads a zero timeout as no timeout at all.
@@ -1512,6 +1513,104 @@ class _RescueTimedOut:
 _RESCUE_TIMED_OUT = _RescueTimedOut()
 
 
+_T = TypeVar("_T")
+
+
+async def _wait_out(task: asyncio.Future[_T]) -> bool:
+    """Wait for ``task`` without cancelling it and retrieve its outcome; returns whether the waiter was cancelled."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            cancelled = True
+    if not task.cancelled():
+        task.exception()
+    return cancelled
+
+
+async def _detach_rescue_session(
+    session: CDPSession,
+    *,
+    page: Page,
+    engine_selection: BrowserEngineSelection | None,
+    timeout: float,
+    record_health: bool,
+) -> None:
+    """Detach on its own bound, since cancelling it sooner would leave a wedged session open browser-side. A cancelled
+    health-silent caller waits it out through repeated cancellation; any other caller drains it once."""
+    failure_log = LOG.warning if record_health else LOG.info
+
+    async def detach_with_observation() -> None:
+        detach_start = time.time()
+        try:
+            await asyncio.wait_for(session.detach(), timeout=timeout)
+        except Exception as exc:
+            # Same precedence as the capture/rescue classifier: a selected-engine target closure
+            # is TARGET_CLOSED, else a builtin/selected-engine timeout is TIMEOUT, else ERROR.
+            if _is_screenshot_target_closed(exc, engine_selection) or page.is_closed():
+                detach_outcome = ScreenshotOutcome.TARGET_CLOSED
+            elif isinstance(exc, TimeoutError) or is_engine_timeout(exc, engine_selection):
+                detach_outcome = ScreenshotOutcome.TIMEOUT
+            else:
+                detach_outcome = ScreenshotOutcome.ERROR
+            failure_log(
+                "Raw CDP rescue screenshot detach failed",
+                **_screenshot_observation_fields(
+                    primitive=ScreenshotPrimitive.CDP_RESCUE,
+                    stage=ScreenshotStage.DETACH,
+                    outcome=detach_outcome,
+                    elapsed_ms=(time.time() - detach_start) * 1000,
+                    timeout_budget_ms=timeout * 1000,
+                ),
+            )
+            raise
+
+    detach_task = asyncio.create_task(detach_with_observation())
+    if record_health:
+        with contextlib.suppress(Exception):
+            try:
+                await asyncio.shield(detach_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await detach_task
+                raise
+        return
+    if await _wait_out(detach_task):
+        raise asyncio.CancelledError
+
+
+@dataclasses.dataclass(eq=False)
+class UnansweredRawCapture:
+    """A health-silent raw capture the browser had not answered by its deadline, still attached on its CDP session."""
+
+    request: asyncio.Task[dict[str, Any]]
+    session: CDPSession
+    page: Page
+    engine_selection: BrowserEngineSelection | None
+    released: bool = False
+
+    def answered(self) -> bool:
+        return self.request.done()
+
+    async def release(self) -> None:
+        """Drop the request and its late frame, then detach the session; a cancelled caller still detaches first."""
+        if self.released:
+            return
+        self.released = True
+        self.request.cancel()
+        cancelled = await _wait_out(self.request)
+        await _detach_rescue_session(
+            self.session,
+            page=self.page,
+            engine_selection=self.engine_selection,
+            timeout=_CDP_RESCUE_RAW_FIRST_DETACH_RESERVE_SECONDS,
+            record_health=False,
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 async def _cdp_rescue_screenshot(
     page: Page,
     file_path: str | None,
@@ -1531,6 +1630,8 @@ async def _cdp_rescue_screenshot(
     failure_log = LOG.warning if record_health else LOG.info
     work_end: float | None = None
     cleanup_end: float | None = None
+    on_unanswered = capture.on_unanswered if capture is not None else None
+    request: asyncio.Task[dict[str, Any]] | None = None
 
     def _fields(reached: ScreenshotStage, outcome: ScreenshotOutcome) -> dict[str, Any]:
         return _screenshot_observation_fields(
@@ -1599,7 +1700,12 @@ async def _cdp_rescue_screenshot(
                 "captureBeyondViewport": False,
                 **({} if record_health else {"optimizeForSpeed": True}),
             }
-            result = await session.send("Page.captureScreenshot", params)
+            if on_unanswered is None:
+                result = await session.send("Page.captureScreenshot", params)
+            else:
+                # Shielded so a deadline leaves the request outstanding for the caller instead of abandoning it.
+                request = asyncio.create_task(session.send("Page.captureScreenshot", params))
+                result = await asyncio.shield(request)
         stage = ScreenshotStage.VALIDATION
         data = base64.b64decode(result.get("data", ""), validate=False)
         if not data.startswith((_PNG_SIGNATURE, _JPEG_SIGNATURE)):
@@ -1627,48 +1733,37 @@ async def _cdp_rescue_screenshot(
             exc_info=record_health,
             **_fields(stage, outcome),
         )
+        if (
+            on_unanswered is not None
+            and request is not None
+            and not request.done()
+            and session is not None
+            and stage == ScreenshotStage.CAPTURE
+            and outcome == ScreenshotOutcome.TIMEOUT
+        ):
+            on_unanswered(
+                UnansweredRawCapture(request=request, session=session, page=page, engine_selection=engine_selection)
+            )
+            request = None
+            session = None
         return _RESCUE_TIMED_OUT if outcome == ScreenshotOutcome.TIMEOUT else None
     finally:
-        # Owned cleanup: detach is synchronously awaited on its reserved bound. Cancelling it sooner would leave a
-        # wedged session open browser-side.
+        cancelled = False
+        if request is not None:
+            request.cancel()
+            cancelled = await _wait_out(request)
         if session is not None:
             if cleanup_end is not None:
                 detach_timeout = max(0.0, min(detach_timeout, cleanup_end - loop.time()))
-
-            async def detach_with_observation() -> None:
-                detach_start = time.time()
-                try:
-                    await asyncio.wait_for(session.detach(), timeout=detach_timeout)
-                except Exception as exc:
-                    # Same precedence as the capture/rescue classifier: a selected-engine target closure
-                    # is TARGET_CLOSED, else a builtin/selected-engine timeout is TIMEOUT, else ERROR.
-                    if _is_screenshot_target_closed(exc, engine_selection) or page.is_closed():
-                        detach_outcome = ScreenshotOutcome.TARGET_CLOSED
-                    elif isinstance(exc, TimeoutError) or is_engine_timeout(exc, engine_selection):
-                        detach_outcome = ScreenshotOutcome.TIMEOUT
-                    else:
-                        detach_outcome = ScreenshotOutcome.ERROR
-                    failure_log(
-                        "Raw CDP rescue screenshot detach failed",
-                        **_screenshot_observation_fields(
-                            primitive=ScreenshotPrimitive.CDP_RESCUE,
-                            stage=ScreenshotStage.DETACH,
-                            outcome=detach_outcome,
-                            elapsed_ms=(time.time() - detach_start) * 1000,
-                            timeout_budget_ms=detach_timeout * 1000,
-                        ),
-                    )
-                    raise
-
-            detach_task = asyncio.create_task(detach_with_observation())
-            with contextlib.suppress(Exception):
-                try:
-                    await asyncio.shield(detach_task)
-                except asyncio.CancelledError:
-                    # Drain the owned, already-bounded cleanup before propagating cancellation.
-                    with contextlib.suppress(Exception):
-                        await detach_task
-                    raise
+            await _detach_rescue_session(
+                session,
+                page=page,
+                engine_selection=engine_selection,
+                timeout=detach_timeout,
+                record_health=record_health,
+            )
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def take_element_screenshot(
@@ -2998,12 +3093,16 @@ class SkyvernFrame:
         keep_partial_on_timeout: bool = False,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
         before_capture: Callable[[], Awaitable[None]] | None = None,
         after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         """``timeout`` (ms) is one deadline over setup, viewports, rescue and scroll restore; an ineligible
         ``scrolling_number<=0`` capture, helper cleanup and a driver ignoring its own timeout can overshoot it. On expiry with ``keep_partial_on_timeout``,
-        captured viewports are stitched and returned, not written to ``file_path``."""
+        captured viewports are stitched and returned, not written to ``file_path``; ``on_unanswered`` owns, and
+        must release, a raw capture still unanswered at the deadline."""
+        if on_unanswered is not None and (record_health or scrolling_number > 0):
+            raise ValueError("on_unanswered needs a health-silent capture of the current viewport only")
         context = BrowserRuntimeLogContext.current()
         started = _monotonic()
         partial_frames: list[tuple[bytes, int]] | None = [] if keep_partial_on_timeout else None
@@ -3018,6 +3117,7 @@ class SkyvernFrame:
                 partial_frames=partial_frames,
                 animations=animations,
                 record_health=record_health,
+                on_unanswered=on_unanswered,
                 before_capture=before_capture,
                 after_capture=after_capture,
             )
@@ -3052,12 +3152,15 @@ class SkyvernFrame:
         partial_frames: list[tuple[bytes, int]] | None = None,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
         before_capture: Callable[[], Awaitable[None]] | None = None,
         after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout / 1000
-        capture = _CaptureDeadline(at=deadline, animations=animations, record_health=record_health)
+        capture = _CaptureDeadline(
+            at=deadline, animations=animations, record_health=record_health, on_unanswered=on_unanswered
+        )
         # Outside the outer deadline: an ineligible capture keeps its full timeout and terminal mapping. An eligible
         # one ends by ``capture.at`` when Playwright honors its timeout; otherwise ``under_action_deadline`` bounds it.
         if scrolling_number <= 0:

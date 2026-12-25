@@ -762,6 +762,8 @@ class SkyvernContext:
     task_id: str | None = None
     step_id: str | None = None
     engine: RunEngine | None = None
+    # A browser block on a computer-use engine: its model drives the page, also when the run holds a desktop machine.
+    computer_use_on_page: bool = False
     typing_block: TypingBlock | None = field(default=None, repr=False, compare=False)
     workflow_id: str | None = None
     workflow_permanent_id: str | None = None

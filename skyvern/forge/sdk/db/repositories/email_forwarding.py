@@ -22,6 +22,7 @@ from skyvern.forge.sdk.encrypt.totp_fields import stored_inbound_email_fields, s
 from skyvern.forge.sdk.schemas.email_forwarding import (
     EmailConfig,
     EmailConfigInternal,
+    ForwardedMailSender,
     ForwardingAddress,
     ForwardingAddressStatus,
     ForwardingMatchMode,
@@ -694,6 +695,40 @@ class EmailForwardingRepository(BaseRepository):
                 )
             )
             return {code_id: identifier for code_id, identifier in rows if identifier}
+
+    @db_operation("get_forwarded_mail_sender")
+    async def get_forwarded_mail_sender(self, totp_code_id: str, organization_id: str) -> ForwardedMailSender | None:
+        inbox = OrganizationInboundEmailModel
+        address = OrganizationForwardingAddressModel
+        async with self.Session() as session:
+            row = (
+                await session.execute(
+                    select(
+                        inbox.from_address,
+                        inbox.original_sender,
+                        inbox.original_recipient,
+                        inbox.verdicts,
+                        address.email_address,
+                    )
+                    # The inbox has a unique index on (organization_id, external_message_id) and none on totp_code_id.
+                    .join(
+                        TOTPCodeModel,
+                        (TOTPCodeModel.organization_id == inbox.organization_id)
+                        & (TOTPCodeModel.external_message_id == inbox.external_message_id),
+                    )
+                    .join(address, address.forwarding_address_id == inbox.forwarding_address_id)
+                    .where(TOTPCodeModel.totp_code_id == totp_code_id, TOTPCodeModel.organization_id == organization_id)
+                )
+            ).first()
+        if row is None:
+            return None
+        verdicts = row.verdicts or {}
+        return ForwardedMailSender(
+            sender=verdicts.get("origin_author") or row.original_sender or row.from_address,
+            original_recipient=row.original_recipient,
+            forwarding_address=row.email_address,
+            origin_check=verdicts.get("origin_check"),
+        )
 
     @db_operation("record_inbound_email")
     async def record_inbound(

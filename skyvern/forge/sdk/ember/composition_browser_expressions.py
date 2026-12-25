@@ -193,7 +193,8 @@ _JS_NAME_FROM_CONTENT_ROLES = (
 )
 
 # Matches Playwright only for the shapes the tap test pins: hidden descendants skipped, non-inline word breaks,
-# aria-label/aria-labelledby before content, hidden references read whole, and no element read twice per name.
+# aria-label/aria-labelledby before content, hidden references read whole, ids resolved in the element's own document
+# or shadow root, and no element read twice per name.
 _JS_CONTENT_TEXT_HELPER = (
     "const hiddenForName = (el, style = getComputedStyle(el)) => "
     "  el.getAttribute('aria-hidden') === 'true' || style.display === 'none' || style.visibility !== 'visible';"
@@ -225,10 +226,18 @@ _JS_CONTENT_TEXT_HELPER = (
     "  for (let n = el; n; n = n.parentElement) { if (hiddenForName(n)) return text(el.textContent); }"
     "  return contentText(el, true, seen);"
     "};"
-    "const refsText = (el, seen) => text((el.getAttribute('aria-labelledby') || '').split(/\\s+/).map((id) => {"
-    "  const ref = id && document.getElementById(id);"
-    "  return ref && !seen.has(ref) ? refText(ref, seen) : '';"
-    "}).filter(Boolean).join(' '));"
+    "const idRoot = (el) => { const root = el.getRootNode ? el.getRootNode() : null;"
+    "  return root && root.getElementById ? root : document; };"
+    "const labelledByRefs = (el) => (el.getAttribute('aria-labelledby') || '').split(/\\s+/)"
+    "  .map((id) => id && idRoot(el).getElementById(id)).filter(Boolean);"
+    "const forLabel = (el) => {"
+    "  const id = el.getAttribute('id');"
+    "  if (!id) return null;"
+    "  try { return idRoot(el).querySelector('label[for=\"' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '\"]'); }"
+    "  catch (e) { return null; }"
+    "};"
+    "const refsText = (el, seen) => text(labelledByRefs(el)"
+    "  .map((ref) => !seen.has(ref) ? refText(ref, seen) : '').filter(Boolean).join(' '));"
 )
 
 _JS_ACCESSIBLE_NAME_HELPER = (
@@ -238,12 +247,8 @@ _JS_ACCESSIBLE_NAME_HELPER = (
     "  const seen = new Set([node]);"
     "  const labelled = refsText(node, seen);"
     "  if (labelled) return labelled;"
-    "  const id = node.getAttribute('id');"
-    "  if (id) {"
-    "    let lab = null;"
-    "    try { lab = document.querySelector('label[for=\"' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '\"]'); } catch (e) { lab = null; }"
-    "    if (lab) { const t = refText(lab, seen); if (t) return t; }"
-    "  }"
+    "  const lab = forLabel(node);"
+    "  if (lab) { const t = refText(lab, seen); if (t) return t; }"
     "  const parentLabel = node.closest ? node.closest('label') : null;"
     "  if (parentLabel) { const t = refText(parentLabel, seen); if (t) return t; }"
     "  const title = text(node.getAttribute('title'));"

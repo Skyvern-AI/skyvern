@@ -206,7 +206,8 @@ class _SessionFactory:
 
     def reading(self) -> AsyncContextManager[AsyncSession]:
         """Like calling the factory, for a scope that only reads, so ``released()`` can close its session and hand
-        the connection back to the pool. An existing ambient session is joined as it is."""
+        the connection back to the pool. A failed read also closes the session so later reads can proceed.
+        An existing ambient session is joined as it is."""
         return self._session(read_only=True)
 
     def __getattr__(self, name: str) -> Any:
@@ -324,7 +325,13 @@ class _SessionFactory:
         existing = self._session_ctx.get()
         current_task = asyncio.current_task()
         if existing is not None and current_task is not None and existing.task is current_task:
-            yield existing.session
+            try:
+                yield existing.session
+            except (SQLAlchemyError, asyncio.CancelledError):
+                # PostgreSQL rejects every later statement of a failed transaction, so the next read needs a new one.
+                if existing.read_only:
+                    await self._close(existing.session)
+                raise
             return
 
         session = self._sessionmaker()

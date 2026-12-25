@@ -1118,35 +1118,16 @@ async def test_nested_visible_frame_marker_reaches_extension_arm_with_hcaptcha_b
 
 
 @pytest.mark.asyncio
-async def test_nested_invisible_frame_marker_is_not_detected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A marker inside a child frame whose own frame element is not visible (e.g. a hidden badge frame)
-    must not count as a present challenge: no solver arm should be invoked."""
-    agent_function = type(
-        "AgentFunctionStub",
-        (AgentFunction,),
-        {
-            "solver_extension_check": AsyncMock(return_value=_EXTENSION_SOLVED),
-            "solve_recaptcha_token": AsyncMock(return_value=False),
-        },
-    )()
-    monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
-    child_frame = FakeFrame(
-        url="https://app.example/hidden-frame",
-        nested_marker=FakeLocator(count=1),
-        is_hcaptcha_marker=True,
-        visible=False,
-    )
-    page = FakePage(frames=[child_frame])
-
-    assert await solve_challenge_ladder(page, probe_child_frames=True) is False
-
-    agent_function.solver_extension_check.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_nested_invisible_marker_in_visible_frame_is_not_detected(monkeypatch: pytest.MonkeyPatch) -> None:
-    # An embedded form frame commonly carries a hidden challenge widget (an invisible reCAPTCHA badge);
-    # only a match the user can actually see may send the page down the paid solver arms.
+@pytest.mark.parametrize(
+    ("frame_visible", "marker_visible"),
+    [(False, True), (True, False)],
+    ids=["marker-in-hidden-frame", "hidden-marker-in-visible-frame"],
+)
+async def test_nested_marker_the_user_cannot_see_is_not_detected(
+    monkeypatch: pytest.MonkeyPatch, frame_visible: bool, marker_visible: bool
+) -> None:
+    """An embedded form frame commonly carries a hidden challenge widget (an invisible reCAPTCHA badge), or the frame
+    itself is hidden; only a match the user can actually see may send the page down the paid solver arms."""
     agent_function = type(
         "AgentFunctionStub",
         (AgentFunction,),
@@ -1158,8 +1139,8 @@ async def test_nested_invisible_marker_in_visible_frame_is_not_detected(monkeypa
     monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
     child_frame = FakeFrame(
         url="https://app.example/embedded-form",
-        nested_marker=FakeLocator(count=1, visible=False),
-        visible=True,
+        nested_marker=FakeLocator(count=1, visible=marker_visible),
+        visible=frame_visible,
     )
     page = FakePage(frames=[child_frame])
 
@@ -2024,6 +2005,58 @@ _RENDERED_TURNSTILE_WITH_HIDDEN_HCAPTCHA_HTML = """<!DOCTYPE html>
   </form>
 </body></html>
 """
+
+
+_WIDGET_IN_FRAME_HTML = """<!DOCTYPE html>
+<html><body>
+  <div class="g-recaptcha" data-sitekey="6LeTEST" style="width:304px;height:78px;background:#eee"></div>
+</body></html>
+"""
+_CROSS_ORIGIN_WIDGET_HOST = "https://widget-host.test"
+
+
+async def _serve_widget_frame(route: Route) -> None:
+    await route.fulfill(status=200, content_type="text/html", body=_WIDGET_IN_FRAME_HTML)
+
+
+@skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame_src", "token_requested"),
+    [("/sign-in-frame.html", True), (f"{_CROSS_ORIGIN_WIDGET_HOST}/sign-in-frame.html", False)],
+    ids=["same-origin-frame", "cross-origin-frame"],
+)
+async def test_browser_recaptcha_in_unmarked_frame_reaches_the_token_request(
+    monkeypatch: pytest.MonkeyPatch, frame_src: str, token_requested: bool
+) -> None:
+    """A reCAPTCHA in a same-origin iframe whose src and title do not name reCAPTCHA never gets a token requested."""
+    agent_function = type(
+        "AgentFunctionStub",
+        (AgentFunction,),
+        {
+            "solver_extension_check": AsyncMock(return_value=None),
+            "solve_recaptcha_token": AsyncMock(return_value=True),
+        },
+    )()
+    monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
+    site = {
+        "/": f'<!DOCTYPE html><html><body><iframe src="{frame_src}" width="400" height="200"></iframe></body></html>',
+        "/sign-in-frame.html": _WIDGET_IN_FRAME_HTML,
+    }
+
+    async with challenge_browser_page(site=site, path="/blank", expect_challenge_frame=False) as page:
+        await page.context.route(f"{_CROSS_ORIGIN_WIDGET_HOST}/**", _serve_widget_frame)
+        await page.goto(f"{FIXTURE_SITE_ORIGIN}/", wait_until="load")
+        assert len(page.frames) == 2
+        assert await page.locator(captcha_solver_module._RECAPTCHA_MARKER_SELECTOR).count() == 0
+
+        outcome = await solve_challenge(page, organization_id="o_1", probe_child_frames=True)
+
+    if token_requested:
+        assert (outcome.status, outcome.arm) == (ChallengeStatus.SOLVED, "token")
+    else:
+        assert outcome.status is ChallengeStatus.UNSOLVED
+        assert not any(attempt.startswith("recaptcha_service") for attempt in outcome.attempts)
 
 
 @skip_no_browser

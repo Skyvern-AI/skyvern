@@ -92,6 +92,7 @@ def template_run_db(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMo
                 get_workflow_run_parameters=AsyncMock(return_value=[]),
                 get_workflow_run_block_errors=AsyncMock(return_value=[]),
                 get_workflow_run_retried_by=AsyncMock(return_value=None),
+                get_small_workflow_run_output_parameters=AsyncMock(return_value=[]),
             ),
             workflow_run_attempts=make_workflow_run_attempts_fake(),
         ),

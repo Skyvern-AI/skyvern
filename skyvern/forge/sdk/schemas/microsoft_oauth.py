@@ -13,6 +13,9 @@ class MicrosoftOAuthCredentialBase(BaseModel):
     scopes_requested: list[str] = Field(default_factory=list)
     scopes_granted: list[str] = Field(default_factory=list)
     initiating_user_id: str | None = Field(default=None, exclude=True, repr=False)
+    is_shared: bool = False
+    can_make_personal: bool = False
+    can_share: bool = False
     created_at: datetime
     modified_at: datetime
 
@@ -27,6 +30,8 @@ class MicrosoftOAuthCredentialListResponse(BaseModel):
     action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    connected_by_you: dict[str, bool] = Field(default_factory=dict)
+    shared_by: dict[str, str] = Field(default_factory=dict)
 
 
 class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):

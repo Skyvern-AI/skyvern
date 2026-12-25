@@ -33,7 +33,7 @@ from skyvern.forge.log_redaction import (
 )
 from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
 from skyvern.forge.request_privacy import private_logging_scope, private_request_audit, private_request_path
-from skyvern.forge.sdk.core.security import ApiKeyGeneration
+from skyvern.forge.sdk.core.security import ApiKeyGeneration, ApiKeyHint
 from skyvern.forge.sdk.forge_log import exception_log_fields
 
 if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
@@ -49,8 +49,9 @@ LOG = structlog.get_logger()
 _SENSITIVE_ENDPOINTS = {
     "PUT /v1/webhooks/headers",
     # The internal Power BI hops carry a run capability and customer query/result data.
-    "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/powerbi/native-query",
+    # Removed, but a worker from an earlier release still calls it, and a POST that 404s still logs its body.
+    "POST /api/v1/internal/powerbi/query",
     "POST /api/v1/internal/gmail/inbox",
     "POST /api/v1/internal/gmail/organize",
     "POST /api/v1/internal/gmail/send",
@@ -104,8 +105,11 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/drive/list",
     "POST /api/v1/internal/drive/download",
 }
+# Webhook senders each name their own signature header, so no list of exact names can be complete.
+_SENSITIVE_HEADER_NAME_PARTS = ("signature", "secret", "hmac")
 # Covers /events and every sender-specific receiver, such as /standard-webhook-events.
-_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
+SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
+_APP_EVENT_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/app-events/[^/]+$")
 _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
@@ -124,8 +128,13 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
     re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
+    # Account deletion confirmations carry the emailed single-use token.
+    re.compile(
+        r"^POST /(?:api/)?v1/(?:organizations/[^/]+/account-deletion|internal/account-deletion/[^/]+)/[^/]+/confirm$"
+    ),
     # Signed trigger events contain arbitrary caller-provided payloads.
-    _SIGNED_TRIGGER_RECEIVER_ENDPOINT,
+    SIGNED_TRIGGER_RECEIVER_ENDPOINT,
+    _APP_EVENT_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.
     re.compile(r"^[^ ]+ /api/v1/skyplane(?:/.*)?$"),
     # Ember chat bodies can hold pasted credentials before the route's safety screen runs. Old paths stay listed
@@ -189,6 +198,7 @@ _RUN_PAYLOAD_ID_RE = re.compile(r"^[a-z]{1,5}_[0-9]+$")
 _RUN_PAYLOAD_ROOT = object()
 _STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
 _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
+    _APP_EVENT_RECEIVER_ENDPOINT,
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
     re.compile(
         r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
@@ -197,6 +207,7 @@ _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
+    # The route is gone, but old benchmark checkouts still POST screenshot batches here; never buffer them for the log.
     re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
 )
 _MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
@@ -263,6 +274,9 @@ class _RequestIdentity:
     bearer_identity_status: str | None = None
     api_key_generation: ApiKeyGeneration | None = None
     auth_failure_reason: AuthFailureReason | None = None
+    # Called only for a refused key, so successful requests never parse it.
+    api_key_hint: typing.Callable[[], ApiKeyHint | None] | None = None
+    api_key_token_id: str | None = None
     principal_resolution_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     load_shed: bool = False
 
@@ -305,10 +319,17 @@ def set_request_api_key_generation(generation: ApiKeyGeneration) -> None:
         identity.api_key_generation = generation
 
 
-def set_request_auth_failure_reason(reason: AuthFailureReason) -> None:
+def set_request_api_key_hint(hint: typing.Callable[[], ApiKeyHint | None]) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_hint = hint
+
+
+def set_request_auth_failure_reason(reason: AuthFailureReason, *, api_key_token_id: str | None = None) -> None:
     identity = _request_identity.get()
     if identity is not None:
         identity.auth_failure_reason = reason
+        identity.api_key_token_id = api_key_token_id
 
 
 def clear_request_api_key_telemetry() -> None:
@@ -316,6 +337,8 @@ def clear_request_api_key_telemetry() -> None:
     if identity is not None:
         identity.api_key_generation = None
         identity.auth_failure_reason = None
+        identity.api_key_hint = None
+        identity.api_key_token_id = None
 
 
 def mark_request_load_shed() -> None:
@@ -363,6 +386,12 @@ def _identity_log_fields() -> dict[str, str | int | bool | None]:
         fields["api_key_generation"] = identity.api_key_generation.value
     if identity.auth_failure_reason is not None:
         fields["auth_failure_reason"] = identity.auth_failure_reason.value
+        hint = identity.api_key_hint() if identity.api_key_hint is not None else None
+        if hint is not None:
+            fields["api_key_suffix"] = hint.suffix
+            fields["api_key_claimed_organization_id"] = hint.claimed_organization_id
+        if identity.api_key_token_id is not None:
+            fields["api_key_token_id"] = identity.api_key_token_id
     if identity.principal is not None:
         # Explicit nulls: "resolved, no user" must stay distinguishable from an unauthenticated request.
         fields["auth_kind"] = identity.principal.auth_kind.value
@@ -493,7 +522,8 @@ def integration_platform_from_user_agent(user_agent: str | None) -> str | None:
 def _sanitize_headers(headers: typing.Mapping[str, str]) -> dict[str, str]:
     sanitized: dict[str, str] = {}
     for key, value in headers.items():
-        if key.lower() in SENSITIVE_HEADERS:
+        name = key.lower()
+        if name in SENSITIVE_HEADERS or any(part in name for part in _SENSITIVE_HEADER_NAME_PARTS):
             continue
         sanitized[key] = value
     return sanitized
@@ -559,7 +589,7 @@ def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = N
 def _route_owns_request_body(request: Request) -> bool:
     endpoint = f"{request.method.upper()} {request.url.path.rstrip('/')}"
     if (
-        _SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
+        SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
         or _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT.fullmatch(endpoint)
         or endpoint == _STRIPE_WEBHOOK_ENDPOINT
         or any(pattern.fullmatch(endpoint) for pattern in _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS)
@@ -633,6 +663,9 @@ async def _get_response_body_str(response: Response) -> str | None:
     ``_MAX_RESPONSE_READ_BYTES`` to avoid buffering large payloads
     solely for logging purposes.
     """
+    if int(response.headers.get("content-length", "0")) > _MAX_RESPONSE_READ_BYTES:
+        return None
+
     response_body = b""
     async for chunk in response.body_iterator:
         response_body += chunk

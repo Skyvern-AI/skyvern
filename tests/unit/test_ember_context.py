@@ -448,12 +448,22 @@ def test_carried_trajectory_from_scout_trajectory_scrubs_raw_values() -> None:
                 "credential_field": "password",
                 "credential_name": "Saved Login",
             },
+            {"tool_name": "press_key", "selector": "#lookup", "key": "h"},
+            {"tool_name": "press_key", "selector": "#lookup", "key": "Enter"},
+            {"tool_name": "press_key", "selector": "#agree", "key": "Space", "actor": "user"},
+            {"tool_name": "press_key", "selector": "#agree", "key": " ", "role": "checkbox"},
+            {"tool_name": "press_key", "selector": "#lookup", "key": " ", "role": "textbox"},
         ]
     )
 
-    assert [(entry["tool_name"], entry["executed_selector"]) for entry in carry] == [
-        ("type_text", "#lookup"),
-        ("fill_credential_field", "#password"),
+    assert [(entry["tool_name"], entry["executed_selector"], entry.get("key")) for entry in carry] == [
+        ("type_text", "#lookup", None),
+        ("fill_credential_field", "#password", None),
+        ("press_key", "#lookup", "a character"),
+        ("press_key", "#lookup", "Enter"),
+        ("press_key", "#agree", "Space"),
+        ("press_key", "#agree", " "),
+        ("press_key", "#lookup", "a character"),
     ]
     assert carry[0]["input_id"] == "inp_sku"
     assert carry[1]["credential_id"] == "cred_123"
@@ -593,13 +603,15 @@ def test_inbound_payload_cannot_reintroduce_the_turn_ephemeral_pair() -> None:
                     "input_id": "inp_pw",
                     "input_value": "hunter2",
                     "read_result_value": "9.42K",
-                }
+                },
+                {"selector": "#password", "tool_name": "press_key", "key": "h"},
             ]
         }
     )
 
     parsed = StructuredContext.from_json_str(stale)
 
+    assert parsed.carried_trajectory[1]["key"] == "a character"
     entry = parsed.carried_trajectory[0]
     assert entry["input_id"] == "inp_pw"
     assert "input_value" not in entry

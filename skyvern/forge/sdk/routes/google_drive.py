@@ -4,7 +4,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
-from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event_strict
 from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.routes.google_sheets import _mint_access_token
@@ -82,31 +81,16 @@ async def list_files(
 ) -> ListGoogleDriveFilesResponse:
     page_token, search_all_drives = resolve_page_search_mode(page_token)
     try:
-        if credential_id in await app.AGENT_FUNCTION.nango_connection_ids(current_org.organization_id, {credential_id}):
-            principal = get_request_principal()
-            if principal is None or principal.organization_id != current_org.organization_id:
-                raise HTTPException(status_code=403, detail="Organization access required")
-            page = await app.AGENT_FUNCTION.list_nango_google_drive_files(
-                principal=principal,
-                connection_id=credential_id,
-                folders=folders,
-                query=q,
-                page_token=page_token,
-                page_size=page_size,
-                search_all_drives=search_all_drives,
-                downloadable_only=not folders,
-            )
-        else:
-            access_token = await _mint_access_token(current_org.organization_id, credential_id)
-            page = await google_drive_service.list_files(
-                access_token=access_token,
-                folders=folders,
-                query=q,
-                page_token=page_token,
-                page_size=page_size,
-                search_all_drives=search_all_drives,
-                downloadable_only=not folders,
-            )
+        access_token = await _mint_access_token(current_org.organization_id, credential_id)
+        page = await google_drive_service.list_files(
+            access_token=access_token,
+            folders=folders,
+            query=q,
+            page_token=page_token,
+            page_size=page_size,
+            search_all_drives=search_all_drives,
+            downloadable_only=not folders,
+        )
     except SQLAlchemyError as exc:
         raise _picker_error(503, "Database unavailable") from exc
     except google_drive_service.GoogleDriveAPIError as exc:
@@ -129,18 +113,8 @@ async def get_item(
     resource_key: Annotated[str | None, Header(alias="X-Drive-Resource-Key")] = None,
 ) -> GoogleDriveItem:
     try:
-        if credential_id in await app.AGENT_FUNCTION.nango_connection_ids(current_org.organization_id, {credential_id}):
-            principal = get_request_principal()
-            if principal is None or principal.organization_id != current_org.organization_id:
-                raise HTTPException(status_code=403, detail="Organization access required")
-            item = await app.AGENT_FUNCTION.get_nango_google_drive_item(
-                principal=principal, connection_id=credential_id, item=item_id, resource_key=resource_key
-            )
-        else:
-            access_token = await _mint_access_token(current_org.organization_id, credential_id)
-            item = await google_drive_service.get_item(
-                access_token=access_token, item=item_id, resource_key=resource_key
-            )
+        access_token = await _mint_access_token(current_org.organization_id, credential_id)
+        item = await google_drive_service.get_item(access_token=access_token, item=item_id, resource_key=resource_key)
     except SQLAlchemyError as exc:
         raise _picker_error(503, "Database unavailable") from exc
     except ValueError as exc:

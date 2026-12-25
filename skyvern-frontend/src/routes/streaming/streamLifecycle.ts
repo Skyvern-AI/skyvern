@@ -92,14 +92,14 @@ function diagnosticForStreamEnded({
 }): StreamDiagnostic {
   return {
     title: "This live view has stopped updating",
-    detail: `The browser stream ended while the ${subject} is still ${status}, so the last frame you saw is no longer current.`,
+    detail: `The live view ended while the ${subject} is still ${status}, so the last frame you saw is no longer current.`,
   };
 }
 
 function diagnosticForReconnectExhausted(subject: string): StreamDiagnostic {
   return {
     title: "Stream connection dropped",
-    detail: "The browser stream disconnected and could not reconnect.",
+    detail: "The live view disconnected and could not reconnect.",
     hint: `Refresh the page to pick the ${subject} back up.`,
   };
 }

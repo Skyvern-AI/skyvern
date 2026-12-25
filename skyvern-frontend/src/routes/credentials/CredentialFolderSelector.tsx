@@ -9,7 +9,7 @@ import {
   PhoneListMessage,
   PhoneListSkeleton,
 } from "@/components/phone/PhoneList";
-import { useState, useMemo } from "react";
+import { useContext, useState, useMemo } from "react";
 import {
   CheckIcon,
   Cross2Icon,
@@ -24,6 +24,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
+import { SelectPortalContainer } from "@/components/ui/select";
 import { cn, handleInfiniteScroll } from "@/util/utils";
 import { useInfiniteCredentialFoldersQuery } from "./hooks/useInfiniteCredentialFoldersQuery";
 import { useUpdateCredentialFolderAssignmentMutation } from "./hooks/useCredentialFolderMutations";
@@ -55,6 +56,7 @@ function CredentialFolderSelector({
   onFolderSelect,
 }: CredentialFolderSelectorProps) {
   const isPhone = useIsBelowMd();
+  const dialogContainer = useContext(SelectPortalContainer);
   const [localOpen, setLocalOpen] = useState(false);
   const open = dialog?.open ?? localOpen;
   const setOpen = dialog?.onOpenChange ?? setLocalOpen;
@@ -266,9 +268,20 @@ function CredentialFolderSelector({
         )}
       </PopoverTrigger>
       <PopoverContent
-        className="w-80 p-0"
+        // An open dialog blocks focus and wheel scrolling in anything outside it.
+        container={dialogContainer}
+        className={cn(
+          "w-80 p-0",
+          dialogContainer &&
+            "flex max-h-[var(--radix-popover-content-available-height)] flex-col",
+        )}
         align="end"
-        onCloseAutoFocus={(e) => e.preventDefault()}
+        onEscapeKeyDown={(e) => {
+          if (dialogContainer) e.stopPropagation();
+        }}
+        onCloseAutoFocus={(e) => {
+          if (!dialogContainer) e.preventDefault();
+        }}
       >
         {content}
       </PopoverContent>

@@ -586,7 +586,6 @@ async def _run_listed_blocks(
     workflow_run = MagicMock(workflow_run_id="wr_test", code_gen=None)
     organization = MagicMock(organization_id="org_test")
 
-    monkeypatch.setattr(service, "should_run_script", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "mark_workflow_run_as_running", AsyncMock())
     mark_failed = AsyncMock(return_value=workflow_run)
     monkeypatch.setattr(service, "mark_workflow_run_as_failed", mark_failed)
@@ -613,6 +612,7 @@ async def _run_listed_blocks(
         workflow=workflow,
         workflow_run=workflow_run,
         organization=organization,
+        is_script_run=False,
         block_labels=block_labels,
     )
     return executed, mark_failed

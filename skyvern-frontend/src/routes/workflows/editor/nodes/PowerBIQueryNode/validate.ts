@@ -9,7 +9,7 @@ export function validatePowerBIQueryNode(
   const { label, credentialSource, connectionId, datasetId, query, maxRows } =
     node.data;
 
-  // The server decides whether this organization may use the source it names.
+  // An organization may have no direct account to pick, so a saved old account must not block saving the workflow.
   if (credentialSource !== "nango" && credentialSource !== "native") {
     errors.push(`${label}: Select a Power BI connection.`);
   }

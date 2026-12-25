@@ -10,6 +10,8 @@ import {
 } from "@/store/WorkflowYamlEditorStore";
 import { useSaveWorkflow } from "./useSaveWorkflow";
 
+export const GLOBAL_AGENT_SAVE_MESSAGE =
+  "Make a copy of this template before saving changes.";
 export const PENDING_GOAL_SAVE_MESSAGE =
   "Review the pending Ember changes, then save from the editor.";
 
@@ -21,11 +23,11 @@ export function useGuardedWorkflowSave() {
   );
   const onSave = useSaveWorkflow();
   const blockedReason = isGlobalWorkflow
-    ? "Make a copy of this global agent before saving changes."
+    ? GLOBAL_AGENT_SAVE_MESSAGE
     : saveLockReason;
   const assertAllowed = (pendingGoalsReviewed = false) => {
     const reason = isGlobalWorkflow
-      ? "Make a copy of this global agent before saving changes."
+      ? GLOBAL_AGENT_SAVE_MESSAGE
       : selectSaveLockReason(useWorkflowYamlEditorStore.getState());
     if (reason) throw new SaveRefusedError(reason);
     if (

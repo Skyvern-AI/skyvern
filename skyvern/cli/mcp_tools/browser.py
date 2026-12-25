@@ -101,7 +101,7 @@ from skyvern.schemas.run_blocks import CredentialType
 from skyvern.utils.typed_value_policy import typed_text_looks_secret
 from skyvern.utils.url_validators import redacted_url_origin, strip_query_params, validate_fetch_url
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
-from skyvern.webeye.actions.key_names import normalize_key_chord
+from skyvern.webeye.actions.key_names import key_writes_character, normalize_key_chord, split_key_chord
 from skyvern.webeye.browser_health import BrowserOperation, frame_kind_of
 from skyvern.webeye.navigation import reported_nav_error_code
 from skyvern.webeye.utils.page import SkyvernFrame
@@ -243,7 +243,7 @@ def _replayable_select_value(value: str | None) -> bool:
 
 
 def _replayable_press_key(key: str) -> bool:
-    return len(key.rsplit("+", 1)[-1]) > 1
+    return len(split_key_chord(key)[-1]) > 1 and not key_writes_character(key)
 
 
 def _record_trajectory_entry(
@@ -3278,7 +3278,7 @@ async def skyvern_act(
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
                 error=make_error(
-                    ErrorCode.SDK_ERROR,
+                    ErrorCode.ACTION_FAILED,
                     exception_message(e),
                     "Simplify the prompt or break the task into steps",
                     details=_exception_details(e),

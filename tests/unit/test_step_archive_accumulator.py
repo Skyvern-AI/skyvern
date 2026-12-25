@@ -502,20 +502,6 @@ class TestQueueActionScreenshotUpdate:
             )
         assert any("no step archive found" in r.message for r in caplog.records)
 
-    def test_task_archive_entries_helper(self) -> None:
-        """Verify create_task_archive entries dict structure is correct for common types."""
-        entries: dict[str, tuple[ArtifactType, bytes]] = {
-            "har.har": (ArtifactType.HAR, b'{"log":{}}'),
-            "browser_console.log": (ArtifactType.BROWSER_CONSOLE_LOG, b"[info] loaded"),
-            "trace.zip": (ArtifactType.TRACE, b"PK\x03\x04"),
-        }
-        zip_entries = {filename: data for filename, (_, data) in entries.items()}
-        zip_bytes = ArtifactManager._build_zip(zip_entries)
-
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            assert set(zf.namelist()) == {"har.har", "browser_console.log", "trace.zip"}
-            assert zf.read("browser_console.log") == b"[info] loaded"
-
 
 # ---------------------------------------------------------------------------
 # flush_step_archive — per-step early flush

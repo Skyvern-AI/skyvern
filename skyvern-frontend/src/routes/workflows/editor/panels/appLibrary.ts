@@ -1,5 +1,4 @@
 import {
-  isGenericActionAvailable,
   type IntegrationActionSpec,
   type IntegrationCatalogEntryWithActions,
 } from "../nodes/IntegrationActionNode/types";
@@ -19,11 +18,6 @@ export function appRows(
   ) => boolean | undefined,
 ): AppRow[] {
   const rows = (catalog ?? [])
-    // Actions pinned to a Nango account are not offered by this generic block.
-    .map((entry) => ({
-      ...entry,
-      actions: entry.actions?.filter(isGenericActionAvailable),
-    }))
     .filter(
       (entry) =>
         entry.status === "live" &&

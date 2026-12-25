@@ -8,29 +8,11 @@ export function validateEmailInboxNode(node: EmailInboxNode): Array<string> {
   if (missing(node.data.emailClient)) {
     errors.push(`${label}: Email client is required.`);
   }
-  if (node.data.credentialSource === "nango") {
-    if (node.data.emailClient !== "gmail") {
-      errors.push(`${label}: This email connection requires Gmail.`);
-    }
-    if (missing(node.data.connectionId ?? "")) {
-      errors.push(`${label}: Gmail connection is required.`);
-    }
-    if (
-      [
-        node.data.connectionId,
-        node.data.folder,
-        node.data.sender,
-        node.data.subject,
-      ].some(
-        (value) =>
-          value && ["{{", "{%", "{#"].some((marker) => value.includes(marker)),
-      )
-    ) {
-      errors.push(
-        `${label}: Gmail connection, folder, sender, and subject must be literal.`,
-      );
-    }
-  } else if (missing(node.data.credentialId)) {
+  // The step itself says a saved old account no longer works; it must not block saving the workflow.
+  if (
+    node.data.credentialSource !== "nango" &&
+    missing(node.data.credentialId)
+  ) {
     errors.push(`${label}: Email account is required.`);
   }
   return errors;

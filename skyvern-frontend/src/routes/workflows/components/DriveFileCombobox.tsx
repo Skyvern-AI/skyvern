@@ -79,6 +79,17 @@ import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScop
 import { WorkflowBlockParameterSelect } from "@/routes/workflows/editor/nodes/WorkflowBlockParameterSelect";
 import { TemplateExpressionRow } from "./TemplateExpressionRow";
 
+function isDriveItemNotFound(error: unknown): boolean {
+  return (
+    isAxiosError<{ detail?: { code?: string } | string }>(error) &&
+    error.response?.status === 404 &&
+    !(
+      typeof error.response.data.detail === "object" &&
+      error.response.data.detail.code === "credential_not_accessible"
+    )
+  );
+}
+
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 
 type Kind = "file" | "folder" | "any";
@@ -179,10 +190,7 @@ function DriveItemChipField({
   // the end of an edit, so it must not swap the text back to the chip under the pointer.
   const pointerDownInside = useRef(false);
   const item = useDriveItemForValue(credentialId, value);
-  const notFound =
-    item.isError &&
-    isAxiosError(item.error) &&
-    item.error.response?.status === 404;
+  const notFound = item.isError && isDriveItemNotFound(item.error);
   const chipItem = !editing && !open ? item.data : undefined;
 
   useEffect(() => {
@@ -986,10 +994,7 @@ function DriveFileListItem({
 }) {
   const label = item.data?.name ?? value;
   const isFolder = item.data?.is_folder ?? value.includes("/folders/");
-  const notFound =
-    item.isError &&
-    isAxiosError(item.error) &&
-    item.error.response?.status === 404;
+  const notFound = item.isError && isDriveItemNotFound(item.error);
 
   return (
     <div className="rounded-md border border-input bg-transparent px-2 py-1.5 text-xs">

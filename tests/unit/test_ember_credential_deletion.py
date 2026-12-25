@@ -146,7 +146,7 @@ async def chat(run_group_env: GroupEnv, monkeypatch: pytest.MonkeyPatch) -> Asyn
     ctx.stream = SimpleNamespace(send=frames.put)
     async with AsyncClient(transport=ASGITransport(app=api), base_url="http://fixture") as client:
         yield Chat(run_group_env, ctx, client, frames, vault, polled, monkeypatch)
-    while leaked := set(routes._DETACHED_CREDENTIAL_DELETE_TASKS):
+    while leaked := set(routes._DETACHED_CLAIMED_TASKS):
         _, pending = await asyncio.wait(leaked, timeout=5)
         assert not pending, pending
 
@@ -310,7 +310,7 @@ async def test_a_delete_slower_than_its_timeout_reports_failed_and_still_finishe
 
     with capture_logs() as logs:
         chat.vault.gate.set()
-        while steps := set(routes._DETACHED_CREDENTIAL_DELETE_TASKS):
+        while steps := set(routes._DETACHED_CLAIMED_TASKS):
             await asyncio.wait_for(asyncio.gather(*steps), 5)
     late = [entry for entry in logs if entry["event"] == "ember_credential_deletion_late_outcome"]
     assert [(entry["credential_id"], entry["outcome"]) for entry in late] == [("cred_1", "deleted")]
@@ -342,7 +342,7 @@ async def test_a_credential_removed_elsewhere_after_its_delete_timed_out_logs_a_
     await app.DATABASE.credentials.delete_credential("cred_1", RUN_GROUP_ORG)
     with capture_logs() as logs:
         gate.set()
-        while steps := set(routes._DETACHED_CREDENTIAL_DELETE_TASKS):
+        while steps := set(routes._DETACHED_CLAIMED_TASKS):
             await asyncio.wait_for(asyncio.gather(*steps, return_exceptions=True), 5)
     late = [entry for entry in logs if entry["event"] == "ember_credential_deletion_late_outcome"]
     assert [(entry["credential_id"], entry["outcome"]) for entry in late] == [("cred_1", "not_found")]
@@ -351,22 +351,21 @@ async def test_a_credential_removed_elsewhere_after_its_delete_timed_out_logs_a_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "credential_ids",
-    [[], ["cred_1", "cred_foreign"], ["cred_1", "cred_missing"], ["cred_1", "cred_1"]],
-    ids=["empty", "other_org", "unknown", "duplicate"],
+    "credential_ids, named",
+    [
+        ([], ""),
+        (["cred_1", "cred_foreign"], "cred_foreign"),
+        (["cred_1", "cred_missing"], "cred_missing"),
+        (["cred_1", "cred_1"], "cred_1"),
+        ([f"cred_{i}" for i in range(MAX_CREDENTIALS_PER_CARD + 1)], "another card"),
+    ],
+    ids=["empty", "other_org", "unknown", "duplicate", "more_than_one_card_holds"],
 )
-async def test_a_refused_selection_shows_no_card(chat: Chat, credential_ids: list[str]) -> None:
+async def test_a_refused_selection_shows_no_card(chat: Chat, credential_ids: list[str], named: str) -> None:
     result = await asyncio.wait_for(_start(chat, credential_ids), 5)
 
     assert result["ok"] is False and result["deleted"] is False
-    assert chat.frames.empty()
-
-
-@pytest.mark.asyncio
-async def test_more_ids_than_one_card_holds_names_the_next_card(chat: Chat) -> None:
-    result = await asyncio.wait_for(_start(chat, [f"cred_{i}" for i in range(MAX_CREDENTIALS_PER_CARD + 1)]), 5)
-
-    assert result["ok"] is False and "another card" in result["error"]
+    assert named in result["error"]
     assert chat.frames.empty()
 
 

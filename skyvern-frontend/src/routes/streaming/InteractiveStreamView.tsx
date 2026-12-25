@@ -22,12 +22,13 @@ import {
 import { cn } from "@/util/utils";
 import { STREAM_CONTAINER_CLASS } from "./pasteFeedback";
 import {
+  InputOutageNotice,
   PastedNotice,
   StreamControlBar,
   TakeControlButton,
 } from "./StreamControlBar";
 import { SelectPopupList } from "./SelectPopupList";
-import type { HistoryAction, SelectPopup } from "./useCdpInput";
+import type { HistoryAction, InputOutage, SelectPopup } from "./useCdpInput";
 
 interface InteractiveStreamViewProps {
   streamImgSrc: string;
@@ -36,6 +37,7 @@ interface InteractiveStreamViewProps {
   userIsControlling: boolean;
   setUserIsControlling: (v: boolean) => void;
   inputReady: boolean;
+  inputOutage?: InputOutage | null;
   containerRef: RefObject<HTMLDivElement>;
   showControlButtons: boolean;
   handlers: {
@@ -318,6 +320,7 @@ function InteractiveStreamView({
   userIsControlling,
   setUserIsControlling,
   inputReady,
+  inputOutage,
   containerRef,
   showControlButtons,
   handlers,
@@ -490,6 +493,7 @@ function InteractiveStreamView({
           </div>
         )}
         <PastedNotice characters={pastedCharacters ?? null} />
+        <InputOutageNotice outage={inputOutage ?? null} />
         {overlay}
         {selectPopup && userIsControlling && aspectRatio && (
           <SelectPopupList

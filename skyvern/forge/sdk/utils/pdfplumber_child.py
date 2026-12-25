@@ -1,14 +1,18 @@
-"""pdfplumber calls that pdf_parser runs in a capped child process. Imports stay to the stdlib, pdfplumber and the
-child's own bootstrap, because every call pays for them again in a fresh interpreter."""
+"""The child imports only the standard library, PDF libraries, model_pictures and its own bootstrap.
+Every call pays for these imports in a fresh interpreter."""
 
 import io
 import math
+from contextlib import closing, nullcontext
+from itertools import islice
 from typing import Any
 
 import pdfplumber
+import pypdfium2
 from pdfplumber.page import Page
 
 from skyvern.forge.sdk.utils.capped_subprocess_child import collect_texts
+from skyvern.forge.sdk.utils.model_pictures import MAX_PICTURE_PIXELS, page_pictures
 
 
 class PageImagesTooLarge(Exception):
@@ -41,28 +45,51 @@ def _page_resolution(page: Page, resolution: int, max_page_pixels: int | None) -
     return min(resolution, math.sqrt(max_page_pixels / area_square_inches))
 
 
+def _is_photo(page: pypdfium2.PdfPage) -> bool:
+    try:
+        objects = list(islice(page.get_objects(max_depth=1), 2))
+        if len(objects) != 1 or not isinstance(objects[0], pypdfium2.PdfImage):
+            return False
+        left, bottom, right, top = objects[0].get_bounds()
+        width, height = objects[0].get_px_size()
+        area = (right - left) * (top - bottom)
+        return area > 0 and math.sqrt(width * height / area) * 72 < 100
+    except pypdfium2.PdfiumError:
+        return False
+
+
 def page_images(
-    file_path: str, max_pages: int | None, resolution: int, max_total_bytes: int, max_page_pixels: int | None = None
-) -> tuple[list[bytes], int]:
-    """Return a PNG per rendered page and the page count, failing once the PNGs pass max_total_bytes in all."""
-    images: list[bytes] = []
+    file_path: str, max_pages: int | None, resolution: int, max_total_bytes: int, for_model: bool = False
+) -> tuple[list[bytes], list[tuple[int, int]], int]:
+    pictures: list[bytes] = []
+    grids: list[tuple[int, int]] = []
     total_bytes = 0
-    with pdfplumber.open(file_path) as pdf:
+    with (
+        pdfplumber.open(file_path) as pdf,
+        pypdfium2.PdfDocument(file_path) if for_model else nullcontext() as document,
+    ):
         total_pages = len(pdf.pages)
-        pages_to_render = total_pages if max_pages is None else min(total_pages, max_pages)
-        for page in pdf.pages[:pages_to_render]:
-            img = page.to_image(resolution=_page_resolution(page, resolution, max_page_pixels))
-            buf = io.BytesIO()
-            img.original.save(buf, format="PNG")
+        for index, page in enumerate(pdf.pages[:max_pages]):
+            dpi = _page_resolution(page, resolution, MAX_PICTURE_PIXELS if for_model else None)
+            image = page.to_image(resolution=dpi).original
             page.close()
-            total_bytes += buf.tell()
+            if document is not None:
+                with closing(document[index]) as pdf_page:
+                    photo = _is_photo(pdf_page)
+                page_parts, grid = page_pictures(image, None if photo else dpi)
+            else:
+                buf = io.BytesIO()
+                image.save(buf, format="PNG")
+                page_parts, grid = [buf.getvalue()], (1, 1)
+            total_bytes += sum(map(len, page_parts))
             if total_bytes > max_total_bytes:
                 raise PageImagesTooLarge(
-                    f"the first {len(images) + 1} rendered pages pass the "
+                    f"the first {index + 1} rendered pages pass the "
                     f"{max_total_bytes // (1024 * 1024)} MiB limit on page images"
                 )
-            images.append(buf.getvalue())
-    return images, total_pages
+            pictures.extend(page_parts)
+            grids.append(grid)
+    return pictures, grids, total_pages
 
 
 def upright_words(file_path: str, page_indexes: list[int]) -> dict[int, list[dict[str, Any]]]:

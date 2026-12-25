@@ -27,6 +27,7 @@ export type BitwardenLoginCredentialParameter = WorkflowParameterBase & {
   bitwarden_collection_id: string | null;
   bitwarden_item_id: string | null;
   url_parameter_key: string | null;
+  totp_identifier?: string | null;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
@@ -68,6 +69,7 @@ export type OnePasswordCredentialParameter = WorkflowParameterBase & {
   vault_id: string;
   item_id: string;
   totp_field_name: string | null;
+  totp_identifier?: string | null;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
@@ -414,6 +416,7 @@ export type Taskv2Block = WorkflowBlockBase & {
   totp_verification_url: string | null;
   totp_identifier: string | null;
   max_steps: number | null;
+  max_iterations?: number;
   disable_cache: boolean;
 };
 
@@ -548,6 +551,8 @@ export type ValidationBlock = WorkflowBlockBase & {
   complete_criterion: string | null;
   terminate_criterion: string | null;
   error_code_mapping: Record<string, string> | null;
+  max_steps_per_run?: number | null;
+  without_page_information?: boolean;
   parameters: Array<WorkflowParameter>;
   disable_cache?: boolean;
   engine: RunEngine | null;
@@ -926,6 +931,8 @@ export type WorkflowDefinition = {
   finally_block_label?: string | null;
   workflow_system_prompt?: string | null;
   error_code_mapping?: Record<string, string> | null;
+  completion_contract?: Record<string, unknown> | null;
+  browser_settings?: Record<string, unknown> | null;
 };
 
 export type WorkflowApiResponse = {

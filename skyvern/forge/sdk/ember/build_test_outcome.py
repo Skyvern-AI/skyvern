@@ -267,6 +267,7 @@ class BuildTestPacketRun(BaseModel):
     browser: BuildTestPacketRunBrowser | None = None
     execution_source: dict[str, Any] | None = None
     browser_start: dict[str, Any] | None = None
+    fixed_ip: str | None = None
     loop_inputs: LoopInputs | LoopInputsUnavailable | None = None
     credits_used: int | None = None
 
@@ -441,6 +442,9 @@ class BuildTestPacketDownload(BaseModel):
     char_count: int | None = None
     truncated: bool | None = None
     text_layer_problem: str | None = None
+    row_count: int | None = None
+    # Columns that hold no value in any row.
+    empty_columns: list[str] | None = None
     error: RegisteredDownloadTextError | None = None
 
 

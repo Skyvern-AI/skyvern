@@ -119,6 +119,7 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         browser_session_recovery_owner=None,
         browser_session_recovery_depth=0,
         browser_session_locks_by_session_id={},
+        browser_session_replacements={},
         last_run_blocks_workflow_run_id=None,
         last_run_browser_workflow_run_id=None,
         scouted_interactions=[],

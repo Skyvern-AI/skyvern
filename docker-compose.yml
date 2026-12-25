@@ -32,7 +32,6 @@ services:
     # comment out if you want to externally call skyvern API
     ports:
       - 8000:8000
-      - 6080:6080 # for VNC WebSocket streaming
     volumes:
       - ./artifacts:/data/artifacts
       - ./videos:/data/videos
@@ -165,7 +164,9 @@ services:
     restart: on-failure
     ports:
       - 8080:8080
-      - 9090:9090
+      # Screenshots and recordings for the UI, open to this machine only.
+      # If browsers on other machines open this port directly, set ARTIFACT_BIND_ADDRESS=0.0.0.0 in .env.
+      - "${ARTIFACT_BIND_ADDRESS:-127.0.0.1}:9090:9090"
     volumes:
       - ./artifacts:/data/artifacts
       - ./videos:/data/videos
@@ -186,6 +187,7 @@ services:
     #   A route for the API: api.yourdomain.com -> localhost:8000
     #   A route for the UI: yourdomain.com -> localhost:8080
     #   A route for the artifact API: artifact.yourdomain.com -> localhost:9090 (maybe not needed)
+    #   With that route, also set ARTIFACT_ALLOWED_ORIGIN=https://yourdomain.com in skyvern-frontend/.env
     # - VITE_WSS_BASE_URL=ws://localhost:8000/api/v1
     #   - VITE_ARTIFACT_API_BASE_URL=http://localhost:9090
     #   - VITE_API_BASE_URL=http://localhost:8000/api/v1

@@ -126,6 +126,10 @@ _ABSENT = (
 )
 
 # Google documents a reCAPTCHA response as valid for two minutes and for a single verification.
+_TOKEN_WRITTEN_UNCONFIRMED = (
+    "a reCAPTCHA token was written into the page, but the page was not rechecked afterwards: whether the site "
+    "accepted it is unconfirmed, and the challenge may still be showing. Re-observe the page."
+)
 _RECAPTCHA_RESPONSE_LIFETIME = (
     " The page's reCAPTCHA response field holds a value. Google documents responses as expiring 2 minutes "
     "after issuance and usable for one server-side verification. This observation does not establish issuance time, "
@@ -622,6 +626,12 @@ def build_captcha_tools(
             # A real solve is progress; clear the failure streak so a later genuine captcha isn't disabled.
             failed_attempts = 0
             lifetime = _RECAPTCHA_RESPONSE_LIFETIME if response_present else ""
+            if outcome.arm == "token" and outcome.page_state == "not_rechecked":
+                # Writing a token is a change on our side only, so the result must not claim the site accepted it.
+                return ToolResult.ok(
+                    _TOKEN_WRITTEN_UNCONFIRMED + lifetime + recorded,
+                    ok_class="solved",
+                )
             return ToolResult.ok(
                 "captcha solved; re-observe the page and continue (e.g. retry submit)." + lifetime + recorded,
                 ok_class="solved",

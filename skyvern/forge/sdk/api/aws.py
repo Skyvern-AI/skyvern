@@ -1598,7 +1598,9 @@ class AsyncAWSClient:
             LOG.exception("Failed to create presigned url for S3 objects.", uris=uris)
             return None
 
-    async def list_files(self, uri: str) -> list[str]:
+    async def list_files(self, uri: str, limit: int | None = None) -> list[str]:
+        """Keys under the prefix. With ``limit``, listing stops at the end of the page that reaches it."""
+
         # https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/s3/paginator/ListObjectsV2.html
         async def _op() -> list[str]:
             object_keys: list[str] = []
@@ -1610,6 +1612,8 @@ class AsyncAWSClient:
                     if "Contents" in page:
                         for obj in page["Contents"]:
                             object_keys.append(obj["Key"])
+                    if limit is not None and len(object_keys) >= limit:
+                        break
                 return object_keys
 
         return await self._s3_with_retry("list_files", _op, uri=uri)

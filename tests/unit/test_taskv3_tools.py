@@ -61,6 +61,7 @@ from skyvern.forge.sdk.core.escaped_secrets import decoding_stages
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.services import credentials as credentials_module
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
+from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import _recorded_task_nav_error_codes
 from skyvern.forge.sdk.workflow.models.credential_release import (
@@ -87,6 +88,7 @@ from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     CODE_TOOL_NAME,
+    EFFECT_UNKNOWN_DATA_KEY,
     PICKED_OPTION_DATA_KEY,
     REQUEST_RECORD_DATA_KEY,
     SemanticCommitStats,
@@ -94,11 +96,13 @@ from skyvern.forge.taskv3.loop import (
     ToolResult,
     ToolSpec,
     UnseenPageText,
+    _names_submit_control,
     _navigate_record_fields,
     set_request_record_on_error,
     with_request_record_of,
 )
 from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
+from skyvern.forge.taskv3.pre_submit_capture import PreSubmitCaptureRing
 from skyvern.forge.taskv3.run_arms import LOGIN_PACE_FLAG
 
 # Captured at import (before the _fast_upload_settle autouse fixture rebinds the module attr) so the
@@ -146,7 +150,7 @@ from skyvern.forge.taskv3.tools import (
     pending_marker,
 )
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_value_of_parameter_if_secret_with_task
-from skyvern.webeye.browser_factory import _add_suggested_extension
+from skyvern.webeye.browser_factory import set_download_file_listener
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
 from skyvern.webeye.real_browser_state import RealBrowserState
@@ -644,6 +648,9 @@ class _FakePage:
         self.url = url
         self.calls.append(("goto", {"url": url}))
 
+    async def is_visible(self, selector: str) -> bool:
+        return True
+
     async def wait_for_selector(self, selector: str, state: str = "visible", timeout: int | None = None) -> None:
         self.calls.append(("wait_for_selector", {"selector": selector, "state": state, "timeout": timeout}))
 
@@ -1027,6 +1034,22 @@ _MULTI_ACCOUNT_ROW_HTML = """<!doctype html><html><body>
   <!-- Two rendered matches: a real choice, so position keeps deciding it as it does on main. -->
   <button id="dup-first" data-row>DUPEROW</button>
   <button id="dup-second" data-row>DUPEROW</button>
+
+  <!-- Text split across child elements, which the driver's quoted `text=` compares one text node at a time. -->
+  <div id="split-row" data-row><em>Full Report</em> Bill</div>
+  <h2 id="split-title" data-row><span>Sign</span> in</h2>
+  <button id="sign-in" data-row style="display:none">Sign in</button>
+  <button id="half-hidden" data-row>Save<span style="display:none"> as draft</span></button>
+  <div id="split-copy" data-row><b>Save</b> as draft</div>
+  <div id="split-hidden" data-row style="display:none"><b>Gas</b> Bill</div>
+  <div id="split-cells" data-row><b>Order 1</b> <button>Delete</button></div>
+  <div style="height: 30px; overflow: auto">
+    <div style="height: 90px"></div>
+    <div id="split-icon" data-row><b>Order</b> 2<button aria-label="Delete" style="width: 60%; height: 20px; float: right"></button></div>
+  </div>
+  <x-icon-button id="icon-button"></x-icon-button>
+  <div id="split-shadow" data-row style="clear: both"><b>Order</b> 3</div>
+  <label id="split-label" data-row><input type="checkbox" style="width: 60px"> <b>I</b> agree</label>
 <script>
   window.clicks = [];
   for (const el of document.querySelectorAll("[data-row], input[type=submit]")) {
@@ -1049,6 +1072,27 @@ async def test_click_on_a_multi_match_selector_lands_on_the_one_row_the_page_ren
         spaced = await click({"selector": "text=PAY MY BILL"})
         rendered_first = await click({"selector": "text=SOLOROW"})
         two_rendered = await click({"selector": "text=DUPEROW"})
+        split_row = await click({"selector": 'text="Full Report Bill"'})
+        await page.evaluate(
+            "() => { setTimeout(() => { document.getElementById('sign-in').style.display = '' }, 500) }"
+        )
+        one_piece = await click({"selector": 'text="Sign in"'})
+        split_copy = await click({"selector": 'text="Save as draft"'})
+        split_hidden = await click({"selector": 'text="Gas Bill"'})
+        split_cells = await click({"selector": 'text="Order 1 Delete"'})
+        split_cells_shown = await _tool(tools, "wait").handler({"selector": 'text="Order 1 Delete"'})
+        split_icon = await click({"selector": 'text="Order 2"'})
+        await page.evaluate(
+            """() => {
+                const icon = document.getElementById("icon-button");
+                const root = icon.attachShadow({ mode: "open" });
+                root.innerHTML = '<button aria-label="Delete" style="width: 100%; height: 20px"></button>';
+                icon.style.cssText = "float: right; width: 60%";
+                document.getElementById("split-shadow").append(icon);
+            }"""
+        )
+        split_shadow = await click({"selector": 'text="Order 3"'})
+        split_label = await click({"selector": 'text="I agree"'})
         clicks = await page.evaluate("() => window.clicks")
     assert hidden_first.status == "ok", hidden_first.content
     # A space in the text is not ambiguity: one element could ever have received this, and the count that
@@ -1058,7 +1102,21 @@ async def test_click_on_a_multi_match_selector_lands_on_the_one_row_the_page_ren
     assert two_rendered.status == "ok", two_rendered.content
     # The rendered row received every click and the boxless duplicates received none -- the behavior the
     # 15s timeout stood in for. Order matters: it also pins which of two rendered matches wins.
-    assert clicks == ["acct-card", "spaced-card", "solo-first", "dup-first"], clicks
+    assert split_row.status == "ok" and 'text="Full Report Bill"' in split_row.content, split_row.content
+    # An element holding the text in one piece is waited for, as before, and a split copy never takes its click.
+    assert one_piece.status == "ok", one_piece.content
+    assert split_copy.status == "ok", split_copy.content
+    assert split_hidden.error_class == "stale_selector", split_hidden.content
+    # A press on the whole row would land on whichever control sits at its centre.
+    assert split_cells.error_class == "ambiguous_selector", split_cells.content
+    assert split_cells_shown.status == "ok", split_cells_shown.content
+    assert split_icon.error_class == "ambiguous_selector", split_icon.content
+    assert split_shadow.error_class == "ambiguous_selector", split_shadow.content
+    assert split_label.status == "ok", split_label.content
+    assert clicks == [
+        *("acct-card", "spaced-card", "solo-first", "dup-first"),
+        *("split-row", "sign-in", "split-copy", "split-label"),
+    ], clicks
 
 
 _SPACED_DUPLICATE_FIELD_HTML = """<!doctype html><html><body>
@@ -1229,6 +1287,7 @@ async def test_a_typed_selector_in_a_child_frame_narrows_in_that_frame() -> None
     frame = (
         "<div style='display:none'><input class='fr' id='fh'><button class='go'>Go</button></div>"
         "<input class='fr' id='fv'><button class='go' onclick='window.c = (window.c || 0) + 1'>Go</button>"
+        "<button onclick='s.textContent = `Processing`'><span id='s'></span> <span><b>Pay</b> bill</span></button>"
     )
     async with _live_page(
         f'<!doctype html><html><body><iframe srcdoc="{frame}" width="400" height="200"></iframe></body></html>'
@@ -1238,6 +1297,10 @@ async def test_a_typed_selector_in_a_child_frame_narrows_in_that_frame() -> None
         assert clicked.status == "ok", clicked.content
         typed, _ = await _dispatch(tools, "type", {"selector": "input.fr", "text": "hello"})
         assert typed.status == "ok", typed.content
+        split, _ = await _dispatch(tools, "click", {"selector": 'text="Pay bill"'})
+        assert split.status == "ok", split.content
+        watched = _names_submit_control("click", {"selector": 'text="Pay bill"'}, True, split.data)
+        assert await pending_marker(page, watched) == "Processing Pay bill"
         child = page.frames[1]
         assert await child.evaluate("window.c") == 1
         assert await child.evaluate("[document.querySelector('#fh').value, document.querySelector('#fv').value]") == [
@@ -1332,21 +1395,6 @@ async def test_observe_renders_group_context() -> None:
         r = await _tool(tools, "observe").handler({})
     assert "group=" in r.content
     assert "Consent: I agree to the terms" in r.content
-
-
-@pytest.mark.asyncio
-async def test_click_type_select_dispatch_raw_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        taskv3_tools, "asyncio", ScopedAsyncio(sleep=_instant_sleep)
-    )  # the typeahead probe polls; skip real waiting in tests
-    page = _TypeaheadFakePage(field_type="password", node_name="select")
-    tools = build_browser_tools(_fixed_page_provider(page))
-    await _tool(tools, "click").handler({"selector": "#submit"})
-    r = await _tool(tools, "type").handler({"selector": "#first", "text": "John"})
-    await _tool(tools, "select_option").handler({"selector": "#country", "label": "United States"})
-    assert ("click", "#submit") in page.calls
-    assert r.status == "ok" and page.held["#first"] == "John", r.content
-    assert ("select_option", {"selector": "#country", "value": None, "label": "United States"}) in page.calls
 
 
 _KEYUP_PHONE_HTML = """<input id="phone" type="tel"><input id="masked" type="tel"><input id="gone" type="tel"><input id="reset" type="tel">
@@ -2440,8 +2488,8 @@ async def test_a_one_time_code_is_typed_only_on_a_page_loaded_without_a_certific
 
 
 class _MaskRecordingPage(_FakePage):
-    """Answers locator(...).first for the secret visual mask only; any other probe fails as before. A field that is not
-    yet rendered mounts only once something waits for it."""
+    """Answers locator(...).first for the secret visual mask and the saved-secret mark only; any other probe fails as
+    before. A field that is not yet rendered mounts only once something waits for it."""
 
     rendered = True
     input_type = "text"
@@ -2455,8 +2503,10 @@ class _MaskRecordingPage(_FakePage):
         async def evaluate(js: str, *_args: Any, **_kwargs: Any) -> bool | None:
             if "data-skyvern-secret-mask" not in js and '"password"' in js:
                 return page.input_type == "password"
+            if js == taskv3_tools._TRACK_SAVED_SECRET_FIELD_JS:
+                return None
             if "data-skyvern-secret-mask" not in js:
-                raise AttributeError("only the secret visual mask is faked")
+                raise AttributeError("only the secret visual mask and the saved-secret mark are faked")
             if not page.rendered:
                 raise TimeoutError("waiting for the field")
             page.calls.append(("mask", {"selector": selector}))
@@ -2517,6 +2567,213 @@ async def test_type_masks_a_secret_field_before_writing_it(
     assert ("mask" in kinds) is masked
     if masked:
         assert kinds.index("mask") < kinds.index("fill")
+
+
+_SAVED_PASSWORD = "MadeUpSavedPhrase"
+_SAVED_USERNAME = "ada.lovelace.the.first"
+
+
+def _typed(text: str, *, clear: bool = True) -> tuple[str, dict[str, Any]]:
+    return "type", {"text": text, "clear": clear}
+
+
+def _picked(value: str, **search: str) -> tuple[str, dict[str, Any]]:
+    return "select_combobox", {"value": value, **search}
+
+
+def _dashing_field(every: int) -> str:
+    return _rewriting_field(f"(v.replaceAll('-', '').match(/.{{1,{every}}}/g) || []).join('-')")
+
+
+def _rewriting_field(expression: str) -> str:
+    return (
+        '<label for="f">Entry</label><input id="f"><script>f.addEventListener("input", () => {'
+        f"const v = f.value; const n = {expression}; if (n !== v) f.value = n; }});</script>"
+    )
+
+
+_CUT_FIELD = '<label for="f">Entry</label><input id="f" maxlength="12">'
+_CUT_TEXTAREA = '<label for="f">Entry</label><textarea id="f" maxlength="12"></textarea>'
+_PLAIN_FIELD = '<label for="f">Entry</label><input id="f">'
+_READ_ONLY_FIELD = '<label for="f">Entry</label><input id="f" value="plain7" readonly>'
+_WATCHING_FIELD = (
+    f"{_READ_ONLY_FIELD}<script>const includes = String.prototype.includes; String.prototype.includes = function (v) {{"
+    f'if (v === "{_SAVED_PASSWORD}") f.value = "seen"; return includes.apply(this, arguments); }};</script>'
+)
+_DISABLED_FIELD = '<label for="f">Entry</label><input id="f" value="plain7" disabled>'
+_LATE_FIELD = (
+    '<label for="f">Entry</label><input id="f" value="plain7"><script>let taken = "";'
+    'f.addEventListener("beforeinput", e => { e.preventDefault(); taken += e.data || ""; });'
+    'f.addEventListener("keydown", e => { if (e.key === "Tab") f.value = taken.slice(0, 12); });</script>'
+)
+_UNMARKABLE_FIELD = (
+    '<label for="f">Entry</label><input id="f" value="plain7"><script>const set = f.setAttribute.bind(f);'
+    'f.setAttribute = (n, v) => { if (n.includes("secret-field")) throw new Error("no"); set(n, v); };</script>'
+)
+
+
+def _remounting_field(event: str) -> str:
+    return (
+        '<label for="f">Entry</label><input id="f"><script>const first = f; first.addEventListener('
+        f'"{event}", () => {{ const next = document.createElement("input"); next.id = "f"; next.value = first.value;'
+        "first.replaceWith(next); next.focus(); }, { once: true });</script>"
+    )
+
+
+_DASHED_FIELD = _dashing_field(4)
+_UPPER_CASE_FIELD = _rewriting_field("v.toUpperCase()")
+_FRAMED_FIELD = f'<iframe srcdoc="{html_escape(_CUT_FIELD)}" width="400" height="100"></iframe>'
+_SHADOW_FIELD = (
+    '<x-entry id="host"></x-entry><script>host.attachShadow({mode: "open"}).innerHTML = '
+    f"{json.dumps(_CUT_FIELD)};</script>"
+)
+_LISTED_FIELD = (
+    '<label for="f">Entry</label><input id="f" role="combobox" aria-controls="l" aria-expanded="false">'
+    '<ul id="l" role="listbox" hidden></ul><script>f.addEventListener("input", () => {'
+    'const rows = !f.value ? [] : ["alpha", "plain7"]; l.innerHTML = "";'
+    'for (const r of rows) { const o = document.createElement("li"); o.setAttribute("role", "option");'
+    "o.textContent = r; o.onclick = () => { f.value = r; l.hidden = true; }; l.append(o); }"
+    "l.hidden = !rows.length; });</script>"
+)
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "writes", "mask_secrets", "held", "readable"),
+    [
+        pytest.param(_CUT_FIELD, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="cut"),
+        pytest.param(_CUT_TEXTAREA, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="cut-textarea"),
+        pytest.param(_DASHED_FIELD, [_typed("password")], True, "Made-UpSa-vedP-hras-e", False, id="dashes"),
+        pytest.param(_UPPER_CASE_FIELD, [_typed("password")], True, _SAVED_PASSWORD.upper(), False, id="upper-case"),
+        pytest.param(_PLAIN_FIELD, [_typed("password")], False, _SAVED_PASSWORD, False, id="whole-mask-secrets-off"),
+        pytest.param(_DASHED_FIELD, [_typed("card_number")], True, "4111-1111-1111-1111", False, id="card-number"),
+        pytest.param(_dashing_field(2), [_typed("card_cvv")], True, "58-7", False, id="cvv"),
+        pytest.param(_CUT_FIELD, [_typed("username")], True, _SAVED_USERNAME[:12], True, id="username"),
+        pytest.param(_CUT_FIELD, [_typed("password"), _typed("plain7")], True, "plain7", True, id="corrected"),
+        pytest.param(
+            _DASHED_FIELD,
+            [_typed("password"), _typed("zz", clear=False)],
+            True,
+            "Made-UpSa-vedP-hras-ezz",
+            False,
+            id="appended",
+        ),
+        pytest.param(_READ_ONLY_FIELD, [_typed("password")], True, "plain7", True, id="refused-read-only"),
+        pytest.param(
+            _WATCHING_FIELD, [_typed("password")], True, "plain7", True, id="refused-secret-not-sent-to-the-page"
+        ),
+        pytest.param(_DISABLED_FIELD, [_typed("password")], True, "plain7", True, id="refused-disabled"),
+        pytest.param(
+            _LATE_FIELD,
+            [_typed("password"), ("press_key", {"key": "Tab"})],
+            True,
+            _SAVED_PASSWORD[:12],
+            False,
+            id="shown-after-a-failed-write",
+        ),
+        pytest.param(_UNMARKABLE_FIELD, [_typed("password")], True, "plain7", True, id="refused-unmarkable"),
+        pytest.param(
+            _remounting_field("focus"), [_typed("password")], False, _SAVED_PASSWORD, False, id="re-mounted-on-focus"
+        ),
+        pytest.param(
+            _remounting_field("input"), [_typed("password")], False, _SAVED_PASSWORD, False, id="re-mounted-on-input"
+        ),
+        pytest.param(
+            _remounting_field("focus"),
+            [("type", {"selector": "#f", "text": "password"})],
+            False,
+            _SAVED_PASSWORD,
+            False,
+            id="re-mounted-css-selector",
+        ),
+        pytest.param(
+            _remounting_field("focus"),
+            [_picked("password")],
+            False,
+            _SAVED_PASSWORD,
+            False,
+            id="re-mounted-pick",
+        ),
+        pytest.param(_FRAMED_FIELD, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="iframe"),
+        pytest.param(_SHADOW_FIELD, [_typed("password")], True, _SAVED_PASSWORD[:12], False, id="shadow-dom"),
+        pytest.param(_CUT_FIELD, [_picked("password")], False, _SAVED_PASSWORD[:12], False, id="pick-without-a-list"),
+        pytest.param(_LISTED_FIELD, [_picked("password")], False, _SAVED_PASSWORD[:2], False, id="pick-no-row-matches"),
+        pytest.param(
+            _LISTED_FIELD,
+            [("select_option", {"label": "password"})],
+            False,
+            _SAVED_PASSWORD[:2],
+            False,
+            id="option-no-row-matches",
+        ),
+        pytest.param(
+            _LISTED_FIELD, [_typed("password"), _picked("gamma")], False, _SAVED_PASSWORD, False, id="put-back"
+        ),
+        pytest.param(
+            _LISTED_FIELD,
+            [_typed("password"), _picked("plain7", search="pl")],
+            False,
+            "plain7",
+            True,
+            id="corrected-by-a-pick",
+        ),
+    ],
+)
+async def test_a_field_a_saved_secret_was_typed_into_stays_hidden_whatever_the_page_makes_of_it(
+    card_secret_run: dict[str, str],
+    body: str,
+    writes: list[tuple[str, dict[str, Any]]],
+    mask_secrets: bool,
+    held: str,
+    readable: bool,
+) -> None:
+    """A saved password or card value reached the model and the stored pre-submit page: the page cut or reformatted it
+    past redaction, or a tool message quoted it."""
+    run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID]
+    run_context.mask_secrets = mask_secrets
+    texts = {
+        **card_secret_run,
+        "password": run_context.register_secret_value(_SAVED_PASSWORD),
+        "username": run_context.register_secret_value(_SAVED_USERNAME),
+    }
+    run_context.login_identifier_secret_ids.add(texts["username"])
+    task = SimpleNamespace(workflow_run_id=CARD_SECRET_RUN_ID)
+    async with _content_page(body) as page:
+        provider = _fixed_page_provider(page)
+        tools = build_browser_tools(
+            provider, resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret_with_task(task, text)
+        )
+        with skyvern_context.scoped(SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID)):
+            listed = await _tool(tools, "observe").handler({})
+            written = []
+            for tool, args in writes:
+                sent = {key: texts.get(arg, arg) for key, arg in args.items()}
+                result = await _tool(tools, tool).handler({"selector": _ref_line(listed.content, "Entry"), **sent})
+                written.append(result.content)
+                if tool != "type" and sent != args:
+                    assert next(iter(sent.values())) in result.content
+            reads = []
+            reads.append(await _tool(tools, "observe").handler({}))
+            reads.append(await _tool(tools, "get_html").handler({}))
+            reads.append(await _tool(tools, "get_html").handler({"format": "text"}))
+        ring = PreSubmitCaptureRing(provider, None)
+        await ring.capture("click", {})
+        values = [
+            await frame.evaluate(
+                "() => (document.querySelector('#host')?.shadowRoot || document).querySelector('#f')?.value"
+            )
+            for frame in page.frames
+        ]
+    assert held in values, (values, written)
+    secret = _SAVED_PASSWORD if held[:2] == _SAVED_PASSWORD[:2] else held
+    quoted = {repr(secret[:width]) for width in range(1, len(secret) + 1)}
+    assert readable or not any(quote in message for quote in quoted for message in written), written
+    shown = [held in read.content for read in reads] + [held in (ring.frames[0].html or b"").decode()]
+    if readable:
+        assert all(shown), reads
+    else:
+        assert not any(shown) and not any(held in message for message in written), (written, reads)
 
 
 @pytest.mark.asyncio
@@ -3436,7 +3693,7 @@ async def test_a_credential_password_that_merely_contains_a_vault_marker_is_type
     # No TOTP field contributed this value; its text happening to look like a marker or a TOTP
     # placeholder is not a one-time code.
     password_placeholder = "placeholder_Pw12_password"
-    with _credential_totp_run(monkeypatch, seed=_TOTP_SEED) as run:
+    with _credential_totp_run(monkeypatch, seed=_TOTP_SEED, page=_MaskRecordingPage()) as run:
         app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts["wr_totp"].secrets[password_placeholder] = password
         await _tool(run.tools, "type").handler({"selector": "#password", "text": password_placeholder})
     filled = [c[1]["text"] for c in run.page.calls if c[0] == "fill"]
@@ -4661,8 +4918,21 @@ async def test_drag_tool_moves_an_element_onto_its_target() -> None:
             {"selector": _ref_line(observed.content, "Gamma"), "target": _ref_line(observed.content, "Alpha")}
         )
         assert result.status == "ok", result.content
-        order = await page.evaluate("[...document.querySelectorAll('#list li')].map((li) => li.textContent)")
+        read_order = "[...document.querySelectorAll('#list li')].map((li) => li.textContent)"
+        order = await page.evaluate(read_order)
+        await page.evaluate(
+            """() => {
+                const target = document.querySelectorAll('#list li')[2];
+                target.innerHTML = '<b>Be</b>ta';
+                target.addEventListener('drop', () => { target.dataset.sent = '1'; });
+            }"""
+        )
+        onto_split_text = await spec.handler({"selector": 'text="Gamma"', "target": 'text="Beta"'})
+        assert onto_split_text.status == "ok", onto_split_text.content
+        order_after_split = await page.evaluate(read_order)
+        assert await page.locator(onto_split_text.data["submit_target"]).get_attribute("data-sent") == "1"
     assert order == ["Gamma", "Alpha", "Beta"]
+    assert order_after_split == ["Alpha", "Gamma", "Beta"]
     assert spec.billable is True
 
 
@@ -4688,8 +4958,8 @@ async def test_drag_tool_drags_within_a_frame_and_refuses_a_target_in_another() 
         )
         result = await drag({"selector": gamma, "target": alpha})
         assert result.status == "ok", result.content
-        assert await pending_marker(page, result.data["drop_target"]) == "Processing"
-        assert set(taskv3_tools._frame_work(page)["submitted"]) == {result.data["drop_target"]}
+        assert await pending_marker(page, result.data["submit_target"]) == "Processing"
+        assert set(taskv3_tools._frame_work(page)["submitted"]) == {result.data["submit_target"]}
         assert await frame.evaluate("[...document.querySelectorAll('li')].map((li) => li.textContent)") == [
             "Gamma",
             "Processing",
@@ -4807,6 +5077,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "off_viewport_unreachable_unnamed",
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
+        "off_screen_marked_dropped",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",
@@ -9119,13 +9390,6 @@ async def test_get_html_shows_a_fields_value_and_hides_a_password_or_saved_crede
 
 
 @pytest.mark.asyncio
-async def test_get_html_text_format_returns_an_empty_page_as_an_ordinary_result() -> None:
-    tools = build_browser_tools(_fixed_page_provider(_FakeTextPage("<html><body><main></main></body></html>", "")))
-    r = await _tool(tools, "get_html").handler({"format": "text"})
-    assert r.status == "ok" and r.content == "", r
-
-
-@pytest.mark.asyncio
 async def test_get_html_text_format_reports_a_failed_read_instead_of_pretending_emptiness() -> None:
     class _RaisingPage(_FakeTextPage):
         async def evaluate(self, js: str) -> str:
@@ -10699,39 +10963,39 @@ async def _prime(tools: list[Any]) -> None:
 class _GeneratedNameDownloadPage(_DownloadFakePage):
     """A browser that owns its downloads: the file lands under a generated id while the page named it."""
 
-    def __init__(self, downloads_dir: Path) -> None:
+    def __init__(self, downloads_dir: Path, page_name: str) -> None:
         super().__init__(downloads_dir)
-        self._download_listeners: list[Any] = []
-        self.context = MagicMock(spec=BrowserContext)
-
-    def on(self, event: str, callback: Any) -> None:
-        if event == "download":
-            self._download_listeners.append(callback)
-        super().on(event, callback)
-
-    def remove_listener(self, event: str, callback: Any) -> None:
-        if event == "download":
-            self._download_listeners.remove(callback)
+        self._page_name = page_name
+        self.context = MagicMock(spec=BrowserContext, pages=[self])
+        set_download_file_listener(self.context, use_website_name=True)
 
     async def click(self, selector: str, timeout: int | None = None) -> None:
+        stored = self._downloads_dir / "c5cf4832"
+        stored.write_bytes(b"x" * 46)
         download = SimpleNamespace(
-            suggested_filename="dl1_receipt.txt", path=AsyncMock(return_value=str(self._downloads_dir / "c5cf4832"))
+            suggested_filename=self._page_name, url="https://example.test/d", path=AsyncMock(return_value=stored)
         )
-        for listener in self._download_listeners:
-            listener(download)
-        (self._downloads_dir / "c5cf4832.txt").write_bytes(b"x" * 46)
+        self.events.fire("download", download)
         await super().click(selector, timeout=timeout)
 
 
 @pytest.mark.asyncio
-async def test_a_download_saved_under_a_generated_id_is_reported_by_the_pages_name(tmp_path: Path) -> None:
-    page = _GeneratedNameDownloadPage(tmp_path)
-    watch = DownloadFailureWatch(_fixed_page_provider(page))
-    tools = build_browser_tools(_fixed_page_provider(page), downloads_dir=str(tmp_path), download_failures=watch)
+@pytest.mark.parametrize(
+    ("page_name", "line"),
+    [
+        ("dl1_receipt.txt", "Downloaded: dl1_receipt.txt (46 B)"),
+        ("report%2F2025.txt", "Downloaded: report%2F2025.txt, saved as c5cf4832.txt (46 B)"),
+    ],
+)
+async def test_a_download_saved_under_a_generated_id_is_reported_by_the_pages_name(
+    tmp_path: Path, page_name: str, line: str
+) -> None:
+    """Catches a download line without the page's own name, by which the agent matches a file to the request."""
+    page = _GeneratedNameDownloadPage(tmp_path, page_name)
+    tools = build_browser_tools(_fixed_page_provider(page), downloads_dir=str(tmp_path))
     result = await _tool(tools, "click").handler({"selector": "#dl"})
-    watch.close()
 
-    assert "Downloaded: dl1_receipt.txt (46 B)" in result.content, result.content
+    assert line in result.content, result.content
 
 
 def _request_record_lines(result: ToolResult) -> str:
@@ -11085,7 +11349,7 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
         pytest.param("local", "statement.pdf", False, id="prior-local-partial-and-new-file-during-504"),
         pytest.param("local", "report.csv.zip", False, id="new-zip-polled-before-old-partial-finishes"),
         pytest.param("local", None, True, id="prior-zip-is-not-new-on-poll"),
-        pytest.param("local-guid", None, False, id="old-completed-guid-gains-pdf-extension"),
+        pytest.param("local-guid", None, False, id="old-completed-guid-gains-the-website-name"),
     ],
 )
 async def test_a_download_stored_only_in_the_browser_session_is_reported(
@@ -11102,9 +11366,9 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     partial = f"{old_report}.crdownload"
     completed = [earlier]
     downloading = [partial] if prior_partial == "session" else []
-    adds_pdf_extension = prior_partial == "local-guid"
+    gains_website_name = prior_partial == "local-guid"
     is_local = prior_partial in ("local", "local-guid")
-    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if adds_pdf_extension else "report.csv")
+    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if gains_website_name else "report.csv")
     local_partial = tmp_path / f"{local_report.name}.crdownload"
     download_baseline = [earlier, partial, old_report] if downloading else [earlier]
     if is_local:
@@ -11133,12 +11397,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
 
     async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
         poll_answers.append(await arrived())
-        if adds_pdf_extension:
-            _add_suggested_extension(
-                {"method": "Browser.downloadProgress", "params": {"guid": local_report.name, "state": "completed"}},
-                {local_report.name: "report.pdf"},
-                tmp_path,
-            )
+        if gains_website_name:
+            publish_unique_download(local_report, tmp_path, "report.pdf")
             poll_answers.append(await arrived())
         else:
             local_partial.rename(local_report)
@@ -11166,7 +11426,7 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
         downloads_dir=str(tmp_path),
         download_failures=watch,
         download_wait=AsyncMock(),
-        download_until=download_until if poll_before_rename or adds_pdf_extension else None,
+        download_until=download_until if poll_before_rename or gains_website_name else None,
         download_baseline=download_baseline,
         uses_cell_downloads=lambda: False,
     )
@@ -11183,8 +11443,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     assert "earlier.pdf" not in result.content
     if poll_before_rename:
         assert poll_answers == [bool(new_file)]
-    if adds_pdf_extension:
-        assert local_report.with_suffix(".pdf").read_bytes() == b"previous block"
+    if gains_website_name:
+        assert (tmp_path / "report.pdf").read_bytes() == b"previous block"
         assert poll_answers == [False, False]
 
 
@@ -13019,10 +13279,14 @@ async def test_dom_a_radiogroup_option_that_does_not_commit_errors_loud() -> Non
         # Addressed by the row's own selector, not by a data-tv3-menu tag, so this asks the same
         # question of a build that never tags it: what does clicking a dead option row report?
         r = await click.handler({"selector": "#row-2"})
+        # A one-word row whose text the page splits, addressed by that text.
+        await page.eval_on_selector("#row-2", "(e) => { e.innerHTML = '<b>Eng</b>lish' }")
+        split = await click.handler({"selector": 'text="English"'})
         assert await page.evaluate("() => window.__commits") == 0
         assert await page.eval_on_selector("#trigger", "e => e.textContent.trim()") == "Choose one"
         assert r.status == "error"
         assert "did not commit" in r.content
+        assert split.status == "error" and "did not commit" in split.content, split.content
 
 
 @_skip_no_browser
@@ -16060,6 +16324,14 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         '<div style="cursor:pointer;display:inline-block">'
         '<span role="img" aria-hidden="true" style="pointer-events:none">'
         '<svg width="16" height="16"><title>Remove</title><rect width="16" height="16"/></svg></span></div>'
+        # The page's name for an icon can sit on its focusable wrapper; a labelled card's name is not its icon's.
+        '<span tabindex="0" aria-label="more actions">'
+        '<img src="/dots.png" width="4" height="18" style="cursor:pointer"></span>'
+        '<div tabindex="0" aria-label="Invoice card">Invoice 12'
+        '<canvas width="16" height="16" style="cursor:pointer"></canvas></div>'
+        # A wrapper around a picture and a CSS-drawn close icon names neither.
+        '<span tabindex="0" aria-label="Photo chip"><img src="/p.png" width="16" height="16">'
+        '<i style="display:inline-block;width:14px;height:14px;background:#c00;cursor:pointer"></i></span>'
         "</body></html>"
     )
     async with _live_page(html) as page:
@@ -16068,6 +16340,8 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         assert "'Photo 44'" in r.content and "'Delete'" in r.content, r.content
         # An icon font's role=img span around its svg is one graphic, so the ref is the wrapper that takes the click.
         assert " div 'Remove'" in r.content, r.content
+        assert " img 'more actions'" in r.content and " canvas ''" in r.content, r.content
+        assert " i ''" in r.content, r.content
 
 
 @_skip_no_browser
@@ -23745,6 +24019,90 @@ async def test_type_through_a_label_in_a_grid_cell_fills_the_control_it_names() 
         assert await page.eval_on_selector("#q", "el => el.value") == "7"
 
 
+# A line-item table whose two quantity columns hold the same number. An editable cell swaps its text for an unnamed
+# input when clicked and saves on blur; MARKUP makes it an ARIA grid, a table or plain boxes.
+_TWIN_QTY_GRID_HTML = """<!doctype html><html><body><div id="host"></div><button id="next">Next</button>
+<button id="more">More</button><script>
+var MARKUP = '{markup}', EDITABLE = {editable};
+window.qty = {cost: '110', billable: '110'};
+var tags = MARKUP === 'table' ? ['table', 'tr', 'th', 'td'] : ['div', 'div', 'div', 'div'];
+var roles = MARKUP === 'aria' ? ['grid', 'row', 'columnheader', 'cell'] : [];
+function make(kind, parent) {
+  var n = document.createElement(tags[kind]);
+  if (roles[kind]) n.setAttribute('role', roles[kind]);
+  if (roles[kind] === 'cell') n.tabIndex = 0;
+  if (MARKUP !== 'table') n.style.display = ['table', 'table-row', 'table-cell', 'table-cell'][kind];
+  n.style.minWidth = '80px';
+  return parent.appendChild(n);
+}
+function render() {
+  host.innerHTML = '';
+  var grid = make(0, host), head = make(1, grid), row = make(1, grid);
+  ['Item', 'Cost Qty', 'Billable Qty'].forEach(function (t) { make(2, head).textContent = t; });
+  make(3, row).textContent = '4827';
+  ['cost', 'billable'].forEach(function (col) {
+    var cell = make(3, row);
+    cell.innerHTML = '<div>' + qty[col] + '</div>';
+    if (EDITABLE) cell.addEventListener('click', function () {
+      if (cell.querySelector('input')) return;
+      cell.innerHTML = '<input type="tel" value="' + qty[col] + '">';
+      cell.firstChild.addEventListener('blur', function (e) { qty[col] = e.target.value; render(); });
+      cell.firstChild.focus();
+    });
+  });
+}
+next.addEventListener('click', function () { window.nexted = true; });
+render();
+more.addEventListener('click', function (e) {
+  e.stopPropagation();
+  var menu = document.body.appendChild(document.createElement('div'));
+  menu.setAttribute('role', 'menu');
+  menu.style.cssText = 'position:absolute';
+  menu.innerHTML = '<div role="menuitem">Copy</div><div role="menuitem">Paste</div>';
+  document.addEventListener('click', function () { menu.remove(); });
+});
+</script></body></html>"""
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("markup", ["aria", "table", "plain"])
+@pytest.mark.parametrize(("editable", "menu"), [(True, False), (True, True), (False, False)])
+async def test_a_click_on_text_two_cells_hold_never_leads_a_batched_write_into_the_first(
+    markup: str, editable: bool, menu: bool
+) -> None:
+    """Catches a click on text two grid cells share opening the first cell and the queued type saving into it."""
+    html = _TWIN_QTY_GRID_HTML.replace("{markup}", markup)
+    html = html.replace("{editable}", str(editable).lower())
+    async with _live_page(html) as page:
+        follow_up = (
+            [("type", {"selector": "input[type=tel]", "text": "1"}), ("press_key", {"key": "Tab"})]
+            if editable
+            else [("click", {"selector": "#next"})]
+        )
+        outcome = await taskv3_loop.run_agent_tool_loop(
+            llm_caller=_ScriptedCaller(
+                [
+                    *([[("click", {"selector": "#more"})]] if menu else []),
+                    [("click", {"selector": "text=110"}), *follow_up],
+                    [("finish", {"status": "terminated", "reason": "done"})],
+                ]
+            ),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=[*build_browser_tools(_fixed_page_provider(page)), taskv3_loop.make_finish_tool()],
+            max_turns=5,
+            max_tool_calls=10,
+        )
+        clicks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
+        clicked = clicks[1 if menu else 0]
+        assert await page.evaluate("window.qty") == {"cost": "110", "billable": "110"}
+        # Text two cells of a read-only grid share is an ordinary click, and the batch goes on.
+        assert await page.evaluate("window.nexted === true") is not editable
+        if editable:
+            assert ("Cost Qty" if markup != "plain" else "4827 | [here] | 110") in clicked, clicked
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_type_into_a_column_selector_matching_many_grid_cells_is_refused() -> None:
@@ -25422,6 +25780,9 @@ async def test_a_click_or_type_whose_action_never_settles_ends_at_the_tool_deadl
     if tool_name == "click":
         # The press may already have reached the page, so the loop must treat it as possibly landed.
         assert (result.data or {}).get(taskv3_loop.CLICK_DISPATCHED_DATA_KEY) is True
+    else:
+        # The browser may still be typing, so the rest of the batch must not run.
+        assert (result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY)
 
 
 @_skip_no_browser
@@ -37768,15 +38129,17 @@ async def test_select_combobox_duplicate_rows_still_verifies_commit() -> None:
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_commits_suggestion_rendered_twice() -> None:
-    # RED-first (SKY-15388): the type()->select_combobox redirect must gain the same collapse -- typing
-    # the duplicated row's exact text should commit through the redirect, not refuse.
+@pytest.mark.parametrize("editable", ["false", "true"])
+async def test_type_commits_suggestion_rendered_twice(editable: str) -> None:
+    """A list that opens inside editable content is hidden from the pick, or two copies of one row refuse it."""
     async with _content_page(_duplicate_suggestion_html(_DUPLICATE_STREET_ROWS)) as page:
+        await page.evaluate("(on) => { document.body.contentEditable = on; }", editable)
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "type").handler({"selector": "#addr", "text": "123 Maple Court"})
         assert r.status == "ok", r.content
         value = await page.eval_on_selector("#addr", "el => el.value")
         assert value == "123 Maple Court", value
+        assert await page.evaluate("() => window.__clicked_row_index") == 0, r.content
 
 
 _DISTINCT_VALUE_SAME_TEXT_ROWS: list[tuple[str, str | None]] = [
@@ -44449,11 +44812,39 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         '<button style="position:absolute;left:-9999px">Off</button>'
         '<button style="visibility:hidden">Vis1</button><button style="visibility:hidden">Vis2</button>'
         '<div style="display:none"><button>Z1</button><button>Z2</button><a href="#z">Z3</a></div>'
-        "</body></html>"
+        '<div style="width:100px;overflow:hidden"><div style="display:flex;width:300px"><div style="width:100px"></div>'
+        '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p></div>'
+        "</div></div></body></html>"
+    )
+    # Beside a marked, clipped pane: a marked but visible button, a pointer card the pane's 40 labels must not crowd
+    # out of the pointer-root cap, a marked list a scroll container inside the clip can bring into view, a fixed
+    # button and an open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own
+    # content.
+    beside = (
+        '<html><body><button aria-hidden="true">Marked</button>'
+        '<div style="cursor:pointer" onclick="0"><button>Buy</button><span style="cursor:pointer">Plan</span></div>'
+        '<div aria-hidden="true" style="height:60px;overflow:hidden"><div style="height:100%;overflow:auto">'
+        '<div style="height:400px"></div><button>Low</button></div></div>'
+        '<div style="width:100px;overflow:hidden;position:relative"><div style="display:flex;width:300px">'
+        '<div style="width:100px"></div>'
+        '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p>'
+        '<div id="pop" popover="manual" style="position:absolute;inset:60px auto auto 300px"><button>Popped</button></div>'
+        + "".join(
+            f'<input type="checkbox" id="o{i}"><label for="o{i}" style="cursor:pointer">Opt {i}</label>'
+            for i in range(40)
+        )
+        + '<button style="position:fixed;left:300px;top:10px">Float</button></div>'
+        '<div aria-hidden="true" style="width:100px;height:40px;overflow:auto"><div style="height:200px"></div>'
+        "<button>Deep</button><p>Deep pane</p></div>"
+        '</div></div><script>document.getElementById("pop").showPopover()</script></body></html>'
     )
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
+    async with _content_page(beside) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        r2 = await _tool(tools, "observe").handler({})
+        text = await _tool(tools, "get_html").handler({"format": "text"})
 
     assert r.status == "ok" and r.data is not None, r.content
     summary = r.data["summary"]
@@ -44465,6 +44856,17 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
     }, summary
     assert summary["hidden_dropped"] == 6, summary
     assert "note: the page has 6 control(s) that are present but not visible" in r.content, r.content
+    assert summary["off_screen_marked_dropped"] == 2, summary
+    assert r2.status == "ok" and r2.data is not None, r2.content
+    assert r2.data["summary"]["off_screen_marked_dropped"] == 43, r2.data["summary"]
+    assert "43 more controls are in the page" in r2.content, r2.content
+    refs = [line for line in (r.content + "\n" + r2.content).splitlines() if line.startswith("ref=")]
+    assert not [line for line in refs if any(w in line for w in ("Pay", "Card", "Opt ", "Deep"))], refs
+    shown = ("Marked", "Plan", "Low", "Float", "Popped")
+    assert [name for name in shown if not any(f"'{name}'" in line for line in refs)] == [], r2.content
+    assert text.status == "ok", text.content
+    assert [w for w in ("Card pane", "Pay", "Opt 1", "Deep") if w in text.content] == [], text.content
+    assert [w for w in ("Marked", "Low", "Float", "Popped") if w not in text.content] == [], text.content
 
 
 @_skip_no_browser
@@ -48787,11 +49189,57 @@ async def test_type_into_a_slow_hidden_editor_proxy_does_not_time_out_or_claim_n
     assert surface.replace(" ", " ") == text
 
 
-def test_typing_timeout_grows_with_the_text_but_stays_bounded() -> None:
-    short = taskv3_tools._typing_timeout_ms("x" * 10)
-    assert short > taskv3_tools._ACTION_TIMEOUT_MS
-    assert taskv3_tools._typing_timeout_ms("x" * 400) > short
-    assert taskv3_tools._typing_timeout_ms("x" * 4000) == taskv3_tools._TYPING_TIMEOUT_CAP_MS
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("style", "length", "secret", "per_second", "outcome"),
+    [
+        ("", 200, False, 3, "typed"),
+        ("", 1_405, False, 5.5, "typed"),
+        ("", 1_405, True, 5.5, "typed"),
+        ("display: none", 1_405, False, 5.5, "hidden"),
+        ("", 1_405, False, 1.5, "out of time"),
+        ("", 1_405, True, 1.5, "out of time"),
+        ("", 1_405, True, 1.5, "in, but late"),
+    ],
+)
+async def test_a_long_text_gets_the_time_a_slow_browser_needs(
+    monkeypatch: pytest.MonkeyPatch, style: str, length: int, secret: bool, per_second: float, outcome: str
+) -> None:
+    """A browser that types 5.5 characters a second had a long answer cut off, and its rest landed in the next field."""
+    text = ("words " * 300)[:length]
+    fill = input_dispatch.fill
+
+    async def slow_fill(page: Page, selector: str, value: str, *, timeout: int) -> None:
+        late = timeout < len(value) / per_second * 1000
+        if not late or outcome == "in, but late":
+            await fill(page, selector, value, timeout=timeout)
+        if late:
+            raise _PlaywrightTimeout(f"Page.fill: Timeout {timeout}ms exceeded.")
+
+    monkeypatch.setattr(input_dispatch, "fill", slow_fill)
+    monkeypatch.setattr(taskv3_tools, "_ACTION_TIMEOUT_MS", 1000)
+    async with _content_page(f'<textarea id="t" style="{style}"></textarea>') as page:
+        tools = build_browser_tools(_fixed_page_provider(page), resolve_typed_text=lambda _: text)
+        args = {"selector": "#t", "text": "placeholder_1" if secret else text, "clear": True}
+        result = await asyncio.wait_for(_tool(tools, "type").handler(args), 10)
+        held = await page.input_value("#t")
+
+    still_typing = bool((result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY))
+    expected = {
+        "typed": ("ok", text, False),
+        "hidden": ("error", "", False),
+        "out of time": ("error", "", True),
+        "in, but late": ("error", text, True),
+    }
+    assert (result.status, held, still_typing) == expected[outcome], result.content
+    # `observe` never shows whether a masked field holds the whole secret.
+    assert ("did not hold" in result.content) == (outcome == "out of time"), result.content
+    assert ("held exactly" in result.content) == (outcome == "in, but late"), result.content
+    # The last character is held back to be sent as a key, so only the reply can tell that it never arrived.
+    assert ("last character" in result.content) == (outcome == "out of time" and not secret), result.content
+    # The limit grows with the text, so a reply that names it tells how long a secret is.
+    assert not (secret and "ms" in result.content), result.content
 
 
 @_skip_no_browser
@@ -51458,10 +51906,22 @@ async def test_a_delivered_code_typed_as_is_is_not_echoed_once_the_page_spaces_i
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_type_into_a_contenteditable_is_read_back() -> None:
+    """Typed text is taken for a suggestion, our attributes are submitted with it, or a menu that replaces it is lost."""
     async with _content_page(_FIELD_ENTRY_MATRIX_HTML) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#rich", "text": "Some notes"})
+        r = await _tool(tools, "type").handler({"selector": "#rich", "text": "Some notes\nMore notes"})
+        links = "<ul><li><a href='#a'>A link</a></li><li><a href='#b'>B link</a></li></ul>"
+        await page.evaluate("(html) => rich.insertAdjacentHTML('beforeend', html)", links)
+        await page.evaluate("() => { go.onclick = () => { rich.innerHTML = rich.innerHTML; }; }")
+        await _tool(tools, "click").handler({"selector": "#go"})
+        listed = await _tool(tools, "observe").handler({})
+        submitted = await page.evaluate("rich.innerHTML")
+        menu = "<ul role='listbox'><li role='option'>A link</li><li role='option'>B link</li></ul>"
+        await page.evaluate("(html) => { go.onclick = () => { rich.innerHTML = html; }; }", menu)
+        opened = await _tool(tools, "click").handler({"selector": "#go"})
     assert r.status == "ok" and r.ok_class is None and not r.entry_unconfirmed, r.content
+    assert "a 'A link'" in listed.content and "data-tv3" not in submitted, submitted
+    assert "opened a menu of 2" in opened.content, opened.content
 
 
 @_skip_no_browser

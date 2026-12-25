@@ -17,7 +17,8 @@ from jinja2 import (
 )
 from jinja2.filters import do_center, do_indent, do_replace, make_attrgetter
 from jinja2.runtime import Context
-from jinja2.sandbox import SandboxedEnvironment
+
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 
 MAX_WORKFLOW_DEFINITION_YAML_BYTES = 2_500_000
 MAX_WORKFLOW_DEFINITION_GRAPH_VISITS = 10_000
@@ -397,7 +398,7 @@ def _bounded_format_filter(value: object, *args: object, **kwargs: object) -> st
     return source % format_values
 
 
-class _BoundedIdentityTemplateEnvironment(SandboxedEnvironment):
+class _BoundedIdentityTemplateEnvironment(WorkflowSandboxedEnvironment):
     intercepted_binops = frozenset({"+", "*", "**", "%"})
 
     def call_binop(self, context: Context, operator: str, left: Any, right: Any) -> Any:

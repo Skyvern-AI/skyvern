@@ -1669,13 +1669,14 @@ async def test_expired_replay_cannot_finalize_a_newer_lease() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("disconnected", "page_closed", "max_seconds", "event_count", "typed_value", "expected_reason"),
+    ("disconnected", "page_closed", "max_seconds", "event_count", "typed_value", "computer", "expected_reason"),
     [
-        (True, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, "disconnected"),
-        (False, True, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, "browser_gone"),
-        (False, False, 0, 0, None, "time_limit"),
-        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 2, None, "event_limit"),
-        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, "long notes", "event_limit"),
+        (True, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, False, "disconnected"),
+        (False, True, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, False, "browser_gone"),
+        (False, False, 0, 0, None, False, "time_limit"),
+        (False, True, 0, 0, None, True, "time_limit"),
+        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 2, None, False, "event_limit"),
+        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, "long notes", False, "event_limit"),
     ],
 )
 async def test_recorder_stops_for_terminal_reason(
@@ -1685,6 +1686,7 @@ async def test_recorder_stops_for_terminal_reason(
     max_seconds: int,
     event_count: int,
     typed_value: str | None,
+    computer: bool,
     expected_reason: str,
 ) -> None:
     cache = _SharedCache()
@@ -1744,7 +1746,7 @@ async def test_recorder_stops_for_terminal_reason(
         organization_id="org-1",
         workflow_permanent_id="wfp-1",
         browser_session_id="pbs-1",
-        claim=DemonstrationClaim(demonstration_id, owner, False, 0),
+        claim=DemonstrationClaim(demonstration_id, owner, False, 0, computer=computer),
         stream=stream,
     )
 

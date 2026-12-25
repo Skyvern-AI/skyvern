@@ -80,6 +80,11 @@ async def _mint_access_token(organization_id: str, credential_id: str, rejected_
         )
     except HTTPException:
         raise
+    except google_oauth_service.GoogleCredentialNotAccessibleError as exc:
+        # The code tells an account the caller cannot use apart from a file missing in the account.
+        raise HTTPException(status_code=404, detail={"code": "credential_not_accessible", "message": str(exc)})
+    except google_oauth_service.GoogleCredentialNotActiveError as exc:
+        raise HTTPException(status_code=409, detail={"code": "reconnect_required", "message": str(exc)})
     except google_oauth_service.ExpiredRefreshTokenError as exc:
         # Google rejected the refresh token as revoked/expired; record the needs-reconnect state so
         # the integrations UI reflects it, then route the caller to the reconnect flow.

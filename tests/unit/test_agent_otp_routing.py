@@ -629,7 +629,13 @@ async def test_handle_potential_verification_code_uses_resolver_without_db_looku
     agent = ForgeAgent.__new__(ForgeAgent)
     await agent.handle_potential_verification_code(task, step, scraped_page, browser_state, json_response)
 
-    resolver.assert_awaited_once_with(task, expected_otp_type=OTPType.TOTP, allowed_credential_parameter_keys=None)
+    resolver.assert_awaited_once_with(
+        task,
+        expected_otp_type=OTPType.TOTP,
+        allowed_credential_parameter_keys=None,
+        page_url=scraped_page.url,
+        otp_caller="agent_step",
+    )
     db_get.assert_not_awaited()
 
 

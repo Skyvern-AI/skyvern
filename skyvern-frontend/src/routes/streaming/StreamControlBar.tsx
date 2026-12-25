@@ -2,6 +2,7 @@ import { ClipboardIcon, ExitIcon, HandIcon } from "@radix-ui/react-icons";
 import { Button } from "@/components/ui/button";
 import { isMacPlatform } from "@/util/platform";
 import { cn } from "@/util/utils";
+import type { InputOutage } from "./useCdpInput";
 
 const PASTE_SHORTCUT = isMacPlatform() ? "⌘V" : "Ctrl+V";
 
@@ -16,6 +17,26 @@ export function PastedNotice({ characters }: { characters: number | null }) {
         <div className="whitespace-nowrap rounded-md bg-foreground px-3 py-1.5 text-xs text-background shadow-md">
           Sent {characters} {characters === 1 ? "character" : "characters"} to
           the browser
+        </div>
+      )}
+    </div>
+  );
+}
+
+const OUTAGE_TEXT: Record<InputOutage, string> = {
+  reconnecting: "Reconnecting. Clicks and typing are off.",
+  lost: "Clicks and typing are off. Refresh the page.",
+};
+
+export function InputOutageNotice({ outage }: { outage: InputOutage | null }) {
+  return (
+    <div
+      role="status"
+      className="pointer-events-none absolute bottom-2 left-1/2 z-30 w-max max-w-[calc(100%-1rem)] -translate-x-1/2"
+    >
+      {outage && (
+        <div className="rounded-md border bg-background px-3 py-1.5 text-xs text-foreground shadow-md max-md:text-[13px]">
+          {OUTAGE_TEXT[outage]}
         </div>
       )}
     </div>

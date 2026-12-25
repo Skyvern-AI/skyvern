@@ -5,11 +5,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import structlog
 
 from skyvern.forge.sdk.artifact.models import Artifact
+
+if TYPE_CHECKING:
+    from skyvern.forge.sdk.workflow.large_outputs import LargeOutputs
 
 LOG = structlog.get_logger()
 
@@ -40,14 +43,16 @@ class RunStatusLinks:
 @dataclass
 class RunStatusLinkCapture:
     links: RunStatusLinks | None = None
+    splits_large_outputs: bool = False
+    large_outputs: LargeOutputs | None = None
 
 
 run_status_link_capture: ContextVar[RunStatusLinkCapture | None] = ContextVar("run_status_link_capture", default=None)
 
 
 @contextmanager
-def capture_run_status_links() -> Iterator[RunStatusLinkCapture]:
-    capture = RunStatusLinkCapture()
+def capture_run_status_links(splits_large_outputs: bool = False) -> Iterator[RunStatusLinkCapture]:
+    capture = RunStatusLinkCapture(splits_large_outputs=splits_large_outputs)
     token = run_status_link_capture.set(capture)
     try:
         yield capture

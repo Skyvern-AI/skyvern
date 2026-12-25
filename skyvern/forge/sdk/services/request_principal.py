@@ -224,13 +224,13 @@ async def resolve_api_key_profile_identity(organization_id: str, token_id: str) 
         profile = await app.AGENT_FUNCTION.resolve_api_key_profile(organization_id, token_id)
     except Exception:
         LOG.warning("Failed to resolve API key profile", exc_info=True)
-        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials") from None
     if profile is None:
-        set_request_auth_failure_reason(AuthFailureReason.not_found)
+        set_request_auth_failure_reason(AuthFailureReason.not_found, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     if not profile.valid:
-        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     if (
         profile.access_mode not in {"full_org", "member", "scoped"}
@@ -238,7 +238,7 @@ async def resolve_api_key_profile_identity(organization_id: str, token_id: str) 
         or (profile.access_mode == "scoped" and profile.reach not in {"organization", "folders"})
         or (profile.access_mode == "scoped" and profile.reach == "folders" and not profile.workflow_folder_grants)
     ):
-        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     return profile
 

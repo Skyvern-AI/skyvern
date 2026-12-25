@@ -18,6 +18,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import LoginBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
+    AzureVaultCredentialParameter,
     CredentialParameter,
     OutputParameter,
     WorkflowParameter,
@@ -68,16 +69,35 @@ def _run_context() -> WorkflowRunContext:
     )
 
 
-def test_preflight_names_the_unresolved_credential_parameter() -> None:
-    parameter = _at_will_credential("credentials_default")
+_EMPTY_AZURE_LOGIN = AzureVaultCredentialParameter(
+    azure_vault_credential_parameter_id="avcp_1",
+    workflow_id="wf_test",
+    key="portal_login",
+    vault_name="portal-vault",
+    username_key="{{ pin_entry if has_pin == 'yes' }}",
+    password_key="pin_entry",
+    created_at=_NOW,
+    modified_at=_NOW,
+)
+
+
+@pytest.mark.parametrize(
+    ("parameter", "named"),
+    [(_at_will_credential("credentials_default"), "credentials_default"), (_EMPTY_AZURE_LOGIN, "pin_entry")],
+)
+def test_preflight_names_the_unresolved_credential_parameter(
+    parameter: WorkflowParameter | AzureVaultCredentialParameter, named: str
+) -> None:
+    """A login block with nothing to sign in with says which run input was left empty."""
     context = _run_context()
     context.parameters[parameter.key] = parameter
-    context.values[parameter.key] = None
+    context.values.update({parameter.key: None, "pin_entry": "", "has_pin": "no"})
 
     reason = _login_block([parameter]).preflight_failure_reason(context, _workflow_run())
 
     assert reason is not None
-    assert "credentials_default" in reason
+    assert named in reason
+    assert "has_pin" not in reason
 
 
 def test_preflight_passes_when_the_credential_resolved() -> None:
@@ -90,9 +110,11 @@ def test_preflight_passes_when_the_credential_resolved() -> None:
     assert _login_block([parameter]).preflight_failure_reason(context, _workflow_run()) is None
 
 
-def test_preflight_passes_when_another_parameter_can_sign_in() -> None:
+@pytest.mark.parametrize("parameter", [_at_will_credential("credentials_default"), _EMPTY_AZURE_LOGIN])
+def test_preflight_passes_when_another_parameter_can_sign_in(
+    parameter: WorkflowParameter | AzureVaultCredentialParameter,
+) -> None:
     """A workflow that also declares a real credential parameter still has a way to log in."""
-    at_will = _at_will_credential("credentials_default")
     configured = CredentialParameter(
         credential_parameter_id="cp_test",
         workflow_id="wf_test",
@@ -102,10 +124,15 @@ def test_preflight_passes_when_another_parameter_can_sign_in() -> None:
         modified_at=_NOW,
     )
     context = _run_context()
-    context.parameters[at_will.key] = at_will
-    context.values[at_will.key] = None
+    context.parameters[parameter.key] = parameter
+    context.values[parameter.key] = None
 
-    assert _login_block([at_will, configured]).preflight_failure_reason(context, _workflow_run()) is None
+    block = _login_block([parameter, configured])
+    assert block.preflight_failure_reason(context, _workflow_run()) is None
+
+    context.parameters[configured.key] = configured
+    context.values[configured.key] = {"username": "username_ref", "password": "password_ref"}
+    assert block.preflight_failure_reason(context, _workflow_run()) is None
 
 
 def test_preflight_passes_when_reusing_a_saved_browser_profile() -> None:

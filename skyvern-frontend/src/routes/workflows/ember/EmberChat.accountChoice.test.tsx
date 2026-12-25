@@ -611,15 +611,15 @@ describe("EmberChat connected account choices", () => {
   });
 
   it.each([
-    ["a lone Connected Gmail account", ["ngc_own"]],
-    ["two accounts", ["ngc_own", "goac_1"]],
+    ["a lone personal Google account", ["goac_own"]],
+    ["two accounts", ["goac_own", "goac_1"]],
     ["a lone organization Google account", ["goac_1"]],
   ])(
     "asks with the picker for %s and sends nothing on its own",
     async (_, ids) => {
       const offered = ids.map((connection_id) => ({
         connection_id,
-        name: "Connected Gmail",
+        name: "Gmail",
         state: "active",
         email_address: `${connection_id}@example.test`,
       }));

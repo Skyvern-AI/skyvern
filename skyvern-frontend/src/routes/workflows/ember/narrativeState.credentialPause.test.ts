@@ -229,10 +229,9 @@ describe("connection card hydration", () => {
       scopeProfile: "outlook_mail",
       requiredScopes: ["Mail.Read"],
       reconnectConnectionId: null,
-      credentialBackends: ["native", "nango"],
     };
     const raw = [
-      { ...outlook, credentialBackends: ["native", "nango", "invalid"] },
+      { ...outlook, credentialBackends: ["native"] },
       { ...outlook, integrationName: "duplicate" },
       { ...outlook, provider: "dropbox" },
       { integrationId: "gmail" },

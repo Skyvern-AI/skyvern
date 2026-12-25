@@ -3211,7 +3211,7 @@ async def test_flag_on_route_error_after_chat_persists_recoverable_reply(
         call.kwargs.get("content") for call in app.DATABASE.workflow_params.create_ember_chat_message.await_args_list
     ]
     assert app.DATABASE.workflow_params.start_ember_turn.await_args.kwargs["user_message"] == (
-        "[Message unavailable because safety screening did not complete]"
+        ember_route.UNSCREENED_MESSAGE_PLACEHOLDER
     )
     assistant_contents = [content for content in contents if isinstance(content, str)]
     assert len(assistant_contents) == 1

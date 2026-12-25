@@ -5,6 +5,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { inDesktopApp } from "@/routes/workflows/studio/panes";
 import { cn } from "@/util/utils";
 
 type SpeechInputButtonProps = {
@@ -30,7 +31,9 @@ function SpeechInputButton({
 }: SpeechInputButtonProps) {
   const isDisabled = disabled || !isSupported;
   const tooltipLabel = !isSupported
-    ? "Voice input isn't supported in this browser. Try Chrome or Edge."
+    ? inDesktopApp()
+      ? "Voice input isn't available in the Skyvern app."
+      : "Voice input isn't supported in this browser. Try Chrome or Edge."
     : isListening
       ? "Stop dictating"
       : label;

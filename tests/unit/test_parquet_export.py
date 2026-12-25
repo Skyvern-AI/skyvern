@@ -131,17 +131,10 @@ def test_parquet_coerces_overflowing_numbers_and_datetimes_to_null() -> None:
     }
 
 
-def test_parquet_rejects_schemas_without_columns() -> None:
-    with pytest.raises(ParquetExportError, match="must declare at least one property"):
-        export_parquet_records(
-            [{}],
-            {"type": "array", "items": {"type": "object", "properties": {}}},
-        )
-
-
 @pytest.mark.parametrize(
     "data_schema",
     [
+        {"type": "array", "items": {"type": "object", "properties": {}}},
         {
             "type": "array",
             "items": {
@@ -158,6 +151,6 @@ def test_parquet_rejects_schemas_without_columns() -> None:
         },
     ],
 )
-def test_parquet_rejects_nested_empty_object_schemas(data_schema: dict[str, object]) -> None:
+def test_parquet_rejects_object_schemas_without_columns(data_schema: dict[str, object]) -> None:
     with pytest.raises(ParquetExportError, match="must declare at least one property"):
         export_parquet_records([{"meta": {}}], data_schema)

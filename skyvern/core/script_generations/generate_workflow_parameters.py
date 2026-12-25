@@ -8,6 +8,7 @@ replaced by a deterministic 3-rule picker. See
 `parameter_reference_guard.py` for the post-generation validation guard.
 """
 
+import json
 from typing import Any, Dict, List, Tuple
 
 import structlog
@@ -143,12 +144,9 @@ def _generate_pydantic_schema(schema_fields: Dict[str, Dict[str, str]]) -> str:
 
     for field_name, field_info in schema_fields.items():
         field_type = field_info.get("type", "str")
-        description = field_info.get("description", f"Value for {field_name}")
+        description = json.dumps(field_info.get("description", f"Value for {field_name}"), ensure_ascii=False)
 
-        # Escape quotes in description
-        description = description.replace('"', '\\"')
-
-        lines.append(f'    {field_name}: {field_type} = Field(description="{description}", default="")')
+        lines.append(f'    {field_name}: {field_type} = Field(description={description}, default="")')
 
     return "\n".join(lines)
 

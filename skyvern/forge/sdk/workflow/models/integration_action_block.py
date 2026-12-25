@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from typing import Any, ClassVar, Literal
 
 import structlog
@@ -17,12 +17,11 @@ from skyvern.forge.sdk.integrations.action_runners import (
 from skyvern.forge.sdk.integrations.catalog import (
     IntegrationAction,
     IntegrationEntry,
-    action_credential_backends,
     all_integration_entries,
     entry_action,
-    entry_credential_backends,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import connected_account_fields
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
@@ -73,50 +72,19 @@ def validate_action_inputs(action: IntegrationAction, inputs: dict[str, Any]) ->
         raise IntegrationActionError(f"Input {field!r} does not fit this action ({detail}).")
 
 
-def _takes_nango(entry: IntegrationEntry) -> bool:
-    return "nango" in entry_credential_backends(entry)
-
-
-def _uses_nango(entry: IntegrationEntry, action: IntegrationAction, nango: bool) -> bool:
-    # An entry that takes both kinds of account cannot tell them apart from the id; the caller looked it up.
-    return "nango" in action_credential_backends(entry, action) and (entry.oauth_provider is None or nango)
-
-
-def _unsupported_account_reason(entry: IntegrationEntry) -> str:
-    return f"{entry.name}: this connected account is not available for this action yet."
-
-
-def runnable_blocks(blocks: Sequence[Block], nango_connection_ids: Collection[str] = frozenset()) -> list[Block]:
+def runnable_blocks(blocks: Sequence[Block]) -> list[Block]:
     """Each saved block as it runs: an integration action becomes the existing block it runs via, under the same
-    label, so per-block checks keyed on that block type apply to it unchanged. One that cannot resolve is left out.
-    ``nango_connection_ids`` are the account ids a lookup found to be Nango connections."""
+    label, so per-block checks keyed on that block type apply to it unchanged. One that cannot resolve is left out."""
     runnable: list[Block] = []
     for block in blocks:
         if not isinstance(block, IntegrationActionBlock):
             runnable.append(block)
             continue
         try:
-            runnable.append(block.inner_block(nango=block.connection_id in nango_connection_ids))
+            runnable.append(block.inner_block())
         except IntegrationActionError:
             continue
     return runnable
-
-
-async def nango_account_ids(blocks: Sequence[Block], organization_id: str) -> set[str]:
-    """The integration action accounts among ``blocks`` that are Nango connections of the organization, by lookup
-    (ADR 0033). A failed lookup finds none, which still fails closed: no other backend resolves a Nango account."""
-    candidates = {
-        block.connection_id
-        for block in blocks
-        if isinstance(block, IntegrationActionBlock) and block.connection_id and block.may_use_nango()
-    }
-    if not candidates:
-        return set()
-    try:
-        return await app.AGENT_FUNCTION.nango_connection_ids(organization_id, candidates)
-    except Exception as exc:  # noqa: BLE001 - one unreadable lookup must not stop a run's other blocks.
-        LOG.warning("Nango account lookup failed", organization_id=organization_id, error_type=type(exc).__name__)
-        return set()
 
 
 _INHERITED_FIELDS = frozenset(
@@ -174,15 +142,6 @@ class IntegrationActionBlock(Block):
             return await self._failure(
                 f"{entry.name}: {action.name} needs a connected account.", workflow_run_block_id, organization_id
             )
-        broker_connection = _takes_nango(entry) and bool(
-            await app.AGENT_FUNCTION.nango_connection_ids(organization_id, {connection_id})
-        )
-        if broker_connection and "nango" not in action_credential_backends(entry, action):
-            return await self._failure(
-                _unsupported_account_reason(entry),
-                workflow_run_block_id,
-                organization_id,
-            )
         inputs = dict(self.inputs)
         # Values an agent wrote are text, never templates.
         if "inputs" not in self._prerendered_fields:
@@ -223,21 +182,7 @@ class IntegrationActionBlock(Block):
                     f"{entry.name}: {name!r} is required.", workflow_run_block_id, organization_id
                 )
         try:
-            run_context = ActionRunContext(
-                workflow_run_id=workflow_run_id,
-                workflow_run_block_id=workflow_run_block_id,
-                hop_token=(
-                    workflow_run_context.get_google_drive_hop_token(self.label)
-                    if broker_connection and action.drive_hop_operations
-                    else None
-                ),
-                broker_connection=broker_connection,
-                hop_refusal=(
-                    workflow_run_context.get_google_drive_hop_refusal(self.label)
-                    if broker_connection and action.drive_hop_operations
-                    else None
-                ),
-            )
+            run_context = ActionRunContext(workflow_run_id=workflow_run_id, workflow_run_block_id=workflow_run_block_id)
             output = await runner(organization_id, connection_id, action.id, inputs, run_context)
         except ActionRunFailed as e:
             if e.output is not None:
@@ -261,11 +206,17 @@ class IntegrationActionBlock(Block):
             organization_id=organization_id,
         )
 
-    def may_use_nango(self) -> bool:
-        found = entry_action(all_integration_entries(), self.integration_id, self.action_id)
-        return found is not None and _takes_nango(found[0])
+    def action_inputs(self) -> dict[str, Any]:
+        """The saved inputs, without the retired account source that older Gmail organize blocks carry."""
+        if (
+            self.integration_id == "gmail"
+            and self.action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+            and self.inputs.get("credential_source") == "nango"
+        ):
+            return {name: value for name, value in self.inputs.items() if name != "credential_source"}
+        return self.inputs
 
-    def inner_block(self, nango: bool = False) -> Block:
+    def inner_block(self) -> Block:
         """The existing block this action runs as, under this block's label and output."""
         # Late import: the converter imports every block model, this one included.
         from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
@@ -279,13 +230,7 @@ class IntegrationActionBlock(Block):
             raise IntegrationActionError(
                 f"{entry.name}: {action.name} cannot run: every action must run through a block."
             )
-        inputs = self.inputs
-        if (
-            self.integration_id == "gmail"
-            and self.action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
-            and inputs.get("credential_source") == "nango"
-        ):
-            inputs = {name: value for name, value in inputs.items() if name != "credential_source"}
+        inputs = self.action_inputs()
         validate_action_inputs(action, inputs)
 
         # The block's own settings first, so an action input or pin of the same name is never shadowed by them.
@@ -295,11 +240,7 @@ class IntegrationActionBlock(Block):
         yaml_class = BLOCK_TYPE_MAP[block_type]
         account_fields = connected_account_fields({"block_type": block_type, **fields})
         if self.connection_id:
-            if _uses_nango(entry, action, nango):
-                if "credential_source" in yaml_class.model_fields:
-                    fields["credential_source"] = "nango"
-                account_fields = ("connection_id",)
-            elif not account_fields:
+            if not account_fields:
                 raise IntegrationActionError(f"{entry.name}: {action.name} takes no connected account.")
             fields[account_fields[0]] = self.connection_id
         elif account_fields:
@@ -364,6 +305,8 @@ class IntegrationActionBlock(Block):
                     workflow_run_block_id,
                     effective_org_id,
                 )
+        if is_retired_account_id(rendered.connection_id):
+            return await self._failure(CONNECT_ACCOUNT_DIRECTLY, workflow_run_block_id, effective_org_id)
         if runner := rendered.action_runner():
             ran: Block = rendered
             try:
@@ -373,28 +316,8 @@ class IntegrationActionBlock(Block):
             finally:
                 # The runner recorded on the rendered copy; the outer wrapper reads this block's flag.
                 self._output_recorded_this_execution = ran._output_recorded_this_execution
-        nango = False
-        if rendered.connection_id and rendered.may_use_nango():
-            try:
-                nango = bool(await app.AGENT_FUNCTION.nango_connection_ids(effective_org_id, {rendered.connection_id}))
-            except Exception as exc:  # noqa: BLE001 - an account of unknown kind must not run as either kind.
-                LOG.warning(
-                    "Nango account lookup failed", organization_id=effective_org_id, error_type=type(exc).__name__
-                )
-                return await self._failure(
-                    "Skyvern could not check this block's account. Run it again.",
-                    workflow_run_block_id,
-                    effective_org_id,
-                )
-        found = entry_action(all_integration_entries(), rendered.integration_id, rendered.action_id)
-        if nango and found is not None and "nango" not in action_credential_backends(*found):
-            return await self._failure(
-                _unsupported_account_reason(found[0]),
-                workflow_run_block_id,
-                effective_org_id,
-            )
         try:
-            inner = rendered.inner_block(nango=nango)
+            inner = rendered.inner_block()
         except IntegrationActionError as e:
             return await self._failure(str(e), workflow_run_block_id, effective_org_id)
         # Values an agent wrote are text, never templates, so the inner block must not render them either.

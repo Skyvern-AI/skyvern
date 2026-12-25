@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from skyvern.client.client import AsyncSkyvern, Skyvern
 from skyvern.config import settings
 from skyvern.constants import DOWNLOAD_FILE_PREFIX
 from skyvern.forge import app as forge_app
@@ -88,8 +89,6 @@ class TestParseRangeHeader:
 
     def test_open_ended_range(self) -> None:
         assert _parse_range_header("bytes=500-", 1000) == (500, 999)
-
-    def test_open_ended_range_from_zero(self) -> None:
         assert _parse_range_header("bytes=0-", 1000) == (0, 999)
 
     def test_suffix_range_last_n_bytes(self) -> None:
@@ -165,6 +164,30 @@ class TestArtifactContentRangeRequests:
         response = client.get("/v1/artifacts/a_42/content", headers={"Range": range_header} if range_header else {})
 
         assert (response.status_code, response.content) == (status, body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"\x89PNG\r\n\x1a\n\x00\xff", b"\x89PNG\r\n\x1a\n\x00\xff"),
+        (b"Click the button", b"Click the button"),
+        (b'{"goal": "submit"}', {"goal": "submit"}),
+        (b"", None),
+    ],
+    ids=["screenshot", "text", "json", "empty"],
+)
+async def test_sdk_returns_bytes_for_content_that_is_not_json(
+    monkeypatch: pytest.MonkeyPatch, content: bytes, expected: object
+) -> None:
+    """Catches the SDK raising on a screenshot or text artifact, or no longer decoding a JSON one."""
+    with _build_client(monkeypatch, content=content) as http:
+        sdk = Skyvern(base_url="http://testserver", api_key="synthetic", httpx_client=http)
+        assert sdk.artifacts.get_artifact_content("a_42") == expected
+        transport = httpx.ASGITransport(app=http.app)
+        async with httpx.AsyncClient(transport=transport) as async_http:
+            async_sdk = AsyncSkyvern(base_url="http://testserver", api_key="synthetic", httpx_client=async_http)
+            assert await async_sdk.artifacts.get_artifact_content("a_42") == expected
 
 
 STREAM_BUCKET = "artifact-content-route"

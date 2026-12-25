@@ -14,7 +14,7 @@ import hashlib
 import io
 import logging
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -47,7 +47,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.utils import downloaded_file_count_from_output
 from skyvern.forge.sdk.ember.tools.run_execution import build_test_evidence_packet
 from skyvern.forge.sdk.schemas.files import FileInfo
-from skyvern.forge.sdk.workflow import code_block_authorized_files
+from skyvern.forge.sdk.workflow import code_block_authorized_files, unsaved_downloads
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     AuthorizedFileMaterializationFailure,
     MaterializedAuthorizedFile,
@@ -61,6 +61,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.reached_download_target import (
     block_output_has_registered_download,
     generated_file_artifact_ids,
@@ -912,10 +913,12 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
                 handler(download)
             return download
 
-        async def download_certificate(self) -> Download:
-            download = self.start_download("certificate.pdf")
+        @asynccontextmanager
+        async def expect_download(self) -> AsyncIterator[SimpleNamespace]:
+            value = asyncio.get_running_loop().create_future()
+            yield SimpleNamespace(value=value)
+            value.set_result(self.start_download("certificate.pdf"))
             registrations.append([registered_row])
-            return download
 
     page = SessionPage()
     if download_during == "secure-attempt":
@@ -945,7 +948,10 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
 
     block = CodeBlock(
         label="code_upload",
-        code='receipt = await attach_authorized_file(page, await page.download_certificate(), "#file")',
+        code="""async with page.expect_download() as pending:
+    pass
+receipt = await attach_authorized_file(page, await pending.value, "#file")
+del pending""",
         output_parameter=_output_parameter("code_out"),
     )
     result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
@@ -1628,43 +1634,99 @@ async def test_in_process_block_cannot_stamp_a_site_download_as_a_published_file
 
 
 @pytest.mark.asyncio
-async def test_registration_timeout_does_not_fail_a_block_that_downloaded(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
+@pytest.mark.parametrize(
+    "save_results, reads_saved_files, downloads, old_content, expected_status",
+    [
+        ([TimeoutError(), TimeoutError()], True, True, None, BlockStatus.failed),
+        ([TimeoutError(), DownloadSaveIncompleteError(["invoice.pdf"])], True, True, None, BlockStatus.failed),
+        ([TimeoutError(), None], True, True, None, BlockStatus.completed),
+        ([TimeoutError(), TimeoutError()], False, True, None, BlockStatus.completed),
+        ([TimeoutError(), TimeoutError()], True, False, None, BlockStatus.completed),
+        ([TimeoutError(), TimeoutError()], True, True, b"%PDF-1.4 old bytes", BlockStatus.failed),
+    ],
+    ids=[
+        "never_saved",
+        "skipped_twice",
+        "second_save_works",
+        "saved_files_unreadable",
+        "only_a_file_input",
+        "replaces_a_saved_file_of_the_same_size",
+    ],
+)
+async def test_block_fails_only_when_its_download_stays_unsaved(
+    monkeypatch: pytest.MonkeyPatch,
+    _isolated_download_path: str,
+    save_results: list[Exception | None],
+    reads_saved_files: bool,
+    downloads: bool,
+    old_content: bytes | None,
+    expected_status: BlockStatus,
 ) -> None:
-    """A storage timeout is not evidence that the code swallowed a download.
-
-    Workflow finalization retries the save, so failing the block here would destroy a run whose
-    download actually succeeded."""
+    """A step says "completed" while the file it downloaded was never saved (SKY-23376)."""
     skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    _fake_storage_app(
+    saved_files = []
+    if old_content is not None:
+        _write_run_download(_isolated_download_path, content=old_content)
+        saved_files = [
+            FileInfo(
+                url="https://files.example.test/invoice.pdf",
+                filename="invoice.pdf",
+                file_size=len(old_content),
+                checksum=hashlib.sha256(old_content).hexdigest(),
+            )
+        ]
+    fake_app = _fake_storage_app(
         monkeypatch,
-        save=AsyncMock(side_effect=asyncio.TimeoutError()),
-        get=AsyncMock(return_value=[]),
+        save=AsyncMock(side_effect=save_results),
+        get=AsyncMock(return_value=saved_files)
+        if reads_saved_files
+        else AsyncMock(side_effect=RuntimeError("db down")),
     )
-    _wire_block_runtime(monkeypatch)
+
+    @asynccontextmanager
+    async def _running(_workflow_run_id: str):
+        yield SimpleNamespace(status=WorkflowRunStatus.running)
+
+    fake_app.DATABASE.workflow_runs = SimpleNamespace(admit_workflow_run_block_dispatch=_running)
+    fake_app.DATABASE.observer.create_workflow_run_block = AsyncMock(
+        return_value=SimpleNamespace(workflow_run_block_id="wrb_1")
+    )
+    fake_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
+    fake_app.WORKFLOW_CONTEXT_MANAGER = SimpleNamespace(get_attempt_number=lambda _run_id: 1)
+    monkeypatch.setattr(unsaved_downloads, "app", fake_app)
+    monkeypatch.setattr(block_module, "_block_refusal_reason", AsyncMock(return_value=None))
+    monkeypatch.setattr(CodeBlock, "_generate_workflow_run_block_description", AsyncMock())
+    monkeypatch.setattr(CodeBlock, "_invalidate_stale_output_on_failure", AsyncMock())
+    _wire_block_runtime(monkeypatch, values={"resume": "https://example.test/resume.pdf"})
+
+    async def _download_input(_uri: str, output_dir: str, **_kwargs: object) -> str:
+        path = os.path.join(output_dir, "resume.pdf")
+        with open(path, "wb") as handle:
+            handle.write(b"resume")
+        return path
+
+    monkeypatch.setattr(block_module, "download_file", _download_input)
 
     async def _download_then_return(*args: object, **kwargs: object) -> object:
-        _write_run_download(_isolated_download_path)
+        if downloads:
+            _write_run_download(_isolated_download_path)
         return {"ok": True}
 
-    monkeypatch.setattr(
-        CodeBlock,
-        "execute_user_function_with_timeout",
-        AsyncMock(side_effect=_download_then_return),
-    )
-
+    monkeypatch.setattr(CodeBlock, "execute_user_function_with_timeout", AsyncMock(side_effect=_download_then_return))
     block = CodeBlock(
         label="download_invoice",
         code="value = 'unused'",
+        parameters=[_file_url_parameter("resume")],
         output_parameter=_output_parameter("code_out"),
     )
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
 
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert result.failure_reason != block_module.DOWNLOAD_BINDING_FAILURE_REASON
-    assert block_module.UNBOUND_DOWNLOAD_OUTPUT_KEY not in (result.output_parameter_value or {})
+    result = await block.execute_safe(workflow_run_id="wr_1", organization_id="o_1")
+
+    assert result.status == expected_status
+    assert result.output_parameter_value["ok"] is True
+    if expected_status == BlockStatus.failed:
+        assert "invoice.pdf" in (result.failure_reason or "")
+        assert "resume.pdf" not in (result.failure_reason or "")
 
 
 @pytest.mark.asyncio

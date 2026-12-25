@@ -19,7 +19,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from skyvern.config import settings
-from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT, SAVE_DOWNLOADED_FILES_TIMEOUT
+from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT
 from skyvern.exceptions import DownloadSaveIncompleteError, PDFParsingError
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
@@ -34,6 +34,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.exceptions import NotFoundError
@@ -1033,7 +1034,7 @@ class PdfFillBlock(Block):
         if not organization_id:
             return []
         try:
-            async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+            async with download_save_timeout():
                 await app.STORAGE.save_downloaded_files(organization_id=organization_id, run_id=workflow_run_id)
         except DownloadSaveIncompleteError as exc:
             # The filled PDF may be among the files that did save; read back what registered.

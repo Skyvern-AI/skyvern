@@ -22,7 +22,6 @@ import {
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useOAuthCredentialAutoFill } from "@/routes/workflows/editor/hooks/useOAuthCredentialAutoFill";
 import { PlusIcon } from "@radix-ui/react-icons";
-import { stripBidiIsolates } from "@/util/bidiText";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
@@ -38,16 +37,8 @@ type Props = {
   disabled?: boolean;
   ariaLabel?: string;
   showEmail?: boolean;
-  additionalAccounts?: {
-    options: Array<{
-      id: string;
-      label: string;
-      description?: string;
-      disabled?: boolean;
-    }>;
-    selectedId?: string;
-    onSelect: (id: string) => void;
-  };
+  // The step holds an account of a retired kind, so nothing is picked for the user.
+  savedAccountRetired?: boolean;
   // Offer only accounts the server reports as able to send mail, and never pick one for the user.
   gmailSendOnly?: boolean;
   allowTemplates?: boolean;
@@ -56,8 +47,6 @@ type Props = {
 const ADVANCED_OPTION = "__advanced__";
 const SETTINGS_OPTION = "__settings__";
 const NONE_OPTION = "__none__";
-const NATIVE_PREFIX = "__google_account__:";
-const ADDITIONAL_PREFIX = "__connected_account__:";
 
 function GoogleOAuthCredentialSelector({
   nodeId,
@@ -70,7 +59,7 @@ function GoogleOAuthCredentialSelector({
   disabled = false,
   ariaLabel,
   showEmail = false,
-  additionalAccounts,
+  savedAccountRetired = false,
 }: Readonly<Props>) {
   const requiredAria = useRequiredFieldAria();
   const {
@@ -96,20 +85,15 @@ function GoogleOAuthCredentialSelector({
 
   // If the value looks like a Jinja template, default to advanced mode
   const isTemplateValue = value.includes("{{") || value.includes("{%");
-  const hasAdditionalSelection = additionalAccounts?.selectedId !== undefined;
   const templatesAllowed = allowTemplates && !gmailSendOnly;
   const useAdvanced =
     templatesAllowed &&
-    !hasAdditionalSelection &&
+    !savedAccountRetired &&
     (showAdvanced || isTemplateValue);
 
   const hasCredentials = credentials.length > 0;
   // A failed lookup also leaves an empty list, so only a loaded list can show there is no account.
-  const noUsableAccount =
-    !value &&
-    isSuccess &&
-    !hasCredentials &&
-    !additionalAccounts?.options.length;
+  const noUsableAccount = !value && isSuccess && !hasCredentials;
   const isKnownCredential = credentials.some((c) => c.id === value);
   // The saved id may point at a connection that still exists but is expired
   // ("needs reconnect"). Re-auth-in-place keeps the same id, so the block keeps
@@ -132,7 +116,7 @@ function GoogleOAuthCredentialSelector({
   );
   const organizeUnavailable =
     requiresOrganize &&
-    !hasAdditionalSelection &&
+    !savedAccountRetired &&
     allCredentials.length > 0 &&
     !allCredentials.some(
       (credential) => credential.gmail_organize_available === true,
@@ -147,7 +131,7 @@ function GoogleOAuthCredentialSelector({
     (savedAccountMissingOrganize ||
       (requiresOrganize &&
         !value &&
-        !hasAdditionalSelection &&
+        !savedAccountRetired &&
         !hasCredentials &&
         allCredentials.some(isGoogleOAuthCredentialActive)));
   const requiresReadAccess = GOOGLE_GMAIL_REQUIRED_SCOPES.some((scope) =>
@@ -169,7 +153,7 @@ function GoogleOAuthCredentialSelector({
     (gmailSendOnly &&
       requiresReadAccess &&
       !value &&
-      !hasAdditionalSelection &&
+      !savedAccountRetired &&
       clearedReadAccessNode === nodeId);
 
   useEffect(() => {
@@ -178,7 +162,7 @@ function GoogleOAuthCredentialSelector({
       isLoading ||
       isFetching ||
       !savedAccountMissingRead ||
-      hasAdditionalSelection
+      savedAccountRetired
     )
       return;
     setClearedReadAccessNode(nodeId);
@@ -188,7 +172,7 @@ function GoogleOAuthCredentialSelector({
     isLoading,
     isFetching,
     savedAccountMissingRead,
-    hasAdditionalSelection,
+    savedAccountRetired,
     nodeId,
     onChange,
   ]);
@@ -198,7 +182,7 @@ function GoogleOAuthCredentialSelector({
     !optional &&
     !gmailSendOnly &&
     !showAdvanced &&
-    !hasAdditionalSelection &&
+    !savedAccountRetired &&
     !value;
 
   useOAuthCredentialAutoFill({
@@ -220,7 +204,7 @@ function GoogleOAuthCredentialSelector({
     }
     if (selected === ADVANCED_OPTION) {
       setShowAdvanced(true);
-      if (hasAdditionalSelection) onChange("");
+      if (savedAccountRetired) onChange("");
       return;
     }
 
@@ -231,15 +215,7 @@ function GoogleOAuthCredentialSelector({
 
     setClearedReadAccessNode(null);
 
-    if (additionalAccounts && selected.startsWith(ADDITIONAL_PREFIX)) {
-      additionalAccounts.onSelect(selected.slice(ADDITIONAL_PREFIX.length));
-      return;
-    }
-    onChange(
-      additionalAccounts && selected.startsWith(NATIVE_PREFIX)
-        ? selected.slice(NATIVE_PREFIX.length)
-        : selected,
-    );
+    onChange(selected);
   };
 
   const handleUseAccountPicker = () => {
@@ -349,13 +325,7 @@ function GoogleOAuthCredentialSelector({
           ) : null}
 
           <Select
-            value={
-              hasAdditionalSelection
-                ? `${ADDITIONAL_PREFIX}${additionalAccounts.selectedId}`
-                : additionalAccounts && value
-                  ? `${NATIVE_PREFIX}${value}`
-                  : value
-            }
+            value={value}
             onValueChange={handlePickerValueChange}
             disabled={disabled}
           >
@@ -378,12 +348,7 @@ function GoogleOAuthCredentialSelector({
               ) : null}
 
               {credentials.map((cred) => (
-                <CustomSelectItem
-                  key={cred.id}
-                  value={
-                    additionalAccounts ? `${NATIVE_PREFIX}${cred.id}` : cred.id
-                  }
-                >
+                <CustomSelectItem key={cred.id} value={cred.id}>
                   <div className="space-y-0.5">
                     <p className="text-sm font-medium">
                       <SelectItemText>
@@ -393,26 +358,6 @@ function GoogleOAuthCredentialSelector({
                       </SelectItemText>
                     </p>
                     <p className="text-xs text-muted-foreground">{cred.id}</p>
-                  </div>
-                </CustomSelectItem>
-              ))}
-
-              {additionalAccounts?.options.map((account) => (
-                <CustomSelectItem
-                  key={account.id}
-                  value={`${ADDITIONAL_PREFIX}${account.id}`}
-                  disabled={account.disabled}
-                  textValue={stripBidiIsolates(account.label)}
-                >
-                  <div className="space-y-0.5">
-                    <p className="text-sm font-medium">
-                      <SelectItemText>{account.label}</SelectItemText>
-                    </p>
-                    {account.description ? (
-                      <p className="text-xs text-muted-foreground">
-                        {account.description}
-                      </p>
-                    ) : null}
                   </div>
                 </CustomSelectItem>
               ))}

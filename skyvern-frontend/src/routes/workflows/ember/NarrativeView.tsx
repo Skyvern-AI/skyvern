@@ -1958,7 +1958,7 @@ function TestRunCost({
     <span
       data-test-run-cost
       className={`whitespace-nowrap py-px text-[12px] leading-[1.5] ${STEP_TEXT}`}
-      title="Credits consumed by this run (live + cached)"
+      title="Credits consumed by this run"
     >
       <span className="tabular-nums">
         {(

@@ -29,7 +29,7 @@ import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTexta
 import { Badge } from "@/components/ui/badge";
 import CloudContext from "@/store/CloudContext";
 
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { GmailAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { type EmailTransport } from "@/routes/workflows/types/workflowTypes";
 
 import {
@@ -75,10 +75,10 @@ function SendEmailEditorBody({
 // The Gmail trigger passes the whole email as the `email` input; `id` is its Gmail message ID.
 const TRIGGER_EMAIL_ID = "{{ email.id }}";
 
-// An Outlook send is one Microsoft Graph request capped at 4 MB, carrying the message (attachments already
-// base64-encoded) base64-encoded again, so about 2 MB of attachments fit.
+// Microsoft lets an app upload bigger attachments only with its mail write permission, which Integrations calls
+// email organization.
 const connectedAttachmentsHelp = (transport: EmailTransport) =>
-  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to ${transport === "outlook" ? 2 : 25} MB in all.`;
+  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to 25 MB in all.${transport === "outlook" ? " More than 2 MB needs email organization enabled for the account on Integrations." : ""}`;
 
 const PLATFORM_SMTP_SECRET_FIELDS = [
   ["smtpHostSecretParameterKey", "smtp_host"],
@@ -118,7 +118,6 @@ function SendEmailFields({
     transport,
     credentialId,
     credentialSource,
-    connectionId,
     replyToMessageId,
     cc,
     bcc,
@@ -172,7 +171,7 @@ function SendEmailFields({
               htmlFor={`${blockId}-reply-to-message-id`}
               className="text-xs text-tertiary-foreground"
             >
-              Message to reply to
+              Reply to (message ID)
             </Label>
             <WorkflowBlockInput
               id={`${blockId}-reply-to-message-id`}
@@ -190,9 +189,7 @@ function SendEmailFields({
   const toField = (
     <div className="space-y-2">
       <div className="flex justify-between">
-        <Label className="text-xs text-tertiary-foreground">
-          {isConnectedEmail ? "To" : "Recipients"}
-        </Label>
+        <Label className="text-xs text-tertiary-foreground">To</Label>
         {isFirstWorkflowBlock ? (
           <div className="flex justify-end text-xs text-muted-foreground">
             Tip: Use the {"+"} button to add inputs!
@@ -458,32 +455,21 @@ function SendEmailFields({
             </Label>
             <HelpTooltip content="The email is sent from this account. Only accounts connected for sending on the Integrations page are listed." />
           </div>
-          <CredentialSourceSelector
-            provider="gmail"
+          <GmailAccountSelector
             purpose={data.replyToMessageId ? "reply" : "send"}
             nodeId={blockId}
             credentialId={credentialId}
             credentialSource={credentialSource ?? "native"}
-            connectionId={connectionId ?? ""}
             disabled={!editable}
-            onChange={(source, id) =>
-              update(
-                source === "native"
-                  ? {
-                      credentialSource: "native",
-                      connectionId: "",
-                      credentialId: id,
-                      ...(id &&
-                        credentialId &&
-                        id !== credentialId && { replyToMessageId: "" }),
-                    }
-                  : {
-                      credentialSource: "nango",
-                      connectionId: id,
-                      credentialId: "",
-                      replyToMessageId: "",
-                    },
-              )
+            onChange={(id) =>
+              update({
+                credentialSource: "native",
+                connectionId: "",
+                credentialId: id,
+                ...(id &&
+                  credentialId &&
+                  id !== credentialId && { replyToMessageId: "" }),
+              })
             }
           />
         </div>
@@ -585,7 +571,7 @@ function SmtpAdvancedSettings({
               </div>
               <div className="space-y-2">
                 <Label className="text-xs text-tertiary-foreground">
-                  SMTP Host
+                  SMTP host
                 </Label>
                 <WorkflowBlockInput
                   name="customSmtpHost"
@@ -599,7 +585,7 @@ function SmtpAdvancedSettings({
               <div className="space-y-2">
                 <div className="flex gap-2">
                   <Label className="text-xs text-tertiary-foreground">
-                    SMTP Port
+                    SMTP port
                   </Label>
                   <HelpTooltip content="Numeric only. Defaults to 587 if left blank." />
                 </div>
@@ -623,7 +609,7 @@ function SmtpAdvancedSettings({
               </div>
               <div className="space-y-2">
                 <Label className="text-xs text-tertiary-foreground">
-                  SMTP Username
+                  SMTP username
                 </Label>
                 <WorkflowBlockInput
                   name="customSmtpUsername"
@@ -637,7 +623,7 @@ function SmtpAdvancedSettings({
               <div className="space-y-2">
                 <div className="flex gap-2">
                   <Label className="text-xs text-tertiary-foreground">
-                    SMTP Password
+                    SMTP password
                   </Label>
                   <HelpTooltip content="Encrypted at rest on Skyvern Cloud and on self-hosted deployments with encryption keys configured; stored as-is otherwise. For Gmail, use an App Password. You can also reference a secret parameter." />
                 </div>

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.experimentation import providers as providers_module
@@ -515,6 +516,7 @@ async def test_sync_trigger_preserves_parent_feature_flag_summary(monkeypatch: p
 
     try:
         with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
+            mock_app.AGENT_FUNCTION = AgentFunction()
             mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
             mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(side_effect=_setup_workflow_run)
             mock_app.WORKFLOW_SERVICE.execute_workflow = AsyncMock(side_effect=_execute_workflow)
@@ -582,6 +584,7 @@ async def test_sync_trigger_fails_closed_when_child_resolves_sequential_credenti
         patch.object(WorkflowTriggerBlock, "record_output_parameter_value", AsyncMock()),
         patch.object(WorkflowTriggerBlock, "build_block_result", AsyncMock(side_effect=_build_result)),
     ):
+        mock_app.AGENT_FUNCTION = AgentFunction()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
         mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=child_run)
@@ -635,6 +638,7 @@ async def _run_sync_trigger_fence(
         patch.object(WorkflowTriggerBlock, "record_output_parameter_value", AsyncMock()),
         patch.object(WorkflowTriggerBlock, "build_block_result", AsyncMock(side_effect=_build_result)),
     ):
+        mock_app.AGENT_FUNCTION = AgentFunction()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
         mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=MagicMock(proxy_location=None))
@@ -834,6 +838,7 @@ async def _run_async_trigger(run_workflow_stub: Any) -> tuple[dict[str, Any], di
         patch.object(WorkflowTriggerBlock, "record_output_parameter_value", AsyncMock(side_effect=_capture_record)),
         patch.object(WorkflowTriggerBlock, "build_block_result", AsyncMock(side_effect=_build_result)),
     ):
+        mock_app.AGENT_FUNCTION = AgentFunction()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
         mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)

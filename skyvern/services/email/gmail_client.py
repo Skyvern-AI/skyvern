@@ -231,11 +231,9 @@ def body_text(decoded: str, mime_type: str) -> str:
     if mime_type != "text/html":
         return decoded
 
-    from bs4 import BeautifulSoup
-
     from skyvern.forge.sdk.api.email import _plain_text
 
-    return _plain_text(BeautifulSoup(decoded, "html.parser")).strip()
+    return _plain_text(decoded).strip()
 
 
 def payload_text(payload: dict[str, Any]) -> list[str]:

@@ -682,13 +682,13 @@ async def _persisted_engine_from_execute_workflow_blocks(
     )
 
     service = WorkflowService()
-    monkeypatch.setattr(service, "should_run_script", AsyncMock(return_value=script is not None))
 
     with pytest.raises(_EngineCaptured):
         await service._execute_workflow_blocks(
             workflow=workflow,
             workflow_run=workflow_run,
             organization=organization,
+            is_script_run=script is not None,
             script=script,
         )
 
@@ -1987,7 +1987,6 @@ async def test_a_treatment_code_mode_run_executes_on_v3_without_loading_or_minti
     script = MagicMock(script_id="s_cached", script_revision_id="sr_cached")
     load_blocks = AsyncMock(return_value=[])
     monkeypatch.setattr(app.DATABASE.scripts, "get_script_blocks_by_script_revision_id", load_blocks)
-    scoped_context.generate_script = True  # what a code_gen run carries into execution
 
     [engine] = await _persisted_engine_from_execute_workflow_blocks(
         monkeypatch, FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True}), script=script
@@ -1996,7 +1995,6 @@ async def test_a_treatment_code_mode_run_executes_on_v3_without_loading_or_minti
     assert engine == RunEngine.skyvern_v3
     load_blocks.assert_not_awaited()
     assert scoped_context.script_id is None
-    assert scoped_context.generate_script is False
 
 
 @pytest.mark.parametrize("born_after_chosen_engine_cutoff", [False, True])

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import structlog.testing
 from fastapi import FastAPI
 from pydantic import ValidationError
 from sqlalchemy import Engine, func, insert, select
@@ -57,7 +58,8 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
 )
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services import org_auth_service
-from skyvern.services import email_forwarding, otp_service
+from skyvern.services import email_forwarding, otp_service, otp_site_check
+from tests.unit.scoped_asyncio import ScopedAsyncio
 
 FIXTURES = Path(__file__).parent / "fixtures" / "email_forwarding"
 
@@ -2550,3 +2552,171 @@ async def test_long_message_ids_are_bounded_without_losing_deduplication(
     ids = [row.external_message_id for row in inbox]
     assert len(ids) == len(set(ids)) == 2
     assert all(value and len(value.encode()) <= 512 for value in ids)
+
+
+_SITE_CODE = "482913"
+_SITE_MAILBOX = "private-user@example.edu"
+
+
+async def _deliver_code_and_read_site_logs(
+    agent_db: AgentDB,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    start_url: str,
+    page_url: str | None = None,
+    totp_identifier: str = _SITE_MAILBOX,
+) -> tuple[str, list[dict[str, Any]]]:
+    async def find_code(*_args: object, **_kwargs: object) -> otp_service.OTPValue:
+        return otp_service.OTPValue(value=_SITE_CODE, type=OTPType.TOTP)
+
+    monkeypatch.setattr(otp_service.app, "DATABASE", agent_db)
+    monkeypatch.setattr(otp_service, "parse_otp_login", find_code)
+    monkeypatch.setattr(otp_service, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
+    monkeypatch.setattr(otp_service, "_get_otp_value_from_email", AsyncMock(return_value=None))
+    with structlog.testing.capture_logs() as logs:
+        delivered = await otp_service.poll_otp_value(
+            "o_test",
+            totp_identifier=totp_identifier,
+            expected_otp_type=OTPType.TOTP,
+            task_url=start_url,
+            page_url=page_url,
+            otp_caller="agent_step",
+        )
+        await asyncio.gather(*otp_site_check._pending)
+    assert delivered is not None
+    return delivered.value, [
+        log for log in logs if "site" in log["event"] or log["event"] == "Contained side effect failed"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "start_url", "page_url", "result", "reason"),
+    [
+        ("Go to https://login.example.org/v?t=tok and https://example.net/x", "example.org", None, "match", None),
+        ("Go to https://login.example.org/v?t=tok", "example.com", "https://sso.example.org/a", "match", None),
+        ("From: A <no-reply@example.org>\nhttps://login.example.org/v?t=tok", "example.com", None, "mismatch", None),
+        (
+            "From: A <no-reply@example.org>\nhttps://login.example.org/v?t=tok",
+            "example.com",
+            "about:blank",
+            "mismatch",
+            None,
+        ),
+        (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><p>From: A no-reply@example.org</p>'
+            '<img src="https://example.net/p.png"><a href="https://login.example.org/v?t=tok">Open</a></html>',
+            "example.com",
+            None,
+            "mismatch",
+            None,
+        ),
+        ("Your sign-in code is here", "example.com", None, "no_site", "no_domain"),
+        (_SITE_CODE, "example.com", None, "no_site", "no_message"),
+        ("https://login.example.org/v?t=tok", "example.com", None, "ambiguous", "sender_and_link_do_not_agree"),
+        (
+            "From: A <no-reply@example.org>\nhttps://login.example.org/v?t=tok https://example.net/x",
+            "example.com",
+            None,
+            "ambiguous",
+            "several_domains",
+        ),
+    ],
+)
+async def test_code_site_comparison_is_recorded_without_changing_the_delivery(
+    agent_db: AgentDB,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    start_url: str,
+    page_url: str | None,
+    result: str,
+    reason: str | None,
+) -> None:
+    """Catches a mismatch withholding the login code, and a wrong result feeding the decision to block codes."""
+    text = content if content == _SITE_CODE else f"{content}\nprivate body {_SITE_CODE}"
+    await agent_db.otp.create_otp_code("o_test", _SITE_MAILBOX, text, _SITE_CODE, OTPType.TOTP, source="private source")
+    delivered, logs = await _deliver_code_and_read_site_logs(
+        agent_db, monkeypatch, start_url=f"https://{start_url}/login?key=private", page_url=page_url
+    )
+    assert delivered == _SITE_CODE
+    (log,) = logs
+    assert (log["site_result"], log["site_reason"], log["otp_source"]) == (result, reason, "api_push")
+    assert (log["run_start_domain"], log["otp_caller"]) == (start_url, "agent_step")
+    page_evidence = {None: "not_available", "about:blank": "no_domain"}.get(page_url, "domain")
+    assert (log["run_page_evidence"], log["run_page_domain"] is not None) == (page_evidence, page_evidence == "domain")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("match_mode", "identifier", "link", "start_domain", "result"),
+    [
+        (
+            "original_recipient",
+            _SITE_MAILBOX,
+            " https://login.example.org/private-path?token=private-token",
+            "example.com",
+            "mismatch",
+        ),
+        ("original_sender", "private-sender@mail.example.org", "", "example.org", "match"),
+    ],
+)
+async def test_forwarded_code_site_log_holds_only_domains(
+    agent_db: AgentDB,
+    monkeypatch: pytest.MonkeyPatch,
+    match_mode: str,
+    identifier: str,
+    link: str,
+    start_domain: str,
+    result: str,
+) -> None:
+    """Catches private message text reaching the log, and a code filed under its sender losing the sender's site."""
+    monkeypatch.setattr(email_forwarding.app, "DATABASE", agent_db)
+    config = await agent_db.email_forwarding.create_config(
+        "o_test", email_forwarding.hash_webhook_secret("secret"), 500, True
+    )
+    address = await agent_db.email_forwarding.create_address(
+        "o_test", config.email_config_id, "forward@inbound.example", "test", match_mode, None, ["group@relay.example"]
+    )
+    message = _provider_message(
+        address.email_address,
+        "site-log",
+        sender="private-sender@mail.example.org",
+        text=f"private body {_SITE_CODE}{link}",
+    )
+    message.subject = "private subject"
+    message.return_path = "group@relay.example"
+    message.original_recipient = _SITE_MAILBOX
+    assert await email_forwarding.ingest_inbound_email(config, message) == "otp"
+    delivered, logs = await _deliver_code_and_read_site_logs(
+        agent_db,
+        monkeypatch,
+        start_url=f"https://portal.{start_domain}/private-start?key=private",
+        totp_identifier=identifier,
+    )
+    assert delivered == _SITE_CODE
+    (log,) = logs
+    assert (log["site_result"], log["otp_source"]) == (result, "email_forwarding")
+    assert log["sender_domains"] == ["example.org"]
+    assert log["link_domains"] == (["example.org"] if link else [])
+    assert log["totp_code_id"]
+    logged = repr({key: value for key, value in log.items() if key != "totp_code_id"})
+    for secret in ("private", _SITE_CODE, "@", "://", "login.", "mail."):
+        assert secret not in logged
+
+
+@pytest.mark.asyncio
+async def test_code_is_delivered_when_the_site_comparison_raises(
+    agent_db: AgentDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a failure of the recorded comparison costing a login its code."""
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(f"private body {_SITE_CODE}")
+
+    monkeypatch.setattr(otp_site_check, "compare_message_site", fail)
+    await agent_db.otp.create_otp_code("o_test", _SITE_MAILBOX, f"private body {_SITE_CODE}", _SITE_CODE, OTPType.TOTP)
+    delivered, logs = await _deliver_code_and_read_site_logs(agent_db, monkeypatch, start_url="https://example.com")
+    assert delivered == _SITE_CODE
+    (log,) = logs
+    assert log["error_type"] == "RuntimeError"
+    assert "private" not in repr(log) and _SITE_CODE not in repr(log)

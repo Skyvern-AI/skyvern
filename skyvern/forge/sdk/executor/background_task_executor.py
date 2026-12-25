@@ -69,7 +69,7 @@ async def _run_with_own_context(
 
     asyncio.create_task copies the ContextVar binding but not the object it points at, and the
     caller keeps running (WorkflowTriggerBlock dispatches a child and resumes). Both would then
-    write the same context — execute_workflow assigns generate_script on it, block execution
+    write the same context — execute_workflow assigns the engine arm on it, block execution
     assigns task_id/step_id — and clobber each other. Shallow-copy so scalar writes stay local
     while inherited values survive.
     """

@@ -13,6 +13,7 @@ from skyvern.forge.sdk.ember.build_test_connect_failure import BuildTestConnectF
 from skyvern.forge.sdk.ember.context import FRESH_BROWSER_TOOL_NAME
 from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
+    BrowserSessionReplacement,
     EmberBrowserSessionUnavailable,
     _browser_session_acquisition_failure_result,
     replace_browser_session,
@@ -160,10 +161,17 @@ async def _read_image(ctx: AgentContext, page: Page, session_id: str, image: str
     return {"ok": True, "outcome": "typed", "detail": _IMAGE_OUTCOME_TEXT["typed"]}
 
 
-async def studio_browser_in_use(ctx: AgentContext, browser_session_id: str) -> bool:
-    """A person holds take-control, demonstrates in it, or a run occupies it. Unreadable counts as in use."""
+async def studio_browser_in_use(
+    ctx: AgentContext,
+    browser_session_id: str,
+    *,
+    check_control: bool = True,
+    moving_demonstration_id: str | None = None,
+) -> bool:
+    """A person holds take-control, demonstrates in it, or a run occupies it. Unreadable counts as in use. The moving
+    demonstration follows the replacement, so it counts only while it records."""
     try:
-        if await user_controls_browser_session(ctx.organization_id, browser_session_id):
+        if check_control and await user_controls_browser_session(ctx.organization_id, browser_session_id):
             return True
         session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(
             session_id=browser_session_id, organization_id=ctx.organization_id
@@ -182,16 +190,14 @@ async def studio_browser_in_use(ctx: AgentContext, browser_session_id: str) -> b
     except Exception:
         LOG.warning("Could not tell whether the studio browser is in use; treating it as in use", exc_info=True)
         return True
-    return demonstration is not None
+    if demonstration is None:
+        return False
+    demonstration_id, record = demonstration
+    return demonstration_id != moving_demonstration_id or record.status != "stopped"
 
 
-async def start_fresh_browser(ctx: AgentContext) -> dict[str, Any]:
-    replacement = await replace_browser_session(ctx, studio_browser_in_use=studio_browser_in_use)
-    if isinstance(replacement, BuildTestConnectFailure):
-        failure = _browser_session_acquisition_failure_result(replacement)
-        return {**failure, "previous_browser_kept": True}
-    result: dict[str, Any] = {
-        "ok": True,
+def new_browser_facts(replacement: BrowserSessionReplacement) -> dict[str, Any]:
+    facts: dict[str, Any] = {
         "browser_state_lost": (
             "This chat now uses a new browser that starts empty: the old browser's cookies, sign-ins, open tabs "
             "and page are gone."
@@ -201,5 +207,13 @@ async def start_fresh_browser(ctx: AgentContext) -> dict[str, Any]:
         "studio_browser_kept": replacement.studio_browser_kept,
     }
     if replacement.debug_session_id is not None:
-        result["debug_session_id"] = replacement.debug_session_id
-    return result
+        facts["debug_session_id"] = replacement.debug_session_id
+    return facts
+
+
+async def start_fresh_browser(ctx: AgentContext) -> dict[str, Any]:
+    replacement = await replace_browser_session(ctx, studio_browser_in_use=studio_browser_in_use)
+    if isinstance(replacement, BuildTestConnectFailure):
+        failure = _browser_session_acquisition_failure_result(replacement)
+        return {**failure, "previous_browser_kept": True}
+    return {"ok": True, **new_browser_facts(replacement)}

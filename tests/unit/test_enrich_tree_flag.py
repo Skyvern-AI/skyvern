@@ -7,6 +7,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     _llm_screenshots_enabled_metric,
     _llm_screenshots_for_call,
 )
+from skyvern.forge.sdk.api.llm.exceptions import VisionModelRequiredError
 from skyvern.forge.sdk.core.skyvern_context import EnrichTreeMode, SkyvernContext
 from skyvern.forge.sdk.ember.video_attachment import VIDEO_PERCEPTION_PROMPT_NAME, VIDEO_SECRET_SAFETY_PROMPT_NAME
 from skyvern.schemas.llm import LLMConfig
@@ -46,11 +47,13 @@ def test_video_prompts_always_receive_frames(mode: EnrichTreeMode, prompt_name: 
     assert _llm_screenshots_for_call([b"frame"], _config(), ctx, prompt_name) == [b"frame"]
 
 
-@pytest.mark.parametrize("prompt_name", [VIDEO_SECRET_SAFETY_PROMPT_NAME, VIDEO_PERCEPTION_PROMPT_NAME])
-def test_video_prompts_fail_closed_for_non_vision_model(prompt_name: str) -> None:
+@pytest.mark.parametrize(
+    "prompt_name", [VIDEO_SECRET_SAFETY_PROMPT_NAME, VIDEO_PERCEPTION_PROMPT_NAME, "extract-text-from-image"]
+)
+def test_prompts_that_need_pictures_fail_closed_for_non_vision_model(prompt_name: str) -> None:
     ctx = SkyvernContext(enrich_tree_mode=EnrichTreeMode.CONTROL)
 
-    with pytest.raises(ValueError, match="requires a vision-capable model"):
+    with pytest.raises(VisionModelRequiredError, match="requires a vision-capable model"):
         _llm_screenshots_for_call(
             [b"frame"],
             _config(supports_vision=False),

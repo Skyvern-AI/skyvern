@@ -55,6 +55,9 @@ from skyvern.forge.sdk.streaming.registries import (
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.browser_settings import BrowserSettingsSource, requested_timezone_id
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, read_browser_type
+from skyvern.utils.redacted_input_values import scrub_redacted_values_from_har
+from skyvern.utils.run_data_scrub import scrub_shared_console_log
+from skyvern.utils.secret_redaction import REDACTION_FAILED_STUB
 from skyvern.webeye.browser_acquisition_sample import (
     FALLBACK_TARGET_CLASSICAL_ENGINE,
     browser_acquisition_scope,
@@ -353,6 +356,7 @@ def _bind_browser_run(
     browser_session_id: str | None = None,
     acquire: bool = True,
 ) -> None:
+    app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, workflow_run_id)
     if acquire:
         browser_state.bind_runtime_event_context(
             BrowserRuntimeLogContext.for_run(
@@ -1011,6 +1015,8 @@ class RealBrowserManager(BrowserManager):
         profile_export_fork: bool = False,
     ) -> BrowserState:
         requested_at_monotonic = time.monotonic()
+        if browser_session_id:
+            await app.AGENT_FUNCTION.refuse_replacement_browser(browser_session_id)
         # Every new browser passes here, so a run targeted at a machine can never get a hosted one.
         machine_attach = await machine_browser_for_run(
             organization_id,
@@ -1404,6 +1410,7 @@ class RealBrowserManager(BrowserManager):
     def _adopt_run_resources(self, workflow_run_id: str, browser_state: BrowserState) -> None:
         if self.is_local_browser_state_retired(browser_state):
             return
+        app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, workflow_run_id)
         # Runs before the adopter's first await, so a superseded execution's claim either precedes it or loses.
         # A superseded execution touching the cache must not take ownership back from its registered successor.
         owner = run_owner(workflow_run_id)
@@ -2199,6 +2206,7 @@ class RealBrowserManager(BrowserManager):
         # subsequent parent blocks.
         if parent_workflow_run_id and not browser_session_id:
             self.pages[parent_workflow_run_id] = browser_state
+            app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, parent_workflow_run_id)
 
         # The URL here is only used when creating a new page, and not when using an existing page.
         # This will make sure browser_state.page is not None.
@@ -2246,6 +2254,15 @@ class RealBrowserManager(BrowserManager):
             acquire=acquire,
             manager=self,
         )
+
+    def share_run_browser(self, from_workflow_run_id: str, to_workflow_run_id: str) -> None:
+        """Makes one run's open browser another's too, for nested runs on a machine that has a single browser. Runs
+        look only one parent up, so a browser opened two levels away would otherwise be opened twice."""
+        browser_state = self.get_for_workflow_run(from_workflow_run_id)
+        if browser_state is None or self.pages.get(to_workflow_run_id) is browser_state:
+            return
+        self.pages[to_workflow_run_id] = browser_state
+        app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, to_workflow_run_id)
 
     def get_for_workflow_run(
         self, workflow_run_id: str, parent_workflow_run_id: str | None = None
@@ -2402,7 +2419,24 @@ class RealBrowserManager(BrowserManager):
             path = browser_state.browser_artifacts.har_path
             if path and os.path.exists(path=path):
                 with open(path, "rb") as f:
-                    return f.read()
+                    har_data = f.read()
+                try:
+                    inputs_by_run = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_browser(
+                        browser_state, workflow_run_id or None
+                    )
+                    values = {value for inputs in inputs_by_run for value in inputs}
+                    if not values:
+                        return har_data
+                    return await asyncio.to_thread(scrub_redacted_values_from_har, har_data, values)
+                except Exception as error:
+                    # Only the type: the text of an error can quote the recording.
+                    LOG.warning(
+                        "Network recording scrub failed; storing no recording",
+                        workflow_run_id=workflow_run_id or None,
+                        task_id=task_id or None,
+                        error_type=type(error).__name__,
+                    )
+                    return b""
         LOG.warning(
             "HAR data not found for task",
             task_id=task_id,
@@ -2427,7 +2461,32 @@ class RealBrowserManager(BrowserManager):
             )
             return b""
 
-        return await browser_state.browser_artifacts.read_browser_console_log()
+        browser_log = await browser_state.browser_artifacts.read_browser_console_log()
+        if not browser_log:
+            return browser_log
+        # Every run that used this browser wrote into this one file, and each of them stores it.
+        try:
+            contexts = app.WORKFLOW_CONTEXT_MANAGER
+            run_id = workflow_run_id or None
+            secret_values = contexts.shared_browser_secret_values(browser_state, run_id)
+            inputs_by_run = contexts.redacted_values_for_browser(browser_state, run_id)
+            if not secret_values and not any(inputs_by_run):
+                return browser_log
+            # An input can be a part of a sign-in link, which the run's own scrub would then miss.
+            secret_values |= contexts.runtime_secret_values_for_artifacts()
+            placeholder_ids = contexts.registered_placeholder_ids_for_run(run_id)
+            return await asyncio.to_thread(
+                scrub_shared_console_log, browser_log, secret_values, inputs_by_run, placeholder_ids
+            )
+        except Exception:
+            # The values come from other runs too, and none of them may stop this run's cleanup.
+            LOG.warning(
+                "Console log scrub failed; withholding the log",
+                workflow_run_id=workflow_run_id or None,
+                task_id=task_id or None,
+                exc_info=True,
+            )
+            return REDACTION_FAILED_STUB
 
     async def close(self) -> None:
         LOG.info("Closing BrowserManager")

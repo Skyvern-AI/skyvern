@@ -10,10 +10,9 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 from urllib.parse import parse_qs, urlparse
 
-import orjson
 import structlog
 import yaml
 from fastapi import (
@@ -30,7 +29,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi import status as http_status
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from opentelemetry import trace
 from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -201,6 +200,7 @@ from skyvern.forge.sdk.services.data_schema_suggestion import (
 )
 from skyvern.forge.sdk.services.request_principal import (
     INTERACTIVE_HUMAN_AUTH_KINDS,
+    AuthKind,
     RequestPrincipal,
     get_request_principal,
     human_user_id,
@@ -344,6 +344,7 @@ from skyvern.services import (
 from skyvern.services.pdf_import_service import pdf_import_service
 from skyvern.services.strict_otp_terminalization import fail_unclaimed_strict_task_v2
 from skyvern.utils.content_disposition import build_attachment_disposition
+from skyvern.utils.json_response import CompactJSONResponse, dumps_compact_json
 from skyvern.utils.organization_slug import is_org_slug_unique_violation
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.url_validators import validate_webhook_url
@@ -1082,7 +1083,10 @@ async def get_run(
     current_org: Organization = Depends(org_auth_service.get_current_org),
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> RunResponse:
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         run_response = await run_service.get_run_response_coalesced(
             run_id,
             organization_id=current_org.organization_id,
@@ -1098,7 +1102,9 @@ async def get_run(
     isolated_run_request = run_request.model_copy() if run_request is not None else None
     run_response = run_response.model_copy(update={"run_request": isolated_run_request})
     await _redact_browser_session_addresses([run_response], current_org.organization_id)
-    note_returned_run_status_links(run_response, captured.links)
+    note_returned_run_status_links(run_response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(run_response)  # type: ignore[return-value]
     return run_response
 
 
@@ -1314,6 +1320,17 @@ async def _with_code_block_warnings(workflow: Workflow, organization_id: str) ->
     return add_save_notices(workflow, warnings)
 
 
+def _reject_json_constant(constant: str) -> float:
+    raise ValueError(f"{constant} is not valid JSON")
+
+
+def _load_strict_json(body: bytes) -> Any:
+    data = json.loads(body, parse_constant=_reject_json_constant)
+    # Rejects what orjson rejected: numbers that overflow to infinity and unpaired surrogates.
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return data
+
+
 async def _validate_workflow_draft(request: Request, organization_id: str | None = None) -> WorkflowValidationResult:
     body = await request.body()
     if len(body) > MAX_WORKFLOW_VALIDATION_DRAFT_BYTES:
@@ -1322,7 +1339,7 @@ async def _validate_workflow_draft(request: Request, organization_id: str | None
             detail=f"Workflow validation drafts must be at most {MAX_WORKFLOW_VALIDATION_DRAFT_BYTES} bytes.",
         )
     try:
-        data = await asyncio.to_thread(orjson.loads, body)
+        data = await asyncio.to_thread(_load_strict_json, body)
         if not isinstance(data, dict):
             raise ValueError("Workflow validation requires a JSON object.")
         ensure_workflow_validation_limits(data)
@@ -1341,7 +1358,7 @@ async def _validate_workflow_draft(request: Request, organization_id: str | None
                 )
             ],
         )
-    except (orjson.JSONDecodeError, RecursionError, ValueError) as exc:
+    except (RecursionError, ValueError) as exc:
         return WorkflowValidationResult(
             valid=False,
             problems=[WorkflowProblem(path="body", code="invalid_draft", message=str(exc))],
@@ -4038,8 +4055,17 @@ def _artifact_from_s3_fallback(artifact_id: str, fallback: S3ArtifactFallback) -
     description="Download the raw content of an artifact (supports bundled artifacts).",
     summary="Get artifact content",
     responses={
-        200: {"description": "Raw artifact content"},
-        206: {"description": "Partial artifact content (Range request)"},
+        200: {
+            "description": "Raw artifact content, sent with its own content type (such as image/png or text/plain)",
+            "content": {
+                "application/json": {"schema": {}},
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+        206: {
+            "description": "Partial artifact content (Range request)",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+        },
         403: {"description": "Invalid or expired artifact URL"},
         404: {"description": "Artifact not found or content unavailable"},
         416: {"description": "Range not satisfiable"},
@@ -4311,7 +4337,7 @@ async def get_run_artifacts(
     except Exception:
         LOG.warning("Failed to label run screenshots with their actions", run_id=run_id, exc_info=True)
 
-    return ORJSONResponse([artifact.model_dump() for artifact in artifacts_list])
+    return await asyncio.to_thread(lambda: CompactJSONResponse([artifact.model_dump() for artifact in artifacts_list]))
 
 
 @base_router.post(
@@ -4786,8 +4812,8 @@ TASK_EXPORT_BATCH_SIZE = 500
 
 
 def _ndjson_line(content: Any) -> bytes:
-    line = orjson.dumps(content, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
-    # orjson leaves U+2028, U+2029 and U+0085 raw, and str.splitlines() splits on them. They can only occur inside
+    line = dumps_compact_json(content)
+    # The encoder leaves U+2028, U+2029 and U+0085 raw, and str.splitlines() splits on them. They can only occur inside
     # JSON strings, so escaping them keeps each record on one line for any line reader.
     return (
         line.replace(b"\xe2\x80\xa8", b"\\u2028").replace(b"\xe2\x80\xa9", b"\\u2029").replace(b"\xc2\x85", b"\\u0085")
@@ -5346,7 +5372,7 @@ async def _task_list_responses(
 async def _task_list_response(tasks: list[Task], organization_id: str) -> Response:
     with cache_child_run_artifact_access({}):
         responses = await _task_list_responses(tasks, organization_id, get_request_principal())
-    return await asyncio.to_thread(lambda: ORJSONResponse([response.model_dump() for response in responses]))
+    return await asyncio.to_thread(lambda: CompactJSONResponse([response.model_dump() for response in responses]))
 
 
 @legacy_base_router.get(
@@ -5611,8 +5637,10 @@ async def get_runs(
     await _redact_browser_session_addresses(runs, current_org.organization_id)
     # status and failure_category take their public JSON-mode forms, as response_model serialization would give them;
     # every other field keeps this route's existing encoding.
-    return ORJSONResponse(
-        [run.model_dump() | run.model_dump(mode="json", include={"failure_category", "status"}) for run in runs]
+    return await asyncio.to_thread(
+        lambda: CompactJSONResponse(
+            [run.model_dump() | run.model_dump(mode="json", include={"failure_category", "status"}) for run in runs]
+        )
     )
 
 
@@ -5935,7 +5963,7 @@ async def get_runs_v2(
                 }
             )
         response_items.append(response_item)
-    response = ORJSONResponse(response_items)
+    response = await asyncio.to_thread(CompactJSONResponse, response_items)
     if include_total:
 
         async def _count_runs_v2() -> ListTotal:
@@ -6030,17 +6058,21 @@ async def get_steps(
     marked_ids, values = one_time_code_markers(actions)
     redacted_inputs = await _redacted_input_values_for_actions(actions, task_id, current_org.organization_id)
     access, descendant_denied = await _task_artifact_access(task_id, current_org.organization_id)
-    return ORJSONResponse(
-        [
-            (
-                redact_descendant_entity(step, preserve=STEP_METADATA)
-                if descendant_denied
-                else access.redact_output(
-                    mask_redacted_inputs_in_step(redact_one_time_code_step(step, marked_ids, values), redacted_inputs)
-                )
-            ).model_dump(exclude_none=True)
-            for step in steps
-        ]
+    return await asyncio.to_thread(
+        lambda: CompactJSONResponse(
+            [
+                (
+                    redact_descendant_entity(step, preserve=STEP_METADATA)
+                    if descendant_denied
+                    else access.redact_output(
+                        mask_redacted_inputs_in_step(
+                            redact_one_time_code_step(step, marked_ids, values), redacted_inputs
+                        )
+                    )
+                ).model_dump(exclude_none=True)
+                for step in steps
+            ]
+        )
     )
 
 
@@ -6099,7 +6131,7 @@ async def get_artifacts(
         artifact.signed_url = signed_urls[i]
     await app.ARTIFACT_MANAGER.mark_archived_artifacts(artifacts)
 
-    return ORJSONResponse([artifact.model_dump() for artifact in artifacts])
+    return await asyncio.to_thread(lambda: CompactJSONResponse([artifact.model_dump() for artifact in artifacts]))
 
 
 @legacy_base_router.get(
@@ -6137,7 +6169,7 @@ async def get_step_artifacts(
     for i, artifact in enumerate(artifacts):
         artifact.signed_url = signed_urls[i]
     await app.ARTIFACT_MANAGER.mark_archived_artifacts(artifacts)
-    return ORJSONResponse([artifact.model_dump() for artifact in artifacts])
+    return await asyncio.to_thread(lambda: CompactJSONResponse([artifact.model_dump() for artifact in artifacts]))
 
 
 @legacy_base_router.get(
@@ -6882,6 +6914,15 @@ async def get_workflow_runs_by_id_legacy(
     )
 
 
+_WorkflowResponse = TypeVar("_WorkflowResponse", bound=WorkflowRunResponseBase)
+
+
+def _copy_for_redaction(response: _WorkflowResponse) -> _WorkflowResponse:
+    # The callers of one build share all other values, so redaction may only set fields of these two models.
+    task_v2 = response.task_v2.model_copy() if response.task_v2 is not None else None
+    return response.model_copy(update={"task_v2": task_v2})
+
+
 @legacy_base_router.get(
     "/workflows/{workflow_id}/runs/{workflow_run_id}",
     tags=["agent"],
@@ -6900,7 +6941,10 @@ async def get_workflow_run_with_workflow_id(
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> dict[str, Any]:
     analytics.capture("skyvern-oss-agent-workflow-run-get")
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         response = await run_service.coalesce_in_flight(
             _build_workflow_run_with_workflow_id,
             current_org.organization_id,
@@ -6908,10 +6952,12 @@ async def get_workflow_run_with_workflow_id(
             workflow_run_id,
             caps_run_response_values(x_user_agent),
         )
-    response = response.model_copy(deep=True)
+    response = _copy_for_redaction(response)
     await _redact_browser_session_addresses([response], current_org.organization_id)
     result = response.model_dump(by_alias=True)
-    note_returned_run_status_links(response, captured.links)
+    note_returned_run_status_links(response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(result)  # type: ignore[return-value]
     return result
 
 
@@ -6953,18 +6999,24 @@ async def get_workflow_and_run_from_workflow_run_id(
     # The route needs run read access; the agent definition it also returns needs agent read access.
     if not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow.read"):
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Your role can't read this agent.")
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         response = await run_service.coalesce_in_flight(
             run_service.build_workflow_and_run_from_workflow_run_id,
             current_org.organization_id,
             workflow_run_id,
             caps_run_response_values(x_user_agent),
         )
-    response = response.model_copy(deep=True)
+    response = _copy_for_redaction(response)
     await _redact_browser_session_addresses([response], current_org.organization_id)
+    response.workflow = response.workflow.model_copy(deep=True)
     await _redact_inaccessible_workflow_credential_ids([response.workflow])
     response = response.model_copy(update={"workflow": mask_workflow_for_api(response.workflow)})
-    note_returned_run_status_links(response, captured.links)
+    note_returned_run_status_links(response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(response)  # type: ignore[return-value]
     return response
 
 
@@ -7010,16 +7062,21 @@ async def get_workflow_run(
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> WorkflowRunResponseBase:
     analytics.capture("skyvern-oss-agent-workflow-run-get")
-    with browser_session_artifact_read(get_request_principal()), capture_run_status_links() as captured:
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
         response = await run_service.coalesce_in_flight(
             _build_workflow_run,
             current_org.organization_id,
             workflow_run_id,
             caps_run_response_values(x_user_agent),
         )
-    response = response.model_copy(deep=True)
+    response = _copy_for_redaction(response)
     await _redact_browser_session_addresses([response], current_org.organization_id)
-    note_returned_run_status_links(response, captured.links)
+    note_returned_run_status_links(response, captured)
+    if captured.large_outputs is not None:
+        return captured.large_outputs.response(response)  # type: ignore[return-value]
     return response
 
 
@@ -7828,6 +7885,15 @@ async def get_api_keys(
         organization_id, OrganizationAuthTokenType.api.value
     )
     if org_auth_token:
+        if (
+            principal is not None
+            and principal.auth_kind == AuthKind.api_key
+            and principal.api_key_token_id != org_auth_token.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Only a signed-in person or the default API key itself can read the default API key",
+            )
         api_keys.append(org_auth_token)
     return GetOrganizationAPIKeysResponse(api_keys=api_keys)
 

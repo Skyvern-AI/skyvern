@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any, cast, get_args
 
 import structlog
-from jinja2.sandbox import SandboxedEnvironment
 from playwright.async_api import Page
 
 from skyvern.config import settings
@@ -24,6 +24,11 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_secondary_llm_api_handler,
 )
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
+from skyvern.forge.sdk.api.llm.exceptions import (
+    LLMProviderError,
+    LLMProviderErrorRetryableTask,
+    withhold_provider_text,
+)
 from skyvern.forge.sdk.api.llm.schema_validator import validate_and_fill_extraction_result
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.cache import extraction_cache
@@ -35,6 +40,7 @@ from skyvern.forge.sdk.workflow.context_manager import register_secret_derived_o
 from skyvern.schemas.workflows import BlockStatus
 from skyvern.services import script_service
 from skyvern.services.otp_service import poll_otp_value
+from skyvern.services.otp_site_check import read_page_url
 from skyvern.services.script_reviewer_v3.cohort import is_v3_cohort
 from skyvern.services.script_reviewer_v3.midrun import v3_review_in_flight
 from skyvern.services.script_reviewer_v3.redaction import redact_sensitive_content, redact_sensitive_value
@@ -42,8 +48,10 @@ from skyvern.services.script_reviewer_v3.types import FailureContext, Intercepte
 from skyvern.utils.css_selector import compute_selector_options
 from skyvern.utils.prompt_engine import load_prompt_with_elements, load_prompt_with_elements_tracked
 from skyvern.utils.prompt_truncation import truncate_extraction_schema
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.actions.actions import (
+    Action,
     ActionStatus,
     ClickAction,
     HoverAction,
@@ -53,6 +61,7 @@ from skyvern.webeye.actions.actions import (
 )
 from skyvern.webeye.actions.handler import (
     ActionHandler,
+    _terminal_action_status,
     get_actual_value_of_parameter_if_secret,
     handle_click_action,
     handle_hover_action,
@@ -61,11 +70,11 @@ from skyvern.webeye.actions.handler import (
     handle_upload_file_action,
 )
 from skyvern.webeye.actions.parse_actions import parse_actions
-from skyvern.webeye.actions.responses import ActionAbort, ActionResult
+from skyvern.webeye.actions.responses import ActionResult
 from skyvern.webeye.browser_state import raise_if_browser_connection_lost
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 
-jinja_sandbox_env = SandboxedEnvironment()
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 LOG = structlog.get_logger()
 
@@ -272,39 +281,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
         recoverable_marker_id: int | None = None,
         v3_parent_episode_id: str | None = None,
     ) -> str | None:
-        """Click an element using AI to locate it based on intention.
-
-        Args:
-            failed_selector: The original CSS selector that failed before falling
-                back to AI. Used to record an element-level fallback episode so
-                the script reviewer can fix the selector. Only set when called from
-                the ai='fallback' path in skyvern_page.py.
-            block_label: The cached block label (from SkyvernPage.current_label).
-            v3_parent_episode_id: pre-existing episode id from v3 mid-run Class B
-                fall-through. When set, this call updates that episode instead of
-                creating a duplicate.
-        """
-        # v3 mid-run hook: only on the original call (not on internal recursion).
-        # If v3 commits an in-flight fix (Class A), we short-circuit; if it
-        # gives up (Class B), the episode already exists and we propagate
-        # v3_parent_episode_id so the agent-fallback path updates it instead
-        # of creating a duplicate row.
-        if v3_parent_episode_id is None:
-            ep_id, class_a = await self._maybe_run_v3_midrun(
-                action_type="click",
-                failed_selector=failed_selector,
-                intention=intention,
-                value=None,
-                totp_identifier=None,
-                totp_url=None,
-                block_label=block_label,
-            )
-            if class_a:
-                # v3's live_try_click already advanced the page state.
-                return None
-            if ep_id is not None:
-                v3_parent_episode_id = ep_id
-
+        """Click an element using AI to locate it based on intention."""
         # Set when the failure must not be retried as a raw selector click: a setup already
         # performed the interaction (retrying would repeat side effects), or the handler refused
         # the click and asked to stop (skip_remaining_actions), e.g. to wait for explicit intent.
@@ -376,37 +353,8 @@ class RealSkyvernPageAi(SkyvernPageAi):
                     if result and result[-1].success is False:
                         raw_retry_unsafe = result[-1].setup_performed or result[-1].skip_remaining_actions
                         raise SkyvernActionFailed(result[-1].exception_message or "Click action returned success=False")
-                    if result and isinstance(result[-1], ActionAbort):
-                        # handle_click_action's own ClickContext.desired_state guard can suppress
-                        # the click the same way a registered setup does (e.g. control already in
-                        # the desired state). Route it through the same setup_result handling below
-                        # so it isn't recorded as an ordinary selector miss that would bake a raw
-                        # click and re-toggle the control.
-                        setup_result = result[-1]
                 xpath = action.get_xpath()
                 selector = f"xpath={xpath}" if xpath else selector
-
-                # Record element-level fallback episode for the script reviewer (code_v2 only).
-                # This fires when a cached script's selector failed (or was missing) and
-                # ai_click succeeded. The episode gives the reviewer the AI-found action data
-                # so it can write a proper selector. A setup that suppressed the click as a
-                # desired-state no-op has no selector failure to repair, and recording it would
-                # let the reviewer bake a raw click that re-toggles the control.
-                setup_performed = setup_result is not None and setup_result.setup_performed
-                if setup_result is None or setup_performed:
-                    await self._record_element_fallback_episode(
-                        context=context,
-                        action_type="click",
-                        failed_selector=failed_selector,
-                        intention=intention,
-                        action=action,
-                        block_label=block_label,
-                        recoverable_marker_id=recoverable_marker_id,
-                        v3_parent_episode_id=v3_parent_episode_id,
-                        setup_performed=setup_performed,
-                    )
-                else:
-                    await self._discard_v3_parent_episode(v3_parent_episode_id, context)
 
                 return selector
         except SkyvernActionFailed:
@@ -460,35 +408,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
     ) -> str:
         """Input text into an element using AI to determine the value."""
         self._raise_if_browser_connection_lost()
-        sensitive_value = value if value_is_sensitive else None
-        run_context = skyvern_context.current()
-        run_id = run_context.workflow_run_id if run_context else None
-        if sensitive_value and run_id and app.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text(run_id, sensitive_value):
-            # A card placeholder stands for the number or CVV, which the reviewer's model and stored records must not keep.
-            sensitive_value = str(get_actual_value_of_parameter_if_secret(run_id, sensitive_value))
-
-        # v3 mid-run hook — see ai_click for the contract.
-        # Never expose an unresolved TOTP value to a reviewer that can write its prompt value directly to the page.
-        if v3_parent_episode_id is None and not is_unresolved_totp_value(value):
-            ep_id, class_a = await self._maybe_run_v3_midrun(
-                action_type="fill",
-                failed_selector=failed_selector,
-                intention=intention,
-                # The reviewer redacts with this value and never types a sensitive one, so it gets the resolved card.
-                value=sensitive_value or value,
-                totp_identifier=totp_identifier,
-                totp_url=totp_url,
-                block_label=block_label,
-                value_is_sensitive=value_is_sensitive,
-            )
-            if class_a:
-                # v3 mid-run committed the fill on the live page. The
-                # caller relies on page state, not this return value; "" means
-                # no selector was resolved.
-                return ""
-            if ep_id is not None:
-                v3_parent_episode_id = ep_id
-
         context = skyvern_context.ensure_context()
         value = value or ""
         transformed_value = value
@@ -524,6 +443,8 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         totp_identifier=totp_identifier,
                         totp_verification_url=totp_url,
                         expected_otp_type=OTPType.TOTP,
+                        page_url=read_page_url(self.page),
+                        otp_caller="script_ai_input",
                     )
                 if otp_value and otp_value.get_otp_type() == OTPType.TOTP:
                     verification_code = otp_value.value
@@ -611,17 +532,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
             result = await handle_input_text_action_direct(action, self.page, self.scraped_page, task, step)
             if result and result[-1].success is False:
                 raise Exception(result[-1].exception_message)
-            await self._record_element_fallback_episode(
-                context=context,
-                action_type="fill",
-                failed_selector=failed_selector,
-                intention=intention,
-                action=action,
-                block_label=block_label,
-                recoverable_marker_id=recoverable_marker_id,
-                v3_parent_episode_id=v3_parent_episode_id,
-                sensitive_value=sensitive_value,
-            )
         else:
             if is_unresolved_totp_value(transformed_value):
                 raise NoTOTPSecretFound()
@@ -876,7 +786,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
                             url=current_url,
                         )
                         result = key
-                        await self._record_branch_hit(result)
                         self._store_classify_result(
                             result,
                             current_url=current_url,
@@ -906,7 +815,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         pattern=text_pattern,
                     )
                     result = key
-                    await self._record_branch_hit(result)
                     self._store_classify_result(
                         result,
                         current_url=current_url,
@@ -961,7 +869,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
             LOG.exception("page.classify: LLM classification failed")
             result = "UNKNOWN"
 
-        await self._record_branch_hit(result)
         self._store_classify_result(
             result,
             current_url=current_url,
@@ -1318,10 +1225,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
     ) -> None:
         """Drive an AI agent from the current page state toward ``navigation_goal``.
 
-        Records one fallback episode per invocation regardless of exit path; pops
-        any preceding classify metadata at entry so subsequent fallbacks cannot
-        inherit it.
-
         ``validate_first=True`` re-enables the legacy pre-act validate on
         iteration 0 for defensive callers that may invoke this when the page
         already satisfies the goal; the default (False) skips that validate
@@ -1332,10 +1235,6 @@ class RealSkyvernPageAi(SkyvernPageAi):
         if not context or not context.organization_id:
             raise Exception("element_fallback requires an active context with organization_id")
 
-        # Consume-at-entry — exception-safe pop.
-        classify_meta: dict[str, Any] | None = context.last_classify_meta
-        context.last_classify_meta = None
-
         LOG.info(
             "page.element_fallback: starting from current page",
             navigation_goal=navigation_goal,
@@ -1344,88 +1243,48 @@ class RealSkyvernPageAi(SkyvernPageAi):
             workflow_run_id=context.workflow_run_id,
         )
 
-        page_url_at_entry = self.page.url
-        page_text_at_entry: str | None = None
-        try:
-            page_text_at_entry = (await self.page.inner_text("body"))[:1500]
-        except Exception:
-            pass
-
-        steps_taken: list[dict] = []
         completed = False
-        exception_summary: str | None = None
-        captured_exception: BaseException | None = None
-
-        try:
-            for step_num in range(max_steps):
-                # Skip iteration-0 validate; opt in via validate_first for defensive callers.
-                if step_num > 0 or validate_first:
-                    is_complete = await self.ai_validate(
-                        prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
-                    )
-                    if is_complete:
-                        LOG.info(
-                            "page.element_fallback: goal achieved",
-                            step_num=step_num,
-                            navigation_goal=navigation_goal,
-                        )
-                        completed = True
-                        break
-
-                LOG.info(
-                    "page.element_fallback: executing step",
-                    step_num=step_num,
-                    current_url=self.page.url,
+        for step_num in range(max_steps):
+            # Skip iteration-0 validate; opt in via validate_first for defensive callers.
+            if step_num > 0 or validate_first:
+                is_complete = await self.ai_validate(
+                    prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
                 )
+                if is_complete:
+                    LOG.info(
+                        "page.element_fallback: goal achieved",
+                        step_num=step_num,
+                        navigation_goal=navigation_goal,
+                    )
+                    completed = True
+                    break
 
-                context.current_step_actions = []
-                url_before = self.page.url
-                try:
-                    await self.ai_act(
-                        prompt=f"Take the next action to achieve this goal: {navigation_goal}",
-                    )
-                    actions_this_step = list(context.current_step_actions or [])
-                finally:
-                    context.current_step_actions = None
-                steps_taken.append(
-                    {
-                        "step": step_num,
-                        "url_before": url_before,
-                        "url_after": self.page.url,
-                        "actions": actions_this_step[:10],
-                    }
-                )
-            else:
-                # All max_steps acts ran without an early break — final validate
-                # so max_steps=1 can succeed when the lone act completed the goal.
-                if max_steps > 0:
-                    is_complete = await self.ai_validate(
-                        prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
-                    )
-                    if is_complete:
-                        LOG.info(
-                            "page.element_fallback: goal achieved",
-                            step_num=max_steps,
-                            navigation_goal=navigation_goal,
-                        )
-                        completed = True
-        except Exception as exc:
-            exception_summary = f"{type(exc).__name__}: {exc!s}"[:500]
-            captured_exception = exc
-        finally:
-            await self._persist_classify_unknown_episode(
-                context=context,
-                classify_meta=classify_meta,
-                page_url_at_entry=page_url_at_entry,
-                page_text_at_entry=page_text_at_entry,
-                steps_taken=steps_taken,
-                navigation_goal=navigation_goal,
-                completed=completed,
-                exception_summary=exception_summary,
+            LOG.info(
+                "page.element_fallback: executing step",
+                step_num=step_num,
+                current_url=self.page.url,
             )
-
-        if captured_exception is not None:
-            raise captured_exception
+            try:
+                await self.ai_act(
+                    prompt=f"Take the next action to achieve this goal: {navigation_goal}",
+                )
+            except (SkyvernActionFailed, LLMProviderErrorRetryableTask) as e:
+                # One failed act does not end the fallback: the next validate and act can still reach the goal.
+                LOG.warning("page.element_fallback: step failed, continuing", step_num=step_num, reason=str(e))
+        else:
+            # All max_steps acts ran without an early break — final validate
+            # so max_steps=1 can succeed when the lone act completed the goal.
+            if max_steps > 0:
+                is_complete = await self.ai_validate(
+                    prompt=f"Has the following goal been achieved? Goal: {navigation_goal}",
+                )
+                if is_complete:
+                    LOG.info(
+                        "page.element_fallback: goal achieved",
+                        step_num=max_steps,
+                        navigation_goal=navigation_goal,
+                    )
+                    completed = True
 
         if not completed:
             LOG.warning(
@@ -1858,7 +1717,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
 
         if not task or not step:
             LOG.warning("ai_act: missing task or step", task_id=task_id, step_id=step_id)
-            return
+            raise SkyvernActionFailed("The action did not run: no task or step for this request")
 
         # First, infer the action type from the prompt
         infer_action_type_prompt = prompt_engine.load_prompt(
@@ -1869,12 +1728,16 @@ class RealSkyvernPageAi(SkyvernPageAi):
         infer_llm_handler = await _resolve_assist_llm_handler(
             "infer-action-type", app.SINGLE_INPUT_AGENT_LLM_API_HANDLER
         )
-        json_response = await infer_llm_handler(
-            prompt=infer_action_type_prompt,
-            prompt_name="infer-action-type",
-            step=step,
-            organization_id=organization_id,
-        )
+        try:
+            json_response = await infer_llm_handler(
+                prompt=infer_action_type_prompt,
+                prompt_name="infer-action-type",
+                step=step,
+                organization_id=organization_id,
+            )
+        except LLMProviderError as e:
+            withhold_provider_text(e)
+            raise
 
         if not json_response or "inferred_actions" not in json_response:
             LOG.warning(
@@ -1882,7 +1745,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
                 prompt=prompt,
                 **llm_response_log_metadata(json_response),
             )
-            return
+            raise SkyvernActionFailed("The action did not run: could not infer an action type from the prompt")
 
         inferred_actions = json_response.get("inferred_actions", [])
         if not inferred_actions:
@@ -1891,7 +1754,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
                 prompt=prompt,
                 **llm_response_log_metadata(json_response),
             )
-            return
+            raise SkyvernActionFailed("The action did not run: no action matches the prompt")
 
         action_info = inferred_actions[0]
         action_type = action_info.get("action_type")
@@ -1928,7 +1791,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
             llm_handler = app.SINGLE_CLICK_AGENT_LLM_API_HANDLER
         else:
             LOG.warning("ai_act: unknown action type", action_type=action_type, prompt=prompt)
-            return
+            raise SkyvernActionFailed("The action did not run: unsupported action type")
         llm_handler = await _resolve_assist_llm_handler(template, llm_handler)
 
         local_datetime = datetime.now(context.tz_info or datetime.now().astimezone().tzinfo).isoformat()
@@ -1973,90 +1836,106 @@ class RealSkyvernPageAi(SkyvernPageAi):
                     organization_id=organization_id,
                 )
                 actions_json = action_response.get("actions", [])
-            if not actions_json:
-                LOG.warning("ai_act: no actions generated", prompt=prompt, action_type=action_type)
-                return
+            actions = (
+                parse_actions(task, step.step_id, step.order, self.scraped_page, actions_json) if actions_json else []
+            )
+        except LLMProviderErrorRetryableTask as e:
+            # A provider outage is a server error, not a failed action. Nothing ran yet, so a retry is safe.
+            withhold_provider_text(e)
+            raise
+        except Exception:
+            LOG.exception("ai_act: failed to generate action", action_type=action_type, prompt=prompt)
+            raise SkyvernActionFailed(f"The {action_type} action did not run: could not generate it") from None
 
-            actions = parse_actions(task, step.step_id, step.order, self.scraped_page, actions_json)
-            if not actions:
-                LOG.warning("ai_act: failed to parse actions", prompt=prompt, action_type=action_type)
-                return
+        if not actions_json:
+            LOG.warning("ai_act: no actions generated", prompt=prompt, action_type=action_type)
+            raise SkyvernActionFailed(f"The {action_type} action did not run: nothing on the page matches the prompt")
+        if not actions:
+            LOG.warning("ai_act: failed to parse actions", prompt=prompt, action_type=action_type)
+            raise SkyvernActionFailed(f"The {action_type} action did not run: could not parse the generated action")
 
-            action = actions[0]
+        action = actions[0]
 
-            if action_type == "CLICK" and isinstance(action, ClickAction):
-                result = await handle_click_action(action, self.page, self.scraped_page, task, step)
-            elif action_type == "INPUT_TEXT" and isinstance(action, InputTextAction):
-                result = await handle_input_text_action_direct(action, self.page, self.scraped_page, task, step)
-            elif action_type == "UPLOAD_FILE" and isinstance(action, UploadFileAction):
-                result = await handle_upload_file_action(action, self.page, self.scraped_page, task, step)
-            elif action_type == "SELECT_OPTION" and isinstance(action, SelectOptionAction):
-                result = await handle_select_option_action(action, self.page, self.scraped_page, task, step)
-            elif action_type == "HOVER" and isinstance(action, HoverAction):
-                result = await handle_hover_action(action, self.page, self.scraped_page, task, step)
-            else:
-                LOG.warning(
-                    "ai_act: action type mismatch",
-                    expected_type=action_type,
-                    actual_type=type(action).__name__,
-                    prompt=prompt,
-                )
-                return
+        handlers: dict[str, tuple[type[Action], Callable[..., Awaitable[list[ActionResult]]]]] = {
+            "CLICK": (ClickAction, handle_click_action),
+            "INPUT_TEXT": (InputTextAction, handle_input_text_action_direct),
+            "UPLOAD_FILE": (UploadFileAction, handle_upload_file_action),
+            "SELECT_OPTION": (SelectOptionAction, handle_select_option_action),
+            "HOVER": (HoverAction, handle_hover_action),
+        }
+        expected_class, handler = handlers[action_type]
+        if not isinstance(action, expected_class):
+            LOG.warning(
+                "ai_act: action type mismatch",
+                expected_type=action_type,
+                actual_type=type(action).__name__,
+                prompt=prompt,
+            )
+            raise SkyvernActionFailed(f"The {action_type} action did not run: a different action type was generated")
 
-            # ``current_step_actions`` is None outside element_fallback frames; field names match the reviewer template.
-            if context.current_step_actions is not None:
-                # ai_act treats ``result is None or empty`` as success (no
-                # exception raised below). Label "failed" only when there's
-                # positive evidence of failure — otherwise "success" — to
-                # match the existing ``if result and result[-1].success is
-                # False: raise`` semantics two lines below.
-                action_failed = bool(result) and result[-1].success is False
-                action_record: dict[str, Any] = {
-                    "action_type": action_type,
-                    "intention": getattr(action, "intention", None),
-                    "reasoning": getattr(action, "reasoning", None),
-                    "page_url": self.page.url,
-                    "status": "failed" if action_failed else "success",
-                }
-                el_data = getattr(action, "skyvern_element_data", None)
-                if el_data:
-                    action_record["element_text"] = (el_data.get("text") or "")[:200]
-                    action_record["element_tag"] = el_data.get("tagName", "")
-                    sel_options = compute_selector_options(el_data)
-                    if sel_options:
-                        action_record["selector_options"] = sel_options
-                        action_record["css_suggestion"] = sel_options[0][0]
-                    el_attrs = el_data.get("attributes") or {}
-                    if el_attrs:
-                        action_record["all_attributes"] = {
-                            k: v
-                            for k, v in el_attrs.items()
-                            if k
-                            in (
-                                "id",
-                                "name",
-                                "class",
-                                "aria-label",
-                                "placeholder",
-                                "type",
-                                "role",
-                                "data-testid",
-                                "href",
-                                "value",
-                                "title",
-                            )
-                        }
-                if hasattr(action, "get_xpath"):
-                    try:
-                        xpath = action.get_xpath()
-                    except Exception:
-                        xpath = None
-                    if xpath:
-                        action_record["xpath"] = xpath
-                context.current_step_actions.append(action_record)
-
-            if result and result[-1].success is False:
-                raise Exception(result[-1].exception_message)
-
+        # Handler errors can contain a signed file URL, so callers get a fixed reason and only the log has the detail.
+        try:
+            result = await handler(action, self.page, self.scraped_page, task, step)
         except Exception:
             LOG.exception("ai_act: failed to execute action", action_type=action_type, prompt=prompt)
+            raise SkyvernActionFailed(f"The {action_type} action failed") from None
+
+        outcome = _terminal_action_status(result)
+
+        # ``current_step_actions`` is None outside element_fallback frames; field names match the reviewer template.
+        if context.current_step_actions is not None:
+            action_record: dict[str, Any] = {
+                "action_type": action_type,
+                "intention": getattr(action, "intention", None),
+                "reasoning": getattr(action, "reasoning", None),
+                "page_url": self.page.url,
+                "status": "success" if outcome == ActionStatus.completed else outcome.value,
+            }
+            el_data = getattr(action, "skyvern_element_data", None)
+            if el_data:
+                action_record["element_text"] = (el_data.get("text") or "")[:200]
+                action_record["element_tag"] = el_data.get("tagName", "")
+                sel_options = compute_selector_options(el_data)
+                if sel_options:
+                    action_record["selector_options"] = sel_options
+                    action_record["css_suggestion"] = sel_options[0][0]
+                el_attrs = el_data.get("attributes") or {}
+                if el_attrs:
+                    action_record["all_attributes"] = {
+                        k: v
+                        for k, v in el_attrs.items()
+                        if k
+                        in (
+                            "id",
+                            "name",
+                            "class",
+                            "aria-label",
+                            "placeholder",
+                            "type",
+                            "role",
+                            "data-testid",
+                            "href",
+                            "value",
+                            "title",
+                        )
+                    }
+            if hasattr(action, "get_xpath"):
+                try:
+                    xpath = action.get_xpath()
+                except Exception:
+                    xpath = None
+                if xpath:
+                    action_record["xpath"] = xpath
+            context.current_step_actions.append(action_record)
+
+        if outcome == ActionStatus.failed:
+            LOG.error(
+                "ai_act: failed to execute action",
+                action_type=action_type,
+                prompt=prompt,
+                error=result[-1].exception_message if result else "handler returned no result",
+            )
+            raise SkyvernActionFailed(f"The {action_type} action failed")
+        if outcome == ActionStatus.skipped:
+            LOG.info("ai_act: action skipped", action_type=action_type, prompt=prompt)
+            raise SkyvernActionFailed(f"The {action_type} action was skipped and did not run")

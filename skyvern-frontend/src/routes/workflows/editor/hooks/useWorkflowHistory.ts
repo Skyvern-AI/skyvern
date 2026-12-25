@@ -13,6 +13,10 @@ import { usePostHog } from "posthog-js/react";
 
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
+import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
+import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
+import { restoreCollapseVisibility } from "../collapse/applyDescendantCollapseVisibility";
+import { useNodeCollapseStore } from "../collapse/useNodeCollapseStore";
 import type { AppNode } from "../nodes";
 import { isDndDragInFlight } from "../sortable/dndDragActivity";
 import {
@@ -25,6 +29,7 @@ import {
   pushSnapshot,
   redo as historyRedo,
   replacePresent,
+  sameExceptIds,
   snapshotsEqual,
   undo as historyUndo,
   type WorkflowHistoryState,
@@ -63,8 +68,9 @@ type UseWorkflowHistoryResult = {
    * being coalesced into the reorder snapshot.
    */
   captureImmediately: () => void;
-  // An Ember draft that lands while an internal update is open would otherwise be absorbed into its drift.
-  captureNextAsUserEdit: () => void;
+  // Call this when Ember changes the steps, before the change renders. All
+  // changes under one lock of Ember's are one entry.
+  captureEmberUpdate: () => void;
   canUndo: boolean;
   canRedo: boolean;
   /**
@@ -114,7 +120,11 @@ export function useWorkflowHistory({
   // fire to force a synchronous user-edit push for atomic composite
   // mutations like a reorder drop.
   const immediateCaptureRequestedRef = useRef(false);
-  const forceNextCaptureRef = useRef(false);
+  // Ember's update. It stays open for a moment after its lock.
+  const emberUpdateRef = useRef<{
+    lock: symbol;
+    before: WorkflowHistoryState;
+  } | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestNodesRef = useRef(nodes);
   const latestEdgesRef = useRef(edges);
@@ -128,6 +138,9 @@ export function useWorkflowHistory({
 
   const internalUpdateCount = useWorkflowHasChangesStore(
     (state) => state.internalUpdateCount,
+  );
+  const emberLock = useWorkflowYamlEditorStore(
+    (state) => state.emberAcceptance,
   );
 
   // useLayoutEffect with no dep array: runs synchronously after every
@@ -153,7 +166,8 @@ export function useWorkflowHistory({
 
   // Commit a specific snapshot into history. Routing logic:
   //   - No baseline yet → seed.
-  //   - Snapshot equal to present → no-op (clear internal-update flag).
+  //   - Ember's update is open → one entry, or none if the steps are the same.
+  //   - Snapshot equal to present → keep its layout (clear internal-update flag).
   //   - `hasChanges === false` → drift baseline (pre-first-edit gate).
   //   - Internal update in progress → drift baseline (caller contract).
   //   - Otherwise → push as an undoable entry.
@@ -163,9 +177,6 @@ export function useWorkflowHistory({
   // (because it was cloned before the begin/end subscribe fired).
   const commitSnapshot = useCallback(
     (snapshot: WorkflowSnapshot, options?: { forceAsUserEdit?: boolean }) => {
-      const forceAsUserEdit =
-        options?.forceAsUserEdit || forceNextCaptureRef.current;
-      forceNextCaptureRef.current = false;
       const current = historyRef.current;
 
       if (current.present === null) {
@@ -174,7 +185,20 @@ export function useWorkflowHistory({
         return;
       }
 
+      if (emberUpdateRef.current) {
+        const { before } = emberUpdateRef.current;
+        // "Accept" loads the draft again with new ids, which is no new entry.
+        historyRef.current =
+          before.present && sameExceptIds(before.present, snapshot)
+            ? { ...before, present: snapshot }
+            : pushSnapshot(before, snapshot);
+        wasInternalUpdateRef.current = false;
+        refreshFlags();
+        return;
+      }
+
       if (snapshotsEqual(current.present, snapshot)) {
+        historyRef.current = { ...current, present: snapshot };
         wasInternalUpdateRef.current = false;
         return;
       }
@@ -189,7 +213,7 @@ export function useWorkflowHistory({
       }
 
       if (
-        !forceAsUserEdit &&
+        !options?.forceAsUserEdit &&
         (wasInternalUpdateRef.current || storeState.internalUpdateCount > 0)
       ) {
         historyRef.current = replacePresent(current, snapshot);
@@ -274,6 +298,10 @@ export function useWorkflowHistory({
     if (isApplyingRef.current) return;
     if (useWorkflowHasChangesStore.getState().internalUpdateCount > 0) return;
     captureIfChanged();
+    const { emberAcceptance } = useWorkflowYamlEditorStore.getState();
+    if (emberUpdateRef.current?.lock !== emberAcceptance) {
+      emberUpdateRef.current = null;
+    }
   }, [captureIfChanged]);
 
   // Caller contract: invoke this from within the same event handler that
@@ -288,19 +316,13 @@ export function useWorkflowHistory({
     immediateCaptureRequestedRef.current = true;
   }, [flushPendingCapture]);
 
-  const captureNextAsUserEdit = useCallback(() => {
-    if (useWorkflowHasChangesStore.getState().internalUpdateCount === 0) return;
-    if (historyRef.current.present !== null)
-      historyRef.current = replacePresent(
-        historyRef.current,
-        cloneSnapshot(
-          latestNodesRef.current,
-          latestEdgesRef.current,
-          latestParametersRef.current,
-        ),
-      );
-    forceNextCaptureRef.current = true;
-  }, []);
+  const captureEmberUpdate = useCallback(() => {
+    const lock = useWorkflowYamlEditorStore.getState().emberAcceptance;
+    if (lock === null || emberUpdateRef.current?.lock === lock) return;
+    // The update is not rendered yet, so this takes the steps from before it.
+    if (!isApplyingRef.current) captureIfChanged();
+    emberUpdateRef.current = { lock, before: historyRef.current };
+  }, [captureIfChanged]);
 
   useEffect(() => {
     if (isApplyingRef.current) {
@@ -385,6 +407,19 @@ export function useWorkflowHistory({
     commitSnapshot,
   ]);
 
+  // Each render after the unlock starts a timer, and the first one closes
+  // Ember's update. Until then it takes in what the editor fills in at the
+  // unlock, such as a default account.
+  useEffect(() => {
+    const update = emberUpdateRef.current;
+    if (!update || update.lock === emberLock) return;
+    setTimeout(() => {
+      if (emberUpdateRef.current !== update) return;
+      captureIfChanged();
+      emberUpdateRef.current = null;
+    }, CAPTURE_DEBOUNCE_MS);
+  });
+
   const applySnapshot = useCallback(
     (snapshot: WorkflowSnapshot) => {
       // Fresh copies - downstream mutates node.data in place.
@@ -406,8 +441,19 @@ export function useWorkflowHistory({
         isApplyingRef.current = false;
         return false;
       }
-      setNodes(cloned.nodes);
+      // A fold is no edit, so it stays as it is now.
+      setNodes(
+        restoreCollapseVisibility(
+          cloned.nodes,
+          workflowPermanentId,
+          useNodeCollapseStore.getState().collapsed,
+        ),
+      );
       setEdges(cloned.edges);
+      // Without this, a late layout pass takes these steps as the saved ones.
+      // contentDirty too, or the Doc says "Saved" before the draft is compared.
+      useWorkflowSnapshotStore.getState().markUserEdit();
+      useWorkflowSnapshotStore.setState({ contentDirty: true });
       // Undo/redo across a save boundary diverges the canvas from the
       // persisted state - mark dirty so the leave-page warning fires
       // and the save button activates. Worst case is a false positive
@@ -426,7 +472,7 @@ export function useWorkflowHistory({
       setHistoryApplyTrigger((n) => n + 1);
       return true;
     },
-    [setNodes, setEdges],
+    [setNodes, setEdges, workflowPermanentId],
   );
 
   const undo = useCallback(() => {
@@ -502,7 +548,7 @@ export function useWorkflowHistory({
       undo,
       redo,
       captureImmediately,
-      captureNextAsUserEdit,
+      captureEmberUpdate,
       canUndo: flags.canUndo,
       canRedo: flags.canRedo,
       historyApplyTrigger,
@@ -511,7 +557,7 @@ export function useWorkflowHistory({
       undo,
       redo,
       captureImmediately,
-      captureNextAsUserEdit,
+      captureEmberUpdate,
       flags.canUndo,
       flags.canRedo,
       historyApplyTrigger,

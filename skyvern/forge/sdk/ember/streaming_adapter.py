@@ -723,7 +723,7 @@ def _tool_result_running_browser(tool_name: str, parsed: dict[str, Any]) -> Embe
 
 
 def _tool_result_debug_session_id(tool_name: str, parsed: dict[str, Any]) -> str | None:
-    if tool_name != FRESH_BROWSER_TOOL_NAME:
+    if tool_name not in {FRESH_BROWSER_TOOL_NAME, "list_credentials", "request_credential", "fill_credential_field"}:
         return None
     debug_session_id = parsed.get("debug_session_id")
     return debug_session_id if isinstance(debug_session_id, str) else None

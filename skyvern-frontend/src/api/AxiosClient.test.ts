@@ -622,6 +622,28 @@ describe("UI session refresh", () => {
     expect(useAuthIssueStore.getState().issue).toBeNull();
   });
 
+  /** Catches a misrouted /api or /v1 handing the UI's index.html to pages as data, which crashes them. */
+  it.each(["v1", "v2", "sans-api-v1"] as const)(
+    "rejects a web page returned with status 200 by the %s client",
+    async (version) => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(htmlCatchAll()));
+
+      const { getClient } = await import("./AxiosClient");
+      const client = await getClient(null, version);
+      client.defaults.adapter = async (config) => ({
+        data: "<!doctype html>",
+        status: 200,
+        statusText: "OK",
+        headers: { "content-type": "text/html; charset=utf-8" },
+        config,
+      });
+
+      await expect(client.get("/runs")).rejects.toThrow(
+        /web page.*\/api and \/v1/,
+      );
+    },
+  );
+
   it("reports why the UI server refused to mint a session", async () => {
     vi.stubGlobal(
       "fetch",

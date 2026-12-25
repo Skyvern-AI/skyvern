@@ -1079,9 +1079,9 @@ async def _execute_inline_failure_with_download_output(
 @pytest.mark.asyncio
 async def test_rendered_error_code_misuse_returns_and_records_failed_result(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(code="raise ErrorCode({{ arguments }})")
+    block = _make_code_block(code="raise ErrorCode(code='{{ error_code }}', reasoning='why')")
     context = _make_context()
-    context.values["arguments"] = "code='A', reasoning='why'"
+    context.values["error_code"] = "A"
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
@@ -5026,6 +5026,7 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
         fake_browser_state=fake_browser_state,
         use_codeblock_runner=True,
     )
+    _install_parameter_redaction(monkeypatch, "no")
     monkeypatch.setattr(
         app.AGENT_FUNCTION,
         "execute_code_block_override",
@@ -5035,7 +5036,7 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
                 failure=CodeBlockEngineFailure(
                     error_code="browser_operation_failed",
                     safe_message=None,
-                    failure_reason="Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://x.test/",
+                    failure_reason="Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://x.test/?reply=no",
                     exception_class="playwright._impl._errors.Error",
                     failing_line=1,
                     healability_hint=healability_hint,
@@ -5072,6 +5073,7 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
             assert "AI fallback: not started." not in (reason or "")
         else:
             assert reason is not None
+            assert "?reply=[redacted]\n" in reason
             assert reason.endswith(f"\n{expected_note}")
             assert reason.count("AI fallback: not started.") == 1
     if expected_episodes == [(HealStatus.skipped, HealSkipReason.proxy_transport)]:

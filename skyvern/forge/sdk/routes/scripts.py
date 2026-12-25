@@ -42,7 +42,7 @@ from skyvern.schemas.scripts import (
     WorkflowScriptSummary,
 )
 from skyvern.services import workflow_script_service
-from skyvern.services.script_reviewer import ScriptReviewer, load_filtered_run_param_values, store_review_artifacts
+from skyvern.services.script_reviewer import ScriptReviewer, load_filtered_run_param_values
 from skyvern.services.workflow_script_service import (
     create_script_version_from_review,
     extract_cached_blocks_from_source,
@@ -1171,7 +1171,7 @@ async def review_script_with_instructions(
 
     # Run the reviewer
     reviewer = ScriptReviewer()
-    review_results = await reviewer.review_with_user_instructions(
+    updated_blocks = await reviewer.review_with_user_instructions(
         organization_id=organization_id,
         workflow_permanent_id=workflow_permanent_id,
         script_revision_id=latest_script.script_revision_id,
@@ -1181,16 +1181,13 @@ async def review_script_with_instructions(
         run_parameter_values=run_parameter_values or None,
     )
 
-    if not review_results:
+    if not updated_blocks:
         return ReviewScriptResponse(
             script_id=latest_script.script_id,
             version=latest_script.version,
             updated_blocks=[],
             message="No changes were needed — the current code already satisfies your instructions.",
         )
-
-    # Extract code-only dict for creating the script version
-    updated_blocks = {label: r.code for label, r in review_results.items()}
 
     # Create a new script version with the updated blocks
     new_script = await create_script_version_from_review(
@@ -1204,14 +1201,6 @@ async def review_script_with_instructions(
 
     if not new_script:
         raise HTTPException(status_code=500, detail="Failed to create new script version")
-
-    # Store reviewer artifacts (prompt + LLM response) for each block
-    await store_review_artifacts(
-        organization_id=organization_id,
-        script_id=new_script.script_id,
-        script_version=new_script.version,
-        review_results=review_results,
-    )
 
     await record_request_audit_event(
         organization_id,
@@ -1227,13 +1216,13 @@ async def review_script_with_instructions(
         workflow_permanent_id=workflow_permanent_id,
         script_id=new_script.script_id,
         version=new_script.version,
-        updated_blocks=list(review_results.keys()),
+        updated_blocks=list(updated_blocks),
     )
 
     return ReviewScriptResponse(
         script_id=new_script.script_id,
         version=new_script.version,
-        updated_blocks=list(review_results.keys()),
+        updated_blocks=list(updated_blocks),
     )
 
 

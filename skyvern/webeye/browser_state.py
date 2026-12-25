@@ -214,7 +214,9 @@ class BrowserState(Protocol):
         after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes: ...
 
-    async def take_post_action_screenshot(self, scrolling_number: int, file_path: str | None = None) -> bytes: ...
+    async def take_post_action_screenshot(
+        self, scrolling_number: int, file_path: str | None = None, page: Page | None = None
+    ) -> bytes: ...
 
     async def scrape_website(
         self,

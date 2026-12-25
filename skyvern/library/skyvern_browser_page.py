@@ -151,6 +151,9 @@ class SkyvernBrowserPage(SkyvernPage):
     ) -> None:
         """Perform an action on the page using AI based on a natural language prompt.
 
+        The call raises an error when the action fails, or when nothing on the page matches the prompt and no
+        action runs. For a conditional prompt such as "close the banner if there is one", catch the error.
+
         Args:
             prompt: Natural language description of the action to perform.
 

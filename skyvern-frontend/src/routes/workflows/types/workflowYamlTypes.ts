@@ -57,6 +57,8 @@ export type WorkflowDefinitionYAML = {
   finally_block_label?: string | null;
   workflow_system_prompt?: string | null;
   error_code_mapping?: Record<string, string> | null;
+  completion_contract?: Record<string, unknown> | null;
+  browser_settings?: Record<string, unknown> | null;
 };
 
 export type ParameterYAML =
@@ -89,6 +91,7 @@ export type BitwardenLoginCredentialParameterYAML = ParameterYAMLBase & {
   bitwarden_collection_id: string | null;
   bitwarden_item_id: string | null;
   url_parameter_key: string | null;
+  totp_identifier?: string | null;
   bitwarden_client_id_aws_secret_key: string;
   bitwarden_client_secret_aws_secret_key: string;
   bitwarden_master_password_aws_secret_key: string;
@@ -126,6 +129,7 @@ export type OnePasswordCredentialParameterYAML = ParameterYAMLBase & {
   vault_id: string;
   item_id: string;
   totp_field_name?: string | null;
+  totp_identifier?: string | null;
 };
 
 export type AzureVaultCredentialParameterYAML = ParameterYAMLBase & {
@@ -236,6 +240,7 @@ export type Taskv2BlockYAML = BlockYAMLBase & {
   totp_verification_url: string | null;
   totp_identifier: string | null;
   max_steps: number | null;
+  max_iterations?: number;
   disable_cache: boolean;
 };
 
@@ -244,6 +249,8 @@ export type ValidationBlockYAML = BlockYAMLBase & {
   complete_criterion: string | null;
   terminate_criterion: string | null;
   error_code_mapping: Record<string, string> | null;
+  max_steps_per_run?: number | null;
+  without_page_information?: boolean;
   parameter_keys?: Array<string> | null;
   engine: RunEngine | null;
   engine_pinned?: boolean;
@@ -281,6 +288,7 @@ export type ActionBlockYAML = BlockYAMLBase & {
   navigation_goal: string | null;
   error_code_mapping: Record<string, string> | null;
   max_retries?: number;
+  max_steps_per_run?: number | null;
   parameter_keys?: Array<string> | null;
   complete_on_download?: boolean;
   download_suffix?: string | null;

@@ -10,7 +10,6 @@ from urllib.parse import urlparse
 
 import structlog
 from fastapi import Depends, HTTPException, Path, Query, Request, Response, status
-from fastapi.responses import ORJSONResponse
 from pydantic import ValidationError
 
 from skyvern import analytics
@@ -98,6 +97,7 @@ from skyvern.schemas.browser_sessions import (
 )
 from skyvern.schemas.proxy_pinning import should_generate_proxy_session_id
 from skyvern.schemas.runs import ProxyLocation
+from skyvern.utils.json_response import CompactJSONResponse
 from skyvern.webeye.external_cdp_sessions import (
     close_expired_external_cdp_sessions,
     connect_external_cdp_browser,
@@ -108,8 +108,9 @@ from skyvern.webeye.schemas import BrowserSessionResponse
 LOG = structlog.get_logger(__name__)
 
 
-class _ExternalDownloadOptions(TypedDict, total=False):
+class _CreateSessionOptions(TypedDict, total=False):
     enable_external_downloads: bool
+    egress_route_id: str
 
 
 MAX_OPEN_EXTERNAL_BROWSER_SESSIONS = 5
@@ -256,21 +257,19 @@ async def get_browser_sessions_all(
     """Get all browser sessions for the organization"""
     analytics.capture("skyvern-oss-agent-browser-sessions-get-all")
 
-    browser_sessions = await app.DATABASE.browser_sessions.get_persistent_browser_sessions_history(
-        current_org.organization_id,
-        page=page,
-        page_size=page_size,
-    )
-    browser_sessions = await _filter_credential_inaccessible_sessions(browser_sessions, current_org.organization_id)
+    async with app.DATABASE.Session.reading():
+        browser_sessions = await app.DATABASE.browser_sessions.get_persistent_browser_sessions_history(
+            current_org.organization_id,
+            page=page,
+            page_size=page_size,
+        )
+        browser_sessions = await _filter_credential_inaccessible_sessions(browser_sessions, current_org.organization_id)
 
-    responses = await asyncio.gather(
-        *[
-            BrowserSessionResponse.from_browser_session(browser_session, app.STORAGE)
-            for browser_session in browser_sessions
-        ]
-    )
-    await _redact_browser_session_addresses(responses, current_org.organization_id)
-    return responses
+        responses = await BrowserSessionResponse.from_browser_sessions(
+            browser_sessions, app.STORAGE, organization_id=current_org.organization_id
+        )
+        await _redact_browser_session_addresses(responses, current_org.organization_id)
+        return responses
 
 
 @base_router.get(
@@ -367,6 +366,7 @@ async def create_browser_session(
         timeout_minutes = MAX_TIMEOUT
     proxy_location = browser_session_request.proxy_location
     proxy_session_id = browser_session_request.proxy_session_id
+    egress_route_id = browser_session_request.egress_route_id
     if browser_session_request.browser_profile_id:
         profile = await app.DATABASE.browser_sessions.get_browser_profile(
             browser_session_request.browser_profile_id,
@@ -377,30 +377,34 @@ async def create_browser_session(
                 status_code=404,
                 detail=f"Browser profile {browser_session_request.browser_profile_id} not found",
             )
-        proxy_location_was_set = "proxy_location" in browser_session_request.model_fields_set
-        if not proxy_location_was_set:
-            proxy_location = profile.proxy_location
-        if "proxy_session_id" not in browser_session_request.model_fields_set:
-            if not proxy_location_was_set or should_generate_proxy_session_id(proxy_location):
-                proxy_session_id = profile.proxy_session_id
-            else:
-                proxy_session_id = None
-    if proxy_session_id and proxy_location is None:
-        proxy_location = ProxyLocation.RESIDENTIAL_ISP
-    if proxy_session_id and not should_generate_proxy_session_id(proxy_location):
-        raise HTTPException(
-            status_code=400,
-            detail="proxy_session_id is only supported with RESIDENTIAL_ISP proxy_location",
-        )
+        # Many clients send null for a field that nobody set, so null counts as left out.
+        if (
+            egress_route_id is None
+            and proxy_session_id is None
+            and (proxy_location is None or should_generate_proxy_session_id(proxy_location))
+        ):
+            proxy_location = proxy_location or profile.proxy_location
+            proxy_session_id = profile.proxy_session_id
+    # With an egress route, the manager refuses any proxy the caller also named.
+    if egress_route_id is None:
+        if proxy_session_id and proxy_location is None:
+            proxy_location = ProxyLocation.RESIDENTIAL_ISP
+        if proxy_session_id and not should_generate_proxy_session_id(proxy_location):
+            raise HTTPException(
+                status_code=400,
+                detail="proxy_session_id is only supported with RESIDENTIAL_ISP proxy_location",
+            )
 
     await PermissionCheckerFactory.get_instance().check_browser_session_access(current_org)
     await app.AGENT_FUNCTION.validate_enterprise_feature_access(
         organization_id=current_org.organization_id,
         feature_names={STANDALONE_BROWSER_SESSION_FEATURE_NAME},
     )
-    external_download_options: _ExternalDownloadOptions = (
-        {"enable_external_downloads": True} if browser_session_request.enable_external_downloads else {}
-    )
+    create_options: _CreateSessionOptions = {}
+    if browser_session_request.enable_external_downloads:
+        create_options["enable_external_downloads"] = True
+    if egress_route_id is not None:
+        create_options["egress_route_id"] = egress_route_id
     async with app.AGENT_FUNCTION.browser_session_create_admission(organization_id=current_org.organization_id):
         browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
             organization_id=current_org.organization_id,
@@ -415,7 +419,7 @@ async def create_browser_session(
             needs_live_view=browser_session_request.needs_live_view,
             created_by=user_id if user_id is not None else API_BROWSER_SESSION_CREATED_BY,
             session_kind=BrowserSessionKind.api,
-            **external_download_options,
+            **create_options,
             browser_settings=browser_session_request.browser_settings,
             bot_protection=browser_session_request.bot_protection,
         )
@@ -531,7 +535,7 @@ async def close_browser_session(
         examples=["pbs_123456"],
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> ORJSONResponse:
+) -> CompactJSONResponse:
     # Keep the owned-row read for 404; the manager still runs for completed rows because it owns the revocation barrier.
     browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
         browser_session_id,
@@ -550,7 +554,7 @@ async def close_browser_session(
         organization_id=current_org.organization_id,
         close_stage="ack",
     )
-    return ORJSONResponse(
+    return CompactJSONResponse(
         content={"message": "Browser session closed"},
         status_code=200,
         media_type="application/json",
@@ -641,7 +645,7 @@ async def extend_browser_session(
             "back with a GET."
         )
         await _redact_browser_session_addresses([unconfirmed], current_org.organization_id)
-        return ORJSONResponse(status_code=202, content=unconfirmed.model_dump(mode="json"))
+        return CompactJSONResponse(status_code=202, content=unconfirmed.model_dump(mode="json"))
     # No storage: an extension needs neither the download nor the recording listing, and each costs an S3 call.
     response = await BrowserSessionResponse.from_browser_session(extension.session)
     if extension.granted_minutes < request.additional_minutes:
@@ -1007,25 +1011,23 @@ async def get_browser_sessions(
 ) -> list[BrowserSessionResponse]:
     """Get all active browser sessions for the organization"""
     analytics.capture("skyvern-oss-agent-browser-sessions-get")
-    browser_sessions = await app.PERSISTENT_SESSIONS_MANAGER.get_active_sessions(current_org.organization_id)
-    visible_ids = await app.DATABASE.browser_sessions.get_folder_visible_browser_session_ids(
-        current_org.organization_id,
-        [browser_session.persistent_browser_session_id for browser_session in browser_sessions],
-    )
-    visible_sessions = [
-        browser_session
-        for browser_session in browser_sessions
-        if browser_session.persistent_browser_session_id in visible_ids
-    ]
-    visible_sessions = await _filter_credential_inaccessible_sessions(visible_sessions, current_org.organization_id)
-    responses = await asyncio.gather(
-        *[
-            BrowserSessionResponse.from_browser_session(browser_session, app.STORAGE)
-            for browser_session in visible_sessions
+    async with app.DATABASE.Session.reading():
+        browser_sessions = await app.PERSISTENT_SESSIONS_MANAGER.get_active_sessions(current_org.organization_id)
+        visible_ids = await app.DATABASE.browser_sessions.get_folder_visible_browser_session_ids(
+            current_org.organization_id,
+            [browser_session.persistent_browser_session_id for browser_session in browser_sessions],
+        )
+        visible_sessions = [
+            browser_session
+            for browser_session in browser_sessions
+            if browser_session.persistent_browser_session_id in visible_ids
         ]
-    )
-    await _redact_browser_session_addresses(responses, current_org.organization_id)
-    return responses
+        visible_sessions = await _filter_credential_inaccessible_sessions(visible_sessions, current_org.organization_id)
+        responses = await BrowserSessionResponse.from_browser_sessions(
+            visible_sessions, app.STORAGE, organization_id=current_org.organization_id
+        )
+        await _redact_browser_session_addresses(responses, current_org.organization_id)
+        return responses
 
 
 @base_router.post(
@@ -1080,6 +1082,12 @@ async def get_browser_session_action_logs(
     )
     if browser_session is None:
         raise _browser_session_not_found()
+    if not await app.AGENT_FUNCTION.can_access_browser_session_artifacts(
+        get_request_principal(), current_org.organization_id, browser_session_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail={"code": "browser_session_artifacts_forbidden"}
+        )
 
     created_after, artifact_id_after = _decode_action_log_cursor(cursor)
     artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type_after(
@@ -1103,7 +1111,7 @@ async def get_browser_session_action_logs(
             )
             continue
         try:
-            event = ActionLogEvent.model_validate_json(data)
+            event = sanitize_action_log_event(ActionLogEvent.model_validate_json(data))
             event_id = str(event.event_id)
             if event_id in seen_event_ids:
                 continue

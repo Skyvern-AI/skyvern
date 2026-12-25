@@ -775,8 +775,8 @@ def is_proxy_transport_navigation_error(error_message: str) -> bool:
     """Whether the proxy hop itself refused the navigation, before the target was contacted.
 
     Narrower than ``is_egress_attributable_navigation_error``, which also answers for a name that did
-    not resolve and for an untrusted certificate issuer. Callers that redraw a proxy to recover want
-    this one: those two are not cleared by another draw.
+    not resolve and for an untrusted certificate issuer. A different exit can present a different
+    certificate even when the proxy hop itself succeeded.
     """
     return any(pattern in error_message for pattern in PROXY_TRANSPORT_NAV_ERRORS)
 
@@ -788,11 +788,12 @@ def is_egress_attributable_navigation_error(error_message: str) -> bool:
 def is_egress_attributable_navigation_failure(error: BaseException) -> bool:
     """Whether a navigation failure is attributable to our own egress rather than the target.
 
-    The error code alone does not settle it: a target with no DNS address record makes the run
-    proxy report a tunnel failure, and ``UnresolvableNavigationHost`` is that case already
-    distinguished. Prefer this over the message-only form wherever the exception is in hand.
+    The error code alone does not settle it: a target with no DNS address record, or one the proxy
+    provider could not connect to, shows up as a tunnel failure, and ``UnresolvableNavigationHost``
+    and ``UnreachableNavigationHost`` are those cases already distinguished. Prefer this over the
+    message-only form wherever the exception is in hand.
     """
-    if isinstance(error, UnresolvableNavigationHost):
+    if isinstance(error, (UnresolvableNavigationHost, UnreachableNavigationHost)):
         return False
     message = error.error_message if isinstance(error, FailedToNavigateToUrl) else str(error)
     return is_egress_attributable_navigation_error(message)

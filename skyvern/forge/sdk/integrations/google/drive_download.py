@@ -12,8 +12,7 @@ from skyvern.exceptions import DownloadFileMaxSizeExceeded
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import get_path_for_workflow_download_directory, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.integrations.connected_accounts import UseHop, resolve_account_token
-from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
+from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service
 
 if TYPE_CHECKING:
@@ -31,22 +30,14 @@ async def download_selected_items(
     references: list[str],
     recursive: bool,
     output_dir: str,
-    workflow_run_id: str | None = None,
-    workflow_run_block_id: str | None = None,
-    hop_token: str | None = None,
-    nango_drive: bool = False,
 ) -> dict[str, Any]:
-    access = (
-        UseHop()
-        if nango_drive
-        else await resolve_account_token(
-            organization_id,
-            connection_id,
-            list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
-            api="google",
-        )
+    access_token = await resolve_account_token(
+        organization_id,
+        connection_id,
+        list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
+        api="google",
     )
-    if not access:
+    if not access_token:
         raise ValueError(
             await google_oauth_service.describe_credential_failure(
                 organization_id,
@@ -54,11 +45,9 @@ async def download_selected_items(
                 visible_reason="Google Drive account is unavailable or lacks the required permission.",
             )
         )
-    if isinstance(access, UseHop) and (not workflow_run_id or not workflow_run_block_id or not hop_token):
-        raise ValueError("Google Drive account is unavailable for this run.")
 
-    pending: deque[tuple[str, int, str | None, Mapping[str, Any] | None, str | None]] = deque(
-        (reference, 0, None, None, None) for reference in references
+    pending: deque[tuple[str, int, Mapping[str, Any] | None, str | None]] = deque(
+        (reference, 0, None, None) for reference in references
     )
     seen: set[str] = set()
     files: list[dict[str, Any]] = []
@@ -66,7 +55,7 @@ async def download_selected_items(
     total_bytes = 0
     can_list_complete_folder: bool | None = None
     while pending:
-        reference, depth, selection_grant, listed_item, listed_resource_key = pending.popleft()
+        reference, depth, listed_item, listed_resource_key = pending.popleft()
         try:
             resource_key = (
                 listed_resource_key
@@ -76,19 +65,7 @@ async def download_selected_items(
             item = (
                 listed_item
                 if listed_item is not None
-                else (
-                    await app.AGENT_FUNCTION.get_google_drive_item_for_run(
-                        organization_id=organization_id,
-                        workflow_run_id=workflow_run_id or "",
-                        workflow_run_block_id=workflow_run_block_id or "",
-                        connection_id=connection_id,
-                        hop_token=hop_token,
-                        item=reference,
-                        selection_grant=selection_grant,
-                    )
-                    if isinstance(access, UseHop)
-                    else await google_drive_service.get_item(access_token=access, item=reference)
-                )
+                else await google_drive_service.get_item(access_token=access_token, item=reference)
             )
             item_id = item["id"]
             if item_id in seen:
@@ -101,20 +78,17 @@ async def download_selected_items(
                 if depth > 0 and not recursive:
                     continue
                 if can_list_complete_folder is None:
-                    if isinstance(access, UseHop):
-                        can_list_complete_folder = True
-                    else:
-                        try:
-                            credentials = await google_oauth_service.get_visible_credentials_for_org(organization_id)
-                        except Exception:  # noqa: BLE001 - a failed scope read must not imply a complete folder.
-                            errors.append({"item": item_id, "error": "folder_scope_check_failed"})
-                            continue
-                        credential = google_oauth_service.resolve_connection_reference(
-                            credentials, connection_id
-                        ).credential
-                        can_list_complete_folder = credential is not None and google_oauth_service.has_required_scopes(
-                            credential.scopes_granted, google_oauth_service.GOOGLE_DRIVE_SCOPES
-                        )
+                    try:
+                        credentials = await google_oauth_service.get_visible_credentials_for_org(organization_id)
+                    except Exception:  # noqa: BLE001 - a failed scope read must not imply a complete folder.
+                        errors.append({"item": item_id, "error": "folder_scope_check_failed"})
+                        continue
+                    credential = google_oauth_service.resolve_connection_reference(
+                        credentials, connection_id
+                    ).credential
+                    can_list_complete_folder = credential is not None and google_oauth_service.has_required_scopes(
+                        credential.scopes_granted, google_oauth_service.GOOGLE_DRIVE_SCOPES
+                    )
                 if not can_list_complete_folder:
                     errors.append({"item": item_id, "error": "folder_requires_full_drive_scope"})
                     continue
@@ -123,41 +97,23 @@ async def download_selected_items(
                     continue
                 page_token = None
                 while True:
-                    page = (
-                        await app.AGENT_FUNCTION.list_google_drive_folder_for_run(
-                            organization_id=organization_id,
-                            workflow_run_id=workflow_run_id or "",
-                            workflow_run_block_id=workflow_run_block_id or "",
-                            connection_id=connection_id,
-                            hop_token=hop_token,
-                            folder=item_id,
-                            max_results=100,
-                            page_token=page_token,
-                            include_page_token=True,
-                            selection_grant=selection_grant,
-                            resource_key=resource_key,
-                        )
-                        if isinstance(access, UseHop)
-                        else await google_drive_service.list_folder(
-                            access_token=access,
-                            folder=item_id,
-                            max_results=100,
-                            page_token=page_token,
-                            include_page_token=True,
-                            resource_key=resource_key,
-                            include_resource_keys=True,
-                        )
+                    page = await google_drive_service.list_folder(
+                        access_token=access_token,
+                        folder=item_id,
+                        max_results=100,
+                        page_token=page_token,
+                        include_page_token=True,
+                        resource_key=resource_key,
+                        include_resource_keys=True,
                     )
                     for child in page["files"]:
                         child_id = child.get("id")
                         if isinstance(child_id, str) and child_id and (recursive or not child.get("is_folder")):
-                            child_grant = child.get("selection_grant")
                             child_key = child.get("resource_key")
                             pending.append(
                                 (
                                     child_id,
                                     depth + 1,
-                                    child_grant if isinstance(child_grant, str) else None,
                                     child,
                                     child_key
                                     if isinstance(child_key, str) and google_drive_service.is_valid_drive_id(child_key)
@@ -171,27 +127,12 @@ async def download_selected_items(
                         errors.append({"item": item_id, "error": "item_limit_exceeded"})
                         break
                 continue
-            path = (
-                await app.AGENT_FUNCTION.download_google_drive_file_for_run(
-                    organization_id=organization_id,
-                    workflow_run_id=workflow_run_id or "",
-                    workflow_run_block_id=workflow_run_block_id or "",
-                    connection_id=connection_id,
-                    hop_token=hop_token,
-                    file_id=item_id,
-                    resource_key=resource_key,
-                    output_dir=output_dir,
-                    max_bytes=min(settings.MAX_HTTP_DOWNLOAD_FILE_SIZE, MAX_TOTAL_BYTES - total_bytes),
-                    selection_grant=selection_grant,
-                )
-                if isinstance(access, UseHop)
-                else await google_drive_service.download_file(
-                    access_token=access,
-                    file_id=item_id,
-                    resource_key=resource_key,
-                    output_dir=output_dir,
-                    max_size_mb=settings.MAX_HTTP_DOWNLOAD_FILE_SIZE // (1024 * 1024),
-                )
+            path = await google_drive_service.download_file(
+                access_token=access_token,
+                file_id=item_id,
+                resource_key=resource_key,
+                output_dir=output_dir,
+                max_size_mb=settings.MAX_HTTP_DOWNLOAD_FILE_SIZE // (1024 * 1024),
             )
             size = Path(path).stat().st_size
             if total_bytes + size > MAX_TOTAL_BYTES:
@@ -215,13 +156,11 @@ async def run_drive_download(
     context: ActionRunContext,
 ) -> dict[str, Any]:
     # The action runner imports this module, and the block module imports the integration action block.
-    from skyvern.forge.sdk.integrations.action_runners import ActionRunFailed, google_drive_hop_refusal
+    from skyvern.forge.sdk.integrations.action_runners import ActionRunFailed
     from skyvern.forge.sdk.workflow.models.block import name_run_files, register_workflow_downloads
 
     workflow_run_id = context.workflow_run_id
     workflow_run_block_id = context.workflow_run_block_id
-    if refusal := google_drive_hop_refusal(context):
-        raise refusal
     run_download_id = resolve_run_download_id(skyvern_context.current(), fallback_run_id=workflow_run_id)
     directory = get_path_for_workflow_download_directory(run_download_id)
     try:
@@ -231,10 +170,6 @@ async def run_drive_download(
             references=inputs["items"],
             recursive=inputs.get("recursive", False),
             output_dir=str(directory),
-            workflow_run_id=workflow_run_id,
-            workflow_run_block_id=workflow_run_block_id,
-            hop_token=context.hop_token,
-            nango_drive=context.broker_connection,
         )
     except ValueError as exc:
         raise ActionRunFailed(str(exc)) from None
@@ -281,8 +216,6 @@ async def run_drive_download(
             continue
         output["files"].append({"id": item["id"], "filename": file.filename, "url": file.url})
         output["downloaded_file_urls"].append(file.url)
-    if any(error["error"] == "connection_not_restorable" for error in output["errors"]):
-        raise ActionRunFailed(CONNECT_ACCOUNT_DIRECTLY, output, error_code="reconnect_required")
     if output["errors"]:
         raise ActionRunFailed("Some Google Drive items could not be downloaded.", output)
     return output

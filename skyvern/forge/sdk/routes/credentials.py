@@ -221,7 +221,6 @@ from skyvern.schemas.workflows import (
     WorkflowStatus,
 )
 from skyvern.services.otp_service import (
-    InsufficientCreditsForOTPParse,
     OTPValue,
     parse_otp_login,
     redact_otp_identifier_for_log,
@@ -538,15 +537,11 @@ def _cache_totp_code_preview(
     )
 
 
-@legacy_base_router.post(
-    "/totp",
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
-)
+@legacy_base_router.post("/totp")
 @legacy_base_router.post("/totp/", include_in_schema=False)
 @base_router.post(
     "/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     summary="Send TOTP code",
     description="Forward a TOTP (2FA, MFA) email or sms message containing the code to Skyvern. This endpoint stores the code in database so that Skyvern can use it while running tasks/workflows.",
     tags=["Credentials"],
@@ -565,20 +560,17 @@ def _cache_totp_code_preview(
 @base_router.post(
     "/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
 )
 @base_router.post(
     "/otp-bound/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
     dependencies=[OTP_BOUND_ROUTE],
 )
 @base_router.post(
     "/otp-bound/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
     dependencies=[OTP_BOUND_ROUTE],
 )
@@ -707,26 +699,16 @@ async def send_totp_code(
         )
     content = data.content.strip()
     otp_value: OTPValue | None = OTPValue(value=content)
-    otp_parse_skipped_for_insufficient_credits = False
     parse_exception_type_name: str | None = None
     # We assume the user is sending the code directly when the length of code is less than or equal to 10
     if len(content) > 10:
         try:
-            otp_value = await parse_otp_login(content, curr_org.organization_id)
-        except InsufficientCreditsForOTPParse:
-            otp_value = None
-            otp_parse_skipped_for_insufficient_credits = True
+            otp_value = await parse_otp_login(content[: settings.TOTP_RAW_CONTENT_MAX_LENGTH], curr_org.organization_id)
         except USOnlyModelRequiredError:
             raise
         except Exception as e:
             otp_value = None
             parse_exception_type_name = type(e).__name__
-
-    if otp_parse_skipped_for_insufficient_credits and len(data.content) > settings.TOTP_RAW_CONTENT_MAX_LENGTH:
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient credits to parse OTP content",
-        )
 
     if parse_exception_type_name:
         # parse_otp_login raised, meaning the OTP-extraction dependency (LLM backend)
@@ -795,6 +777,54 @@ async def send_totp_code(
     if created is None:
         raise HTTPException(status_code=409, detail="Strict OTP delivery is a duplicate")
     return created
+
+
+def _otp_code_references(code: TOTPCode) -> set[tuple[str, str]]:
+    """A code's run and task references; its workflow only when it has neither, since runs name their own workflow."""
+    references = {
+        (kind, value) for kind, value in (("workflow_run_id", code.workflow_run_id), ("task_id", code.task_id)) if value
+    }
+    if not references and code.workflow_id:
+        references.add(("workflow_id", code.workflow_id))
+    return references
+
+
+async def _otp_codes_with_usable_credentials(
+    principal: RequestPrincipal | None,
+    organization_id: str,
+    codes: list[TOTPCode],
+    *,
+    searched_identifier: str | None,
+) -> list[TOTPCode]:
+    filed = {normalize_identifier(code.totp_identifier) for code in codes}
+    # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
+    searched = (
+        {normalize_identifier(searched_identifier)} if searched_identifier and "@" in searched_identifier else set()
+    )
+    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+        filed | searched, organization_id
+    )
+    searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
+    references_by_code = {code.totp_code_id: _otp_code_references(code) for code in codes}
+    bound_credential_ids = await app.AGENT_FUNCTION.credential_ids_bound_to_workflow_references(
+        organization_id, set().union(*references_by_code.values())
+    )
+    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
+        principal,
+        "credential.use",
+        set().union(*credential_ids_by_identifier.values(), *(ids for ids in bound_credential_ids.values() if ids)),
+    )
+    usable: list[TOTPCode] = []
+    for code in codes:
+        required = [bound_credential_ids.get(reference) for reference in references_by_code[code.totp_code_id]]
+        identifier_ids = searched_ids | credential_ids_by_identifier.get(
+            normalize_identifier(code.totp_identifier), set()
+        )
+        if identifier_ids:
+            required.append(identifier_ids)
+        if required and all(ids is not None and ids <= allowed_credential_ids for ids in required):
+            usable.append(code)
+    return usable
 
 
 @base_router.get(
@@ -893,29 +923,9 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
-            filed = {normalize_identifier(code.totp_identifier) for code in page}
-            # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
-            searched = {normalize_identifier(totp_identifier)} if totp_identifier and "@" in totp_identifier else set()
-            credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-                filed | searched, curr_org.organization_id
+            page = await _otp_codes_with_usable_credentials(
+                principal, curr_org.organization_id, page, searched_identifier=totp_identifier
             )
-            searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
-            credential_ids = set().union(*credential_ids_by_identifier.values())
-            allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-                principal, "credential.use", credential_ids
-            )
-            page = [
-                code
-                for code in page
-                if (
-                    linked_ids <= allowed_credential_ids
-                    if (
-                        linked_ids := searched_ids
-                        | credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier), set())
-                    )
-                    else code.workflow_id or code.workflow_run_id or code.task_id
-                )
-            ]
 
         codes.extend(page)
         if page_length < page_limit:

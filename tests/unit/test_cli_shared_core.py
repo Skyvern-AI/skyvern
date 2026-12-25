@@ -13,7 +13,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 from skyvern.cli.core import browser_ops
-from skyvern.cli.core.browser_ops import do_act, do_extract, do_navigate, do_screenshot
+from skyvern.cli.core.browser_ops import do_extract, do_navigate, do_screenshot
 from skyvern.cli.core.guards import (
     GuardError,
     check_js_password,
@@ -268,15 +268,6 @@ async def test_do_screenshot_with_selector() -> None:
 
     result = await do_screenshot(page, selector="#header")
     assert result.data == b"\x89PNG\r\n\x1a\nelement-data"
-
-
-@pytest.mark.asyncio
-async def test_do_act_success() -> None:
-    page = MagicMock()
-    page.act = AsyncMock()
-    result = await do_act(page, "enter the password")
-    assert result.prompt == "enter the password"
-    assert result.completed is True
 
 
 @pytest.mark.asyncio

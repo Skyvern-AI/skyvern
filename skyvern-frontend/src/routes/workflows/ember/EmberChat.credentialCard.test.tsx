@@ -45,6 +45,7 @@ type StreamBody = {
   supports_credential_pause?: boolean;
   supports_credential_pause_recovery?: boolean;
   supports_credential_generation?: boolean;
+  supports_credential_email_setup?: boolean;
   credential_recovery_token?: string;
 };
 type StreamCall = {
@@ -66,6 +67,7 @@ const {
   credsFail,
   modalOverrideType,
   modalDefaultTestUrl,
+  modalAllowsFolder,
   modalEditingCredentialId,
   modalDefaultTotpType,
   toastFn,
@@ -147,6 +149,7 @@ const {
     credsFail: fail,
     modalOverrideType: { current: undefined as string | undefined },
     modalDefaultTestUrl: { current: undefined as string | undefined },
+    modalAllowsFolder: { current: undefined as boolean | undefined },
     modalEditingCredentialId: { current: undefined as string | undefined },
     modalDefaultTotpType: { current: undefined as string | undefined },
     toastFn: vi.fn(),
@@ -259,6 +262,7 @@ vi.mock("@/routes/credentials/CredentialsModal", () => ({
     defaultTestUrl,
     editingCredential,
     defaultTotpType,
+    allowFolderSelection,
   }: {
     isOpen?: boolean;
     onCredentialCreated?: (id: string, name?: string) => void;
@@ -266,9 +270,11 @@ vi.mock("@/routes/credentials/CredentialsModal", () => ({
     defaultTestUrl?: string;
     editingCredential?: { credential_id: string };
     defaultTotpType?: string;
+    allowFolderSelection?: boolean;
   }) => {
     modalOverrideType.current = overrideType;
     modalDefaultTestUrl.current = defaultTestUrl;
+    modalAllowsFolder.current = allowFolderSelection;
     modalEditingCredentialId.current = editingCredential?.credential_id;
     modalDefaultTotpType.current = defaultTotpType;
     return isOpen ? (
@@ -1948,6 +1954,7 @@ describe("EmberChat — credential card wiring", () => {
       await submit("create a test account");
       await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
       expect(streamCalls[0]!.body.supports_credential_generation).toBe(true);
+      expect(streamCalls[0]!.body.supports_credential_email_setup).toBe(true);
       await act(async () => {
         streamCalls[0]!.onMessage(turnStart());
         streamCalls[0]!.onMessage(
@@ -2542,6 +2549,7 @@ describe("EmberChat — credential card wiring", () => {
   it.each([
     ["credential_missing_totp", "Add 2FA method", "authenticator"],
     ["credential_rejected_by_site", "Update credential", undefined],
+    ["credential_email_setup", "Set up Skyvern address", "email"],
   ])(
     "a second %s card in the same turn stays actionable and answers with its own resume token",
     async (reason, buttonName, expectedTotpType) => {
@@ -2552,6 +2560,26 @@ describe("EmberChat — credential card wiring", () => {
           tested_url: "https://news.ycombinator.com/login",
         },
       ];
+      sansApiPost.mockImplementation(
+        (_path: string, body: { action?: string }) =>
+          Promise.resolve(
+            body.action === "check_email_setup"
+              ? {
+                  data: {
+                    result: "email_setup",
+                    email_setup: {
+                      status: "setup_required",
+                      code_method: "none",
+                    },
+                  },
+                }
+              : {},
+          ),
+      );
+      const answers = () =>
+        credentialResponsePosts().filter(
+          ([, body]) => body.action !== "check_email_setup",
+        );
       await renderChat();
       await submit("build me a workflow");
       await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
@@ -2567,7 +2595,7 @@ describe("EmberChat — credential card wiring", () => {
           await screen.findByRole("button", { name: /^HN Login/ }),
         );
       });
-      await waitFor(() => expect(credentialResponsePosts()).toHaveLength(1));
+      await waitFor(() => expect(answers()).toHaveLength(1));
 
       await act(async () => {
         streamCalls[0]!.onMessage(
@@ -2589,11 +2617,31 @@ describe("EmberChat — credential card wiring", () => {
       });
       expect(modalEditingCredentialId.current).toBe("cred-hn");
       expect(modalDefaultTotpType.current).toBe(expectedTotpType);
+      const checksBeforeSave =
+        credentialResponsePosts().length - answers().length;
       await act(async () => {
         fireEvent.click(await screen.findByTestId("mock-create-credential"));
       });
-      await waitFor(() => expect(credentialResponsePosts()).toHaveLength(2));
-      expect(credentialResponsePosts()[1]![1]).toMatchObject({
+      if (reason === "credential_email_setup") {
+        // Saving in the editor only refreshes this card; the user still chooses the login on it.
+        await waitFor(() =>
+          expect(credentialResponsePosts().length - answers().length).toBe(
+            checksBeforeSave + 1,
+          ),
+        );
+        expect(answers()).toHaveLength(1);
+        const useLogin = await screen.findByRole("button", {
+          name: "Use this login",
+        });
+        await waitFor(() =>
+          expect((useLogin as HTMLButtonElement).disabled).toBe(false),
+        );
+        await act(async () => {
+          fireEvent.click(useLogin);
+        });
+      }
+      await waitFor(() => expect(answers()).toHaveLength(2));
+      expect(answers()[1]![1]).toMatchObject({
         resume_token: "rt-update",
         action: "connected",
       });
@@ -3238,7 +3286,8 @@ describe("EmberChat — credential card wiring", () => {
     expect(postStreaming).toHaveBeenCalledTimes(1);
   });
 
-  it("passes the pause frame's login URL to the modal as defaultTestUrl", async () => {
+  // Bug: the login form offers no folder, or an Escape in it stops the turn.
+  it("opens the login form with the pause frame's login URL and folders, and Escape there keeps the turn", async () => {
     await renderChat();
     await submit("build me a workflow");
     await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
@@ -3253,6 +3302,12 @@ describe("EmberChat — credential card wiring", () => {
     expect(modalDefaultTestUrl.current).toBe(
       "https://news.ycombinator.com/login",
     );
+    expect(modalAllowsFolder.current).toBe(true);
+
+    await act(async () => fireEvent.keyDown(document, { key: "Escape" }));
+    expect(
+      sansApiPost.mock.calls.filter(([path]) => path === "/ember/cancel"),
+    ).toEqual([]);
   });
 
   it("passes no defaultTestUrl for a terminal card (frame carries no URL)", async () => {

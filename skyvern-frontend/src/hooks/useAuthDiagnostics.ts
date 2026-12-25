@@ -1,7 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import axios from "axios";
 
-import { getClient, type CredentialGetter } from "@/api/AxiosClient";
+import {
+  getClient,
+  isLocalOnlyRefusal,
+  type CredentialGetter,
+} from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 
 export type AuthStatusValue =
@@ -28,7 +32,10 @@ async function fetchDiagnostics(
     );
     return response.data;
   } catch (error) {
-    if (axios.isAxiosError(error) && error.response?.status === 404) {
+    if (
+      isLocalOnlyRefusal(error) ||
+      (axios.isAxiosError(error) && error.response?.status === 404)
+    ) {
       return { status: "ok" };
     }
     throw error;

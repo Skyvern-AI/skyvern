@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -7,7 +8,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
-import orjson
 import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, HTTPException, Request, Response
@@ -42,6 +42,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import RunEngine, RunType
 from skyvern.schemas.runs import MAX_SEARCH_FETCH_LIMIT, TaskRunRequest
+from skyvern.utils.json_response import dumps_compact_json
 from tests.unit._otp_route_fakes import matched_route_request
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 from tests.unit.shared_route_app import shared_route_app
@@ -125,13 +126,13 @@ async def test_get_runs_enriches_retry_state_preserving_tasks_and_order(monkeypa
         search_key="example",
     )
 
-    rows = orjson.loads(response.body)
+    rows = json.loads(response.body)
     assert len(rows) == 4
     assert rows[0]["workflow_run_id"] == "wr_retrying"
     assert rows[0]["attempt"] == 1
     assert rows[0]["retry_pending"] is True
     assert rows[0]["next_attempt_at"] == next_attempt_at.isoformat()
-    assert rows[1] == orjson.loads(orjson.dumps(task_before))
+    assert rows[1] == json.loads(dumps_compact_json(task_before))
     assert task.model_dump() == task_before
     assert rows[2]["workflow_run_id"] == "wr_completed"
     assert rows[2]["attempt"] == 2
@@ -182,7 +183,7 @@ async def _assert_get_runs_projects_strict_unstarted_reservation_as_queued(
         search_key=None,
     )
 
-    assert orjson.loads(response.body)[0]["status"] == WorkflowRunStatus.queued.value
+    assert json.loads(response.body)[0]["status"] == WorkflowRunStatus.queued.value
     assert reserved.status == WorkflowRunStatus.running
 
 
@@ -242,7 +243,7 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         failure_category=None,
         exclude_ember_runs=False,
     )
-    assert orjson.loads(response.body) == [
+    assert json.loads(response.body) == [
         {
             **row,
             "created_by": None,
@@ -364,7 +365,7 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
         failure_category=None,
     )
 
-    assert orjson.loads(response.body) == [
+    assert json.loads(response.body) == [
         {
             "task_run_id": "tr_123",
             "run_id": "wr_123",

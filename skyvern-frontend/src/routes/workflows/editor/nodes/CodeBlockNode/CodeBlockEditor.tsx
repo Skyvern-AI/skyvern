@@ -4,7 +4,7 @@ import {
   PlusIcon,
 } from "@radix-ui/react-icons";
 import { useNodes, useReactFlow } from "@xyflow/react";
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import type { Extension } from "@uiw/react-codemirror";
 
 import {
@@ -32,7 +32,6 @@ import { analyzeCodeBlockErrorCodes } from "@/routes/workflows/editor/codeBlockE
 import {
   classifyUse,
   codeBlockUses,
-  stripPythonComments,
 } from "@/routes/workflows/editor/jinjaReferences";
 import { ErrorCodeMappingEditor } from "@/routes/workflows/editor/ErrorCodeMappingEditor";
 import { placeholders } from "@/routes/workflows/editor/helpContent";
@@ -40,6 +39,7 @@ import { pythonSyntaxExtensions } from "@/routes/workflows/editor/pythonSyntaxLi
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import type { CodeBlockStep } from "@/routes/workflows/types/workflowTypes";
 import {
+  codeBlockHasCode,
   codeEditedNoticeIsShown,
   freshGoalSuggestion,
   goalChangeIsPending,
@@ -48,6 +48,7 @@ import {
   keepCodeWithGoalPatch,
 } from "@/routes/workflows/editor/workflowEditorUtils";
 import { getCodeStepPlainText } from "@/routes/workflows/workflowBlockUtils";
+import CloudContext from "@/store/CloudContext";
 import {
   goalActionIsLocked,
   useEmberActionStore,
@@ -152,13 +153,10 @@ function CodeBlockEditorBody({
   );
   const isGenerating =
     generatingBlockLabel != null && generatingBlockLabel === data.label;
+  const hasGoal = (data.prompt ?? "").trim().length > 0;
   const canGenerate =
-    (data.prompt ?? "").trim().length > 0 &&
-    !isGenerating &&
-    editable &&
-    !scopeReadOnly &&
-    !mutationLocked;
-  const hasCode = stripPythonComments(data.code ?? "").trim().length > 0;
+    hasGoal && !isGenerating && editable && !scopeReadOnly && !mutationLocked;
+  const hasCode = codeBlockHasCode(data);
   const isQueued = useEmberActionStore((state) =>
     state.queuedBuilds.some((queued) => queued.blockLabel === data.label),
   );
@@ -186,10 +184,14 @@ function CodeBlockEditorBody({
   const workflowStartNode = nodes
     .filter(isStartNode)
     .find((candidate) => "errorCodeMapping" in candidate.data);
-  const workflowErrorCodeMapping =
+  const workflowSettings =
     workflowStartNode && "errorCodeMapping" in workflowStartNode.data
-      ? workflowStartNode.data.errorCodeMapping
+      ? workflowStartNode.data
       : null;
+  const workflowErrorCodeMapping = workflowSettings?.errorCodeMapping ?? null;
+  const isCloud = useContext(CloudContext);
+  const aiFallbackNeedsGoal =
+    !hasGoal && isCloud && workflowSettings?.aiFallback !== false;
 
   const effectiveManifest = useMemo(() => {
     let blockMapping: Record<string, string> | null = null;
@@ -271,7 +273,14 @@ function CodeBlockEditorBody({
         disabled={isGenerating || isQueued}
         className="nopan text-xs"
       />
-      {uses.length > 0 && (
+      {aiFallbackNeedsGoal && (
+        <p className="text-xs text-muted-foreground">
+          Without a Goal, AI fallback can't take over if a browser action in
+          this block fails.
+        </p>
+      )}
+      {/* Read from the code, so in the Code view it would move the editor while the person types. */}
+      {view === "plain" && uses.length > 0 && (
         <div className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
           <span aria-hidden="true" className="text-muted-foreground">
             Uses
@@ -361,12 +370,10 @@ function CodeBlockEditorBody({
         }
         update({
           code: value,
-          ...((data.prompt ?? "").trim().length > 0 &&
+          ...(hasGoal &&
             data.codeEditedByHand !== true && { codeEditedByHand: true }),
-          ...(goalChangePending && {
-            goalNeedsRegeneration: false,
-            goalBeforeEdit: null,
-          }),
+          ...(goalChangePending && { goalNeedsRegeneration: false }),
+          ...(data.goalBeforeEdit && { goalBeforeEdit: null }),
         });
       }}
       className="nopan"
@@ -740,6 +747,7 @@ function CodeBlockEditorBody({
         </>
       ) : (
         <>
+          {goalField}
           {stepLineList && (
             <div
               className={cn(goalChangePending && !isGenerating && "opacity-50")}

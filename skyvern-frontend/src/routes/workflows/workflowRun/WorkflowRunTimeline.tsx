@@ -155,7 +155,7 @@ function TimelineRunCounts({
       )}
       <span
         className="whitespace-nowrap text-muted-foreground dark:text-slate-500"
-        title="Credits consumed by this run (live + cached)"
+        title="Credits consumed by this run"
       >
         <span className="tabular-nums text-foreground dark:text-slate-300">
           {(

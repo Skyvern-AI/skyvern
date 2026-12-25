@@ -61,7 +61,8 @@ class NoDatesSafeLoader(yaml.SafeLoader):
                 f"Workflow definition YAML supports at most {MAX_WORKFLOW_DEFINITION_GRAPH_VISITS} graph visits."
             )
 
-    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+    # Any passes with both: types-PyYAML declares "Node | None" here before 6.0.12.20261223 and "Node" since then.
+    def compose_node(self, parent: Node | None, index: Any) -> Any:
         # The graph-visit check runs on the finished tree, so without this a large input of tiny nodes is built first.
         if self._workflow_composed_nodes is None:
             return super().compose_node(parent, index)

@@ -283,7 +283,6 @@ RUN_BLOCK_TYPES: dict[str, tuple[BlockType, BlockTool]] = {
 
 
 def offered_as_tool(action: IntegrationAction) -> bool:
-    # A step offers only native accounts (OrgConnection.agent_step_usable), so a runner never needs a hop token here.
     return action.agent_step == "tool" and action.runs_via.startswith(("block:", "runner:"))
 
 
@@ -347,6 +346,10 @@ READ_SKILL_RESOURCE_DESCRIPTION = "Return the text of the file at path in the sk
 FILES_DESCRIPTION = (
     "files: names of this run's files (see read_run_data) to hand to the browser agent; it receives their values and "
     "can upload them."
+)
+BROWSER_TASK_DATA_SCHEMA_DESCRIPTION = (
+    "An object is applied to the returned data as a JSON Schema. A string, even one containing JSON, or a list is only "
+    "text for the browser agent."
 )
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
 FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."

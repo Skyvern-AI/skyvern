@@ -35,6 +35,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.services.email_origin import OriginEvidence, check_origin, registrable_domain, without_bounce_tag
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN, normalize_email_address
+from skyvern.utils.strings import escape_ampersands
 
 LOG = structlog.get_logger()
 MAX_INBOUND_EMAIL_BYTES = 10 * 1024 * 1024
@@ -551,8 +552,9 @@ def extract_email_body(message: NormalizedInboundEmail) -> tuple[str, list[dict[
     html_parser = _HTMLTextExtractor()
     if message.html:
         started = time.thread_time()
-        for offset in range(0, len(message.html), _HTML_PARSE_CHUNK_SIZE):
-            html_parser.feed(message.html[offset : offset + _HTML_PARSE_CHUNK_SIZE])
+        html = escape_ampersands(message.html)
+        for offset in range(0, len(html), _HTML_PARSE_CHUNK_SIZE):
+            html_parser.feed(html[offset : offset + _HTML_PARSE_CHUNK_SIZE])
             if time.thread_time() - started > _MAX_MIME_PARSE_CPU_SECONDS:
                 raise InboundEmailLimitExceeded("HTML CPU")
         html_parser.close()
@@ -656,8 +658,12 @@ def _extraction_sender(
     return original_sender
 
 
+class IdentifierExtractionUnavailable(RuntimeError):
+    """The model call failed, so the identifier is unknown rather than absent."""
+
+
 async def _extracted_identifier(
-    address: ForwardingAddress, original_sender: str | None, parser_content: str
+    address: ForwardingAddress, original_sender: str | None, parser_content: str, *, required: bool = False
 ) -> str | None:
     """Read the identifier an ``extracted`` address's instruction asks for, or None to keep the address.
 
@@ -672,6 +678,7 @@ async def _extracted_identifier(
         sender=original_sender or "",
         content=parser_content,
     )
+    error_type = None
     try:
         resp = await asyncio.wait_for(
             get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
@@ -680,12 +687,17 @@ async def _extracted_identifier(
             timeout=_EXTRACTED_IDENTIFIER_TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        # The provider error can quote the email, codes included, so only its type is logged.
+        # The provider error can quote the email, codes included, so only its type leaves this block; raising
+        # in here would chain that error into the caller's traceback.
+        error_type = type(exc).__name__
+    if error_type is not None:
+        if required:
+            raise IdentifierExtractionUnavailable(f"Forwarding identifier extraction failed: {error_type}")
         LOG.warning(
             "Forwarding identifier extraction failed; filing under the address",
             organization_id=address.organization_id,
             forwarding_address_id=address.forwarding_address_id,
-            error_type=type(exc).__name__,
+            error_type=error_type,
         )
         return None
     value = resp.get("identifier") if isinstance(resp, dict) and resp.get("identifier_found") else None
@@ -758,7 +770,10 @@ def _otp_parser_content(subject: str, body_text: str, links: list[dict[str, str]
 async def ingest_inbound_email(
     config: EmailConfigInternal,
     message: NormalizedInboundEmail,
+    *,
+    require_identifier_extraction: bool = False,
 ) -> str:
+    """``require_identifier_extraction``: a failed model call raises before anything is stored, so the caller can retry."""
     try:
         recipients = _addresses(*message.recipients)
     except ValueError:
@@ -847,7 +862,10 @@ async def ingest_inbound_email(
             daily_inbound_cap=config.daily_inbound_cap,
         ):
             extracted = await _extracted_identifier(
-                address, _extraction_sender(message, original_sender, address), parser_content
+                address,
+                _extraction_sender(message, original_sender, address),
+                parser_content,
+                required=require_identifier_extraction,
             )
         identifier = extracted or address.email_address
     identifier = sanitize_postgres_text(identifier)

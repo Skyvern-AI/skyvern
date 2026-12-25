@@ -79,7 +79,7 @@ const L = {
   model: "Model",
   fileType: "File type",
   errorCode: "Error code",
-  recipients: "Recipients",
+  recipients: "To",
   subject: "Subject",
   attachments: "Attachments",
   sender: "Sender",

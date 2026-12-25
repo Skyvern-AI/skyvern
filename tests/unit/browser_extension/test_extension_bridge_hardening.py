@@ -2245,92 +2245,128 @@ if (router.attachStates.has(77)) {{
   throw new Error("reset retained a failed attach state");
 }}
 
-// The command, timeout recovery, and response all stay inside the genuine
-// per-tab queue. A queued same-tab operation cannot delay recovery past the
-// bridge's outer response deadline.
-scope.scopedTabIds.add(21);
-router.attachedTabs.add(21);
-router.attachStates.set(21, {{ status: "attached" }});
-debuggerAttached.add(21);
-const order = [];
-chrome.debugger.sendCommand = () => {{
-  order.push("command-start");
-  return new Promise(() => undefined);
+// Timeout recovery must stay inside the per-tab queue, ahead of a queued same-tab operation and the bridge response.
+// This runs on virtual time because the lease, command and recovery timers race in real time, so a runner pause can
+// expire the lease before the command starts or during recovery.
+const realClock = {{ setTimeout, clearTimeout, now: Date.now }};
+const virtualTimers = new Set();
+let virtualNow = Date.now();
+let virtualTimerQueued = false;
+const fireNextVirtualTimer = () => {{
+  virtualTimerQueued = false;
+  let next = null;
+  for (const timer of virtualTimers) if (next === null || timer.at < next.at) next = timer;
+  if (next === null) return;
+  virtualTimers.delete(next);
+  virtualNow = Math.max(virtualNow, next.at);
+  queueVirtualTimer();
+  next.callback();
 }};
-let resolveRecoveryDetach;
-chrome.debugger.detach = ({{ tabId }}) => {{
-  order.push("detach-start");
-  return new Promise((resolve) => {{
-    resolveRecoveryDetach = () => {{
-      debuggerAttached.delete(tabId);
-      order.push("detach-late-done");
-      resolve();
-    }};
+const queueVirtualTimer = () => {{
+  if (virtualTimerQueued) return;
+  virtualTimerQueued = true;
+  setImmediate(fireNextVirtualTimer);
+}};
+globalThis.setTimeout = (callback, ms = 0) => {{
+  const timer = {{ at: virtualNow + Math.max(0, Number(ms) || 0), callback }};
+  virtualTimers.add(timer);
+  queueVirtualTimer();
+  return timer;
+}};
+globalThis.clearTimeout = (timer) => {{
+  if (!virtualTimers.delete(timer)) realClock.clearTimeout(timer);
+}};
+Date.now = () => virtualNow;
+try {{
+  scope.scopedTabIds.add(21);
+  router.attachedTabs.add(21);
+  router.attachStates.set(21, {{ status: "attached" }});
+  debuggerAttached.add(21);
+  const order = [];
+  chrome.debugger.sendCommand = () => {{
+    order.push("command-start");
+    return new Promise(() => undefined);
+  }};
+  let resolveRecoveryDetach;
+  chrome.debugger.detach = ({{ tabId }}) => {{
+    order.push("detach-start");
+    return new Promise((resolve) => {{
+      resolveRecoveryDetach = () => {{
+        debuggerAttached.delete(tabId);
+        order.push("detach-late-done");
+        resolve();
+      }};
+    }});
+  }};
+  const frames = [];
+  const bridge = new BridgeConnection({{
+    onRequest: (op, args) => op === "debugger.send" ? router.send(args) : Promise.resolve({{}}),
+    onAuthenticated: async () => undefined,
+    onReset: async () => ({{ executed: true, ok: true, failedTabCount: 0 }}),
+    onStateChange: () => undefined,
+    requestTimeoutMs: 40,
   }});
-}};
-const frames = [];
-const bridge = new BridgeConnection({{
-  onRequest: (op, args) => op === "debugger.send" ? router.send(args) : Promise.resolve({{}}),
-  onAuthenticated: async () => undefined,
-  onReset: async () => ({{ executed: true, ok: true, failedTabCount: 0 }}),
-  onStateChange: () => undefined,
-  requestTimeoutMs: 40,
-}});
-bridge.authenticated = true;
-const socket = {{ readyState: WebSocket.OPEN, send: (raw) => {{ order.push("response"); frames.push(JSON.parse(raw)); }} }};
-bridge.socket = socket;
-bridge.connectionGeneration = 3;
-let releasePriorOperation;
-const priorOperation = scope.runTabOperation(21, () => {{
-  order.push("prior-start");
-  return new Promise((resolve) => {{ releasePriorOperation = resolve; }});
-}});
-await waitUntil(() => order.includes("prior-start"));
-bridge.enqueueIncomingMessage(
-  JSON.stringify({{
-    v: 2,
-    type: "request",
-    id: "ordered-timeout",
-    op: "debugger.send",
-    args: {{ tabId: 21, method: "Page.navigate", params: {{ url: "https://example.test" }} }},
-  }}),
-  3,
-  socket,
-);
-await delay(2);
-releasePriorOperation();
-await priorOperation;
-await waitUntil(() => order.includes("command-start"));
-const queuedOperation = scope.runTabOperation(21, () => {{
-  order.push("queued-start");
-  return new Promise(() => undefined);
-}}).catch(() => undefined);
-await waitUntil(() => frames.length === 1);
-const frame = frames[0];
-if (frame.ok !== false || frame.error?.code !== ERROR_CODES.COMMAND_TIMEOUT) {{
-  throw new Error(`unexpected bridge timeout frame: ${{JSON.stringify(frame)}}`);
+  bridge.authenticated = true;
+  const socket = {{ readyState: WebSocket.OPEN, send: (raw) => {{ order.push("response"); frames.push(JSON.parse(raw)); }} }};
+  bridge.socket = socket;
+  bridge.connectionGeneration = 3;
+  let releasePriorOperation;
+  const priorOperation = scope.runTabOperation(21, () => {{
+    order.push("prior-start");
+    return new Promise((resolve) => {{ releasePriorOperation = resolve; }});
+  }});
+  await waitUntil(() => order.includes("prior-start"));
+  bridge.enqueueIncomingMessage(
+    JSON.stringify({{
+      v: 2,
+      type: "request",
+      id: "ordered-timeout",
+      op: "debugger.send",
+      args: {{ tabId: 21, method: "Page.navigate", params: {{ url: "https://example.test" }} }},
+    }}),
+    3,
+    socket,
+  );
+  await delay(2);
+  releasePriorOperation();
+  await priorOperation;
+  await waitUntil(() => order.includes("command-start"));
+  const queuedOperation = scope.runTabOperation(21, () => {{
+    order.push("queued-start");
+    return new Promise(() => undefined);
+  }}).catch(() => undefined);
+  await waitUntil(() => frames.length === 1);
+  const frame = frames[0];
+  if (frame.ok !== false || frame.error?.code !== ERROR_CODES.COMMAND_TIMEOUT) {{
+    throw new Error(`unexpected bridge timeout frame: ${{JSON.stringify(frame)}}`);
+  }}
+  await waitUntil(() => order.includes("queued-start"));
+  if (
+    router.attachStates.get(21)?.status !== "quarantined" ||
+    router.attachedTabs.has(21) ||
+    !(order.indexOf("detach-start") < order.indexOf("queued-start") &&
+      order.indexOf("detach-start") < order.indexOf("response"))
+  ) {{
+    throw new Error(`recovery escaped the tab queue or outer deadline: ${{JSON.stringify(order)}}`);
+  }}
+  const quarantineDetachEvents = routerEvents.filter(
+    (entry) => entry.event === "debugger.detached" && entry.params.tabId === 21,
+  );
+  if (
+    quarantineDetachEvents.length !== 1 ||
+    quarantineDetachEvents[0].params.reason !== "quarantined"
+  ) {{
+    throw new Error(`quarantine notification was wrong: ${{JSON.stringify(quarantineDetachEvents)}}`);
+  }}
+  resolveRecoveryDetach();
+  await settleWithin(queuedOperation);
+  await waitUntil(() => !router.attachedTabs.has(21) && !router.attachStates.has(21));
+}} finally {{
+  virtualTimers.clear();
+  globalThis.setTimeout = realClock.setTimeout;
+  globalThis.clearTimeout = realClock.clearTimeout;
+  Date.now = realClock.now;
 }}
-await waitUntil(() => order.includes("queued-start"));
-if (
-  router.attachStates.get(21)?.status !== "quarantined" ||
-  router.attachedTabs.has(21) ||
-  !(order.indexOf("detach-start") < order.indexOf("queued-start") &&
-    order.indexOf("detach-start") < order.indexOf("response"))
-) {{
-  throw new Error(`recovery escaped the tab queue or outer deadline: ${{JSON.stringify(order)}}`);
-}}
-const quarantineDetachEvents = routerEvents.filter(
-  (entry) => entry.event === "debugger.detached" && entry.params.tabId === 21,
-);
-if (
-  quarantineDetachEvents.length !== 1 ||
-  quarantineDetachEvents[0].params.reason !== "quarantined"
-) {{
-  throw new Error(`quarantine notification was wrong: ${{JSON.stringify(quarantineDetachEvents)}}`);
-}}
-resolveRecoveryDetach();
-await settleWithin(queuedOperation);
-await waitUntil(() => !router.attachedTabs.has(21) && !router.attachStates.has(21));
 """
 
     result = subprocess.run(

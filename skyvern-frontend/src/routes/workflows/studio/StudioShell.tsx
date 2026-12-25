@@ -89,7 +89,9 @@ import {
   StudioPaneCompactContext,
   StudioShellContext,
   StudioWorkflowDeletedContext,
+  useStudioGlobalWorkflow,
 } from "./StudioShellContext";
+import { StudioRunNotice } from "./StudioRunNotice";
 import { StudioStageLauncher } from "./StudioStageLauncher";
 import { useStudioOnboardingTour } from "./useStudioOnboardingTour";
 import { StudioTopBar } from "./StudioTopBar";
@@ -763,19 +765,23 @@ export function StudioShell(props: StudioWorkspaceProps) {
   );
 }
 
+function PaneNotice({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex h-full items-center justify-center p-4">
+      <p className="max-w-xs text-center text-sm text-muted-foreground">
+        {children}
+      </p>
+    </div>
+  );
+}
+
 /**
  * Pane body while the source agent is deleted: the pane's normal content would
  * operate on the missing workflow (Ember chats, editor saves, debug
  * browsers), so it never mounts — runs stay viewable from the run panes.
  */
 function WorkflowDeletedPaneNotice() {
-  return (
-    <div className="flex h-full items-center justify-center p-4">
-      <p className="max-w-xs text-center text-sm text-muted-foreground">
-        Source agent deleted — this run is view-only.
-      </p>
-    </div>
-  );
+  return <PaneNotice>Source agent deleted — this run is view-only.</PaneNotice>;
 }
 
 export function EmbeddedBrowserOverlays({
@@ -833,6 +839,7 @@ function StudioStage(props: StudioWorkspaceProps) {
   const runId = useStudioRunId();
   usePublishBrowserPaneShowsComputer(props.workflow, runId);
   const workflowDeleted = Boolean(props.workflow.deleted_at);
+  const globalWorkflow = useStudioGlobalWorkflow();
   const reportPaneCrash = (
     pane: string,
     error: unknown,
@@ -1199,6 +1206,7 @@ function StudioStage(props: StudioWorkspaceProps) {
               <StudioTopBar />
             </div>
           )}
+          {embedded ? null : <StudioRunNotice />}
           <div className="flex min-h-0 min-w-0 flex-1">
             {/* Panes keep a fixed DOM order (stable mounts for the canvas, chat and
               stream slots); the CSS order carries the layout order instead, so
@@ -1215,10 +1223,15 @@ function StudioStage(props: StudioWorkspaceProps) {
               <StudioPane
                 {...paneProps("ember")}
                 headerActions={<EmberPaneControls />}
-                iconBadge={<EmberActiveDot />}
+                iconBadge={globalWorkflow ? undefined : <EmberActiveDot />}
               >
                 {workflowDeleted ? (
                   <WorkflowDeletedPaneNotice />
+                ) : globalWorkflow ? (
+                  <PaneNotice>
+                    This agent is a template. Make a copy to work on it with
+                    Ember.
+                  </PaneNotice>
                 ) : (
                   <div className="relative h-full w-full">
                     {/* The chat stays mounted throughout recording. Its transcript

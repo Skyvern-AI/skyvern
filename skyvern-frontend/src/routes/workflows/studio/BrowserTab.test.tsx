@@ -411,7 +411,9 @@ describe("BrowserTab view machine", () => {
     rerenderPane();
     expectLive();
     expect(
-      screen.getByText("The browser reconnects when the next attempt starts."),
+      screen.getByText(
+        "The live view reconnects when the next attempt starts.",
+      ),
     ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
@@ -452,7 +454,8 @@ describe("BrowserTab view machine", () => {
     ];
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&active=wrb_historical`);
 
-    const retryMessage = "The browser reconnects when the next attempt starts.";
+    const retryMessage =
+      "The live view reconnects when the next attempt starts.";
     expect(screen.queryByText(retryMessage)).toBeNull();
     expect(
       JSON.parse(

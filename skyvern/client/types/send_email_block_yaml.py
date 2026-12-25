@@ -53,7 +53,7 @@ class SendEmailBlockYaml(UniversalBaseModel):
 
     credential_source: typing.Optional[SendEmailBlockYamlCredentialSource] = pydantic.Field(default=None)
     """
-    'nango' sends from the connected account named by connection_id instead of credential_id.
+    'nango' is retired: a saved step that holds it still opens, but fails when it runs.
     """
 
     connection_id: typing.Optional[str] = None
@@ -64,12 +64,12 @@ class SendEmailBlockYaml(UniversalBaseModel):
 
     cc: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
     """
-    Cc recipients. Only with transport 'gmail'.
+    Addresses that get a copy. Gmail and Outlook only.
     """
 
     bcc: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
     """
-    Bcc recipients. Only with transport 'gmail'.
+    Addresses that get a copy the other recipients cannot see. Gmail and Outlook only.
     """
 
     if IS_PYDANTIC_V2:

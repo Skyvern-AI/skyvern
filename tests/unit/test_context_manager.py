@@ -1627,6 +1627,7 @@ class TestRunCredentialFetchOutcome:
     async def test_missing_vault_key_is_a_missing_binding_not_a_provider_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A blank Azure login is optional, but a partial login or an unknown secret name fails at startup."""
         _install_credential_app(monkeypatch, azure_secrets={"portal-user": "user@example.com"})
         now = datetime.now(UTC)
         parameter = AzureVaultCredentialParameter(
@@ -1646,6 +1647,27 @@ class TestRunCredentialFetchOutcome:
         assert [(line["provider"], line["parameter_type"], line["outcome"]) for line in _fetch_lines(logs)] == [
             ("azure_vault", "azure_vault_credential", "missing_binding")
         ]
+
+        pin_entry = _make_workflow_parameter("pin_entry")
+        run_input = (pin_entry, _make_run_parameter(pin_entry, ""))
+        for key in ("pin_entry", "{{ pin_entry }}"):
+            blank = parameter.model_copy(update={"username_key": key, "password_key": key, "totp_secret_key": key})
+            with capture_logs() as logs:
+                context = await _init_context(workflow_parameter_tuples=[run_input], secret_parameters=[blank])
+            assert _fetch_lines(logs) == []
+            assert context.parameters["portal_login"] == blank
+            assert context.values["portal_login"] is None
+            assert context.secrets == {}
+
+        for missing, empty_keys in (
+            ("Azure Password Key", ("password_key",)),
+            ("Azure Username Key", ("username_key", "password_key")),
+        ):
+            partial = parameter.model_copy(
+                update={"totp_secret_key": "portal-totp", **dict.fromkeys(empty_keys, "pin_entry")}
+            )
+            with pytest.raises(ValueError, match=f"{missing} is missing"):
+                await _init_context(workflow_parameter_tuples=[run_input], secret_parameters=[partial])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -1659,6 +1659,7 @@ async def test_attempt_recording_uses_its_shared_session(
     async with database.Session() as session:
         run = await session.get(WorkflowRunModel, "wr_retry")
         run.browser_session_id = "session_first"
+        run.browser_profile_id = "profile_first"
         run.started_at = now - timedelta(seconds=30)
         first = await session.get(WorkflowRunAttemptModel, ("wr_retry", 1))
         first.started_at = run.started_at
@@ -1673,6 +1674,7 @@ async def test_attempt_recording_uses_its_shared_session(
     assert result.status == "inserted"
     async with database.Session() as session:
         run = await session.get(WorkflowRunModel, "wr_retry")
+        run.browser_profile_id = "profile_second"
         run.started_at = now
         second = await session.get(WorkflowRunAttemptModel, ("wr_retry", 2))
         second.started_at = now
@@ -1697,6 +1699,7 @@ async def test_attempt_recording_uses_its_shared_session(
     )
     assert response.recording_url == "https://example.com/shared.webm"
     assert response.browser_session_id == expected_session
+    assert response.browser_profile_id == expected_session.replace("session", "profile")
 
 
 @pytest.mark.asyncio

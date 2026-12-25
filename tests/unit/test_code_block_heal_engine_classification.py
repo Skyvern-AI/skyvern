@@ -111,7 +111,7 @@ async def test_live_legacy_path_uses_run_pinned_engine_as_authority(monkeypatch:
     monkeypatch.setattr(CodeBlock, "get_workflow_run_context", MagicMock(return_value=context))
     monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", AsyncMock(return_value=browser_state))
     monkeypatch.setattr(CodeBlock, "_ensure_run_recording_artifact", AsyncMock(return_value=None))
-    monkeypatch.setattr(CodeBlock, "format_potential_template_parameters", MagicMock(return_value=None))
+    monkeypatch.setattr(CodeBlock, "render_code_with_reference", lambda self, context: self.code)
     monkeypatch.setattr(CodeBlock, "generate_async_user_function", MagicMock(return_value=AsyncMock()))
     monkeypatch.setattr(CodeBlock, "execute_user_function_with_timeout", AsyncMock(side_effect=exception))
     monkeypatch.setattr(CodeBlock, "_resolve_failure_with_heal", resolve_failure)

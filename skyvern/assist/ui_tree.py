@@ -374,6 +374,8 @@ class UiDesk:
             raise ToolError(self.refusals["after_confirm"])
         if self.desk.handed_over:
             raise ToolError(self.refusals["handed_over"])
+        if self.control.corrections:
+            raise ToolError(self.refusals["spoke"])
         if self.control.paused or self.observed_pauses() != self.control.pauses:
             raise ToolError(self.refusals["paused"].replace("screenshot", "ui_snapshot"))
 

@@ -386,14 +386,14 @@ Use `page.agent.*` when the run must start from a browser you prepared, for exam
 
 ## Replay agents as cached code
 
-After an agent run succeeds, Skyvern can generate code from the actions it took. On a self-hosted server, later runs can execute that code directly instead of asking the model at each step, which makes them faster and cheaper.
+A self-hosted server can replay a cached script that an earlier version saved, instead of asking the model at each step, which makes runs faster and cheaper. Runs no longer generate new scripts, so an agent without a saved script runs with the AI.
 
 <Note>
-Skyvern Cloud doesn't replay the code it generates from your runs. There, a run with `run_with="code"` runs on the agent.
+Skyvern Cloud doesn't replay cached scripts. There, a run with `run_with="code"` runs on the agent.
 </Note>
 
 - Set `run_with` to `"code"` in the agent's definition. Agents default to `"agent"`, which always uses the model.
-- `ai_fallback` is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent and regenerates the code.
+- `ai_fallback` is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent. The saved script isn't updated.
 - From code, override the setting for one run with `run_with`:
 
 <CodeGroup>

@@ -531,7 +531,9 @@
   const HOVER_SAMPLE_LIMIT = 3000;
   // One baseline per click or key, so a larger page is still checked once.
   const HOVER_BASELINE_LIMIT = 20000;
-  const HOVER_SAMPLE_KEEP = 8;
+  // A trailing and an immediate pointer-move scan can share one 200 ms window, so 16 samples span as much moving
+  // time as 8 would at one scan per window.
+  const HOVER_SAMPLE_KEEP = 16;
   const HOVER_TRAIL_LIMIT = 40;
   const HOVER_TRAIL_MS = 10000;
   const HOVER_REFERENCE_ATTRIBUTES = [
@@ -544,6 +546,7 @@
   let lastHoverSampleAt = 0;
   let lastActivationAt = Date.now();
   let hoverSettleTimer = null;
+  let trailingSampleTimer = null;
   const sampledShadowRoots = new Set();
   let pageTooLarge = false;
   let lastTabAt = 0;
@@ -562,6 +565,17 @@
     element.isContentEditable
       ? String(element.textContent || "")
       : String(element.value || "");
+  const EDITABLE_USER_MODIFY = new Set([
+    "read-write",
+    "read-write-plaintext-only",
+  ]);
+  // Chromium also lets the user type into an element whose computed -webkit-user-modify allows it, with
+  // isContentEditable false. The property inherits, as contenteditable does, so a node inside either is editable.
+  const editable = (node) =>
+    node.isContentEditable ||
+    EDITABLE_USER_MODIFY.has(
+      getComputedStyle(node).getPropertyValue("-webkit-user-modify"),
+    );
   const textField = (element) => {
     if (!element || element.nodeType !== 1) return null;
     if (element.isContentEditable)
@@ -718,9 +732,11 @@
   };
   const sampleHoverTargets = (
     limit = HOVER_SAMPLE_LIMIT,
-    { pinned = false, preActivation = false } = {},
+    { pinned = false, preActivation = false, trailing = false } = {},
   ) => {
-    lastHoverSampleAt = Date.now();
+    const at = Date.now();
+    // A trailing sample leaves the throttle clock alone, so it never postpones a move sample the throttle allows.
+    if (!trailing) lastHoverSampleAt = at;
     pageClipsRight = [document.documentElement, document.body].some(
       (element) =>
         element &&
@@ -749,7 +765,7 @@
     }
     // The pre-click sample and the settled baseline are what a deep or early hover is judged against, so they stay.
     const sample = {
-      at: lastHoverSampleAt,
+      at,
       seen,
       hidden,
       expanded,
@@ -968,12 +984,41 @@
   // A control holds only inline content; a container holds other controls or block children (cards, rows).
   // An editable descendant's text is a typed value, which must never become a name.
   const holdsOnlyInlineContent = (element) =>
-    !element.querySelector(
-      `${ACTIONABLE},[contenteditable]:not([contenteditable="false"])`,
-    ) && Array.from(element.querySelectorAll("*")).every(inlineContent);
+    !element.querySelector(ACTIONABLE) &&
+    Array.from(element.querySelectorAll("*")).every(
+      (node) => inlineContent(node) && !editable(node),
+    );
+  const holdsTypedText = (node) => editable(node) && hasText(node);
+  // Name sources with more elements than this are not read style by style; their name is withheld unchecked.
+  const NAME_CHECK_LIMIT = 3000;
+  // A name reads the element's content, its labels and the aria-labelledby targets of it and its descendants (found
+  // with the name's own resolvers), where typed text is plain page text. Names skip the typed-value screen, so that
+  // name is withheld.
+  const nameMayHoldTypedText = (element) => {
+    if (String(element.getAttribute("aria-label") || "").trim()) return false;
+    const sources = new Set(
+      [
+        element,
+        ...[element, ...element.querySelectorAll("[aria-labelledby]")].flatMap(
+          labelledByRefs,
+        ),
+        element.closest("label"),
+        forLabel(element),
+      ].filter(Boolean),
+    );
+    let size = 0;
+    for (const source of sources)
+      size += 1 + source.getElementsByTagName("*").length;
+    return (
+      size > NAME_CHECK_LIMIT ||
+      [...sources].some((source) =>
+        [source, ...source.querySelectorAll("*")].some(holdsTypedText),
+      )
+    );
+  };
   const packetFor = (element, selector) => {
     const packet = scoutPreActionPacket(element, selector, "", "", 5000);
-    if (textField(element)) {
+    if (textField(element) || editable(element)) {
       packet.role_name = null;
       packet.role_name_match_count = -1;
     } else if (
@@ -986,6 +1031,12 @@
         holdsOnlyInlineContent(element) &&
         contentText(element, false, new Set([element]));
       if (visible) packet.role_name = { role: "", accessible_name: visible };
+    }
+    // Runs after every name source above, so the visible-text name is screened too.
+    if (packet.role_name?.accessible_name && nameMayHoldTypedText(element)) {
+      packet.role_name.accessible_name = "";
+      packet.role_name_match_count = -1;
+      packet.name_withheld = true;
     }
     if (element.getRootNode && element.getRootNode().nodeType === 11) {
       packet.selector_match_count = 1;
@@ -1267,16 +1318,25 @@
     }
     watchShadowRoots(document);
   };
+  const samplePointerHover = (trailing = false) => {
+    clearTimeout(trailingSampleTimer);
+    trailingSampleTimer = null;
+    // Inside the settle window the page may still be reacting to the click, so such a sample credits a hover
+    // but never raises a gap on its own.
+    sampleHoverTargets(HOVER_SAMPLE_LIMIT, {
+      preActivation: Date.now() - lastActivationAt < HOVER_SETTLE_MS,
+      trailing,
+    });
+  };
   add(globalThis, "pointerover", (event) => {
     if (!event.isTrusted || event.pointerType === "touch") return;
     const now = Date.now();
-    if (now - lastHoverSampleAt >= HOVER_SAMPLE_MS) {
-      // Inside the settle window the page may still be reacting to the click, so such a sample credits a hover
-      // but never raises a gap on its own.
-      sampleHoverTargets(HOVER_SAMPLE_LIMIT, {
-        preActivation: now - lastActivationAt < HOVER_SETTLE_MS,
-      });
-    }
+    const wait = lastHoverSampleAt + HOVER_SAMPLE_MS - now;
+    // A pointer that stops inside the throttle window is sampled when the window ends; otherwise a menu it just left
+    // is never seen closed, and returning to the menu's trigger does not count as the hover that opened it.
+    if (wait <= 0) samplePointerHover();
+    else if (!trailingSampleTimer)
+      trailingSampleTimer = setTimeout(() => samplePointerHover(true), wait);
     const entered = eventElement(event);
     if (entered)
       hoverTrail = [
@@ -1745,6 +1805,7 @@
       flush();
       stopped = true;
       clearTimeout(hoverSettleTimer);
+      clearTimeout(trailingSampleTimer);
       clearSecretValues();
       passwordTypeObserver.disconnect();
       for (const [target, type, listener] of listeners) {

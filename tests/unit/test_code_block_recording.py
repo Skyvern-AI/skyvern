@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import time
 from datetime import datetime, timezone
@@ -22,14 +23,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from PIL import Image
-from playwright.async_api import CDPSession, Page
+from playwright.async_api import CDPSession
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 from structlog.testing import capture_logs
 
 from skyvern.config import settings
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.utils import hydrate_action
+from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
@@ -773,93 +778,318 @@ def _post_capture_ms(capture_returned: list[float], rescue_returned: list[float]
     return round((rescue_returned[-1] - capture_returned[-1]) * 1000)
 
 
+_RGB = tuple[int, int, int]
+_THIRD_ACTION_RGB = (240, 200, 20)
+
+
+@dataclasses.dataclass(frozen=True)
+class _HeldCase:
+    # One authored op per marker (None raises in the page), all at once when ``concurrent``. A capture's hold is ms
+    # after its op started, None until the test releases it; captures past ``holds`` answer at once.
+    markers: tuple[_RGB | None, ...]
+    framed: tuple[_RGB | None, ...]
+    captures: int
+    holds: tuple[int | None, ...] = ()
+    skipped: int = 0
+    wedge: bool = False
+    repaint: bool = False
+    release_after_op: int | None = None
+    during_first_capture: str | None = None
+    cancel_twice: bool = False
+    concurrent: bool = False
+    detach_failures: tuple[tuple[str, str], ...] = ()
+
+
+_STALLED = (None, None, None, None)
+_LATE_IFRAME = "document.body.append(document.createElement('iframe'))"
+
+
 @pytest.mark.asyncio
 @requires_chromium
 @pytest.mark.parametrize(
-    ("held_ms", "kept", "detach_failures"),
-    [(2600, True, []), (2900, False, []), (None, False, [("detach", "timeout")])],
-    ids=["answers_inside_the_bound", "answers_past_the_bound", "wedged_after_geometry"],
+    "case",
+    [
+        _HeldCase(markers=(MARKER_RGB,), framed=(MARKER_RGB,), captures=1, holds=(2600,), repaint=True),
+        _HeldCase(markers=(MARKER_RGB,), framed=(None,), captures=1, holds=(2900,), repaint=True),
+        _HeldCase(
+            markers=(MARKER_RGB,), framed=(None,), captures=1, wedge=True, detach_failures=(("detach", "timeout"),)
+        ),
+        _HeldCase(
+            markers=(MARKER_RGB, _NEXT_ACTION_RGB, _THIRD_ACTION_RGB, MARKER_RGB),
+            framed=(None, None, None, None),
+            captures=1,
+            holds=_STALLED,
+            skipped=3,
+        ),
+        _HeldCase(
+            markers=(MARKER_RGB, _NEXT_ACTION_RGB),
+            framed=(None, _NEXT_ACTION_RGB),
+            captures=2,
+            holds=(None,),
+            release_after_op=0,
+        ),
+        _HeldCase(
+            markers=(MARKER_RGB, _NEXT_ACTION_RGB, _THIRD_ACTION_RGB),
+            framed=(MARKER_RGB, _NEXT_ACTION_RGB, _THIRD_ACTION_RGB),
+            captures=3,
+        ),
+        _HeldCase(
+            markers=(MARKER_RGB, None, _NEXT_ACTION_RGB),
+            framed=(None, None, None),
+            captures=1,
+            holds=_STALLED,
+            skipped=2,
+        ),
+        _HeldCase(markers=(MARKER_RGB,), framed=(None,), captures=1, holds=(None,), cancel_twice=True),
+        _HeldCase(
+            markers=(MARKER_RGB, _NEXT_ACTION_RGB),
+            framed=(None, None),
+            captures=2,
+            holds=(None, None),
+            concurrent=True,
+        ),
+        _HeldCase(
+            markers=(MARKER_RGB, _NEXT_ACTION_RGB),
+            framed=(None, _NEXT_ACTION_RGB),
+            captures=2,
+            holds=(None,),
+            during_first_capture="location.reload()",
+        ),
+        _HeldCase(
+            markers=(MARKER_RGB, _NEXT_ACTION_RGB),
+            framed=(None, None),
+            captures=1,
+            holds=_STALLED,
+            skipped=1,
+            during_first_capture=_LATE_IFRAME,
+        ),
+    ],
+    ids=[
+        "answers_inside_the_bound",
+        "answers_past_the_bound",
+        "wedged_after_geometry",
+        "stalled_every_op",
+        "recovers",
+        "healthy_marker",
+        "page_op_fails",
+        "cancelled_while_held",
+        "stalled_concurrent_ops",
+        "reloads_while_captured",
+        "iframe_loads_while_captured",
+    ],
 )
 async def test_real_chromium_sink_capture_held_after_geometry(
-    monkeypatch: pytest.MonkeyPatch,
-    record_property: Callable[[str, object], None],
-    held_ms: int | None,
-    kept: bool,
-    detach_failures: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], case: _HeldCase
 ) -> None:
     sent: list[dict[str, str | bool]] = []
+    answers: list[bytes] = []
+    capture_ms: list[float] = []
     capture_returned: list[float] = []
     rescue_returned, rescue_left_running = _observe_rescue_returns(monkeypatch)
-    sink_started = 0.0
+    released = asyncio.Event()
+    delivered = asyncio.Event()
+    detaching = asyncio.Event()
+    capture_sessions: list[CDPSession] = []
+    detached_sessions: list[CDPSession] = []
+    probes: list[str] = []
+    op_started = 0.0
+    uploads: list[bytes] = []
+    upserted: list[Action] = []
+    statuses: list[TaskStatus] = []
+    latencies_ms: list[int] = []
+    authored_failures: list[str] = []
+
+    async def upload(**kwargs: Any) -> str:
+        uploads.append(kwargs["data"])
+        return f"a_{len(uploads)}"
+
+    async def upsert(row: Action) -> None:
+        upserted.append(row)
+
+    async def update_task(**kwargs: Any) -> SimpleNamespace:
+        statuses.append(kwargs["status"])
+        return SimpleNamespace(status=kwargs["status"])
+
+    health_calls: list[str] = []
+
+    def health(name: str) -> Callable[..., None]:
+        return lambda *args, **kwargs: health_calls.append(name)
+
     async with chromium_context() as context:
         page = await open_marker_page(context, _PRE_ACTION_RGB, "http://capture.test/")
         pre_action_png = await page.screenshot()
-        await page.evaluate(_PAINT, list(MARKER_RGB))
         new_cdp_session = context.new_cdp_session
 
         async def held_session(target: Page) -> CDPSession:
             session = await new_cdp_session(target)
             send = session.send
+            detach = session.detach
 
-            # The browser answers with this action's pixels; the page then moves on while the answer is held back.
+            # The browser answers with this action's pixels; the answer is then held back from the caller.
             async def held_send(method: str, params: dict | None = None) -> dict:
                 if method != "Page.captureScreenshot":
                     return await send(method, params)
+                index = len(sent)
                 sent.append(dict(params or {}))
-                if held_ms is None:
+                capture_sessions.append(session)
+                if case.wedge:
                     await page.evaluate("setTimeout(() => { while (true) {} }, 0)")
                     return await send(method, params)
+                started = time.monotonic()
                 result = await send(method, params)
-                await page.evaluate(_PAINT, list(_NEXT_ACTION_RGB))
-                await asyncio.sleep(max(0.0, sink_started + held_ms / 1000 - time.monotonic()))
+                capture_ms.append((time.monotonic() - started) * 1000)
+                answers.append(base64.b64decode(result["data"]))
+                if case.repaint:
+                    await page.evaluate(_PAINT, list(_NEXT_ACTION_RGB))
+                hold = case.holds[index] if index < len(case.holds) else 0
+                if hold is None:
+                    await released.wait()
+                else:
+                    await asyncio.sleep(max(0.0, op_started + hold / 1000 - time.monotonic()))
                 capture_returned.append(time.monotonic())
+                delivered.set()
                 return result
 
+            async def observed_detach() -> None:
+                detaching.set()
+                if case.cancel_twice:
+                    await asyncio.sleep(0.2)
+                await detach()
+                detached_sessions.append(session)
+
             monkeypatch.setattr(session, "send", held_send)
+            monkeypatch.setattr(session, "detach", observed_detach)
             return session
 
         monkeypatch.setattr(context, "new_cdp_session", held_session)
-        with capture_logs() as logs:
-            sink_started = time.monotonic()
-            data, elapsed_ms, health_calls, artifact_id = await _sink_upload(page)
-        next_action_png = None if held_ms is None else await page.screenshot()
+        recording = _recording(page)
+        authored = recording.recording_page
+
+        async def run_op(marker: _RGB | None) -> None:
+            try:
+                if marker is None:
+                    await authored.evaluate("() => { throw new Error('authored failure') }")
+                else:
+                    await authored.evaluate(_PAINT, list(marker))
+            except PlaywrightError as exc:
+                authored_failures.append(exc.message)
+
+        def latency_ms(action: Action) -> int:
+            assert action.finished_at is not None
+            return round((naive_utc_now() - action.finished_at).total_seconds() * 1000)
+
+        async def run_ops() -> None:
+            nonlocal op_started
+            if case.concurrent:
+                op_started = time.monotonic()
+                await asyncio.gather(*(run_op(marker) for marker in case.markers))
+                latencies_ms.extend(latency_ms(action) for action in recording.recorded_actions())
+                return
+            for index, marker in enumerate(case.markers):
+                if case.during_first_capture and index == 0:
+                    await page.evaluate(f"setTimeout(() => {case.during_first_capture}, 500)")
+                op_started = time.monotonic()
+                await run_op(marker)
+                latencies_ms.append(latency_ms(recording.recorded_actions()[-1]))
+                if case.release_after_op == index:
+                    released.set()
+                    await asyncio.wait([asyncio.create_task(delivered.wait())], timeout=1)
+
+        with (
+            patch(f"{_RECORDING_PATH}.ARTIFACT_MANAGER.create_workflow_run_block_artifact", upload),
+            patch(f"{_RECORDING_PATH}.DATABASE.workflow_params.upsert_recorded_action", upsert),
+            patch(f"{_RECORDING_PATH}.DATABASE.tasks.update_task", update_task),
+            patch(f"{_RECORDING_PATH}.DATABASE.tasks.update_step", AsyncMock()),
+            patch(
+                f"{_RECORDING_MODULE}.schedule_control_endpoint_diagnostics",
+                lambda _page, message, **_: probes.append(message),
+            ),
+            patch.object(skyvern_context, "record_browser_success", health("record_browser_success")),
+            patch.object(skyvern_context, "record_browser_timeout", health("record_browser_timeout")),
+            patch.object(skyvern_context, "record_browser_recovery", health("record_browser_recovery")),
+            patch.object(page_module, "log_screenshot_failure", health("log_screenshot_failure")),
+            capture_logs() as logs,
+        ):
+            if case.cancel_twice:
+                await run_ops()
+                detaching.clear()
+                persisting = asyncio.create_task(recording.persist(recording.recorded_actions()))
+                await detaching.wait()
+                persisting.cancel()
+                await asyncio.sleep(0.05)
+                persisting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await persisting
+                await recording.finalize(success=False)
+            else:
+                await run_ops()
+                await recording.persist(recording.recorded_actions())
+        next_action_png = await page.screenshot() if case.repaint else None
         engine = context.browser.browser_type.name if context.browser else None
         viewport = page.viewport_size
     rescue_logs = [log for log in logs if log["event"].startswith("Raw CDP rescue screenshot")]
-    record_property("engine", engine)
-    record_property("viewport", viewport)
-    record_property("stage", [(log.get("screenshot.stage"), log.get("screenshot.outcome")) for log in rescue_logs])
-    record_property("elapsed_ms", round(elapsed_ms))
-    record_property("artifact_id", artifact_id)
-    record_property("capture_params", sent)
+    skip_logs = [log for log in logs if log["event"] == "Code block screenshot capture skipped"]
+    final_rows = {row.action_order: row for row in upserted}
+    frames = {f"a_{index + 1}": data for index, data in enumerate(uploads)}
     detached = [
         (log["screenshot.stage"], log["screenshot.outcome"])
         for log in rescue_logs
         if log["event"] == "Raw CDP rescue screenshot detach failed"
     ]
+    record_property("engine", engine)
+    record_property("viewport", viewport)
+    record_property("stage", [(log.get("screenshot.stage"), log.get("screenshot.outcome")) for log in rescue_logs])
+    record_property("latencies_ms", latencies_ms)
+    record_property("captures_sent", len(sent))
+    record_property("capture_ms", [round(ms) for ms in capture_ms])
+    record_property("frames", len(uploads))
+    record_property("skipped", len(skip_logs))
+    record_property("artifact_ids", [final_rows[order].screenshot_artifact_id for order in sorted(final_rows)])
     record_property("detach_failures", detached)
     record_property("leftover_tasks", [len(tasks) for tasks in rescue_left_running])
     record_property("post_capture_ms", _post_capture_ms(capture_returned, rescue_returned))
-    assert sent == [{"format": "png", "captureBeyondViewport": False, "optimizeForSpeed": True}]
-    assert detached == detach_failures
-    assert [len(tasks) for tasks in rescue_left_running] == [0]
+    assert sent == [{"format": "png", "captureBeyondViewport": False, "optimizeForSpeed": True}] * case.captures
+    streamed = list(dict.fromkeys(row.action_order for row in upserted))
+    assert (sorted(streamed) if case.concurrent else streamed) == list(range(len(case.markers)))
+    assert len(latencies_ms) == len(case.markers)
+    assert max(latencies_ms) < settings.CODE_BLOCK_RECORDING_SCREENSHOT_TIMEOUT_MS
+    for order, expected in enumerate(case.framed):
+        artifact_id = final_rows[order].screenshot_artifact_id
+        if expected is None:
+            assert artifact_id is None
+        else:
+            assert artifact_id is not None
+            assert png_background_colors(frames[artifact_id]) == {expected}
+    assert len(uploads) == sum(expected is not None for expected in case.framed)
+    assert len(skip_logs) == case.skipped
+    assert all(log["outcome"] == "skipped" for log in skip_logs)
+    if case.skipped:
+        assert all(latency < settings.CODE_BLOCK_RECORDING_SCREENSHOT_TIMEOUT_MS / 6 for latency in latencies_ms[1:])
+    assert detached == list(case.detach_failures)
+    assert all(task.done() for tasks in rescue_left_running for task in tasks)
     assert png_background_colors(pre_action_png) == {_PRE_ACTION_RGB}
     if next_action_png is not None:
         assert png_background_colors(next_action_png) == {_NEXT_ACTION_RGB}
     assert health_calls == []
-    assert elapsed_ms < settings.CODE_BLOCK_RECORDING_SCREENSHOT_TIMEOUT_MS
-    if kept:
-        assert data is not None
-        assert png_background_colors(data) == {MARKER_RGB}
-        assert artifact_id == "a_1"
-        assert [log["event"] for log in rescue_logs] == ["Raw CDP rescue screenshot captured"]
-    else:
-        assert data is None
-        assert artifact_id is None
-        failed = next(log for log in rescue_logs if log["event"] == "Raw CDP rescue screenshot failed")
-        assert (failed["screenshot.stage"], failed["screenshot.outcome"]) == ("capture", "timeout")
-        if held_ms is not None:
-            assert all(log["event"] != "Raw CDP rescue screenshot detach failed" for log in rescue_logs)
+    if case.release_after_op is not None:
+        assert png_background_colors(answers[0]) == {case.markers[0]}
+        assert answers[0] not in uploads
+        assert latencies_ms[case.release_after_op + 1] <= capture_ms[-1] + 1000 * (
+            page_module._CDP_RESCUE_RAW_FIRST_DETACH_RESERVE_SECONDS
+        )
+    failing = [order for order, marker in enumerate(case.markers) if marker is None]
+    assert [final_rows[order].status for order in failing] == [ActionStatus.failed] * len(failing)
+    assert ["authored failure" in message for message in authored_failures] == [True] * len(failing)
+    if case.cancel_twice:
+        assert statuses == [TaskStatus.failed]
+    if not case.wedge:
+        assert [session for session in capture_sessions if session not in detached_sessions] == []
+    assert len(probes) == (0 if all(case.framed) else 1)
+    if not any(case.framed) and not case.wedge:
+        failed = [log for log in rescue_logs if log["event"] == "Raw CDP rescue screenshot failed"]
+        assert [(log["screenshot.stage"], log["screenshot.outcome"]) for log in failed] == [
+            ("capture", "timeout")
+        ] * case.captures
 
 
 _NOISE_CANVAS = """() => {

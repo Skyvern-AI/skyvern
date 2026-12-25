@@ -335,11 +335,14 @@ async def _replay_events(
             await record_call("upload_attached_file", args, args, output)
             continue
 
+        # Notes and computer steps record no page, so the result URL comes from the next browser event.
+        next_event = next(
+            (later for later in events[index + 1 :] if later.get("kind") not in {"note", "desktop"}), None
+        )
         translated = _translate_action(
             ctx,
             event,
-            # Notes and computer steps record no page, so the result URL comes from the next browser event.
-            next((later for later in events[index + 1 :] if later.get("kind") not in {"note", "desktop"}), None),
+            next_event,
             final_url,
             typed_screens.get(index),
         )
@@ -551,7 +554,8 @@ def _translate_action(
     packet = packet if isinstance(packet, dict) else None
     source_url = _safe_model_visible_url(_event_source_url(event))
     result_url = _safe_model_visible_url(_event_source_url(next_event)) if next_event is not None else ""
-    if not result_url:
+    # A browser lost right after an action leaves unknown where that action led.
+    if not result_url and not (next_event is not None and next_event.get("reason") == "browser_closed"):
         result_url = _safe_model_visible_url(final_url)
     readback: str | None = None
     if kind == "click" and selector:
@@ -603,19 +607,19 @@ def _translate_action(
         model_args = {"url": visible_url}
         data = {"url": visible_url}
         result_url = visible_url
-        if isinstance(ctx.request_policy, RequestPolicy):
+        # The recorder opened a reopened page itself, so it is no site that the user gave.
+        if isinstance(ctx.request_policy, RequestPolicy) and not event.get("reopened"):
             ctx.request_policy.project_demonstration_navigation(url)
     else:
         return None
+    browser_context: dict[str, Any] = {"url": result_url, "title": ""}
+    if result_url:
+        browser_context["url_changed"] = source_url != result_url
     action = DemonstratedAction(
         selector=selector,
         source_url=source_url,
         packet=packet,
-        synthesized_result={
-            "ok": True,
-            "data": data,
-            "browser_context": {"url": result_url, "title": "", "url_changed": source_url != result_url},
-        },
+        synthesized_result={"ok": True, "data": data, "browser_context": browser_context},
         readback=readback,
         target_packet=event.get("target_packet") if kind == "drag" else None,
     )
@@ -720,6 +724,13 @@ def _gap_fact(event: dict[str, Any], reason: str) -> dict[str, str]:
             "content": NUDGE_SENTINEL
             + f"{step}: the element the next step acts on was seen hidden in an earlier sample of the page and is "
             "visible at that step; the recorder did not attribute the change to a recorded hover.",
+        }
+    if reason == "browser_closed":
+        return {
+            "role": "user",
+            "content": NUDGE_SENTINEL
+            + f"{step}: the recorder had no page in the editor's browser at this point, so anything the person did "
+            "in that browser before the next recorded browser step, if there is one, was not recorded.",
         }
     if reason == "reveal_check_skipped":
         return {

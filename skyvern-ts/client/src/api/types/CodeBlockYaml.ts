@@ -12,9 +12,10 @@ export interface CodeBlockYaml {
     ignore_workflow_system_prompt?: boolean;
     next_loop_on_failure?: boolean;
     code: string;
-    /** Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed */
+    /** Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember */
     error_code_mapping?: Record<string, string | undefined>;
     parameter_keys?: string[];
+    /** Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback */
     prompt?: string;
     steps?: Skyvern.CodeBlockStepYaml[];
     /** JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing */

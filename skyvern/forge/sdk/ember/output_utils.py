@@ -79,6 +79,7 @@ from skyvern.utils.raw_secret_redaction import (
     redact_totp_runtime_values,
 )
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
+from skyvern.webeye.actions.key_names import TYPED_CHARACTER, key_writes_character
 
 if TYPE_CHECKING:
     from agents.result import RunResultStreaming
@@ -1447,6 +1448,15 @@ def project_build_test_packet_for_llm(
                     max_chars=_BUILD_TEST_DOWNLOAD_TEXT_MAX_CHARS,
                     notices=notices,
                 ),
+                "empty_columns": _compacted(
+                    [_clipped_120(name) or "" for name in download.empty_columns],
+                    _BUILD_TEST_LABEL_MAX_ITEMS,
+                    field_name="downloads[].empty_columns",
+                    notices=notices,
+                    keep="first",
+                )
+                if download.empty_columns
+                else None,
             }
         )
         for download in packet.downloads[:_BUILD_TEST_DOWNLOAD_MAX_ITEMS]
@@ -2511,7 +2521,8 @@ def summarize_tool_result(tool_name: str, result: dict[str, Any], *, for_display
     if tool_name == "select_option":
         return f"Selected '{data.get('value', '?')}'"
     if tool_name == "press_key":
-        return f"Pressed '{data.get('key', '?')}'"
+        key = str(data.get("key", "?"))
+        return f"Pressed {TYPED_CHARACTER}" if key_writes_character(key) else f"Pressed '{key}'"
     if tool_name == "drag":
         return f"Dragged {data.get('source_selector', '?')} to {data.get('target_selector', '?')}"
     if tool_name == "hover":

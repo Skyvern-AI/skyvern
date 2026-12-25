@@ -22,7 +22,11 @@ import { AxiosError } from "axios";
 import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { useEmberProposalStore } from "@/store/EmberProposalStore";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { stringify as convertToYAML } from "yaml";
 import { usePostHog } from "posthog-js/react";
 
@@ -73,7 +77,7 @@ type WorkflowHasChangesStore = {
   recordBaseVersion: (
     workflow: Pick<WorkflowApiResponse, "workflow_permanent_id" | "version">,
   ) => void;
-  // Why workflow saves are held (an Accept whose server outcome is unconfirmed), or null.
+  // Why workflow saves are held (a locked template, or an Accept whose server outcome is unconfirmed), or null.
   saveBlockedReason: string | null;
   saidOkToCodeCacheDeletion: boolean;
   showConfirmCodeCacheDeletion: boolean;
@@ -272,6 +276,19 @@ function getSaveFailureReason(
   return "other";
 }
 
+// "Make a Copy" copies the gallery list's version, so a saved template loads the list again.
+export function refreshGalleryIfTemplate(
+  queryClient: QueryClient,
+  workflowPermanentId: string,
+) {
+  const templates = queryClient.getQueryData<Array<WorkflowApiResponse>>([
+    "globalWorkflows",
+  ]);
+  if (templates?.some((t) => t.workflow_permanent_id === workflowPermanentId)) {
+    void queryClient.invalidateQueries({ queryKey: ["globalWorkflows"] });
+  }
+}
+
 const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
@@ -437,6 +454,10 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         } finally {
           clearTimeout(noticeTimer);
         }
+        refreshGalleryIfTemplate(
+          queryClient,
+          saveData.workflow.workflow_permanent_id,
+        );
         const cacheSavedWorkflow = () => {
           // Only the detail GET computes effective_default_engine; the PUT omits it.
           queryClient.setQueryData(

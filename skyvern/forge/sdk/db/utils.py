@@ -1,7 +1,10 @@
+import copy
+import hashlib
 import hmac
 import json
 import typing
 from collections.abc import Iterable
+from datetime import datetime
 from typing import Any
 
 import pydantic
@@ -17,6 +20,7 @@ from skyvern.constants import SCRUBBED_VALUE
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.id import OUTPUT_PARAMETER_PREFIX
 from skyvern.forge.sdk.db.models import (
     ActionModel,
     ArtifactModel,
@@ -71,6 +75,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenLoginCredentialParameter,
     BitwardenSensitiveInformationParameter,
     OutputParameter,
+    ParameterType,
     WorkflowParameter,
     WorkflowParameterSensitivity,
     WorkflowParameterType,
@@ -696,6 +701,85 @@ def convert_to_artifact(artifact_model: ArtifactModel, debug_enabled: bool = Fal
     )
 
 
+# Every field in which a block of April 2024 could hold parameters.
+_OLD_PARAMETER_FIELDS = (
+    "parameters",
+    "loop_over",
+    "smtp_host",
+    "smtp_port",
+    "smtp_username",
+    "smtp_password",
+    "output_parameter",
+)
+
+
+def _complete_old_definition(stored: dict[str, Any], workflow_id: str, created_at: datetime) -> dict[str, Any]:
+    """A copy that has what older versions did not store: until May 2024 a block could have no output parameter, and
+    until April 2024 a loop held a single `loop_block` and the definition had no `parameters`."""
+    definition = copy.deepcopy(stored)
+    blocks: list[dict[str, Any]] = []
+    unvisited = list(definition["blocks"])
+    while unvisited:
+        block = unvisited.pop(0)
+        if "loop_block" in block and "loop_blocks" not in block:
+            block["loop_blocks"] = [block.pop("loop_block")]
+        blocks.append(block)
+        unvisited.extend(block.get("loop_blocks") or [])
+
+    if "parameters" not in definition:
+        held = [block.get(field) for block in blocks for field in _OLD_PARAMETER_FIELDS]
+        used = [item for value in held if value for item in (value if isinstance(value, list) else [value])]
+        used += [item["source"] for item in used if item.get("source")]
+        definition["parameters"] = list({item["key"]: item for item in used}.values())
+
+    parameters: list[dict[str, Any]] = definition["parameters"]
+    owned = {block["output_parameter"]["key"] for block in blocks if block.get("output_parameter")}
+    taken = owned | {parameter["key"] for parameter in parameters}
+    unowned = {
+        parameter["key"]: parameter
+        for parameter in parameters
+        if parameter["parameter_type"] == ParameterType.OUTPUT and parameter["key"] not in owned
+    }
+    for block in blocks:
+        if block.get("output_parameter") is not None:
+            continue
+        key = default_key = f"{block['label']}_output"
+        output = unowned.pop(key, None)
+        if output is None:
+            number = 1
+            while key in taken:
+                number += 1
+                key = f"{default_key}_{number}"
+            taken.add(key)
+            # The same id on every load, so that a value a run stored under it is found again.
+            digest = hashlib.sha256(f"{workflow_id}:{key}".encode()).digest()
+            output = OutputParameter(
+                output_parameter_id=f"{OUTPUT_PARAMETER_PREFIX}_{int.from_bytes(digest[:8]) >> 1}",
+                key=key,
+                description=f"Output parameter for block {block['label']}",
+                workflow_id=workflow_id,
+                created_at=created_at,
+                modified_at=created_at,
+            ).model_dump()
+            parameters.append(output)
+        block["output_parameter"] = output
+    return definition
+
+
+def load_workflow_definition(stored: dict[str, Any], *, workflow_id: str, created_at: datetime) -> WorkflowDefinition:
+    """Read the definition of a workflow row. A row of an older shape is completed in memory only: what is saved today
+    stays strict, and the row stays as it is."""
+    try:
+        return WorkflowDefinition.model_validate(stored)
+    except pydantic.ValidationError:
+        try:
+            completed = _complete_old_definition(stored, workflow_id, created_at)
+        except (AttributeError, KeyError, TypeError):
+            # No version stored such a shape, so the call below raises the first error again.
+            completed = stored
+    return WorkflowDefinition.model_validate(completed)
+
+
 def convert_to_workflow(
     workflow_model: WorkflowModel,
     debug_enabled: bool = False,
@@ -740,7 +824,11 @@ def convert_to_workflow(
         is_saved_task=workflow_model.is_saved_task,
         is_template=is_template,
         description=workflow_model.description,
-        workflow_definition=WorkflowDefinition.model_validate(workflow_model.workflow_definition),
+        workflow_definition=load_workflow_definition(
+            workflow_model.workflow_definition,
+            workflow_id=workflow_model.workflow_id,
+            created_at=workflow_model.created_at,
+        ),
         created_at=workflow_model.created_at,
         modified_at=workflow_model.modified_at,
         deleted_at=workflow_model.deleted_at,

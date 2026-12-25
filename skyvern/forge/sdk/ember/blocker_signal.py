@@ -102,6 +102,7 @@ _INTERNAL_TOOL_NAME_TOKENS: tuple[str, ...] = (
     "create_webhook_trigger",
     SAVE_ORG_SKILL_TOOL_NAME,
     DELETE_ORG_SKILL_TOOL_NAME,
+    "copy_saved_workflow",
 )
 
 

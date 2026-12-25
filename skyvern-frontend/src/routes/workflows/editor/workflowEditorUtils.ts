@@ -1,4 +1,6 @@
+import type { WorkflowSaveData } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
+import { convertToParametersYAML } from "./utils";
 import { buildWorkflowSaveRequest } from "./workflowYamlDocument";
 import { normalizeRetryPolicy } from "./nodes/StartNode/retryPolicyUtils";
 import { apiWorkflowToSettings } from "./apiWorkflowToSettings";
@@ -17,6 +19,7 @@ import {
 } from "@xyflow/react";
 import {
   useCallback,
+  useLayoutEffect,
   useRef,
   useState,
   type Dispatch,
@@ -227,7 +230,6 @@ import {
   providerBlockFromStoredEmail,
   storedEmailNodeFor,
 } from "./nodes/IntegrationActionNode/emailProviderBlocks";
-import { knownAccountBackends } from "./nodes/IntegrationActionNode/knownAccounts";
 import { validateIntegrationActionNode } from "./nodes/IntegrationActionNode/validate";
 import {
   POWERBI_QUERY_DEFAULT_MAX_ROWS,
@@ -253,6 +255,7 @@ import {
   removeJinjaReferenceFromNodes,
   replaceJinjaReference,
   SKIP_KEYS_FOR_JINJA_CHECK,
+  stripPythonComments,
   transformStringFieldsInObject,
   type AffectedBlock,
 } from "./jinjaReferences";
@@ -4509,7 +4512,7 @@ function getWorkflowBlock(
       return {
         ...base,
         block_type: "powerbi_query",
-        credential_source: node.data.credentialSource ?? "nango",
+        credential_source: node.data.credentialSource ?? "native",
         connection_id: node.data.connectionId,
         dataset_id: node.data.datasetId,
         query: node.data.query,
@@ -5559,6 +5562,7 @@ function convertParametersToParameterYAML(
             bitwarden_collection_id: parameter.bitwarden_collection_id,
             bitwarden_item_id: parameter.bitwarden_item_id,
             url_parameter_key: parameter.url_parameter_key,
+            totp_identifier: parameter.totp_identifier,
             bitwarden_client_id_aws_secret_key:
               parameter.bitwarden_client_id_aws_secret_key,
             bitwarden_client_secret_aws_secret_key:
@@ -5651,6 +5655,8 @@ function convertParametersToParameterYAML(
             parameter_type: WorkflowParameterTypes.OnePassword,
             vault_id: parameter.vault_id,
             item_id: parameter.item_id,
+            totp_field_name: parameter.totp_field_name,
+            totp_identifier: parameter.totp_identifier,
           };
         }
         case WorkflowParameterTypes.Azure_Vault_Credential: {
@@ -5727,6 +5733,7 @@ function convertBlocksToBlockYAML(
       label: block.label,
       continue_on_failure: block.continue_on_failure,
       next_loop_on_failure: block.next_loop_on_failure,
+      model: blockModelOverride(block.model),
       next_block_label: block.next_block_label,
       ignore_workflow_system_prompt:
         block.ignore_workflow_system_prompt ?? false,
@@ -5743,6 +5750,7 @@ function convertBlocksToBlockYAML(
           data_extraction_goal: block.data_extraction_goal,
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
+          complete_verification: block.complete_verification,
           data_schema: block.data_schema,
           error_code_mapping: block.error_code_mapping,
           max_retries: block.max_retries,
@@ -5766,6 +5774,7 @@ function convertBlocksToBlockYAML(
           prompt: block.prompt,
           url: block.url,
           max_steps: block.max_steps,
+          max_iterations: block.max_iterations,
           totp_identifier: block.totp_identifier,
           totp_verification_url: block.totp_verification_url,
           disable_cache: block.disable_cache ?? false,
@@ -5779,6 +5788,8 @@ function convertBlocksToBlockYAML(
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
           error_code_mapping: block.error_code_mapping,
+          max_steps_per_run: block.max_steps_per_run,
+          without_page_information: block.without_page_information,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
           ...blockEngineYAML(block, effectiveDefaultEngine),
         };
@@ -5824,8 +5835,11 @@ function convertBlocksToBlockYAML(
           url: block.url,
           title: block.title,
           navigation_goal: block.navigation_goal,
+          selector: block.selector,
+          ai_fallback: block.ai_fallback,
           error_code_mapping: block.error_code_mapping,
           max_retries: block.max_retries,
+          max_steps_per_run: block.max_steps_per_run,
           complete_on_download: block.complete_on_download,
           download_suffix: block.download_suffix,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
@@ -5843,7 +5857,6 @@ function convertBlocksToBlockYAML(
           url: block.url,
           title: block.title,
           ...blockEngineYAML(block, effectiveDefaultEngine),
-          model: blockModelOverride(block.model),
           navigation_goal: block.navigation_goal,
           error_code_mapping: block.error_code_mapping,
           max_retries: block.max_retries,
@@ -5856,6 +5869,9 @@ function convertBlocksToBlockYAML(
           disable_cache: block.disable_cache ?? false,
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
+          complete_verification: block.complete_verification,
+          complete_criterion_is_untrusted:
+            block.complete_criterion_is_untrusted,
           include_action_history_in_verification:
             block.include_action_history_in_verification,
         };
@@ -5897,6 +5913,8 @@ function convertBlocksToBlockYAML(
           disable_cache: block.disable_cache ?? false,
           complete_criterion: block.complete_criterion,
           terminate_criterion: block.terminate_criterion,
+          complete_verification: block.complete_verification,
+          skip_saved_profile: block.skip_saved_profile,
           include_action_history_in_verification:
             block.include_action_history_in_verification,
           ...blockEngineYAML(block, effectiveDefaultEngine),
@@ -5915,7 +5933,6 @@ function convertBlocksToBlockYAML(
         const blockYaml: ComputerUseBlockYAML = {
           ...base,
           block_type: "computer_use",
-          model: blockModelOverride(block.model),
           navigation_goal: block.navigation_goal,
           engine: block.engine,
           max_retries: block.max_retries,
@@ -5942,7 +5959,6 @@ function convertBlocksToBlockYAML(
           prompt: block.prompt,
           data_schema: block.data_schema,
           max_turns: block.max_turns,
-          model: blockModelOverride(block.model),
           tools: block.tools ?? null,
           error_code_mapping: block.error_code_mapping ?? null,
           ...(block.approved_destinations && {
@@ -5984,6 +6000,7 @@ function convertBlocksToBlockYAML(
                 aws_access_key_id: block.aws_access_key_id ?? "",
                 aws_secret_access_key: block.aws_secret_access_key ?? "",
                 region_name: block.region_name ?? "",
+                endpoint_url: block.endpoint_url ?? null,
               }),
               ...(block.download_target === "azure" && {
                 azure_storage_account_name:
@@ -6117,6 +6134,7 @@ function convertBlocksToBlockYAML(
           aws_access_key_id: block.aws_access_key_id ?? "",
           aws_secret_access_key: block.aws_secret_access_key ?? "",
           region_name: block.region_name ?? "",
+          endpoint_url: block.endpoint_url ?? null,
           azure_storage_account_name: block.azure_storage_account_name ?? "",
           azure_storage_account_key: block.azure_storage_account_key ?? "",
           azure_tenant_id: block.azure_tenant_id ?? "",
@@ -6214,7 +6232,6 @@ function convertBlocksToBlockYAML(
         const blockYaml: WebSearchBlockYAML = {
           ...base,
           block_type: "web_search",
-          model: blockModelOverride(block.model),
           query: block.query,
           provider: block.provider,
           num_results: block.num_results,
@@ -6240,6 +6257,7 @@ function convertBlocksToBlockYAML(
           follow_redirects: block.follow_redirects,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
           download_filename: block.download_filename,
+          save_response_as_file: block.save_response_as_file,
           secret_response_paths: serializeSecretResponsePaths(
             block.secret_response_paths ?? [],
           ),
@@ -6441,6 +6459,11 @@ function convert(
       finally_block_label: workflow.workflow_definition.finally_block_label,
       workflow_system_prompt:
         workflow.workflow_definition.workflow_system_prompt,
+      // The editor's text view refuses these two keys, so an exported file leaves them out.
+      ...(options?.asNewWorkflow && {
+        completion_contract: workflow.workflow_definition.completion_contract,
+        browser_settings: workflow.workflow_definition.browser_settings,
+      }),
     },
     is_saved_task: workflow.is_saved_task,
     status: workflow.status,
@@ -6484,6 +6507,10 @@ function pendingGoalChangesOf(nodes: Array<AppNode>): Array<PendingGoalChange> {
   return changes;
 }
 
+function codeBlockHasCode(data: CodeBlockNodeData): boolean {
+  return stripPythonComments(data.code ?? "").trim().length > 0;
+}
+
 /** What the Goal field changes when its text becomes `value`, shared by the visual editor and the Doc. */
 function goalTextEditPatch(
   data: CodeBlockNodeData,
@@ -6492,32 +6519,35 @@ function goalTextEditPatch(
   if (value === (data.prompt ?? "")) {
     return null;
   }
-  const undoPatch = goalChangeUndoPatch(data);
-  if (undoPatch && value === (data.goalBeforeEdit?.prompt ?? "")) {
-    return undoPatch;
+  // Typed text arrives in bursts, so what matters is the Goal from before the first one.
+  const before = data.goalBeforeEdit ?? {
+    prompt: data.prompt,
+    userOwnedGoal: data.userOwnedGoal,
+    goalNeedsRegeneration: data.goalNeedsRegeneration,
+    codeEditedByHand: data.codeEditedByHand,
+  };
+  if (value === (before.prompt ?? "")) {
+    return { ...before, goalBeforeEdit: null };
   }
   const goalChangePending = goalChangeIsPending(data);
   if (value.trim().length > 0) {
+    // A first Goal describes the code that is already there; a changed one asks for different code.
+    const isFirstGoal =
+      (before.prompt ?? "").trim().length === 0 && codeBlockHasCode(data);
     return {
       prompt: value,
       userOwnedGoal: true,
-      goalNeedsRegeneration: true,
-      ...(!goalChangePending && {
-        goalBeforeEdit: {
-          prompt: data.prompt,
-          userOwnedGoal: data.userOwnedGoal,
-          goalNeedsRegeneration: data.goalNeedsRegeneration,
-        },
-      }),
+      goalNeedsRegeneration: !isFirstGoal,
+      ...(isFirstGoal &&
+        data.codeEditedByHand === true && { codeEditedByHand: false }),
+      ...(!goalChangePending && { goalBeforeEdit: before }),
     };
   }
   return {
     prompt: value,
     ...(data.userOwnedGoal === true && { userOwnedGoal: false }),
-    ...(goalChangePending && {
-      goalNeedsRegeneration: false,
-      goalBeforeEdit: null,
-    }),
+    ...(goalChangePending && { goalNeedsRegeneration: false }),
+    goalBeforeEdit: before,
   };
 }
 
@@ -7101,7 +7131,6 @@ function getWorkflowErrors(
         ...validateIntegrationActionNode(
           node,
           integrationCatalog,
-          knownAccountBackends(),
           integrationUpdatesEnabled,
         ),
       ),
@@ -7181,10 +7210,46 @@ function getParentLoopSkipsOnFail(
   return false;
 }
 
+function buildWorkflowSaveData({
+  nodes,
+  edges,
+  parameters,
+  parameterBaseline,
+  title,
+  description,
+  workflow,
+}: {
+  nodes: Array<AppNode>;
+  edges: Array<Edge>;
+  parameters: ParametersState;
+  parameterBaseline: Array<Parameter>;
+  title: string;
+  description: string | null;
+  workflow: WorkflowApiResponse;
+}): WorkflowSaveData {
+  const { blocks, version } = upgradeWorkflowDefinitionToVersionTwo(
+    keepUneditedBlockFields(getWorkflowBlocks(nodes, edges), workflow),
+    workflow.workflow_definition.version,
+  );
+  return {
+    parameters: [
+      ...convertEchoParameters(parameterBaseline),
+      ...convertToParametersYAML(parameters),
+    ],
+    blocks,
+    workflowDefinitionVersion: version,
+    title,
+    description,
+    settings: getWorkflowSettings(nodes),
+    workflow,
+  };
+}
+
 export {
   blockEngineForWorkflow,
   workflowEffectiveDefaultEngine,
   blockDeleteTarget,
+  buildWorkflowSaveData,
   containsJinjaReference,
   convert,
   convertEchoParameters,
@@ -7220,6 +7285,7 @@ export {
   goalTextEditPatch,
   goalChangeUndoPatch,
   keepCodeWithGoalPatch,
+  codeBlockHasCode,
   codeEditedNoticeIsShown,
   freshGoalSuggestion,
   codeEditedBlocksOf,
@@ -7278,24 +7344,44 @@ function setBlockHighlightClass(node: AppNode, on: boolean): AppNode {
   return { ...node, className: next };
 }
 
+function withEditable(nodes: AppNode[], editable: boolean): AppNode[] {
+  const differs = (node: AppNode) =>
+    "editable" in node.data && node.data.editable !== editable;
+  if (!nodes.some(differs)) return nodes;
+  return nodes.map((node) =>
+    differs(node)
+      ? ({ ...node, data: { ...node.data, editable } } as AppNode)
+      : node,
+  );
+}
+
 export function useWorkflowGraphState(
   initialNodes: AppNode[],
   initialEdges: Edge[],
+  editable = true,
 ) {
   const [nodes, setNodeState] = useState(initialNodes);
   const [edges, setEdgeState] = useState(initialEdges);
   // Keep consecutive updates in one event based on the latest graph, before React renders.
   const currentNodes = useRef(nodes);
   const currentEdges = useRef(edges);
+  const currentEditable = useRef(editable);
   const updateNodes: Dispatch<SetStateAction<AppNode[]>> = useCallback(
     (value) => {
-      const next =
-        typeof value === "function" ? value(currentNodes.current) : value;
+      // Undo, a recovered save, and a new step bring their own flag.
+      const next = withEditable(
+        typeof value === "function" ? value(currentNodes.current) : value,
+        currentEditable.current,
+      );
       currentNodes.current = next;
       setNodeState(next);
     },
     [],
   );
+  useLayoutEffect(() => {
+    currentEditable.current = editable;
+    updateNodes((current) => current);
+  }, [editable, updateNodes]);
   const updateEdges: Dispatch<SetStateAction<Edge[]>> = useCallback((value) => {
     const next =
       typeof value === "function" ? value(currentEdges.current) : value;

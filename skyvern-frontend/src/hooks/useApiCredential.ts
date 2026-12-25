@@ -50,7 +50,9 @@ function useApiCredentialStatus(): ApiCredentialStatus {
         .get(`/organizations/${organizationId}/apikeys`)
         .then((response) => response.data.api_keys);
     },
-    enabled: !!organizationId && canReadApiKeys, // don't run this until organization id exists
+    // The server gives this list only to a real API key. A browser that holds a
+    // session token needs no key.
+    enabled: credentialsFromEnv === null && !!organizationId && canReadApiKeys,
   });
 
   if (credentialsFromEnv !== null) {
