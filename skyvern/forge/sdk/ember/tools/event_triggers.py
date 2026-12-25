@@ -43,7 +43,9 @@ TEST_TRIGGER_MAPPING_DESCRIPTION = (
 )
 LIST_TRIGGERS_DESCRIPTION = (
     "List this workflow's event triggers with each one's `source_kind`, `settings` and `mapping`. A trigger's\n"
-    "`note`, when present, says what its source needs before events are accepted; `enabled: true` alone does not."
+    "`note`, when present, says what its source needs before events are accepted; `enabled: true` alone does not.\n"
+    "`poll`, when present, says how reading its source went: `status` is null before the first read, `ok`, or the\n"
+    "reason reading fails, and `needs_person: true` means it stays failed until a person fixes that."
 )
 SAVED_WORKFLOW_NOTE = "Validated against this workflow's saved inputs; inputs in an unaccepted proposal do not count."
 
