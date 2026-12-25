@@ -12400,8 +12400,11 @@ class ForgeAgent:
             updates["errors"] = errors
         if failure_category is not None:
             updates["failure_category"] = failure_category
+        # Only the status comes from a fixed list. The other fields hold run content, so they are logged by shape.
         update_comparison = {
             key: {"old": getattr(task, key), "new": value}
+            if key == "status"
+            else {"old": llm_response_log_metadata(getattr(task, key)), "new": llm_response_log_metadata(value)}
             for key, value in updates.items()
             if getattr(task, key) != value
         }
