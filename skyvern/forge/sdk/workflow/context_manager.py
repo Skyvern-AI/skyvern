@@ -10,6 +10,7 @@ import threading
 import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -3451,8 +3452,28 @@ class _BrowserRun:
 
     run_id: str
     secrets: dict[str, Any]
-    runtime_otp_values: set[str]
+    runtime_otp_values: AbstractSet[str]
     redacted_values: frozenset[str]
+
+    def secret_values(self) -> set[str]:
+        saved = _saved_credential_values(self.secrets, self.runtime_otp_values)
+        # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
+        # last digit touches the value.
+        loaded = collect_secret_values_at_any_length(self.secrets, self.runtime_otp_values)
+        return saved | {
+            value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
+        }
+
+
+class _BrowserUse:
+    """The runs and tasks that used a browser. Its files can hold the values of all of them."""
+
+    def __init__(self) -> None:
+        self.runs: list[_BrowserRun] = []
+        # The tasks' own sets, not copies: a task registers its codes and sign-in links after it got the browser.
+        self.task_codes: list[set[str]] = []
+        # Runs that got the browser without a context here, so their values are unknown.
+        self.unknown_run_ids: set[str] = set()
 
 
 class WorkflowContextManager:
@@ -3474,8 +3495,11 @@ class WorkflowContextManager:
         return _RetiredRedactionStore()
 
     @functools.cached_property
-    def _runs_by_browser(self) -> weakref.WeakKeyDictionary["BrowserState", list[_BrowserRun]]:
+    def _browser_uses(self) -> weakref.WeakKeyDictionary["BrowserState", _BrowserUse]:
         return weakref.WeakKeyDictionary()
+
+    def _browser_uses_of_run(self, workflow_run_id: str | None) -> list[_BrowserUse]:
+        return [use for use in self._browser_uses.values() if any(run.run_id == workflow_run_id for run in use.runs)]
 
     def _validate_workflow_run_context(self, workflow_run_id: str) -> None:
         if workflow_run_id not in self.workflow_run_contexts:
@@ -3691,23 +3715,40 @@ class WorkflowContextManager:
             secret_values -= set(totp_values)
         return secret_values | task_secret_values
 
-    def saved_credential_values_for_run(self, workflow_run_id: str | None) -> set[str]:
+    def saved_credential_values_for_run(
+        self, workflow_run_id: str | None, *, whole_browser_except: set[str] | None = None
+    ) -> set[str]:
         """The secret values of the saved credentials that the run and the runs it started loaded, and the one-time
         codes, whatever their length and Mask Secrets. Only for a scrub that checks where a value stands, such as
-        `saved_value_redactor`: a short value is also a part of unrelated words and numbers."""
+        `saved_value_redactor`: a short value is also a part of unrelated words and numbers.
+
+        For a HAR, `whole_browser_except` adds those of every run and attempt that used the browser, and their other
+        secret values of 8 or more characters, such as usernames. It holds the values that the scrub replaces
+        everywhere: they are not added, because a saved value stays in a number and in a size header."""
         context = self.redaction_inputs_for_run(workflow_run_id)
-        if context is None:
-            return set()
-        loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets]
-        return set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
+        loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets] if context else []
+        values: set[str] = set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
+        if whole_browser_except is not None:
+            for use in self._browser_uses_of_run(workflow_run_id):
+                for run in use.runs:
+                    values |= run.secret_values() - whole_browser_except
+        return values
 
     def note_browser_use(self, browser_state: "BrowserState", workflow_run_id: str | None) -> None:
-        if not workflow_run_id or (context := self.workflow_run_contexts.get(workflow_run_id)) is None:
+        if not workflow_run_id:
             return
-        runs = self._runs_by_browser.setdefault(browser_state, [])
-        if all(run.secrets is not context.secrets for run in runs):
-            runs.append(
-                _BrowserRun(workflow_run_id, context.secrets, context.runtime_otp_values, context.redacted_values)
+        use = self._browser_uses.setdefault(browser_state, _BrowserUse())
+        current = skyvern_context.current()
+        if current and all(codes is not current.runtime_secret_values for codes in use.task_codes):
+            use.task_codes.append(current.runtime_secret_values)
+        inputs = self.redaction_inputs_for_run(workflow_run_id)
+        if inputs is None:
+            # A run that only another run names here has not used the browser itself.
+            if current and current.workflow_run_id == workflow_run_id:
+                use.unknown_run_ids.add(workflow_run_id)
+        elif all(run.secrets is not inputs.secrets for run in use.runs):
+            use.runs.append(
+                _BrowserRun(workflow_run_id, inputs.secrets, inputs.runtime_otp_values, inputs.redacted_values)
             )
 
     def shared_browser_secret_values(self, browser_state: "BrowserState", workflow_run_id: str | None) -> set[str]:
@@ -3717,25 +3758,18 @@ class WorkflowContextManager:
             settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS or self.artifact_redaction_enabled(workflow_run_id)
         ):
             return set()
-        runs = self._runs_by_browser.get(browser_state, [])
+        runs = self._browser_uses.get(browser_state, _BrowserUse()).runs
         if all(run.run_id == workflow_run_id for run in runs) and not self.redacted_values_for_run(workflow_run_id):
             return set()
         # The run's own scrub comes later. A shorter value replaced inside its sign-in link, or inside a password of a
         # run that it started, would hide the rest from it.
         values = (
             self.get_secret_values_for_run(workflow_run_id)
-            | self.runtime_secret_values_for_artifacts()
+            | self.runtime_secret_values_for_artifacts(workflow_run_id)
             | self.saved_credential_values_for_run(workflow_run_id)
         )
         for run in runs:
-            saved = _saved_credential_values(run.secrets, run.runtime_otp_values)
-            values |= saved
-            # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
-            # last digit touches the value.
-            loaded = collect_secret_values_at_any_length(run.secrets, run.runtime_otp_values)
-            values.update(
-                value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
-            )
+            values |= run.secret_values()
         return values
 
     def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
@@ -3750,12 +3784,16 @@ class WorkflowContextManager:
         they all wrote into. Raises for a run that is not known here: its values would stay in the file."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return set()
-        runs = self._runs_by_browser.get(browser_state, [])
+        use = self._browser_uses.get(browser_state, _BrowserUse())
         context = self.redaction_inputs_for_run(workflow_run_id)
-        if context is None and workflow_run_id and all(run.run_id != workflow_run_id for run in runs):
-            raise WorkflowRunContextNotInitialized(workflow_run_id=workflow_run_id)
+        known_run_ids = {run.run_id for run in use.runs}
+        if context is not None and workflow_run_id:
+            known_run_ids.add(workflow_run_id)
+        for run_id in {workflow_run_id, *use.unknown_run_ids}:
+            if run_id and run_id not in known_run_ids:
+                raise WorkflowRunContextNotInitialized(workflow_run_id=run_id)
         own = context.redacted_values if context is not None else frozenset()
-        return {own, *(run.redacted_values for run in runs)}
+        return {own, *(run.redacted_values for run in use.runs)}
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()
@@ -3768,17 +3806,20 @@ class WorkflowContextManager:
             codes |= self.workflow_run_contexts[workflow_run_id].runtime_otp_values
         return codes
 
-    def runtime_secret_values_for_artifacts(self) -> set[str]:
+    def runtime_secret_values_for_artifacts(self, workflow_run_id: str | None = None) -> set[str]:
         """Runtime-resolved secrets (e.g. a v3-resolved verification code) redact under the global
         switch alone, regardless of a run's per-workflow mask-secrets opt-in. Covers only
         engine-minted runtime values — customer-configured credential values stay governed by the
-        per-run opt-in, matching the step engine."""
+        per-run opt-in, matching the step engine. With `workflow_run_id`, for a file that a browser
+        writes, also those of every task that used one of the run's browsers."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return set()
         current_context = skyvern_context.current()
-        if current_context is None:
-            return set()
-        return collect_redactable_secret_values({}, otp_values=list(current_context.runtime_secret_values))
+        codes = set(current_context.runtime_secret_values) if current_context is not None else set()
+        if workflow_run_id is not None:
+            for use in self._browser_uses_of_run(workflow_run_id):
+                codes.update(*use.task_codes)
+        return collect_redactable_secret_values({}, otp_values=codes)
 
     def registered_placeholder_ids_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
         """The run's resolvable placeholder ids, so redaction can exempt them by exact value.

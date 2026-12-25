@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import time
 import uuid
@@ -9,6 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, Protocol, TypedDict, TypeGuard, runtime_checkable
 from urllib.parse import urlparse
 
@@ -506,6 +508,7 @@ class RealBrowserState(BrowserState):
         # The crash reaper and the caller whose action just failed both reach for a replacement page
         # at the same moment; single-flight keeps that one page, not one per racer.
         self._reopen_working_page_lock = asyncio.Lock()
+        self._recording_close_lock = asyncio.Lock()
         # Browsers without a persistent-session id cannot use the S3 registry. The state is still
         # the exclusive owner across an in-process remote-driver reconnect, so it retains the
         # trusted registration records until the state itself closes.
@@ -2055,6 +2058,11 @@ class RealBrowserState(BrowserState):
             if stale_context is not None and self._expected_runtime_ends.get(stale_context) == "driver_replacement":
                 self._expected_runtime_ends.pop(stale_context, None)
 
+        def drop_stale_recording() -> None:
+            # Nothing reads it after the replacement. A page close that ran into its time limit can leave it behind.
+            if stale_browser_artifacts is not None and stale_browser_artifacts.har_path:
+                app.AGENT_FUNCTION.on_raw_har_read(stale_browser_artifacts.har_path, stale_pw)
+
         # check_and_fix_state rebuilds through the factory; forward this session's download binding so the
         # creator seam preserves the provider-selected destination on reconnect. The binding is carried
         # forward, never overridden after the fact, so a genuine provider change is not mislabeled.
@@ -2277,6 +2285,7 @@ class RealBrowserState(BrowserState):
         # the snapshot above, so retain that same durable state for later reconnects.
         self._sessionless_init_script_registrations = stale_sessionless_init_script_registrations.copy()
         if stop_stale_before_replacement and not retry_stale_shutdown_after_replacement:
+            drop_stale_recording()
             return
 
         stale_runtime_end_reported = stale_diagnostic is not None or stale_deferred_runtime_end is not None
@@ -2342,22 +2351,40 @@ class RealBrowserState(BrowserState):
 
         stale_driver_shutdown_task = asyncio.create_task(stop_stale_driver())
         stale_driver_shutdown_task.add_done_callback(retry_failed_stale_driver_shutdown)
-        await self._run_bounded_detachable(
-            stale_driver_shutdown_task,
-            BROWSER_CLOSE_TIMEOUT,
-            "stale Playwright driver shutdown after guarded reconnect",
-            # The replacement is already authoritative. The done callback owns any needed
-            # retry, so a stale-driver stop failure must not turn the successful handoff into
-            # a reconnect failure.
-            accept_failure_as_completion=True,
-        )
+        try:
+            await self._run_bounded_detachable(
+                stale_driver_shutdown_task,
+                BROWSER_CLOSE_TIMEOUT,
+                "stale Playwright driver shutdown after guarded reconnect",
+                # The replacement is already authoritative. The done callback owns any needed
+                # retry, so a stale-driver stop failure must not turn the successful handoff into
+                # a reconnect failure.
+                accept_failure_as_completion=True,
+            )
+        finally:
+            drop_stale_recording()
+
+    @staticmethod
+    def _take_network_recording(artifacts: BrowserArtifacts, driver: Playwright | None = None) -> None:
+        if not (path := artifacts.har_path):
+            return
+        if artifacts._network_recording is not None:
+            with contextlib.suppress(OSError):
+                artifacts._network_recording = Path(path).read_bytes()
+        app.AGENT_FUNCTION.on_raw_har_read(path, driver)
+
+    def _recording_close_guard(self) -> contextlib.AbstractAsyncContextManager[None]:
+        # A second close would read the network recording, and stop its driver, while the first one still writes it.
+        if self.browser_artifacts is None or not self.browser_artifacts.har_path:
+            return contextlib.nullcontext()
+        return self._recording_close_lock
 
     async def close_current_open_page(self) -> bool:
         if self.external_browser:
             return False
         context = None
         try:
-            async with asyncio.timeout(BROWSER_CLOSE_TIMEOUT):
+            async with asyncio.timeout(BROWSER_CLOSE_TIMEOUT), self._recording_close_guard():
                 await self._close_all_other_pages()
                 if self.browser_context is not None:
                     context = self.browser_context
@@ -2366,6 +2393,7 @@ class RealBrowserState(BrowserState):
                         await persist_session_cookies(context, artifacts._local_profile_working_dir, strict=True)
                     self._expect_runtime_end("context_recreation", context)
                     await context.close()
+                    self._take_network_recording(artifacts)
                     artifacts._local_profile_context_closed = True
                 self._sessionless_init_script_registrations = []
                 self.browser_context = None
@@ -2544,6 +2572,25 @@ class RealBrowserState(BrowserState):
         )
 
     async def close(
+        self,
+        close_browser_on_completion: bool = True,
+        release_driver: bool | None = None,
+        *,
+        persist_session_state: bool = True,
+    ) -> bool:
+        if not close_browser_on_completion:
+            return await self._close(False, release_driver, persist_session_state=persist_session_state)
+        async with self._recording_close_guard():
+            artifacts, driver = self.browser_artifacts, self.pw
+            try:
+                return await self._close(True, release_driver, persist_session_state=persist_session_state)
+            finally:
+                # A driver that is still writing can recreate the file after deletion. A cancelled close skips the
+                # driver's stop, so the hook gets the driver too, unless the caller keeps it.
+                if artifacts is not None:
+                    self._take_network_recording(artifacts, None if release_driver is False else driver)
+
+    async def _close(
         self,
         close_browser_on_completion: bool = True,
         release_driver: bool | None = None,

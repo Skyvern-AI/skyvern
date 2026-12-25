@@ -2417,9 +2417,9 @@ class RealBrowserManager(BrowserManager):
         if not settings.BROWSER_HAR_RECORDING_ENABLED and not path:
             return b""
         if browser_state:
-            if path and os.path.exists(path=path):
-                with open(path, "rb") as f:
-                    har_data = f.read()
+            artifacts = browser_state.browser_artifacts
+            if path and (har_data := artifacts._network_recording):
+                artifacts._network_recording = None
                 try:
                     inputs_by_run = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_browser(
                         browser_state, workflow_run_id or None
@@ -2473,7 +2473,7 @@ class RealBrowserManager(BrowserManager):
             if not secret_values and not any(inputs_by_run):
                 return browser_log
             # An input can be a part of a sign-in link, which the run's own scrub would then miss.
-            secret_values |= contexts.runtime_secret_values_for_artifacts()
+            secret_values |= contexts.runtime_secret_values_for_artifacts(run_id)
             placeholder_ids = contexts.registered_placeholder_ids_for_run(run_id)
             return await asyncio.to_thread(
                 scrub_shared_console_log, browser_log, secret_values, inputs_by_run, placeholder_ids

@@ -128,6 +128,8 @@ class RecordingPrefixSnapshot(BaseModel):
 class BrowserArtifacts(BaseModel):
     video_artifacts: list[VideoArtifact] = []
     har_path: str | None = None
+    # None means a run has taken the recording.
+    _network_recording: bytes | None = PrivateAttr(default=b"")
     traces_dir: str | None = None
     browser_session_dir: str | None = None
     _credential_profile_writer: Literal["chrome", "msedge", "stealth-chromium"] | None = PrivateAttr(default=None)

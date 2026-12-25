@@ -20,6 +20,7 @@ from cachetools import TTLCache
 from pydantic.deprecated.json import pydantic_encoder
 
 from skyvern.config import settings
+from skyvern.exceptions import WorkflowRunContextNotInitialized
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import FILE_EXTENTSION_MAP
@@ -151,7 +152,7 @@ def _all_runs_artifact_secret_values(artifact_type: ArtifactType | None, workflo
     )
     long_values = {value for value in values if len(value) >= MIN_UNANCHORED_SECRET_LENGTH}
     if artifact_type in (ArtifactType.HAR, ArtifactType.BROWSER_CONSOLE_LOG):
-        long_values |= app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
+        long_values |= app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts(workflow_run_id)
     return long_values
 
 
@@ -175,34 +176,38 @@ def _placeholder_ids_for_run(workflow_run_id: str | None) -> frozenset[str]:
 
 class _HarRedactionInputs(NamedTuple):
     secret_values: set[str]
-    saved_values: set[str]
+    saved_values: set[str] | None
     placeholder_ids: frozenset[str]
 
 
-def _har_redaction_inputs(workflow_run_id: str | None) -> _HarRedactionInputs | None:
+def _har_redaction_inputs(workflow_run_id: str | None, data: bytes) -> _HarRedactionInputs | None:
     """What a HAR scrub needs from the run, or None when the HAR is stored as is."""
-    saved_values: set[str] = set()
+    if data == REDACTION_FAILED_STUB:
+        return None
+    started = time.thread_time()
     try:
-        resolved_workflow_run_id = _resolve_redaction_workflow_run_id(workflow_run_id)
-        if app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled(resolved_workflow_run_id):
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(resolved_workflow_run_id)
-            saved_values.update(app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(resolved_workflow_run_id))
+        workflow_run_id = _resolve_redaction_workflow_run_id(workflow_run_id)
+        if (
+            settings.ENABLE_SECRET_ARTIFACT_REDACTION
+            and workflow_run_id is not None
+            and app.WORKFLOW_CONTEXT_MANAGER.redaction_inputs_for_run(workflow_run_id) is None
+        ):
+            raise WorkflowRunContextNotInitialized(workflow_run_id=workflow_run_id)
+        if app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled(workflow_run_id):
+            secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(
+                workflow_run_id
+            ) | app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts(workflow_run_id)
+            saved_values = app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(
+                workflow_run_id, whole_browser_except=secret_values
+            )
+        elif settings.ENABLE_SECRET_ARTIFACT_REDACTION and settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS:
+            secret_values = _all_runs_artifact_secret_values(ArtifactType.HAR, workflow_run_id)
+            saved_values = app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(
+                workflow_run_id, whole_browser_except=secret_values
+            )
         else:
-            _warn_if_run_context_missing(ArtifactType.HAR, resolved_workflow_run_id)
-            # Opted-out runs get the header, cookie and named-field scrub under the global switch, plus
-            # runtime-resolved secrets (e.g. verification codes) and, under the all-runs switch, long values and
-            # saved credential values of any length.
-            if settings.ENABLE_SECRET_ARTIFACT_REDACTION and settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS:
-                try:
-                    secret_values = _all_runs_artifact_secret_values(ArtifactType.HAR, resolved_workflow_run_id)
-                    saved_values.update(
-                        app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(resolved_workflow_run_id)
-                    )
-                except Exception:
-                    LOG.warning("Secret lookup failed; storing HAR with the runtime-code scrub", exc_info=True)
-                    secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-            else:
-                secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
+            secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts(workflow_run_id)
+            saved_values = set()
             if (
                 not settings.ENABLE_SECRET_ARTIFACT_REDACTION
                 and not secret_values
@@ -212,10 +217,15 @@ def _har_redaction_inputs(workflow_run_id: str | None) -> _HarRedactionInputs | 
     except Exception:
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return None
-        # The header, cookie and named-field scrub needs no run data, so a failed lookup keeps it.
-        LOG.warning("Secret lookup failed; storing HAR with the name-based scrub only", exc_info=True)
-        return _HarRedactionInputs(set(), set(), frozenset())
-    return _HarRedactionInputs(secret_values, saved_values, _placeholder_ids_for_run(resolved_workflow_run_id))
+        _log_withheld(
+            "Secret lookup failed; withholding artifact data",
+            ArtifactType.HAR,
+            data,
+            started,
+            workflow_run_id=workflow_run_id,
+        )
+        return _HarRedactionInputs(set(), None, frozenset())
+    return _HarRedactionInputs(secret_values, saved_values, _placeholder_ids_for_run(workflow_run_id))
 
 
 def _scrub_har(data: bytes, inputs: _HarRedactionInputs | None) -> bytes:
@@ -223,6 +233,8 @@ def _scrub_har(data: bytes, inputs: _HarRedactionInputs | None) -> bytes:
         data = redact_har_bytes(data, set())
     if inputs is None:
         return data
+    if inputs.saved_values is None:
+        return REDACTION_FAILED_STUB
     started = time.thread_time()
     try:
         return redact_har_bytes(
@@ -238,13 +250,16 @@ def _scrub_har(data: bytes, inputs: _HarRedactionInputs | None) -> bytes:
         return REDACTION_FAILED_STUB
 
 
-def _log_withheld(message: str, artifact_type: ArtifactType | None, data: bytes, started: float) -> None:
+def _log_withheld(
+    message: str, artifact_type: ArtifactType | None, data: bytes, started: float, **context: str | None
+) -> None:
     LOG.warning(
         message,
         artifact_type=artifact_type,
         size_bytes=len(data),
         cpu_seconds=round(time.thread_time() - started, 3),
         exc_info=True,
+        **context,
     )
 
 
@@ -360,7 +375,9 @@ def _text_redaction_inputs(
             elif artifact_type == ArtifactType.BROWSER_CONSOLE_LOG:
                 # Runtime-resolved secrets (e.g. verification codes) still redact from browser
                 # diagnostics under the global switch alone, matching the workflow-finalization floor.
-                secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
+                secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts(
+                    resolved_workflow_run_id
+                )
             else:
                 return None
             if not secret_values and not skyvern_context.multi_field_totp_masking_task_ids():
@@ -401,7 +418,7 @@ def scrub_run_bytes_sync(
     With `defer_stored_copy_scrubs`, the caller runs the scrubs of `stored_copy_scrub` itself, later.
     """
     if kind == ArtifactType.HAR:
-        return _scrub_har(data, _har_redaction_inputs(workflow_run_id))
+        return _scrub_har(data, _har_redaction_inputs(workflow_run_id, data))
     data = _redact_known_secret_values(kind, data, workflow_run_id)
     if defer_stored_copy_scrubs or (scrub := stored_copy_scrub(kind, workflow_run_id)) is None:
         return data
@@ -428,7 +445,7 @@ async def scrub_run_bytes(kind: ArtifactType, data: bytes, workflow_run_id: str 
     # A HAR can be tens of MB and its scrub parses and re-serializes the whole JSON. The run's secret
     # sets are read on the event loop, which owns them; only the scrub runs in the thread.
     if kind == ArtifactType.HAR:
-        return await asyncio.to_thread(_scrub_har, data, _har_redaction_inputs(workflow_run_id))
+        return await asyncio.to_thread(_scrub_har, data, _har_redaction_inputs(workflow_run_id, data))
     data = _redact_known_secret_values(kind, data, workflow_run_id)
     scrub = stored_copy_scrub(kind, workflow_run_id)
     if scrub is None:
