@@ -2955,6 +2955,7 @@ class BaseTaskBlock(Block):
     # The author's templates as first seen: a re-executed block renders its already-rendered fields again.
     _raw_templates: dict[str, str] = PrivateAttr(default_factory=dict)
     _page_derived_renders: dict[str, PageDerivedRender] = PrivateAttr(default_factory=dict)
+    _prerendered_renders: dict[str, PageDerivedRender] = PrivateAttr(default_factory=dict)
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -2979,6 +2980,14 @@ class BaseTaskBlock(Block):
     def page_derived_renders(self) -> dict[str, PageDerivedRender]:
         return self._page_derived_renders
 
+    def record_page_derived_render(self, field: str, render: PageDerivedRender) -> None:
+        self._page_derived_renders[field] = render
+
+    def record_prerendered_field(self, field: str, render: PageDerivedRender) -> None:
+        """``field`` arrives already rendered, with ``render`` as its record: Task V3 runs it as it is, since a second
+        render would neither match that record nor know which of its text came from a page."""
+        self._prerendered_renders[field] = render
+
     def _render_goal_field(self, field: str, value: str, workflow_run_context: WorkflowRunContext) -> str:
         # Recorded on every engine: after the first render the field holds rendered page text, which a later
         # Task V3 render of the same block must not mistake for the customer's template.
@@ -2986,6 +2995,9 @@ class BaseTaskBlock(Block):
         # Only Task V3 reads the capture; the engine resolves here exactly as it does at dispatch.
         if self.resolve_engine(workflow_run_context.workflow_run_id) != RunEngine.skyvern_v3:
             return self.render_templatable_field(field, value, workflow_run_context)
+        if (prerendered := self._prerendered_renders.get(field)) is not None:
+            self._page_derived_renders[field] = prerendered
+            return value
 
         def capture(env: SandboxedEnvironment, template_data: dict[str, Any], primary: str) -> None:
             try:

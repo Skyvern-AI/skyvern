@@ -186,6 +186,7 @@ if TYPE_CHECKING:
         WorkflowRunStatus,
     )
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
+    from skyvern.forge.taskv3.goal_composition import GoalSources
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
@@ -1874,6 +1875,7 @@ class AgentFunction:
         organization_id: str | None,
         step: Step | None,
         declaring: bool = False,
+        goal_sources: GoalSources | None = None,
     ) -> AnswerBasisAudit | None:
         return None
 

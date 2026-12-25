@@ -987,8 +987,10 @@ _CANDIDATE_HOLD_SKIP = "queued before the held download facts above were shown; 
 JUSTIFY_HOLD_MESSAGE = (
     "verdict held once: a terminated verdict needs a rule written in the goal, its criteria or these instructions, "
     "or text on the page, that prevents the task. If you can quote it, finish again with the status the goal's text "
-    "gives this outcome (terminated if it gives none) and the verdict will stand. If you cannot, nothing prevents "
-    "the task: continue it. If a field the form requires has no value in the data, finish again and name that field."
+    "gives this outcome (terminated if it gives none) and the verdict will stand. If a field the form requires has no "
+    "value in the data and the fill rules do not let you enter one, finish again naming that field and why: the "
+    "instructions forbid generating it, nothing gives or allows it, or it is a kind never generated. Otherwise "
+    "nothing prevents the task: continue it."
 )
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
 FILE_LANDED_HOLD_MESSAGE = (
