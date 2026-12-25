@@ -947,7 +947,7 @@ async def execute_computer_use_agent(
     # The model's free text can quote a secret an app echoed on screen, and it goes on to the log, output and webhook.
     answer = redact_for_run(task, ending.answer) if ending.answer else None
     reason = redact_for_run(task, ending.reason) if ending.reason else None
-    LOG.info("Computer use agent ended", task_id=task.task_id, status=ending.status, reason=reason)
+    LOG.info("Computer use agent ended", task_id=task.task_id, status=ending.status, failure_reason=reason)
     step = await records.end(ending)
     status = TASK_STATUSES[ending.status]
     try:

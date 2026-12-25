@@ -10011,7 +10011,13 @@ class WorkflowService:
             raise
         except Exception as error:
             if isinstance(error, SkyvernHTTPException) and error.status_code in (402, 403):
-                LOG.info("Workflow run refused at admission", workflow_run_id=workflow_run_id, reason=str(error))
+                LOG.info(
+                    "Workflow run refused at admission",
+                    workflow_run_id=workflow_run_id,
+                    error_type=type(error).__name__,
+                    status_code=error.status_code,
+                    failure_reason=str(error),
+                )
             else:
                 LOG.exception("Workflow run admission failed", workflow_run_id=workflow_run_id)
             failed_run = await self._mark_workflow_run_as_failed_for_dispatch(

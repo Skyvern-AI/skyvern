@@ -31,6 +31,7 @@ from skyvern.forge.log_redaction import (
     is_proxy_observability_key,
     is_sensitive_key,
     is_url_log_key,
+    llm_response_log_metadata,
     redact_bearer_tokens_in_text,
     redact_proxy_observability_value,
     redact_sensitive_fields,
@@ -1274,6 +1275,74 @@ def redact_bearer_tokens(logger: logging.Logger, method_name: str, event_dict: E
     return event_dict
 
 
+# What a page, a customer, or a model wrote during a run. A line keeps the type and size; the text stays in the run's
+# own records.
+_RUN_TEXT_LOG_KEYS = frozenset(
+    {
+        "data_extraction_goal",
+        "display_reason",
+        "error_code_mapping",
+        "evaluation_error",
+        "extracted_information",
+        "extraction_block_result",
+        "extraction_goal_preview",
+        "failure_reason",
+        "intention",
+        "loop_values",
+        "marker",
+        "navigation_goal",
+        "navigation_payload",
+        "prompt",
+        "raw_reason",
+        "reasoning",
+        "termination_reason",
+        "thoughts",
+        "user_errors",
+        "user_prompt",
+    }
+)
+_PAGE_ELEMENT_LOG_KEYS = frozenset({"element", "element_dict", "elements"})
+
+
+def _is_log_metadata(value: object) -> bool:
+    """Whether the call has logged type and size itself, for a changed field as {"old": metadata, "new": metadata}."""
+    if not isinstance(value, dict):
+        return False
+    if value.keys() == {"old", "new"}:
+        return all(_is_log_metadata(item) for item in value.values())
+    sizes = dict(value)
+    return (
+        sizes.pop("response_type", None) in ("dict", "list", "str", "int", "float", "bool", "NoneType")
+        and sizes.keys() <= {"response_keys_count", "response_length"}
+        and all(isinstance(size, int) for size in sizes.values())
+    )
+
+
+def _without_run_text(key: object, value: Any) -> Any:
+    if key in _RUN_TEXT_LOG_KEYS and value is not None and not isinstance(value, bool):
+        return value if _is_log_metadata(value) else llm_response_log_metadata(value)
+    if isinstance(value, dict):
+        if key in _PAGE_ELEMENT_LOG_KEYS:
+            return {name: value[name] for name in ("id", "tagName") if name in value}
+        return {name: _without_run_text(name, item) for name, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return type(value)(_without_run_text(key, item) for item in value)
+    return value
+
+
+def replace_run_text(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
+    """Replace the text of a run by its type and size in the fields above, at any depth.
+
+    Runs after ``redact_sensitive_event_fields``, which has turned models into dicts and broken every cycle.
+    """
+    for key, value in list(event_dict.items()):
+        try:
+            event_dict[key] = _without_run_text(key, value)
+        except Exception:
+            event_dict[key] = REDACTED
+    return event_dict
+
+
 # Free-text fields that carry a failing request's URL: Playwright and aiohttp errors and rendered tracebacks.
 _URL_TEXT_LOG_KEYS = frozenset({"error", "exception", "error_message", "failure_reason"})
 _PRINTED_OBJECT_LOG_KEYS = frozenset({"locator", "element"})
@@ -1868,6 +1937,7 @@ def setup_logger() -> None:
         ]
         + additional_processors
         + [
+            replace_run_text,
             # Models and containers must be normalized before value scrubbing;
             # capture only copied, scrubbed values for later artifact serialization.
             redact_registered_secrets,
@@ -1899,6 +1969,7 @@ def setup_logger() -> None:
                 add_error_processor,
                 structlog.processors.format_exc_info,
                 redact_sensitive_event_fields,
+                replace_run_text,
                 strip_url_query_strings,
             ]
             + foreign_msg_chain,

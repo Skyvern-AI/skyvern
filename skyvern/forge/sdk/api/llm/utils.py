@@ -16,6 +16,7 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from PIL import Image
 
 from skyvern.constants import MAX_DECODED_IMAGE_PIXELS, MAX_IMAGE_BLOCKS, MAX_TOTAL_DECODED_IMAGE_PIXELS
+from skyvern.forge.log_redaction import llm_response_log_metadata  # noqa: F401
 from skyvern.forge.sdk.api.llm import commentjson
 from skyvern.forge.sdk.api.llm.exceptions import (
     EmptyLLMResponseError,
@@ -332,16 +333,6 @@ def llm_error_log_metadata(error: BaseException) -> dict[str, str]:
     metadata = exception_log_fields(error)
     if (cause_name := cause_type_name(error)) is not None:
         metadata["cause_type"] = cause_name
-    return metadata
-
-
-def llm_response_log_metadata(response: Any) -> dict[str, str | int]:
-    """Return content-free metadata suitable for logging an LLM response."""
-    metadata: dict[str, str | int] = {"response_type": type(response).__name__}
-    if isinstance(response, dict):
-        metadata["response_keys_count"] = len(response)
-    elif isinstance(response, (list, str)):
-        metadata["response_length"] = len(response)
     return metadata
 
 

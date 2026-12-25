@@ -141,23 +141,31 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     # after their routes go, because a POST that 404s still logs its body.
     re.compile(r"^POST /v1/(?:workflow/copilot|ember)/.+$"),
 )
+# These take an agent's definition or a text for one, and the answer to a refused request quotes it. The folder route
+# answers with the whole agent, too.
+_DEFINITION_ENDPOINT_PATTERNS = (
+    re.compile(r"^POST /(?:api/)?v1/workflows(?:/[^/]+)?(?:/validate)?$"),
+    re.compile(r"^PUT /(?:api/)?v1/workflows/[^/]+(?:/folder)?$"),
+    re.compile(r"^POST /(?:api/)?v1/(?:(?:prompts|suggest)/[^/]+|generate/task|feedback|utilities/curl-to-http)$"),
+)
 # Run routes carry the run's inputs and outputs, so their bodies are logged fail-closed: only ids, status, error
 # detail, timing and run settings keep their values, URLs keep only query names, and every other value is blanked.
 _RUN_PAYLOAD_ENDPOINT_PATTERNS = (
+    *_DEFINITION_ENDPOINT_PATTERNS,
     re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?run/(?:tasks|agents|workflows)(?:/.*)?$"),
     re.compile(r"^POST /api/v[12]/(?:otp-bound/)?tasks$"),
     re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?workflows/[^/]+/run$"),
     re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?workflows/runs/[^/]+/(?:retry|continue)$"),
     re.compile(r"^POST /(?:api/)?v1/sdk/run_action$"),
-    re.compile(r"^POST /(?:api/)?v1/scripts/[^/]+/run$"),
+    re.compile(r"^POST /(?:api/)?v1/scripts/[^/]+/(?:run|blocks|review)$"),
     re.compile(r"^POST /(?:api/)?v1/workflow_run_groups$"),
+    re.compile(r"^POST /(?:api/)?v1/desktop-machines/[^/]+/workflow-runs$"),
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/workflows/[^/]+/schedules(?:/.*)?$"),
     re.compile(r"^POST /(?:api/)?v1/webhook/trigger/[^/]+$"),
-    # Webhook replays return the run's delivered payload, and output summaries take and return run output.
+    # Webhook replays return the run's delivered payload.
     re.compile(r"^POST /(?:api/)?v1/(?:runs|tasks)/[^/]+/retry_webhook$"),
     # The removed /internal/test-webhook stays listed: a POST that 404s still logs its body.
     re.compile(r"^POST /(?:api/)?v1/internal/(?:runs/[^/]+/)?test-webhook$"),
-    re.compile(r"^POST /(?:api/)?v1/prompts/summarize-output$"),
 )
 _RUN_PAYLOAD_KEPT_KEYS = frozenset(
     {
@@ -555,12 +563,23 @@ def _is_sensitive_endpoint(request: Request) -> bool:
     )
 
 
-def _is_run_payload_endpoint(request: Request) -> bool:
+def _matches_endpoint(request: Request, patterns: tuple[re.Pattern[str], ...]) -> bool:
     # register_agent_route_aliases serves every /workflows route under /agents with the same handler, so the
     # patterns are matched against the /workflows spelling of the path.
     path = "/".join("workflows" if segment == "agents" else segment for segment in request.url.path.split("/"))
     endpoint = f"{request.method.upper()} {path.rstrip('/')}"
-    return any(pattern.fullmatch(endpoint) for pattern in _RUN_PAYLOAD_ENDPOINT_PATTERNS)
+    return any(pattern.fullmatch(endpoint) for pattern in patterns)
+
+
+def _is_run_payload_endpoint(request: Request) -> bool:
+    return _matches_endpoint(request, _RUN_PAYLOAD_ENDPOINT_PATTERNS)
+
+
+def _detail_quotes_text(request: Request, status_code: int | None) -> bool:
+    """Whether the ``detail`` of an answer can quote the page, a typed value or the definition that was refused."""
+    if request.url.path.rstrip("/").endswith("/sdk/run_action"):
+        return True
+    return status_code in (None, 400, 422) and _matches_endpoint(request, _DEFINITION_ENDPOINT_PATTERNS)
 
 
 def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = None) -> typing.Any:
@@ -616,7 +635,7 @@ def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> s
     return text
 
 
-def _redact_loggable_body(text: str, *, run_payload: bool = False) -> str:
+def _redact_loggable_body(text: str, *, run_payload: bool = False, keep_detail: bool = True) -> str:
     try:
         parsed = json.loads(text)
     except (ValueError, TypeError):
@@ -626,6 +645,8 @@ def _redact_loggable_body(text: str, *, run_payload: bool = False) -> str:
         return REDACTED
     try:
         if run_payload:
+            if not keep_detail and isinstance(parsed, dict) and "detail" in parsed:
+                parsed["detail"] = REDACTED
             # Always re-serialize: json.loads keeps only the last of duplicate keys, so the raw text can hold more.
             return json.dumps(redact_sensitive_fields(_blank_run_payload_fields(_RUN_PAYLOAD_ROOT, parsed)))
         redacted = redact_sensitive_fields(parsed)
@@ -641,7 +662,9 @@ def _is_loggable_content_type(content_type: str | None) -> bool:
     return any(content_type.startswith(prefix) for prefix in _LOGGABLE_CONTENT_TYPES)
 
 
-def _sanitize_response_body(request: Request, body_str: str | None, content_type: str | None) -> str:
+def _sanitize_response_body(
+    request: Request, body_str: str | None, content_type: str | None, status_code: int | None = None
+) -> str:
     if _is_sensitive_endpoint(request):
         return REDACTED
     if body_str is None:
@@ -650,7 +673,11 @@ def _sanitize_response_body(request: Request, body_str: str | None, content_type
         return ""
     if not _is_loggable_content_type(content_type):
         return _BINARY_PLACEHOLDER
-    text = _redact_loggable_body(body_str, run_payload=_is_run_payload_endpoint(request))
+    text = _redact_loggable_body(
+        body_str,
+        run_payload=_is_run_payload_endpoint(request),
+        keep_detail=not _detail_quotes_text(request, status_code),
+    )
     if len(text) > _MAX_BODY_LENGTH:
         return text[:_MAX_BODY_LENGTH] + "...[truncated]"
     return text
@@ -879,7 +906,7 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
     raw_response_body = await _get_response_body_str(response)
     _log_request(
         response.status_code,
-        _sanitize_response_body(request, raw_response_body, resp_content_type),
+        _sanitize_response_body(request, raw_response_body, resp_content_type, response.status_code),
         method=http_method,
         path=url_path,
         client_ip=client_ip,

@@ -371,7 +371,7 @@ async def _run_sdk_action(
             LOG.warning(
                 "SDK action failed",
                 action_type=action.type,
-                error=e.reason,
+                failure_reason=e.reason,
             )
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=e.reason)
         except ScreenshotTargetClosed as e:

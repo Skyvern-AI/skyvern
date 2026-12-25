@@ -294,7 +294,7 @@ class SkyvernElement:
         self._rect: FloatRect | None = None
 
     def __repr__(self) -> str:
-        return f"SkyvernElement({str(self.__static_element)})"
+        return f"SkyvernElement(id={self.__static_element.get('id')}, tagName={self.__static_element.get('tagName')})"
 
     def build_HTML(self, need_trim_element: bool = True, need_skyvern_attrs: bool = True) -> str:
         element_dict = self.get_element_dict()
