@@ -4,6 +4,7 @@ import { nanoid } from "nanoid";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import { toast } from "./ui/use-toast";
+import { SECRET_HEADER_MASK } from "@/util/secretHeaders";
 
 export type KeyValueInputProps = {
   value: Record<string, string> | string | null;
@@ -215,6 +216,10 @@ function KeyValueInput({
             placeholder="Value"
             value={pair.value}
             readOnly={readOnly}
+            onSelect={(e) => {
+              // A hidden value can only be replaced as a whole.
+              if (pair.value === SECRET_HEADER_MASK) e.currentTarget.select();
+            }}
             onChange={(e) => {
               setPairs((prev) =>
                 prev.map((p) =>

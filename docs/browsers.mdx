@@ -463,6 +463,8 @@ curl -X POST "https://api.skyvern.com/v1/run/tasks" \
   }'
 ```
 
+When you run a saved agent, you can keep the header on it instead: add it under **CDP Connect Headers** in **Agent Settings**, and runs that leave out `cdp_connect_headers` use it.
+
 <Warning>
 `--tunnel` needs an API key from `--api-key`, `SKYVERN_BROWSER_SERVE_API_KEY` or `SKYVERN_API_KEY`, and the CLI refuses to start a tunnel without one: anyone with the tunnel URL would control your browser and every account signed in to it.
 </Warning>
