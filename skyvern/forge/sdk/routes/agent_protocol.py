@@ -3751,7 +3751,7 @@ async def convert_curl_to_http(
     except Exception as e:
         LOG.error(
             "Failed to convert curl command",
-            error=str(e),
+            error_type=type(e).__name__,
             organization_id=current_org.organization_id,
         )
         raise HTTPException(status_code=400, detail=f"Failed to convert curl command: {str(e)}")
