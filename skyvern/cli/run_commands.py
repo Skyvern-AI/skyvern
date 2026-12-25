@@ -35,6 +35,7 @@ from skyvern._cli_bootstrap import prepare_cli_runtime
 from skyvern.cli.commands._output import output_error
 from skyvern.cli.commands._tty import is_interactive
 from skyvern.cli.console import console
+from skyvern.cli.core.ports import get_pids_on_port
 from skyvern.cli.core.result import set_concise_responses
 from skyvern.utils import detect_os
 from skyvern.utils.env_paths import (
@@ -315,18 +316,6 @@ async def _run_mcp_with_cleanup(run_async: Any, *, browser_extension: bool = Fal
             _mcp_cleanup_in_progress = False
             if _mcp_main_task is current_task:
                 _mcp_main_task = None
-
-
-def get_pids_on_port(port: int) -> list[int]:
-    """Return a list of PIDs listening on the given port."""
-    pids = []
-    try:
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.laddr and conn.laddr.port == port and conn.pid:
-                pids.append(conn.pid)
-    except Exception:
-        pass
-    return list(set(pids))
 
 
 def kill_pids(pids: list[int]) -> None:

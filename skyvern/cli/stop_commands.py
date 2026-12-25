@@ -7,6 +7,7 @@ from rich.panel import Panel
 
 from .commands._output import emit_tool_result
 from .console import console
+from .core.ports import get_pids_on_port
 
 stop_app = typer.Typer(help="Commands to stop Skyvern services.")
 
@@ -27,18 +28,6 @@ def _emit_stop_result(
         },
         json_output=True,
     )
-
-
-def get_pids_on_port(port: int) -> List[int]:
-    """Return a list of PIDs listening on the given port."""
-    pids = []
-    try:
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.laddr and conn.laddr.port == port and conn.pid and conn.status == psutil.CONN_LISTEN:
-                pids.append(conn.pid)
-    except Exception:
-        pass
-    return list(set(pids))
 
 
 def kill_pids(pids: List[int], service_name: str, *, quiet: bool = False) -> bool:

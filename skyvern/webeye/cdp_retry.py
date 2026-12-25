@@ -72,6 +72,13 @@ def _is_retryable_pinned_connect_error(exc: Exception) -> bool:
     return isinstance(exc, EOFError) or (isinstance(exc, InvalidHandshake) and isinstance(exc.__cause__, EOFError))
 
 
+def _refused_http_status(exc: Exception) -> int | None:
+    refusal = exc.__cause__ if isinstance(exc, CdpDiscoveryError) else exc
+    response = getattr(refusal, "response", None)
+    status_code = getattr(response, "status_code", None)
+    return status_code if isinstance(status_code, int) else None
+
+
 def _is_retryable_discovery_error(exc: Exception) -> bool:
     if not isinstance(exc, CdpDiscoveryError):
         return False
@@ -80,9 +87,8 @@ def _is_retryable_discovery_error(exc: Exception) -> bool:
         return True
     if not isinstance(cause, InvalidHandshake):
         return False
-    response = getattr(cause, "response", None)
-    status_code = getattr(response, "status_code", None)
-    return isinstance(status_code, int) and 500 <= status_code < 600
+    status_code = _refused_http_status(exc)
+    return status_code is not None and 500 <= status_code < 600
 
 
 def _has_transport_substring(exc: BaseException) -> bool:
@@ -207,6 +213,15 @@ class _PinnedCdpRelay:
         }
         try:
             _, pending = await asyncio.wait(directions, return_when=asyncio.FIRST_COMPLETED)
+            browser_ended = self._upstream.protocol.close_code is not None
+            ended = (self._upstream if browser_ended else downstream).protocol
+            LOG.info(
+                "CDP relay connection ended",
+                ended_by="browser" if browser_ended else "driver",
+                close_code=ended.close_code,
+                # An address in a close reason can hold a key in its query.
+                close_reason=str(ended.close_rcvd or "no close message").partition("?")[0],
+            )
             for task in pending:
                 task.cancel()
             await asyncio.gather(*directions, return_exceptions=True)
@@ -351,7 +366,15 @@ async def connect_over_cdp_with_retry(
             is_cdp_error = is_cdp_connection_error(e, selection)
             is_discovery_connection_error = _is_retryable_discovery_error(e)
             is_retryable_error = is_resolution_error or is_cdp_error or is_discovery_connection_error
+            http_status = _refused_http_status(e)
             if not is_retryable_error or attempt == max_attempts:
+                if http_status is not None:
+                    LOG.warning(
+                        "CDP connection refused",
+                        # The name of a query's parameter can be a key too.
+                        browser_address=browser_address_for_logs.partition("?")[0],
+                        http_status=http_status,
+                    )
                 if not is_retryable_error and connect_started and _is_selected_engine_error(e, selection):
                     raise BrowserCdpAcquisitionError(_CDP_ACQUISITION_DIAGNOSTIC) from None
                 if log_browser_address is not None:
@@ -366,6 +389,7 @@ async def connect_over_cdp_with_retry(
                 max_attempts=max_attempts,
                 backoff_seconds=backoff,
                 error_type=type(e).__name__,
+                http_status=http_status,
                 browser_engine=selection.name if selection is not None else None,
             )
             await _sleep(backoff)
