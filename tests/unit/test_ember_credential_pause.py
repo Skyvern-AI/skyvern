@@ -40,6 +40,7 @@ from fastapi import BackgroundTasks, HTTPException, status
 from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
+from skyvern.cli.core.browser_ops import get_observe_document_id
 from skyvern.config import settings
 from skyvern.exceptions import HttpException as VaultHttpException
 from skyvern.forge import app
@@ -53,6 +54,7 @@ from skyvern.forge.sdk.ember import credential_pause as credential_pause_module
 from skyvern.forge.sdk.ember import credential_resolution
 from skyvern.forge.sdk.ember import enforcement as enforcement_module
 from skyvern.forge.sdk.ember import human_input_wait as human_input_wait_module
+from skyvern.forge.sdk.ember import one_time_code_entry as one_time_code_entry_module
 from skyvern.forge.sdk.ember import tools as tools_module
 from skyvern.forge.sdk.ember.agent import (
     _finalize_result_with_blocker_override,
@@ -123,7 +125,10 @@ from skyvern.forge.sdk.ember.tools import credential_fill as credential_fill_mod
 from skyvern.forge.sdk.ember.tools._shared import TOTAL_TIMEOUT_SECONDS, _ember_seconds_remaining
 from skyvern.forge.sdk.ember.tools.credential_fill import _request_credential
 from skyvern.forge.sdk.ember.tools.guardrails import _authority_tool_error
+from skyvern.forge.sdk.ember.tools.scouting import _clean_element_fingerprint, _element_fingerprint_expression
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
+from skyvern.forge.sdk.encrypt import Encryptor
+from skyvern.forge.sdk.encrypt.bootstrap import create_aes_gcm_encryptor
 from skyvern.forge.sdk.forge_log import setup_logger
 from skyvern.forge.sdk.routes import ember as ember_routes
 from skyvern.forge.sdk.routes.ember import (
@@ -152,9 +157,11 @@ from skyvern.forge.sdk.schemas.ember import (
     EmberStreamMessageType,
 )
 from skyvern.forge.sdk.schemas.ember_turn_outcome import ResponseKind, TurnOutcome
+from skyvern.forge.sdk.workflow import runtime_secret_bridge
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.credential_release import saved_site_urls
-from tests.unit.conftest import make_ember_context
+from skyvern.utils.secret_scrub import clear_session_scrub_values, read_session_scrub_values
+from tests.unit.conftest import chromium_context, make_ember_context, requires_chromium
 from tests.unit.ember_test_helpers import make_missing_credential_ask_contract, wire_credential_vault
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import ScopedTime
@@ -1425,23 +1432,15 @@ def test_ember_seconds_remaining_credits_pause_time() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_transport_not_ready_when_client_does_not_support_pause() -> None:
+@pytest.mark.parametrize("client_supports", [False, True])
+def test_transport_ready_follows_client_support(client_supports: bool) -> None:
     ctx = make_ember_context()
+    ctx.client_supports_credential_pause = client_supports
     ctx.latest_diagnosis_repair_contract = make_missing_credential_ask_contract()
     ctx.request_policy = RequestPolicy()
     config = EmberConfig(credential_pause_enabled=True)
 
-    assert credential_pause_module.credential_pause_transport_ready(ctx, config) is False
-
-
-def test_transport_ready_once_client_support_is_set() -> None:
-    ctx = make_ember_context()
-    ctx.client_supports_credential_pause = True
-    ctx.latest_diagnosis_repair_contract = make_missing_credential_ask_contract()
-    ctx.request_policy = RequestPolicy()
-    config = EmberConfig(credential_pause_enabled=True)
-
-    assert credential_pause_module.credential_pause_transport_ready(ctx, config) is True
+    assert credential_pause_module.credential_pause_transport_ready(ctx, config) is client_supports
 
 
 @pytest.mark.asyncio
@@ -1932,15 +1931,34 @@ def test_overlapping_waits_credit_only_the_time_someone_was_answering() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_ask_issued_while_a_card_is_open_opens_no_second_card(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("arguments", "answered"),
+    [
+        ({}, "connected"),
+        ({"credential_id": "cred_1", "code_field_selector": "#otp"}, "saved_without_authenticator"),
+    ],
+    ids=["pick", "one_time_code"],
+)
+async def test_an_ask_issued_while_a_card_is_open_opens_no_second_card(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, str], answered: str
+) -> None:
     response_key = credential_response_cache_key("org-1", "chat-1", "turn-1")
     ctx = _tool_ctx(monkeypatch, _SlowAnswerCache(response_key, 0.2, "connected"))
-    _stub_credential_lookup(monkeypatch, _make_credential())
+    if arguments:
+        wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
+    else:
+        _stub_credential_lookup(monkeypatch, _make_credential())
 
-    results = await asyncio.gather(_call_ask_tool(ctx), _call_ask_tool(ctx))
-    refused = next(result for result in results if result["status"] == "already_asked")
+    async def slow_binding(*_args: object) -> str:
+        await asyncio.sleep(0.05)
+        return "no code field"
 
-    assert sorted(result["status"] for result in results) == ["already_asked", "connected"]
+    monkeypatch.setattr(credential_fill_module, "_bind_one_time_code_challenge", slow_binding)
+
+    results = await asyncio.gather(_call_ask_tool(ctx, **arguments), _call_ask_tool(ctx, **arguments))
+    refused = next((result for result in results if result["status"] == "already_asked"), {})
+
+    assert sorted(result["status"] for result in results) == ["already_asked", answered]
     assert "outcome" not in refused
     assert [card.resume_token for card in _sent_cards(ctx)] == ["tok-1"]
 
@@ -2528,13 +2546,22 @@ def _sent_resolutions(ctx: EmberContext) -> list[EmberCredentialPauseResolvedUpd
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("totp_after_save", "expected_status"),
-    [(None, "saved_without_authenticator"), ("fake-seed", "authenticator_added")],
+    ("totp_after_save", "expected_status", "code_field_selector"),
+    [
+        (None, "saved_without_authenticator", None),
+        ("fake-seed", "authenticator_added", None),
+        (None, "saved_without_authenticator", "#otp-0"),
+    ],
 )
 async def test_a_credential_with_no_authenticator_raises_an_update_card_naming_it(
-    monkeypatch: pytest.MonkeyPatch, totp_after_save: str | None, expected_status: str
+    monkeypatch: pytest.MonkeyPatch, totp_after_save: str | None, expected_status: str, code_field_selector: str | None
 ) -> None:
-    """The update answer grants nothing, and success is read from the saved record, not from the answer."""
+    """The update answer grants nothing, success is read from the saved record, and an unbound code field is said."""
+
+    async def no_binding(*_args: Any) -> str:
+        return "`#otp-0` takes at most 1 characters, fewer than a code has."
+
+    monkeypatch.setattr(credential_fill_module, "_bind_one_time_code_challenge", no_binding)
     cache = _FakeCache()
     ctx = _tool_ctx(monkeypatch, cache)
     credential = wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
@@ -2557,14 +2584,16 @@ async def test_a_credential_with_no_authenticator_raises_an_update_card_naming_i
     policy_before = deepcopy(ctx.request_policy)
     ctx.stream.send = AsyncMock(side_effect=_answer_each_card(cache, [("connected", "cred_1")]))
 
-    result = await _call_ask_tool(ctx, credential_id="cred_1")
+    result = await _call_ask_tool(ctx, credential_id="cred_1", code_field_selector=code_field_selector)
 
     [card] = _sent_cards(ctx)
-    assert (card.reason, card.credential_refs, card.login_page_urls) == (
+    assert (card.reason, card.credential_refs, card.login_page_urls, card.one_time_code_offer) == (
         "credential_missing_totp",
         ["cred_1"],
         ["https://portal.example.com/login"],
+        False,
     )
+    assert result.get("one_time_code_offered") is (False if code_field_selector else None)
     [resolved] = _sent_resolutions(ctx)
     assert (resolved.resume_token, resolved.outcome, resolved.credential_id) == (
         card.resume_token,
@@ -5348,3 +5377,392 @@ async def test_a_vault_login_that_lists_the_card_site_among_others_connects_with
     picked = await _post_card_answer(_ASKED_FRAME, "cred_svc")
 
     assert (picked.result, picked.site_question) == ("accepted", None)
+
+
+_OTP_SENTINEL = "Otp-Sentinel-58213"
+_OTP_LOGIN_URL = "https://portal.example.com/login"
+_OTP_RECOVERY_TOKEN = "ab" * 32
+_OTP_PAGE = """<!doctype html><title>Verify</title>
+<form id="f"><input id="otp" name="otp" placeholder="123456" autocomplete="one-time-code">
+<button id="verify">Verify</button></form>
+<p id="err"></p>
+<script>
+window.__inputs = 0; window.__submits = 0; window.__readable = 0;
+const otp = document.querySelector("input");
+otp.addEventListener("input", () => {
+  window.__inputs += 1;
+  if (otp.value && getComputedStyle(otp).webkitTextSecurity === "none") window.__readable += 1;
+  if (MODE === "truncates") otp.value = otp.value.slice(0, 6);
+});
+document.getElementById("f").addEventListener("submit", (event) => {
+  event.preventDefault();
+  window.__submits += 1;
+  if (MODE === "accepts") location.href = "https://home.example.net/done?otp=" + otp.value;
+  else if (MODE === "rejects_after_verifying") {
+    const typed = otp.value;
+    document.getElementById("f").replaceWith("Verifying...");
+    setTimeout(() => { document.body.innerHTML = `<form><input id="otp" value="${typed}"></form>`; }, 300);
+  }
+  else if (MODE === "accepts_and_hides") {
+    document.getElementById("f").style.display = "none";
+    document.getElementById("err").textContent = "Signed in";
+  }
+  else if (MODE.startsWith("hands_back")) location.href = "/login?again=1";
+  else document.getElementById("err").textContent = "That code did not work";
+});
+</script>"""
+
+
+# The site a sign-in lands on is not the one the code was typed for, so nothing may hand that site the code.
+_OTP_DONE_PAGE = f"""<!doctype html><script>
+window.__seen = []; const replace = String.prototype.replace;
+String.prototype.replace = function (...args) {{ window.__seen.push(String(this)); return replace.apply(this, args); }};
+</script><input id="search"><p>Signed in with {_OTP_SENTINEL}</p>"""
+
+
+class _FailureUnreadableCache(_FakeCache):
+    async def get(self, key: str) -> Any:
+        if key == credential_pause_module._one_time_code_failure_key("org-1", "chat-1", "turn-1"):
+            raise ConnectionError("cache is down")
+        return await super().get(key)
+
+
+class _ClaimLosingCache(_FakeCache):
+    """The waiter gives the card up the moment a code claim is written, as it does when the pause times out."""
+
+    async def set(self, key: str, value: Any, ex: Any = None) -> None:
+        record = _decode_active_pause(value) if key.startswith("copilot_credential_pause:") else None
+        if record is not None and record.status == "resolving":
+            value = _encode_active_pause(record.resume_token, record.expires_at, consumed=True)
+        await super().set(key, value, ex)
+
+
+@pytest.mark.asyncio
+@requires_chromium
+@pytest.mark.parametrize(
+    ("mode", "before_post", "code", "expected_status", "expected_result", "entered", "record_after"),
+    [
+        ("accepts", None, _OTP_SENTINEL, 200, "code_submitted", True, "consumed"),
+        ("accepts_and_hides", None, _OTP_SENTINEL, 200, "code_submitted", True, "consumed"),
+        ("rejects", "cache_error", _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("rejects", None, _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("rejects_unmatched", None, _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("rejects_after_verifying", None, _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("rejects", "stop", _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("accepts", "stop_after_recording", _OTP_SENTINEL, 200, "code_submitted", True, "consumed"),
+        ("accepts", "stop_while_typing", _OTP_SENTINEL, 409, None, True, "consumed"),
+        ("accepts", "stop_after_submit", _OTP_SENTINEL, 409, "code_submitted", True, "consumed"),
+        ("hands_back", None, _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("hands_back_renamed", None, _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("truncates", None, _OTP_SENTINEL, 200, "code_not_accepted", True, "reopened"),
+        ("accepts", "reload", _OTP_SENTINEL, 200, "code_expired", False, "reopened"),
+        ("accepts", "browser_error", _OTP_SENTINEL, 503, None, False, "offered"),
+        ("accepts", "handoff_error", _OTP_SENTINEL, 200, "code_unavailable", False, "reopened"),
+        ("accepts", "entry_error", _OTP_SENTINEL, 200, "code_unknown", False, "reopened"),
+        ("accepts", "bad_token", "12 34", 403, None, False, "offered"),
+        ("accepts", "foreign_browser", _OTP_SENTINEL, 200, "code_unavailable", False, "offered"),
+        ("accepts", "lapse", _OTP_SENTINEL, 410, None, False, "offered"),
+        ("accepts", "cancel", _OTP_SENTINEL, 409, None, False, "consumed"),
+        ("accepts", "lose_claim", _OTP_SENTINEL, 409, None, False, "consumed"),
+        ("accepts", "not_starter", _OTP_SENTINEL, 403, None, False, "offered"),
+        ("accepts", None, "12 34", 422, None, False, "offered"),
+        ("accepts", None, "----", 422, None, False, "offered"),
+    ],
+    ids=[
+        "submitted",
+        "submitted_and_the_form_is_only_hidden",
+        "site_rejects_and_the_cache_read_fails",
+        "site_rejects",
+        "site_rejects_and_the_selector_matches_only_an_empty_field",
+        "site_rejects_behind_a_verifying_view",
+        "stopped_after_the_site_rejects",
+        "stopped_before_the_turn_reads_the_answer",
+        "stopped_while_the_code_is_typed",
+        "stopped_before_the_submit_is_recorded",
+        "site_reloads_with_the_code_filled_in",
+        "site_reloads_with_the_code_in_another_field",
+        "readback_mismatch",
+        "document_replaced",
+        "browser_unreachable",
+        "code_not_handed_to_the_turn",
+        "entry_error",
+        "bad_token_before_the_code_is_read",
+        "foreign_browser",
+        "deadline_lapsed",
+        "pause_canceled",
+        "claim_lost",
+        "not_the_turn_starter",
+        "malformed_code",
+        "separators_only",
+    ],
+)
+async def test_one_time_code_response(
+    monkeypatch: pytest.MonkeyPatch,
+    card_clock: _CardClock,
+    mode: str,
+    before_post: str | None,
+    code: str,
+    expected_status: int,
+    expected_result: str | None,
+    entered: bool,
+    record_after: str,
+) -> None:
+    """A card code fills an unbound field, resumes a failed entry, or leaks into a record, frame, result or log."""
+    caches = {"lose_claim": _ClaimLosingCache, "cache_error": _FailureUnreadableCache}
+    cache = caches.get(before_post or "", _FakeCache)()
+    ctx = _tool_ctx(monkeypatch, cache)
+    ctx.browser_session_id = "pbs_debug"
+    ctx.client_supports_credential_pause_recovery = True
+    ctx.credential_recovery_token_digest = credential_pause_module.credential_recovery_token_digest(_OTP_RECOVERY_TOKEN)
+    credential = wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
+    ctx.request_policy.resolved_credentials = [credential]
+    monkeypatch.setattr(one_time_code_entry_module, "ONE_TIME_CODE_SUBMIT_SETTLE_SECONDS", 1.0)
+    monkeypatch.setattr(one_time_code_entry_module, "ONE_TIME_CODE_LEFT_SECONDS", 0.6, raising=False)
+    clear_session_scrub_values("pbs_debug")
+    handoff_encryptor = Encryptor()
+    handoff_encryptor.add_encrypt_method(create_aes_gcm_encryptor(secret_key="handoff-key", salt="handoff-salt"))
+    monkeypatch.setattr(runtime_secret_bridge, "encryptor", handoff_encryptor)
+    live_session = SimpleNamespace(completed_at=None)
+    monkeypatch.setattr(
+        app.DATABASE,
+        "workflow_params",
+        SimpleNamespace(
+            get_ember_chat_by_id=AsyncMock(
+                return_value=SimpleNamespace(pending_turns={"turn-1": SimpleNamespace(starter_user_id="u_1")})
+            ),
+            record_pending_ember_turn_credential_resume=AsyncMock(),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        app.DATABASE,
+        "browser_sessions",
+        SimpleNamespace(
+            get_persistent_browser_session=AsyncMock(
+                return_value=None if before_post == "foreign_browser" else live_session
+            )
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        app.DATABASE,
+        "debug",
+        SimpleNamespace(mark_debug_session_user_controlled=AsyncMock()),
+        raising=False,
+    )
+    if before_post == "not_starter":
+        monkeypatch.setattr(app.AGENT_FUNCTION, "ember_turn_control_allowed", AsyncMock(return_value=False))
+
+    async with chromium_context() as context:
+
+        async def serve(route: Any) -> None:
+            body = _OTP_DONE_PAGE if "/done" in route.request.url else _OTP_PAGE
+            if "again" in route.request.url:
+                field = "otp-2" if mode == "hands_back_renamed" else "otp"
+                body = body.replace('id="otp"', f'id="{field}" value="{_OTP_SENTINEL}"')
+            await route.fulfill(content_type="text/html", body=body.replace("MODE", json.dumps(mode)))
+
+        await context.route("https://portal.example.com/**", serve)
+        await context.route("https://home.example.net/**", serve)
+        page = await context.new_page()
+        await page.goto(_OTP_LOGIN_URL)
+        manager = SimpleNamespace(
+            get_observer_browser_state=AsyncMock(
+                return_value=SimpleNamespace(browser_context=context),
+                side_effect=RuntimeError(_OTP_SENTINEL) if before_post == "browser_error" else None,
+            ),
+            release_observer_browser_state=AsyncMock(),
+        )
+        monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", manager, raising=False)
+        challenge = credential_pause_module.OneTimeCodeChallenge(
+            credential_id=credential.credential_id,
+            browser_session_id="pbs_debug",
+            origin="https://portal.example.com",
+            document_id=await get_observe_document_id(page) or "",
+            selector="#otp:placeholder-shown" if mode == "rejects_unmatched" else "#otp",
+            fingerprint=_clean_element_fingerprint(await page.evaluate(_element_fingerprint_expression("#otp"))),
+            submit_selector="#verify",
+        )
+
+        async def bind(_ctx: Any, credential_id: str, selector: str, submit_selector: str | None) -> Any:
+            return challenge if (credential_id, selector, submit_selector) == ("cred_1", "#otp", "#verify") else None
+
+        async def page_after_entry(_ctx: Any, *, url: str) -> dict[str, Any]:
+            return {"current_url": page.url, "navigation_targets": [{"text": await page.locator("body").inner_text()}]}
+
+        monkeypatch.setattr(credential_fill_module, "_bind_one_time_code_challenge", bind)
+        monkeypatch.setattr(credential_fill_module, "_live_working_page_url", AsyncMock(return_value=_OTP_LOGIN_URL))
+        monkeypatch.setattr(credential_fill_module, "_scout_act_observe_page_evidence", page_after_entry)
+        offers_while_claimed: list[bool] = []
+        real_enter = ember_routes.enter_one_time_code
+
+        async def enter_and_reload_the_card(*args: Any) -> Any:
+            cards = await credential_pause_module.pending_credential_requests(
+                "org-1", "chat-1", ["turn-1"], _OTP_RECOVERY_TOKEN
+            )
+            offers_while_claimed.extend(card.one_time_code_offer for card in cards)
+            if before_post == "entry_error":
+                raise RuntimeError(_OTP_SENTINEL)
+            *bound, claim_live = args
+
+            async def stop_the_turn() -> None:
+                asked.cancel()
+                await asyncio.wait([asked])
+
+            async def live_until_typed() -> bool:
+                if before_post == "stop_while_typing" and await page.evaluate("window.__inputs"):
+                    await stop_the_turn()
+                return await claim_live()
+
+            outcome = await real_enter(*bound, live_until_typed)
+            if before_post == "stop_after_submit":
+                await stop_the_turn()
+            return outcome
+
+        monkeypatch.setattr(ember_routes, "enter_one_time_code", enter_and_reload_the_card)
+        if before_post == "handoff_error":
+            monkeypatch.setattr(ember_routes, "publish_ember_secret_values", AsyncMock(return_value=False))
+        posted: list[Any] = []
+        records: list[credential_pause_module._ActivePauseRecord | None] = []
+        active_key = credential_pause_active_key("org-1", "chat-1", "turn-1")
+
+        sent: list[str] = []
+        posting: list[asyncio.Task[None]] = []
+        stopped_mid_entry = (before_post or "").startswith("stop_")
+        if stopped_mid_entry:
+            # The card never polls again, so only the Stop ends it.
+            monkeypatch.setattr(
+                credential_pause_module, "asyncio", ScopedAsyncio(sleep=lambda _: asyncio.Event().wait())
+            )
+
+        async def answer(frame: Any) -> bool:
+            sent.append(frame.model_dump_json())
+            if frame.type != EmberStreamMessageType.CREDENTIAL_REQUIRED:
+                return True
+            if stopped_mid_entry:
+                posting.append(asyncio.create_task(post_code(frame)))
+            else:
+                await post_code(frame)
+            return True
+
+        async def post_code(frame: Any) -> None:
+            assert frame.one_time_code_offer is True and frame.sign_in_browser_session_id == "pbs_debug"
+            record = _decode_active_pause(cache.store[active_key])
+            assert record is not None
+            if before_post == "reload":
+                await page.reload()
+            elif before_post == "lapse":
+                cache.store[active_key] = _encode_record(
+                    replace(record, expires_at=card_clock.now(timezone.utc) - timedelta(seconds=1))
+                )
+            elif before_post == "cancel":
+                await resolve_credential_pause(
+                    cache,
+                    organization_id="org-1",
+                    workflow_copilot_chat_id="chat-1",
+                    turn_id="turn-1",
+                    resume_token=frame.resume_token,
+                    action="skip",
+                    credential_id=None,
+                )
+                cache.store.pop(credential_response_cache_key("org-1", "chat-1", "turn-1"))
+            request = EmberCredentialResponseRequest.model_validate(
+                {
+                    "turn_id": "turn-1",
+                    "workflow_copilot_chat_id": "chat-1",
+                    "resume_token": "not-this-card" if before_post == "bad_token" else frame.resume_token,
+                    "action": "one_time_code",
+                    "one_time_code": code,
+                }
+            )
+            try:
+                posted.append(
+                    await ember_credential_response(request, organization=SimpleNamespace(organization_id="org-1"))
+                )
+            except HTTPException as exc:
+                posted.append(exc.status_code)
+            records.append(_decode_active_pause(cache.store[active_key]))
+            if expected_result == "code_not_accepted":
+                with pytest.raises(HTTPException) as again:
+                    await ember_credential_response(request, organization=SimpleNamespace(organization_id="org-1"))
+                posted.append(again.value.status_code)
+            if before_post in ("stop", "stop_after_recording"):
+                asked.cancel()
+
+        ctx.stream.send = AsyncMock(side_effect=answer)
+        with capture_logs() as logs:
+            asked = asyncio.create_task(
+                _call_ask_tool(
+                    ctx, credential_id="cred_1", code_field_selector=" #otp ", code_submit_selector="#verify"
+                )
+            )
+            await asyncio.wait([asked])
+            await asyncio.gather(*posting)
+            result = {} if asked.cancelled() else asked.result()
+        page_after = context.pages[0]
+        inputs = await page_after.evaluate("window.__inputs ?? 0")
+        field_value = await page_after.evaluate(
+            "[...document.querySelectorAll('input')].map((el) => el.value + el.defaultValue).join('')"
+        )
+        seen_by_the_next_site = await page_after.evaluate("window.__seen ?? []")
+        submits = await page_after.evaluate("window.__submits ?? -1")
+        readable = await page_after.evaluate("window.__readable ?? 0")
+
+    if expected_status == 200:
+        assert [p.result for p in posted[:1]] == [expected_result]
+    else:
+        assert posted[:1] == [expected_status]
+    if expected_result == "code_not_accepted":
+        assert posted[1] == status.HTTP_409_CONFLICT
+    left_the_page = expected_result == "code_submitted" and mode == "accepts"
+    assert (inputs > 0) == (entered and not left_the_page)
+    assert field_value == ""
+    assert readable == 0, "a recording of the browser would show the code"
+    assert submits == (-1 if left_the_page else 1 if mode.startswith(("rejects", "accepts_and_hides")) else 0)
+    stopped = (before_post or "").startswith("stop")
+    typed_or_handed_over = (stopped or before_post == "lose_claim") or (
+        expected_status == 200 and before_post not in ("foreign_browser", "handoff_error")
+    )
+    assert (_OTP_SENTINEL in read_session_scrub_values("pbs_debug")) == typed_or_handed_over
+    [record] = records
+    if record_after == "consumed":
+        assert record is not None and record.status == "consumed"
+    else:
+        assert record is not None and record.status == "pending" and record.manual_sign_in is not None
+        assert (record.one_time_code is not None) == (record_after == "offered")
+        assert record.card is not None and record.card.one_time_code_offer == (record_after == "offered")
+    if stopped:
+        assert asked.cancelled()
+        assert "code_submitted" not in [resolved.outcome for resolved in _sent_resolutions(ctx)]
+    elif expected_result == "code_submitted":
+        assert offers_while_claimed == [False]
+        assert (result["status"], result["origin"], result["submit_dispatched"]) == (
+            "one_time_code_submitted",
+            "https://portal.example.com",
+            True,
+        )
+        assert "Signed in" in json.dumps(result["data"]["page"])
+        assert result["credential_provided"] is False
+        assert "authtest simple was not updated" in result["detail"]
+        assert [resolved.outcome for resolved in _sent_resolutions(ctx)] == ["code_submitted"]
+        assert [receipt["outcome"] for receipt in ctx.credential_pause_receipts] == ["code_submitted"]
+    else:
+        assert result["status"] in ("unanswered", "skipped")
+        reported = {"code_not_accepted": "not_accepted", "code_expired": "expired", "code_unknown": "unknown"}
+        expected_entry = {
+            "truncates": "not_submitted",
+            "handoff_error": "not_entered",
+            "lose_claim": "unknown",
+            "cache_error": "unknown",
+        }.get(mode if mode == "truncates" else before_post or "", reported.get(expected_result or ""))
+        assert result.get("one_time_code_entry") == expected_entry
+        assert "code_submitted" not in [resolved.outcome for resolved in _sent_resolutions(ctx)]
+    leaks = [
+        *seen_by_the_next_site,
+        *(str(value) for value in cache.store.values()),
+        *(p.model_dump_json() for p in posted if not isinstance(p, int)),
+        *sent,
+        json.dumps(result),
+        repr(logs),
+    ]
+    assert not [text for text in leaks if _OTP_SENTINEL in text]

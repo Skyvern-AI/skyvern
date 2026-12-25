@@ -7,7 +7,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -2000,20 +2000,19 @@ async def test_off_site_credential_fill_is_refused_before_release(through_main_f
 
 
 @pytest.mark.asyncio
-async def test_same_site_credential_fill_releases() -> None:
+@pytest.mark.parametrize(
+    ("allowed_url", "frame_url"),
+    [
+        ("https://dash.example.com/account/login", "https://login.example.com/session"),
+        ("http://localhost:8907/login", "http://localhost:8907/portal"),
+    ],
+    ids=["same_site", "same_origin_without_registrable_domain"],
+)
+async def test_on_site_credential_fill_releases(allowed_url: str, frame_url: str) -> None:
     fake = FakePage()
-    fake.inner.frame_url = "https://login.example.com/session"
-    page = RecordingPage(fake, credential_release_guard=_release_guard())
+    fake.inner.frame_url = frame_url
+    page = RecordingPage(fake, credential_release_guard=_release_guard(allowed_url))
     await page.locator('input[type="password"]').fill("Sup3rSecretPW!")
-    assert "fill:Sup3rSecretPW!" in fake.inner.calls
-
-
-@pytest.mark.asyncio
-async def test_same_origin_without_registrable_domain_releases() -> None:
-    fake = FakePage()
-    fake.inner.frame_url = "http://localhost:8907/portal"
-    page = RecordingPage(fake, credential_release_guard=_release_guard("http://localhost:8907/login"))
-    await page.locator("#password").fill("Sup3rSecretPW!")
     assert "fill:Sup3rSecretPW!" in fake.inner.calls
 
 
@@ -2039,9 +2038,12 @@ async def test_page_level_fill_is_guarded() -> None:
 async def test_keyboard_type_is_guarded_by_page_url() -> None:
     fake = FakePage()
     fake.url = "https://accounts.example.org/challenge"
-    page = RecordingPage(fake, credential_release_guard=_release_guard())
-    with pytest.raises(CodeBlockCredentialReleaseError):
+    guard = _release_guard()
+    page = RecordingPage(fake, credential_release_guard=guard)
+    with pytest.raises(CodeBlockCredentialReleaseError) as refused:
         await page.keyboard.type("Sup3rSecretPW!")
+    refusal = guard.refusal_for(refused.value)
+    assert refusal is not None and refusal.origin is None
     assert fake.keyboard.typed == []
 
 
@@ -2082,25 +2084,24 @@ async def test_sso_misroute_code_is_refused_at_the_first_off_site_release() -> N
 
 
 @pytest.mark.asyncio
-async def test_element_handle_fill_releases_on_site() -> None:
+@pytest.mark.parametrize(
+    ("frame_url", "filled"),
+    [
+        ("https://login.example.com/session", ["Sup3rSecretPW!"]),
+        ("https://accounts.example.org/challenge", []),
+    ],
+    ids=["on_site", "off_site"],
+)
+async def test_element_handle_fill_is_judged_by_its_owner_frame(frame_url: str, filled: list[str]) -> None:
     """`page.wait_for_selector` yields an ElementHandle, which the recorder wraps in a
     RecordingLocator just like a Locator — but an ElementHandle has no element_handle() of its own.
     The guard must read its owner frame directly rather than dying on the credential's own site."""
-    handle = FakeElementHandle("https://login.example.com/session")
+    handle = FakeElementHandle(frame_url)
     recorder = _Recorder(None, _release_guard())
     wrapped = RecordingLocator(handle, recorder, "#password")
-    await wrapped.fill("Sup3rSecretPW!")
-    assert handle.filled == ["Sup3rSecretPW!"]
-
-
-@pytest.mark.asyncio
-async def test_element_handle_fill_is_refused_off_site() -> None:
-    handle = FakeElementHandle("https://accounts.example.org/challenge")
-    recorder = _Recorder(None, _release_guard())
-    wrapped = RecordingLocator(handle, recorder, "#password")
-    with pytest.raises(CodeBlockCredentialReleaseError):
+    with nullcontext() if filled else pytest.raises(CodeBlockCredentialReleaseError):
         await wrapped.fill("Sup3rSecretPW!")
-    assert handle.filled == []
+    assert handle.filled == filled
 
 
 @pytest.mark.asyncio
@@ -2214,17 +2215,21 @@ def test_unreadable_allowed_url_is_not_echoed_into_the_refusal() -> None:
     assert "tok3n" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize("secret", ["Hunter2Pass", "Hunter2.Pass"], ids=["mixed_case", "dotted"])
-def test_a_secret_in_the_refused_host_is_redacted_whatever_its_case_or_dots(secret: str) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "secret", ["Hunter2Pass", "Hunter2.Pass", "Hunter2.com/Pass"], ids=["mixed_case", "dotted", "host_and_path"]
+)
+async def test_a_secret_in_the_refused_host_is_redacted_whatever_its_case_or_dots(secret: str) -> None:
     guard = CredentialReleaseGuard(workflow_run_id="wr_x", block_label="b")
     guard.arm(secret, "https://one.example.com/login", "login_credentials")
-    entry = guard.match(secret)
-    assert entry is not None
+    receiver = FakeElementHandle(f"https://{secret}.com/x")
     with capture_logs() as logs, pytest.raises(CodeBlockCredentialReleaseError) as exc_info:
-        guard.check_release(entry, f"https://{secret}.com/x", operation="taskv3.navigate")
+        await guard.enforce(receiver, "locator.fill", (secret,), {})
     recorded = [str(exc_info.value).lower(), repr(logs).lower()]
     fragments = ("hunter2", "pass.com")
     assert not [text for text in recorded if any(fragment in text for fragment in fragments)]
+    refusal = guard.refusal_for(exc_info.value)
+    assert refusal is not None and refusal.origin is None
 
 
 @pytest.mark.asyncio
@@ -2266,9 +2271,12 @@ async def test_prompt_only_fill_is_judged_by_the_page_not_refused() -> None:
 async def test_prompt_only_fill_is_still_refused_off_site() -> None:
     fake = FakePage()
     fake.url = "https://accounts.example.org/challenge"
-    page = RecordingPage(fake, credential_release_guard=_release_guard())
-    with pytest.raises(CodeBlockCredentialReleaseError):
+    guard = _release_guard()
+    page = RecordingPage(fake, credential_release_guard=guard)
+    with pytest.raises(CodeBlockCredentialReleaseError) as refused:
         await page.fill_autocomplete(value="Sup3rSecretPW!", prompt="the password field")
+    refusal = guard.refusal_for(refused.value)
+    assert refusal is not None and refusal.origin is None
 
 
 @pytest.mark.asyncio
@@ -2291,9 +2299,12 @@ async def test_keyboard_release_refuses_when_an_unreadable_frame_is_off_site() -
             return False
 
     fake.frames = [Quiet(), Unreadable()]
-    page = RecordingPage(fake, credential_release_guard=_release_guard())
-    with pytest.raises(CodeBlockCredentialReleaseError):
+    guard = _release_guard()
+    page = RecordingPage(fake, credential_release_guard=guard)
+    with pytest.raises(CodeBlockCredentialReleaseError) as refused:
         await page.keyboard.type("Sup3rSecretPW!")
+    refusal = guard.refusal_for(refused.value)
+    assert refusal is not None and refusal.origin is None
 
 
 @pytest.mark.asyncio
@@ -2469,6 +2480,9 @@ async def test_a_ember_workflow_types_a_bitwarden_login_only_on_its_item_sites(
     assert any(call.startswith("fill:") for call in page.inner.calls) is (refused_for is None)
     if refused_for is not None:
         assert f"belongs to {refused_for}," in (result.failure_reason or "")
+        assert result.output_parameter_value["credential_refusal"]["outcome"] == (
+            "credential_off_site" if sites else "credential_without_site"
+        )
 
 
 @pytest.mark.asyncio
