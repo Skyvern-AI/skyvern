@@ -1949,6 +1949,91 @@ describe("CredentialCard missing-authenticator ask", () => {
     expect(screen.queryByText(/added|updated/)).toBeNull();
   });
 
+  it("enters a one-time code into the live challenge, and falls back to signing in yourself when it does not work", async () => {
+    credsData.current = [{ credential_id: "cred_hn", name: "Portal login" }];
+    const signIn = { busy: false, onStart: vi.fn(), onDone: vi.fn() };
+    const onSubmit = vi.fn(async () => {});
+    const offered = {
+      ...frame,
+      sign_in_browser_session_id: "pbs_live",
+      one_time_code_offer: true,
+      one_time_code_origin: "https://portal.example.com",
+    };
+    const card = (
+      failed?: "not_accepted" | "expired" | "unavailable" | "unknown",
+      cardFrame = offered,
+      busy = false,
+    ) => (
+      <QueryClientProvider client={new QueryClient()}>
+        <CredentialCard
+          frame={cardFrame}
+          mode="inline-pause"
+          onConnect={vi.fn()}
+          onSkip={vi.fn()}
+          signIn={signIn}
+          oneTimeCode={{ busy, failed, onSubmit }}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(card());
+
+    const input = screen.getByLabelText(
+      "One-time code for https://portal.example.com",
+    ) as HTMLInputElement;
+    expect(input.type).toBe("password");
+    expect(input.autocomplete).toBe("one-time-code");
+    expect(input.closest(".ph-no-capture")).not.toBeNull();
+    fireEvent.change(input, { target: { value: " 482 913 " } });
+    fireEvent.click(screen.getByRole("button", { name: "Enter code" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith("482913"));
+    expect(input.value).toBe("");
+
+    rerender(card(undefined, offered, true));
+    for (const name of [
+      "Sign in myself (this test only)",
+      "Skip for now",
+      "Add 2FA method",
+    ]) {
+      expect(
+        (screen.getByRole("button", { name }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    }
+
+    const announcer = screen.getByRole("status");
+    rerender(card("expired"));
+    expect(announcer.textContent).toBe(
+      "The page changed before the code was entered, so it was not used. Sign in yourself instead.",
+    );
+    expect(screen.queryByRole("button", { name: "Enter code" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Sign in myself (this test only)" }),
+    ).toBeTruthy();
+
+    rerender(card("unknown"));
+    expect(announcer.textContent).toBe(
+      "Skyvern could not confirm whether the code was used. Check the browser, or sign in yourself.",
+    );
+
+    rerender(card(undefined, { ...offered, one_time_code_offer: false }));
+    expect(screen.queryByRole("button", { name: "Enter code" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Sign in myself (this test only)" }),
+    ).toBeTruthy();
+    cleanup();
+
+    render(
+      <CredentialCard
+        frame={offered}
+        mode="inline-pause"
+        resolvedOutcome={{ outcome: "code_submitted" }}
+        onConnect={vi.fn()}
+        onSkip={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Code entered in the live browser")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("482913");
+  });
+
   // Catches an email-setup card that a stale or refused status still lets the user answer or edit, or that
   // answers by itself when the editor closes.
   it.each([
