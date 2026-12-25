@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Annotated, Any, Literal, TypeVar, cast, get_args
 from urllib.parse import urlparse
 
@@ -223,7 +224,11 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     with_workflow_yaml_title,
 )
 from skyvern.forge.sdk.forge_log import _generated_log_value, exception_log_fields
-from skyvern.forge.sdk.routes.agent_protocol import create_workflow
+from skyvern.forge.sdk.routes.agent_protocol import (
+    _flatten_workflow_run_timeline,
+    _read_workflow_and_run,
+    create_workflow,
+)
 from skyvern.forge.sdk.routes.browser_profiles import (
     _hard_delete_created_profile_after_store_failure,
     create_profile_from_running_session,
@@ -311,6 +316,7 @@ from skyvern.forge.sdk.services.credential.credential_creation_service import (
     store_new_credential,
 )
 from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
+from skyvern.forge.sdk.services.ember_run_evidence import build_run_evidence, evidence_deadline
 from skyvern.forge.sdk.services.request_principal import (
     enforce_principal_role,
     get_request_principal,
@@ -4948,6 +4954,32 @@ async def ember_chat_history(
         proposed_workflow_run=proposed_workflow_run,
         auto_accept=auto_accept,
         work_plan=chat.work_plan if chat else [],
+    )
+
+
+@base_router.get("/ember/runs/{workflow_run_id}/evidence", include_in_schema=False)
+async def ember_run_evidence(
+    workflow_run_id: str,
+    request: Request,
+    organization: Organization = Depends(org_auth_service.get_current_org),
+) -> Response:
+    started = asyncio.get_running_loop().time()
+    async with evidence_deadline(started):
+        # First, so a run the caller may not see gets the run endpoint's own refusal.
+        run, captured = await _read_workflow_and_run(workflow_run_id, organization, False)
+        principal = await enforce_principal_role(get_request_principal(), "artifact.read")
+        if not run.ember_session_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Evidence is only available for a run that Ember started.")
+        if not run.status.is_final() or run.retry_pending:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Evidence is available once the run has finished.")
+    return await build_run_evidence(
+        run,
+        captured,
+        partial(_flatten_workflow_run_timeline, organization.organization_id, workflow_run_id),
+        organization_id=organization.organization_id,
+        principal=principal,
+        started=started,
+        is_disconnected=request.is_disconnected,
     )
 
 

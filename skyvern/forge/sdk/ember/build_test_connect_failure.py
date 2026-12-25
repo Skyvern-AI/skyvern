@@ -94,6 +94,11 @@ class BuildTestConnectFailure(BaseModel):
         return self
 
 
+FIXED_IP_RECOVERY = (
+    "To continue, set the workflow's proxy location to a US location, or use a saved login without a fixed IP."
+)
+
+
 def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str:
     """A run id means the session was lost after the run started, so the operator must not be
     pointed at provisioning."""
@@ -107,7 +112,7 @@ def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str
     if failure.state == "fixed_ip_incompatible":
         return (
             "Build test did not start. The selected browser infrastructure cannot use the requested fixed IP "
-            "with these browser settings."
+            f"with these browser settings. {FIXED_IP_RECOVERY}"
         )
     if failure.state == "browser_requirement_unavailable":
         return f"Build test did not start: no available browser can start a session with {failure.diagnostic}."

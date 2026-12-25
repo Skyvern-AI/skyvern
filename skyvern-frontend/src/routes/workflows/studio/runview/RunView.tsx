@@ -49,6 +49,7 @@ import {
 import { useRefreshOnboardingOnRunCompletion } from "../../hooks/useRefreshOnboardingOnRunCompletion";
 import { useWorkflowRunTimelineQuery } from "../../hooks/useWorkflowRunTimelineQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
+import { RunEvidenceDownload } from "../../workflowRun/RunEvidenceDownload";
 import { WorkflowRunHumanInteraction } from "../../workflowRun/WorkflowRunHumanInteraction";
 import { WorkflowRunTimeline } from "../../workflowRun/WorkflowRunTimeline";
 import { WorkflowRunVerificationCodeForm } from "../../workflowRun/WorkflowRunVerificationCodeForm";
@@ -1109,6 +1110,16 @@ export function RunView({
               <RunHeaderFiles
                 files={downloadedFiles.filter((file) => !file.retryOnly)}
                 onOpenFile={openOutputFile}
+              />
+            ) : null}
+            {!embedded &&
+            !statusUnavailable &&
+            !runIsPlaceholder &&
+            finalized &&
+            (workflowRun.ember_session_id ?? workflowRun.copilot_session_id) ? (
+              <RunEvidenceDownload
+                key={workflowRun.workflow_run_id}
+                workflowRunId={workflowRun.workflow_run_id}
               />
             ) : null}
             {failed || runIsRetryWaiting(workflowRun) ? (

@@ -24150,6 +24150,11 @@ class WorkflowTriggerBlock(Block):
             except (WorkflowNotFound, SQLAlchemyError) as e:
                 return await _fail(f"Failed to resolve triggered workflow: {get_user_facing_exception_message(e)}")
             try:
+                parent_headers = getattr(parent_workflow_run, "extra_http_headers", None)
+                if parent_headers and not app.AGENT_FUNCTION.has_legacy_proxy_session_header(parent_headers):
+                    pin = app.AGENT_FUNCTION.proxy_session_id_from_headers(parent_headers)
+                    if pin:
+                        child_session_kwargs["proxy_session_id"] = pin
                 child_browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
                     organization_id=organization_id,
                     proxy_location=proxy_location,

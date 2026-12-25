@@ -289,6 +289,14 @@ class LargeOutputs:
             self._body(prefix, suffix), media_type="application/json", headers={"Content-Length": str(length)}
         )
 
+    async def read(self, limit: int) -> bytes | None:
+        """The finished outputs as JSON, or None if they are longer than ``limit`` bytes."""
+        if self._encoding_error is not None:
+            raise PydanticSerializationError(self._encoding_error)
+        if self._length > limit:
+            return None
+        return b"".join([block async for block in self._body(b"", b"")])
+
     async def _body(self, prefix: bytes, suffix: bytes) -> AsyncIterator[bytes]:
         readers = _semaphore("readers", _READERS)
         yield prefix

@@ -1880,7 +1880,9 @@ amounts of a run that is still going. When the account's credits are not metered
 says why and the result has no credit amounts.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
-unavailable means that version cannot be proven, so no executed source is given."""
+unavailable means that version cannot be proven, so no executed source is given.
+The user can download a finished Ember test run's complete records, with its screenshots, recordings and downloaded
+files, as one ZIP, with Download evidence on its run details page. Its manifest lists any file left out and why."""
 
 
 @function_tool(
