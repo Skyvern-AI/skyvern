@@ -4,6 +4,7 @@
 # ruff: noqa: E402
 
 import asyncio
+import importlib.util
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -41,7 +42,6 @@ from skyvern.forge.sdk.core.security import assert_signing_key_usable
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError, NotFoundError, is_connection_failure
 from skyvern.forge.sdk.db.sqlite_schema import ensure_sqlite_schema
-from skyvern.forge.sdk.ember.run_group_check_backs import register_check_back_consumer, run_check_back_delivery_loop
 from skyvern.forge.sdk.ember.tracing_setup import ensure_tracing_initialized
 from skyvern.forge.sdk.executor.background_task_executor import BackgroundTaskExecutor
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
@@ -517,14 +517,17 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
         else None
     )
     # Only this process can run an Ember turn, so the hook is set here; a recovery process without it claims nothing.
-    check_backs_on = settings.EMBER_RUN_GROUP_CHECK_BACKS_ENABLED
-    if check_backs_on:
+    # Ember needs the server-only openai-agents package, so skyvern[local] skips this like it skips the Ember routes.
+    check_back_task = None
+    if settings.EMBER_RUN_GROUP_CHECK_BACKS_ENABLED and importlib.util.find_spec("agents") is not None:
+        from skyvern.forge.sdk.ember.run_group_check_backs import (  # noqa: PLC0415
+            register_check_back_consumer,
+            run_check_back_delivery_loop,
+        )
+
         register_check_back_consumer()
-    check_back_task = (
-        asyncio.create_task(run_check_back_delivery_loop(), name="run-group-check-back-delivery")
-        if check_backs_on and group_recovery_task is None
-        else None
-    )
+        if group_recovery_task is None:
+            check_back_task = asyncio.create_task(run_check_back_delivery_loop(), name="run-group-check-back-delivery")
     if (
         isinstance(AsyncExecutorFactory.get_executor(), BackgroundTaskExecutor)
         and settings.RUN_HEARTBEAT_TIMEOUT_MINUTES > 0
