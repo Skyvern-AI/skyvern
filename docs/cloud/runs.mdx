@@ -236,6 +236,8 @@ Click a schedule to open its page at `/schedules/<agent id>/<schedule id>`:
 - **Details**: **Created** and **Last Modified**.
 - **Upcoming Runs**: the next times it will fire.
 
+A recurring schedule can also pause itself when your organization runs out of credits. Set `pause_on_credits_exhausted` to `true` when you create or update the schedule through the [API](/api-reference); it is off by default, the forms in the app don't offer it, and one-time schedules reject it. The first run refused for lack of credits fails with that reason without running any blocks and stays in **Run History**, and the schedule's **Status** becomes **Paused** until you activate it again.
+
 Paused schedules keep their settings and start no runs. Deleting a schedule is permanent and leaves its past runs in place. Deleting an agent deletes its schedules too, and so does deleting a folder together with its agents. To point a schedule at a different agent, create a new schedule.
 
 Scheduled runs appear in **Run History** with a scheduled badge.
