@@ -249,9 +249,8 @@ class TestBrowserCommands:
     def test_serve_tunnel_requires_non_empty_api_key(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
-        from skyvern.cli import run_commands
         from skyvern.cli.commands import browser as browser_cmd
-        from skyvern.cli.core import browser_launcher, unified_server
+        from skyvern.cli.core import browser_launcher, ports, unified_server
 
         monkeypatch.delenv("SKYVERN_BROWSER_SERVE_API_KEY", raising=False)
         monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
@@ -394,7 +393,7 @@ class TestBrowserCommands:
             server_configs.append(config)
             return server
 
-        monkeypatch.setattr(run_commands, "get_pids_on_port", lambda _port: [])
+        monkeypatch.setattr(ports, "get_pids_on_port", lambda _port: [])
         monkeypatch.setattr(browser_launcher, "generate_browser_id", lambda: "test-browser")
         monkeypatch.setattr(browser_launcher, "get_default_chrome_path", lambda: "/tmp/chrome")
         monkeypatch.setattr(browser_launcher, "get_default_profile_dir", lambda: "/tmp/test-profile")
