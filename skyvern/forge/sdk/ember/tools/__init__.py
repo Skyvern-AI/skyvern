@@ -1082,6 +1082,8 @@ async def request_credential_tool(
     rejected_by_site: bool = False,
     registration: CredentialRegistration | None = None,
     suggested_credential_id: str | None = None,
+    code_field_selector: str | None = None,
+    code_submit_selector: str | None = None,
     email_code_setup: bool = False,
 ) -> str:
     """Ask the user, in chat, how to sign in to a sign-in page: add or pick a saved credential, or
@@ -1096,7 +1098,11 @@ async def request_credential_tool(
     `suggested_credential_id` pins one saved credential from `list_credentials` first in the card's
     picker; it approves nothing, and the user still picks.
     Pass `credential_id` when that selected credential reached a verification-code step it has no
-    authenticator for, so the card asks the user to add one to it instead of picking a login.
+    authenticator for, so the card asks the user to add one to it instead of picking a login. The
+    card also takes one code from the user for `code_field_selector`, a CSS selector matching only that
+    step's code input in this chat's browser; without it, the card has no code entry. Skyvern types that code
+    there without it reaching you or the chat, clicks `code_submit_selector` or presses Enter when none was
+    passed, and the result shows the page that followed.
     Pass `credential_id` with `rejected_by_site=true` when the run and page evidence show the site
     refused that bound credential's saved password or code; a failed run's `credential_update` lever
     names the one credential bound to its failed block. The card asks the user to update it; like the
@@ -1124,6 +1130,8 @@ async def request_credential_tool(
         "rejected_by_site": rejected_by_site,
         "registration": registration.model_dump() if registration else None,
         "suggested_credential_id": suggested_credential_id,
+        "code_field_selector": code_field_selector,
+        "code_submit_selector": code_submit_selector,
         "email_code_setup": email_code_setup,
     }
     result: dict[str, Any] = {}
@@ -1141,6 +1149,8 @@ async def request_credential_tool(
                 anchor_tool_call_id=_originating_call_id(ctx),
                 registration=registration,
                 suggested_credential_id=suggested_credential_id,
+                code_field_selector=code_field_selector,
+                code_submit_selector=code_submit_selector,
                 email_code_setup=email_code_setup,
             )
     finally:
