@@ -1185,7 +1185,7 @@ class BrowserContextFactory:
                 # FIXME: sometimes it can't close the browser context?
                 LOG.error("unexpected error happens after created browser context, going to close the context")
                 try:
-                    await browser_context.close()
+                    await close_abandoned_context(browser_context, browser_artifacts)
                 except asyncio.CancelledError:
                     close_cancelled = True
                 except Exception:
@@ -1371,6 +1371,27 @@ async def restore_session_profile(
     return snapshot.directory
 
 
+# The event loop holds only weak references to its tasks.
+_ABANDONED_CLOSES: set[asyncio.Task[None]] = set()
+
+
+async def close_abandoned_context(context: BrowserContext, artifacts: BrowserArtifacts) -> None:
+    """Close a context whose creation failed. The close writes its network recording, which nothing reads.
+    A cancelled wait does not stop the driver, so the close runs to its end and the file is deleted then."""
+
+    def finish(close: asyncio.Task[None]) -> None:
+        _ABANDONED_CLOSES.discard(close)
+        if not close.cancelled():
+            close.exception()  # A cancelled caller never sees it, and asyncio would report it as lost.
+        if artifacts.har_path:
+            app.AGENT_FUNCTION.on_raw_har_read(artifacts.har_path, None)
+
+    close = asyncio.ensure_future(context.close())
+    _ABANDONED_CLOSES.add(close)
+    close.add_done_callback(finish)
+    await asyncio.shield(close)
+
+
 def cleanup_local_profile_on_launch_failure(creator: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
     @functools.wraps(creator)
     async def launch(*args: Any, **kwargs: Any) -> Any:
@@ -1400,7 +1421,7 @@ def cleanup_local_profile_on_launch_failure(creator: Callable[..., Awaitable[Any
                     context, artifacts = launched[0]
                     try:
                         with suppress(Exception):
-                            await context.close()
+                            await close_abandoned_context(context, artifacts)
                     finally:
                         await release_started_display_recording(artifacts)
             finally:

@@ -3718,13 +3718,11 @@ class WorkflowContextManager:
     def saved_credential_values_for_run(
         self, workflow_run_id: str | None, *, whole_browser_except: set[str] | None = None
     ) -> set[str]:
-        """The secret values of the saved credentials that the run and the runs it started loaded, and the one-time
-        codes, whatever their length and Mask Secrets. Only for a scrub that checks where a value stands, such as
-        `saved_value_redactor`: a short value is also a part of unrelated words and numbers.
-
-        For a HAR, `whole_browser_except` adds those of every run and attempt that used the browser, and their other
-        secret values of 8 or more characters, such as usernames. It holds the values that the scrub replaces
-        everywhere: they are not added, because a saved value stays in a number and in a size header."""
+        """The saved credential values and one-time codes that the run and the runs it started loaded, whatever their
+        length or Mask Secrets: only for a scrub that checks where a value stands, as a short one is also a part of
+        unrelated words. For a HAR, `whole_browser_except` adds the saved values, and other secret values of 8 or more
+        characters, of every run and attempt that used the browser, except those in it, which the scrub replaces
+        everywhere, also inside a number."""
         context = self.redaction_inputs_for_run(workflow_run_id)
         loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets] if context else []
         values: set[str] = set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
@@ -3807,11 +3805,10 @@ class WorkflowContextManager:
         return codes
 
     def runtime_secret_values_for_artifacts(self, workflow_run_id: str | None = None) -> set[str]:
-        """Runtime-resolved secrets (e.g. a v3-resolved verification code) redact under the global
-        switch alone, regardless of a run's per-workflow mask-secrets opt-in. Covers only
-        engine-minted runtime values — customer-configured credential values stay governed by the
-        per-run opt-in, matching the step engine. With `workflow_run_id`, for a file that a browser
-        writes, also those of every task that used one of the run's browsers."""
+        """Engine-minted runtime secrets, such as a v3-resolved verification code, redact under the global switch
+        alone; customer-configured credential values stay governed by the run's mask-secrets opt-in. With
+        `workflow_run_id`, for a file that a browser writes, also those of every task that used one of the run's
+        browsers."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return set()
         current_context = skyvern_context.current()
