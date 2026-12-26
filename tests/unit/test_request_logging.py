@@ -669,6 +669,10 @@ class TestSanitizeResponseBody:
             "/api/v1/internal/gmail/native/inbox",
             "/api/v1/internal/gmail/native/organize",
             "/api/v1/internal/gmail/native/attachment",
+            "/api/v1/billing/portal",
+            "/api/v1/billing/trial/charge/cancel",
+            "/api/v1/checkout/setup/",
+            "/api/v1/desktop-machines/enrollment-codes",
         ],
     )
     def test_sensitive_endpoint_fully_redacted(self, path: str) -> None:
@@ -717,11 +721,14 @@ class TestSanitizeResponseBody:
         request = _make_request()
         body = (
             "download failed for https://api.skyvern.com/v1/artifacts/art_err/content"
-            "?expiry=1800000600&kid=k1&sig=plain-secret after 3 retries"
+            "?expiry=1800000600&kid=k1&sig=plain-secret after 3 retries; https://storage.invalid/c.pdf?sig=plain-secret"
         )
         result = _sanitize_response_body(request, body, "text/plain")
         assert "plain-secret" not in result
-        assert result == ("download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries")
+        assert result == (
+            "download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries; "
+            "https://storage.invalid/c.pdf?[query:sig]"
+        )
 
     def test_truncates_long_body(self) -> None:
         request = _make_request()
@@ -1549,7 +1556,10 @@ class TestMiddlewareLogVolume:
                 "file_url": (
                     "https://api.skyvern.com/v1/artifacts/art_request/content/"
                     "?expiry=1800000300&kid=k1&sig=request-secret"
-                )
+                ),
+                "source": "https://storage.invalid/a.pdf?X-Amz-Security-Token=1|request-secret&X-Amz-Signature=request-secret",
+                "search_url": "https://storage.invalid/find?name=Blue request-secret&sig=request-secret",
+                "note": '{"links": ["https://storage.invalid/b.pdf?se=2030&sig=request-secret"], "password": "request-secret"}',
             },
         )
 
