@@ -7,8 +7,9 @@ Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your or
 
 **On a self-hosted server**, there is no signing key setting:
 
-- The API key you start a task or agent run with signs that run's webhooks.
-- Your organization's newest API key signs TOTP requests, webhooks for `skyvern-2.0` tasks, and webhooks for runs that no API key started, such as an agent run that another agent run triggers. It also signs for runs that the server resumes or fails after a restart.
+- For an agent run (run ID `wr_...`), or a task on any engine except `skyvern-2.0` (run ID `tsk_...`), the API key you start the run with signs its webhooks.
+- For a task on the `skyvern-2.0` engine (run ID `tsk_v2_...`), your organization's newest API key signs its webhooks, even if you start the task with a different key.
+- Your organization's newest API key also signs TOTP requests, webhooks for runs that no API key started (such as an agent run that another agent run triggers), and webhooks for runs that the server resumes or fails after a restart.
 - A webhook you replay through the API, or one sent because you canceled a run through the API, can be signed with the key that sent that request.
 
 **Headers sent with every request:**
