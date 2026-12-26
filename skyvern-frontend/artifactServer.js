@@ -1,93 +1,226 @@
 import express from "express";
 import fs from "fs";
+import { isIPv4 } from "net";
+import path from "path";
 import cors from "cors";
+import process from "process";
+import { fileURLToPath } from "url";
 
-const app = express();
+// Where the backend writes artifacts: a source checkout, the published Docker images, docker-compose-local.yml.
+const DEFAULT_ARTIFACTS_ROOTS = [
+  path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../skyvern/artifacts",
+  ),
+  "/data/artifacts",
+  "/app/skyvern/artifacts",
+];
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-app.use(cors());
+export function createSafePath(...artifactsRoots) {
+  let warnedAboutRoots = false;
 
-// Request logging middleware — logs method, path, status, and duration
-app.use((req, res, next) => {
-  const start = Date.now();
-  res.on("finish", () => {
-    const duration = Date.now() - start;
-    const timestamp = new Date().toISOString();
-    const artifactPath = req.query.path || "";
+  return function safePath(requestedPath) {
+    if (typeof requestedPath !== "string" || requestedPath.length === 0) {
+      return null;
+    }
+
+    const roots = artifactsRoots.flatMap(existingFolder);
+    if (roots.length === 0 && !warnedAboutRoots) {
+      console.warn(
+        `No artifacts folder at ${artifactsRoots.join(", ")}. Set ARTIFACT_STORAGE_PATH to the backend's folder.`,
+      );
+      warnedAboutRoots = true;
+    }
+
+    for (const candidate of candidatePaths(requestedPath)) {
+      for (const root of roots) {
+        const resolved = insideRoot(root, candidate);
+        if (resolved) return resolved;
+      }
+    }
+    return null;
+  };
+}
+
+function existingFolder(folder) {
+  try {
+    return [fs.realpathSync(folder)];
+  } catch {
+    return [];
+  }
+}
+
+// Managed uploads are percent-encoded file:// URIs, while legacy artifact URIs carry the raw path, so try the decoded
+// path first and the raw path second; both go through the same root check.
+function candidatePaths(requestedPath) {
+  if (!requestedPath.startsWith("file://")) return [requestedPath];
+  const candidates = [];
+  try {
+    candidates.push(fileURLToPath(requestedPath));
+  } catch {
+    // Not a valid file URL (a relative root, a bare %, a host): only the raw path applies.
+  }
+  candidates.push(requestedPath.slice("file://".length));
+  return candidates;
+}
+
+function insideRoot(root, filePath) {
+  // Validation and reading retain a TOCTOU race, accepted because it requires local write access inside the artifacts root.
+  try {
+    const resolved = fs.realpathSync(path.resolve(filePath));
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      return null;
+    }
+    if (!fs.statSync(resolved).isFile()) {
+      return null;
+    }
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+// The web app and this server share a host name and differ in the port. A domain name needs ARTIFACT_ALLOWED_ORIGIN.
+function isSameHost(origin, host) {
+  try {
+    const page = new URL(origin).hostname;
+    const server = new URL(`http://${host}`).hostname;
+    const isDomainName = page.includes(".") && !isIPv4(page);
+    return (
+      (page === server && !isDomainName) ||
+      (LOOPBACK_HOSTS.has(page) && LOOPBACK_HOSTS.has(server))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function createApp({
+  artifactsRoot = process.env.ARTIFACTS_ROOT ||
+    process.env.ARTIFACT_STORAGE_PATH,
+  allowedOrigin = process.env.ARTIFACT_ALLOWED_ORIGIN,
+} = {}) {
+  const app = express();
+  const safePath = createSafePath(
+    ...[artifactsRoot, ...DEFAULT_ARTIFACTS_ROOTS].filter(Boolean),
+  );
+
+  app.use(
+    cors((req, callback) => {
+      const { origin, host } = req.headers;
+      callback(null, { origin: allowedOrigin || isSameHost(origin, host) });
+    }),
+  );
+
+  app.get("/artifact/recording", (req, res) => {
+    const filePath = safePath(req.query.path);
+    if (!filePath) return res.status(403).send("Forbidden");
+    let videoSize;
+    try {
+      videoSize = fs.statSync(filePath).size;
+    } catch {
+      return res.status(403).send("Forbidden");
+    }
+    const range = req.headers.range;
+
+    const contentType = filePath.endsWith(".mp4") ? "video/mp4" : "video/webm";
+    const handleStreamError = (err) => {
+      console.error("Failed to stream recording artifact", err);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.status(403).end();
+    };
+
+    if (!range) {
+      res.writeHead(200, {
+        "Content-Length": videoSize,
+        "Content-Type": contentType,
+        "Accept-Ranges": "bytes",
+      });
+      fs.createReadStream(filePath).on("error", handleStreamError).pipe(res);
+      return;
+    }
+
+    const chunkSize = 1 * 1e6;
+    const start = Number(range.replace(/\D/g, ""));
+    const end = Math.min(start + chunkSize, videoSize - 1);
+    const contentLength = end - start + 1;
+    res.writeHead(206, {
+      "Content-Range": `bytes ${start}-${end}/${videoSize}`,
+      "Accept-Ranges": "bytes",
+      "Content-Length": contentLength,
+      "Content-Type": contentType,
+    });
+    fs.createReadStream(filePath, { start, end })
+      .on("error", handleStreamError)
+      .pipe(res);
+  });
+
+  app.get("/artifact/image", (req, res) => {
+    const filePath = safePath(req.query.path);
+    if (!filePath) return res.status(403).send("Forbidden");
+    res.sendFile(filePath, (err) => {
+      if (!err) return;
+      console.error("Failed to send image artifact", err);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.status(403).end();
+    });
+  });
+
+  app.get("/artifact/json", (req, res) => {
+    const filePath = safePath(req.query.path);
+    if (!filePath) return res.status(403).send("Forbidden");
+    let contents;
+    try {
+      contents = fs.readFileSync(filePath);
+    } catch (err) {
+      console.error("Failed to read JSON artifact", err);
+      return res.status(403).send("Forbidden");
+    }
+    try {
+      res.json(JSON.parse(contents));
+    } catch (err) {
+      console.error("Failed to parse JSON artifact", err);
+      res.status(500).send("Internal Server Error");
+    }
+  });
+
+  app.get("/artifact/text", (req, res) => {
+    const filePath = safePath(req.query.path);
+    if (!filePath) return res.status(403).send("Forbidden");
+    try {
+      const contents = fs.readFileSync(filePath);
+      res.send(contents);
+    } catch (err) {
+      console.error("Failed to read text artifact", err);
+      res.status(403).send("Forbidden");
+    }
+  });
+
+  return app;
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  const app = createApp();
+  const artifactPort = parseInt(process.env.ARTIFACT_PORT ?? "", 10) || 9090;
+  // The npm scripts pass --local; a container has to answer its published port.
+  const localAddress = process.argv.includes("--local")
+    ? "127.0.0.1"
+    : undefined;
+  const bindAddress = process.env.ARTIFACT_BIND_ADDRESS || localAddress;
+
+  app.listen(artifactPort, bindAddress, () => {
     console.log(
-      "[%s] %s %s %d %dms %s",
-      timestamp,
-      req.method,
-      req.path,
-      res.statusCode,
-      duration,
-      artifactPath,
+      `Artifact server listening on ${bindAddress ?? "every address"}, port ${artifactPort}`,
     );
   });
-  next();
-});
-
-app.get("/artifact/recording", (req, res) => {
-  const range = req.headers.range;
-  const path = req.query.path;
-  if (!path || !range) {
-    return res.status(400).send("Missing path or range header");
-  }
-  const videoSize = fs.statSync(path).size;
-  const chunkSize = 1 * 1e6;
-  const start = Number(range.replace(/\D/g, ""));
-  const end = Math.min(start + chunkSize, videoSize - 1);
-  const contentLength = end - start + 1;
-  const headers = {
-    "Content-Range": `bytes ${start}-${end}/${videoSize}`,
-    "Accept-Ranges": "bytes",
-    "Content-Length": contentLength,
-    "Content-Type": "video/mp4",
-  };
-  res.writeHead(206, headers);
-  const stream = fs.createReadStream(path, {
-    start,
-    end,
-  });
-  stream.pipe(res);
-});
-
-app.get("/artifact/image", (req, res) => {
-  const path = req.query.path;
-  res.sendFile(path);
-});
-
-app.get("/artifact/json", (req, res) => {
-  const path = req.query.path;
-  const contents = fs.readFileSync(path);
-  try {
-    const data = JSON.parse(contents);
-    res.json(data);
-  } catch (err) {
-    res.status(500).send(err);
-  }
-});
-
-app.get("/artifact/text", (req, res) => {
-  const path = req.query.path;
-  const contents = fs.readFileSync(path);
-  res.send(contents);
-});
-
-// Error handling middleware — catches unhandled errors in routes
-app.use((err, req, res, _next) => {
-  const timestamp = new Date().toISOString();
-  console.error(
-    "[%s] ERROR %s %s:",
-    timestamp,
-    req.method,
-    req.path,
-    err.message,
-  );
-  res.status(500).send("Internal server error");
-});
-
-app.listen(9090, () => {
-  console.log(
-    `[${new Date().toISOString()}] Artifact server running at http://localhost:9090`,
-  );
-});
+}
