@@ -14,7 +14,7 @@ from skyvern.forge.sdk.schemas.browser_profiles import UpdateBrowserProfileReque
 from skyvern.forge.sdk.schemas.credentials import UpdateCredentialRequest
 from skyvern.schemas.proxy_pinning import RedactedProxyLogValue, redact_proxy_location
 from skyvern.schemas.runs import GeoTarget, ProxyLocation
-from skyvern.webeye.browser_factory import BrowserContextFactory
+from skyvern.webeye.browser_factory import _CHROMIUM_DISABLED_FEATURES, BrowserContextFactory
 
 
 def test_build_browser_args_never_sets_proxy() -> None:
@@ -37,6 +37,55 @@ def test_build_browser_args_uses_configured_recording_size(monkeypatch: pytest.M
     args = BrowserContextFactory.build_browser_args()
 
     assert args["record_video_size"] == {"width": 1280, "height": 720}
+
+
+def test_build_browser_args_keeps_render_document_enabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "BROWSER_ADDITIONAL_ARGS", [])
+
+    args = BrowserContextFactory.build_browser_args()
+    disable_flags = [flag for flag in args["args"] if flag.startswith("--disable-features=")]
+
+    assert len(disable_flags) == 1
+    features = disable_flags[0].split("=", 1)[1].split(",")
+    assert "RenderDocument" not in features
+    assert features == list(_CHROMIUM_DISABLED_FEATURES)
+
+
+def test_build_browser_args_merges_and_deduplicates_disable_features(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        settings,
+        "BROWSER_ADDITIONAL_ARGS",
+        [
+            "--disable-features= CustomFeatureA , , Translate ",
+            "--mute-audio",
+            "--disable-features=CustomFeatureB,FeatureWithParam:k/v",
+        ],
+    )
+
+    args = BrowserContextFactory.build_browser_args()
+    disable_flags = [flag for flag in args["args"] if flag.startswith("--disable-features=")]
+
+    assert len(disable_flags) == 1
+    assert args["args"][-1] == disable_flags[0]
+    features = disable_flags[0].split("=", 1)[1].split(",")
+    assert "RenderDocument" not in features
+    assert features.count("Translate") == 1
+    assert "CustomFeatureA" in features
+    assert "CustomFeatureB" in features
+    assert "FeatureWithParam:k/v" in features
+    assert "" not in features
+    assert "--mute-audio" in args["args"]
+
+
+def test_build_browser_args_respects_explicit_user_disable_render_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "BROWSER_ADDITIONAL_ARGS", ["--disable-features=RenderDocument"])
+
+    args = BrowserContextFactory.build_browser_args()
+    disable_flags = [flag for flag in args["args"] if flag.startswith("--disable-features=")]
+
+    assert len(disable_flags) == 1
+    features = disable_flags[0].split("=", 1)[1].split(",")
+    assert "RenderDocument" in features
 
 
 @pytest.mark.asyncio
