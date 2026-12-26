@@ -104,11 +104,55 @@ Leave `DATABASE_STRING` in `docker-compose.yml`. The value in `.env.example` poi
 
 If you have the CLI installed, `skyvern quickstart --docker-compose` from the repo folder creates the env files, asks for your LLM key, and runs `docker compose up -d` for you.
 
-To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. Don't expose Skyvern to the internet without authentication.
+To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
 
 ### Kubernetes
 
 The repository has plain manifests in [`kubernetes-deployment/`](https://github.com/Skyvern-AI/skyvern/tree/main/kubernetes-deployment): a backend, a frontend, PostgreSQL, and a Traefik ingress. Fill in `backend/backend-secrets.yaml` (the same variables as `.env`) and `frontend/frontend-secrets.yaml`, then run `./k8s-deploy.sh`. Its README and [configuration](/reference/configuration#kubernetes) cover the API key, volumes, TLS, and scaling. The manifests have no authentication, so keep the cluster off the public internet.
+
+## Sign-in and access
+
+This section covers the open source install: the Docker Compose file and the Kubernetes manifests above. Other deployment packages can differ.
+
+The open source install has no sign-in screen, user accounts, roles or invitations. Its API server doesn't support signing in with OAuth, OIDC or SSO. The [Google OAuth client](#google-integrations) connects Google accounts to agents. It doesn't sign people in to Skyvern.
+
+**Several people can use one install.** They all work in the same organization and share its agents, runs, saved credentials and API key. Skyvern can't limit what one person sees or does.
+
+| Part | What protects it |
+|---|---|
+| API, port 8000 | Requests for agents, runs and credentials need the organization's API key or a browser session token |
+| Web app, port 8080 | Nothing. The UI server keeps the API key and gives each browser that opens the app a session token. Tokens last 60 minutes by default, and the app renews them. |
+| Artifact server, port 9090 | It serves screenshots, recordings and logs, and asks for no sign-in or key. Make the port reachable only from your private network or through a login proxy. |
+
+Anyone who can open the web app can view, change and run agents, and run them with your saved credentials. Control who can reach the web app and the artifact server.
+
+### Limit who can reach it
+
+- **Private network or VPN**: keep every Skyvern port reachable only from that network. Everyone on that network who can open the web app has full access.
+- **Proxy with a login**: put a reverse proxy that signs people in, for example with your company's SSO, in front of every Skyvern port. Block direct access to the ports, except to port 8000 from the UI server and from your own scripts. Skyvern doesn't read who signed in, so everyone the proxy lets in has the same access.
+
+With a login proxy, serve everything from one address. The web app doesn't send the proxy's login cookie with API requests to a different address. For `https://skyvern.example.com`, route these paths and pass them on unchanged:
+
+| Path | Port | Used for |
+|---|---|---|
+| `/api` and `/v1` | 8000 | API and live browser view. Allow WebSocket upgrades. |
+| `/artifact` | 9090 | Screenshots, recordings and logs that the artifact server serves |
+| Everything else | 8080 | Web app |
+
+Then set these for the web app, in `skyvern-frontend/.env` or `frontend/frontend-secrets.yaml`:
+
+```bash
+VITE_API_BASE_URL=https://skyvern.example.com/api/v1
+VITE_WSS_BASE_URL=wss://skyvern.example.com/api/v1
+VITE_ARTIFACT_API_BASE_URL=https://skyvern.example.com
+# The UI server calls the API directly, because it can't pass the proxy's login.
+# On Kubernetes, use http://skyvern-backend:8000/api/v1
+SKYVERN_API_BASE_URL=http://skyvern:8000/api/v1
+```
+
+Scripts and SDK clients send the API key in the `x-api-key` header and can't complete a login page. Let them reach port 8000 directly, over your private network only.
+
+In Skyvern Cloud, people sign in with their own accounts, and Admins [invite teammates and set their roles](/cloud/account#members).
 
 ## Set up an LLM provider
 
