@@ -50,7 +50,7 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
     Go to **Settings → API keys**. The sidebar shortcut **Integrations → API keys** opens the same page.
   </Step>
   <Step title="Reveal or copy the key">
-    **Default key · signs webhooks** sits above the list, masked. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
+    **Default key** sits above the list, masked. It reads **Default key · signs webhooks** unless you [chose another key](#choose-the-key-that-signs-webhooks) to sign them. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
   </Step>
 </Steps>
 
@@ -60,7 +60,7 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
 Anyone with the key has full access to your organization: they can start runs, read results and stored credentials, and edit agents. Keep it in a secrets manager or an environment variable. Never commit it or ship it to a browser or mobile app.
 </Warning>
 
-Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The default key is the only row with **Rotate**; every other row has **Revoke**.
+Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The key that signs your webhooks carries a **Signs webhooks** badge. The default key is the only row with **Rotate**; every other row has **Revoke**.
 
 The default key works for 730 days (two years) if it was issued after 00:45 UTC on December 3, 2026. A default key issued before then keeps the much longer lifetime it was issued with. A key you make with **Create API key** lasts until the expiry you pick, a year at most. Once a key expires, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. [Rotate the default key](#rotate-your-key) to get a new one, which starts its own two years.
 
@@ -74,6 +74,8 @@ Rotate the key if it may have leaked or someone who had it leaves.
 
 The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation.
 
+If the default key signs your webhooks, the new key signs them after the rotation, so update the server that verifies them too. Accept both keys until the runs in progress finish. To keep the signature the same when you rotate, [choose another key](#choose-the-key-that-signs-webhooks) to sign webhooks.
+
 ### Create a key
 
 Give each integration its own key, so you can revoke one without breaking the others.
@@ -85,9 +87,28 @@ Give each integration its own key, so you can revoke one without breaking the ot
 
 Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
 
+### Choose the key that signs webhooks
+
+Skyvern signs every webhook and one-time-code request with one of your API keys, so your server can [check that it came from Skyvern](/developers/production#verify-the-signature). Until you choose a key, the default key signs them, except that a webhook you replay or a run you cancel through the API can be signed with the key that sent that request. This setting is on Skyvern Cloud only; a self-hosted server [picks the key itself](/developers/production#verify-the-signature). You need the same permission as for rotating the default key.
+
+1. Give your server the value of the key you plan to choose, and have it accept both the old and the new key. Skyvern shows a created key only once, so [create a key](#create-a-key) if you don't have the value.
+2. In **Settings → API keys**, click **Change signing key**.
+3. Pick **Default key** or any key made with **Create API key** that hasn't expired, then click **Change signing key**.
+4. After 15 minutes, stop accepting the old key.
+
+What changes:
+
+- **New webhooks** use the new key right away, including those from runs already in progress.
+- **A webhook being retried** keeps the signature it was first sent with. So does a one-time-code request Skyvern is already polling, for up to 15 minutes.
+- **Cancels and replays** through the API are signed with the key you chose, not with the key that sent the request.
+- **Rotating the default key** changes the signature only if you picked **Default key**.
+- **An expired key** keeps signing webhooks until you choose another, though it no longer authenticates requests.
+
+If the key you chose is revoked for security reasons, the default key signs your webhooks from then on, and **Settings → API keys** shows a warning. If the organization has no default key either, Skyvern doesn't send the webhook, because it never sends one unsigned.
+
 ### Revoke a key
 
-Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**, because it signs webhooks; rotate it instead.
+Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**; rotate it instead. The key you chose to sign webhooks can't be revoked until you choose another one.
 
 ## API access
 
