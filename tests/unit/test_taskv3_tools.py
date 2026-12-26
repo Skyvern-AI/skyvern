@@ -127,6 +127,7 @@ from skyvern.forge.taskv3.tools import (
     DOWNLOAD_NO_SESSION_FILE_YET,
     NO_ONE_TIME_CODE_SOURCE,
     OBSERVE_DISPLAY_WIDTHS,
+    OBSERVE_MERGED_ELEMENT_MAX,
     OBSERVE_POINTER_ROOT_CAP,
     OBSERVE_RETAIN_WIDTH_MIN,
     OBSERVE_SELECTED_OPTIONS_TOTAL_CAP,
@@ -138,7 +139,9 @@ from skyvern.forge.taskv3.tools import (
     _exact_tier_key,
     _invalid_selector_result,
     _is_host_anchored_selector,
+    _limit_roots_and_icons_page_wide,
     _locator_never_resolved,
+    _merge_realm,
     _normalize_selector,
     _same_cell_value,
 )
@@ -15423,7 +15426,7 @@ async def test_observe_lists_delegated_pointer_div_trigger_and_its_menu_is_reach
 
 
 # Cart tiles whose delete control is an unnamed <div> drawing only an svg, wired by a delegated listener, beside an
-# unnamed copy <button>. More tiles than the pointer-root cap, so a delete icon budgeted as a pointer root would be cut.
+# unnamed copy <button>. More tiles than OBSERVE_POINTER_ROOT_CAP, which does not bound icons.
 _ICON_TILE_COUNT = OBSERVE_POINTER_ROOT_CAP + 20
 _ICON_TILES_HTML = (
     "<!doctype html><html><body>"
@@ -16311,8 +16314,8 @@ async def test_shadow_root_stylesheet_cursor_keeps_css_action_in_clickable_row()
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_root_slot() -> None:
-    # Clickable images named by their own alt are icons, labelled by it; as named roots they would fill the 40 slots
-    # named roots share and push out a control the page lists today.
+    # Clickable images named by their own alt are icons, labelled by it; as named roots they would fill the 40 places
+    # a page full of controls keeps for named roots and push out one it lists today.
     photos = "".join(
         f'<img alt="Photo {i}" src="/p{i}.png" width="20" height="20" style="cursor:pointer">' for i in range(45)
     )
@@ -16342,6 +16345,9 @@ async def test_observe_labels_an_icon_by_its_graphic_without_spending_a_named_ro
         assert " div 'Remove'" in r.content, r.content
         assert " img 'more actions'" in r.content and " canvas ''" in r.content, r.content
         assert " i ''" in r.content, r.content
+    async with _live_page(html.replace("</body>", f"{_buttons(240)}</body>")) as page:
+        r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+        assert "'Checkout'" in r.content, r.content
 
 
 @_skip_no_browser
@@ -16597,61 +16603,82 @@ async def test_observe_pointer_roots_skip_inherited_and_unnamed_boxes_and_list_a
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_pointer_roots_are_capped_where_listed_and_never_cost_a_field() -> None:
+async def test_observe_pointer_roots_take_only_the_budget_controls_and_icons_leave() -> None:
     decoys = "".join(
         f'<div style="cursor:pointer;position:absolute;left:-9999px;width:50px;height:20px">Decoy {i}</div>'
         f'<div style="cursor:pointer;opacity:0;width:50px;height:10px">Ghost {i}</div>'
         for i in range(45)
     )
-    cards = "".join(f'<div style="cursor:pointer;width:200px">Card {i}</div>' for i in range(45))
+    cards = [f'<div style="cursor:pointer;width:200px">Card {i}</div>' for i in range(230)]
+    cards += [f'<div id="late-{i}" style="cursor:pointer;width:200px">Card {i}</div>' for i in range(230, 260)]
+    # The first root left out: a page message is still printed as text when its own line is cut.
+    cards.insert(241, '<div class="toast-error" style="cursor:pointer;width:200px">Payment declined</div>')
     rows = "".join(
         f'<div><input aria-label="{q} qty"><button type="button">Remove</button>'
         '<span style="cursor:pointer" title="Info">?</span></div>'
         for q in ("A", "B")
     )
+    # Inputs no person can reach are left out of the list, so they take none of the room.
+    unreachable = '<input aria-hidden="true" tabindex="-1" style="width:9px">' * 150
     html = (
         f"<!doctype html><html><body>{decoys}"
         '<div style="cursor:pointer;width:200px">Account menu</div>'
-        f"{rows}{cards}"
+        f"{rows}{''.join(cards)}{_POINTER_ICON}{unreachable}<button>Submit order</button>"
         '<div style="position:fixed;inset:0;background:rgba(0,0,0,0.3)"></div></body></html>'
     )
     async with _live_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
+        # A read that may not mark the page finds no selector for most cards; it lists the same ones.
+        passive = await taskv3_tools.read_page_passively(_tool(tools, "observe"))
         r = await _tool(tools, "observe").handler({})
         assert r.status == "ok"
         ref_lines = [line for line in r.content.splitlines() if line.startswith("ref=")]
         assert _ref_line(r.content, "'Account menu'")
         removes = [line for line in ref_lines if "'Remove'" in line]
         assert len(removes) == 2 and "A qty" in removes[0] and "B qty" in removes[1], removes
-        pointer_lines = [line for line in ref_lines if re.match(r"^ref=\d+ (?:div|span) ", line)]
-        assert len(pointer_lines) == 40, pointer_lines
-        assert "note: 8 more pointer-styled element(s)" in r.content, r.content
+        assert _ref_line(r.content, "button/submit 'Submit order'"), ref_lines
+        summary = r.data["summary"]
+        assert (summary["icons_listed"], summary["pointer_roots_listed"], len(ref_lines)) == (1, 244, 250), summary
+        note = next(line for line in r.content.splitlines() if "more pointer-styled element(s)" in line)
+        assert note.startswith("note: 20 more ") and "get_html" in note, note
+        assert "text: 'Payment declined'" in r.content, r.content
+        assert [line for line in passive.content.splitlines() if line.startswith("ref=")] == ref_lines
 
     many = "".join(f'<div style="cursor:pointer;width:200px">Row {i}</div>' for i in range(450))
-    async with _live_page(f"<!doctype html><html><body>{many}</body></html>") as page:
-        r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
-        assert "note: 360+ more pointer-styled element(s)" in r.content, r.content
-        assert "the rest were not examined" in r.content, r.content
+    # Rows holding a button are examined up to the same number, and the ones past it are not dropped silently.
+    many_holders = "".join(
+        f'<div style="cursor:pointer;width:200px"><span>Row {i}</span><button>Pay {i}</button></div>'
+        for i in range(450)
+    )
+    for body, unlisted in ((many, 150), (many_holders, 360)):
+        async with _live_page(f"<!doctype html><html><body>{body}</body></html>") as page:
+            r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+            assert f"note: {unlisted}+ more pointer-styled element(s)" in r.content, r.content
+            assert "the rest were not examined" in r.content, r.content
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_pointer_root_cap_is_page_wide_and_never_costs_a_frames_field() -> None:
-    cards = "".join(f'<div style="cursor:pointer;width:200px">Card {i}</div>' for i in range(45))
+async def test_observe_pointer_root_room_is_page_wide_and_never_costs_a_frames_field() -> None:
+    # The page alone lists its first 250 pointer roots, the message last; the frame's button then takes that place.
+    cards = [f'<div style="cursor:pointer;width:200px">Card {i}</div>' for i in range(259)]
+    cards.insert(249, '<div class="toast-error" style="cursor:pointer;width:200px">Payment declined</div>')
     frame = (
         "<div style='cursor:pointer;width:100px'>Frame tile</div>"
         "<button type='button' onclick='parent.__saved = 1'>Frame save</button>"
     )
     html = (
-        f'<!doctype html><html><body>{cards}<iframe srcdoc="{frame}" width="300" height="120"></iframe></body></html>'
+        f'<!doctype html><html><body>{"".join(cards)}<iframe srcdoc="{frame}" width="300" height="120"></iframe>'
+        "</body></html>"
     )
     async with _live_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
         assert r.status == "ok"
         ref_lines = [line for line in r.content.splitlines() if line.startswith("ref=")]
-        assert sum(bool(re.match(r"^ref=\d+ div ", line)) for line in ref_lines) == 40, ref_lines
-        assert "note: 6 more pointer-styled element(s)" in r.content, r.content
+        assert sum(bool(re.match(r"^ref=\d+ div ", line)) for line in ref_lines) == 249, ref_lines
+        assert "note: 12 more pointer-styled element(s)" in r.content, r.content
+        assert "text: 'Payment declined'" in r.content, r.content
         clicked = await _tool(tools, "click").handler({"selector": _ref_line(r.content, "'Frame save'")})
         assert clicked.status == "ok", clicked.content
         assert await page.evaluate("() => window.__saved") == 1
@@ -16659,25 +16686,60 @@ async def test_observe_pointer_root_cap_is_page_wide_and_never_costs_a_frames_fi
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_holder_stand_ins_never_displace_a_frames_pointer_roots_or_exceed_the_cap() -> None:
-    # The page's 30 holder rows and 5 plain roots fit its own cap; with the frame's 15 tiles the page-wide
-    # cap still holds, and the rows' stand-ins are what give way.
+async def test_observe_holder_stand_ins_never_displace_a_frames_pointer_roots_or_exceed_the_budget() -> None:
+    # The page's 100 holder rows and 5 plain roots fit the 150 places their buttons leave; with the frame's 60 tiles
+    # the page-wide budget still holds, and the rows' stand-ins are what give way.
     rows = "".join(
         f'<div style="cursor:pointer;width:300px"><span>Row {i}</span><button type="button">Pay {i}</button></div>'
-        for i in range(30)
+        for i in range(100)
     )
     plain = "".join(f'<div style="cursor:pointer;width:200px">Plain {i}</div>' for i in range(5))
-    tiles = "".join(f"<div style='cursor:pointer;width:100px'>Tile {i}</div>" for i in range(15))
+    tiles = "".join(f"<div style='cursor:pointer;width:100px'>Tile {i}</div>" for i in range(60))
     html = f'<!doctype html><html><body>{rows}{plain}<iframe srcdoc="{tiles}" width="300" height="400"></iframe></body></html>'
     async with _live_page(html) as page:
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
         assert r.status == "ok"
         ref_lines = [line for line in r.content.splitlines() if line.startswith("ref=")]
-        for name in [f"Plain {i}" for i in range(5)] + [f"Tile {i}" for i in range(15)]:
+        for name in [f"Plain {i}" for i in range(5)] + [f"Tile {i}" for i in range(60)]:
             assert any(f"div '{name}'" in line for line in ref_lines), (name, ref_lines)
         pointer_lines = [line for line in ref_lines if re.match(r"^ref=\d+ (?:div|span) ", line)]
-        assert len(pointer_lines) == OBSERVE_POINTER_ROOT_CAP, pointer_lines
-        assert sum("'Pay " in line for line in ref_lines) == 30, ref_lines
+        assert len(pointer_lines) == 150, pointer_lines
+        assert sum("'Pay " in line for line in ref_lines) == 100, ref_lines
+        assert "note: 15 more pointer-styled element(s)" in r.content, r.content
+
+    # A role=link past that room still gets one of the 40 places role=link elements have: a row's stand-in or an anchor
+    # beside its card, on the page or in a frame, after the role=link elements that are not clickable.
+    def cards(count: int) -> str:
+        return "".join(
+            "<div style='cursor:pointer;width:400px;height:40px'>"
+            f"<a role='link' style='display:inline-block;width:60px'>Name {i}</a> Card {i}</div>"
+            for i in range(count)
+        )
+
+    top = "<button>Top</button>"
+    link_rows = "".join(
+        f"<div style='cursor:pointer;width:400px'><span role='link' style='cursor:pointer'>Name {i}</span>{top}</div>"
+        for i in range(90)
+    )
+    links = "".join(f"<span role='link'>Name {i}</span> " for i in range(200, 225))
+    plain = "".join(f'<div style="cursor:pointer;width:200px">Plain {i}</div>' for i in range(40))
+    # Ranked ahead of the rows' stand-ins, however many of those come first.
+    late_links = "".join(f"<span role='link' style='cursor:pointer'>Late {i}</span> " for i in range(10))
+    for body, framed, listed in (
+        (top * 150 + link_rows, "", 80),
+        (top * 150, link_rows, 80),
+        (top * 150 + link_rows, links, 80),
+        (top * 230 + cards(100), "", 80),
+        (top * 230, cards(100), 80),
+        (plain + top * 150 + link_rows + late_links, "", 40),
+    ):
+        frame = f'<iframe srcdoc="{framed}" width="400" height="400"></iframe>' if framed else ""
+        async with _live_page(f"<!doctype html><html><body>{body}{frame}</body></html>") as page:
+            r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+            assert len(re.findall(r"^ref=\d+ (?:span|a)/link '(?:Name|Late) ", r.content, re.M)) == listed, r.content
+            assert r.content.count("/link 'Late ") == body.count(">Late "), r.content
+            assert "role=link" in next(ln for ln in r.content.splitlines() if "more pointer-styled" in ln), r.content
+            assert r.data is not None and r.data["summary"]["links_listed"] == 40, r.data
 
 
 @_skip_no_browser
@@ -16707,17 +16769,19 @@ async def test_observe_lists_an_href_less_anchor_beside_the_card_whose_click_mis
         assert clicked.status == "ok", clicked.content
         assert await page.evaluate("() => window.__sent || 0") == 1
 
-    # The anchor has a budget of its own: with the page's roots at the cap, every root keeps its place, and the
-    # holder's stand-in still gives way to them.
+    async with _live_page(f"<!doctype html><html><body>{card * 60}</body></html>") as page:
+        r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+        assert r.content.count("a 'Send Us A Message'") == 60, r.content
+
+    # The anchor has places of its own: with the page's roots filling the 100 places its 150 buttons leave, every
+    # root keeps its place, and the holder's stand-in still gives way to them.
     holder = '<div style="cursor:pointer;width:300px"><span>Row 1</span><button type="button">Pay 1</button></div>'
-    plain = "".join(
-        f'<div style="cursor:pointer;width:200px">Plain {i}</div>' for i in range(OBSERVE_POINTER_ROOT_CAP - 1)
-    )
-    async with _live_page(f"<!doctype html><html><body>{card}{holder}{plain}</body></html>") as page:
+    plain = "".join(f'<div style="cursor:pointer;width:200px">Plain {i}</div>' for i in range(99))
+    async with _live_page(f"<!doctype html><html><body>{card}{holder}{plain}{_buttons(149)}</body></html>") as page:
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
         ref_lines = [line for line in r.content.splitlines() if line.startswith("ref=")]
-        assert _ref_line(r.content, f"div 'Plain {OBSERVE_POINTER_ROOT_CAP - 2}'"), ref_lines
-        assert sum(bool(re.match(r"^ref=\d+ div ", line)) for line in ref_lines) == OBSERVE_POINTER_ROOT_CAP, ref_lines
+        assert _ref_line(r.content, "div 'Plain 98'"), ref_lines
+        assert sum(bool(re.match(r"^ref=\d+ div ", line)) for line in ref_lines) == 100, ref_lines
         assert not any("span 'Row 1'" in line for line in ref_lines), ref_lines
         assert _ref_line(r.content, "a 'Send Us A Message'"), ref_lines
 
@@ -25230,11 +25294,21 @@ async def test_observe_a_second_added_role_also_stays_out_of_the_element_budget(
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_role_links_take_shows_only_after_the_other_controls() -> None:
+async def test_observe_role_links_and_later_pointer_roots_take_shows_only_after_the_other_controls() -> None:
     links = "".join(f'<span role="link" aria-label="Open {i}">Visible text of record {i}</span> ' for i in range(30))
-    async with _live_page(links + '<button aria-label="Confirm">Pay $10 now</button>') as page:
-        r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
-        assert any("button/submit 'Confirm' shows='Pay $10 now'" in ln for ln in _lines(r.content)), r.content
+    # Forty of these fit the room for shows= and sixty do not.
+    roots = "".join(f'<span role="link" style="cursor:pointer" aria-label="Open {i}">Zq</span> ' for i in range(60))
+    # The rows' stand-ins come first on the page but rank behind the forty plain cards.
+    rows = "".join(
+        f'<div style="cursor:pointer;width:400px"><span role="link" style="cursor:pointer" aria-label="Open {i}">'
+        f"Visible text {i}</span> <button>Pay {i}</button></div>"
+        for i in range(30)
+    )
+    cards = "".join(f'<div style="cursor:pointer;width:200px">Card {i}</div>' for i in range(40))
+    for before in (links, roots, rows + cards):
+        async with _live_page(before + '<button aria-label="Confirm">Pay $10 now</button>') as page:
+            r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+            assert any("button/submit 'Confirm' shows='Pay $10 now'" in ln for ln in _lines(r.content)), r.content
 
 
 @_skip_no_browser
@@ -25359,6 +25433,34 @@ async def test_observe_discloses_elements_dropped_by_the_budget() -> None:
         assert summary["elements_truncated"] == total, (summary, note)
         assert summary["elements_truncated_in_components"] == in_components, (summary, note)
         assert in_components > 0, note
+        # look is offered as a route to a component's controls only when the run has it, and it does number them.
+        assert "look" in note, note
+        assert re.search(r"^\[\d+\] button 'chip", (await _tool(tools, "look").handler({})).content, re.M)
+        no_vision = _tool(build_browser_tools(_fixed_page_provider(page), vision_enabled=False), "observe")
+        assert "look" not in next(ln for ln in (await no_vision.handler({})).content.splitlines() if "budget" in ln)
+
+    # Each kind left out has a note of its own; look numbers no role-less element, and nothing inside a frame.
+    kinds = """['<button>Pay N</button>', '<span role="link">Go N</span> ',
+      '<div style="cursor:pointer;width:200px" onclick="top.__hit = this.textContent">Card N</div>',
+      '<div style="cursor:pointer;width:20px;height:20px"><svg width="16" height="16"><title>Pin</title><rect width="16" height="16"/></svg></div>',
+    ].map((kind) => Array.from({length: 260}, (_, i) => kind.replace('N', i)).join('')).reverse().join('')"""
+    for place, element, host in (
+        ("components", "<div id='w'></div>", "w"),
+        ("components and frames", "<iframe id='w'></iframe>", "w.contentDocument.body"),
+    ):
+        script = f"<script>{host}.attachShadow({{mode: 'open'}}).innerHTML = {kinds}</script>"
+        async with _live_page(element + script) as page:
+            tools = build_browser_tools(_fixed_page_provider(page))
+            r = await _tool(tools, "observe").handler({})
+            routes = [ln for ln in r.content.splitlines() if "get_html" in ln]
+            assert len(routes) == 4 and all(place in ln for ln in routes), routes
+            assert ['"text"' in ln for ln in routes] == [True, True, True, False], routes
+            assert ["look" in ln for ln in routes] == [place == "components"] * 2 + [False] * 2, routes
+            assert "'Card 259'" not in r.content
+            assert "Card 259" not in (await _tool(tools, "get_html").handler({})).content
+            assert "Card 259" in (await _tool(tools, "get_html").handler({"format": "text"})).content
+            clicked = await _tool(tools, "click").handler({"selector": 'text="Card 259"'})
+            assert clicked.status == "ok" and await page.evaluate("window.__hit") == "Card 259", clicked.content
 
 
 @_skip_no_browser
@@ -25623,11 +25725,12 @@ async def test_observe_lists_a_component_control_no_selector_names_by_its_handle
     async with _live_page(
         """<button id="light-ok">Light Button</button>
         <x-anon id="a"><button id="twin" type="button" onclick="window.hits.push('Twin')"
-          style="width:80px;height:20px">Twin</button></x-anon>
+          style="width:80px;height:20px">Twin</button><span id="twin-span">Twin</span></x-anon>
         <script>
         window.hits = [];
         document.getElementById('a').attachShadow({mode:'open'}).innerHTML = '<slot></slot><button type="button"'
-          + ' onclick="window.hits.push(this.textContent)" style="width:80px;height:20px">Inner Go</button>';
+          + ' onclick="window.hits.push(this.textContent)" style="width:80px;height:20px">Inner Go</button>'
+          + '<span onclick="window.hits.push(this.textContent)" style="cursor:pointer">Inner More</span>';
         </script>"""
     ) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
@@ -25643,9 +25746,29 @@ async def test_observe_lists_a_component_control_no_selector_names_by_its_handle
         # payloads, and a churning marker is what previously disabled it on exactly this page.
         again = await _tool(tools, "observe").handler({})
         assert first.content == again.content
-        clicked = await _tool(tools, "click").handler({"selector": _ref_line(again.content, "Inner Go")})
-        assert clicked.status == "ok", clicked.content
-        assert await page.evaluate("() => window.hits") == ["Inner Go"]
+        for name in ("Inner Go", "Inner More"):
+            clicked = await _tool(tools, "click").handler({"selector": _ref_line(again.content, name)})
+            assert clicked.status == "ok", clicked.content
+        assert await page.evaluate("() => window.hits") == ["Inner Go", "Inner More"]
+
+    # Role-less clickable elements listed by handle rank last: a long grid of them takes no named one's place, in the
+    # page or in a frame, and a message whose own line that costs is still printed as text.
+    tiles = "".join(f"<div style='cursor:pointer'>Tile {i}</div>" for i in range(215))
+    async with _live_page(
+        f"""<iframe width="300" height="300" srcdoc="{tiles}"></iframe>"""
+        """<x-grid id="grid"></x-grid><x-acts id="acts"></x-acts>
+        <script>
+        const fill = (id, n, cell) => { document.getElementById(id).attachShadow({mode:'open'}).innerHTML =
+          Array.from({length: n}, (_, i) => cell(i)).join(''); };
+        const row = (i) => i == 4 || i == 5 ? `<span class="error" style="cursor:pointer">Row ${i} failed</span>` : `<span style="cursor:pointer">Row ${i}</span>`;
+        fill('grid', 130, (i) => `<div>${row(i)} <span style="cursor:pointer">More</span></div>`);
+        fill('acts', 30, (i) => `<div><span id="act-${i}" style="cursor:pointer">Act ${i}</span></div>`);
+        </script>"""
+    ) as page:
+        r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+        assert (r.content.count("span 'Act "), r.content.count("div 'Tile ")) == (30, 215), r.content
+        assert (r.data["summary"]["pointer_roots_listed"], r.data["summary"]["listed_by_handle_only"]) == (250, 5)
+        assert "text: 'Row 4 failed'" in r.content, r.content
 
     # And a component whose control HAS an id is named by it, not listed by handle.
     async with _live_page(
@@ -42827,24 +42950,81 @@ _FIXED_VOCABULARY_FIXTURE_HTML = """
 """
 
 
+# The same three options in a component whose options are components too: each draws its own row around a slotted label,
+# and a search nothing answers brings up a disabled "No matches" one.
+_COMPONENT_VOCABULARY_FIXTURE_HTML = """
+<!doctype html><html><body style="margin:0">
+  <div id="host"></div>
+  <script>
+    customElements.define('pick-option', class extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({mode: 'open'}).innerHTML = '<div role="option" style="height:24px"><slot></slot></div>';
+      }
+    });
+    var root = document.getElementById('host').attachShadow({mode: 'open'});
+    root.innerHTML = `
+      <input id="pick" role="combobox" aria-autocomplete="list" aria-controls="pick-list" aria-expanded="false"
+             type="text" autocomplete="off" style="position:absolute;top:20px;left:20px;width:300px;height:24px">
+      <div id="pick-list" role="listbox"
+           style="position:absolute;top:52px;left:20px;width:300px;background:#fff;display:none"></div>`;
+    var input = root.getElementById('pick');
+    var list = root.getElementById('pick-list');
+    function show(open) {
+      list.style.display = open ? 'block' : 'none';
+      input.setAttribute('aria-expanded', String(open));
+    }
+    function make(text) {
+      var row = document.createElement('pick-option');
+      row.textContent = text;
+      if (text === 'No matches') row.setAttribute('disabled', '');
+      else row.addEventListener('click', function () {
+        input.value = text;
+        input.setAttribute('data-committed', text);
+        show(false);
+      });
+      return row;
+    }
+    function render() {
+      var hits = ['Man', 'Woman', 'Prefer not to say'].filter(function (text) {
+        return text.toLowerCase().indexOf(input.value.toLowerCase()) === 0;
+      });
+      list.replaceChildren(...(hits.length ? hits : ['No matches']).map(make));
+      show(true);
+    }
+    input.addEventListener('focus', render);
+    input.addEventListener('input', render);
+  </script>
+</body></html>
+"""
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_select_combobox_offers_a_closed_vocabulary_then_commits_the_label_it_named() -> None:
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param(_FIXED_VOCABULARY_FIXTURE_HTML, id="plain_page"),
+        pytest.param(_COMPONENT_VOCABULARY_FIXTURE_HTML, id="in_a_component"),
+    ],
+)
+async def test_select_combobox_offers_a_closed_vocabulary_then_commits_the_label_it_named(html: str) -> None:
     # A fixed three-option picker has no looser question to ask: a phrasing outside its vocabulary can
     # only be answered by naming the vocabulary. The error has to carry all three labels, and calling
     # again with one of them verbatim has to commit -- an offer nothing can act on is not a recovery.
-    async with _live_page(_FIXED_VOCABULARY_FIXTURE_HTML) as page:
+    async with _live_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         miss = await _tool(tools, "select_combobox").handler({"selector": "#pick", "value": "I do not want to answer"})
         assert miss.status == "error", miss.content
         for label in ("Man", "Woman", "Prefer not to say"):
             assert repr(label) in miss.content, miss.content
+        assert "No matches" not in miss.content, miss.content
         assert await page.eval_on_selector("#pick", "el => el.getAttribute('data-committed')") is None, miss.content
 
-        # The refusal left this widget's own list open holding the very rows it opened with, so the
+        # The refusal left the plain page's list open holding the very rows it opened with, so the
         # retry has to pick one of THOSE -- it will never see a row appear in reaction to its keystrokes.
         made_before_retry = await page.evaluate("() => window.__pickRowsMade")
-        assert await page.eval_on_selector("#pick-list", "el => el.querySelectorAll('[role=option]').length") == 3
+        assert await page.eval_on_selector("#pick-list", "el => el.children.length") == 3
         hit = await _tool(tools, "select_combobox").handler({"selector": "#pick", "value": "Prefer not to say"})
         assert hit.status == "ok", hit.content
         assert await page.evaluate("() => window.__pickRowsMade") == made_before_retry, hit.content
@@ -44816,10 +44996,10 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p></div>'
         "</div></div></body></html>"
     )
-    # Beside a marked, clipped pane: a marked but visible button, a pointer card the pane's 40 labels must not crowd
-    # out of the pointer-root cap, choice controls drawn by their labels with the real ones clipped away beside a spam
-    # trap and an inert one, a marked list a scroll container inside the clip can bring into view, a fixed button and an
-    # open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own content.
+    # Beside a marked, clipped pane holding 40 labels: a marked but visible button, a pointer card, choice controls drawn
+    # by their labels with the real ones clipped away beside a spam trap and an inert one, a marked list a scroll
+    # container inside the clip can bring into view, a fixed button and an open popover inside the pane that escape the
+    # clip, and a second clipped pane that scrolls its own content.
     parked = 'aria-hidden="true" style="position:absolute;left:300px"'
     beside = (
         '<html><body><button aria-hidden="true">Marked</button>'
@@ -45673,6 +45853,20 @@ _DESTINATION_SPLIT_PAGES = [
         ["a 'Open planner' to='/tools/launch-kestrel/'", "a 'Open planner' to='/tools/launch-planner-software/'"],
         0,
         id="F_flat_list",
+    ),
+    pytest.param(
+        '<div style="cursor:pointer">Tile</div>' * 40
+        + _plan_cards(
+            '<section><h3>{h}</h3><a href="/tools/{s}/">Open planner</a><p style="cursor:pointer">Open planner</p></section>'
+        )
+        + '<a style="cursor:pointer">Open planner</a>',
+        [
+            "a 'Open planner' to='/tools/launch-kestrel/' in='Retirement plans Open planner Open planner'",
+            "a 'Open planner' to='/tools/launch-planner-software/' in='Education plans Open planner Open planner'",
+            "a 'Open planner'",
+        ],
+        2,
+        id="pointer_roots_past_the_first_40_share_the_links_caption",
     ),
     pytest.param(
         "<div class=row><div class=card><h3>Retirement plans</h3><a href=/r>Learn more</a></div>"
@@ -47153,21 +47347,23 @@ def test_merging_caps_elements_page_wide_and_counts_what_it_dropped() -> None:
 
 
 def test_a_holders_stand_in_children_never_displace_another_frames_pointer_roots() -> None:
-    # The page lists 5 plain pointer roots and 30 holder rows' stand-in children (35 fit its own cap); a
-    # frame lists 15 pointer tiles. Every plain root and tile keeps its place, and the rows share what is left.
-    from skyvern.forge.taskv3.tools import OBSERVE_POINTER_ROOT_CAP, _merge_realm, _rank_held_pointer_roots_last
-
+    # The frame's 80 controls and 20 icons come before any pointer root, which leaves 50 places page-wide. Every plain
+    # root and tile keeps its place, the holder rows' stand-in children share what is left, and a component's root
+    # that only a live handle names gets none of it.
+    unnamed = [{"pointerRoot": True, "pointerHandleOnly": True, "n": n} for n in range(5)]
     plain = [{"pointerRoot": True, "plain": n} for n in range(5)]
-    held = [{"pointerRoot": True, "pointerHeld": True, "row": n} for n in range(30)]
-    page = {"elements": plain + held, "text": [], "textFull": [], "pointerListed": 35}
-    tiles = [{"pointerRoot": True, "tile": n} for n in range(15)]
-    _merge_realm(page, {"elements": tiles, "text": [], "textFull": [], "pointerListed": 15})
-    kept = _rank_held_pointer_roots_last(page)
+    held = [{"pointerRoot": True, "pointerHeld": True, "row": n} for n in range(40)]
+    controls = [{"control": n} for n in range(100)]
+    page = {"elements": unnamed + plain + held + controls, "text": [], "textFull": [], "pointerListed": 50}
+    tiles = [{"pointerRoot": True, "tile": n} for n in range(20)]
+    frame = tiles + [{"icon": True, "n": n} for n in range(20)] + [{"control": n} for n in range(100, 180)]
+    _merge_realm(page, {"elements": frame, "text": [], "textFull": [], "pointerListed": 20})
+    kept = _limit_roots_and_icons_page_wide(page)
 
-    assert [e for e in page["elements"] if not e.get("pointerHeld")] == plain + tiles
-    assert len(page["elements"]) == OBSERVE_POINTER_ROOT_CAP == len(kept)
-    assert kept == list(range(25)) + list(range(35, 50))
-    assert page["pointerCapped"] == 10 and page["pointerListed"] == OBSERVE_POINTER_ROOT_CAP
+    assert [e for e in page["elements"] if not e.get("pointerHeld")] == plain + controls + frame
+    assert len(page["elements"]) == OBSERVE_MERGED_ELEMENT_MAX == len(kept)
+    assert kept == list(range(5, 35)) + list(range(50, 270))
+    assert page["pointerCapped"] == 20 and page["pointerListed"] == 50
 
 
 @pytest.mark.asyncio

@@ -291,15 +291,22 @@ describe("StudioPaneToggles run tab label", () => {
     copyTextMock.mockResolvedValue(true);
     renderAt("/workflows/wpid_abc/studio?wr=wr_556219201027773764");
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy run link" }));
+    // CopyButton resets its icon on a 1.5 s timer, which fails the run if it fires after jsdom tears down.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Copy run link" }));
 
-    await waitFor(() =>
-      expect(copyTextMock).toHaveBeenCalledWith(
-        `${window.location.origin}/runs/wr_556219201027773764`,
-      ),
-    );
-    // The click must not bubble into the popover trigger.
-    expect(screen.queryByText("Past runs")).toBeNull();
+      await waitFor(() =>
+        expect(copyTextMock).toHaveBeenCalledWith(
+          `${window.location.origin}/runs/wr_556219201027773764`,
+        ),
+      );
+      // The click must not bubble into the popover trigger.
+      expect(screen.queryByText("Past runs")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(1500));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("no copy affordance renders while no run is inspected", () => {

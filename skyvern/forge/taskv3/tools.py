@@ -1665,6 +1665,19 @@ def _model_text(text: object, cap: int) -> str:
     return _hidden_from_model(str(text))[:cap]
 
 
+def _offer_read(raw: object, labels: str = "labels") -> tuple[list[str], int] | None:
+    """The labels and row count a page script read off a list; None when it read no row's text."""
+    if not isinstance(raw, dict) or not raw.get("read"):
+        return None
+    return [t for t in raw.get(labels) or [] if isinstance(t, str)], int(raw.get("total") or 0)
+
+
+def _listed(labels: list[str], total: int) -> str:
+    """The labels a reply names, saying how many rows there are when it names only some."""
+    count = f" {total} rows; the first {len(labels)}" if total > len(labels) else ""
+    return f"{count}: " + "; ".join(repr(_model_text(t, 120)) for t in labels)
+
+
 def _click_echo_line(kind: str, option: object, question: object) -> str:
     """The line a choice click adds naming the option and the question observe bound it to."""
     width = OBSERVE_DISPLAY_WIDTHS["group"]
@@ -2063,12 +2076,16 @@ _SHADOW_ROOTS_JS = r"""(from_root, strict) => {
   return roots;
 }"""
 
-# Pointer roots one observe reading lists per realm, counted where a line is emitted
-# (like the 250-element budget, each frame's reading is separate). Bounded so a page of styled cards
-# cannot crowd the semantic controls out of the element budget.
+# Elements one realm's reading may carry, and the MERGED reading page-wide: without the second, a page of frames
+# multiplies the element list by its frame count, and the digest rides in the persistent conversation prefix, which is
+# where v3's cost lives. Main frame first, so what a busy page starves is a frame's rows and never the page's own submit
+# button, and the shortfall is disclosed like every other cap here.
+OBSERVE_MERGED_ELEMENT_MAX = 250
+# Pointer roots one observe reading may list however many controls and icons it holds; where those leave more of the
+# element budget, roots get all of it. `extra` anchors have the same minimum, and for role=link elements it is the cap.
 OBSERVE_POINTER_ROOT_CAP = 40
-# Pointer roots the collector records per realm, ahead of the listing cap, before it stops scanning; elements it rejects
-# do not count toward it.
+# Pointer roots the collector records per realm before it stops scanning, and the holder stand-ins and the `extra`
+# anchors it records beside them, each; elements it rejects do not count toward it.
 _POINTER_ROOT_SCAN_CEILING = 400
 
 
@@ -2076,7 +2093,7 @@ def _pointer_state_js(retain: str) -> str:
     return (
         "{ pointer: new Map(), covered: new Set(), roots: new Map(), holders: new Set(), represented: new Set(), "
         "held: new Set(), extra: new Set(), extraCount: 0, icons: new Set(), iconCount: 0, iconOverflow: 0, "
-        f"notIcon: 0, notIconRoots: new Set(), heldCount: 0, heldCap: {OBSERVE_POINTER_ROOT_CAP}, count: 0, "
+        "notIcon: 0, notIconRoots: new Set(), heldCount: 0, count: 0, "
         f"retain: {retain}, ceiling: {_POINTER_ROOT_SCAN_CEILING} }}"
     )
 
@@ -3152,6 +3169,12 @@ _WITH_POINTER_ROOTS_JS = (
     const best = spokesmen.get(ctl);
     return best !== null && best !== el;
   };
+  // For stand-ins and `extra` anchors: reported as a stopped scan without ending it, so later plain roots are still found.
+  const full = (count) => {
+    if (count < state.ceiling) return false;
+    state.scanStopped = true;
+    return true;
+  };
   // A failure here costs the pointer roots only, never the semantic list merged below.
   try {
     for (const el of all) {
@@ -3163,14 +3186,12 @@ _WITH_POINTER_ROOTS_JS = (
         const parent = parentOf.call(el) || root.host || null;
         if (isPointer(parent) && state.covered.has(parent)) {
           state.covered.add(el);
-          // Listed beside the root, never instead of it, and under its own budget: the root's line and every
-          // other root's place stay as they were.
-          if (state.extraCount >= state.heldCap || !rootMissing(el)
-            || closest.call(el, '[aria-hidden="true"], [inert]')) continue;
+          // Listed beside the root, never instead of it, and ranked after every root, so none loses its place.
+          if (!rootMissing(el) || closest.call(el, '[aria-hidden="true"], [inert]')) continue;
           const er = bcr.call(el);
           if (!rootable(el, er) || !hitsItself(el, er)) continue;
           const name = nameOf(el);
-          if (!name) continue;
+          if (!name || full(state.extraCount)) continue;
           state.roots.set(el, name.replace(/\s+/g, ' ').slice(0, retain));
           state.extra.add(el);
           state.extraCount++;
@@ -3196,9 +3217,8 @@ _WITH_POINTER_ROOTS_JS = (
           continue;
         }
         // A row or card that also carries a button is not listed (its centre may land on the button);
-        // its first named control-free pointer child stands for it instead, for as many holders as the
-        // cap could ever list. Past that a holder is covered, so a long list costs no more work than before.
-        if (holds) { (state.heldCount < state.heldCap ? state.holders : state.covered).add(el); continue; }
+        // its first named control-free pointer child stands for it instead, up to the scan ceiling.
+        if (holds) { (full(state.heldCount) ? state.covered : state.holders).add(el); continue; }
         let holder = null;
         for (let a = parent, i = 0; a && i < 64 && isPointer(a); a = parentOf.call(a), i++) {
           if (state.holders.has(a)) { holder = a; break; }
@@ -3210,7 +3230,7 @@ _WITH_POINTER_ROOTS_JS = (
         const kind = iconKind(el, r);
         const directPointer = kind === 'graphic' || ownPointerCursor(el);
         const iconInCard = holder !== null && (kind === 'graphic' || (kind === 'css' && directPointer)) && !textOf(el);
-        if (holder && kind !== 'multiple' && !iconInCard && (state.represented.has(holder) || state.heldCount >= state.heldCap)) {
+        if (holder && kind !== 'multiple' && !iconInCard && (state.represented.has(holder) || full(state.heldCount))) {
           state.covered.add(el);
           continue;
         }
@@ -3227,12 +3247,12 @@ _WITH_POINTER_ROOTS_JS = (
         // Only a distinct unnamed pointer root is a miss; its inherited-cursor descendants are one region.
         if (!name && !icon) { countNotIcon(el); continue; }
         // A named child of a card is the card's stand-in, not its icon, so it keeps the represented and cap rule.
-        if (iconInCard && !icon && (state.represented.has(holder) || state.heldCount >= state.heldCap)) {
+        if (iconInCard && !icon && (state.represented.has(holder) || full(state.heldCount))) {
           state.covered.add(el);
           continue;
         }
         // An icon names itself through its graphic (an <img alt>, an <svg><title>), else through its focusable wrapper.
-        // Read only as the icon's label: as a name it would move the icon out of the icon budget and into the 40 slots
+        // Read only as the icon's label: as a name it would move the icon out of the icon budget and into the places
         // named roots share.
         let graphicName = '';
         if (icon) {
@@ -3252,7 +3272,7 @@ _WITH_POINTER_ROOTS_JS = (
         }
         state.roots.set(el, (name || graphicName.trim()).replace(/\s+/g, ' ').slice(0, retain));
         state.covered.add(el);
-        // A holder's child ranks below every other pointer root for the listing cap, so it neither
+        // A holder's child ranks below every other pointer root for a place in the list, so it neither
         // spends the scan ceiling nor displaces a root the reading lists without holders.
         if (icon) {
           state.icons.add(el);
@@ -3712,6 +3732,19 @@ _ROW_SEMANTICS_JS = (
     const t = (n.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const at = typedNorm ? t.indexOf(typedNorm) : -1;
     return at > 0 && EMPTY_QUOTES.includes(t[at - 1]) && EMPTY_QUOTES.includes(t[at + typedNorm.length] || '');
+  };
+  // Disabled on the row or on anything that holds it, up to what also holds the field: that says nothing about a row.
+  const disabledRow = (row, field) => {
+    for (let n = row; n && !pContains(n, field); n = composedParentElement(n)) {
+      // Frameworks write disabled="false" on custom elements to mean enabled.
+      if ((n.getAttribute('disabled') ?? 'false') !== 'false' || n.getAttribute('aria-disabled') === 'true') return true;
+    }
+    return false;
+  };
+  // textContent does not follow a slot, so it misses a label projected into the row.
+  const offeredText = (row) => {
+    const own = row.querySelector('slot') ? '' : (row.textContent || '').trim();
+    return (own || composedRowText(row)).replace(/\s+/g, ' ').trim();
   };
   // An undeclared leaf's row box: its largest ancestor that holds no other of the list's `leaves`, so a label whose
   // identifier sits in a sibling element reads as one row. A leaf no other leaf bounds (a lone filtered row) climbs
@@ -4380,18 +4413,18 @@ _FOCUS_SNAPSHOT_JS = (
     const row = composedClosest(el, rowSel);
     if (!row || seen.has(row)) return;
     seen.add(row);
-    const txt = (row.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!txt || txt.length > 80) return;
+    const txt = offeredText(row);
+    if (!txt) return;
     const key = composedClosest(row, LIST_SEL) || row.parentNode;
     if (!byList.has(key)) byList.set(key, []);
-    byList.get(key).push(txt);
+    if (!disabledRow(row, field)) byList.get(key).push(txt);
   });
   const lists = Array.from(byList.keys()).sort((a, b) => byList.get(b).length - byList.get(a).length);
   const own = fieldOwnList(field, lists);
   const best = own ? byList.get(own) : [];
   // Stamped with the field it was recorded for: a record left by an earlier field is never read
-  // for this one, even when this call's own focus pass did not run.
-  window.__tv3_focus_offered = { sel: arg.sel, total: best.length, labels: best.slice(0, 15) };
+  // for this one, even when this call's own focus pass did not run. `read` says a row's text was read, disabled or not.
+  window.__tv3_focus_offered = { sel: arg.sel, total: best.length, labels: best.slice(0, 15), read: !!own };
 }"""
 )
 
@@ -4417,20 +4450,20 @@ _FOCUS_OFFERED_LABELS_JS = (
     const row = composedClosest(el, rowSel);
     if (!row || seen.has(row)) continue;
     seen.add(row);
-    const txt = (row.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!txt || txt.length > 80) continue;
+    const txt = offeredText(row);
+    if (!txt) continue;
     const list = composedClosest(row, LIST_SEL) || row.parentNode;
     if (!byList.has(list)) byList.set(list, []);
-    byList.get(list).push(txt);
+    if (!disabledRow(row, field)) byList.get(list).push(txt);
   }
   const lists = Array.from(byList.keys()).sort((a, b) => byList.get(b).length - byList.get(a).length);
   const own = fieldOwnList(field, lists);
   const best = own ? byList.get(own) : [];
   if (!best.length) {
     const rec = window.__tv3_focus_offered;
-    if (rec && rec.sel === arg.sel && Array.isArray(rec.labels) && rec.labels.length) return { total: rec.total || rec.labels.length, labels: rec.labels.slice(0, 15) };
+    if (rec && rec.sel === arg.sel && Array.isArray(rec.labels) && rec.read) return { total: rec.total || rec.labels.length, labels: rec.labels.slice(0, 15), read: true };
   }
-  return { total: best.length, labels: best.slice(0, 15) };
+  return { total: best.length, labels: best.slice(0, 15), read: !!own };
 }"""
 )
 
@@ -4461,8 +4494,6 @@ _FIELD_DECLARES_LIST_JS = (
 }"""
 )
 
-# Whether the list this field declares (aria-controls/aria-owns) shows an enabled row. Unlike a reaction probe it
-# also sees a list that opened on the focus click and filters its rows in place.
 # What the list this field declares (aria-controls/aria-owns) says about the typed text: "rows" when it shows an answer
 # row (it also sees a list that opened on focus and filters in place), "option" when the text is one of its options
 # even hidden (a widget that committed an exact option and closed its list), else "none". A list that cannot be resolved
@@ -4478,28 +4509,49 @@ _DECLARED_LIST_ANSWER_JS = (
   if (!field) return 'rows';
   const typedNorm = String(arg.typed || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const ROW = DECLARED_ROW_SEL + ',[role="gridcell"]';
-  // A natively disabled row is not an answer; a label drawn in a shadow root still is.
-  const dead = (row) => emptyStateRow(row, typedNorm) || row.hasAttribute('disabled');
+  // A disabled row is not an answer; a label drawn in a shadow root still is.
+  const dead = (row) => emptyStateRow(row, typedNorm) || disabledRow(row, field);
+  const rowsOf = (list) => (list ? pScopeAll().filter((row) => row.matches(ROW) && pContains(list, row)) : []);
+  const onScreen = (row) => {
+    const r = row.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(row).visibility !== 'hidden';
+  };
   // The owned list's live rows, hidden ones included: Python judges which one IS the typed text.
-  const labels = [];
-  const owned = fieldOwnPopup(field, false);
-  if (owned) {
-    for (const row of pScopeAll()) {
-      if (!pContains(owned, row) || !row.matches(ROW) || dead(row)) continue;
-      labels.push((row.innerText || '').trim() || composedRowText(row));
-    }
-  }
-  const state = (() => {
-    const popup = fieldOwnPopup(field, true);
-    if (!popup) return (field.getAttribute('aria-expanded') || '').toLowerCase() === 'false' ? 'none' : 'rows';
-    for (const row of pScopeAll()) {
-      if (!pContains(popup, row) || !row.matches(ROW) || dead(row)) continue;
-      const r = row.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && getComputedStyle(row).visibility !== 'hidden') return 'rows';
-    }
-    return 'none';
-  })();
-  return { state, labels };
+  const owned = rowsOf(fieldOwnPopup(field, false));
+  const labels = owned.filter((row) => !dead(row)).map((row) => (row.innerText || '').trim() || composedRowText(row));
+  const popup = fieldOwnPopup(field, true);
+  const shown = rowsOf(popup).filter((row) => !dead(row) && onScreen(row));
+  let state = shown.length ? 'rows' : 'none';
+  if (!popup) state = (field.getAttribute('aria-expanded') || '').toLowerCase() === 'false' ? 'none' : 'rows';
+  // For a reply to name: the rows on screen. `read` is false when no row's text could be read, hidden rows included,
+  // which is no evidence about what the list offers.
+  return {
+    state,
+    labels,
+    read: owned.some((row) => !!offeredText(row)),
+    total: shown.length,
+    shown: shown.slice(0, 15).map(offeredText).filter(Boolean),
+  };
+}"""
+)
+
+# Which rows the finder tagged cannot be picked: a disabled row, or a wrapper that shows nothing else.
+_DISABLED_SUGGESTIONS_JS = (
+    r"""(arg) => {"""
+    + _PIERCED_QUERY_JS
+    + _ROW_SEMANTICS_JS
+    + r"""
+  let field = null;
+  try { field = pQS(arg.sel); } catch (e) { field = null; }
+  if (!field && arg.el && arg.el.isConnected) field = arg.el;
+  if (!field) return [];
+  const off = pScopeAll()
+    .filter((row) => row.matches(DECLARED_ROW_SEL) && disabledRow(row, field))
+    .map((row) => ({ row, text: offeredText(row) }));
+  const shows = (el, o) => pContains(el, o.row) && (el.innerText || '').replace(/\s+/g, ' ').trim() === o.text;
+  return pQSA('[data-tv3-sugg]')
+    .filter((el) => disabledRow(el, field) || off.some((o) => shows(el, o)))
+    .map((el) => Number(el.getAttribute('data-tv3-sugg')));
 }"""
 )
 
@@ -5732,9 +5784,9 @@ _MENU_ROW_VALUES_JS = (
 # CSS cannot even parse it (Playwright syntax like `css=`, `>> nth=`, `:visible`, `text=`).
 # `component` -- it lives inside a component. The probes DO pierce open shadow roots, so this no
 # longer means they are blind to the element itself; it means the widget's own list may still render
-# where a pierced query does not reach -- a portal mounted elsewhere in the page, or a closed root,
-# which is undetectable from script. So a missing suggestion list there is still not proof the field
-# is unfilled, and the softened reading is kept deliberately rather than for lack of reach.
+# where a pierced query does not reach, such as a closed root, which is undetectable from script. So a
+# missing suggestion list there is not proof the field is unfilled, and callers soften the claim.
+# select_combobox softens it only when it could read no row of the field's list: a row it read is evidence.
 # `` -- neither applies, so any failure to find the element is a fact about the page, not about us.
 # Both readings happen in ONE evaluation: as two round trips, an ordinary re-render landing between
 # them lets each describe a different moment.
@@ -12686,6 +12738,9 @@ async (__tv3TextArgs) => {
   const _POINTER_ROOT_CAP = """
     + str(OBSERVE_POINTER_ROOT_CAP)
     + r""";
+  const _ELEMENT_BUDGET = """
+    + str(OBSERVE_MERGED_ELEMENT_MAX)
+    + r""";
   const _offCanvas = """
     + _OFF_CANVAS_JS
     + r""";
@@ -12700,10 +12755,14 @@ async (__tv3TextArgs) => {
     + r""";
   _pointerState.offscreen = _offscreenMarked;
   let pointerListed = 0;
-  // Anchors listed beside the root that misses them (`extra`): a budget of their own, so none takes a root's place.
+  // Of those, the ones in a component that only a live handle names, and the holders' stand-ins among the rest.
+  let handleOnlyListed = 0;
+  let heldListed = 0;
+  const linkRootsPast = [0, 0, 0];
+  // Anchors listed beside the root that misses them (`extra`).
   let extraListed = 0;
-  // Pointer roots past the cap, and those past the element budget: counted apart from `truncated`,
-  // which the budget spends on semantic controls only.
+  // Pointer roots past their room, and those after the control that ended the listing: counted apart from
+  // `truncated`, which the budget spends on semantic controls only.
   let pointerCapped = 0;
   let pointerTruncated = 0;
   // Collected pointer roots that could not be listed after all (no box by the time of listing, or no
@@ -13601,14 +13660,11 @@ async (__tv3TextArgs) => {
     return b.bottom + window.scrollY > 0 && b.top + window.scrollY < _scrollHeightOf.call(se)
       && b.right + window.scrollX > 0 && b.left + window.scrollX < _scrollWidthOf.call(se);
   };
-  // Places the cap keeps for the pointer roots not yet reached that no holder expansion produced
-  // (`count` tallies exactly those).
-  let pointerReserved = _pointerState.count;
   // Icon controls get only the budget every semantic candidate leaves over, so listing one never cuts a control.
   // Screening every candidate is paid only when the raw count and the icons together could fill the budget.
   let controlCount = 0;
   for (const e of els) if (!_pointerState.roots.has(e.el) && _matches.call(e.el, _qBase)) controlCount++;
-  if (_pointerState.iconCount > 0 && controlCount + _pointerState.iconCount > 250) {
+  if (_pointerState.iconCount > 0 && controlCount + _pointerState.iconCount > _ELEMENT_BUDGET) {
     controlCount = 0;
     let hiddenCounted = 0;
     for (const e of els) {
@@ -13621,7 +13677,7 @@ async (__tv3TextArgs) => {
       controlCount++;
     }
   }
-  let iconRoom = 250 - controlCount;
+  let iconRoom = _ELEMENT_BUDGET - controlCount;
   let iconsListed = 0;
   for (let idx = 0; idx < els.length; idx++) {
    const el = els[idx].el;
@@ -13641,7 +13697,7 @@ async (__tv3TextArgs) => {
     if (iconRoot && iconsListed >= iconRoom) { iconsTruncated++; continue; }
     pointerRoot = _pointerState.roots.has(el) && !iconRoot;
     const extraRoot = pointerRoot && _pointerState.extra.has(el);
-    if (pointerRoot && !_pointerState.held.has(el) && !extraRoot) pointerReserved--;
+    const heldRoot = pointerRoot && _pointerState.held.has(el);
     const addedRole = !pointerRoot && !iconRoot && !_matches.call(el, _qBase);
     const screened = _screen(el, pointerRoot);
     const { r, gr, gateEl, ownGated } = screened;
@@ -13719,12 +13775,17 @@ async (__tv3TextArgs) => {
       }
     }
     if (offScreen) { offScreenMarkedDropped++; continue; }
-    // Main never listed these anchors, so one past its budget is not a cut the cap note reports.
-    if (extraRoot && extraListed >= _POINTER_ROOT_CAP) continue;
-    if (!extraRoot && pointerRoot && pointerListed + (_pointerState.held.has(el) ? pointerReserved : 0) >= _POINTER_ROOT_CAP) { pointerCapped++; continue; }
+    // Counted per rank, so an early root of a later rank never costs a plain one its place; the ranks share out the room below.
+    const rank = extraRoot ? 2 : heldRoot ? 1 : 0;
+    const rankListed = [pointerListed - heldListed - handleOnlyListed, heldListed, extraListed][rank];
+    const rootRoom = Math.max(_POINTER_ROOT_CAP, _ELEMENT_BUDGET - semanticListed - iconsListed);
+    // As many role=link ones past their room are recorded as may still get a place among the page's role=link elements.
+    if (pointerRoot && rankListed >= rootRoom
+      && (!_matches.call(el, q) || linkRootsPast[rank]++ >= _POINTER_ROOT_CAP)) { pointerCapped++; continue; }
     if (addedRole && addedListed >= _POINTER_ROOT_CAP) { addedCapped++; continue; }
     let selector = naturalSelector(el);
     let bind = '';
+    let handleOnly = false;
     if (!selector) {
       // Observe never writes inside a shadow root: a mark there provokes the re-render that destroys
       // it. Nor inside an editor, whose content the page submits. A control no verified selector names is
@@ -13741,10 +13802,10 @@ async (__tv3TextArgs) => {
         if (selector) {
           for (const a of anchorRecords) { if (selector.indexOf(attr('data-tv3', a.m)) === 0) { a.ctrls.push({ el: el, rec: null }); anchorRecs.push(a); } }
         } else {
-          if (pointerRoot && !editorText) { pointerDropped++; continue; }
+          handleOnly = pointerRoot && !editorText;
           selector = '';
           bind = positionPath(el);
-          if (!bind) { dropped++; continue; }
+          if (!bind) { if (handleOnly) pointerDropped++; else dropped++; continue; }
         }
       } else {
         const writtenBefore = markersWritten;
@@ -13783,8 +13844,9 @@ async (__tv3TextArgs) => {
     if (pointerRoot) rec.pointerRoot = true;
     if (addedRole) rec.addedRole = true;
     if (iconRoot) rec.icon = true;
-    if (pointerRoot && _pointerState.held.has(el)) rec.pointerHeld = true;
+    if (heldRoot) rec.pointerHeld = true;
     if (extraRoot) rec.pointerExtra = true;
+    if (handleOnly) rec.pointerHandleOnly = true;
     if (placeholder && placeholder !== label) rec.placeholder = placeholder.slice(0, _RETAIN_WIDTH);
     const shows = _shownText(el, label);
     if (shows) rec.shows = shows;
@@ -13958,15 +14020,19 @@ async (__tv3TextArgs) => {
     rec[__OBSERVE_EL_KEY__] = el;
     out.push(rec);
     if (extraRoot) extraListed++;
-    else if (pointerRoot) pointerListed++;
+    else if (pointerRoot) {
+      pointerListed++;
+      if (handleOnly) handleOnlyListed++;
+      else if (heldRoot) heldListed++;
+    }
     if (iconRoot) iconsListed++;
     if (addedRole) addedListed++;
     elOfRec.set(rec, el);
     stampOfRec.set(rec, { fp: fingerprint(el), anchor: lastAnchor && lastAnchor.sel === selector ? lastAnchor : null });
     i++;
-    // Pointer roots ride outside the budget (they have their own cap), so listing one never costs
-    // the page a semantic control.
-    if (!pointerRoot && !iconRoot && !addedRole && ++semanticListed > 250) {
+    // Only semantic controls count here: pointer roots take the room these leave, so listing one never
+    // costs the page a semantic control.
+    if (!pointerRoot && !iconRoot && !addedRole && ++semanticListed > _ELEMENT_BUDGET) {
       // Count what the budget actually cost, not what is left in the array: a zero-size match would
       // have been skipped anyway, and counting it overstates the loss on any page carrying a hidden
       // dialog. Shadow matches are tallied separately because they are appended last and are
@@ -13976,7 +14042,6 @@ async (__tv3TextArgs) => {
           const r2 = els[k].el.getBoundingClientRect();
           if (r2.width === 0 || r2.height === 0) continue;
           if (_pointerState.icons.has(els[k].el)) { iconsTruncated++; continue; }
-          if (_pointerState.extra.has(els[k].el)) continue;
           if (_pointerState.roots.has(els[k].el)) {
             if (pointerListed + pointerTruncated < _POINTER_ROOT_CAP) pointerTruncated++;
             else pointerCapped++;
@@ -14121,6 +14186,29 @@ async (__tv3TextArgs) => {
       } catch (e) { delete rec.disabled; }
     }
   }
+  // Ranked as `_limit_roots_and_icons_page_wide` ranks the merged frames, now that what controls and icons used is known.
+  // Trimmed before anything below reads the list, so a root left out never hides a page message or another line's words.
+  const rootRecs = [];
+  const extraRecs = [];
+  let roomForRoots = _ELEMENT_BUDGET;
+  for (const r of out) {
+    if (r.pointerRoot) (r.pointerExtra ? extraRecs : rootRecs).push(r);
+    else if (!r.addedRole) roomForRoots--;
+  }
+  const rankOf = (r) => (r.pointerHandleOnly ? 2 : 0) + (r.pointerHeld ? 1 : 0);
+  for (const recs of [rootRecs, extraRecs]) recs.sort((a, b) => rankOf(a) - rankOf(b));
+  // A role=link one is left to the page-wide limit, which gives it a place the page's role=link elements leave.
+  let linksPast = 0;
+  const isCut = (r) => !r.role || linksPast++ >= _POINTER_ROOT_CAP;
+  const rootsOver = rootRecs.slice(Math.max(_POINTER_ROOT_CAP, roomForRoots)).filter(isCut);
+  const extrasOver = extraRecs.slice(Math.max(_POINTER_ROOT_CAP, roomForRoots - rootRecs.length)).filter(isCut);
+  for (const rec of [...rootsOver, ...extrasOver]) out.splice(out.indexOf(rec), 1);
+  pointerCapped += rootsOver.length + extrasOver.length;
+  pointerListed -= rootsOver.length;
+  // Merging the frames can still cut a root past the minimum or of the last rank, so its line never takes the place of a
+  // message or of the words that tell another line apart.
+  const lateRoots = new Set([...rootRecs.slice(_POINTER_ROOT_CAP), ...extraRecs.slice(_POINTER_ROOT_CAP)]);
+  for (const r of out) if (r.pointerHandleOnly) lateRoots.add(r);
   // The field census, built here and not earlier: from the records that SURVIVED the sweep, and from
   // each one's parent read now. A registry built while records were made answers about the page as it
   // was before the observer drain, so a field the page moved into a box afterwards goes uncounted and
@@ -14239,7 +14327,7 @@ async (__tv3TextArgs) => {
         // Not this link's alone if it holds a control of this caption; the renderer checks captions that print alike.
         const u = unitsOf(el)[0];
         const inside = out.filter((o) => o !== rec && Node.prototype.contains.call(u, elOfRec.get(o) || null));
-        if (u && !inside.some((o) => o.label === rec.label)) {
+        if (u && !inside.some((o) => o.label === rec.label && !lateRoots.has(o))) {
           place.push(['in.apart', String(unitText.get(u)).slice(0, _RETAIN_WIDTH)]);
           place.push(['in.holds', inside.filter((o) => o.to).map((o) => o.i).join(' ')]);
         }
@@ -14354,6 +14442,7 @@ async (__tv3TextArgs) => {
     // already built, so recognising them asks the page nothing.
     const listedLabels = new Set();
     for (const r of out) {
+      if (lateRoots.has(r)) continue;
       // Sliced to the label's display width: the messages below are compared at that width.
       const lb = (r.label || '').slice(0, 140).replace(/\s+/g, ' ').trim();
       if (lb) listedLabels.add(lb);
@@ -16246,14 +16335,6 @@ _READY_STATE_CODES = {"loading": 1, "interactive": 2, "complete": 3}
 # conversation prefix, where every line is paid for on every later turn.
 OBSERVE_MERGED_TEXT_MAX = 12
 
-# Elements the MERGED reading may carry, page-wide. The 250-element budget inside _OBSERVE_JS is per
-# realm, so without this a page of frames multiplies the element list by its frame count -- and the
-# digest rides in the persistent conversation prefix, which is where v3's cost lives. Set to the
-# per-realm budget deliberately: frame perception must not raise the worst-case prefix above what a
-# frameless page already costs. Main frame first, so what a busy page starves is a frame's rows and
-# never the page's own submit button, and the shortfall is disclosed like every other cap here.
-OBSERVE_MERGED_ELEMENT_MAX = 250
-
 
 def _counts_against_element_budget(e: Mapping[str, Any]) -> bool:
     return not (e.get("pointerRoot") or e.get("icon") or e.get("addedRole"))
@@ -16306,32 +16387,19 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
     split between them makes observe refuse every ref in the reading."""
     elements = into.setdefault("elements", [])
     incoming = other.get("elements") or []
-    # Pointer roots ride outside the element budget here as in each realm, under their own cap applied
-    # page-wide, so neither limit ever costs the other kind a place.
     room = max(0, OBSERVE_MERGED_ELEMENT_MAX - sum(map(_counts_against_element_budget, elements)))
     link_room = max(0, OBSERVE_POINTER_ROOT_CAP - sum(1 for e in elements if e.get("addedRole")))
-    pointer_room = max(
-        0,
-        OBSERVE_POINTER_ROOT_CAP
-        - sum(1 for e in elements if e.get("pointerRoot") and not (e.get("pointerHeld") or e.get("pointerExtra"))),
-    )
     kept: list[int] = []
-    pointer_over_cap = 0
     link_over_cap = 0
     over_page_cap = 0
     for i, e in enumerate(incoming):
-        if e.get("pointerHeld") or e.get("pointerExtra") or e.get("icon"):
-            pass  # Ranked page-wide by _rank_held_pointer_roots_last once every realm is merged.
+        if e.get("pointerRoot") or e.get("icon"):
+            pass  # Limited by _limit_roots_and_icons_page_wide: a later frame's controls come first.
         elif e.get("addedRole"):
             if link_room == 0:
                 link_over_cap += 1
                 continue
             link_room -= 1
-        elif e.get("pointerRoot"):
-            if pointer_room == 0:
-                pointer_over_cap += 1
-                continue
-            pointer_room -= 1
         else:
             if room == 0:
                 over_page_cap += 1
@@ -16358,48 +16426,48 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
     for key in _OBSERVE_SUMMED_KEYS:
         into[key] = int(into.get(key) or 0) + int(other.get(key) or 0)
     into["textDropped"] = int(into.get("textDropped") or 0) + dropped_by_cap
-    into["pointerCapped"] = int(into.get("pointerCapped") or 0) + pointer_over_cap
     into["addedCapped"] = int(into.get("addedCapped") or 0) + link_over_cap
-    into["pointerListed"] = int(into.get("pointerListed") or 0) - pointer_over_cap
     for key in _OBSERVE_ANY_KEYS:
         into[key] = bool(into.get(key)) or bool(other.get(key))
     return kept
 
 
-def _rank_held_pointer_roots_last(data: dict[str, Any]) -> list[int]:
-    """Keep a holder's stand-in child only in the page-wide pointer cap left after every other pointer root, an
-    anchor listed beside the root that misses it only in a page-wide cap of its own, and an icon only in the
-    page-wide element budget left after every control. Returns the kept indices, which the caller applies to its
-    handle and owner lists."""
-    elements = data.get("elements") or []
-    room = OBSERVE_POINTER_ROOT_CAP - sum(
-        1 for e in elements if e.get("pointerRoot") and not (e.get("pointerHeld") or e.get("pointerExtra"))
+def _ranked_pointer_roots(elements: list[dict[str, Any]]) -> tuple[list[int], list[int]]:
+    """Indices of the pointer roots, and of the anchors listed beside a root that misses them, in the order they get a
+    place: plain ones first, then holders' stand-ins, then a component's that only a live handle names."""
+    ranked = sorted(
+        (i for i, e in enumerate(elements) if e.get("pointerRoot")),
+        key=lambda i: (bool(elements[i].get("pointerHandleOnly")), bool(elements[i].get("pointerHeld"))),
     )
-    extra_room = OBSERVE_POINTER_ROOT_CAP
-    icon_room = OBSERVE_MERGED_ELEMENT_MAX - sum(map(_counts_against_element_budget, elements))
-    kept: list[int] = []
-    held_over = 0
-    icons_over = 0
-    for i, e in enumerate(elements):
-        if e.get("pointerHeld"):
-            if room <= 0:
-                held_over += 1
-                continue
-            room -= 1
-        elif e.get("pointerExtra"):
-            if extra_room <= 0:
-                continue
-            extra_room -= 1
-        elif e.get("icon"):
-            if icon_room <= 0:
-                icons_over += 1
-                continue
-            icon_room -= 1
-        kept.append(i)
+    return (
+        [i for i in ranked if not elements[i].get("pointerExtra")],
+        [i for i in ranked if elements[i].get("pointerExtra")],
+    )
+
+
+def _limit_roots_and_icons_page_wide(data: dict[str, Any]) -> list[int]:
+    """Give icons the page-wide element budget left after every control, pointer roots what icons then leave, and the
+    anchors beside them what is left after that, the last two never less than their minimum. A role=link one past that
+    room takes a place the page's other role=link elements leave. Returns the kept indices."""
+    elements = data.get("elements") or []
+    left_for_icons = max(0, OBSERVE_MERGED_ELEMENT_MAX - sum(map(_counts_against_element_budget, elements)))
+    icons = [i for i, e in enumerate(elements) if e.get("icon")]
+    left_for_roots = left_for_icons - len(icons)
+    roots, extras = _ranked_pointer_roots(elements)
+    icons_over = icons[left_for_icons:]
+    roots_past = roots[max(OBSERVE_POINTER_ROOT_CAP, left_for_roots) :]
+    past = [*roots_past, *extras[max(OBSERVE_POINTER_ROOT_CAP, left_for_roots - len(roots)) :]]
+    link_room = max(0, OBSERVE_POINTER_ROOT_CAP - sum(1 for e in elements if e.get("addedRole")))
+    for i in [i for i in past if elements[i].get("role")][:link_room]:
+        root_only = ("pointerRoot", "pointerHeld", "pointerHandleOnly", "pointerExtra")
+        elements[i] = {k: v for k, v in elements[i].items() if k not in root_only} | {"addedRole": True}
+    past_over = [i for i in past if not elements[i].get("addedRole")]
+    over = {*icons_over, *past_over}
+    kept = [i for i in range(len(elements)) if i not in over]
     data["elements"] = [elements[i] for i in kept]
-    data["pointerCapped"] = int(data.get("pointerCapped") or 0) + held_over
-    data["pointerListed"] = int(data.get("pointerListed") or 0) - held_over
-    data["iconsTruncated"] = int(data.get("iconsTruncated") or 0) + icons_over
+    data["pointerCapped"] = int(data.get("pointerCapped") or 0) + len(past_over)
+    data["pointerListed"] = int(data.get("pointerListed") or 0) - len(roots_past)
+    data["iconsTruncated"] = int(data.get("iconsTruncated") or 0) + len(icons_over)
     return kept
 
 
@@ -17332,6 +17400,21 @@ def build_browser_tools(
             LOG.info("taskv3 observe re-reading: a document changed while the reading was assembled", reason=str(exc))
         return await _read_observation_once(page)
 
+    async def _limit_page_wide(
+        data: dict[str, Any], handles: list[Any], owners: list[Any]
+    ) -> tuple[list[Any], list[Any]]:
+        # A split reading already fails closed at pairing, so it is left for that check to refuse.
+        if not len(handles) == len(owners) == len(data.get("elements") or []):
+            return handles, owners
+        kept = _limit_roots_and_icons_page_wide(data)
+        kept_set = set(kept)
+        for spare in [h for i, h in enumerate(handles) if h is not None and i not in kept_set]:
+            try:
+                await spare.dispose()
+            except Exception:
+                pass
+        return [handles[i] for i in kept], [owners[i] for i in kept]
+
     async def _read_observation_once(page: Any) -> _Observation:  # noqa: C901
         """The page's reading, plus each readable child frame's, merged into one.
 
@@ -17348,11 +17431,14 @@ def build_browser_tools(
         main_data, main_handles, main_document, frame_handles = await _read_one_realm(
             page, None if skip_text else [secrets.token_hex(8), _TEXT_DELTA_TEXT_MAX_CHARS]
         )
+        # Kept apart from the total the frames add to: look marks the main frame only.
+        main_data["pageRootCount"] = main_data.get("rootCount")
         documents: dict[Any, str] = {None: main_document}
         owners: list[Any] = [None] * len(main_handles)
         frame_owners: list[Any] = [None] * len(frame_handles)
         frames, skipped, unjudged = await _observable_child_frames(page)
         if not frames:
+            main_handles, owners = await _limit_page_wide(main_data, main_handles, owners)
             # `skipped` travels this path too. Dropped, a page whose every frame was capped out reports
             # full reach and silently omits them -- the confident "the form never rendered" this
             # disclosure exists to prevent.
@@ -17402,17 +17488,7 @@ def build_browser_tools(
             main_handles.extend(frame_handles_here[i] for i in kept)
             owners.extend([frame] * len(kept))
             fresh[frame] = bool(frame_data.get("refsFresh"))
-        # A split reading already fails closed at pairing, so it is left for that check to refuse.
-        if len(main_handles) == len(owners) == len(main_data.get("elements") or []):
-            kept = _rank_held_pointer_roots_last(main_data)
-            kept_set = set(kept)
-            for spare in [h for i, h in enumerate(main_handles) if h is not None and i not in kept_set]:
-                try:
-                    await spare.dispose()
-                except Exception:
-                    pass
-            main_handles = [main_handles[i] for i in kept]
-            owners = [owners[i] for i in kept]
+        main_handles, owners = await _limit_page_wide(main_data, main_handles, owners)
         # The page's identity re-checked AFTER the frames were read. The main frame navigating in between
         # would otherwise assemble one reading out of two documents -- the old page's url, text and
         # controls beside child frames belonging to its replacement -- and while the old main handles go
@@ -17867,6 +17943,16 @@ def build_browser_tools(
             # Every other cap in this payload names itself. This one binds far more often now that
             # component-rendered live regions feed the digest, and it evicts page headings silently.
             lines.append("note: page-text digest hit its budget; some page text is not shown")
+        # get_html's markup stops at a component's root and at a frame; its text format reads through both.
+        places = " and ".join(
+            ["components"] * bool(data.get("rootCount")) + ["frames"] * (len(observation.documents) > 1)
+        )
+        in_markup = f"get_html shows {f'those outside {places}' if places else 'them'}"
+        in_text = ' and, with format "text", the visible text of those inside' if places else ""
+        route = f"{in_markup}{in_text}, and click, type and select_option take a selector"
+        # Left out of the pointer note: look numbers no pointer root without a role.
+        look_route = "; look numbers a component's controls that are on screen"
+        control_route = route + (look_route if data.get("pageRootCount") and vision_enabled else "")
         truncated = data.get("truncated") or 0
         if truncated:
             # A page of components can spend the whole budget before reaching its submit control, and
@@ -17880,34 +17966,28 @@ def build_browser_tools(
                 # The budget is spent light-DOM-first so the page's own submit control survives a
                 # page of components — which means component internals are what it starves.
                 note += f", {in_components} of them inside components"
-            note += "; get_html shows them, and click, type and select_option take a selector"
-            lines.append(note)
+            lines.append(f"{note}; {control_route}")
         if link_capped := int(data.get("addedCapped") or 0):
             lines.append(
                 f"note: {link_capped} more [role=link] element(s) are not listed: they exceeded the cap of "
-                f"{OBSERVE_POINTER_ROOT_CAP} such elements or came after the element budget; get_html shows them, "
-                "and click, type and select_option take a selector"
+                f"{OBSERVE_POINTER_ROOT_CAP} such elements or came after the element budget; {control_route}"
             )
-        pointer_capped = int(data.get("pointerCapped") or 0)
-        pointer_truncated = int(data.get("pointerTruncated") or 0)
+        pointer_unlisted = int(data.get("pointerCapped") or 0) + int(data.get("pointerTruncated") or 0)
         pointer_scan_stopped = bool(data.get("pointerScanStopped"))
-        if pointer_capped or pointer_truncated or pointer_scan_stopped:
-            # Pointer-styled elements no other selector lists, and pointer-cursor role=link ones, are listed under
-            # their own cap, outside the element budget; what either limit starved is stated like every other cap here.
-            # Only an added role can sit on a pointer root, and it is named only when a listed one carries it.
-            roles = ", or with role=link," if any(e.get("pointerRoot") and e.get("role") for e in elements) else ""
+        if pointer_unlisted or pointer_scan_stopped:
+            # Both counts are above zero only when the page has more elements than the element budget. Only an added
+            # role can sit on a pointer root, and it is named only when a listed element carries it.
+            has_link = any(e.get("role") and (e.get("pointerRoot") or e.get("addedRole")) for e in elements)
+            roles = ", or with role=link," if has_link else ""
             why = []
-            if pointer_capped:
-                why.append(f"{pointer_capped} exceeded the cap of {OBSERVE_POINTER_ROOT_CAP} such elements")
-            if pointer_truncated:
-                why.append(f"{pointer_truncated} came after the element budget")
+            if pointer_unlisted:
+                why.append("they exceeded the element budget")
             if pointer_scan_stopped:
                 why.append(f"the page has more than {_POINTER_ROOT_SCAN_CEILING} and the rest were not examined")
-            unlisted = pointer_capped + pointer_truncated
-            count = f"{unlisted}{'+' if pointer_scan_stopped else ''} " if unlisted else ""
+            count = f"{pointer_unlisted}{'+' if pointer_scan_stopped else ''} " if pointer_unlisted else ""
             lines.append(
                 f"note: {count}more pointer-styled element(s) without a control role{roles} are not listed: "
-                f"{'; '.join(why)}"
+                f"{'; '.join(why)}; {route}"
             )
 
         bodies: list[str] = []
@@ -17928,9 +18008,12 @@ def build_browser_tools(
         shows_left = SHOWN_TEXT_TOTAL_CAP
         shows_omitted = 0
         shows_parts: dict[int, str] = {}
+        roots, extras = _ranked_pointer_roots(elements)
+        late_roots = {*roots[OBSERVE_POINTER_ROOT_CAP:], *extras[OBSERVE_POINTER_ROOT_CAP:]}
+        late_roots.update(i for i, e in enumerate(elements) if e.get("pointerHandleOnly"))
         # Charged at its printed width, escapes included; once one is left off, every later one is too, so the note's
-        # count is a tail. Added-role records come last, so they never cost another control its shows=.
-        for idx in sorted(range(len(elements)), key=lambda i: bool(elements[i].get("addedRole"))):
+        # count is a tail. Added-role records, then late roots, come last, so they never cost another control its shows=.
+        for idx in sorted(range(len(elements)), key=lambda i: (i in late_roots, bool(elements[i].get("addedRole")))):
             if elements[idx].get("shows"):
                 shows_part = f" shows={_field(elements[idx]['shows'], OBSERVE_DISPLAY_WIDTHS['label'])}"
                 if not shows_omitted and len(shows_part) <= shows_left:
@@ -18051,8 +18134,11 @@ def build_browser_tools(
             kind = _observe_kind(e)
             head = f"{kind} {_field(e.get('label', ''), OBSERVE_DISPLAY_WIDTHS['label'])}{lead}"
             bodies.append(f"{head}{to_shown}{extra}")
-            # A text-less link keeps its to= in the key: with no caption, its destination is what names it.
-            keys.append(f"{head}{extra}" if e.get("label") else bodies[-1])
+            # A text-less link keeps its to= in the key: with no caption, its destination is what names it. A late root
+            # matches no link, so it never costs links of its caption the text that sets them apart.
+            keys.append(
+                str(_render_idx) if _render_idx in late_roots else f"{head}{extra}" if e.get("label") else bodies[-1]
+            )
         # Two lines rendering the same bytes are two addresses the model has nothing to choose
         # between, and a form that repeats a section renders one caption many times over. Qualified
         # here rather than at the record build: whether a line is ambiguous is a property of the
@@ -18094,7 +18180,7 @@ def build_browser_tools(
         if icons_cut:
             lines.append(
                 f"({icons_cut} more icon-only control(s) were left off past this reading's budget; "
-                "get_html shows them, and click takes a selector.)"
+                f"{in_markup}, and click takes a selector.)"
             )
         if still_identical:
             lines.append(
@@ -22298,6 +22384,24 @@ def build_browser_tools(
             bool(want) and any(isinstance(t, str) and _exact_tier_key(t) == want for t in read.get("labels") or [])
         )
 
+    async def _declared_list_shows(page: Any, selector: str, text: str) -> tuple[list[str], int] | None:
+        # The labels the list this field declares shows for `text`, and how many rows; None when it could not be read.
+        try:
+            arg = {**(await _probe_arg(page, selector)), "typed": text}
+            return _offer_read(await page.evaluate(_DECLARED_LIST_ANSWER_JS, arg), "shown")
+        except Exception:
+            return None
+
+    async def _without_disabled(page: Any, selector: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # A list's disabled "no matches" row reacts to typing like any other, so the finder tags it too.
+        if not rows:
+            return rows
+        try:
+            disabled = await page.evaluate(_DISABLED_SUGGESTIONS_JS, await _probe_arg(page, selector))
+        except Exception:
+            return rows
+        return [row for row in rows if row.get("n") not in disabled]
+
     async def _answers_as_search(page: Any, selector: str) -> bool:
         # Rows that reacted to the keystrokes, or aria-autocomplete list/both/inline, which also covers a combobox
         # that filtered to zero rows and so left nothing new to count.
@@ -26446,12 +26550,16 @@ def build_browser_tools(
         # other than the text it renders.
         ladder_rung: str | None = None
         ladder_click_landed = False
+        # What the field's list offered when it opened, and the rows typed text (`ladder_rung`) then brought up that the
+        # finder does not count: it never enters the shadow root an option component draws its own row in.
+        on_open: tuple[list[str], int] | None = None
+        brought_up: tuple[list[str], int] | None = None
 
         async def _reduced_query_ladder() -> ToolResult | list[dict[str, Any]]:
             # Walk the rungs until one renders rows. A row whose whole label IS the requested value
             # commits; anything else is reported, never guessed — the rows a looser query revealed are
             # the field's own vocabulary, which is what a caller needs to name the right label.
-            nonlocal ladder_rung, ladder_click_landed
+            nonlocal ladder_rung, ladder_click_landed, brought_up
             for rung in _reduced_queries():
                 typed_queries.append(rung)
                 if selector in _live_row_offers:
@@ -26489,15 +26597,16 @@ def build_browser_tools(
                         clicked=rung_pick.clicked,
                         tier=rung_pick.tier,
                     )
-                if rung_pick.candidates:
-                    ladder_rung = rung
+                rung_rows = await _without_disabled(page, selector, rung_pick.candidates or [])
+                if rung_rows:
+                    ladder_rung, brought_up = rung, None
                     if not press_enter and pre_value == "" and not pre_own:
-                        live_token = await _live_row_token(page, selector, rung_pick.candidates, typed=typed_queries)
+                        live_token = await _live_row_token(page, selector, rung_rows, typed=typed_queries)
                         if live_token is not None:
                             return _ambiguous_rows_error(
                                 selector,
                                 value,
-                                rung_pick.candidates,
+                                rung_rows,
                                 next_step="",
                                 note=rung_pick.note,
                                 rows_unread=bool(rung_pick.overflow),
@@ -26506,20 +26615,27 @@ def build_browser_tools(
                                 live_search=None if value in _typed_saved_secrets else rung,
                                 choice=rung_pick.refusal,
                             )
-                    return rung_pick.candidates
+                    return rung_rows
+                rung_shows = await _declared_list_shows(page, selector, rung)
+                if rung_shows and rung_shows[0] and rung_shows != on_open:
+                    ladder_rung, brought_up = rung, rung_shows
             return []
 
-        async def _read_offered() -> tuple[list[str], int]:
+        async def _read_offered() -> tuple[list[str], int] | None:
+            # None when no row's text was read at all, which is not a list that offers nothing.
             try:
                 raw_offered = await page.evaluate(_FOCUS_OFFERED_LABELS_JS, await _probe_arg(page, selector))
             except Exception:
-                return [], 0
-            if not isinstance(raw_offered, dict):
-                return [], 0
-            labels = [str(t) for t in (raw_offered.get("labels") or []) if isinstance(t, str)]
-            return labels, int(raw_offered.get("total") or 0)
+                return None
+            return _offer_read(raw_offered)
 
-        async def _offer_on_empty_query() -> None:
+        async def _record_offered() -> None:
+            try:
+                await page.evaluate(_FOCUS_SNAPSHOT_JS, await _probe_arg(page, selector))
+            except Exception:
+                LOG.debug("taskv3 offer snapshot failed", selector=selector)
+
+        async def _offer_on_empty_query() -> tuple[list[str], int]:
             # Last resort for a field whose list never opened on focus: an EMPTY query is the widest
             # question there is, and a closed-vocabulary widget answers it with its whole list. Re-run
             # the focus pass so those rows are recorded as offered, exactly as if the field had opened
@@ -26527,12 +26643,16 @@ def build_browser_tools(
             try:
                 await input_dispatch.clear(page, selector, timeout=_ACTION_TIMEOUT_MS)
             except Exception:
-                return
-            await asyncio.sleep(0.4)
-            try:
-                await page.evaluate(_FOCUS_SNAPSHOT_JS, await _probe_arg(page, selector))
-            except Exception:
-                LOG.debug("taskv3 empty-query offer snapshot failed", selector=selector)
+                return [], 0
+            for _ in range(5):
+                await asyncio.sleep(0.4)
+                await _record_offered()
+                # The record leaves out rows an option component draws in a list that never closed.
+                for offer in (await _read_offered(), await _declared_list_shows(page, selector, "")):
+                    # A slow list still shows what the typed text brought up.
+                    if offer and offer[0] and offer != brought_up:
+                        return offer
+            return [], 0
 
         # Every query this call puts in the field, so a refusal can tell OUR text (safe to take back)
         # from a value the widget wrote in reaction (the page's, and not ours to discard).
@@ -26564,6 +26684,7 @@ def build_browser_tools(
                     await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                 return pick.verdict
             if pick.suggestion is None:
+                pick = pick._replace(candidates=await _without_disabled(page, selector, pick.candidates or []))
                 # More than one row reacted and none was a unique precision match -- refuse and
                 # report what actually reacted (list order, ≤15) instead of guessing which one was meant.
                 if pick.candidates:
@@ -26618,21 +26739,33 @@ def build_browser_tools(
                             f"otherwise pass one row's full text. {refusal.content}",
                         )
                     return refusal
+                # What the field showed when it OPENED, read before anything re-asks the widget: every rung
+                # resets that record, and it is the only account of the list for a widget that opened
+                # showing its whole vocabulary.
+                on_open = await _read_offered()
                 # No suggestion reacted at all -- but that alone does not say a list never rendered: a
                 # searchable typeahead that filtered to zero and a non-searchable widget that never filters
-                # both land here. The finder pierces open shadow roots, so inside a component it saw the
-                # list -- but a portalled/closed-root list stays invisible, so keep the honest "re-observe"
-                # note for that reach case first.
+                # both land here.
+                shown = await _declared_list_shows(page, selector, query or value)
                 why = await _unverifiable_because(page, selector)
-                if why:
-                    return unconfirmed_ok(
-                        f"typed {query or value!r} into {selector}; {why}, so the suggestion list could not be seen "
-                        "and no selection was verified — re-observe to confirm the value committed before "
-                        "relying on it"
-                    )
+                if why and on_open is None and shown is None:
+                    # A list that opened after the focus pass left no record, and the field may name none by id.
+                    await _record_offered()
+                    shown = await _read_offered()
+                    if shown is None:
+                        # Still no text of any row: the list is in a closed root, its rows cannot be read, it has shown
+                        # none yet, or there is no list. None of those says the field is unfilled.
+                        return unconfirmed_ok(
+                            f"typed {query or value!r} into {selector}; {why}, so the suggestion list could not be "
+                            "seen and no selection was verified — re-observe to confirm the value committed before "
+                            "relying on it"
+                        )
+                if shown and shown[0] and shown != on_open:
+                    ladder_rung, brought_up = query or value, shown
                 # Everything below that re-asks the widget, or hands the field back, is written for a
-                # control whose rows a rule can name; a field that declares no list keeps today's path.
-                declared_field = await _field_declares_list(page, selector)
+                # control whose rows a rule can name; a field that declares no list keeps today's path. A field
+                # in a component got here because rows of its list were read.
+                declared_field = bool(why) or await _field_declares_list(page, selector)
                 # A caller-chosen search is our text wherever it was typed, so a refusal takes it back.
                 restore_on_refusal = declared_field or query is not None
                 # A drill-down widget hides its options under expandable category rows, so open→observe→pick's
@@ -26647,18 +26780,21 @@ def build_browser_tools(
                     )
                 # A searchable typeahead whose value is genuinely absent must report the honest no-match
                 # rather than reopen a list the value is not in.
-                if await _answers_as_search(page, selector):
+                opened: ToolResult | None = None
+                if not await _answers_as_search(page, selector):
+                    # The focus-click of the type attempt may have opened this widget's list, so close it first.
+                    opened = await _open_observe_pick(
+                        page, selector, value, close_open_menu=True, search=search, pre_checked=True
+                    )
+                # In a component, "no list rendered" is not true of a list whose rows were read above: name those.
+                if opened is None or (why and opened.error_class == "no_option_list"):
                     offered: list[str] = []
                     offered_total = 0
                     if declared_field:
                         # The whole value rendered nothing, but a searchable widget will answer a narrower
                         # question: re-ask it with less until rows appear, commit only an exact hit on the
                         # requested value, and otherwise keep what it revealed as the vocabulary to report.
-                        # What the field showed when it OPENED, read before the ladder: every rung resets
-                        # that record, and it is the only account of the list for a widget that opened
-                        # showing its whole vocabulary.
-                        on_open, on_open_total = await _read_offered()
-                        ladder = await _reduced_query_ladder()
+                        ladder = await _reduced_query_ladder() if opened is None else []
                         if isinstance(ladder, ToolResult):
                             if ladder.status != "ok" and not (ladder.data or {}).get("stop_batch"):
                                 await _restore_pre_type_value(page, selector, pre_value, typed_queries)
@@ -26668,47 +26804,57 @@ def build_browser_tools(
                         offered = [str(o.get("text") or "") for o in ladder if str(o.get("text") or "")]
                         offered_total = len(offered)
                         if not offered:
-                            offered, offered_total = on_open, on_open_total
-                            ladder_rung = None
-                        if not offered and not query:
-                            await _offer_on_empty_query()
-                            offered, offered_total = await _read_offered()
+                            offered, offered_total = on_open or ([], 0)
+                            # A caller's search gives way to the empty query only while the field still holds it: a
+                            # widget may have answered it by writing its own value there.
+                            if not offered and (
+                                not query or _typed_text_landed(await _read_field_value(page, selector), query)
+                            ):
+                                offered, offered_total = await _offer_on_empty_query()
+                            if not offered and brought_up:
+                                (offered, offered_total), brought_up = brought_up, None
+                            elif not brought_up or set(brought_up[0]) <= set(offered):
+                                ladder_rung = brought_up = None
                         if len(offered) > 15:
                             offered = offered[:15]
                         await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                     else:
-                        offered, offered_total = await _read_offered()
+                        offered, offered_total = on_open or ([], 0)
                         if restore_on_refusal:
                             await _restore_pre_type_value(page, selector, pre_value, typed_queries)
-                    # A widget that searches something other than the text it renders cannot answer a row's own
-                    # label, so a retry must carry the query that rendered the row.
-                    search_retry = (
-                        f" — call select_combobox again with one of these exact labels as value, "
-                        f"and search={ladder_rung!r}, the query that rendered them"
-                        if ladder_rung and value not in _typed_saved_secrets
-                        else ""
-                    )
-                    if offered and offered_total > len(offered):
-                        offered_note = (
-                            f". The list offers {offered_total} rows; the first {len(offered)}: "
-                            + "; ".join(repr(_model_text(t, 60)) for t in offered)
-                            + (
-                                search_retry + "; if the label you want is not among them, a longer search narrows it"
-                                if search_retry
-                                else " — if the label you want is not among them, click the control and look() at "
-                                "the list"
-                            )
+                    if value in _typed_saved_secrets:
+                        # A shortened query is a piece of the value.
+                        ladder_rung = brought_up = None
+                    named = offered + (brought_up[0] if brought_up else [])
+                    more = offered_total > len(offered)
+                    if any(_exact_tier_key(t) == _exact_tier_key(value) for t in named):
+                        # The finder passes over rows that were on screen before the typing, so asking again fails too.
+                        next_step = (
+                            f" — {value!r} is in the list, but this tool could not pick it: click that row in its list"
                         )
-                    elif offered:
-                        offered_note = (
-                            ". The list offers: "
-                            + "; ".join(repr(_model_text(t, 60)) for t in offered)
-                            + (search_retry or " — call select_combobox again with one of these exact labels")
+                    elif ladder_rung:
+                        # A widget that searches something other than the text it renders cannot answer a row's own
+                        # label, so a retry must carry the query that rendered the row.
+                        next_step = (
+                            f" — call select_combobox again with one of these exact labels as value, and "
+                            f"search={ladder_rung!r}"
+                            + (" for a row it brings up" if brought_up else ", the query that rendered them")
+                            + ("; if the label you want is not among them, a longer search narrows it" if more else "")
+                        )
+                    elif more:
+                        next_step = (
+                            " — if the label you want is not among them, click the control and look() at the list"
                         )
                     else:
-                        offered_note = ""
+                        next_step = " — call select_combobox again with one of these exact labels"
+                    offered_note = ""
+                    if offered:
+                        offered_note = f". The list offers{_listed(offered, offered_total)}"
+                        if brought_up:
+                            offered_note += f"; search={ladder_rung!r} brings up{_listed(*brought_up)}"
+                        offered_note += next_step
                     near = _nearest_sentence(
-                        value, [{"n": k, "text": t} for k, t in enumerate(offered)], None, lambda o: ""
+                        value, [{"n": k, "text": t} for k, t in enumerate(named)], None, lambda o: ""
                     )
                     message = (
                         f"no autocomplete suggestion matched {value!r} for {selector}; the field is NOT filled "
@@ -26718,13 +26864,10 @@ def build_browser_tools(
                         return ToolResult.error(
                             message, data={"release_own_list": True}, error_class="no_suggestion_matched"
                         )
-                    return ToolResult.error(
-                        message, data={"release_own_list": True}, error_class="no_suggestion_offered"
-                    )
-                # The focus-click of the type attempt may have opened this widget's list, so close it first.
-                opened = await _open_observe_pick(
-                    page, selector, value, close_open_menu=True, search=search, pre_checked=True
-                )
+                    if opened is None:
+                        return ToolResult.error(
+                            message, data={"release_own_list": True}, error_class="no_suggestion_offered"
+                        )
                 if restore_on_refusal and opened.status != "ok":
                     await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                 return opened
