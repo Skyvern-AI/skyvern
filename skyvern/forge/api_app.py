@@ -728,7 +728,13 @@ def create_api_app() -> FastAPI:
         if path == "/api/v1/users/me/onboarding":
             # Both validation messages and unknown field names can contain reported contact details.
             return JSONResponse(status_code=422, content={"detail": "invalid_onboarding_data"})
-        sensitive_prefixes = ("/v1/credentials", "/api/v1/credentials", "/v1/browser_sessions/external")
+        sensitive_prefixes = (
+            "/v1/credentials",
+            "/api/v1/credentials",
+            "/v1/browser_sessions/external",
+            "/v1/triggers",
+            "/api/v1/triggers",
+        )
         sensitive_paths = (
             "/v1/agent_feedback",
             "/v1/webhooks/headers",

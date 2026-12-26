@@ -426,7 +426,7 @@ class EmberTriggerSummary:
 class EmberTriggerSource:
     source_kind: str
     description: str
-    # Adapter-managed sources are set up outside Copilot; `set_up_in` names where.
+    # A source that is adapter-managed or keeps secrets is set up outside Copilot; `set_up_in` names where.
     creatable_in_ember: bool
     settings_schema: dict[str, JsonValue]
     example_event: dict[str, JsonValue]
