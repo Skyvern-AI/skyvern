@@ -649,11 +649,12 @@ def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> s
 
 def _strip_url_queries(value: typing.Any, key: object = None) -> typing.Any:
     if isinstance(value, str):
-        if "://" not in value and ":\\/\\/" not in value:
+        if is_url_log_key(key):
+            value = strip_url_query(value)
+        if "=" not in value and "://" not in value:
             return value
-        stripped = strip_url_query(value) if is_url_log_key(key) else value
         # The "<" of a masked token would end the URL and keep what follows it.
-        return strip_url_queries_in_printed_object(stripped.replace("=<redacted>", "=redacted"))
+        return strip_url_queries_in_printed_object(value.replace("=<redacted>", "=redacted"))
     if isinstance(value, dict):
         return {_strip_url_queries(name): _strip_url_queries(item, name) for name, item in value.items()}
     if isinstance(value, list):
@@ -661,9 +662,21 @@ def _strip_url_queries(value: typing.Any, key: object = None) -> typing.Any:
     return value
 
 
+def _parse_json_body(text: str) -> tuple[typing.Any, bool]:
+    has_repeated_field = False
+
+    def keep_last(pairs: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
+        nonlocal has_repeated_field
+        fields = dict(pairs)
+        has_repeated_field = has_repeated_field or len(fields) < len(pairs)
+        return fields
+
+    return json.loads(text, object_pairs_hook=keep_last), has_repeated_field
+
+
 def _redact_loggable_body(text: str, *, run_payload: bool = False, keep_detail: bool = True) -> str:
     try:
-        parsed = json.loads(text)
+        parsed, has_repeated_field = _parse_json_body(text)
     except (ValueError, TypeError):
         # ValueError also covers integers past the interpreter's digit limit, not only malformed JSON.
         return REDACTED if run_payload else _strip_url_queries(strip_artifact_url_query(text))
@@ -678,7 +691,8 @@ def _redact_loggable_body(text: str, *, run_payload: bool = False, keep_detail: 
             return json.dumps(_strip_url_queries(redact_sensitive_fields(blanked)))
         # Fields first: cutting a URL can break JSON inside a string, and then its fields would stay unmasked.
         redacted = _strip_url_queries(redact_sensitive_fields(parsed))
-        return json.dumps(redacted) if redacted != parsed else text
+        # Only the last value of a repeated field was checked, so the raw text can hold more.
+        return json.dumps(redacted) if has_repeated_field or redacted != parsed else text
     except RecursionError:
         # A body nested past the interpreter's limit must not turn the logged request into a 500.
         return REDACTED
