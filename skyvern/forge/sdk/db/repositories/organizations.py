@@ -391,6 +391,14 @@ class OrganizationsRepository(BaseRepository):
                 return None
             return await convert_to_organization_auth_token(token, OrganizationAuthTokenType.api)
 
+    async def resolve_webhook_signing_secret(self, organization_id: str, caller_key: str | None) -> str | None:
+        """The secret that signs one webhook: the caller's key, which on a self-hosted server is the key that started
+        the run, else the newest API key. A subclass that lets an organization choose a key can ignore the caller's."""
+        if caller_key:
+            return caller_key
+        signer = await self.get_webhook_signing_api_key(organization_id)
+        return signer.token if signer is not None else None
+
     @db_operation("replace_org_auth_token")
     async def replace_org_auth_token(
         self,

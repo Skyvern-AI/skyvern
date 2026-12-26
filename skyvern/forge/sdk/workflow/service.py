@@ -20529,11 +20529,9 @@ class WorkflowService:
         # Strip whitespace from the webhook URL to handle user input with leading/trailing spaces
         workflow_run.webhook_callback_url = workflow_run.webhook_callback_url.strip()
 
-        signing_api_key = api_key
-        if not signing_api_key:
-            org_api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(workflow_run.organization_id)
-            signing_api_key = org_api_key.token if org_api_key else None
-
+        signing_api_key = await app.DATABASE.organizations.resolve_webhook_signing_secret(
+            workflow_run.organization_id, api_key
+        )
         if not signing_api_key:
             LOG.warning(
                 "No API key available for workflow webhook signature. Not sending workflow response",
