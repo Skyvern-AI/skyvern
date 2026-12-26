@@ -503,13 +503,55 @@ _SANDBOX_REQUIRED_BLOCK_TYPES = frozenset(
 # exceptions and removes itself from this set.
 _DETACHED_CLEANUP_TASKS: set[asyncio.Task] = set()
 
+# Longer than the two longest cleanup steps together: saving downloads (180 s) and webhook retries (150 s).
+_FINISHED_RUN_CLEANUP_CAP_SECONDS = 600.0
+_CANCEL_STATUS_READ_TIMEOUT_SECONDS = 2.0
+
+
+async def _only_cleanup_left(run: WorkflowRun, organization_id: str, any_outcome_label: str | None) -> bool:
+    """Whether the run can take no further action, so its task has only cleanup and the webhook left.
+
+    ``canceled`` never qualifies: another party can write it while the run's task still drives the browser. A failed
+    run is final before its any-outcome block sets it running again, so it qualifies only once that block has ended.
+    """
+    if not WorkflowRunStatus(run.status).is_final_excluding_canceled():
+        return False
+    if any_outcome_label is None or run.status == WorkflowRunStatus.completed:
+        return True
+    try:
+        rows = await app.DATABASE.observer.get_workflow_run_blocks(
+            workflow_run_id=run.workflow_run_id, organization_id=organization_id
+        )
+    except Exception:
+        LOG.warning("Any-outcome block read failed", workflow_run_id=run.workflow_run_id, exc_info=True)
+        return False
+    return any(row.label == any_outcome_label and row.status in _TERMINAL_BLOCK_STATUSES for row in rows)
+
+
+async def _finish_run_cleanup(run_task: asyncio.Task, workflow_run_id: str) -> None:
+    done, _ = await asyncio.wait((run_task,), timeout=_FINISHED_RUN_CLEANUP_CAP_SECONDS)
+    if not done:
+        LOG.warning("Cancelling a finished run's cleanup at its time cap", workflow_run_id=workflow_run_id)
+        run_task.cancel()
+    elif not run_task.cancelled() and (error := run_task.exception()) is not None:
+        LOG.warning("A finished run's cleanup failed", workflow_run_id=workflow_run_id, exc_info=error)
+
+
+def _let_run_cleanup_finish(run_task: asyncio.Task, workflow_run_id: str) -> None:
+    detached_task = asyncio.create_task(_finish_run_cleanup(run_task, workflow_run_id))
+    _DETACHED_CLEANUP_TASKS.add(detached_task)
+    detached_task.add_done_callback(_DETACHED_CLEANUP_TASKS.discard)
+    detached_task.add_done_callback(_log_detached_cleanup_failure)
+
 
 async def _cancel_run_task_if_not_final(
     run_task: asyncio.Task,
     workflow_run_id: str,
+    organization_id: str,
+    any_outcome_label: str | None,
 ) -> None:
     """Cancel ``run_task`` and reconcile the workflow run row to a terminal
-    state.
+    state, unless only its cleanup is left: that finishes in the background.
 
     ``run_task.cancel()`` is synchronous — it just flips the cancel flag. We
     then wait briefly for ``execute_workflow``'s outer ``finally`` to drain
@@ -523,6 +565,17 @@ async def _cancel_run_task_if_not_final(
     exception-contained so teardown of the enclosing tool task doesn't
     surface a secondary error over the original cancellation.
     """
+    only_cleanup_left = False
+    try:
+        # Bounded so a slow database cannot hold back a Stop.
+        async with asyncio.timeout(_CANCEL_STATUS_READ_TIMEOUT_SECONDS):
+            run = await _safe_read_workflow_run(workflow_run_id, organization_id, context="cancel")
+            only_cleanup_left = run is not None and await _only_cleanup_left(run, organization_id, any_outcome_label)
+    except TimeoutError:
+        LOG.warning("Run status read timed out before a cancel", workflow_run_id=workflow_run_id)
+    if only_cleanup_left:
+        _let_run_cleanup_finish(run_task, workflow_run_id)
+        return
     run_task.cancel()
     try:
         # Shield run_task so OUR wait timeout does not send another cancel
@@ -546,6 +599,8 @@ async def _cancel_run_task_if_not_final(
             workflow_run_id=workflow_run_id,
             exc_info=True,
         )
+    # A task that outlived the wait may have swallowed the first cancel.
+    run_task.cancel()
 
 
 async def _cooperative_cancel_dispatched_run(workflow_run_id: str) -> None:
@@ -637,7 +692,7 @@ async def _retire_snapshot_after_execution(
 def _log_detached_cleanup_failure(task: asyncio.Task) -> None:
     exc = task.exception() if task.done() and not task.cancelled() else None
     if exc is not None:
-        LOG.warning("Detached cancel fallback failed", exc_info=exc)
+        LOG.warning("Detached cleanup task failed", exc_info=exc)
 
 
 def resolve_ember_run_lane(*, rollout_dispatches: bool, inline_opt_in: bool) -> tuple[bool, bool]:
@@ -5876,6 +5931,10 @@ async def _run_blocks_with_minted_browser_claim(
     left_by_backstop = False
     final_status: str | None = None
     run_cancelled_by_watchdog = False
+    # Set once a cancel helper owns ``run_task``: it cancels the task or lets its cleanup finish.
+    run_task_handed_over = False
+    only_cleanup_left = False
+    any_outcome_label = snapshot.workflow.workflow_definition.finally_block_label or None
     try:
         try:
             # A run on the chat's browser or carrying secrets cannot outlive the turn: only this turn guards that
@@ -5956,7 +6015,18 @@ async def _run_blocks_with_minted_browser_claim(
                     last_block_fetch_monotonic = tick_result.last_block_fetch_monotonic
 
                 if run and WorkflowRunStatus(run.status).is_final():
+                    if (
+                        run_task is not None
+                        and not run_task.done()
+                        and run.status != WorkflowRunStatus.canceled
+                        and not await _only_cleanup_left(run, ctx.organization_id, any_outcome_label)
+                    ):
+                        if time.monotonic() - started_monotonic >= budget_seconds:
+                            exit_reason = "ceiling"
+                            break
+                        continue
                     final_status = run.status
+                    only_cleanup_left = run.status != WorkflowRunStatus.canceled
                     _unmark_leavable_run(ctx, workflow_run.workflow_run_id)
                     exit_reason = "success"
                     break
@@ -6021,6 +6091,7 @@ async def _run_blocks_with_minted_browser_claim(
                 )
                 if pre_cancel_run is not None and WorkflowRunStatus(pre_cancel_run.status).is_final():
                     final_status = pre_cancel_run.status
+                    only_cleanup_left = await _only_cleanup_left(pre_cancel_run, ctx.organization_id, any_outcome_label)
                     run = pre_cancel_run
                     exit_reason = "success"
                 else:
@@ -6028,7 +6099,13 @@ async def _run_blocks_with_minted_browser_claim(
                         run = pre_cancel_run
                     if run is None or not WorkflowRunStatus(run.status).is_final():
                         if run_task is not None:
-                            await _cancel_run_task_if_not_final(run_task, workflow_run.workflow_run_id)
+                            await _cancel_run_task_if_not_final(
+                                run_task,
+                                workflow_run.workflow_run_id,
+                                ctx.organization_id,
+                                any_outcome_label,
+                            )
+                            run_task_handed_over = True
                         else:
                             # Dispatched run — cooperative DB cancel so the worker stops.
                             await _cooperative_cancel_dispatched_run(workflow_run.workflow_run_id)
@@ -6183,26 +6260,20 @@ async def _run_blocks_with_minted_browser_claim(
             )
             if leave_run_to_owner:
                 raise
-            # Shielded so the cancellation cannot interrupt the cancel write; a second cancellation hands it to a
-            # detached task that outlives tool teardown.
-            cancel_cleanup = (
-                _cancel_run_task_if_not_final(run_task, workflow_run.workflow_run_id)
+            cancel_cleanup = asyncio.ensure_future(
+                _cancel_run_task_if_not_final(
+                    run_task, workflow_run.workflow_run_id, ctx.organization_id, any_outcome_label
+                )
                 if run_task is not None
                 # Dispatched run: no in-process task, cooperatively flip the DB status instead.
                 else _cooperative_cancel_dispatched_run(workflow_run.workflow_run_id)
             )
-            try:
-                await asyncio.shield(cancel_cleanup)
-            except asyncio.CancelledError:
-                fallback_cleanup = (
-                    _cancel_run_task_if_not_final(run_task, workflow_run.workflow_run_id)
-                    if run_task is not None
-                    else _cooperative_cancel_dispatched_run(workflow_run.workflow_run_id)
-                )
-                fallback = asyncio.ensure_future(fallback_cleanup)
-                _DETACHED_CLEANUP_TASKS.add(fallback)
-                fallback.add_done_callback(_DETACHED_CLEANUP_TASKS.discard)
-                fallback.add_done_callback(_log_detached_cleanup_failure)
+            run_task_handed_over = True
+            # Held and shielded so a second cancellation cannot interrupt it: it then outlives tool teardown.
+            _DETACHED_CLEANUP_TASKS.add(cancel_cleanup)
+            cancel_cleanup.add_done_callback(_DETACHED_CLEANUP_TASKS.discard)
+            cancel_cleanup.add_done_callback(_log_detached_cleanup_failure)
+            await asyncio.shield(cancel_cleanup)
             raise
         finally:
             leave_run_to_owner = leave_run_to_owner or run_paused
@@ -6227,8 +6298,11 @@ async def _run_blocks_with_minted_browser_claim(
                     _DETACHED_CLEANUP_TASKS.add(detached_task)
                     detached_task.add_done_callback(_DETACHED_CLEANUP_TASKS.discard)
                     detached_task.add_done_callback(_log_detached_cleanup_failure)
-                else:
-                    run_task.cancel()
+                elif not run_task_handed_over:
+                    if only_cleanup_left:
+                        _let_run_cleanup_finish(run_task, workflow_run.workflow_run_id)
+                    else:
+                        run_task.cancel()
             # Soft-delete the pinned draft so it never lingers as the latest version. Gated on a final
             # run state: on the normal path the poll loop only exits once the run is terminal, but an
             # unexpected exception can reach here before the worker has loaded the draft, and deleting
