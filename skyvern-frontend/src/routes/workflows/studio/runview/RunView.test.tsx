@@ -742,9 +742,11 @@ describe("RunView view toggles", () => {
     expect(overview.queryByTestId("milestone-card")).not.toBeNull();
   });
 
-  test("mounts the milestone slot throughout Overview but not the editor", () => {
+  test("mounts the milestone slot on every run tab, hidden off Overview, but not in the editor", () => {
     seedCompletedRun();
-    const MilestoneCard = vi.fn(() => <div data-testid="milestone-card" />);
+    const MilestoneCard = vi.fn(({ hidden }: { hidden?: boolean }) => (
+      <div data-testid="milestone-card" hidden={hidden} />
+    ));
     const pageSlots = { workflowRunMilestoneCard: MilestoneCard };
 
     const editor = renderRunView(
@@ -765,11 +767,11 @@ describe("RunView view toggles", () => {
       undefined,
       pageSlots,
     );
-    expect(overview.queryByTestId("milestone-card")).not.toBeNull();
-    for (const view of ["inputs", "outputs"] as const) {
+    expect(overview.getByTestId("milestone-card").hidden).toBe(false);
+    for (const view of ["inputs", "outputs", "results"] as const) {
       act(() => useRunPaneViewStore.getState().setView(view));
       overview.rerenderRunView();
-      expect(overview.queryByTestId("milestone-card")).not.toBeNull();
+      expect(overview.getByTestId("milestone-card").hidden).toBe(true);
     }
   });
 
