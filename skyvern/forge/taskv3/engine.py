@@ -76,6 +76,7 @@ from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
 from skyvern.forge.taskv3.llm_call_params import build_call_kwargs
 from skyvern.forge.taskv3.loop import (
     DEFAULT_MAX_SETTLE_DEFERRALS,
+    PASSIVE_OBSERVATION_UNKNOWN,
     PERCEPTION_RETAIN_CHARS_HIGH,
     ActionRoundSink,
     ActivityRecency,
@@ -95,7 +96,9 @@ from skyvern.forge.taskv3.loop import (
     VerificationBlocker,
     make_finish_tool,
     run_agent_tool_loop,
+    set_request_record_on_error,
     submissions_since,
+    with_request_record_of,
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_opaque_urls
 from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
@@ -319,6 +322,56 @@ def model_input_token_limit(llm_config: object) -> int | None:
         for declared, names in candidates
     ]
     return min(limits) if limits else None
+
+
+async def _passive_page_read(
+    observe: ToolSpec | None, deadline_at: float | None, *, navigation_status: int | None = None
+) -> ToolResult:
+    """Share the passive browser read, preserving the opening read's original deadline and error."""
+    started = time.monotonic()
+    remaining = None if deadline_at is None else deadline_at - started
+    opening = navigation_status is not None
+    if not opening:
+        # Leave room for the standard 30s DOM read and 3s screenshot.
+        remaining = 35.0 if remaining is None else min(35.0, remaining)
+    read = ToolResult.error(PASSIVE_OBSERVATION_UNKNOWN)
+    outcome = "unavailable"
+    error_type = None
+    # The wrapper marks answers reported before it returns or raises. Recover only this
+    # read's lines, leaving masking to the shared admission path.
+    set_request_record_on_error(None)
+    try:
+        if not opening and remaining is not None and remaining <= 0:
+            outcome = "expired"
+        elif observe is not None:
+            async with asyncio.timeout(remaining):
+                result = await read_page_passively(
+                    observe, deadline_at=None if opening or remaining is None else started + remaining
+                )
+            if opening or result.content.strip():
+                read = result
+                outcome = result.status
+            else:
+                outcome = "empty"
+                read = with_request_record_of(read)
+    except Exception as exc:  # noqa: BLE001 - a failed browser read must preserve the triggering result.
+        outcome = "timeout" if isinstance(exc, TimeoutError) else "exception"
+        error_type = type(exc).__name__
+        if opening:
+            LOG.warning("taskv3 could not read an error start before the first turn", error_type=error_type)
+            read = ToolResult.error(f"observe could not read this page: {error_type}")
+        read = with_request_record_of(read)
+    finally:
+        set_request_record_on_error(None)
+    LOG.info(
+        "taskv3 opening read" if opening else "taskv3 passive read",
+        outcome=outcome,
+        error_type=error_type,
+        duration_seconds=time.monotonic() - started,
+        result_chars=len(read.content),
+        navigation_status=navigation_status,
+    )
+    return read
 
 
 async def run_task_v3_agent_loop(
@@ -1000,19 +1053,9 @@ async def run_task_v3_agent_loop(
         if starting_page is not None and starting_page.status is not None and observe_tool is not None:
             # With the status alone the model ends the run on the number or reloads the page, which restarts a check.
             # The model has not decided to touch the page yet, so this read must not change it.
-            read_started_at = time.monotonic()
-            try:
-                async with asyncio.timeout(_deadline_remaining()):
-                    opening_read = await read_page_passively(observe_tool)
-            except Exception as exc:
-                # A timeout too: the model is told the read failed and can read the page itself.
-                LOG.warning("taskv3 could not read an error start before the first turn", exc_info=True)
-                opening_read = ToolResult.error(f"observe could not read this page: {type(exc).__name__}")
-            LOG.info(
-                "taskv3 opening read",
-                outcome=opening_read.status,
-                duration_seconds=time.monotonic() - read_started_at,
-                result_chars=len(opening_read.content),
+            opening_read = await _passive_page_read(
+                observe_tool,
+                None if deadline_seconds is None else loop_started_at + deadline_seconds,
                 navigation_status=starting_page.status,
             )
         outcome = await run_agent_tool_loop(
@@ -1050,6 +1093,7 @@ async def run_task_v3_agent_loop(
             verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
             opening_read=opening_read,
+            passive_reader=functools.partial(_passive_page_read, observe_tool),
             initial_navigation_status=initial_navigation_status,
             initial_target_document_check=initial_target_document_check,
             label_secret_values=label_secret_values,

@@ -16103,6 +16103,7 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
 # Set while `read_page_passively` runs: the read sends no input, loads nothing, opens and closes no tab and writes
 # nothing to the DOM. Its script still keeps the element refs and the document id in variables on the page's `window`.
 _PASSIVE_READ: ContextVar[bool] = ContextVar("taskv3_passive_read", default=False)
+_PASSIVE_READ_DEADLINE: ContextVar[float | None] = ContextVar("taskv3_passive_read_deadline", default=None)
 NO_WORKING_TAB_ERROR = (
     "This read found no working tab and did not try to open one. A browser tool call may try to recover it."
 )
@@ -27663,6 +27664,13 @@ def build_browser_tools(
             try:
                 if top is None:
                     raise RuntimeError("no page")
+                deadline = _PASSIVE_READ_DEADLINE.get()
+                if deadline is not None and deadline - time.monotonic() <= OBSERVE_SCREENSHOT_TIMEOUT_SECONDS:
+                    return dataclasses.replace(
+                        result,
+                        content=result.content + "\nscreenshot: not attached (insufficient time remaining)",
+                        data={"screenshot_at": len(result.content), **(result.data or {})},
+                    )
                 async with asyncio.timeout(OBSERVE_SCREENSHOT_TIMEOUT_SECONDS):
                     # Playwright runs one screenshot per page at a time; without its own timeout a cancelled
                     # capture keeps the driver busy for 30s and queues every later observe and look behind it.
@@ -29337,13 +29345,15 @@ def reading_passively() -> bool:
     return _PASSIVE_READ.get()
 
 
-async def read_page_passively(observe: ToolSpec) -> ToolResult:
+async def read_page_passively(observe: ToolSpec, *, deadline_at: float | None = None) -> ToolResult:
     """`observe` without the steps that change the page."""
+    deadline_token = _PASSIVE_READ_DEADLINE.set(deadline_at)
     token = _PASSIVE_READ.set(True)
     try:
         return await observe.handler({})
     finally:
         _PASSIVE_READ.reset(token)
+        _PASSIVE_READ_DEADLINE.reset(deadline_token)
 
 
 def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard | None) -> None:
