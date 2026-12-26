@@ -5753,7 +5753,7 @@ async def _run_blocks_with_minted_browser_claim(
                     workflow_run_id=workflow_run.workflow_run_id,
                     workflow_permanent_id=ctx.workflow_permanent_id,
                     max_steps_override=None,
-                    api_key="copilot-agent",
+                    api_key=None,
                     browser_session_id=run_session_id,
                     block_labels=executor_labels,
                     block_outputs=block_outputs_to_seed or None,
@@ -5804,7 +5804,7 @@ async def _run_blocks_with_minted_browser_claim(
                 run_task = asyncio.create_task(
                     app.WORKFLOW_SERVICE.execute_workflow(
                         workflow_run_id=workflow_run.workflow_run_id,
-                        api_key="copilot-agent",
+                        api_key=None,
                         organization=organization,
                         browser_session_id=run_session_id,
                         block_labels=executor_labels,
