@@ -233,6 +233,18 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
             '{"title":"t","parameters":{"name":"Jane Doe"}}',
             {"title": "t", "parameters": {"name": "Jane Doe"}},
         ),
+        (
+            "POST",
+            "/v1/folders",
+            '{"file_url":"https://h.invalid/p?sig=sample","file_url":"https://h.invalid/p"}',
+            {"file_url": "https://h.invalid/p"},
+        ),
+        (
+            "POST",
+            "/v1/folders",
+            '{"href":"/p?sig=sample","note":"//h.invalid/p?sig=sample"}',
+            {"href": "/p?[query:sig]", "note": "//h.invalid/p?[query:sig]"},
+        ),
     ],
 )
 def test_run_route_bodies_blank_run_values(method: str, path: str, body: str, expected: object) -> None:
