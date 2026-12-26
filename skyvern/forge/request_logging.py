@@ -140,7 +140,7 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     ),
     # A trigger's body can hold a password. These cover the addresses without a route, because a request that 404s
     # still logs its body.
-    re.compile(r"^(?:POST|PUT|PATCH) /(?:api/)?v1/(?:triggers|sftp-drop-sources)(?:/[^/]+)?$"),
+    re.compile(r"^(?:POST|PUT|PATCH) /(?:api/)?v1/(?:triggers|sftp-drop-sources|gmail-trigger-sources)(?:/[^/]+)?$"),
     # Signed trigger events contain arbitrary caller-provided payloads.
     SIGNED_TRIGGER_RECEIVER_ENDPOINT,
     _APP_EVENT_RECEIVER_ENDPOINT,
