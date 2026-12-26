@@ -11800,6 +11800,16 @@ class ForgeAgent:
             )
             return
 
+        if task.organization_id:
+            api_key = await app.DATABASE.organizations.resolve_webhook_signing_secret(task.organization_id, api_key)
+            if not api_key:
+                LOG.warning(
+                    "No API key available for task webhook signature. Not sending task response",
+                    task_id=task.task_id,
+                    organization_id=task.organization_id,
+                )
+                return
+
         # Strip whitespace from the webhook URL to handle user input with leading/trailing spaces
         task.webhook_callback_url = task.webhook_callback_url.strip()
 

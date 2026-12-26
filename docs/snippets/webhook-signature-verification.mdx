@@ -1,11 +1,27 @@
-Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your organization's API keys, so you can verify the request actually came from Skyvern before acting on it. A run's webhooks are signed with the API key that started the run, or with your organization's default key. A webhook you replay through the API, or one sent because you canceled a run through the API, can be signed with the key that sent that request. Requests to your TOTP verification URL are always signed with the default key.
+Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your organization's API keys, so you can verify the request actually came from Skyvern before acting on it. Which key signs depends on where Skyvern runs.
+
+**On Skyvern Cloud**, the key that starts a run doesn't sign its webhooks:
+
+- If you chose a [webhook signing key](/cloud/account#choose-the-key-that-signs-webhooks), it signs every webhook and TOTP request.
+- If you haven't, your organization's default key signs them. The exception is a webhook you replay through the API, or one sent because you canceled a run through the API: it can be signed with the key that sent that request.
+
+**On a self-hosted server**, there is no signing key setting:
+
+- The API key you start a task or agent run with signs that run's webhooks.
+- Your organization's newest API key signs TOTP requests, webhooks for `skyvern-2.0` tasks, and webhooks for runs that no API key started, such as an agent run that another agent run triggers. It also signs for runs that the server resumes or fails after a restart.
+- A webhook you replay through the API, or one sent because you canceled a run through the API, can be signed with the key that sent that request.
 
 **Headers sent with every request:**
 - `x-skyvern-signature`: HMAC-SHA256 signature of the raw request body, hex-encoded
 - `x-skyvern-timestamp`: Unix time when Skyvern signed the request. It is not part of the signature, so don't rely on it to detect replayed requests. Within one delivery, Skyvern tries up to 3 times with the same value; a later redelivery or a replay is signed again, with a new timestamp.
 - `Content-Type: application/json`
 
-Copy the verifier for your language and reject the request whenever it returns false. Each verifier reads one key from `SKYVERN_API_KEY`: set it to your organization's default key, which Skyvern Cloud shows as **Default key · signs webhooks** in **Settings → API keys**. If your runs also start with other keys, check the signature with each key and accept the request when any check passes.
+Copy the verifier for your language and reject the request whenever it returns false. Each verifier reads one key from `SKYVERN_API_KEY`: set it to the key that signs your webhooks.
+
+- **Skyvern Cloud:** use the key with the **Signs webhooks** badge in **Settings → API keys**. Also check any other key you cancel runs or replay webhooks with, unless you chose a signing key. While you [change the signing key](/cloud/account#choose-the-key-that-signs-webhooks), check both the old and the new key.
+- **Self-hosted:** if your organization has one API key, use it. If it has several, check your newest key and every key you start runs, cancel runs or replay webhooks with.
+
+When you check more than one key, accept the request if any check passes.
 
 <CodeGroup>
 ```python Python

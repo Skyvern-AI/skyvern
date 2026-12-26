@@ -13,6 +13,8 @@ class OrganizationAuthTokenType(StrEnum):
     google_oauth_client_config = "google_oauth_client_config"
     twilio_credential = "twilio_credential"
     webhook_headers = "webhook_headers"
+    # Not a secret: the row's token is the id of the API key the organization chose to sign its webhooks, or "default".
+    webhook_signing_key = "webhook_signing_key"
 
 
 class TaskType(StrEnum):

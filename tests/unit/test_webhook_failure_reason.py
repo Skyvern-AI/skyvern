@@ -138,7 +138,7 @@ async def test_task_webhook_payload_uses_first_final_and_both_action_lists(
     )
 
     if entrypoint == "preview":
-        monkeypatch.setattr(webhook_service, "_get_api_key", AsyncMock(return_value="test-key"))
+        monkeypatch.setattr(webhook_service, "_get_signing_secret", AsyncMock(return_value="test-key"))
         preview = await webhook_service.build_run_preview(task.organization_id, task.task_id)
         signed_payload = preview.payload
     else:

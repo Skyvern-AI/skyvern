@@ -3176,7 +3176,7 @@ async def test_webhook_preview_and_override_replay_redact_browser_address(monkey
         "build_workflow_run_status_response",
         AsyncMock(side_effect=lambda **_: status_response.model_copy(deep=True)),
     )
-    monkeypatch.setattr(replay_service, "_get_api_key", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(replay_service, "_get_signing_secret", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(
         replay_service,
         "generate_skyvern_webhook_signature",
