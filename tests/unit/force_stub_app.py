@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, AsyncMock, MagicMock
 
@@ -6,6 +7,7 @@ from skyvern.config import settings
 from skyvern.forge import set_force_app_instance
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.forge_app import ForgeApp
+from skyvern.forge.sdk.db.repositories.organizations import OrganizationsRepository
 from skyvern.forge.sdk.ember.browser_ablation import EmberBrowserCodeMode
 from skyvern.forge.sdk.services.request_principal import APIKeyAuthProfile
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -267,6 +269,10 @@ def create_forge_stub_app() -> ForgeApp:
     # An auto-mocked row is truthy, so every webhook delivery would read it as saved headers.
     fake_app_module.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(
         side_effect=lambda organization_id, token_type: None if token_type == "webhook_headers" else DEFAULT
+    )
+    # The real rule over the mocked rows; an auto-mock would hand the signature a coroutine instead of a key.
+    fake_app_module.DATABASE.organizations.resolve_webhook_signing_secret = partial(
+        OrganizationsRepository.resolve_webhook_signing_secret, fake_app_module.DATABASE.organizations
     )
     fake_app_module.DATABASE.workflows.get_workflow = AsyncMock()
     fake_app_module.DATABASE.observer.create_workflow_run_block = AsyncMock()
