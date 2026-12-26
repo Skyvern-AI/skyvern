@@ -29,6 +29,7 @@ from skyvern.forge.log_redaction import (
     is_url_log_key,
     redact_sensitive_fields,
     strip_artifact_url_query,
+    strip_url_queries_in_printed_object,
     strip_url_query,
 )
 from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
@@ -124,6 +125,11 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /oauth/(?:token|consent|callback|session)$"),
     # Key connection saves carry an app's API key, which a malformed body would log unmasked.
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
+    # These answers hold their own credential: the path of a hosted payment session, or a machine's enrollment code.
+    re.compile(
+        r"^POST /(?:api/)?v1/(?:billing/(?:portal|checkout|change-tier|credit-packs|trial/charge/cancel)|checkout/.+"
+        r"|desktop-machines/enrollment-codes)$"
+    ),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
@@ -635,12 +641,26 @@ def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> s
     return text
 
 
+def _strip_url_queries(value: typing.Any, key: object = None) -> typing.Any:
+    if isinstance(value, str):
+        if "://" not in value and ":\\/\\/" not in value:
+            return value
+        stripped = strip_url_query(value) if is_url_log_key(key) else value
+        # The "<" of a masked token would end the URL and keep what follows it.
+        return strip_url_queries_in_printed_object(stripped.replace("=<redacted>", "=redacted"))
+    if isinstance(value, dict):
+        return {_strip_url_queries(name): _strip_url_queries(item, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_strip_url_queries(item, key) for item in value]
+    return value
+
+
 def _redact_loggable_body(text: str, *, run_payload: bool = False, keep_detail: bool = True) -> str:
     try:
         parsed = json.loads(text)
     except (ValueError, TypeError):
         # ValueError also covers integers past the interpreter's digit limit, not only malformed JSON.
-        return REDACTED if run_payload else strip_artifact_url_query(text)
+        return REDACTED if run_payload else _strip_url_queries(strip_artifact_url_query(text))
     except RecursionError:
         return REDACTED
     try:
@@ -648,8 +668,10 @@ def _redact_loggable_body(text: str, *, run_payload: bool = False, keep_detail: 
             if not keep_detail and isinstance(parsed, dict) and "detail" in parsed:
                 parsed["detail"] = REDACTED
             # Always re-serialize: json.loads keeps only the last of duplicate keys, so the raw text can hold more.
-            return json.dumps(redact_sensitive_fields(_blank_run_payload_fields(_RUN_PAYLOAD_ROOT, parsed)))
-        redacted = redact_sensitive_fields(parsed)
+            blanked = _blank_run_payload_fields(_RUN_PAYLOAD_ROOT, parsed)
+            return json.dumps(_strip_url_queries(redact_sensitive_fields(blanked)))
+        # Fields first: cutting a URL can break JSON inside a string, and then its fields would stay unmasked.
+        redacted = _strip_url_queries(redact_sensitive_fields(parsed))
         return json.dumps(redacted) if redacted != parsed else text
     except RecursionError:
         # A body nested past the interpreter's limit must not turn the logged request into a 500.

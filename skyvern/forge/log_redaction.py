@@ -233,7 +233,7 @@ def strip_url_query(value: str) -> str:
 
 
 # A quote ends a URL unless more of the same URL follows it.
-_URL_REST = r"[^\s\"'<>]*(?:[\"'](?!https?://)(?=[\w%+&=/.-])[^\s\"'<>]*)*"
+_URL_REST = r"[^\s\"'<>]*(?:[\"'](?!https?://)(?=[\w%+&=/.-])[^\s\"'<>]*)*+"
 _URL_IN_TEXT_RE = re.compile(rf"https?://{_URL_REST}", re.IGNORECASE)
 
 
