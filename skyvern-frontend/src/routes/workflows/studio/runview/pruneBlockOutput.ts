@@ -90,13 +90,13 @@ function isLoopShape(value: unknown): value is LoopEntry[][] {
   );
 }
 
-function isNestedRun(
+export function isNestedRun(
   value: unknown,
 ): value is { workflow_run_id: string; outputs: unknown } {
   return isRecord(value) && "workflow_run_id" in value && "outputs" in value;
 }
 
-function detectBlockType(value: unknown): string | undefined {
+export function detectBlockType(value: unknown): string | undefined {
   if (isLoopShape(value)) return "for_loop";
   if (!isRecord(value)) return undefined;
   if ("status_code" in value && "response_body" in value) return "http_request";

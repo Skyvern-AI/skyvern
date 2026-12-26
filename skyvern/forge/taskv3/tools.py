@@ -5999,8 +5999,9 @@ _CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/
   };
 """
 
-# Every page reader's "not on screen" test: aria-hidden="true" or inert on the element or an ancestor, AND wholly
-# outside an ancestor's clip edge, since either alone also fits a scrolled list or a modal's backdrop. Never throws.
+# Every page reader's "not on screen" test: aria-hidden="true" (ignored on a `skinned` control itself) or inert on the
+# element or an ancestor, AND wholly outside an ancestor's clip edge, since either alone also fits a scrolled list or a
+# modal's backdrop. Never throws.
 _OFFSCREEN_MARKED_JS = (
     r"""(() => {
 """
@@ -6017,9 +6018,12 @@ _OFFSCREEN_MARKED_JS = (
   const rectsOf = Element.prototype.getClientRects;
   const boxOf = Element.prototype.getBoundingClientRect;
   const matches = Element.prototype.matches;
+  // A styled checkbox clips away its native input and marks it aria-hidden, yet a person still uses it through the
+  // drawn stand-in, so these controls' own aria-hidden is ignored.
+  const skinned = 'select,input[type="checkbox" i],input[type="radio" i],input[type="file" i]';
   // Matched by selector, not getAttribute: this runs in the page realm on every action, where a call to the page's
   // getAttribute is indistinguishable from the name probe trusting the page.
-  const markSel = '[aria-hidden="true" i],[inert]';
+  const markSel = '[aria-hidden="true" i]:not(' + skinned + '),[inert]';
   const up = (n) => {
     const t = typeOf.call(n);
     // An open modal or popover paints above the page, so nothing outside it clips it or speaks for it.

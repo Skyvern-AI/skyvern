@@ -102,6 +102,7 @@ import { resolveCardSelection } from "./cardSelection";
 import { pruneOutputsBag } from "./pruneBlockOutput";
 import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
+import { RunResults } from "./RunResults";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
 import { RunHeaderFiles } from "./RunHeaderFiles";
 import { RunSummaryStrip } from "./RunSummaryStrip";
@@ -122,7 +123,8 @@ function isRunPaneView(value: string | null): value is RunPaneView {
     value === "timeline" ||
     value === "inputs" ||
     value === "outputs" ||
-    value === "api"
+    value === "api" ||
+    value === "results"
   );
 }
 
@@ -949,6 +951,33 @@ export function RunView({
 
   const hasOutputs = runHasOutputs(workflowRun) || downloadedFiles.length > 0;
 
+  const awaitingHumanInteraction = currentTimeline
+    ? findAwaitingHumanInteractionBlock(currentTimeline)
+    : null;
+  const runPrompts = workflowRun ? (
+    <>
+      <WorkflowRunVerificationCodeForm
+        workflowRunId={workflowRun.workflow_run_id}
+      />
+      {awaitingHumanInteraction ? (
+        <WorkflowRunHumanInteraction
+          workflowRunBlock={awaitingHumanInteraction}
+        />
+      ) : null}
+    </>
+  ) : null;
+
+  if (view === "results") {
+    return (
+      <div className="flex h-full min-h-0 flex-col gap-2 p-2">
+        {runPrompts}
+        <div className="min-h-0 flex-1">
+          <RunResults runInView={workflowRun} />
+        </div>
+      </div>
+    );
+  }
+
   if (!workflowRun) {
     return (
       <RunPlaceholder
@@ -1044,20 +1073,10 @@ export function RunView({
         prompt={null}
       />
     ) : null;
-  const awaitingHumanInteraction = currentTimeline
-    ? findAwaitingHumanInteractionBlock(currentTimeline)
-    : null;
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden p-2">
-      <WorkflowRunVerificationCodeForm
-        workflowRunId={workflowRun.workflow_run_id}
-      />
-      {awaitingHumanInteraction ? (
-        <WorkflowRunHumanInteraction
-          workflowRunBlock={awaitingHumanInteraction}
-        />
-      ) : null}
+      {runPrompts}
       {embedded ||
       !(
         workflowRun.retried_from_workflow_run_id ||

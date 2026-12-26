@@ -44817,12 +44817,19 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         "</div></div></body></html>"
     )
     # Beside a marked, clipped pane: a marked but visible button, a pointer card the pane's 40 labels must not crowd
-    # out of the pointer-root cap, a marked list a scroll container inside the clip can bring into view, a fixed
-    # button and an open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own
-    # content.
+    # out of the pointer-root cap, choice controls drawn by their labels with the real ones clipped away beside a spam
+    # trap and an inert one, a marked list a scroll container inside the clip can bring into view, a fixed button and an
+    # open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own content.
+    parked = 'aria-hidden="true" style="position:absolute;left:300px"'
     beside = (
         '<html><body><button aria-hidden="true">Marked</button>'
         '<div style="cursor:pointer" onclick="0"><button>Buy</button><span style="cursor:pointer">Plan</span></div>'
+        '<div style="position:relative;overflow:hidden;width:250px">'
+        f'<label for="c">Agree</label><input type="checkbox" id="c" {parked}>'
+        f'<label for="r">Ship</label><input type="radio" id="r" {parked}>'
+        f'<label for="f">Resume</label><input type="file" id="f" {parked}>'
+        f'<label for="s">State</label><select id="s" {parked}></select><input aria-label="Trap" {parked}>'
+        f'<input type="checkbox" aria-label="Frozen" inert {parked}></div>'
         '<div aria-hidden="true" style="height:60px;overflow:hidden"><div style="height:100%;overflow:auto">'
         '<div style="height:400px"></div><button>Low</button></div></div>'
         '<div style="width:100px;overflow:hidden;position:relative"><div style="display:flex;width:300px">'
@@ -44858,11 +44865,12 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
     assert "note: the page has 6 control(s) that are present but not visible" in r.content, r.content
     assert summary["off_screen_marked_dropped"] == 2, summary
     assert r2.status == "ok" and r2.data is not None, r2.content
-    assert r2.data["summary"]["off_screen_marked_dropped"] == 43, r2.data["summary"]
-    assert "43 more controls are in the page" in r2.content, r2.content
+    assert r2.data["summary"]["off_screen_marked_dropped"] == 45, r2.data["summary"]
+    assert "45 more controls are in the page" in r2.content, r2.content
     refs = [line for line in (r.content + "\n" + r2.content).splitlines() if line.startswith("ref=")]
-    assert not [line for line in refs if any(w in line for w in ("Pay", "Card", "Opt ", "Deep"))], refs
-    shown = ("Marked", "Plan", "Low", "Float", "Popped")
+    left_out = ("Pay", "Card", "Opt ", "Deep", "Trap", "Frozen")
+    assert not [line for line in refs if any(w in line for w in left_out)], refs
+    shown = ("Marked", "Plan", "Agree", "Ship", "Resume", "State", "Low", "Float", "Popped")
     assert [name for name in shown if not any(f"'{name}'" in line for line in refs)] == [], r2.content
     assert text.status == "ok", text.content
     assert [w for w in ("Card pane", "Pay", "Opt 1", "Deep") if w in text.content] == [], text.content

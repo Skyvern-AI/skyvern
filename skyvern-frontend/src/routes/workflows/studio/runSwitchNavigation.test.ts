@@ -54,12 +54,19 @@ describe("searchWithoutRun", () => {
 });
 
 describe("searchWithRunSwitched system focus", () => {
-  it("marks a system focus, and a user switch takes the marker back off", () => {
+  it("marks a system focus and keeps Results open, and a user switch undoes both", () => {
     const focused = searchWithRunSwitched("?panes=browser", "wr_1", {
       systemFocus: true,
     });
     expect(focused).toBe("?panes=browser&wr=wr_1&wrs=ember");
     expect(searchWithRunSwitched(focused, "wr_2")).toBe("?wr=wr_2");
+
+    const onResults = searchWithRunSwitched("?view=recording", "wr_1", {
+      systemFocus: true,
+      resultsOpen: true,
+    });
+    expect(onResults).toBe("?view=results&wr=wr_1&wrs=ember");
+    expect(searchWithRunSwitched(onResults, "wr_2")).toBe("?wr=wr_2");
   });
 
   it("keeps the marker when the Ember hands off between its own runs", () => {

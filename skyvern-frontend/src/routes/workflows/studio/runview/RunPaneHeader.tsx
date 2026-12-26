@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -11,16 +10,22 @@ import { cn } from "@/util/utils";
 
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
 import { PaneHeaderDivider } from "../PaneHeaderDivider";
-import { toReadableSearch } from "../panes";
 import { useStudioInspectedRun } from "../useStudioInspectedRun";
-import { useStudioPanes } from "../useStudioPanes";
+import { useWorkflowPermanentId } from "../../WorkflowPermanentIdContext";
+import { useSelectRunPaneView } from "./useSelectRunPaneView";
 
 const RUN_PANE_TABS: Array<{ view: RunPaneView; label: string }> = [
   { view: "timeline", label: "Overview" },
+  { view: "results", label: "Results" },
   { view: "inputs", label: "Inputs" },
   { view: "outputs", label: "Outputs" },
   { view: "api", label: "API & webhooks" },
 ];
+// These need no loaded run: Overview has its own empty state and Results covers the workflow.
+const TABS_WITHOUT_RUN: ReadonlySet<RunPaneView> = new Set([
+  "timeline",
+  "results",
+]);
 
 function isRunPaneTab(value: string): value is RunPaneView {
   return RUN_PANE_TABS.some((tab) => tab.view === value);
@@ -61,14 +66,18 @@ function useScrollEdges() {
       observer?.disconnect();
     };
   }, [el]);
-  return { ref: setEl, edges };
+  // Radix reattaches this ref on every render, and setting state for the same node each time loops while a run loads.
+  const attached = useRef<HTMLDivElement | null>(null);
+  const ref = useCallback((node: HTMLDivElement | null) => {
+    if (!node || node === attached.current) return;
+    attached.current = node;
+    setEl(node);
+  }, []);
+  return { ref, edges };
 }
 
 /**
- * The Run pane's one tabset (Overview / Inputs / Outputs / API & webhooks).
- * The selected view lives in useRunPaneViewStore; RunView renders the body.
- * A pane too narrow for every label scrolls the tabset rather than clipping it,
- * and fades the edge that hides more tabs.
+ * The Run pane's one tabset. The selected view lives in useRunPaneViewStore; RunView renders the body.
  */
 export function RunPaneViewToggles() {
   const { runId } = useStudioInspectedRun();
@@ -76,25 +85,16 @@ export function RunPaneViewToggles() {
     workflowRunId: runId,
   });
   const view = useRunPaneViewStore((s) => s.view);
-  const setView = useRunPaneViewStore((s) => s.setView);
-  const location = useLocation();
-  const navigate = useNavigate();
-  const { openPane, resolveLivePanes } = useStudioPanes();
+  const workflowPermanentId = useWorkflowPermanentId();
+  const selectView = useSelectRunPaneView();
   const { ref: tabsListRef, edges } = useScrollEdges();
-  const selectView = useCallback(
-    (nextView: RunPaneView) => {
-      setView(nextView);
-      const next = new URLSearchParams(location.search);
-      next.set("view", nextView);
-      if (!resolveLivePanes().includes("overview")) openPane("overview");
-      navigate({ search: toReadableSearch(next) }, { replace: true });
-    },
-    [location.search, navigate, openPane, resolveLivePanes, setView],
-  );
 
-  if (!workflowRun) {
+  if (!workflowRun && !workflowPermanentId) {
     return null;
   }
+  const tabs = workflowRun
+    ? RUN_PANE_TABS
+    : RUN_PANE_TABS.filter((tab) => TABS_WITHOUT_RUN.has(tab.view));
 
   return (
     <>
@@ -120,7 +120,7 @@ export function RunPaneViewToggles() {
                   : null,
           )}
         >
-          {RUN_PANE_TABS.map((tab) => (
+          {tabs.map((tab) => (
             <TabsTrigger
               key={tab.view}
               value={tab.view}
