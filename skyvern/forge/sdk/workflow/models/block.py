@@ -530,7 +530,7 @@ from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus, GotoUrlAction, KeypressAction, WebAction
 from skyvern.webeye.actions.key_names import NON_TYPING_KEYS, split_key_chord
 from skyvern.webeye.browser_artifacts import DownloadBinding
-from skyvern.webeye.browser_driver_errors import is_driver_error
+from skyvern.webeye.browser_driver_errors import is_driver_error, is_post_dispatch_click_timeout
 from skyvern.webeye.browser_engine import is_any_engine_error
 from skyvern.webeye.browser_factory import rebind_download_dir
 from skyvern.webeye.browser_object_predicates import is_page_like
@@ -7532,7 +7532,9 @@ async def _code_block_click_and_claim_download_builtin(
                     await action()
             except Exception as exc:
                 click_error = exc
-                raise
+                # A click that landed before it timed out on a slow page can still deliver its download.
+                if action is not None or not is_post_dispatch_click_timeout(exc):
+                    raise
             finally:
                 clicked.set()
         return await claim.value
