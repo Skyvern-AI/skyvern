@@ -2925,6 +2925,7 @@ class Skyvern:
         auto_profile_disabled: typing.Optional[bool] = OMIT,
         pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
         """
@@ -2968,6 +2969,9 @@ class Skyvern:
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
 
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3006,6 +3010,7 @@ class Skyvern:
             auto_profile_disabled=auto_profile_disabled,
             pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
+            folder_id=folder_id,
             request_options=request_options,
         )
         return _response.data
@@ -8002,6 +8007,7 @@ class AsyncSkyvern:
         auto_profile_disabled: typing.Optional[bool] = OMIT,
         pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
         """
@@ -8044,6 +8050,9 @@ class AsyncSkyvern:
 
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
+
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8091,6 +8100,7 @@ class AsyncSkyvern:
             auto_profile_disabled=auto_profile_disabled,
             pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
+            folder_id=folder_id,
             request_options=request_options,
         )
         return _response.data
