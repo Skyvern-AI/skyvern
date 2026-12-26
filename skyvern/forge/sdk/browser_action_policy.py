@@ -107,10 +107,54 @@ class TargetKind(StrEnum):
 
 
 class PolicyOutcome(StrEnum):
+    """What the policy decides should happen. Distinct from whether it is enforced."""
+
     NOT_ENROLLED = "not_enrolled"
     ALLOWED = "allowed"
     DENIED = "denied"
     UNSUPPORTED = "unsupported"
+
+
+class EnforcementMode(StrEnum):
+    """Whether a policy decision is enforced or only reported for auditing.
+
+    ``AUDIT_ONLY`` is the only mode wired into the runtime today: a denied decision is recorded
+    as advice and the action still proceeds. ``ENFORCE`` exists in the decision model so callers
+    and logs can distinguish a decision that prevents execution from an advisory one; wiring an
+    enforcing sink is tracked separately (SKY-12881+) and the configuration rejects ``enforce``
+    until every sink consumes it. ``INFORMATIONAL`` and ``ADVISORY`` are aliases for audit-only.
+    """
+
+    ENFORCE = "enforce"
+    AUDIT_ONLY = "audit_only"
+    INFORMATIONAL = "audit_only"
+    ADVISORY = "audit_only"
+
+    @classmethod
+    def _missing_(cls, value: object) -> EnforcementMode | None:
+        if isinstance(value, str) and value in {"observe", "observe_only", "audit", "informational", "advisory"}:
+            return cls.AUDIT_ONLY
+        return None
+
+
+class ExecutionOutcome(StrEnum):
+    """What actually happens to the action after policy evaluation.
+
+    ``ALLOWED`` means execution may proceed (including when an audit-only policy disagrees),
+    ``BLOCKED`` means execution was prevented, and ``PAUSED`` reserves the human-in-the-loop
+    takeover state. ``PAUSED_FOR_USER`` is an alias for ``PAUSED``.
+    """
+
+    ALLOWED = "allowed"
+    BLOCKED = "blocked"
+    PAUSED = "paused"
+    PAUSED_FOR_USER = "paused"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ExecutionOutcome | None:
+        if isinstance(value, str) and value == "paused_for_user":
+            return cls.PAUSED
+        return None
 
 
 class PolicyReason(StrEnum):
@@ -379,6 +423,8 @@ class BrowserActionRequest:
     request_epoch: int
     evidence: PageObservation | None = None
     protected_references: tuple[ProtectedReference, ...] = ()
+    # Defaults to audit-only rather than consulting ambient config: this module is a pure core.
+    enforcement_mode: EnforcementMode = EnforcementMode.AUDIT_ONLY
 
     def __post_init__(self) -> None:
         # Omitting the field already raises. This rejects the other way in — passing None
@@ -386,12 +432,89 @@ class BrowserActionRequest:
         # never reach an authority it cannot read.
         if not isinstance(self.authority, RuntimeOriginAuthority):
             raise TypeError("A browser action request requires a runtime origin authority")
+        if not isinstance(self.enforcement_mode, EnforcementMode):
+            try:
+                object.__setattr__(self, "enforcement_mode", EnforcementMode(self.enforcement_mode))
+            except (TypeError, ValueError):
+                raise TypeError("Unknown browser action policy enforcement mode") from None
+
+
+def resolve_execution_outcome(
+    outcome: PolicyOutcome,
+    enforcement_mode: EnforcementMode = EnforcementMode.AUDIT_ONLY,
+    *,
+    paused: bool = False,
+) -> ExecutionOutcome:
+    """Translate a policy decision into what the browser is allowed to do.
+
+    Audit-only decisions never block execution: a denied or unsupported decision stays visible as
+    policy advice while the action proceeds. Enforcing a denial prevents dispatch. ``paused``
+    models a human-in-the-loop takeover regardless of the policy verdict.
+    """
+    if paused:
+        return ExecutionOutcome.PAUSED
+    if outcome in (PolicyOutcome.ALLOWED, PolicyOutcome.NOT_ENROLLED):
+        return ExecutionOutcome.ALLOWED
+    if enforcement_mode is EnforcementMode.ENFORCE:
+        return ExecutionOutcome.BLOCKED
+    return ExecutionOutcome.ALLOWED
 
 
 @dataclass(frozen=True, slots=True)
 class PolicyDecision:
+    """A policy verdict plus how it is enforced and what execution actually does.
+
+    ``outcome`` is the policy's recommendation (existing consumers rely on it); the new
+    ``enforcement_mode`` and ``execution_outcome`` fields keep an advisory denial from reading as
+    if the browser action was blocked.
+    """
+
     outcome: PolicyOutcome
     reasons: tuple[PolicyReason, ...] = ()
+    enforcement_mode: EnforcementMode = EnforcementMode.AUDIT_ONLY
+    execution_outcome: ExecutionOutcome | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enforcement_mode, EnforcementMode):
+            try:
+                object.__setattr__(self, "enforcement_mode", EnforcementMode(self.enforcement_mode))
+            except (TypeError, ValueError):
+                raise TypeError("Unknown browser action policy enforcement mode") from None
+        if self.execution_outcome is None:
+            object.__setattr__(
+                self,
+                "execution_outcome",
+                resolve_execution_outcome(self.outcome, self.enforcement_mode),
+            )
+        elif not isinstance(self.execution_outcome, ExecutionOutcome):
+            try:
+                object.__setattr__(self, "execution_outcome", ExecutionOutcome(self.execution_outcome))
+            except (TypeError, ValueError):
+                raise TypeError("Unknown browser action execution outcome") from None
+
+    @property
+    def policy_outcome(self) -> PolicyOutcome:
+        """Alias that makes the separation from execution outcome explicit at call sites."""
+        return self.outcome
+
+    @property
+    def advisory(self) -> bool:
+        """True when the policy disagrees but audit-only mode lets the action proceed."""
+        return (
+            self.enforcement_mode is EnforcementMode.AUDIT_ONLY
+            and self.outcome in (PolicyOutcome.DENIED, PolicyOutcome.UNSUPPORTED)
+            and self.execution_outcome is ExecutionOutcome.ALLOWED
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        """Stable API/log representation separating mode, verdict and execution outcome."""
+        return {
+            "enforcement_mode": self.enforcement_mode.value,
+            "policy_outcome": self.outcome.value,
+            "execution_outcome": (self.execution_outcome.value if self.execution_outcome is not None else None),
+            "advisory": self.advisory,
+            "reasons": [reason.value for reason in self.reasons],
+        }
 
 
 def coerce_verdict(value: object) -> ObservationVerdict:
@@ -658,15 +781,29 @@ def _reference_reasons(
     return reasons
 
 
-def decide_browser_action(request: BrowserActionRequest) -> PolicyDecision:
+def decide_browser_action(
+    request: BrowserActionRequest,
+    *,
+    enforcement_mode: EnforcementMode | str | None = None,
+) -> PolicyDecision:
     """Evaluate one proposed browser action. `policy=None` is the only path to `not_enrolled`.
 
     The enrolled policy is a ceiling, not the complete authority: an origin-gated action is allowed
     only when a live `RuntimeOriginAuthority` grants it *and* the ceiling admits it.
     """
+    mode = request.enforcement_mode if enforcement_mode is None else enforcement_mode
+    if not isinstance(mode, EnforcementMode):
+        try:
+            mode = EnforcementMode(mode)
+        except (TypeError, ValueError):
+            raise TypeError("Unknown browser action policy enforcement mode") from None
     policy = request.policy
     if policy is None:
-        return PolicyDecision(outcome=PolicyOutcome.NOT_ENROLLED)
+        return PolicyDecision(
+            outcome=PolicyOutcome.NOT_ENROLLED,
+            enforcement_mode=mode,
+            execution_outcome=ExecutionOutcome.ALLOWED,
+        )
 
     projection = request.projection
     action_class = projection.action_class
@@ -729,4 +866,8 @@ def decide_browser_action(request: BrowserActionRequest) -> PolicyDecision:
         outcome = PolicyOutcome.DENIED
     else:
         outcome = PolicyOutcome.ALLOWED
-    return PolicyDecision(outcome=outcome, reasons=tuple(sorted(reasons, key=REASON_PRECEDENCE.index)))
+    return PolicyDecision(
+        outcome=outcome,
+        reasons=tuple(sorted(reasons, key=REASON_PRECEDENCE.index)),
+        enforcement_mode=mode,
+    )

@@ -37,6 +37,7 @@ from skyvern.forge.sdk.browser_action_policy import (
     ActionTarget,
     BrowserActionRequest,
     ElementDestination,
+    EnforcementMode,
     ObservationVerdict,
     ObservedElement,
     PageObservation,
@@ -147,6 +148,19 @@ def policy_observation_enabled() -> bool:
     """Whether policy observation runs. Deliberately independent of any prompt-scanning switch:
     the scanner supplies a verdict, it does not decide whether the policy gets to look."""
     return settings.BROWSER_ACTION_POLICY_MODE != "disabled"
+
+
+def policy_enforcement_mode() -> EnforcementMode:
+    """The active enforcement mode for decisions produced by this process.
+
+    ``observe`` is advisory/audit-only. Configuration still rejects ``enforce`` until every sink
+    consumes a decision; if a caller sets the raw setting to ``enforce`` in a future wiring or
+    test, the decision model reports it as enforcing. Any unexpected value fails closed to
+    audit-only so observation never accidentally becomes enforcing.
+    """
+    if settings.BROWSER_ACTION_POLICY_MODE == "enforce":
+        return EnforcementMode.ENFORCE
+    return EnforcementMode.AUDIT_ONLY
 
 
 def _page_reference(page: Page) -> weakref.ReferenceType[Page] | None:
@@ -421,6 +435,7 @@ def preflight_action(action: Action, page: Page | None, *, site: str) -> PolicyD
                 authority=context.browser_action_authority,
                 request_epoch=action.observation_epoch if action.observation_epoch is not None else UNSTAMPED_EPOCH,
                 evidence=observation,
+                enforcement_mode=policy_enforcement_mode(),
             )
         )
         _emit(decision, action=action, projection=projection, observation=observation, site=site)
@@ -433,6 +448,7 @@ def preflight_action(action: Action, page: Page | None, *, site: str) -> PolicyD
             LOG.warning(
                 DECISION_EVENT,
                 site=site,
+                enforcement_mode=policy_enforcement_mode().value,
                 outcome=INTERNAL_ERROR_OUTCOME,
                 reasons=[],
                 error_type=type(error).__name__,
@@ -546,6 +562,7 @@ def preflight_dialog_response(
                 authority=context.browser_action_authority,
                 request_epoch=request_epoch,
                 evidence=evidence,
+                enforcement_mode=policy_enforcement_mode(),
             )
         )
         if decision.outcome is not PolicyOutcome.NOT_ENROLLED:
@@ -553,7 +570,10 @@ def preflight_dialog_response(
             LOG.info(
                 DECISION_EVENT,
                 site=site,
-                outcome=decision.outcome.value,
+                enforcement_mode=decision.enforcement_mode.value,
+                outcome=decision.execution_outcome.value,
+                execution_outcome=decision.execution_outcome.value,
+                policy_outcome=decision.outcome.value,
                 reasons=[reason.value for reason in decision.reasons],
                 dialog_type=dialog_type,
                 dialog_response=response,
@@ -565,6 +585,7 @@ def preflight_dialog_response(
             LOG.warning(
                 DECISION_EVENT,
                 site=site,
+                enforcement_mode=policy_enforcement_mode().value,
                 outcome=INTERNAL_ERROR_OUTCOME,
                 reasons=[],
                 error_type=type(error).__name__,
@@ -600,7 +621,10 @@ def _emit(
     LOG.info(
         DECISION_EVENT,
         site=site,
-        outcome=decision.outcome.value,
+        enforcement_mode=decision.enforcement_mode.value,
+        outcome=decision.execution_outcome.value,
+        execution_outcome=decision.execution_outcome.value,
+        policy_outcome=decision.outcome.value,
         reasons=[reason.value for reason in decision.reasons],
         action_type=action.action_type,
         action_epoch=action.observation_epoch,
