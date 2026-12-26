@@ -52,7 +52,8 @@ class TestFormatValidationErrors:
 
 
 @pytest.mark.asyncio
-async def test_request_validation_handler_does_not_echo_input() -> None:
+@pytest.mark.parametrize("path", ["/v1/credentials/cred_x/passkey", "/api/v1/triggers/etr_x"])
+async def test_request_validation_handler_does_not_echo_input(path: str) -> None:
     secret_input = "submitted-private-key-material"
     secret_context = "submitted-context-material"
     exc = RequestValidationError(
@@ -70,7 +71,7 @@ async def test_request_validation_handler_does_not_echo_input() -> None:
 
     handler = app.exception_handlers[RequestValidationError]
     request = MagicMock(spec=Request)
-    request.url.path = "/v1/credentials/cred_x/passkey"
+    request.url.path = path
     response = await handler(request, exc)
     response_body = json.loads(response.body)
 
