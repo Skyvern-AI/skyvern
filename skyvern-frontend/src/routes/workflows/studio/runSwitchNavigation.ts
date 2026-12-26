@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import { useRunViewStore } from "@/store/RunViewStore";
+import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 
 import { liveSearch } from "./liveSearch";
 import {
@@ -36,7 +37,7 @@ const NARROW_RUN_PANE_RANK: Record<StudioPaneId, number> = {
 export function searchWithRunSwitched(
   search: string,
   runId: string,
-  options?: { systemFocus?: boolean },
+  options?: { systemFocus?: boolean; resultsOpen?: boolean },
 ): string {
   const params = new URLSearchParams(search);
   // The marker says the Ember INTRODUCED this run reference, so the layout
@@ -47,7 +48,13 @@ export function searchWithRunSwitched(
     params.get(SYSTEM_RUN_FOCUS_PARAM) !== null ||
     (params.get("wr") === null && params.get("active") === null);
   params.set("wr", runId);
-  if (!options?.systemFocus) params.delete("panes");
+  if (!options?.systemFocus) {
+    params.delete("panes");
+    if (params.get("view") === "results") params.delete("view");
+  } else if (options.resultsOpen) {
+    // ?view= may name the Browser pane's Recording instead, and RunView restores its view from the URL.
+    params.set("view", "results");
+  }
   if (options?.systemFocus && emberOwnsFocus) {
     params.set(SYSTEM_RUN_FOCUS_PARAM, EMBER_RUN_FOCUS);
   } else {
@@ -129,6 +136,10 @@ export function useSwitchStudioRun(options?: {
   return useCallback(
     (runId: string) => {
       useRunViewStore.getState().reset();
+      const paneView = useRunPaneViewStore.getState();
+      const resultsOpen = paneView.view === "results";
+      // Results covers the whole workflow, so the run the user picked would stay hidden behind it.
+      if (resultsOpen && !systemFocus) paneView.reset();
       // Under /runs/{wr} the inspected run lives in the path and the search is
       // empty, so the raw search cannot tell whether the user already owns a
       // run; resolve against the same effective search the pane layout uses.
@@ -141,6 +152,7 @@ export function useSwitchStudioRun(options?: {
       // back/forward steps through the runs they have viewed.
       const nextSearch = searchWithRunSwitched(effectiveSearch, runId, {
         systemFocus,
+        resultsOpen,
       });
       if (systemFocus) {
         updatePanes((panes, slots, stageWidth) => {

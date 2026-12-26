@@ -2112,8 +2112,8 @@ describe("RunView live affordances", () => {
       scope
         .getAllByRole("tab")
         .map((tab) => tab.textContent)
-        .slice(0, 4),
-    ).toEqual(["Overview", "Inputs", "Outputs", "API & webhooks"]);
+        .slice(0, 5),
+    ).toEqual(["Overview", "Results", "Inputs", "Outputs", "API & webhooks"]);
     expect(
       scope.queryByRole("button", { name: "Watch live in the Browser pane" }),
     ).toBeNull();
@@ -2763,12 +2763,15 @@ describe("RunView human-interaction banner", () => {
 
   test("the banner stays up outside the Timeline view", () => {
     seedPausedOnHumanInteraction();
-    useRunPaneViewStore.getState().setView("inputs");
-    const { container } = renderRunView();
+    for (const view of ["inputs", "results"]) {
+      const { container, unmount } = renderRunView({}, `/?view=${view}`);
 
-    expect(
-      within(container).getByRole("region", { name: "Action needed" }),
-    ).toBeTruthy();
+      expect(useRunPaneViewStore.getState().view).toBe(view);
+      expect(
+        within(container).getByRole("region", { name: "Action needed" }),
+      ).toBeTruthy();
+      unmount();
+    }
   });
 
   test("a resolved human-interaction block shows no banner while the run is paused elsewhere", () => {
