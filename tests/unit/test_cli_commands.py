@@ -381,6 +381,20 @@ class TestBrowserCommands:
         assert "x-api-key" in success_output
         assert "cdp_connect_headers" in success_output
 
+        async def listening_host(api_key: str | None) -> str:
+            listening_server = unified_server.UnifiedServer(
+                unified_server.UnifiedServerConfig(port=0, chrome_cdp_port=10222, api_key=api_key)
+            )
+            await listening_server.start()
+            try:
+                assert listening_server._runner is not None
+                return listening_server._runner.addresses[0][0]
+            finally:
+                await listening_server.stop()
+
+        assert asyncio.run(listening_host(None)) == "127.0.0.1"
+        assert asyncio.run(listening_host("test-key")) == "0.0.0.0"
+
         browser_info = SimpleNamespace(
             cdp_ws_url="ws://127.0.0.1:10222/devtools/browser/test-browser",
             profile_dir="/tmp/test-profile",
