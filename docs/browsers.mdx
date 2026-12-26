@@ -473,6 +473,8 @@ When you run a saved agent, you can keep the header on it instead: add it under 
 
 Other options: `--port` (default `9222`), `--profile-dir` (use a separate Chrome data directory instead), `--download-dir` (where the browser saves downloads; default `~/.skyvern/downloads/<browser id>`), `--headless`, `--chrome-path`, and `--json` (print connection details; can't be combined with `--tunnel`).
 
+Without an API key, the browser accepts connections from this machine only. With `--api-key`, other machines can connect too, such as a self-hosted server on another machine or in Docker on Linux. Send the key in `cdp_connect_headers`, as in the request above. If every run on that server uses this browser, you can set `BROWSER_REMOTE_DEBUGGING_CONNECT_HEADERS={"x-api-key":"<your key>"}` in its `.env` instead.
+
 ### Share tabs with a local MCP server
 
 The **Skyvern Agent** extension lets a local MCP server drive tabs in your everyday Chrome. It needs Chrome 138 or later and an MCP server running locally over stdio. Hosted MCP can't use it yet.
