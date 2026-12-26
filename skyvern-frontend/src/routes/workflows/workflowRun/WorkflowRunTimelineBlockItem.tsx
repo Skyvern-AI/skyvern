@@ -134,6 +134,23 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+// scrollIntoView would also scroll the pane around the list and push what stands above it out of view.
+function scrollRowIntoList(row: HTMLElement | null) {
+  const list = row?.closest("[data-radix-scroll-area-viewport]");
+  if (!row || !list) return;
+  const rowBox = row.getBoundingClientRect();
+  const listBox = list.getBoundingClientRect();
+  const offset =
+    rowBox.top < listBox.top
+      ? rowBox.top - listBox.top
+      : Math.max(rowBox.bottom - listBox.bottom, 0);
+  if (offset === 0) return;
+  list.scrollBy({
+    top: offset,
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+  });
+}
+
 function IndentRails({ depth }: { depth: number }) {
   // Render guide rails only for nested rows. Top-level rows should start with
   // content, not a phantom outer timeline rail.
@@ -1313,10 +1330,10 @@ function WorkflowRunTimelineBlockItem({
   const holdsHiddenSelection =
     !expanded && (hasActiveDescendant || isLoopWithSelectedIteration);
 
-  // Follow the selection with the viewport, wherever it came from — the editor
-  // canvas, a deep link, the search jump, or the block detail. "nearest" makes
-  // this a no-op for a row that is already on screen, so clicking a visible row
-  // never moves the list under the pointer.
+  // Follow the selection with the list, wherever it came from — the editor
+  // canvas, a deep link, the search jump, or the block detail. A row that is
+  // already in view stays put, so clicking a visible row never moves the list
+  // under the pointer.
   useEffect(() => {
     if (!isActiveBlock && !holdsHiddenSelection) {
       return;
@@ -1327,10 +1344,7 @@ function WorkflowRunTimelineBlockItem({
     // where it started. ponytail: one settle beats wiring animationend up
     // through every container.
     const id = window.setTimeout(() => {
-      rowRef.current?.scrollIntoView({
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-        block: "nearest",
-      });
+      scrollRowIntoList(rowRef.current);
     }, COLLAPSIBLE_SETTLE_MS);
     return () => window.clearTimeout(id);
   }, [isActiveBlock, holdsHiddenSelection]);
@@ -1777,10 +1791,7 @@ function LoopIterationRow({
       return;
     }
     const id = window.setTimeout(() => {
-      rowRef.current?.scrollIntoView({
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-        block: "nearest",
-      });
+      scrollRowIntoList(rowRef.current);
     }, COLLAPSIBLE_SETTLE_MS);
     return () => window.clearTimeout(id);
   }, [holdsHiddenSelection]);

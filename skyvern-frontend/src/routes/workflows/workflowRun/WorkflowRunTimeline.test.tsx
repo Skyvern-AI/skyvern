@@ -96,7 +96,7 @@ vi.mock("./WorkflowRunBlockScreenshot", () => ({
 vi.mock("@/components/ui/scroll-area", () => ({
   ScrollArea: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   ScrollAreaViewport: ({ children }: { children?: ReactNode }) => (
-    <div>{children}</div>
+    <div data-radix-scroll-area-viewport="">{children}</div>
   ),
 }));
 
@@ -109,7 +109,6 @@ class MockResizeObserver {
 }
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
-let scrollIntoViewMock: ReturnType<typeof vi.fn>;
 
 beforeAll(() => {
   vi.stubGlobal("ResizeObserver", MockResizeObserver);
@@ -125,9 +124,7 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-  scrollIntoViewMock = vi.fn();
-  Element.prototype.scrollIntoView =
-    scrollIntoViewMock as unknown as typeof Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = () => {};
   // reduced-motion off by default; the jump uses smooth scrolling.
   window.matchMedia = vi
     .fn()
@@ -807,11 +804,11 @@ describe("timeline selection reveal", () => {
     ];
   }
 
-  it("reveals and scrolls a nested row when the selection lands on it from outside", () => {
+  it("reveals a nested row and scrolls the list to it when the selection lands on it from outside", () => {
     vi.useFakeTimers();
     seed();
 
-    const { rerender } = renderTimeline(null);
+    const { container, rerender } = renderTimeline(null);
     // The container starts collapsed; the nested row is not mounted at all.
     expect(screen.queryByText("census_hold")).toBeNull();
 
@@ -827,12 +824,19 @@ describe("timeline selection reveal", () => {
       />,
     );
 
-    expect(screen.getByText("census_hold")).toBeTruthy();
+    const label = screen.getByText("census_hold");
+    const list = container.querySelector("[data-radix-scroll-area-viewport]")!;
+    list.getBoundingClientRect = () => ({ top: 0, bottom: 100 }) as DOMRect;
+    list.scrollBy = ((options: ScrollToOptions) => {
+      list.scrollTop += options.top ?? 0;
+    }) as typeof list.scrollBy;
+    for (let box: Element = label; box !== list; box = box.parentElement!) {
+      box.getBoundingClientRect = () => ({ top: 240, bottom: 264 }) as DOMRect;
+    }
     act(() => {
       vi.advanceTimersByTime(300);
     });
-    const scrolled = scrollIntoViewMock.mock.contexts[0] as HTMLElement;
-    expect(scrolled.textContent).toContain("census_hold");
+    expect(list.scrollTop).toBe(164);
   });
 
   it("a new selection into a container reopens it after a manual collapse", () => {

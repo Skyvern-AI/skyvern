@@ -44,6 +44,8 @@ export type TriggerCreatedCardSlotProps = Readonly<{
 export type WorkflowRunMilestoneCardProps = Readonly<{
   workflowRunId: string;
   rerun?: Readonly<{ to: string; state?: unknown }>;
+  // Draw nothing, but stay mounted: what the card does on mount must not depend on the open tab.
+  hidden?: boolean;
 }>;
 
 export type EmberSkillPickerArgs = Readonly<{
