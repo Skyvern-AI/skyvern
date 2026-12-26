@@ -54,7 +54,7 @@ The API listens on `http://localhost:8000`.
 Database choice:
 
 - If PostgreSQL is already running locally, quickstart uses it.
-- Otherwise it offers to start a PostgreSQL container, which needs Docker.
+- Otherwise it offers to start a PostgreSQL container, which needs Docker. The container accepts connections from this machine only. To use it from another container, run `docker network connect <network> postgresql-container` and connect to `postgresql-container:5432`.
 - `--no-postgres` skips that and uses SQLite at `~/.skyvern/data.db`.
 - `--database-string=postgresql+psycopg://user:pass@host:5432/dbname` uses a database you already have.
 
@@ -94,7 +94,7 @@ Starts PostgreSQL, the API server with its browser, and the web UI.
 |---|---|---|
 | `postgres` | internal | Database, stored in `./postgres-data` |
 | `skyvern` | 8000 | API server and browser |
-| `skyvern-ui` | 8080, 9090 | Web app and artifact server |
+| `skyvern-ui` | 8080, 9090 | Web app, and artifact server on 9090 (this machine only) |
 
 Recordings, artifacts, HAR files, logs, and downloads are written to folders next to `docker-compose.yml`.
 
@@ -105,6 +105,8 @@ Leave `DATABASE_STRING` in `docker-compose.yml`. The value in `.env.example` poi
 If you have the CLI installed, `skyvern quickstart --docker-compose` from the repo folder creates the env files, asks for your LLM key, and runs `docker compose up -d` for you.
 
 To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
+
+The web app loads screenshots and recordings from the artifact server on port 9090. Docker Compose opens that port on the server itself only, which is enough for a proxy that runs directly on the server. If browsers on other machines or a proxy in another container open port 9090, set `ARTIFACT_BIND_ADDRESS=0.0.0.0` in `.env` and run `docker compose up -d`. If people open the web app under a domain name or through a proxy, set `ARTIFACT_ALLOWED_ORIGIN` in `skyvern-frontend/.env` to its address, such as `https://skyvern.example.com`. Without it, logs don't load. If you run the web app from a source checkout, export these two variables in the shell that starts it.
 
 ### Kubernetes
 
@@ -425,6 +427,10 @@ skyvern run server
 `skyvern init` runs the database migrations. Back up the database before upgrading. Release notes are in the [changelog](/changelog).
 
 If the API server and the web UI are separate deployments, as on Kubernetes, upgrade the API with or before the UI. A newer UI can call API paths that an older server does not serve.
+
+### Older database containers
+
+A PostgreSQL container that quickstart started in version 1.0.59 or earlier also accepts connections from other machines. Docker can't change the port of an existing container. To move your data to a new one, email [support@skyvern.com](mailto:support@skyvern.com).
 
 ## Next
 

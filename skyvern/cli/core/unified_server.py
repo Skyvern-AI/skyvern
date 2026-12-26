@@ -35,6 +35,11 @@ class UnifiedServerConfig:
     chrome_cdp_port: int
     api_key: str | None = None
 
+    @property
+    def host(self) -> str:
+        """Other machines can connect only when clients must send a key."""
+        return "0.0.0.0" if self.api_key else "127.0.0.1"
+
 
 class UnifiedServer:
     """Unified HTTP/WebSocket server that proxies CDP connections."""
@@ -88,8 +93,7 @@ class UnifiedServer:
         """Start the unified server."""
         self._runner = web.AppRunner(self.app)
         await self._runner.setup()
-        # Infra-only bind; SDK quickstart uses run_commands._default_host() instead
-        self._site = web.TCPSite(self._runner, "0.0.0.0", self.config.port)
+        self._site = web.TCPSite(self._runner, self.config.host, self.config.port)
         await self._site.start()
 
     async def stop(self) -> None:
