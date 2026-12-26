@@ -1993,7 +1993,8 @@ def serve(
         None,
         "--api-key",
         envvar="SKYVERN_BROWSER_SERVE_API_KEY",
-        help="API key for authenticating requests. Required for tunnels; clients must send an x-api-key header.",
+        help="API key for authenticating requests. Required for tunnels; clients must send an x-api-key header. "
+        "Without a key, only this machine can connect.",
     ),
     headless: bool = typer.Option(False, "--headless", help="Run Chrome in headless mode."),
     full_profile_copy: bool = typer.Option(
@@ -2027,7 +2028,7 @@ def serve(
       2. (Optional) Auto-tunnel with ngrok, with the API key in SKYVERN_API_KEY:
          skyvern browser serve --tunnel
 
-      3. Or manually set up a tunnel:
+      3. Or manually set up a tunnel (start the server with --api-key YOUR_KEY first):
          ngrok http 9222
 
       4. Use the tunnel URL for browser_address in your task:
@@ -2129,7 +2130,7 @@ def serve(
                 "download_dir": resolved_download_dir,
                 "port": port,
                 "headless": headless,
-                "auth_enabled": api_key is not None,
+                "auth_enabled": bool(api_key),
             },
             action="serve_starting",
             json_mode=False,
@@ -2184,7 +2185,7 @@ def serve(
             "cdp_ws_url": f"ws://127.0.0.1:{port}/devtools/browser/{browser_path}",
             "port": port,
             "profile_dir": browser_info.profile_dir,
-            "auth_enabled": api_key is not None,
+            "auth_enabled": bool(api_key),
         }
 
         if json_output:
@@ -2452,6 +2453,8 @@ def _print_serve_instructions_unified(result: dict[str, Any], browser_path: str)
     console.print(
         f"  [bold]Authentication:[/bold]     [cyan]{'Enabled' if result['auth_enabled'] else 'Disabled'}[/cyan]"
     )
+    if not result["auth_enabled"]:
+        console.print("  [dim]Only this machine can connect. For other machines or a tunnel, set --api-key.[/dim]")
     console.print()
 
     console.print("[bold yellow]Endpoints:[/bold yellow]")
@@ -2462,19 +2465,20 @@ def _print_serve_instructions_unified(result: dict[str, Any], browser_path: str)
     console.print("    WS   /devtools/...     - CDP WebSocket connection")
     console.print()
 
-    console.print("[bold yellow]Next steps:[/bold yellow]")
-    console.print()
-    console.print(f"  [bold]1.[/bold] Set up a single HTTP tunnel (port {result['port']}):")
-    console.print()
-    console.print(f"     [green]ngrok http {result['port']}[/green]")
-    console.print()
+    if result["auth_enabled"]:
+        console.print("[bold yellow]Next steps:[/bold yellow]")
+        console.print()
+        console.print(f"  [bold]1.[/bold] Set up a single HTTP tunnel (port {result['port']}):")
+        console.print()
+        console.print(f"     [green]ngrok http {result['port']}[/green]")
+        console.print()
 
-    console.print("  [bold]2.[/bold] Use the tunnel URL for browser_address in your task:")
-    console.print()
-    console.print(f"     [cyan]wss://YOUR_TUNNEL_URL/devtools/browser/{browser_path}[/cyan]")
-    console.print()
-    console.print("     [dim](Replace YOUR_TUNNEL_URL with the ngrok URL)[/dim]")
-    console.print()
+        console.print("  [bold]2.[/bold] Use the tunnel URL for browser_address in your task:")
+        console.print()
+        console.print(f"     [cyan]wss://YOUR_TUNNEL_URL/devtools/browser/{browser_path}[/cyan]")
+        console.print()
+        console.print("     [dim](Replace YOUR_TUNNEL_URL with the ngrok URL)[/dim]")
+        console.print()
 
     console.print("[bold]Press Ctrl+C to stop.[/bold]")
     console.print()

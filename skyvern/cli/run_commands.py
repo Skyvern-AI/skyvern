@@ -37,9 +37,11 @@ from skyvern.cli.commands._tty import is_interactive
 from skyvern.cli.console import console
 from skyvern.cli.core.ports import get_pids_on_port
 from skyvern.cli.core.result import set_concise_responses
+from skyvern.constants import SKYVERN_DIR
 from skyvern.utils import detect_os
 from skyvern.utils.env_paths import (
     EnvIntent,
+    read_backend_env_value,
     resolve_backend_env_path,
     resolve_frontend_env_path,
 )
@@ -400,6 +402,12 @@ def _handle_port_conflict(port: int, *, force: bool, command_hint: str) -> bool:
     return True
 
 
+def _web_app_env() -> dict[str, str]:
+    """The artifact server that npm starts needs the folder that `skyvern run server` of this install writes to."""
+    folder = read_backend_env_value("ARTIFACT_STORAGE_PATH", intent=EnvIntent.SERVER) or f"{SKYVERN_DIR}/artifacts"
+    return {**os.environ, "ARTIFACT_STORAGE_PATH": folder}
+
+
 @run_app.command(name="ui")
 def run_ui(
     force: bool = typer.Option(False, "--force", help="Kill existing process on port 8080 without prompting."),
@@ -436,6 +444,7 @@ def run_ui(
     else:
         console.print(f"[red]ERROR: Backend .env file not found at {backend_env_path}[/red]")
 
+    web_app_env = _web_app_env()
     os.chdir(frontend_dir)
 
     try:
@@ -443,7 +452,7 @@ def run_ui(
         subprocess.run("npm install --silent", shell=True, check=True)
         console.print("✅ [green]npm install complete.[/green]")
         console.print("🚀 [bold blue]Starting npm UI server...[/bold blue]")
-        subprocess.run("npm run start", shell=True, check=True)
+        subprocess.run("npm run start", shell=True, check=True, env=web_app_env)
     except subprocess.CalledProcessError as e:
         console.print(f"[bold red]Error running UI server: {e}[/bold red]")
         return
@@ -470,6 +479,7 @@ def run_ui_dev(
 
     frontend_dir = frontend_env_path.parent
 
+    web_app_env = _web_app_env()
     os.chdir(frontend_dir)
 
     try:
@@ -477,7 +487,7 @@ def run_ui_dev(
         subprocess.run("npm ci", shell=True, check=True)
         console.print("✅ [green]npm ci complete.[/green]")
         console.print("🚀 [bold blue]Starting npm UI server (start-local)...[/bold blue]")
-        subprocess.run("npm run start-local", shell=True, check=True)
+        subprocess.run("npm run start-local", shell=True, check=True, env=web_app_env)
     except subprocess.CalledProcessError as e:
         console.print(f"[bold red]Error running UI server: {e}[/bold red]")
         return
@@ -613,6 +623,7 @@ def run_dev() -> None:
     ui_process = subprocess.Popen(
         ["npm", "run", "start-local"],
         cwd=frontend_dir,
+        env=_web_app_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,

@@ -10,6 +10,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm
 
 from .console import console
+from .docs import DOCS_URL
 from .llm_setup import DEFAULT_POSTGRES_DATABASE_STRING, update_or_add_env_var
 
 
@@ -152,6 +153,23 @@ def is_postgres_container_exists() -> bool:
     return code == 0
 
 
+def _notice_open_container() -> None:
+    """Containers of older versions accept connections from other machines, and Docker cannot change a port in place."""
+    try:
+        addresses = subprocess.run(
+            ["docker", "port", "postgresql-container", "5432"], check=False, capture_output=True, text=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if "0.0.0.0" in addresses:
+        console.print(
+            "[yellow]Your database container accepts connections from other machines on your network. "
+            "To limit it to this machine, see "
+            f"{DOCS_URL}/developers/self-hosted/overview#older-database-containers[/yellow]",
+            soft_wrap=True,
+        )
+
+
 def setup_postgresql(no_postgres: bool = False, *, env_path: Path | str | None = None) -> None:
     """Set up PostgreSQL database for Skyvern."""
     console.print(Panel("[bold cyan]PostgreSQL Setup[/bold cyan]", border_style="blue"))
@@ -166,6 +184,7 @@ def setup_postgresql(no_postgres: bool = False, *, env_path: Path | str | None =
             create_database_and_user()
         update_or_add_env_var("DATABASE_STRING", DEFAULT_POSTGRES_DATABASE_STRING, env_path=env_path)
         capture_setup_event("database-complete", success=True, extra_data={"source": "local"})
+        _notice_open_container()
         return
 
     if no_postgres:
@@ -222,7 +241,7 @@ def setup_postgresql(no_postgres: bool = False, *, env_path: Path | str | None =
             with console.status("[bold blue]Pulling and starting PostgreSQL container...[/bold blue]"):
                 output, code = run_command(
                     "docker run --name postgresql-container "
-                    "-e POSTGRES_HOST_AUTH_METHOD=trust -d -p 5432:5432 postgres:14",
+                    "-e POSTGRES_HOST_AUTH_METHOD=trust -d -p 127.0.0.1:5432:5432 postgres:14",
                     check=False,
                 )
                 if code != 0:
@@ -313,3 +332,4 @@ def setup_postgresql(no_postgres: bool = False, *, env_path: Path | str | None =
 
     update_or_add_env_var("DATABASE_STRING", DEFAULT_POSTGRES_DATABASE_STRING, env_path=env_path)
     capture_setup_event("database-complete", success=True, extra_data={"source": "docker"})
+    _notice_open_container()
