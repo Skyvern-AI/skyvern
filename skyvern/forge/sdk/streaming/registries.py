@@ -20,6 +20,7 @@ if t.TYPE_CHECKING:
     from skyvern.forge.sdk.executor.run_liveness import RunOwner
     from skyvern.forge.sdk.routes.streaming.cdp_input import CdpInputChannel
     from skyvern.webeye.browser_state import BrowserState
+    from skyvern.webeye.persistent_sessions_manager import PersistentSessionsManager
 
 LOG = structlog.get_logger()
 
@@ -193,6 +194,8 @@ async def _run_stream_finalizer(workflow_run_id: str, params: DeferredCloseParam
                     if released:
                         release_error = None
                         break
+                    if _leave_tombstone_to_deferred_release(app.PERSISTENT_SESSIONS_MANAGER, workflow_run_id, params):
+                        return
                     release_error = RuntimeError("Deferred persistent-session owner release did not complete")
                 except Exception as exc:
                     release_error = exc
@@ -211,12 +214,46 @@ async def _run_stream_finalizer(workflow_run_id: str, params: DeferredCloseParam
             exc_info=True,
         )
 
+    _complete_finalizer(workflow_run_id, params)
+
+
+def _complete_finalizer(workflow_run_id: str, params: DeferredCloseParams) -> None:
     # Only this finalizer's own deferral is completed; one a successor armed or installed meanwhile stays.
     state = _closing_streams.get(workflow_run_id)
     if state is not None and state.params is params:
         del _closing_streams[workflow_run_id]
     if _deferred_close_params.get(workflow_run_id) is params:
         del _deferred_close_params[workflow_run_id]
+
+
+def _leave_tombstone_to_deferred_release(
+    manager: PersistentSessionsManager, workflow_run_id: str, params: DeferredCloseParams
+) -> bool:
+    """Whether the session manager deferred the release; the tombstone, holding the lease, then ends with it."""
+    pending = getattr(manager, "pending_owner_release", None)
+    if not callable(pending) or params.browser_session_id is None or params.organization_id is None:
+        return False
+    release: asyncio.Future[bool] | None = pending(
+        params.browser_session_id,
+        params.organization_id,
+        expected_runnable_id=params.expected_runnable_id,
+        expected_runnable_generation_id=params.expected_runnable_generation_id,
+        expected_browser_state=params.expected_browser_state,
+    )
+    if release is None:
+        return False
+
+    def settled(finished: asyncio.Future[bool]) -> None:
+        if finished.cancelled() or finished.exception() is not None or finished.result() is not True:
+            LOG.warning(
+                "stream_ref_dec: deferred persistent-session release failed; leaving the row to the reaper",
+                workflow_run_id=workflow_run_id,
+                browser_session_id=params.browser_session_id,
+            )
+        _complete_finalizer(workflow_run_id, params)
+
+    release.add_done_callback(settled)
+    return True
 
 
 async def finalize_stream_teardown(workflow_run_id: str) -> None:

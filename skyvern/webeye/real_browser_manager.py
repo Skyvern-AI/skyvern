@@ -16,6 +16,7 @@ import structlog
 from skyvern.config import settings
 from skyvern.constants import BROWSER_CLOSE_TIMEOUT
 from skyvern.exceptions import (
+    BrowserSessionOwnershipConflict,
     CredentialUseRefused,
     FailedToNavigateToUrl,
     MissingBrowserState,
@@ -633,6 +634,57 @@ class RealBrowserManager(BrowserManager):
             expected_browser_state=expected_browser_state,
         )
         return released or (owner is None and expected_runnable_generation_id is None)
+
+    def _held_session_id_for_lookup(self, run_key: str, state: BrowserState) -> str | None:
+        lease = self._persistent_session_leases.get(run_key)
+        session_id = lease.session_id if lease is not None and lease.browser_state is state else None
+        if session_id is None:
+            # A close deferred for attached streams holds the run's lease while its browser stays published.
+            params = pending_deferred_close_params(run_key)
+            if params is not None and params.expected_browser_state is state:
+                session_id = params.browser_session_id
+        if session_id is None:
+            return None
+        note_lookup = getattr(app.PERSISTENT_SESSIONS_MANAGER, "note_workflow_browser_lookup", None)
+        # False when the session manager holds the wrapper back, as while work bound to it still runs down.
+        return session_id if callable(note_lookup) and note_lookup(session_id, run_key, state) is False else None
+
+    def _keep_lease_until_deferred_release(
+        self,
+        workflow_run_id: str,
+        lease: _PersistentSessionLease | None,
+        stream_tombstone: _ClosingStreamState | None,
+        superseded: Callable[[], bool],
+    ) -> None:
+        """A release the session manager deferred keeps the run's lease and stream tombstone until it has ended."""
+        pending = getattr(app.PERSISTENT_SESSIONS_MANAGER, "pending_owner_release", None)
+        if lease is None or not callable(pending):
+            return
+        release: asyncio.Future[bool] | None = pending(
+            lease.session_id,
+            lease.organization_id,
+            expected_runnable_id=lease.runnable_id,
+            expected_runnable_generation_id=lease.runnable_generation_id,
+            expected_browser_state=lease.browser_state,
+        )
+        if release is None:
+            return
+        session_id = lease.session_id
+
+        def settled(finished: asyncio.Future[bool]) -> None:
+            if finished.cancelled() or finished.exception() is not None or finished.result() is not True:
+                LOG.warning(
+                    "Deferred persistent-session release did not complete; leaving the row to the reaper",
+                    workflow_run_id=workflow_run_id,
+                    browser_session_id=session_id,
+                )
+            self._discard_session_lease(workflow_run_id, lease)
+            if not superseded():
+                complete_stream_teardown(workflow_run_id)
+            elif stream_tombstone is not None:
+                complete_owned_stream_teardown(workflow_run_id, stream_tombstone)
+
+        release.add_done_callback(settled)
 
     def _discard_session_lease(self, run_id: str, lease: _PersistentSessionLease | None) -> None:
         if lease is not None and self._persistent_session_leases.get(run_id) is lease:
@@ -1531,28 +1583,32 @@ class RealBrowserManager(BrowserManager):
         await browser_state.close(close_browser_on_completion=True, persist_session_state=False)
         return True
 
-    def get_for_task(self, task_id: str, workflow_run_id: str | None = None) -> BrowserState | None:
-        if task_id in self.pages:
-            if self.is_local_browser_state_retired(self.pages[task_id]):
+    def get_for_task(
+        self, task_id: str, workflow_run_id: str | None = None, *, raise_on_hold: bool = False
+    ) -> BrowserState | None:
+        task_state = self.pages.get(task_id)
+        run_state = self.pages.get(workflow_run_id) if workflow_run_id else None
+        state = task_state if task_state is not None else run_state
+        if state is None:
+            return None
+        if workflow_run_id:
+            if (held_session_id := self._held_session_id_for_lookup(workflow_run_id, state)) is not None:
+                if raise_on_hold:
+                    raise BrowserSessionOwnershipConflict(held_session_id)
                 return None
-            if workflow_run_id:
-                self._adopt_run_resources(workflow_run_id, self.pages[task_id])
-            return self.pages[task_id]
-
-        if workflow_run_id and workflow_run_id in self.pages:
-            if self.is_local_browser_state_retired(self.pages[workflow_run_id]):
-                return None
+        if self.is_local_browser_state_retired(state):
+            return None
+        if task_state is None:
             LOG.info(
                 "Browser state for task not found. Using browser state for workflow run",
                 sampling=True,
                 task_id=task_id,
                 workflow_run_id=workflow_run_id,
             )
-            self._alias_task(task_id, workflow_run_id, self.pages[workflow_run_id])
-            self._adopt_run_resources(workflow_run_id, self.pages[task_id])
-            return self.pages[task_id]
-
-        return None
+            self._alias_task(task_id, workflow_run_id, state)
+        if workflow_run_id:
+            self._adopt_run_resources(workflow_run_id, state)
+        return state
 
     async def get_or_create_for_task(
         self,
@@ -1573,7 +1629,9 @@ class RealBrowserManager(BrowserManager):
             elif task.requested_by and (browser_session_id or task.totp_identifier):
                 await app.AGENT_FUNCTION.enforce_task_credential_use(task, browser_session_id)
 
-        browser_state = self.get_for_task(task_id=task.task_id, workflow_run_id=task.workflow_run_id)
+        browser_state = self.get_for_task(
+            task_id=task.task_id, workflow_run_id=task.workflow_run_id, raise_on_hold=True
+        )
         lost_external_browser = False
         if browser_state is not None:
             if browser_session_id and not browser_state.is_connected():
@@ -2278,11 +2336,8 @@ class RealBrowserManager(BrowserManager):
         state = self.pages.get(key)
         if state is None or self.is_local_browser_state_retired(state):
             return None
-        lease = self._persistent_session_leases.get(key)
-        if lease is not None and lease.browser_state is state:
-            note_lookup = getattr(app.PERSISTENT_SESSIONS_MANAGER, "note_workflow_browser_lookup", None)
-            if callable(note_lookup):
-                note_lookup(lease.session_id, key, state)
+        if self._held_session_id_for_lookup(key, state) is not None:
+            return None
         if key == workflow_run_id:
             # Take over the entry for the registered execution so a superseded one cannot close it.
             self._adopt_run_resources(workflow_run_id, state)
@@ -2910,6 +2965,10 @@ class RealBrowserManager(BrowserManager):
                 )
                 if release_complete:
                     self._discard_session_lease(workflow_run_id, session_lease)
+                else:
+                    self._keep_lease_until_deferred_release(
+                        workflow_run_id, session_lease, stream_tombstone, superseded
+                    )
                 LOG.info("Released browser session", browser_session_id=browser_session_id)
             else:
                 LOG.warning(
