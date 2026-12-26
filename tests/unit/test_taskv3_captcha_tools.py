@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,7 +14,13 @@ from structlog.testing import capture_logs
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.taskv3 import captcha_tools, input_dispatch
+from skyvern.forge.taskv3.engine import _passive_page_read
+from skyvern.forge.taskv3.goal_check import ToolTrail
+from skyvern.forge.taskv3.loop import ActivityRecency, ToolResult, ToolSpec, make_finish_tool, run_agent_tool_loop
+from skyvern.forge.taskv3.tools import RequestRecord, apply_request_record, reading_passively
 from skyvern.webeye.utils import captcha_solver as captcha_solver_module
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
 from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
@@ -21,6 +28,7 @@ from tests.unit.conftest import (
     OcrRecordingAgentFunction,
     ScopeRecordingAgentFunction,
 )
+from tests.unit.test_taskv3_loop import _ScriptedCaller
 
 _SOLVED = ChallengeOutcome(ChallengeStatus.SOLVED, arm="dom_checkbox")
 _ABSENT = ChallengeOutcome(ChallengeStatus.ABSENT, page_state="clear")
@@ -267,11 +275,138 @@ def test_every_ok_construction_in_the_module_names_an_ok_class() -> None:
 
 
 @pytest.mark.asyncio
-async def test_solve_captcha_unsolved_is_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=_UNSOLVED))
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "fresh",
+        "unavailable",
+        "empty",
+        "cancel",
+        "refresh",
+        "pending",
+        "error",
+        "final",
+        "moved",
+        "completed",
+        "failed",
+        "malformed",
+    ],
+)
+async def test_solve_captcha_unsolved_is_error(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """A second unsolved result used to reach finish with only the previous page in view."""
+    page = 0
+    reads = []
+    trail = ToolTrail()
+    activity = ActivityRecency()
+    ctx = SkyvernContext(task_id="tsk_fixture")
+    ctx.register_secret_value("hidden-fixture-value", hide_from_model=True)
+
+    async def solve(*args: Any, **kwargs: Any) -> ChallengeOutcome:
+        nonlocal page
+        page += 1
+        if page == 2 and mode in ("refresh", "pending"):
+            ctx.refresh_working_page = True
+        return _UNSOLVED
+
+    async def reload_page() -> None:
+        nonlocal page
+        if mode == "pending":
+            raise RuntimeError("reload failed")
+        page = 3
+
+    async def should_cancel() -> bool:
+        return page == 2 and mode == "cancel"
+
+    async def observe(args: dict[str, Any]) -> ToolResult:
+        reads.append((page, reading_passively()))
+        if page == 2 and mode == "unavailable":
+            raise RuntimeError("private detail")
+        if page == 2 and mode == "empty":
+            return ToolResult.error("")
+        if page == 2 and mode == "error":
+            return ToolResult.error("tab unavailable hidden-fixture-value")
+        return ToolResult.ok(f"page {page} hidden-fixture-value", screenshots=[bytes([page])])
+
+    requests = []
+
+    class Caller(_ScriptedCaller):
+        async def call(self, **kwargs: Any) -> dict[str, Any]:
+            requests.append([m.copy() for m in self.message_history if m.get("role") == "tool"])
+            return await super().call(**kwargs)
+
+    async def probe() -> str:
+        return str(page) if mode == "moved" else "same"
+
+    monkeypatch.setattr(captcha_tools, "solve_challenge", solve)
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
-    result = await tools[0].handler({})
-    assert result.status == "error"
+    solve_batch = [("solve_captcha", {}), ("observe", {})]
+    status = {"completed": "completed", "failed": "failed", "malformed": None}.get(mode, "terminated")
+    finish = ("finish", {"status": status, "reason": "blocked"})
+    final = mode in ("final", "moved", "completed", "failed", "malformed")
+    caller = Caller(
+        [solve_batch, [("observe", {})], [("solve_captcha", {}), finish] if final else solve_batch, [finish]]
+    )
+    observe_tool = ToolSpec("observe", "observe", {}, observe, compactable=True, issues_handles=True)
+    if mode in ("unavailable", "empty"):
+        record = RequestRecord(_provider(object()))
+
+        def lines(tool: str, call: int | None) -> tuple[list[str], list[int], bool, frozenset[Any]]:
+            if page == 2:
+                return ["POST hidden-fixture-value answered 422"], [422], False, frozenset()
+            return [], [], False, frozenset()
+
+        monkeypatch.setattr(record, "lines", lines)
+        apply_request_record([observe_tool], record)
+    skyvern_context.set(ctx)
+    try:
+        outcome = await run_agent_tool_loop(
+            llm_caller=caller,
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=[
+                *tools,
+                observe_tool,
+                make_finish_tool(),
+            ],
+            max_turns=2 if final else 10,
+            max_tool_calls=10,
+            page_probe=probe,
+            passive_reader=functools.partial(_passive_page_read, observe_tool),
+            activity=activity,
+            tool_trail=trail,
+            should_cancel=should_cancel,
+            reload_page=reload_page,
+        )
+    finally:
+        skyvern_context.reset()
+    assert "hidden-fixture-value" not in str(requests)
+    assert _UNSOLVED.facts("solve_captcha") in requests[1][-3]["content"]
+    assert "skipped" in requests[1][-2]["content"]
+    assert "page 1" in requests[1][-1]["content"]
+    if mode == "cancel" or final:
+        assert caller.calls == 3 and len(reads) == 2
+        expected = {"cancel": "canceled", "final": "terminated", "failed": "failed"}
+        assert outcome.status == expected.get(mode, "budget_exhausted")
+        if mode in ("final", "failed"):
+            assert outcome.reason == "blocked"
+        return
+    assert outcome.status == ("budget_exhausted" if mode == "pending" else "terminated")
+    assert _UNSOLVED.facts("solve_captcha") in requests[3][-3]["content"]
+    assert "skipped" in requests[3][-2]["content"]
+    latest = requests[3][-1]["content"]
+    if mode in ("unavailable", "pending", "error", "empty"):
+        assert "private detail" not in latest
+        assert ("tab unavailable" if mode == "error" else "unknown") in latest
+        assert caller.screenshots_per_call[3] is None
+        if mode in ("unavailable", "empty"):
+            assert latest.count("answered 422") == 1
+        if mode == "pending":
+            assert len(reads) == 2
+    else:
+        assert f"page {page}" in latest and "page 1" not in str(requests[3])
+        assert trail.page_read is not None and trail.page_read.content == latest
+        assert activity.read_started_at is not None
+        assert caller.screenshots_per_call[-1] == [bytes([page])]
 
 
 @pytest.mark.asyncio
