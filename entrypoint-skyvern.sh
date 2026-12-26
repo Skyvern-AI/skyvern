@@ -65,6 +65,33 @@ fi
 SKYVERN_CREDENTIALS_FILE="${SKYVERN_CREDENTIALS_FILE:-/app/.skyvern/credentials.toml}"
 mkdir -p "$(dirname "$SKYVERN_CREDENTIALS_FILE")"
 
+# A new install signs its API keys with a random SECRET_KEY of its own. The value stays next to the credentials file,
+# and /app/.env hands it to every process of the container, also to one that `docker compose exec` starts. An install
+# that already has API keys keeps the value that signed them.
+SIGNING_KEY_FILE="$(dirname "$SKYVERN_CREDENTIALS_FILE")/signing-key.env"
+if [ -z "${SECRET_KEY+set}" ] && ! grep -qs '^SECRET_KEY=' /app/.env; then
+    # Without a mounted folder the value would be lost with the container, and the API keys with it.
+    if [ ! -f "$SIGNING_KEY_FILE" ] && mountpoint -q "$(dirname "$SIGNING_KEY_FILE")"; then
+        api_key_count=$(python - 2>/dev/null <<'EOF' || true
+import os
+from sqlalchemy import create_engine, text
+with create_engine(os.environ["DATABASE_STRING"]).connect() as connection:
+    print(connection.scalar(text("SELECT count(*) FROM organization_auth_tokens WHERE token_type = 'api'")))
+EOF
+        )
+        if [ "$api_key_count" = "0" ]; then
+            signing_key=$(python -c 'import secrets; print(secrets.token_hex(32))')
+            (umask 077 && printf 'SECRET_KEY=%s\n' "$signing_key" > "$SIGNING_KEY_FILE")
+            echo "Created SECRET_KEY for this install in $SIGNING_KEY_FILE."
+        elif [ -z "$api_key_count" ]; then
+            echo "Could not read the API keys of this install, so SECRET_KEY stays as it is."
+        fi
+    fi
+    if [ -f "$SIGNING_KEY_FILE" ]; then
+        (umask 077 && { echo; cat "$SIGNING_KEY_FILE"; } >> /app/.env)
+    fi
+fi
+
 if [ ! -f "$SKYVERN_CREDENTIALS_FILE" ]; then
     echo "Creating organization and API token..."
     org_output=$(python scripts/create_organization.py Skyvern-Open-Source)
