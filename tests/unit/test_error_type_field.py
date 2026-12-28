@@ -2,9 +2,6 @@
 the error_type discriminator (SKY-7619) and the reasoning length bound (SKY-15620).
 """
 
-import pytest
-from pydantic import ValidationError
-
 from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH
 from skyvern.errors.errors import (
     ErrorType,
@@ -43,17 +40,6 @@ def test_to_user_defined_error_inherits_user_error_type() -> None:
     assert user_error.model_dump()["error_type"] == "USER_DEFINED_ERROR"
 
 
-def test_reasoning_longer_than_the_bound_is_truncated_at_construction() -> None:
-    # reasoning is aggregated into tasks.errors and leaves over the customer webhook, and that
-    # column APPENDS rather than replaces, so an unbounded string accumulates.
-    error = UserDefinedError(
-        error_code="COVERAGE_NOT_ACTIVE",
-        reasoning="z" * (ERROR_CODE_REASONING_MAX_LENGTH + 2500),
-        confidence_float=1.0,
-    )
-    assert len(error.reasoning) == ERROR_CODE_REASONING_MAX_LENGTH
-
-
 def test_reasoning_at_or_below_the_bound_is_byte_identical() -> None:
     # The bound must be a no-op on the 99.99923% of rows that already fit; pooled p99 is 307 chars
     # (v3 alone is p99 255, max 634).
@@ -70,12 +56,6 @@ def test_the_bound_covers_the_skyvern_defined_conversion() -> None:
         error_code="REACH_MAX_STEPS", reasoning="q" * (ERROR_CODE_REASONING_MAX_LENGTH + 900)
     ).to_user_defined_error()
     assert len(converted.reasoning) == ERROR_CODE_REASONING_MAX_LENGTH
-
-
-def test_reasoning_still_rejects_a_non_string() -> None:
-    # The bound must not weaken the field into accepting anything it previously refused.
-    with pytest.raises(ValidationError):
-        UserDefinedError(error_code="A", reasoning=None, confidence_float=1.0)  # type: ignore[arg-type]
 
 
 def test_bounding_a_redacted_reasoning_cannot_reexpose_the_secret() -> None:

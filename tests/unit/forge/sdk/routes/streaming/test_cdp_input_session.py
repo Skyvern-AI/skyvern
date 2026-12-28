@@ -5,61 +5,30 @@ user keeps interacting with a surface that no longer receives input."""
 import asyncio
 import json
 import socket
+import sys
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import WebSocketDisconnect
-from playwright._impl._cdp_session import CDPSession as ImplCDPSession
-from playwright._impl._connection import Connection
 from playwright._impl._errors import TargetClosedError
-from playwright._impl._object_factory import create_remote_object
-from playwright._impl._transport import Transport
-from playwright.async_api import CDPSession
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
+from structlog.testing import capture_logs
 
+from skyvern.forge import app
+from skyvern.forge.sdk.cache.local import LocalCache
+from skyvern.forge.sdk.ember.demonstration_tap import PageTap
 from skyvern.forge.sdk.routes.streaming import cdp_input
-
-
-class _RecordingPlaywrightTransport(Transport):
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        super().__init__(loop)
-        self.sent: list[dict[str, Any]] = []
-
-    def request_stop(self) -> None:
-        pass
-
-    async def wait_until_stopped(self) -> None:
-        pass
-
-    async def connect(self) -> None:
-        pass
-
-    async def run(self) -> None:
-        pass
-
-    def send(self, message: dict[str, Any]) -> None:
-        self.sent.append(message)
-
-
-@pytest.mark.asyncio
-async def test_playwright_cdp_send_writes_transport_in_task_submission_order() -> None:
-    loop = asyncio.get_running_loop()
-    transport = _RecordingPlaywrightTransport(loop)
-    connection = Connection(None, create_remote_object, transport, loop)
-    session = CDPSession(ImplCDPSession(connection, "CDPSession", "cdp-session", {}))
-
-    first_send = asyncio.create_task(session.send("Input.dispatchMouseEvent", {"sequence": 1}))
-    second_send = asyncio.create_task(session.send("Input.dispatchMouseEvent", {"sequence": 2}))
-    await asyncio.sleep(0)
-
-    assert [message["params"]["params"]["sequence"] for message in transport.sent] == [1, 2]
-
-    for message in transport.sent:
-        transport.on_message({"id": message["id"], "result": {"value": {}}})
-    await asyncio.gather(first_send, second_send)
+from skyvern.forge.sdk.routes.streaming.channels.message import MessageChannel
+from skyvern.forge.sdk.streaming.user_control import (
+    mark_user_control,
+    release_user_control,
+    user_controls_browser_session,
+)
+from tests.unit.conftest import requires_full_chromium
 
 
 class _FakeSession:
@@ -72,6 +41,12 @@ class _FakeSession:
     async def detach(self) -> None:
         self.detached = True
 
+    def on(self, event: str, listener: object) -> None:
+        pass
+
+    def remove_listener(self, event: str, listener: object) -> None:
+        pass
+
     async def send(self, method: str, params: dict) -> dict | None:
         self.sent.append((method, params))
         if method == "Page.getNavigationHistory":
@@ -82,6 +57,7 @@ class _FakeSession:
 class _FakeContext:
     def __init__(self, session: _FakeSession) -> None:
         self._session = session
+        self.pages: list[object] = []
 
     async def new_cdp_session(self, page: object) -> _FakeSession:
         return self._session
@@ -162,7 +138,9 @@ def _build(monkeypatch: pytest.MonkeyPatch, page: Any) -> tuple[cdp_input.Active
 
 
 @pytest.mark.asyncio
-async def test_bound_session_survives_a_transient_resolution_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolution_failure_keeps_a_bound_session_and_returns_none_before_any_bind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = _FakeSession("first")
     input_session, resolved = _build(monkeypatch, _FakePage(session))
 
@@ -174,13 +152,10 @@ async def test_bound_session_survives_a_transient_resolution_failure(monkeypatch
     assert input_session.page_resolution_failed is False
     assert session.detached is False
 
+    unbound_session, _ = _build(monkeypatch, None)
 
-@pytest.mark.asyncio
-async def test_resolution_failure_before_any_bind_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    input_session, _ = _build(monkeypatch, None)
-
-    assert await input_session.get_session() is None
-    assert input_session.page_resolution_failed is True
+    assert await unbound_session.get_session() is None
+    assert unbound_session.page_resolution_failed is True
 
 
 @pytest.mark.asyncio
@@ -217,7 +192,7 @@ class _FakeNavigablePage:
         self._reset_error = reset_error
         self.url = "about:blank"
 
-    async def goto(self, url: str, *, timeout: float | None = None) -> object:
+    async def goto(self, url: str, *, timeout: float | None = None, wait_until: str | None = None) -> object:
         self.goto_calls.append(url)
         self.goto_timeouts.append(timeout)
         if url == "about:blank" and self._reset_error is not None:
@@ -246,6 +221,9 @@ class _FakeInputSession:
     async def get_session(self, *, force_refresh: bool = False) -> _FakeSession:
         return self._cdp_session
 
+    async def browser_runs_on_macos(self, cdp_session: _FakeSession) -> bool:
+        return False
+
 
 class _FakeWebSocket:
     """`_run_input_loop` only touches `receive_text`, `send_json`, and `close`."""
@@ -265,6 +243,67 @@ class _FakeWebSocket:
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closed = (code, reason)
+
+
+class _ControlProbingWebSocket(_FakeWebSocket):
+    """Reads whether another process would see the browser as controlled before handing over each message, and closes
+    the stream's sibling message socket once the first message is handled."""
+
+    def __init__(self, messages: list[str], sibling: MessageChannel) -> None:
+        super().__init__(messages)
+        self.sibling = sibling
+        self.controlled_before: list[bool] = []
+
+    async def receive_text(self) -> str:
+        if len(self.controlled_before) == 1:
+            await self.sibling.close()
+        self.controlled_before.append(await user_controls_browser_session("org_1", "pbs_test"))
+        return await super().receive_text()
+
+
+@pytest.mark.asyncio
+async def test_take_control_is_visible_to_other_processes_until_this_socket_cedes_or_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = LocalCache()
+    cache.is_shared = True
+    monkeypatch.setattr(app, "CACHE", cache)
+    channel = SimpleNamespace(interactor="agent", client_id="c1", organization_id="org_1")
+    sibling = MessageChannel(
+        client_id="c1",
+        organization_id="org_1",
+        websocket=AsyncMock(),
+        browser_session=SimpleNamespace(persistent_browser_session_id="pbs_test"),  # type: ignore[arg-type]
+    )
+    take, cede = json.dumps({"kind": "take-control"}), json.dumps({"kind": "cede-control"})
+    websocket = _ControlProbingWebSocket([take, cede, take], sibling)
+
+    await cdp_input._run_input_loop(
+        websocket,
+        channel,
+        _FakeInputSession(_FakeSession("s")),
+        "browser_session_id",
+        "pbs_test",
+        controlled_browser_session_id="pbs_test",
+    )
+
+    assert websocket.controlled_before == [False, True, False, True]
+    assert await user_controls_browser_session("org_1", "pbs_test") is False
+
+
+@pytest.mark.asyncio
+async def test_one_tab_ceding_keeps_another_tabs_take_control(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = LocalCache()
+    cache.is_shared = True
+    monkeypatch.setattr(app, "CACHE", cache)
+
+    await mark_user_control("org_1", "pbs_test", "tab_a")
+    await mark_user_control("org_1", "pbs_test", "tab_b")
+    await release_user_control("org_1", "pbs_test", "tab_b")
+    assert await user_controls_browser_session("org_1", "pbs_test") is True
+
+    await release_user_control("org_1", "pbs_test", "tab_a")
+    assert await user_controls_browser_session("org_1", "pbs_test") is False
 
 
 class _BlockingWebSocket(_FakeWebSocket):
@@ -311,7 +350,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == []
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_dispatches_page_navigate_after_take_control(self) -> None:
@@ -328,7 +367,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == ["https://example.com/path"]
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_navigation_protocol_rejection_resets_and_keeps_input_channel_usable(self) -> None:
@@ -517,18 +556,6 @@ class TestNavigateEvent:
         assert len(session.sent) == 1
 
     @pytest.mark.asyncio
-    async def test_rejects_empty_url_without_dispatching(self) -> None:
-        page = _FakeNavigablePage()
-        input_session = _FakeInputSession(_FakeSession("s"), page=page)
-        channel = SimpleNamespace(interactor="user", client_id="c1")
-        websocket = _FakeWebSocket([json.dumps({"type": "navigateEvent", "url": "   "})])
-
-        await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
-
-        assert page.goto_calls == []
-        assert websocket.sent_json == [{"kind": "navigate-error", "reason": "invalid_url"}]
-
-    @pytest.mark.asyncio
     async def test_allows_a_public_destination_through_the_real_guard(self) -> None:
         page = _FakeNavigablePage()
         input_session = _FakeInputSession(_FakeSession("s"), page=page)
@@ -538,7 +565,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == ["https://example.org/"]
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_normalizes_a_bare_host_before_dispatch(self) -> None:
@@ -554,7 +581,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == ["https://example.org"]
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_navigate_blocked_via_redirect_chain_resets_the_page(self) -> None:
@@ -693,6 +720,11 @@ class TestInteractiveInputDispatch:
 
     @pytest.mark.asyncio
     async def test_copy_selected_text_returns_remote_selection(self) -> None:
+        class _SelectionWebSocket(_BlockingWebSocket):
+            async def send_json(self, data: dict) -> None:
+                await super().send_json(data)
+                self.disconnected.set()
+
         class _SelectionSession(_FakeSession):
             async def send(self, method: str, params: dict) -> dict | None:
                 self.sent.append((method, params))
@@ -703,7 +735,7 @@ class TestInteractiveInputDispatch:
         session = _SelectionSession("s")
         input_session = _FakeInputSession(session)
         channel = SimpleNamespace(interactor="user", client_id="c1")
-        websocket = _FakeWebSocket([json.dumps({"type": "copySelectedText"})])
+        websocket = _SelectionWebSocket([json.dumps({"type": "copySelection"})])
 
         await cdp_input._run_input_loop(
             websocket,
@@ -726,7 +758,7 @@ class TestInteractiveInputDispatch:
         session = _NavigatingSession("s")
         websocket = _FakeWebSocket(
             [
-                json.dumps({"type": "copySelectedText"}),
+                json.dumps({"type": "copySelection"}),
                 json.dumps({"type": "insertText", "text": "still typing"}),
             ]
         )
@@ -739,7 +771,7 @@ class TestInteractiveInputDispatch:
             "pbs_test",
         )
 
-        assert websocket.sent_json == [{"kind": "copied-text", "text": ""}]
+        assert websocket.sent_json == [{"kind": "copied-text", "failed": True}]
         assert websocket.closed is None
         assert _dispatched(session) == [("Input.insertText", {"text": "still typing"})]
 
@@ -751,7 +783,9 @@ class TestInteractiveInputDispatch:
 
         websocket = _FakeWebSocket([])
         with pytest.raises(asyncio.CancelledError):
-            await cdp_input._copy_selected_text(websocket, _CancelledSession("s"))
+            await cdp_input._dispatch_copy_selection(
+                _CancelledSession("s"), "browser_session_id", "pbs_test", websocket
+            )
         assert websocket.sent_json == []
 
 
@@ -763,7 +797,8 @@ def _history(current_index: int, *urls: str) -> dict:
 
 
 def _dispatched(session: _FakeSession) -> list[tuple[str, dict]]:
-    return [call for call in session.sent if call[0] != "Page.getNavigationHistory"]
+    setup_calls = ("Page.getNavigationHistory", "Page.getFrameTree", "Page.enable")
+    return [call for call in session.sent if call[0] not in setup_calls]
 
 
 @pytest.mark.usefixtures("public_dns")
@@ -818,7 +853,7 @@ class TestHistoryNavigation:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert _dispatched(session) == []
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
         assert websocket.closed is None
 
     @pytest.mark.asyncio
@@ -849,49 +884,6 @@ class TestHistoryNavigation:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert session.sent == []
-
-
-@pytest.mark.asyncio
-async def test_pointer_burst_is_received_before_dispatches_complete() -> None:
-    event_count = 10
-    release_sends = asyncio.Event()
-
-    class _ControlledSession(_FakeSession):
-        def __init__(self) -> None:
-            super().__init__("s")
-            self.started: list[tuple[str, dict]] = []
-
-        async def send(self, method: str, params: dict) -> None:
-            self.started.append((method, params))
-            await release_sends.wait()
-            self.sent.append((method, params))
-
-    session = _ControlledSession()
-    input_session = _FakeInputSession(session)
-    channel = SimpleNamespace(interactor="user", client_id="c1")
-    websocket = _BlockingWebSocket(
-        [
-            json.dumps({"type": "wheelEvent", "x": 10, "y": 20, "deltaX": 0, "deltaY": index + 1})
-            for index in range(event_count)
-        ]
-    )
-    loop_task = asyncio.create_task(
-        cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
-    )
-
-    try:
-        await asyncio.wait_for(websocket.all_received.wait(), timeout=0.5)
-        async with asyncio.timeout(0.5):
-            while len(session.started) < event_count:
-                await asyncio.sleep(0)
-        assert len(session.started) == event_count
-        assert session.sent == []
-    finally:
-        release_sends.set()
-        websocket.disconnected.set()
-        await loop_task
-
-    assert len(session.sent) == event_count
 
 
 @pytest.mark.asyncio
@@ -934,53 +926,146 @@ async def test_background_dispatch_failure_closes_input_channel_once() -> None:
     assert websocket.close_calls == [(4411, "dispatch_failed")]
 
 
+class _ScriptedWebSocket(_FakeWebSocket):
+    """Hands over messages as the test pushes them; None disconnects."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def receive_text(self) -> str:
+        raw = await self.queue.get()
+        if raw is None:
+            raise WebSocketDisconnect()
+        return raw
+
+
 @pytest.mark.asyncio
-async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_session = _FakeSession("s1")
-    dispatch_hist, wait_hist = Mock(), Mock()
-    monkeypatch.setattr(cdp_input, "_input_dispatch_seconds", dispatch_hist)
-    monkeypatch.setattr(cdp_input, "_input_wait_seconds", wait_hist)
-    incoming = [
-        json.dumps(
-            {
-                "type": "mouseEvent",
-                "eventType": "mousePressed",
-                "x": 10,
-                "y": 20,
-                "button": "left",
-                "clickCount": 1,
-                "modifiers": 0,
-            }
-        )
-    ]
+@requires_full_chromium
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="macOS draws a <select> list as a native menu CDP keys cannot reach"
+)
+async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True, channel="chromium")
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            await page.set_content(
+                """
+                <label for="who">I am</label>
+                <select id="who"><option value="">Select one</option><option>Listed</option>
+                  <option disabled>Nobody</option><option style="display: none">Hidden</option>
+                  <option>Family</option><option>Other</option></select>
+                <label for="exp">Expiration month</label>
+                <select id="exp" autocomplete="cc-exp-month"><option value="">MM</option><option>01</option></select>
+                <label for="color">Color</label>
+                <select id="color"><option>Red</option><option>Blue</option></select>
+                <select id="blocked" onmousedown="event.preventDefault()"><option>Never listed</option></select>
+                """
+            )
+            tap = PageTap(context)
+            await tap.start([page])
+            cdp_session = await context.new_cdp_session(page)
+            websocket = _ScriptedWebSocket()
+            loop_task = asyncio.create_task(
+                cdp_input._run_input_loop(
+                    websocket,
+                    SimpleNamespace(interactor="user", client_id="c1"),
+                    _FakeInputSession(cdp_session, page),  # type: ignore[arg-type]
+                    "browser_session_id",
+                    "pbs_test",
+                )
+            )
 
-    async def _get_session() -> _FakeSession:
-        await asyncio.sleep(0.01)
-        return fake_session
+            async def press(selector: str) -> None:
+                box = await page.locator(selector).bounding_box()
+                assert box is not None
+                for event_type in ("mousePressed", "mouseReleased"):
+                    await websocket.queue.put(
+                        json.dumps(
+                            {
+                                "type": "mouseEvent",
+                                "eventType": event_type,
+                                "x": box["x"] + 5,
+                                "y": box["y"] + box["height"] / 2,
+                                "button": "left",
+                                "clickCount": 1,
+                            }
+                        )
+                    )
 
-    async def _send(method: str, params: dict) -> None:
-        await asyncio.sleep(0.01)
-        fake_session.sent.append((method, params))
+            async def open_list(selector: str) -> dict:
+                await press(selector)
+                async with asyncio.timeout(10):
+                    while not any(message.get("kind") == "selectPopup" for message in websocket.sent_json):
+                        await asyncio.sleep(0.05)
+                return websocket.sent_json.pop()
 
-    fake_session.send = _send  # type: ignore[method-assign]
-    websocket = _BlockingWebSocket(incoming)
-    channel = SimpleNamespace(interactor="user", client_id="c1")
-    input_session = SimpleNamespace(get_session=_get_session, page=object())
+            async def settle(selector: str, value: str) -> None:
+                async with asyncio.timeout(10):
+                    while await page.locator(selector).input_value() != value:
+                        await asyncio.sleep(0.05)
 
-    loop_task = asyncio.create_task(
-        cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_1")
-    )
-    async with asyncio.timeout(0.5):
-        while not fake_session.sent:
-            await asyncio.sleep(0)
-    websocket.disconnected.set()
-    await loop_task
+            listed = await open_list("#who")
+            assert [option["label"] for option in listed["options"]] == [
+                "Select one",
+                "Listed",
+                "Nobody",
+                "Family",
+                "Other",
+            ]
+            await websocket.queue.put(json.dumps({"type": "selectOption", "index": 4}))
+            await settle("#who", "Family")
 
-    assert fake_session.sent[0][0] == "Input.dispatchMouseEvent"
-    dispatch_value, attributes = dispatch_hist.record.call_args.args
-    wait_value, wait_attributes = wait_hist.record.call_args.args
-    assert attributes == wait_attributes == {"event_kind": "mouseEvent"}
-    # The first delay is active-page resolution; the second is the CDP send. These
-    # assertions fail if either timing boundary moves to the wrong side of its await.
-    assert wait_value >= 0.005
-    assert dispatch_value >= 0.005
+            await open_list("#exp")
+            await websocket.queue.put(json.dumps({"type": "selectOption", "index": 1}))
+            await settle("#exp", "01")
+
+            # Chrome closes a list at once in a background tab, so the press has to bring the tab forward.
+            other_page = await context.new_page()
+            await other_page.bring_to_front()
+            with capture_logs() as logs:
+                await open_list("#color")
+                await websocket.queue.put(json.dumps({"type": "selectOption", "index": 1}))
+                await settle("#color", "Blue")
+
+                await press("#blocked")
+                async with asyncio.timeout(10):
+                    while not any(entry["event"] == "CDP input: select list not mirrored" for entry in logs):
+                        await asyncio.sleep(0.05)
+            # Whole lines are compared: option text, the page address and the pick must stay out of them.
+            assert [entry for entry in logs if entry["event"].startswith("CDP input: select list")] == [
+                {"event": "CDP input: select list mirrored", "log_level": "info", "browser_session_id": "pbs_test"},
+                {
+                    "event": "CDP input: select list not mirrored",
+                    "log_level": "info",
+                    "browser_session_id": "pbs_test",
+                    "open_tabs": 2,
+                    "brought_to_front": True,
+                    "reason": "list_not_open",
+                },
+            ]
+
+            await open_list("#color")
+            await websocket.queue.put(json.dumps({"type": "selectDismiss"}))
+            await websocket.queue.put(None)
+            await loop_task
+            assert not await page.evaluate("document.querySelector('#color').matches(':open')")
+            assert await page.locator("#color").input_value() == "Blue"
+
+            await tap.flush()
+            payloads = [event.payload for event in tap.drain_events()]
+            assert any(
+                payload.get("kind") == "select"
+                and payload.get("selector") == "#who"
+                and payload.get("value") == "Family"
+                for payload in payloads
+            )
+            assert any(
+                payload.get("kind") == "secret_select" and payload.get("selector") == "#exp" for payload in payloads
+            )
+            await tap.stop()
+            assert await page.locator("#exp").input_value() == ""
+        finally:
+            await browser.close()

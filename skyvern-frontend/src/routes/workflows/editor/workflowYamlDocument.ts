@@ -44,16 +44,19 @@ function parseHeaders(
   );
 }
 
+const DOC_FIELD_KEYS = [
+  "notes",
+  "trailing_notes",
+  "description",
+  "doc_images",
+  "prompt_images",
+] as const;
+type SavedDocFields = Pick<WorkflowBlock, (typeof DOC_FIELD_KEYS)[number]>;
+
 function savedDocFieldsByLabel(
   blocks: WorkflowBlock[],
-): Map<
-  string,
-  Pick<WorkflowBlock, "notes" | "trailing_notes" | "description">
-> {
-  const saved = new Map<
-    string,
-    Pick<WorkflowBlock, "notes" | "trailing_notes" | "description">
-  >();
+): Map<string, SavedDocFields> {
+  const saved = new Map<string, SavedDocFields>();
   for (const block of blocks) {
     saved.set(block.label, block);
     if ("loop_blocks" in block && Array.isArray(block.loop_blocks)) {
@@ -70,20 +73,16 @@ function savedDocFieldsByLabel(
 // Omitted fields keep the saved value; send null only when this draft cleared a loaded annotation.
 function withClearedDocFields(
   blocks: BlockYAML[],
-  saved: Map<
-    string,
-    Pick<WorkflowBlock, "notes" | "trailing_notes" | "description">
-  >,
+  saved: Map<string, SavedDocFields>,
 ): BlockYAML[] {
   return blocks.map((block) => {
     const previous = saved.get(block.label);
+    const cleared = DOC_FIELD_KEYS.filter(
+      (key) => block[key] == null && previous?.[key] != null,
+    );
     return {
       ...block,
-      ...(block.notes == null && previous?.notes != null && { notes: null }),
-      ...(block.trailing_notes == null &&
-        previous?.trailing_notes != null && { trailing_notes: null }),
-      ...(block.description == null &&
-        previous?.description != null && { description: null }),
+      ...Object.fromEntries(cleared.map((key) => [key, null])),
       ...("loop_blocks" in block && Array.isArray(block.loop_blocks)
         ? { loop_blocks: withClearedDocFields(block.loop_blocks, saved) }
         : {}),
@@ -263,7 +262,7 @@ function proxyLocationsEqual(left: unknown, right: unknown): boolean {
 }
 
 // Webhook and TOTP URLs can contain credentials in userinfo, paths, or queries.
-const withheldCopilotSettings = [
+const withheldEmberSettings = [
   "cdp_connect_headers",
   "extra_http_headers",
   "totp_identifier",
@@ -271,7 +270,7 @@ const withheldCopilotSettings = [
   "webhook_callback_url",
 ] as const;
 
-export function buildWorkflowCopilotContext(
+export function buildEmberContext(
   input: Parameters<typeof buildWorkflowYamlDocument>[0],
 ): {
   document: WorkflowCreateYAMLRequest;
@@ -299,7 +298,7 @@ export function buildWorkflowCopilotContext(
     { explicitDocFields: true },
   );
   const document = { ...snapshot };
-  for (const field of withheldCopilotSettings) delete document[field];
+  for (const field of withheldEmberSettings) delete document[field];
   const proxy = document.proxy_location;
   if (isPrivateProxyLocation(proxy)) {
     delete document.proxy_location;
@@ -307,7 +306,33 @@ export function buildWorkflowCopilotContext(
   return { snapshot, document };
 }
 
-export function restoreWorkflowCopilotSettings(
+// The withheld values never leave the browser; the digest only lets the route see that they changed between turns.
+// Synchronous (cyrb53, not SubtleCrypto) so the send path gains no await; the server keys it before storing it.
+export function withheldEmberSettingsDigest(
+  snapshot: WorkflowCreateYAMLRequest,
+): string {
+  const withheld: Record<string, unknown> = Object.fromEntries(
+    withheldEmberSettings.map((field) => [field, snapshot[field] ?? null]),
+  );
+  withheld.proxy_location = isPrivateProxyLocation(snapshot.proxy_location)
+    ? snapshot.proxy_location
+    : null;
+  const text = JSON.stringify(withheld);
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 2654435761);
+    h2 = Math.imul(h2 ^ code, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+export function restoreEmberSettings(
   workflow: WorkflowApiResponse,
   snapshot: WorkflowSettings,
   settings = apiWorkflowToSettings(workflow),
@@ -315,7 +340,7 @@ export function restoreWorkflowCopilotSettings(
   const snapshotProxy = snapshot.proxyLocation;
   const appliedProxy = workflow.proxy_location;
   let proxySettings: Pick<WorkflowSettings, "proxyLocation"> | undefined;
-  // Null can be a schema default when Copilot never received the proxy.
+  // Null can be a schema default when Ember never received the proxy.
   if (
     appliedProxy === undefined ||
     (appliedProxy === null && isPrivateProxyLocation(snapshotProxy))
@@ -327,7 +352,7 @@ export function restoreWorkflowCopilotSettings(
     !proxyLocationsEqual(appliedProxy ?? null, proxySettings.proxyLocation);
   const restoredSettings = { ...settings };
   let withheldSettingsChanged = false;
-  for (const field of withheldCopilotSettings) {
+  for (const field of withheldEmberSettings) {
     const setting = settingFields[field];
     const value = snapshot[setting];
     restoredSettings[setting] = value;
@@ -507,14 +532,8 @@ export function applySettingsPatch(
 export function resolveFinallyBlockLabel(
   current: string | null,
   patch: SettingsPatch,
-  repairedBlocks: ReadonlyArray<{
-    label: string;
-    next_block_label?: string | null;
-  }>,
+  terminalLabels: ReadonlyArray<string>,
 ): string | null {
-  const terminalLabels = repairedBlocks
-    .filter((block) => block.next_block_label == null)
-    .map((block) => block.label);
   if (Object.prototype.hasOwnProperty.call(patch, "finally_block_label")) {
     if (patch.finally_block_label === null) return null;
     if (

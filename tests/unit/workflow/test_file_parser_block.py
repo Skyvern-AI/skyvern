@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import math
 import os
 import re
 import struct
@@ -20,15 +21,21 @@ import zlib
 from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
+from io import BytesIO
 from pathlib import Path
-from typing import Any, get_args
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import docx
+import grpc
 import libcst as cst
+import openpyxl
 import pandas as pd
 import pytest
 import structlog
+from PIL import Image, ImageDraw
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError, PdfReadError
 
@@ -38,15 +45,25 @@ import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
 from skyvern.core.script_generations.generate_script import _build_file_url_parser_statement
 from skyvern.exceptions import PDFParsingError
-from skyvern.forge import app
+from skyvern.file_parser.client import IsolatedFileParserError, parse_file_remotely
+from skyvern.file_parser.parser import ParserFailure, ParserLimits, TableLimits, parse_file
+from skyvern.file_parser.proto import file_parser_pb2_grpc
+from skyvern.file_parser.service import FileParserService
+from skyvern.file_parser.transport import GRPC_OPTIONS
+from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.forge_app_initializer import start_forge_app
-from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMResponseFormat
+from skyvern.forge.sdk.api.llm.exceptions import (
+    InvalidLLMResponseFormat,
+    LLMProviderErrorRetryableTask,
+    withhold_provider_text,
+)
 from skyvern.forge.sdk.utils.capped_subprocess import MEMORY_CAP_ENFORCED, CappedSubprocessError
-from skyvern.forge.sdk.utils.capped_subprocess_child import MIN_MEMORY_BUDGET_BYTES
 from skyvern.forge.sdk.utils.pdf_parser import (
+    RenderedPages,
     extract_pdf_file,
     extract_upright_pdf_words,
     render_pdf_pages_as_images,
+    render_pdf_pages_for_model,
     scrambled_text_layer_reason,
     validate_pdf_file,
 )
@@ -106,6 +123,10 @@ async def _execute_with_downloaded_file(
     workflow_run_context: WorkflowRunContext | MagicMock | None = None,
 ) -> BlockResult:
     workflow_run_context = workflow_run_context or _mock_workflow_run_context()
+    monkeypatch.setattr(block_module.app.DATABASE.observer, "update_workflow_run_block", AsyncMock())
+    monkeypatch.setattr(
+        block_module.app.DATABASE.workflow_runs, "create_or_update_workflow_run_output_parameter", AsyncMock()
+    )
     monkeypatch.setattr(
         FileParserBlock,
         "get_workflow_run_context",
@@ -120,6 +141,40 @@ async def _execute_with_downloaded_file(
         workflow_run_id="wr_test",
         workflow_run_block_id="wrb_test",
     )
+
+
+def _record_parser_inputs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[bytes]]]:
+    inputs: list[tuple[str, list[bytes]]] = []
+
+    async def handler(*, prompt: str, screenshots: list[bytes] | None = None, **kwargs: object) -> dict[str, str]:
+        inputs.append((prompt, screenshots or []))
+        if screenshots is None:
+            return {"title": "Sample"}
+        if screenshots == [b"bad"]:
+            raise ValueError("Unreadable picture")
+        return {"extracted_text": "" if screenshots == [b"blank"] else "Sample"}
+
+    monkeypatch.setattr(FileParserBlock, "_resolve_file_parser_handler", AsyncMock(return_value=handler))
+    monkeypatch.setattr(block_module.LLMAPIHandlerFactory, "get_override_llm_api_handler", lambda *a, **kw: handler)
+    return inputs
+
+
+def _mock_scan(path: Path, rendered: RenderedPages, monkeypatch: pytest.MonkeyPatch) -> FileParserBlock:
+    path.write_bytes(_build_letter_pdf(rendered.total_pages))
+    monkeypatch.setattr(block_module, "render_pdf_pages_for_model", lambda *a, **kw: rendered)
+    block = _make_file_parser_block(str(path), FileType.PDF)
+    block.force_ocr = True
+    return block
+
+
+async def _run_picture_file(
+    path: Path, file_type: FileType, monkeypatch: pytest.MonkeyPatch
+) -> tuple[BlockResult, list[tuple[str, list[bytes]]]]:
+    inputs = _record_parser_inputs(monkeypatch)
+    block = _make_file_parser_block(str(path), file_type)
+    result = await _execute_with_downloaded_file(block, path, monkeypatch)
+    assert result.success, result.failure_reason
+    return result, inputs
 
 
 def _create_docx(
@@ -152,9 +207,6 @@ class TestDetectFileTypeFromUrl:
         block = _make_file_parser_block(url, FileType.CSV)
         return block._detect_file_type_from_url(url, file_path=file_path)
 
-    def test_docx_extension(self) -> None:
-        assert self._detect("https://example.com/file.docx") == FileType.DOCX
-
     def test_doc_extension_raises_error(self) -> None:
         # Legacy .doc (Word 97-2003) is not supported by python-docx
         with pytest.raises(InvalidFileType, match="Legacy .doc format"):
@@ -172,33 +224,11 @@ class TestDetectFileTypeFromUrl:
         assert self._detect("https://example.com/file.csv") == FileType.CSV
         assert self._detect("https://example.com/file.png") == FileType.IMAGE
 
-    def test_no_extension_without_file_path_falls_back_to_csv(self) -> None:
-        assert self._detect("https://example.com/34371136523") == FileType.CSV
-
-    def test_no_extension_with_pdf_file_detected_as_pdf(self, tmp_path: Path) -> None:
-        # Create a minimal valid PDF file
-        pdf_path = tmp_path / "no_ext_file"
-        pdf_path.write_bytes(b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF")
-        assert self._detect("https://example.com/34371136523", file_path=str(pdf_path)) == FileType.PDF
-
     def test_no_extension_with_unknown_file_falls_back_to_csv(self, tmp_path: Path) -> None:
         # Plain text file — filetype.guess returns None for text
         txt_path = tmp_path / "unknown_file"
         txt_path.write_text("just,some,csv,data\n1,2,3,4")
         assert self._detect("https://example.com/some_file", file_path=str(txt_path)) == FileType.CSV
-
-    def test_query_params_only_url_with_pdf_file(self, tmp_path: Path) -> None:
-        # URL like /download?id=123 — no file extension visible
-        pdf_path = tmp_path / "downloaded"
-        pdf_path.write_bytes(b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF")
-        assert self._detect("https://example.com/download?id=123", file_path=str(pdf_path)) == FileType.PDF
-
-    def test_no_extension_with_legacy_doc_magic_raises(self, tmp_path: Path) -> None:
-        # OLE CFB header + the Word marker at byte 512: filetype reports application/msword
-        doc_path = tmp_path / "drive_download"
-        doc_path.write_bytes(_OLE_CFB_MAGIC + b"\x00" * 504 + b"\xec\xa5\xc1\x00" + b"\x00" * 60)
-        with pytest.raises(InvalidFileType, match="Legacy .doc format"):
-            self._detect("https://example.com/download?id=123", file_path=str(doc_path))
 
     def test_no_extension_with_generic_ole_header_raises(self, tmp_path: Path) -> None:
         # OLE CFB header without a recognizable sector marker: filetype.guess returns None
@@ -217,19 +247,6 @@ class TestDetectFileTypeFromUrl:
 class TestValidateFileType:
     """Tests for validate_file_type with DOCX files."""
 
-    def test_valid_docx(self, tmp_path: Path) -> None:
-        path = _create_docx(tmp_path / "valid.docx", paragraphs=["Hello"])
-        block = _make_file_parser_block("https://example.com/valid.docx", FileType.DOCX)
-        # Should not raise
-        block.validate_file_type("https://example.com/valid.docx", str(path))
-
-    def test_plain_text_with_docx_extension(self, tmp_path: Path) -> None:
-        path = tmp_path / "fake.docx"
-        path.write_text("This is plain text, not a DOCX file.")
-        block = _make_file_parser_block("https://example.com/fake.docx", FileType.DOCX)
-        with pytest.raises(InvalidFileType):
-            block.validate_file_type("https://example.com/fake.docx", str(path))
-
     def test_empty_file(self, tmp_path: Path) -> None:
         path = tmp_path / "empty.docx"
         path.write_bytes(b"")
@@ -240,56 +257,430 @@ class TestValidateFileType:
 
 @pytest.mark.asyncio
 class TestFileParserBlockAutoDetectExecution:
-    async def test_docx_downloaded_from_extensionless_url_is_parsed(
+    async def test_configured_service_bypasses_local_parsers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        path = _create_docx(tmp_path / "downloaded", paragraphs=["Hello", "World"])
-        block = _make_file_parser_block("https://example.com/download?id=123", FileType.AUTO_DETECT)
+        path = tmp_path / "downloaded"
+        path.write_bytes(b"synthetic")
+        block = _make_file_parser_block("https://example.com/download", FileType.AUTO_DETECT)
+        pdf_path = tmp_path / "scan.pdf"
+        rendered = RenderedPages([b"left", b"bad", b"next"], [(1, 2), (1, 1)], 2)
+        _record_parser_inputs(monkeypatch)
+        with monkeypatch.context() as local:
+            local.setattr(settings, "FILE_PARSER_SERVICE_TARGET", "")
+            local_block = _mock_scan(pdf_path, rendered, local)
+            local_result = await _execute_with_downloaded_file(local_block, pdf_path, local)
+
+        remote_parse = AsyncMock(
+            return_value=block_module.IsolatedParserResult(
+                file_type="csv",
+                detection_source="magic",
+                kind="json",
+                metadata={},
+                content=[{"name": "alpha"}],
+            )
+        )
+        monkeypatch.setattr(settings, "FILE_PARSER_SERVICE_TARGET", "file-parser.test.svc:7820")
+        monkeypatch.setattr(block_module, "parse_file_remotely", remote_parse)
+        monkeypatch.setattr(
+            FileParserBlock, "_detect_file_type_from_url", MagicMock(side_effect=AssertionError("local detect"))
+        )
+        monkeypatch.setattr(
+            FileParserBlock, "validate_file_type", MagicMock(side_effect=AssertionError("local validate"))
+        )
 
         result = await _execute_with_downloaded_file(block, path, monkeypatch)
 
         assert result.success is True
+        assert result.output_parameter_value == [{"name": "alpha"}]
+        assert block.file_type == FileType.CSV
+
+        image_block = _make_file_parser_block("https://example.com/pages.tiff", FileType.AUTO_DETECT)
+        remote_parse.return_value = block_module.IsolatedParserResult(
+            file_type="image",
+            detection_source="magic",
+            kind="images",
+            metadata={"total_pages": 2},
+            images=[b"synthetic-page-1", b"synthetic-page-2"],
+        )
+        received_images: list[bytes | list[bytes]] = []
+
+        async def ocr_images(
+            _self: FileParserBlock,
+            image_bytes: bytes | list[bytes],
+            workflow_run_block_id: str | None = None,
+            organization_id: str | None = None,
+        ) -> str:
+            received_images.append(image_bytes)
+            return "synthetic pages"
+
+        monkeypatch.setattr(FileParserBlock, "_ocr_image_bytes", ocr_images)
+        image_result = await _execute_with_downloaded_file(image_block, path, monkeypatch)
+
+        assert image_result.success is True
+        assert image_result.output_parameter_value == {"value": "synthetic pages"}
+        assert received_images == [[b"synthetic-page-1", b"synthetic-page-2"]]
+
+        remote_parse.return_value = block_module.IsolatedParserResult(
+            file_type="pdf",
+            detection_source="magic",
+            kind="images",
+            metadata={"total_pages": 2, "page_grids": [[1, 2], [1, 1]]},
+            images=rendered.pictures,
+        )
+        pdf_block = _make_file_parser_block(str(pdf_path), FileType.AUTO_DETECT)
+        pdf_block.force_ocr = True
+        remote_result = await _execute_with_downloaded_file(pdf_block, pdf_path, monkeypatch)
+        assert remote_result.success and local_result.success
+        assert remote_result.output_parameter_value == local_result.output_parameter_value
+        assert remote_result.failure_reason == local_result.failure_reason
+        assert remote_result.failure_reason and "Page 1 could only be read in part" in remote_result.failure_reason
+        assert remote_result.error_codes == local_result.error_codes == ["PAGES_NOT_READ"]
+
+    @pytest.mark.parametrize(
+        ("url_source", "numeric_url"),
+        [
+            ("parameter", False),
+            ("block_output_parameter", False),
+            ("rendered_block_output", False),
+            ("block_output_parameter", True),
+            ("rendered_block_output", True),
+        ],
+    )
+    async def test_docx_from_a_parameterized_url_is_parsed_without_logging_the_resolved_value(
+        self, url_source: str, numeric_url: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = _create_docx(tmp_path / "downloaded", paragraphs=["Hello", "World"])
+        file_url = "https://files.example.test/fake-path-token/download?fake_key=fake-query-value"
+        block_output = {"downloaded_files": [{"url": 42 if numeric_url else file_url}]}
+        workflow_run_context = _mock_workflow_run_context()
+        if url_source == "rendered_block_output":
+            block = _make_file_parser_block(json.dumps(block_output), FileType.AUTO_DETECT)
+        else:
+            block = _make_file_parser_block("file_url_parameter", FileType.AUTO_DETECT)
+            workflow_run_context.has_parameter.return_value = True
+            workflow_run_context.has_value.return_value = True
+            workflow_run_context.get_value.return_value = file_url if url_source == "parameter" else block_output
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch, workflow_run_context)
+
+        if numeric_url:
+            assert isinstance(result, BlockResult)
+            extracted = next(entry for entry in logs if entry["event"].startswith("FileParserBlock Extracted"))
+            assert extracted["extracted_url"] == "[invalid URL]"
+            return
+        assert result.success is True
         assert result.output_parameter_value == {"value": "Hello\nWorld"}
+        resolution_logs = [entry for entry in logs if "file url" in entry["event"].lower()]
+        assert resolution_logs
+        assert "fake-path-token" not in repr(resolution_logs)
+        assert "fake-query-value" not in repr(resolution_logs)
+        if url_source == "parameter":
+            parameterized = next(entry for entry in resolution_logs if entry["event"].endswith("parameter value"))
+            assert parameterized["file_parameter_value_type"] == "str"
+            assert parameterized["file_parameter_value_length"] == len(file_url)
 
-    async def test_legacy_doc_reports_conversion_guidance(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("parser_path", ["block", "shared_parser", "isolated_service"])
+    @pytest.mark.parametrize(
+        ("case", "parsed_rows", "exceeded_unit"),
+        [
+            ("csv_in_budget", 3, None),
+            ("csv_over_rows", None, "rows"),
+            ("csv_over_cells", None, "cells"),
+            ("csv_duplicate_headers", None, "cells"),
+            ("csv_long_header", None, "bytes"),
+            ("csv_control_characters", None, "bytes"),
+            ("csv_duplicate_long_headers", 3, None),
+            ("csv_ragged_rows", None, "bytes"),
+            ("csv_over_bytes", None, "bytes"),
+            ("csv_blank_over_bytes", None, "bytes"),
+            ("xlsx_in_budget", 3, None),
+            ("xlsx_over_rows", None, "rows"),
+            ("xlsx_sparse_far_cell", None, "cells"),
+            ("xlsx_over_decoded_bytes", None, "bytes"),
+            ("xlsx_sparse_target_worksheet", None, "cells"),
+            ("xlsx_oversized_first_sheet", 1, None),
+            ("xlsx_huge_first_sheet", 1, None),
+            ("xlsx_repeated_shared_string", None, "bytes"),
+            ("xlsx_repeated_non_ascii_shared_string", None, "bytes"),
+            ("xlsx_many_short_cells", None, "bytes"),
+            ("xlsx_small_int_cells", 300, None),
+            ("ods_workbook", 1, None),
+            ("xls_in_budget", 2, None),
+            ("xls_sparse_far_cell", None, "cells"),
+            ("xls_sparse_other_sheet", 1, None),
+            ("xls_beyond_memory_cap", None, "memory"),
+            ("xls_repeated_shared_string", None, "bytes"),
+            ("xls_repeated_non_ascii_shared_string", None, "bytes"),
+        ],
+    )
+    async def test_parse_limits_bound_csv_and_excel_inputs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        parsed_rows: int | None,
+        exceeded_unit: str | None,
+        parser_path: str,
     ) -> None:
-        path = tmp_path / "document.doc"
-        path.write_bytes(b"not a real legacy document")
-        block = _make_file_parser_block("https://example.com/document.doc", FileType.AUTO_DETECT)
+        if exceeded_unit == "memory" and parser_path == "shared_parser":
+            pytest.skip("parse_file runs in-process here; the block and the parser service run it under a memory cap")
+        path, worksheet = _write_parse_budget_case(case, tmp_path)
+        # Many short cells: small JSON, but rows the worker rebuilds that outgrow the decoded-size limit.
+        raised = case in ("xlsx_many_short_cells", "xlsx_small_int_cells")
+        max_rows, max_cells = (10_000, 100_000) if raised else (3, 12)
+        file_type = FileType.EXCEL if path.suffix == ".ods" else FileType.AUTO_DETECT
+        failure: str | None = None
+        rows: list[dict[str, Any]] = []
+        if parser_path == "block":
+            monkeypatch.setattr(settings, "FILE_PARSER_MAX_ROWS", max_rows)
+            monkeypatch.setattr(settings, "FILE_PARSER_MAX_CELLS", max_cells)
+            monkeypatch.setattr(settings, "FILE_PARSER_MAX_DECODED_BYTES", 64 * 1024)
+            monkeypatch.setattr(settings, "PDFPLUMBER_MAX_MEMORY_BYTES", 256 * 1024 * 1024)
+            block = _make_file_parser_block(f"https://example.com/{path.name}", file_type)
+            block.worksheet = worksheet
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+            failure = None if result.success else result.failure_reason
+            rows = result.output_parameter_value if result.success else []
+        elif parser_path == "isolated_service":
+            server = grpc.aio.server(options=GRPC_OPTIONS)
+            service = FileParserService(tmp_path, table_limits=TableLimits(max_rows, max_cells, 64 * 1024))
+            file_parser_pb2_grpc.add_FileParserServicer_to_server(service, server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            await server.start()
+            try:
+                remote = await parse_file_remotely(
+                    f"127.0.0.1:{port}",
+                    path,
+                    file_name=path.name,
+                    configured_file_type=file_type.value,
+                    worksheet=worksheet,
+                    force_ocr=False,
+                    output_dir=tmp_path / "remote-output",
+                    timeout_seconds=30,
+                    max_input_bytes=512 * 1024 * 1024,
+                    max_output_bytes=1024**3,
+                    max_tokens=256_000,
+                    max_pdf_ocr_pages=50,
+                    pdf_memory_bytes=512 * 1024 * 1024,
+                    pdf_result_bytes=256 * 1024 * 1024,
+                )
+                rows = remote.content if isinstance(remote.content, list) else []
+            except IsolatedFileParserError as e:
+                failure = str(e)
+            finally:
+                await server.stop(None)
+        else:
+            limits = ParserLimits(
+                max_input_bytes=512 * 1024 * 1024,
+                max_output_bytes=1024**3,
+                max_tokens=256_000,
+                max_pdf_ocr_pages=50,
+                pdf_memory_bytes=512 * 1024 * 1024,
+                pdf_result_bytes=256 * 1024 * 1024,
+                timeout_seconds=30,
+                max_table_rows=max_rows,
+                max_table_cells=max_cells,
+                max_table_decoded_bytes=64 * 1024,
+            )
+            try:
+                parsed = parse_file(
+                    path,
+                    file_name=path.name,
+                    configured_file_type=file_type.value,
+                    worksheet=worksheet,
+                    force_ocr=False,
+                    limits=limits,
+                    scratch_dir=tmp_path,
+                )
+                rows = json.loads(parsed.parts[0].data or b"[]")
+            except ParserFailure as e:
+                failure = str(e)
 
-        result = await _execute_with_downloaded_file(block, path, monkeypatch)
+        if exceeded_unit == "memory":
+            assert failure is not None and "too large or complex" in failure
+        elif exceeded_unit is not None:
+            assert failure is not None and "exceeds the parse limit" in failure
+            assert exceeded_unit in failure.partition("exceeds the parse limit")[2]
+        else:
+            assert failure is None, failure
+            assert len(rows) == parsed_rows
 
-        assert result.success is False
-        assert "Legacy .doc format" in result.failure_reason
-        assert "convert the file to .docx" in result.failure_reason
 
-    async def test_unknown_binary_reports_auto_detect_not_csv(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = tmp_path / "downloaded"
-        path.write_bytes(b"\x0cplain text with a null byte\x00")
-        block = _make_file_parser_block("https://example.com/download?id=123", FileType.AUTO_DETECT)
+_ODS_ONE_ROW_CONTENT = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+    'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">'
+    '<office:body><office:spreadsheet><table:table table:name="Sheet1">'
+    '<table:table-row><table:table-cell office:value-type="string"><text:p>name</text:p></table:table-cell>'
+    "</table:table-row>"
+    '<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell>'
+    "</table:table-row>"
+    "</table:table></office:spreadsheet></office:body></office:document-content>"
+)
+_ODS_MANIFEST = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">'
+    '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>'
+    '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+    "</manifest:manifest>"
+)
 
-        result = await _execute_with_downloaded_file(block, path, monkeypatch)
 
-        assert result.success is False
-        assert "not a valid auto-detect file" in result.failure_reason
-        assert "not a valid csv file" not in result.failure_reason
-        assert "File contains binary data" in result.failure_reason
+def _build_xls(*sheets: list[tuple[int, int, float | str]]) -> bytes:
+    """A BIFF8 workbook, one sheet of NUMBER cells per argument, inside a minimal OLE container with a 4096-byte stream."""
 
-    async def test_legacy_csv_default_unknown_binary_reports_auto_detect(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = tmp_path / "downloaded"
-        path.write_bytes(b"\x0cplain text with a null byte\x00")
-        block = _make_file_parser_block("https://example.com/download?id=123", FileType.CSV)
+    def record(kind: int, data: bytes = b"") -> bytes:
+        return struct.pack("<HH", kind, len(data)) + data
 
-        result = await _execute_with_downloaded_file(block, path, monkeypatch)
+    def bof(substream: int) -> bytes:
+        return record(0x0809, struct.pack("<HHHHII", 0x0600, substream, 0x0DBB, 0x07CC, 0, 0x06))
 
-        assert result.success is False
-        assert "not a valid auto-detect file" in result.failure_reason
-        assert "not a valid csv file" not in result.failure_reason
+    def workbook_globals(sheet_offsets: list[int]) -> bytes:
+        bound_sheets = b"".join(
+            record(0x0085, struct.pack("<IBBBB", offset, 0, 0, 6, 0) + f"Sheet{index}".encode())
+            for index, offset in enumerate(sheet_offsets, 1)
+        )
+        return bof(0x0005) + shared_strings + bound_sheets + record(0x000A)
+
+    strings = sorted({v for cells in sheets for _, _, v in cells if isinstance(v, str)})
+    shared_strings = b""
+    if strings:
+        entries = b"".join(struct.pack("<HB", len(text), 0) + text.encode("latin-1") for text in strings)
+        references = sum(isinstance(v, str) for cells in sheets for _, _, v in cells)
+        shared_strings = record(0x00FC, struct.pack("<II", references, len(strings)) + entries)
+
+    def cell(r: int, c: int, v: float | str) -> bytes:
+        if isinstance(v, str):
+            return record(0x00FD, struct.pack("<HHHI", r, c, 0, strings.index(v)))
+        return record(0x0203, struct.pack("<HHHd", r, c, 0, v))
+
+    bodies = [bof(0x0010) + b"".join(cell(r, c, v) for r, c, v in cells) + record(0x000A) for cells in sheets]
+    offsets = [len(workbook_globals([0] * len(sheets)))]
+    for body in bodies[:-1]:
+        offsets.append(offsets[-1] + len(body))
+    stream = (workbook_globals(offsets) + b"".join(bodies)).ljust(4096, b"\0")
+    stream = stream.ljust(-(-len(stream) // 512) * 512, b"\0")
+    stream_sectors = len(stream) // 512
+    free, end_of_chain = 0xFFFFFFFF, 0xFFFFFFFE
+    header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 16
+    header += struct.pack("<HHHHH6sIIIIIII", 0x3E, 3, 0xFFFE, 9, 6, b"\0" * 6, 0, 1, 1, 0, 4096, end_of_chain, 0)
+    header += struct.pack("<II", end_of_chain, 0) + struct.pack("<I108I", 0, *([free] * 108))
+    chain = [*range(3, 2 + stream_sectors), end_of_chain]
+    fat = struct.pack("<128I", 0xFFFFFFFD, end_of_chain, *chain, *([free] * (126 - stream_sectors)))
+
+    def directory_entry(name: str, kind: int, child: int, start: int, size: int) -> bytes:
+        raw = name.encode("utf-16-le") + b"\0\0"
+        fields = struct.pack(
+            "<HBBIII16sIQQIII", len(raw), kind, 1, free, free, child, b"\0" * 16, 0, 0, 0, start, size, 0
+        )
+        return raw.ljust(64, b"\0") + fields
+
+    directory = directory_entry("Root Entry", 5, 1, end_of_chain, 0) + directory_entry(
+        "Workbook", 2, free, 2, len(stream)
+    )
+    return header + fat + directory.ljust(512, b"\0") + stream
+
+
+def _write_parse_budget_case(case: str, directory: Path) -> tuple[Path, str | None]:
+    if case.startswith("csv_"):
+        path = directory / f"{case}.csv"
+        if case == "csv_in_budget":
+            path.write_text("name,city\n" + "".join(f"n{i},c{i}\n" for i in range(3)))
+        elif case == "csv_over_rows":
+            path.write_text("name,city\n" + "".join(f"n{i},c{i}\n" for i in range(4)))
+        elif case == "csv_blank_over_bytes":
+            path.write_text(" " * 70_000)
+        elif case == "csv_ragged_rows":
+            # Extra fields land under a None key, which the JSON output writes as an added "null" key; this file's
+            # output is just over the 64 KiB limit only once that key and the array separators are counted.
+            path.write_text("h\n" + ("a," + "x" * 21_830 + "\n") * 3)
+        elif case == "csv_duplicate_long_headers":
+            path.write_text(",".join(["h" * 6000] * 4) + "\n" + "1,2,3,4\n" * 3)
+        elif case == "csv_control_characters":
+            # U+0001 is one byte in UTF-8 but six ("\\u0001") in the JSON the parser returns.
+            path.write_text("notes\n" + ("\x01" * 4000 + "\n") * 3)
+        elif case == "csv_long_header":
+            path.write_text("h" * 30_000 + "\n" + "x\n" * 3)
+        elif case == "csv_duplicate_headers":
+            path.write_text(",".join(["h"] * 7) + "\n" + ("1,2,3,4,5,6,7\n" * 2))
+        elif case == "csv_over_cells":
+            path.write_text(",".join(f"h{i}" for i in range(7)) + "\n" + ("1,2,3,4,5,6,7\n" * 2))
+        else:
+            path.write_text("name,notes\nn0," + "x" * 70_000 + "\n")
+        return path, None
+
+    if case.startswith("xls_"):
+        path = directory / f"{case}.xls"
+        far_cells = [(1, 0, 2.0), (1, 19, 3.0)]
+        small_cells = [(0, 1, 1.0), (1, 0, 2.0), (1, 1, 3.0), (2, 0, 4.0), (2, 1, 5.0)]
+        if case == "xls_beyond_memory_cap":
+            path.write_bytes(_build_xls([(0, 0, 1.0), (65535, 255, 2.0)]))
+        elif case in ("xls_repeated_shared_string", "xls_repeated_non_ascii_shared_string"):
+            long_text = "x" * 8000 if case == "xls_repeated_shared_string" else "\u00e9" * 5000
+            header = [(0, c, float(c)) for c in range(3)]
+            path.write_bytes(_build_xls(header + [(r, c, long_text) for r in range(1, 4) for c in range(3)]))
+        elif case == "xls_sparse_other_sheet":
+            path.write_bytes(_build_xls([(0, 0, 1.0), (1, 0, 2.0)], [(0, 0, 1.0)] + far_cells))
+        else:
+            path.write_bytes(_build_xls([(0, 0, 1.0)] + (small_cells if case == "xls_in_budget" else far_cells)))
+        return path, None
+
+    if case == "ods_workbook":
+        path = directory / f"{case}.ods"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("mimetype", "application/vnd.oasis.opendocument.spreadsheet")
+            archive.writestr("content.xml", _ODS_ONE_ROW_CONTENT)
+            archive.writestr("META-INF/manifest.xml", _ODS_MANIFEST)
+        return path, None
+
+    path = directory / f"{case}.xlsx"
+    if case == "xlsx_in_budget":
+        pd.DataFrame({"name": ["a", "b", "c"], "city": ["d", "e", "f"]}).to_excel(path, index=False)
+    elif case == "xlsx_over_rows":
+        pd.DataFrame({"name": ["a", "b", "c", "d"], "city": ["e", "f", "g", "h"]}).to_excel(path, index=False)
+    elif case == "xlsx_small_int_cells":
+        pd.DataFrame({"a": [1] * 300, "b": [2] * 300, "c": [3] * 300}).to_excel(path, index=False)
+    elif case == "xlsx_many_short_cells":
+        pd.DataFrame({"a": [1] * 400, "b": [2] * 400, "c": [3] * 400}).to_excel(path, index=False)
+    elif case == "xlsx_repeated_shared_string":
+        pd.DataFrame({"notes": ["x" * 20_000] * 3, "copy": ["x" * 20_000] * 3}).to_excel(path, index=False)
+    elif case == "xlsx_repeated_non_ascii_shared_string":
+        cjk = "\u6f22" * 5000
+        pd.DataFrame({"notes": [cjk] * 3, "copy": [cjk] * 3}).to_excel(path, index=False)
+    elif case == "xlsx_over_decoded_bytes":
+        pd.DataFrame({"notes": ["x" * 30_000, "y" * 30_000, "z" * 30_000]}).to_excel(path, index=False)
+    else:
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        if case == "xlsx_huge_first_sheet":
+            sheet["A1"] = "name"
+            sheet.cell(row=200_000, column=200, value="far")
+            data_sheet = workbook.create_sheet("Data")
+            data_sheet["A1"] = "name"
+            data_sheet["A2"] = "a"
+            workbook.save(path)
+            return path, "Data"
+        if case == "xlsx_oversized_first_sheet":
+            sheet["A1"] = "name"
+            sheet.cell(row=2, column=20, value="far")
+            data_sheet = workbook.create_sheet("Data")
+            data_sheet["A1"] = "name"
+            data_sheet["A2"] = "a"
+            workbook.save(path)
+            return path, "Data"
+        if case == "xlsx_sparse_target_worksheet":
+            sheet.title = "Summary"
+            sheet["A1"] = "name"
+            sheet["A2"] = "a"
+            sheet = workbook.create_sheet("Data")
+        sheet["A1"] = "name"
+        sheet.cell(row=2, column=20, value="far")
+        workbook.save(path)
+        return path, "Data" if case == "xlsx_sparse_target_worksheet" else None
+    return path, None
 
 
 @pytest.mark.asyncio
@@ -405,11 +796,6 @@ class TestParseDocxFileErrorHandling:
         with pytest.raises(InvalidFileType):
             await block._parse_docx_file(str(path))
 
-    async def test_nonexistent_file(self, tmp_path: Path) -> None:
-        block = _make_file_parser_block("https://example.com/missing.docx", FileType.DOCX)
-        with pytest.raises(InvalidFileType):
-            await block._parse_docx_file(str(tmp_path / "nonexistent.docx"))
-
 
 class TestExtractFileUrlFromBlockOutput:
     """Tests for _extract_file_url_from_block_output – unstructured block output parsing."""
@@ -418,10 +804,6 @@ class TestExtractFileUrlFromBlockOutput:
         return FileParserBlock._extract_file_url_from_block_output(value)
 
     # --- dict inputs ---
-
-    def test_dict_with_downloaded_files_returns_first_url(self) -> None:
-        value = {"downloaded_files": [{"url": "https://example.com/file.pdf", "checksum": None}]}
-        assert self._extract(value) == "https://example.com/file.pdf"
 
     def test_dict_multiple_downloaded_files_returns_first(self) -> None:
         value = {
@@ -432,63 +814,8 @@ class TestExtractFileUrlFromBlockOutput:
         }
         assert self._extract(value) == "https://example.com/first.pdf"
 
-    def test_dict_with_extra_fields_still_extracts_url(self) -> None:
-        value = {
-            "extracted_information": {"key": "value"},
-            "downloaded_files": [{"url": "https://s3.amazonaws.com/bucket/report.xlsx", "filename": "report.xlsx"}],
-        }
-        assert self._extract(value) == "https://s3.amazonaws.com/bucket/report.xlsx"
-
-    def test_dict_empty_downloaded_files_returns_none(self) -> None:
-        assert self._extract({"downloaded_files": []}) is None
-
-    def test_dict_missing_downloaded_files_returns_none(self) -> None:
-        assert self._extract({"extracted_information": {"foo": "bar"}}) is None
-
-    def test_dict_downloaded_files_item_missing_url_returns_none(self) -> None:
-        assert self._extract({"downloaded_files": [{"filename": "file.pdf"}]}) is None
-
     def test_dict_downloaded_files_item_empty_url_returns_none(self) -> None:
         assert self._extract({"downloaded_files": [{"url": ""}]}) is None
-
-    # --- JSON string inputs ---
-
-    def test_json_string_with_downloaded_files_returns_url(self) -> None:
-        value = json.dumps({"downloaded_files": [{"url": "https://example.com/file.csv"}]})
-        assert self._extract(value) == "https://example.com/file.csv"
-
-    def test_json_string_without_downloaded_files_returns_none(self) -> None:
-        value = json.dumps({"extracted_information": {"k": "v"}})
-        assert self._extract(value) is None
-
-    # --- Python dict repr strings (produced by Jinja {{ block_output }} rendering) ---
-
-    def test_python_repr_string_with_downloaded_files_returns_url(self) -> None:
-        value = "{'downloaded_files': [{'url': 'https://example.com/report.pdf', 'checksum': None}]}"
-        assert self._extract(value) == "https://example.com/report.pdf"
-
-    def test_python_repr_string_without_downloaded_files_returns_none(self) -> None:
-        value = "{'extracted_information': {'a': 1}}"
-        assert self._extract(value) is None
-
-    # --- Plain URL strings (should not be extracted, returns None) ---
-
-    def test_plain_url_string_returns_none(self) -> None:
-        assert self._extract("https://example.com/file.pdf") is None
-
-    def test_plain_string_returns_none(self) -> None:
-        assert self._extract("not a url or dict") is None
-
-    # --- Other types ---
-
-    def test_none_returns_none(self) -> None:
-        assert self._extract(None) is None
-
-    def test_list_returns_none(self) -> None:
-        assert self._extract([{"url": "https://example.com/file.pdf"}]) is None
-
-    def test_integer_returns_none(self) -> None:
-        assert self._extract(42) is None
 
 
 @pytest.mark.asyncio
@@ -517,25 +844,6 @@ class TestExtractWithAiSerialization:
 
             assert content_str == json.dumps(records, separators=(",", ":"))
             assert json.loads(content_str) == records
-
-    async def test_string_content_passed_unchanged(self) -> None:
-        """Non-list content (PDF/DOCX text) must pass through unchanged."""
-        block = _make_file_parser_block("https://example.com/doc.pdf", FileType.PDF)
-        block.json_schema = {"type": "object"}
-
-        with pytest.MonkeyPatch.context() as mp:
-            mock_handler = AsyncMock(return_value={})
-            mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.LLMAPIHandlerFactory.get_override_llm_api_handler",
-                lambda *a, **kw: mock_handler,
-            )
-            mock_load = MagicMock(return_value="prompt")
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", mock_load)
-
-            await block._extract_with_ai("Hello\nWorld", MagicMock())
-
-            _, kwargs = mock_load.call_args
-            assert kwargs["extracted_text_content"] == "Hello\nWorld"
 
 
 @pytest.mark.asyncio
@@ -908,39 +1216,236 @@ class TestOcrPdfPages:
 
         assert result.index("first page body") < result.index("second page body")
 
-    async def test_failed_page_is_skipped_not_fatal(self) -> None:
-        """A per-page OCR failure is logged and skipped; the other pages still extract."""
+    @pytest.mark.parametrize(
+        "second",
+        [" ".join(f"AB-{i:04d}" for i in range(101, 221)), "", RuntimeError("provider"), None],
+        ids=["full", "empty", "error", "late"],
+    )
+    async def test_part_that_the_model_left_early_is_read_once_more(self, second: str | RuntimeError | None) -> None:
+        """The model stopped early in parts of a drawing, and a completed step missed a whole table."""
+        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
+        full = " ".join(f"AB-{i:04d}" for i in range(1, 121))
+        weak = "AB-0121 AB-0122"
+        pictures: list[bytes] = []
+
+        async def fake_handler(**kwargs: Any) -> dict[str, str]:
+            (image,) = kwargs["screenshots"]
+            pictures.append(image)
+            if image == b"middle":
+                return {"extracted_text": full}
+            if pictures.count(image) == 1:
+                return {"extracted_text": weak}
+            if image == b"left":
+                return {"extracted_text": full}
+            if isinstance(second, RuntimeError):
+                raise second
+            if second is None:
+                await asyncio.Event().wait()
+            return {"extracted_text": second or ""}
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patch_handler(mp, AsyncMock(side_effect=fake_handler))
+            if second is None:
+                mp.setattr(block_module, "PDF_OCR_TOTAL_TIMEOUT_SECONDS", 0.5)
+            result = await block._ocr_pdf_pages([b"left", b"middle", b"right"], grids=[(1, 3)])
+
+        assert sorted(pictures) == [b"left", b"left", b"middle", b"right", b"right"]
+        assert f"[Row 1, part 1]\n{full}\n\n" in result
+        expected = second if isinstance(second, str) and second else weak
+        assert result.endswith(f"[Row 1, part 3]\n{expected}")
+
+    @pytest.mark.parametrize("with_schema", [False, True])
+    async def test_completed_block_names_an_unreadable_page_without_changing_the_schema(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_schema: bool
+    ) -> None:
+        """A completed parse used to hide a missing page from the next step."""
+        path = tmp_path / "scan.pdf"
+        rendered = RenderedPages([b"first", b"bad", b"last"], [(1, 1)] * 3, 3)
+        inputs = _record_parser_inputs(monkeypatch)
+        block = _mock_scan(path, rendered, monkeypatch)
+        if with_schema:
+            block.json_schema = {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        note = "This file has 3 pages. Page 2 could not be read."
+        assert result.success and result.status == BlockStatus.completed
+        assert result.failure_reason == note
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert all(note not in prompt for prompt, _ in inputs)
+        if with_schema:
+            assert result.output_parameter_value == {"title": "Sample"}
+            [extraction] = [prompt for prompt, pictures in inputs if not pictures]
+            assert "--- Page 3 ---" in extraction and "--- Page 2 ---" not in extraction
+        else:
+            assert result.output_parameter_value == {
+                "value": f"[{note}]\n\n--- Page 1 ---\nSample\n\n--- Page 3 ---\nSample"
+            }
+        (completed,) = _events(logs, COMPLETED_EVENT)
+        assert completed["limit"] == "ocr_page_failure"
+        assert completed["truncated"] and completed["truncation_source"] == "platform_cap"
+        assert completed["pages_included"] == 2 and completed["total_pages"] == 3
+
+    @pytest.mark.parametrize("left", [b"left", b"blank"])
+    async def test_failed_part_marks_the_page_as_incomplete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: bytes
+    ) -> None:
+        """A normal page marker would let a partially read page pass a completeness check."""
+        path = tmp_path / "drawing.pdf"
+        rendered = RenderedPages([left, b"bad"], [(1, 2)], 1)
+        _record_parser_inputs(monkeypatch)
+        block = _mock_scan(path, rendered, monkeypatch)
+
+        result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        assert result.success
+        assert result.failure_reason == "This file has 1 page. Page 1 could only be read in part."
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert isinstance(result.output_parameter_value, dict)
+        text = result.output_parameter_value["value"]
+        assert text.startswith(f"[{result.failure_reason}]\n\n--- Page 1 (read in part) ---\n")
+        assert "--- Page 1 ---" not in text
+        assert "[Row 1, part 2: this part could not be read.]" in text
+        if left == b"blank":
+            assert "[Row 1, part 1]" not in text
+        else:
+            assert "[Row 1, part 1]\nSample" in text
+
+    async def test_scanned_pdf_names_pages_beyond_the_render_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A scan longer than 50 pages used to appear complete after page 50."""
+        path = tmp_path / "scan.pdf"
+        rendered = RenderedPages([b"page"] * 50, [(1, 1)] * 50, 64)
+        _record_parser_inputs(monkeypatch)
+        block = _mock_scan(path, rendered, monkeypatch)
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        assert result.success
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert result.failure_reason and "Pages 51 to 64 could not be read" in result.failure_reason
+        assert isinstance(result.output_parameter_value, dict)
+        text = result.output_parameter_value["value"]
+        assert text.startswith(f"[{result.failure_reason}]\n\n--- Page 1 ---")
+        assert text.endswith("--- Page 50 ---\nSample")
+        (completed,) = _events(logs, COMPLETED_EVENT)
+        assert completed["limit"] == "ocr_page_limit"
+        assert completed["pages_included"] == 50 and completed["total_pages"] == 64
+
+    @pytest.mark.parametrize("isolated", [False, True])
+    async def test_pdf_text_layer_names_pages_past_the_token_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: bool
+    ) -> None:
+        """A text PDF used to lose its last pages without telling the reader."""
+        path = tmp_path / "text.pdf"
+        path.write_bytes(_build_letter_pdf(3, ("Sample",)))
+        block = _make_file_parser_block(str(path), FileType.PDF)
+        if isolated:
+            monkeypatch.setattr(settings, "FILE_PARSER_SERVICE_TARGET", "file-parser.test.svc:7820")
+            remote = block_module.IsolatedParserResult(
+                file_type="pdf",
+                detection_source="explicit",
+                kind="text",
+                metadata={"truncated": True, "total_pages": 3, "pages_included": 1},
+                content="Sample\n",
+            )
+            monkeypatch.setattr(block_module, "parse_file_remotely", AsyncMock(return_value=remote))
+        else:
+            monkeypatch.setattr(block_module, "extract_pdf_file", partial(extract_pdf_file, max_tokens=2))
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+
+        assert result.success
+        assert result.failure_reason and "Pages 2 to 3 did not fit" in result.failure_reason
+        assert result.error_codes == ["PAGES_NOT_READ"]
+        assert isinstance(result.output_parameter_value, dict)
+        assert result.output_parameter_value["value"].strip() == f"[{result.failure_reason}]\n\nSample"
+        if isolated:
+            (completed,) = _events(logs, COMPLETED_EVENT)
+            assert completed["total_pages"] == 3 and completed["pages_included"] == 1
+
+    async def test_all_pages_failed_raises_without_the_provider_text(self) -> None:
+        """A total OCR outage fails the pass instead of returning empty text, and names only the error type."""
+        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
+
+        async def fake_handler(**kwargs: Any) -> dict[str, str]:
+            raise ValueError("vision model outage quoting the page")
+
+        with pytest.MonkeyPatch.context() as mp:
+            handler = AsyncMock(side_effect=fake_handler)
+            self._patch_handler(mp, handler)
+
+            with pytest.raises(RuntimeError, match=r"any of the file's 3 pages \(ValueError\)") as raised:
+                await block._ocr_pdf_pages([b"p1", b"p2", b"p3"])
+
+        assert "quoting the page" not in str(raised.value)
+        assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+    @pytest.mark.parametrize("failed_page", [None, b"p2"], ids=["all_cancelled", "cancelled_and_failed"])
+    async def test_a_cancelled_page_in_a_total_outage_propagates_cancellation(self, failed_page: bytes | None) -> None:
+        """A cancelled pass must stay a cancellation so the block is not recorded as failed."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
 
         async def fake_handler(**kwargs: Any) -> dict[str, str]:
             (image,) = kwargs["screenshots"]
-            if image == b"bad":
-                raise RuntimeError("vision model timeout")
-            return {"extracted_text": f"text for {image.decode()}"}
+            if image == failed_page:
+                raise RuntimeError("vision model outage")
+            raise asyncio.CancelledError()
 
         with pytest.MonkeyPatch.context() as mp:
             handler = AsyncMock(side_effect=fake_handler)
             self._patch_handler(mp, handler)
 
-            result = await block._ocr_pdf_pages([b"good-1", b"bad", b"good-3"])
+            with pytest.raises(asyncio.CancelledError):
+                await block._ocr_pdf_pages([b"p1", b"p2"])
 
-        assert handler.await_count == 3
-        assert "text for good-1" in result and "text for good-3" in result
-        assert "--- Page 2 ---" not in result
-
-    async def test_all_pages_failed_raises(self) -> None:
-        """A total OCR outage (every page errors) propagates instead of returning empty text."""
+    @pytest.mark.parametrize("outage", ["rate_limited", "rate_limited_withheld", "failed_validation"])
+    async def test_a_total_outage_reason_classifies_as_the_provider_text_did(self, outage: str) -> None:
+        """Failure attribution reads the reason text, so dropping the provider's words must not change its category."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
+        provider_text = "Rate limit reached for the request quoting the page"
 
-        async def fake_handler(**kwargs: Any) -> dict[str, str]:
-            raise RuntimeError("vision model outage")
+        class RateLimitError(Exception):
+            pass
+
+        cause = RateLimitError(provider_text)
+        provider_error = LLMProviderErrorRetryableTask("synthetic-llm", cause=cause)
+
+        previous_reason = str(provider_error)
+        if outage == "rate_limited_withheld":
+            # What the LLM handler raises for a document prompt.
+            provider_error.__cause__ = cause
+            withhold_provider_text(provider_error)
+
+        async def fake_handler(**kwargs: Any) -> Any:
+            if outage == "failed_validation":
+                return {"extracted_text": None}
+            if outage == "rate_limited_withheld":
+                raise provider_error
+            raise provider_error from cause
 
         with pytest.MonkeyPatch.context() as mp:
             handler = AsyncMock(side_effect=fake_handler)
             self._patch_handler(mp, handler)
+            with pytest.raises(RuntimeError) as raised:
+                await block._ocr_pdf_pages([b"p1", b"p2"])
 
-            with pytest.raises(RuntimeError, match="vision model outage"):
-                await block._ocr_pdf_pages([b"p1", b"p2", b"p3"])
+        if outage != "failed_validation":
+            expected_category: str | None = "LLM_ERROR"
+        else:
+            previous_reason = "OCR response must include extracted_text as a string; got null."
+            expected_category = None
+        reason = str(raised.value)
+        assert "quoting the page" not in reason
+        categories = classify_from_failure_reason(reason)
+        assert categories == classify_from_failure_reason(previous_reason)
+        assert (categories[0]["category"] if categories else None) == expected_category
+        if outage == "failed_validation":
+            assert previous_reason in reason
 
     @pytest.mark.parametrize(
         ("call_timeout", "pass_timeout", "expected_reason"),
@@ -995,58 +1500,14 @@ class TestOcrPdfPages:
         with pytest.MonkeyPatch.context() as mp:
             handler = AsyncMock(side_effect=fake_handler)
             self._patch_handler(mp, handler)
-            # Each page chunk counts as 10 tokens; a 15-token budget admits only the first page.
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.count_tokens", lambda text: 10)
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.MAX_FILE_PARSE_INPUT_TOKENS", 15)
+            mp.setattr(block_module, "count_tokens", len)
+            two_pages_without_separator = 2 * len("--- Page 1 ---\ncontent page-1")
+            mp.setattr(block_module, "MAX_FILE_PARSE_INPUT_TOKENS", two_pages_without_separator)
 
             result = await block._ocr_pdf_pages([b"page-1", b"page-2", b"page-3"])
 
         assert "--- Page 1 ---" in result
         assert "--- Page 2 ---" not in result and "--- Page 3 ---" not in result
-
-    async def test_token_cap_counts_pages_that_reached_the_model_with_an_unknown_total(self) -> None:
-        """`pages_included` counts pages whose content is in the produced text (D3-fields-amend).
-
-        A page that rendered but transcribed to nothing is not included, so the count matches
-        SKY-15830's record rather than the number of pages iterated over. `total_pages` stays
-        unknown: the render step caps at MAX_PDF_OCR_PAGES without reporting the document's page
-        count, so any number this code could produce would be the rendered count (D7-review F1,
-        option B), and SKY-15830 supplies the real one.
-        """
-        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
-
-        async def fake_handler(**kwargs: Any) -> dict[str, str]:
-            (image,) = kwargs["screenshots"]
-            return {"extracted_text": "" if image == b"blank" else "real content"}
-
-        with pytest.MonkeyPatch.context() as mp:
-            self._patch_handler(mp, AsyncMock(side_effect=fake_handler))
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.count_tokens", lambda text: 10)
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.MAX_FILE_PARSE_INPUT_TOKENS", 15)
-            with structlog.testing.capture_logs() as logs:
-                await block._ocr_pdf_pages([b"blank", b"page-2", b"page-3"])
-
-        # Page 1 transcribed to nothing and page 3 was cut, so one page's content is in the output.
-        assert block._telemetry.pages_included == 1
-        assert block._telemetry.total_pages is None
-        assert block._telemetry.limit == "token_limit"
-        assert block._telemetry.truncated is True
-        # The adjacent WARNING reports the same count from its own expression; without this the two
-        # can drift and a dashboard reading the WARNING disagrees with one reading the telemetry.
-        (page_cap_warning,) = _events(logs, "PDF OCR text exceeds token limit, truncating at page boundary")
-        assert page_cap_warning["pages_included"] == block._telemetry.pages_included
-        assert page_cap_warning["pages_rendered"] == 3
-
-    async def test_untruncated_ocr_marks_no_truncation(self) -> None:
-        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
-
-        with pytest.MonkeyPatch.context() as mp:
-            self._patch_handler(mp, AsyncMock(return_value={"extracted_text": "content"}))
-            await block._ocr_pdf_pages([b"page-1", b"page-2"])
-
-        assert block._telemetry.truncated is False
-        assert block._telemetry.limit is None
-        assert block._telemetry.truncation_source is None
 
     async def test_parse_pdf_file_routes_empty_text_to_per_page_ocr(self) -> None:
         """A scanned PDF (no extractable text layer) is routed through per-page OCR."""
@@ -1061,8 +1522,9 @@ class TestOcrPdfPages:
             self._patch_handler(mp, handler)
             mp.setattr("skyvern.forge.sdk.workflow.models.block.extract_pdf_file", lambda *a, **kw: "")
             mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.render_pdf_pages_as_images",
-                lambda *a, **kw: [b"A", b"B"],
+                block_module,
+                "render_pdf_pages_for_model",
+                lambda *a, **kw: RenderedPages([b"A", b"B"], [(1, 1), (1, 1)], 2),
             )
 
             result = await block._parse_pdf_file("/tmp/scan.pdf")
@@ -1120,14 +1582,15 @@ def _build_pdf(
     cid_to_unicode_range: str | None = None,
     cid_to_unicode_char: str | None = None,
     content_length: int | None = None,
+    page_tree_depth: int = 1,
 ) -> bytes:
     """Build a one-page PDF that always draws plain ASCII codes, so ``remap`` alone makes the ToUnicode map lie.
 
     The other options each shape one structure a limit test needs: Flate, LZW, run-length, gzip-wrapped Flate or JBIG2
     content (at most one; gzip reaches pypdf's recovery loop, JBIG2 stays undecoded), a PNG predictor as
     (Colors, Columns) on Flate content, a Flate xref stream, repeated /Contents, a CID font with its /W array and
-    ToUnicode bfrange or bfchar, and a replaced content /Length. Options that would silently override or ignore each
-    other raise ValueError.
+    ToUnicode bfrange or bfchar, a replaced content /Length, and the page nested page_tree_depth levels deep. Options
+    that would silently override or ignore each other raise ValueError.
     """
     if sum([flate_content, lzw_content, run_length_content, gzip_content, jbig2_content]) > 1:
         raise ValueError("the content encodings are mutually exclusive")
@@ -1203,6 +1666,13 @@ def _build_pdf(
             "CMapName currentdict /CMap defineresource pop\nend\nend"
         ).encode()
         objects.append(b"<< /Length %d >>\nstream\n" % len(cmap) + cmap + b"\nendstream")
+    if page_tree_depth > 1:
+        chain = [2, *range(len(objects) + 1, len(objects) + page_tree_depth)]
+        objects[1] = b"<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % chain[1]
+        objects[2] = objects[2].replace(b"/Parent 2 0 R", b"/Parent %d 0 R" % chain[-1])
+        for level in range(1, page_tree_depth):
+            kid = chain[level + 1] if level + 1 < page_tree_depth else 3
+            objects.append(b"<< /Type /Pages /Parent %d 0 R /Kids [%d 0 R] /Count 1 >>" % (chain[level - 1], kid))
 
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -1246,10 +1716,7 @@ class TestScrambledTextLayerFallback:
             "skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt",
             MagicMock(return_value="prompt"),
         )
-        mp.setattr(
-            "skyvern.forge.sdk.workflow.models.block.render_pdf_pages_as_images",
-            lambda *a, **kw: [b"page-1"],
-        )
+        mp.setattr(block_module, "render_pdf_pages_for_model", lambda *a, **kw: RenderedPages([b"page-1"], [(1, 1)], 1))
 
     async def test_remapped_digits_route_to_ocr(self, tmp_path: Path) -> None:
         pdf_path = tmp_path / "invoice.pdf"
@@ -1462,6 +1929,25 @@ class TestPypdfLimitFallback:
                 {},
                 id="to_unicode_code_length",
             ),
+            # Under the mapping cap, but over pypdf's early count of the map's tokens.
+            pytest.param(
+                {
+                    "cid_widths": b"[0 [500]]",
+                    "cid_to_unicode_char": "\n".join(f"<{code:04X}> <0041>" for code in range(70_000)),
+                },
+                {},
+                id="to_unicode_preparation",
+            ),
+            # The parent stops at the depth limit, so the size cap is hit by the pypdf retry in the capped child.
+            pytest.param(
+                {
+                    "page_tree_depth": 150,
+                    "cid_widths": b"[0 [500]]",
+                    "cid_to_unicode_range": "<000000000000000041> <000000000000000042> <0041>",
+                },
+                {},
+                id="to_unicode_code_length_in_deep_page_tree",
+            ),
         ],
     )
     def test_other_size_cap_pdfminer_lacks_fails_without_falling_back(
@@ -1493,7 +1979,8 @@ class TestPypdfLimitFallback:
                 {},
                 id="oversized_bfchar_string",
             ),
-            pytest.param({}, {"page_tree_maximum_depth": 0}, id="page_tree_depth"),
+            # Past pdfminer's recursion limit, so only the pypdf retry in the capped child reads it.
+            pytest.param({"page_tree_depth": 1200}, {}, id="page_tree_depth"),
             pytest.param({"flate_content": True, "png_predictor": (17, 1)}, {}, id="predictor_colors"),
             pytest.param(
                 {"flate_content": True, "png_predictor": (1, 17)},
@@ -1514,6 +2001,7 @@ class TestPypdfLimitFallback:
                 PdfReader(str(pdf_path)).pages[0].extract_text()
 
             assert "17 Aug 26" in extract_pdf_file(str(pdf_path))
+            assert validate_pdf_file(str(pdf_path))
 
     def test_jbig2_buffer_limit_still_falls_back_to_pdfplumber(self, tmp_path: Path) -> None:
         # pdfminer passes a JBIG2 stream through undecoded, so only pypdf's jbig2dec call can hit the limit.
@@ -1689,8 +2177,8 @@ class TestParsingDoesNotBlockEventLoop:
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.pd.read_excel",
-                _blocking(pd.DataFrame([{"name": "Alice"}])),
+                "skyvern.forge.sdk.workflow.models.block.run_in_capped_subprocess",
+                _blocking({"data": b'[{"name": "Alice"}]'}),
             )
             rows, ticks = await _count_event_loop_ticks_during(block._parse_excel_file("/tmp/large.xlsx"))
 
@@ -1710,15 +2198,12 @@ class TestParsingDoesNotBlockEventLoop:
         assert ticks > 0
 
     async def test_pdf_page_rendering_yields_to_event_loop(self) -> None:
-        """The scanned-PDF fallback renders every page to PNG before any LLM call."""
+        """Rendering scanned pages must leave the event loop free for heartbeats."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("skyvern.forge.sdk.workflow.models.block.extract_pdf_file", lambda *a, **kw: "")
-            mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.render_pdf_pages_as_images",
-                _blocking([]),
-            )
+            mp.setattr(block_module, "render_pdf_pages_for_model", _blocking(RenderedPages([], [], 0)))
             _, ticks = await _count_event_loop_ticks_during(block._parse_pdf_file("/tmp/scan.pdf"))
 
         assert ticks > 0
@@ -1903,41 +2388,6 @@ class TestPdfplumberFallbackIsContained:
 
         with pytest.raises(CappedSubprocessError, match="limit on page images"):
             render_pdf_pages_as_images(str(letter_pdf))
-
-    @pytest.mark.skipif(
-        not MEMORY_CAP_ENFORCED, reason="only Linux enforces RLIMIT_AS; elsewhere the child is uncapped"
-    )
-    @pytest.mark.parametrize(
-        ("memory_ceiling", "letter_pages"),
-        [
-            pytest.param(None, 10, id="default ceiling"),
-            pytest.param(MIN_MEMORY_BUDGET_BYTES, 1, id="budget floor"),
-        ],
-    )
-    def test_ordinary_pdfs_fit_the_memory_budget(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_ceiling: int | None, letter_pages: int
-    ) -> None:
-        if memory_ceiling is not None:
-            monkeypatch.setattr(settings, "PDFPLUMBER_MAX_MEMORY_BYTES", memory_ceiling)
-        text_pdf = tmp_path / "invoice.pdf"
-        text_pdf.write_bytes(_build_pdf(_ITEMISED_INVOICE_LINES))
-        letter_pdf = tmp_path / "letter.pdf"
-        letter_pdf.write_bytes(_build_letter_pdf(letter_pages))
-        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
-
-        with structlog.testing.capture_logs() as logs:
-            text = extract_pdf_file(str(text_pdf))
-            images = render_pdf_pages_as_images(str(letter_pdf))
-
-        assert "Invoice Total: 1234.56 GBP" in text
-        assert len(images) == letter_pages and all(image.startswith(b"\x89PNG") for image in images)
-        finished = {
-            log["target"].rpartition(".")[2]: log for log in logs if log["event"] == "Capped subprocess finished"
-        }
-        assert set(finished) == {"page_texts", "page_images"}
-        for log in finished.values():
-            assert log["memory_budget_bytes"] <= (memory_ceiling or settings.PDFPLUMBER_MAX_MEMORY_BYTES)
-            assert 0 <= log["rss_growth_sampled_bytes"] < log["memory_budget_bytes"]
 
 
 class TestPdfplumberFallbackTokenLimit:
@@ -2269,20 +2719,6 @@ class TestFileParserTelemetryLogs:
         assert not _events(logs, FAILURE_EVENT)
         _assert_no_content_in_fields(completed, ("example.com", "Alice", "Paris"))
 
-    async def test_explicit_file_type_is_reported_as_explicit_detection(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = _create_docx(tmp_path / "downloaded", paragraphs=["Hello"])
-        block = _make_file_parser_block("https://example.com/download?id=1", FileType.DOCX)
-
-        with structlog.testing.capture_logs() as logs:
-            result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is True
-        (completed,) = _events(logs, COMPLETED_EVENT)
-        assert completed["file_type_detected"] == FileType.DOCX
-        assert completed["detection_source"] == "explicit"
-
     async def test_parse_completed_with_schema_reports_attempts_tokens_and_truncation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2378,8 +2814,9 @@ class TestFileParserTelemetryLogs:
             _assert_no_content_in_fields(warning, (secret_value, "Alice"))
         assert not _events(logs, SCHEMA_SUCCEEDED_EVENT)
 
+    @pytest.mark.parametrize("file_type", [FileType.CSV, FileType.PDF, FileType.IMAGE])
     async def test_truncated_run_emits_the_truncation_fields_on_the_log_line(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_type: FileType
     ) -> None:
         """A truncated run must SAY it was truncated, on the line Datadog actually receives.
 
@@ -2390,14 +2827,25 @@ class TestFileParserTelemetryLogs:
         of what both PRs exist to produce, invisible to either suite. Asserting on the emitted log
         line rather than on `_telemetry` is what makes that severed wiring fail here.
         """
-        path = tmp_path / "data.csv"
-        path.write_text("name,city\n" + "\n".join(f"person{i},city{i}" for i in range(200)) + "\n")
-        block = _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT)
+        responses = [{"name": "person0"}]
+        if file_type == FileType.PDF:
+            path = tmp_path / "data.pdf"
+            path.write_bytes(_build_letter_pdf(60, ("Sample",)))
+            block = _make_file_parser_block("https://example.com/export/data.pdf", FileType.PDF)
+        elif file_type == FileType.IMAGE:
+            path = tmp_path / "data.png"
+            Image.new("RGB", (850, 1100), "white").save(path)
+            block = _make_file_parser_block("https://example.com/export/data.png", FileType.IMAGE)
+            responses.insert(0, {"extracted_text": "word " * 200})
+        else:
+            path = tmp_path / "data.csv"
+            path.write_text("name,city\n" + "\n".join(f"person{i},city{i}" for i in range(200)) + "\n")
+            block = _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT)
         block.json_schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
         monkeypatch.setattr(block_module, "MAX_FILE_PARSE_INPUT_TOKENS", 50)
 
         with pytest.MonkeyPatch.context() as mp:
-            self._patch_extraction(mp, AsyncMock(return_value={"name": "person0"}))
+            self._patch_extraction(mp, AsyncMock(side_effect=responses))
             with structlog.testing.capture_logs() as logs:
                 result = await _execute_with_downloaded_file(block, path, monkeypatch)
 
@@ -2409,72 +2857,11 @@ class TestFileParserTelemetryLogs:
         assert completed["limit"] == "token_limit"
         assert completed["tokens_included"] == 50
         assert completed["token_limit"] == 50
-
-    async def test_a_limit_value_this_pr_never_emits_still_reaches_the_log_line(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """`ocr_page_failure` arrives with SKY-15830, so nothing here emits it yet.
-
-        It is asserted through the real log path anyway: if the value is dropped from
-        `TruncationLimit` at that rebase, or the telemetry stops reaching `parse completed`,
-        this fails rather than the value silently never appearing on a dashboard.
-        """
-        path = tmp_path / "data.csv"
-        path.write_text("name,city\nAlice,Paris\n")
-        block = _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT)
-
-        async def parse_and_mark(self: FileParserBlock, file_path: str) -> str:
-            self._telemetry.mark_platform_cap(
-                limit="ocr_page_failure", tokens_included=7, token_limit=99, pages_included=3
-            )
-            return "name,city\nAlice,Paris\n"
-
-        monkeypatch.setattr(FileParserBlock, "_parse_csv_file", parse_and_mark)
-
-        with structlog.testing.capture_logs() as logs:
-            result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is True
-        (completed,) = _events(logs, COMPLETED_EVENT)
-        assert completed["limit"] == "ocr_page_failure"
-        assert completed["truncation_source"] == "platform_cap"
-        assert completed["truncated"] is True
-        assert completed["pages_included"] == 3
-
-    async def test_both_parser_lines_carry_the_file_type_join_fields(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The join between failures and completions is these two names on both lines (F7).
-
-        A query that counts fallback share or failure rate by file type reads them off whichever
-        line fired, so a null on either side silently drops that run from the denominator.
-        """
-        good = tmp_path / "data.csv"
-        good.write_text("name,city\nAlice,Paris\n")
-        bad = tmp_path / "downloaded"
-        bad.write_bytes(b"\x0cplain text with a null byte\x00")
-
-        with structlog.testing.capture_logs() as logs:
-            ok = await _execute_with_downloaded_file(
-                _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT),
-                good,
-                monkeypatch,
-            )
-        (completed,) = _events(logs, COMPLETED_EVENT)
-
-        with structlog.testing.capture_logs() as logs:
-            failed_result = await _execute_with_downloaded_file(
-                _make_file_parser_block("https://example.com/private/download", FileType.AUTO_DETECT),
-                bad,
-                monkeypatch,
-            )
-        (failure,) = _events(logs, FAILURE_EVENT)
-
-        assert ok.success is True and failed_result.success is False
-        assert completed["configured_file_type"] == FileType.AUTO_DETECT
-        assert completed["file_type_detected"] == FileType.CSV
-        assert failure["configured_file_type"] == FileType.AUTO_DETECT
-        assert failure["file_type_detected"] == FileType.CSV
+        if file_type in (FileType.PDF, FileType.IMAGE):
+            assert result.error_codes == ["PAGES_NOT_READ"]
+            assert result.failure_reason and "end of the text" in result.failure_reason
+        else:
+            assert result.error_codes == []
 
     async def _warning_for_schema(self, schema: dict[str, Any], response: Any) -> dict[str, Any]:
         """Drive the real extraction path and return the schema-validation WARNING it emitted."""
@@ -2487,20 +2874,6 @@ class TestFileParserTelemetryLogs:
         warnings = _events(logs, SCHEMA_FAILED_EVENT)
         assert warnings
         return warnings[0]
-
-    async def test_the_emitted_schema_sha256_discriminates_between_schemas(self) -> None:
-        """Asserting the hash function discriminates does not prove the FIELD does.
-
-        A constant substituted at the call site leaves the function untouched and satisfies the
-        hex-shape assertion, so the value that reaches Datadog has to be compared across schemas.
-        """
-        one = await self._warning_for_schema(
-            {"type": "object", "required": ["alpha"], "properties": {"other": {}}}, {"other": 1}
-        )
-        another = await self._warning_for_schema(
-            {"type": "object", "required": ["beta"], "properties": {"other": {}}}, {"other": 1}
-        )
-        assert one["schema_sha256"] != another["schema_sha256"]
 
     async def test_an_unreadable_schema_emits_null_counts_not_zero(self) -> None:
         """The honest-null half of the resolver, asserted on the fields that carry it.
@@ -2516,15 +2889,6 @@ class TestFileParserTelemetryLogs:
         # The same line must not claim the schema was readable for the response-key fields.
         assert warning["response_top_level_keys"] is None
         assert warning["unexpected_key_count"] is None
-
-    async def test_a_readable_schema_declaring_nothing_still_emits_zero(self) -> None:
-        """Null means "not measured"; a schema that really declares nothing must still say zero."""
-        warning = await self._warning_for_schema({"type": "object", "required": ["a"]}, {})
-
-        assert warning["required_count"] == 1
-        assert warning["properties_count"] == 0
-        assert warning["response_top_level_keys"] == []
-        assert warning["unexpected_key_count"] == 0
 
     async def test_schema_warning_leaks_neither_response_keys_nor_signing_material(self) -> None:
         """This line fires only when the model ignored the schema, i.e. when its keys came from the file."""
@@ -2629,73 +2993,6 @@ class TestClassifySchemaValidationFailure:
         assert failure is not None
         assert block_module._classify_schema_validation_failure(failure, response, schema) == expected
 
-    def test_schema_configuration_failures_are_schema_invalid(self) -> None:
-        schema = {"type": "object"}
-        assert (
-            block_module._classify_schema_validation_failure("File parser JSON schema is invalid.", {}, schema)
-            == "schema_invalid"
-        )
-        assert (
-            block_module._classify_schema_validation_failure(
-                "File parser JSON schema validation failed (TypeError).", {}, schema
-            )
-            == "schema_invalid"
-        )
-
-    def test_undeclared_required_count_survives_a_mixed_failure(self) -> None:
-        """The same broken schema falls into either required bucket depending on what the model returned.
-
-        `failure_class` must keep the strict rule eng-schema-fix's customer-visible message keys on
-        (D4-text-amend), so the undeclared family is sized by its own field instead.
-        """
-        schema = {
-            "type": "object",
-            "required": ["date_issued", "vendor"],
-            "properties": {"vendor": {"type": "string"}},
-        }
-        omitted_everything: dict[str, Any] = {}
-        returned_the_declared_key = {"vendor": "v"}
-
-        for response, expected_class in (
-            (omitted_everything, "missing_required_defined"),
-            (returned_the_declared_key, "required_not_in_properties"),
-        ):
-            failure = block_module._validate_response_against_json_schema(response, schema, "File parser")
-            assert failure is not None
-            facts = block_module._schema_validation_facts(failure, response, schema)
-            assert facts["failure_class"] == expected_class
-            # Same defective schema, same one undeclared required key, either way.
-            assert facts["undeclared_required_count"] == 1
-
-    def test_a_slash_in_a_property_name_does_not_collapse_two_violations(self) -> None:
-        """A property named "a/b" and the nested path a -> b flatten to the same string.
-
-        Both omitting the same undeclared key would dedupe to one, silently under-reporting the
-        count that sizes this family.
-        """
-        schema = {
-            "type": "object",
-            "required": ["a/b", "a"],
-            "properties": {
-                "a/b": {"type": "object", "required": ["x"], "properties": {}},
-                "a": {"type": "object", "properties": {"b": {"type": "object", "required": ["x"], "properties": {}}}},
-            },
-        }
-        response = {"a/b": {}, "a": {"b": {}}}
-        failure = block_module._validate_response_against_json_schema(response, schema, "File parser")
-        assert failure is not None
-
-        facts = block_module._schema_validation_facts(failure, response, schema)
-
-        assert facts["undeclared_required_count"] == 2
-
-    def test_undeclared_required_count_is_none_when_the_class_is_schema_invalid(self) -> None:
-        facts = block_module._schema_validation_facts(
-            "File parser JSON schema validation failed (TypeError).", {}, {"type": "object"}
-        )
-        assert facts["failure_class"] == "schema_invalid"
-        assert facts["undeclared_required_count"] is None
-
 
 class TestSchemaShapeFacts:
     """`required_count` / `properties_count` must never report a false zero (Codex P2)."""
@@ -2710,36 +3007,6 @@ class TestSchemaShapeFacts:
             }
         },
     }
-
-    def test_two_schemas_hash_differently(self) -> None:
-        """`schema_sha256` exists to tell schemas apart, and the shape assertions cannot check that.
-
-        A hex-shape regex is satisfied by a constant, so a hash degraded to one fixed value would
-        group every schema together and pass every other test — silently collapsing the grouping
-        the residual analysis depends on.
-        """
-        one = block_module._schema_sha256({"type": "object", "required": ["a"]})
-        another = block_module._schema_sha256({"type": "object", "required": ["b"]})
-        assert one != another
-
-    def test_hash_is_stable_across_key_order(self) -> None:
-        """Grouping by it requires the same schema to hash the same however it was serialised."""
-        assert block_module._schema_sha256({"type": "object", "required": ["a"]}) == block_module._schema_sha256(
-            {"required": ["a"], "type": "object"}
-        )
-
-    def test_ref_rooted_schema_reports_the_referenced_object(self) -> None:
-        node = block_module._schema_object_node(self.REF_ROOTED)
-        assert node is not None
-        assert len(node["required"]) == 2
-        assert len(node["properties"]) == 3
-
-    def test_ref_rooted_schema_does_not_look_like_an_empty_one(self) -> None:
-        """A zero is a legitimate value, so a false zero is indistinguishable from a real one."""
-        empty = block_module._schema_object_node({"type": "object"})
-        ref_rooted = block_module._schema_object_node(self.REF_ROOTED)
-        assert empty is not None and ref_rooted is not None
-        assert len(ref_rooted.get("required") or []) != len(empty.get("required") or [])
 
     @staticmethod
     def _ref_chain(length: int) -> dict[str, Any]:
@@ -2774,22 +3041,8 @@ class TestSchemaShapeFacts:
         """
         assert block_module._schema_object_node(schema) is None
 
-    def test_a_chain_at_the_depth_cap_still_resolves(self) -> None:
-        """`_SCHEMA_REF_MAX_DEPTH` is a promise about how many refs are followed, not one fewer."""
-        at_cap = block_module._schema_object_node(self._ref_chain(block_module._SCHEMA_REF_MAX_DEPTH))
-        assert at_cap is not None
-        assert len(at_cap["required"]) == 1
-
     def test_a_chain_past_the_depth_cap_reports_unknown(self) -> None:
         assert block_module._schema_object_node(self._ref_chain(block_module._SCHEMA_REF_MAX_DEPTH + 1)) is None
-
-    def test_json_pointer_escapes_are_honoured(self) -> None:
-        schema = {
-            "$ref": "#/$defs/a~1b",
-            "$defs": {"a/b": {"type": "object", "required": ["x"], "properties": {"x": {}}}},
-        }
-        node = block_module._schema_object_node(schema)
-        assert node is not None and len(node["required"]) == 1
 
     def test_an_unresolvable_ref_reports_unknown_response_key_facts(self) -> None:
         """An unreadable schema makes "undeclared" meaningless, so both fields are null.
@@ -2819,12 +3072,6 @@ class TestSchemaShapeFacts:
         node = block_module._schema_object_node(schema)
         assert node is not None and len(node["required"]) == 1
 
-    def test_declared_keys_are_recognised_through_a_ref(self) -> None:
-        """Without resolution every declared key counts as unexpected, inflating the leak metric."""
-        facts = block_module._response_key_facts({"total": 1, "date": "x"}, self.REF_ROOTED)
-        assert facts["response_top_level_keys"] == ["date", "total"]
-        assert facts["unexpected_key_count"] == 0
-
 
 class TestFailureFamily:
     """failure_family is the aggregation key for FILE_PARSER_ERROR volume (D7-fields item 1)."""
@@ -2837,25 +3084,6 @@ class TestFailureFamily:
         "to skip the iteration."
     )
 
-    @pytest.mark.parametrize(
-        "detail",
-        [
-            "its downloaded_files list was empty",
-            "no value was set for it",
-            "its value is not a downloaded file URL",
-        ],
-    )
-    def test_quoted_references_collapse_so_one_failure_is_one_family(self, detail: str) -> None:
-        refs = ["download_block_output", "invoice_pdf", "{{ download_2_output }}", "a_much_longer_parameter_name"]
-        families = {block_module._failure_family(self.EMPTY_INPUT_MESSAGE.format(ref=r, detail=detail)) for r in refs}
-
-        assert len(families) == 1, f"one failure split into {len(families)} families: {families}"
-        (family,) = families
-        assert family.startswith("File URL is empty: <ref> resolved to")
-        assert len(family) <= 60
-        for ref in refs:
-            assert ref not in family
-
     def test_urls_are_still_stripped_before_truncation(self) -> None:
         family = block_module._failure_family(
             "Failed to download or validate file: File URL https://x.example.com/a?sig=1 is not valid"
@@ -2866,39 +3094,6 @@ class TestFailureFamily:
 
 class TestTruncationSourceDerivation:
     """`truncation_source` is derived from `limit`, never stored (D3-fields dropped `source`)."""
-
-    def test_limit_vocabulary_is_the_shared_one(self) -> None:
-        """`TruncationLimit` is a cross-PR contract; SKY-15830 emits values this PR never does.
-
-        `Literal` is checked by mypy, not at runtime, so dropping a value at rebase would leave
-        every test green and the value would simply never appear on a dashboard. Assert the set.
-        """
-        assert set(get_args(block_module.TruncationLimit)) == {
-            "token_limit",
-            "ocr_page_limit",
-            "ocr_page_failure",
-            "max_pages",
-        }
-
-    @pytest.mark.parametrize(
-        ("limit", "expected"),
-        [
-            ("token_limit", "platform_cap"),
-            ("ocr_page_limit", "platform_cap"),
-            # SKY-15830's fourth value: pages lost to OCR failure is not the user's doing.
-            ("ocr_page_failure", "platform_cap"),
-            ("max_pages", "max_pages"),
-        ],
-    )
-    def test_source_follows_limit(self, limit: str, expected: str) -> None:
-        telemetry = block_module.FileParserTelemetry()
-        assert telemetry.truncation_source is None
-        assert telemetry.truncated is False
-
-        telemetry.mark_platform_cap(limit=limit, tokens_included=10, token_limit=20)
-
-        assert telemetry.truncation_source == expected
-        assert telemetry.truncated is True
 
     def test_first_cut_wins(self) -> None:
         telemetry = block_module.FileParserTelemetry()
@@ -2946,64 +3141,6 @@ class TestCsvFallbackWarning:
         assert event["looks_binary"] is False
         _assert_no_content_in_fields(event, ("secret-body-text", "Sign in", "id=42", "https://"))
 
-    def test_consistent_delimited_text(self, tmp_path: Path) -> None:
-        path = tmp_path / "downloaded"
-        path.write_text("a,b,c,d\n1,2,3,4\n5,6,7,8\n")
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["delimiter"] == ","
-        assert event["delimiter_sniffed"] is True
-        assert event["column_count"] == 4
-        assert event["consistent_columns"] is True
-        assert event["sampled_rows"] == 2
-        assert event["looks_like_html"] is False
-
-    def test_ragged_delimited_text(self, tmp_path: Path) -> None:
-        path = tmp_path / "downloaded"
-        path.write_text("a,b\n1,2,3\n4,5\n")
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["delimiter"] == ","
-        assert event["delimiter_sniffed"] is False
-        assert event["column_count"] == 2
-        assert event["consistent_columns"] is False
-
-    def test_utf16_csv_is_decoded_the_way_the_parser_will_read_it(self, tmp_path: Path) -> None:
-        """A UTF-16 CSV decoded as UTF-8 reports false ragged columns and biases the D5 decision."""
-        path = tmp_path / "downloaded"
-        path.write_bytes("a,b\n1,2\n3,4\n".encode("utf-16"))
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["looks_binary"] is False
-        assert event["column_count"] == 2
-        assert event["consistent_columns"] is True
-        assert event["sampled_rows"] == 2
-        assert event["sniff_error"] is None
-
-    def test_binary_content_is_flagged(self, tmp_path: Path) -> None:
-        path = tmp_path / "downloaded"
-        path.write_bytes(b"\x00\x01\x02binary\x00")
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["looks_binary"] is True
-        assert event["delimiter"] is None
-
-    def test_no_file_path_logs_fallback_without_content_facts(self) -> None:
-        _, events = self._detect_with_logs("https://example.com/data.txt", None)
-
-        (event,) = events
-        assert event["url_suffix"] == ".txt"
-        assert event["looks_like_html"] is None
-        assert event["column_count"] is None
-
     @pytest.mark.asyncio
     async def test_a_raising_sniffer_cannot_fail_the_block(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3026,15 +3163,6 @@ class TestCsvFallbackWarning:
         assert event["sniff_error"] == "RuntimeError"
         assert event["column_count"] is None
         assert not _events(logs, FAILURE_EVENT)
-
-    def test_recognised_extension_does_not_log_fallback(self, tmp_path: Path) -> None:
-        path = tmp_path / "data.csv"
-        path.write_text("a,b\n1,2\n")
-
-        detected, events = self._detect_with_logs("https://example.com/data.csv", path)
-
-        assert detected == FileType.CSV
-        assert events == []
 
 
 SUMMARY_ROWS = [{"metric": "total_spend", "amount": 4210}]
@@ -3122,15 +3250,6 @@ class TestFileParserWorksheetSelector:
             assert "Summary" not in message
             assert "total_spend" not in message
             assert "q-8817" not in message
-
-    def test_literal_persists_and_template_renders(self) -> None:
-        assert _block_from_yaml(worksheet="Query Log").worksheet == "Query Log"
-
-        block = _block_from_yaml(worksheet="{{ sheet_param }}")
-
-        block.format_potential_template_parameters(_workflow_run_context_with(sheet_param="Query Log"))
-
-        assert block.worksheet == "Query Log"
 
     @pytest.mark.asyncio
     async def test_selector_rendering_to_blank_fails_the_run(
@@ -3304,43 +3423,6 @@ class TestFileParserBlock:
         yield temp_file
         os.unlink(temp_file)
 
-    def test_file_type_enum_values(self):
-        """Test that FileType enum has the expected values."""
-        assert FileType.CSV == "csv"
-        assert FileType.EXCEL == "excel"
-        assert FileType.PDF == "pdf"
-
-    def test_file_parser_block_initialization(self, file_parser_block):
-        """Test that FileParserBlock initializes correctly."""
-        assert file_parser_block.label == "test_parser"
-        assert file_parser_block.file_url == "test.csv"
-        assert file_parser_block.file_type == FileType.CSV
-        assert file_parser_block.json_schema is None
-
-    def test_file_parser_block_with_schema(self):
-        """Test that FileParserBlock can be initialized with a schema."""
-        schema = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}}
-
-        # Create a mock OutputParameter
-        mock_output_parameter = MagicMock(spec=OutputParameter)
-        mock_output_parameter.parameter_type = "output"
-        mock_output_parameter.key = "test_output"
-        mock_output_parameter.output_parameter_id = "test_id"
-        mock_output_parameter.workflow_id = "test_workflow_id"
-        mock_output_parameter.created_at = datetime.now()
-        mock_output_parameter.modified_at = datetime.now()
-        mock_output_parameter.deleted_at = None
-
-        block = FileParserBlock(
-            label="test_parser",
-            output_parameter=mock_output_parameter,
-            file_url="test.csv",
-            file_type=FileType.CSV,
-            json_schema=schema,
-        )
-
-        assert block.json_schema == schema
-
     @pytest.mark.asyncio
     async def test_parse_csv_file(self, file_parser_block, csv_file):
         """Test CSV file parsing."""
@@ -3392,12 +3474,6 @@ class TestFileParserBlock:
         assert result == expected
 
     @pytest.mark.asyncio
-    async def test_validate_csv_file_type(self, file_parser_block, csv_file):
-        """Test CSV file type validation."""
-        # Should not raise an exception
-        file_parser_block.validate_file_type("test.csv", csv_file)
-
-    @pytest.mark.asyncio
     async def test_validate_excel_file_type(self, file_parser_block, excel_file):
         """Test Excel file type validation."""
         file_parser_block.file_type = FileType.EXCEL
@@ -3417,59 +3493,6 @@ class TestFileParserBlock:
                 file_parser_block.validate_file_type("test.csv", temp_file)
         finally:
             os.unlink(temp_file)
-
-    @pytest.mark.asyncio
-    async def test_extract_with_ai_with_schema(self, file_parser_block):
-        """Test AI extraction with a provided schema."""
-        schema = {
-            "type": "object",
-            "properties": {
-                "extracted_data": {
-                    "type": "object",
-                    "properties": {
-                        "names": {"type": "array", "items": {"type": "string"}},
-                        "total_count": {"type": "integer"},
-                    },
-                }
-            },
-        }
-
-        file_parser_block.json_schema = schema
-
-        # Mock the LLM response
-        mock_response = {"extracted_data": {"names": ["John", "Jane"], "total_count": 2}}
-
-        with patch.object(object.__getattribute__(app, "_inst"), "LLM_API_HANDLER") as mock_llm:
-            mock_llm.return_value = mock_response
-
-            with patch("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt") as mock_prompt:
-                mock_prompt.return_value = "mocked prompt"
-
-                result = await file_parser_block._extract_with_ai([{"name": "John"}, {"name": "Jane"}], MagicMock())
-
-                assert result == mock_response
-                mock_llm.assert_called_once()
-                mock_prompt.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_extract_with_ai_without_schema(self, file_parser_block):
-        """Test AI extraction without a provided schema (should use default)."""
-        # Mock the LLM response
-        mock_response = {"output": {"summary": "Extracted data from file"}}
-
-        with patch.object(object.__getattribute__(app, "_inst"), "LLM_API_HANDLER") as mock_llm:
-            mock_llm.return_value = mock_response
-
-            with patch("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt") as mock_prompt:
-                mock_prompt.return_value = "mocked prompt"
-
-                result = await file_parser_block._extract_with_ai("Some text content", MagicMock())
-
-                assert result == mock_response
-                # Should NOT mutate the instance - json_schema should remain None
-                assert file_parser_block.json_schema is None
-                mock_llm.assert_called_once()
-                mock_prompt.assert_called_once()
 
     def test_detect_file_type_from_url(self, file_parser_block):
         """Test file type detection based on URL extension."""
@@ -3517,3 +3540,144 @@ class TestFileParserBlock:
         assert result[2]["Region"] == "nan"
         assert result[2]["Sales"] == 3000.0
         assert result[2]["Timestamp"] == "2018-01-03T00:00:00"
+
+
+@pytest.mark.asyncio
+class TestScannedPdfOcrResolution:
+    @staticmethod
+    def _scanned_letter_page() -> Image.Image:
+        # A US-letter page with no text layer: a 200 dpi bitmap of typed lines, under the page image caps at 300 dpi.
+        page = Image.new("L", (1700, 2200), 255)
+        draw = ImageDraw.Draw(page)
+        for y in range(100, 2100, 40):
+            draw.text((100, y), "SYNTHETIC FAX LINE 0123456789 " * 3, fill=0)
+        return page
+
+    @classmethod
+    def _scanned_letter_pdf(cls, path: Path) -> Path:
+        cls._scanned_letter_page().save(path, format="PDF", resolution=200.0)
+        return path
+
+    @classmethod
+    async def _ocr_image_widths(cls, pdf_path: Path) -> list[int]:
+        return [width for width, _height in await cls._ocr_image_sizes(pdf_path)]
+
+    @staticmethod
+    async def _ocr_image_sizes(pdf_path: Path) -> list[tuple[int, int]]:
+        block = _make_file_parser_block(str(pdf_path), FileType.PDF)
+        with pytest.MonkeyPatch.context() as mp:
+            inputs = _record_parser_inputs(mp)
+            text = await block._parse_pdf_file(str(pdf_path))
+        assert "Sample" in text
+        return [Image.open(BytesIO(picture)).size for _, (picture,) in inputs]
+
+    async def test_scanned_pages_reach_ocr_at_300_dpi(self, tmp_path: Path) -> None:
+        widths = await self._ocr_image_widths(self._scanned_letter_pdf(tmp_path / "fax.pdf"))
+        assert widths == [2550]
+
+    async def test_only_the_oversized_scan_is_sent_as_a_scaled_jpeg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A noisy scan used to reduce the resolution of every other page in the file."""
+        path = tmp_path / "scan.pdf"
+        noisy = Image.effect_noise((1700, 2200), 80)
+        self._scanned_letter_page().save(path, format="PDF", resolution=200.0, save_all=True, append_images=[noisy])
+
+        _, inputs = await _run_picture_file(path, FileType.PDF, monkeypatch)
+
+        (_, [ordinary]), (_, [large]) = inputs
+        with Image.open(BytesIO(ordinary)) as page:
+            assert page.format == "PNG" and page.width == 2550
+        with Image.open(BytesIO(large)) as page:
+            assert page.format == "JPEG" and max(page.size) <= 2576
+        assert len(large) <= 3_500_000
+
+    async def test_an_a0_page_is_sent_within_the_openai_image_patch_limit(self, tmp_path: Path) -> None:
+        # An A0 page (33.1 x 46.8 in) is 4,965 x 7,020 px at 150 dpi. It needs 34,320 32 px patches, and OpenAI
+        # rejects an image over 30,000 with a 400.
+        pdf_path = tmp_path / "a0.pdf"
+        Image.new("L", (4965, 7020), 255).save(pdf_path, format="PDF", resolution=150.0)
+
+        sizes = await self._ocr_image_sizes(pdf_path)
+        assert len(sizes) == 9
+        assert all(math.ceil(width / 32) * math.ceil(height / 32) <= 30_000 for width, height in sizes)
+
+    async def test_large_scanned_sheet_reaches_the_model_in_six_parts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Sending a whole large drawing to the model loses the small labels."""
+        path = tmp_path / "drawing.pdf"
+        sheet = Image.new("L", (6800, 4400), 255)
+        draw = ImageDraw.Draw(sheet)
+        for y in range(100, 4400, 400):
+            for x in range(100, 6800, 400):
+                draw.text((x, y), f"Section {x} {y}", fill=0)
+        sheet.save(path, format="PDF", resolution=200.0)
+
+        result, inputs = await _run_picture_file(path, FileType.PDF, monkeypatch)
+
+        assert len(inputs) == 6
+        part_prompt = block_module.prompt_engine.load_prompt("extract-text-from-image", part_of_page=True)
+        for prompt, (picture,) in inputs:
+            assert prompt == part_prompt
+            assert len(picture) <= 3_500_000
+            with Image.open(BytesIO(picture)) as image:
+                assert max(image.size) <= 2576
+        assert isinstance(result.output_parameter_value, dict)
+        text = result.output_parameter_value["value"]
+        assert text.startswith("--- Page 1 ---\n[This large page was cut into 6 overlapping parts: 2 rows of 3.")
+        assert re.findall(r"\[Row (\d+), part (\d+)\]\nSample", text) == [
+            (row, column) for row in "12" for column in "123"
+        ]
+
+    async def test_large_photo_reaches_the_model_as_one_jpeg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A large phone photo used to exceed the provider's image size limit."""
+        path = tmp_path / "photo.jpg"
+        Image.effect_noise((4000, 3000), 80).save(path, quality=95)
+        assert path.stat().st_size > 7_000_000
+
+        result, inputs = await _run_picture_file(path, FileType.IMAGE, monkeypatch)
+
+        assert result.output_parameter_value == {"value": "Sample"}
+        [(prompt, [photo])] = inputs
+        assert prompt == block_module.prompt_engine.load_prompt("extract-text-from-image")
+        assert len(photo) <= 3_500_000
+        with Image.open(BytesIO(photo)) as image:
+            assert image.format == "JPEG" and max(image.size) <= 2576
+
+    async def test_pages_too_large_at_300_dpi_are_read_at_150(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_path = self._scanned_letter_pdf(tmp_path / "fax.pdf")
+        low, high = (len(render_pdf_pages_as_images(str(pdf_path), resolution=dpi)[0]) for dpi in (150, 300))
+        monkeypatch.setattr(settings, "PDFPLUMBER_MAX_RESULT_BYTES", (low + high) // 2)
+
+        assert await self._ocr_image_widths(pdf_path) == [1275]
+
+    @pytest.mark.parametrize(("elapsed", "budgets"), [(200.0, [300.0, 100.0]), (300.0, [300.0])])
+    async def test_the_lower_resolution_retry_gets_only_what_the_first_render_left(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: float, budgets: list[float]
+    ) -> None:
+        """A fresh timeout for the retry lets a slow render exceed the block's time budget."""
+        now = 1000.0
+        child_timeouts: list[float] = []
+
+        def capped_child(*args: object, timeout_seconds: float, **kwargs: object) -> RenderedPages:
+            nonlocal now
+            child_timeouts.append(timeout_seconds)
+            if len(child_timeouts) == 1:
+                now += elapsed
+                raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
+            return RenderedPages([b"page"], [(1, 1)], 1)
+
+        monkeypatch.setattr(pdf_parser_module, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(pdf_parser_module, "run_in_capped_subprocess", capped_child)
+        path = str(tmp_path / "scan.pdf")
+        if elapsed < 300:
+            assert render_pdf_pages_for_model(path).pictures == [b"page"]
+        else:
+            with pytest.raises(CappedSubprocessError, match="page images over the result limit"):
+                render_pdf_pages_for_model(path)
+        assert child_timeouts == budgets

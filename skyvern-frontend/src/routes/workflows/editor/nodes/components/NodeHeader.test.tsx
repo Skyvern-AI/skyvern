@@ -44,6 +44,12 @@ import {
   type BlockReviewAnnotation,
 } from "../../review/reviewAnnotation";
 
+import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import { useRunCompletionToast } from "@/routes/workflows/workflowRun/useRunCompletionToast";
+
+vi.mock("@/routes/workflows/workflowRun/useRunCompletionToast", () => ({
+  useRunCompletionToast: vi.fn(),
+}));
 vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
 
 afterEach(() => {
@@ -71,7 +77,6 @@ const blockActionStub = {
   requestDeleteNodeCallback: () => {},
   duplicateNodeCallback: () => {},
   transmuteNodeCallback: () => {},
-  toggleScriptForNodeCallback: () => {},
 };
 
 function renderNodeHeader(
@@ -298,6 +303,38 @@ describe("NodeHeader block controls vs a retained run payload (SKY-15507)", () =
     });
     renderNodeHeader({ blockLabel: "block_1" });
     expect(blockActionsAreInert()).toBe(false);
+  });
+});
+
+describe("the run-completion toast from a step header", () => {
+  function lastToastedRun() {
+    queryClient.setQueryData(["workflowRun", "wr_step"], {
+      workflow_run_id: "wr_step",
+      status: Status.Failed,
+      failure_reason: "block has no starting URL set",
+    });
+    renderNodeHeader(
+      { blockLabel: "block_1" },
+      undefined,
+      "/agents/wf-test/build?wr=wr_step&bl=block_1",
+    );
+    return vi.mocked(useRunCompletionToast).mock.lastCall?.[0];
+  }
+
+  test("watches the run in the Visual editor", () => {
+    expect(lastToastedRun()).toMatchObject({ workflow_run_id: "wr_step" });
+  });
+
+  test("watches the run while the Doc is showing, as in the Visual editor", () => {
+    useWorkflowPresentationStore.setState({
+      enabled: true,
+      presentation: "doc",
+      docMounted: true,
+    });
+    expect(lastToastedRun()).toMatchObject({ workflow_run_id: "wr_step" });
+    useWorkflowPresentationStore.setState(
+      useWorkflowPresentationStore.getInitialState(),
+    );
   });
 });
 

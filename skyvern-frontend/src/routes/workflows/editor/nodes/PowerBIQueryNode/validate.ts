@@ -9,10 +9,9 @@ export function validatePowerBIQueryNode(
   const { label, credentialSource, connectionId, datasetId, query, maxRows } =
     node.data;
 
-  if (credentialSource !== "nango") {
-    errors.push(
-      `${label}: Select a verified Power BI connection; native connections are no longer supported.`,
-    );
+  // An organization may have no direct account to pick, so a saved old account must not block saving the workflow.
+  if (credentialSource !== "nango" && credentialSource !== "native") {
+    errors.push(`${label}: Select a Power BI connection.`);
   }
 
   if (missing(connectionId)) {

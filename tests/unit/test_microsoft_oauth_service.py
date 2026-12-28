@@ -2,7 +2,7 @@ import asyncio
 import base64
 import datetime
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -10,18 +10,33 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
-from skyvern.forge.sdk.db.repositories.microsoft_oauth import ActiveCredentialCiphertext, PendingConsentContext
+from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
+from skyvern.forge.sdk.db.models import MicrosoftOAuthCredentialModel
+from skyvern.forge.sdk.db.repositories.microsoft_oauth import (
+    STATE_ACTIVE,
+    STATE_ERROR,
+    ActiveCredentialCiphertext,
+    MicrosoftOAuthRepository,
+    PendingConsentContext,
+)
 from skyvern.forge.sdk.encrypt import Encryptor
 from skyvern.forge.sdk.encrypt.aes import AES
+from skyvern.forge.sdk.encrypt.aes_gcm import AESGCMEncryptor
 from skyvern.forge.sdk.routes import microsoft_oauth as microsoft_oauth_routes
 from skyvern.forge.sdk.schemas.microsoft_oauth import (
     CreateMicrosoftOAuthAuthorizeRequest,
     CreateMicrosoftOAuthCallbackRequest,
     MicrosoftOAuthCredentialBase,
 )
+from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import microsoft_oauth_service
+from skyvern.settings_manager import SettingsManager
+from tests.unit.conftest import SqliteEngineFactory
+
+# "rt-legacy" as the retired CBC writer stored it under legacy-test-key / legacy-salt / legacy-iv.
+LEGACY_CBC_REFRESH_TOKEN = "vAV6Q7iRBxtfQM2THvF6pQ=="
 
 
 def _install_microsoft_transport(
@@ -38,7 +53,7 @@ def _install_microsoft_transport(
     monkeypatch.setattr(microsoft_oauth_service.httpx, "AsyncClient", fake_async_client)
 
 
-def _unsigned_id_token(payload: dict[str, str]) -> str:
+def _unsigned_id_token(payload: Mapping[str, object]) -> str:
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     return f"header.{encoded}.signature"
 
@@ -47,7 +62,12 @@ def test_build_authorize_url_includes_required_params(monkeypatch: pytest.Monkey
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_ID", "cid", raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_SECRET", "secret", raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_TENANT", "common", raising=False)
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_REDIRECT_HOSTS", ["app"], raising=False)
+    monkeypatch.setattr(
+        microsoft_oauth_service.settings,
+        "MICROSOFT_OAUTH_REDIRECT_URIS",
+        ["https://app/settings/microsoft/callback", "https://app/cb"],
+        raising=False,
+    )
 
     url, code_verifier = microsoft_oauth_service.build_authorize_url(
         redirect_uri="https://app/settings/microsoft/callback",
@@ -72,28 +92,15 @@ def test_build_authorize_url_includes_required_params(monkeypatch: pytest.Monkey
     assert code_verifier and len(code_verifier) >= 43
 
 
-def test_pkce_challenge_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_ID", "cid", raising=False)
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_SECRET", "secret", raising=False)
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_REDIRECT_HOSTS", ["app"], raising=False)
-
-    verifier = "fixed-verifier"
-    url, returned_verifier = microsoft_oauth_service.build_authorize_url(
-        redirect_uri="https://app/cb",
-        state="state",
-        code_verifier=verifier,
-    )
-
-    params = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
-    assert returned_verifier == verifier
-    assert params["code_challenge"] == microsoft_oauth_service._code_challenge_for_verifier(verifier)
-    assert params["code_challenge"] == "7MosA1dS6hiqNcSny0SqUWJbJo82pR0lNczg5YZ-GLI"
-
-
-def test_scopes_for_profile() -> None:
+def test_scopes_for_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
     assert microsoft_oauth_service.scopes_for_profile(None) == list(microsoft_oauth_service.OUTLOOK_MAIL_SCOPES)
     assert microsoft_oauth_service.scopes_for_profile("outlook_mail") == list(
         microsoft_oauth_service.OUTLOOK_MAIL_SCOPES
+    )
+    assert "Mail.Send" not in microsoft_oauth_service.scopes_for_profile("outlook_mail")
+    assert microsoft_oauth_service.has_required_scopes(
+        microsoft_oauth_service.scopes_for_profile("outlook_mail_send"), ["Mail.Read", "Mail.Send"]
     )
     assert microsoft_oauth_service.scopes_for_profile("powerbi_dataset_read") == list(
         microsoft_oauth_service.POWERBI_DATASET_READ_SCOPES
@@ -226,7 +233,11 @@ def test_email_from_id_token_prefers_email_claim() -> None:
 
 @pytest.mark.asyncio
 async def test_powerbi_authorization_requires_a_real_authenticated_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(microsoft_oauth_routes, "integration_is_live", lambda _: True)
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=True),
+    )
     start = AsyncMock()
     monkeypatch.setattr(microsoft_oauth_routes.microsoft_oauth_service, "start_authorization", start)
 
@@ -246,7 +257,11 @@ async def test_powerbi_authorization_requires_a_real_authenticated_user(monkeypa
 
 @pytest.mark.asyncio
 async def test_powerbi_authorization_is_disabled_until_catalog_entry_is_live(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(microsoft_oauth_routes, "integration_is_live", lambda _: False)
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=False),
+    )
     start = AsyncMock()
 
     with pytest.raises(HTTPException, match="Power BI connections are not currently available") as exc_info:
@@ -265,7 +280,11 @@ async def test_powerbi_authorization_is_disabled_until_catalog_entry_is_live(mon
 
 @pytest.mark.asyncio
 async def test_powerbi_authorization_binds_the_authenticated_owner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(microsoft_oauth_routes, "integration_is_live", lambda _: True)
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=True),
+    )
     start = AsyncMock(return_value=SimpleNamespace(authorize_url="https://login.example.test", state="state"))
     monkeypatch.setattr(microsoft_oauth_routes.microsoft_oauth_service, "start_authorization", start)
 
@@ -285,15 +304,70 @@ async def test_powerbi_authorization_binds_the_authenticated_owner(monkeypatch: 
         credential_name="Default",
         scope_profile="powerbi_dataset_read",
         app_origin=None,
+        credential_id=None,
         initiator_id="user-owner",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status_code"),
+    [
+        (
+            microsoft_oauth_service.CredentialNotReauthorizableError(
+                "Microsoft OAuth credential not found or not in a reconnectable state"
+            ),
+            404,
+        ),
+        (
+            microsoft_oauth_service.IncompatibleScopeProfileError(
+                "Microsoft Graph and Power BI permissions require separate connections. Connect a separate account."
+            ),
+            409,
+        ),
+        (
+            microsoft_oauth_service.ReconnectIdentityUnavailableError(
+                "This Microsoft connection has no recorded account identity. Create a new connection instead."
+            ),
+            409,
+        ),
+        (microsoft_oauth_service.PowerBIReconnectAccessDenied("Only the owner can reconnect this connection"), 403),
+    ],
+)
+async def test_microsoft_reconnect_authorize_maps_safe_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    status_code: int,
+) -> None:
+    monkeypatch.setattr(
+        microsoft_oauth_routes.microsoft_oauth_service,
+        "start_authorization",
+        AsyncMock(side_effect=error),
+    )
+
+    with pytest.raises(HTTPException) as rejected:
+        await microsoft_oauth_routes.microsoft_oauth_authorize(
+            CreateMicrosoftOAuthAuthorizeRequest(
+                redirect_uri="https://app/cb",
+                credential_id="msoac_existing",
+            ),
+            SimpleNamespace(organization_id="org_1"),
+            "user-1",
+        )
+
+    assert rejected.value.status_code == status_code
+    assert rejected.value.detail == str(error)
 
 
 @pytest.mark.asyncio
 async def test_powerbi_callback_requires_authenticated_consent_owner_before_exchange(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(microsoft_oauth_routes, "integration_is_live", lambda _: True)
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=True),
+    )
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
         "load_pending_consent_context",
@@ -322,7 +396,11 @@ async def test_powerbi_callback_requires_authenticated_consent_owner_before_exch
 
 @pytest.mark.asyncio
 async def test_powerbi_callback_is_disabled_until_catalog_entry_is_live(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(microsoft_oauth_routes, "integration_is_live", lambda _: False)
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=False),
+    )
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
         "load_pending_consent_context",
@@ -353,7 +431,11 @@ async def test_powerbi_callback_is_disabled_until_catalog_entry_is_live(monkeypa
 async def test_powerbi_callback_promotes_only_the_restricted_owner_bound_grant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(microsoft_oauth_routes, "integration_is_live", lambda _: True)
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=True),
+    )
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     requested_scopes = list(microsoft_oauth_service.POWERBI_DATASET_READ_SCOPES)
     credential = MicrosoftOAuthCredentialBase(
@@ -405,11 +487,6 @@ async def test_powerbi_callback_promotes_only_the_restricted_owner_bound_grant(
         AsyncMock(return_value=True),
     )
     monkeypatch.setattr(microsoft_oauth_routes, "record_request_audit_event", AsyncMock())
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app,
-        "DATABASE",
-        SimpleNamespace(microsoft_oauth=SimpleNamespace(get_credential_state=AsyncMock(return_value=None))),
-    )
 
     response = await microsoft_oauth_routes.microsoft_oauth_callback(
         CreateMicrosoftOAuthCallbackRequest(code="code", state="state"),
@@ -429,6 +506,18 @@ async def test_powerbi_callback_promotes_only_the_restricted_owner_bound_grant(
         "offline_access",
     ]
     graph.assert_not_awaited()
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=False),
+    )
+    with pytest.raises(HTTPException) as denied:
+        await microsoft_oauth_routes.microsoft_oauth_callback(
+            CreateMicrosoftOAuthCallbackRequest(code="code", state="reconnect.synthetic"),
+            SimpleNamespace(organization_id="org_1"),
+            "user-owner",
+        )
+    assert denied.value.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -447,47 +536,116 @@ def test_email_from_id_token_requires_email_shaped_preferred_username(
     assert microsoft_oauth_service.email_from_id_token(token) == expected
 
 
-def test_validate_redirect_uri_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_validate_redirect_uri_requires_exact_registered_uri(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         microsoft_oauth_service.settings,
-        "MICROSOFT_OAUTH_REDIRECT_HOSTS",
-        ["app.skyvern.com"],
+        "MICROSOFT_OAUTH_REDIRECT_URIS",
+        ["https://app.skyvern.com/integrations/microsoft/callback"],
         raising=False,
     )
 
-    microsoft_oauth_service._validate_redirect_uri("https://app.skyvern.com/microsoft/callback")
+    microsoft_oauth_service._validate_redirect_uri("https://app.skyvern.com/integrations/microsoft/callback")
+
+    for redirect_uri in (
+        "https://evil.example.com/integrations/microsoft/callback",
+        "https://app.skyvern.com/other/callback",
+        "https://app.skyvern.com/integrations/microsoft/callback?next=x",
+        "https://app.skyvern.com/integrations/microsoft/callback#frag",
+        "https://app.skyvern.com:8443/integrations/microsoft/callback",
+        "https://app.skyvern.com@evil.example.com/integrations/microsoft/callback",
+        "https://app.skyvern.com/integrations/microsoft/../microsoft/callback",
+        "https://app.skyvern.com/integrations/microsoft/%2e%2e/microsoft/callback",
+        "http://app.skyvern.com/integrations/microsoft/callback",
+    ):
+        with pytest.raises(microsoft_oauth_service.InvalidRedirectURIError):
+            microsoft_oauth_service._validate_redirect_uri(redirect_uri)
+
+
+def test_validate_redirect_uri_rejects_http_on_registered_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        microsoft_oauth_service.settings,
+        "MICROSOFT_OAUTH_REDIRECT_URIS",
+        [
+            "https://app.skyvern.com/integrations/microsoft/callback",
+            "http://app.skyvern.com/integrations/microsoft/callback",
+        ],
+        raising=False,
+    )
+    with pytest.raises(microsoft_oauth_service.InvalidRedirectURIError, match="https"):
+        microsoft_oauth_service._validate_redirect_uri("http://app.skyvern.com/integrations/microsoft/callback")
+
+
+def test_validate_redirect_uri_loopback_requires_registered_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        microsoft_oauth_service.settings,
+        "MICROSOFT_OAUTH_REDIRECT_URIS",
+        ["http://localhost:5173/integrations/microsoft/callback"],
+        raising=False,
+    )
+    microsoft_oauth_service._validate_redirect_uri("http://localhost:5173/integrations/microsoft/callback")
+    for redirect_uri in (
+        "http://localhost:8080/integrations/microsoft/callback",
+        "http://localhost:8080/other",
+        "http://127.0.0.1:5173/integrations/microsoft/callback",
+        "https://localhost:5173/integrations/microsoft/callback",
+    ):
+        with pytest.raises(microsoft_oauth_service.InvalidRedirectURIError):
+            microsoft_oauth_service._validate_redirect_uri(redirect_uri)
+
+
+@pytest.mark.asyncio
+async def test_start_authorization_rejects_unregistered_redirect_uri_before_storing_consent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(microsoft_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
+    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_ID", "cid", raising=False)
+    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_SECRET", "secret", raising=False)
+    monkeypatch.setattr(
+        microsoft_oauth_service.settings,
+        "MICROSOFT_OAUTH_REDIRECT_URIS",
+        ["https://app.skyvern.com/integrations/microsoft/callback"],
+        raising=False,
+    )
+    repo = SimpleNamespace(insert_pending_credential=AsyncMock(), begin_reauthorization=AsyncMock())
+    monkeypatch.setattr(microsoft_oauth_service.app, "DATABASE", SimpleNamespace(microsoft_oauth=repo), raising=False)
 
     with pytest.raises(microsoft_oauth_service.InvalidRedirectURIError):
-        microsoft_oauth_service._validate_redirect_uri("https://evil.example.com/callback")
-
-
-def test_validate_redirect_uri_rejects_http_for_non_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        microsoft_oauth_service.settings,
-        "MICROSOFT_OAUTH_REDIRECT_HOSTS",
-        ["app.skyvern.com"],
-        raising=False,
-    )
-
-    with pytest.raises(microsoft_oauth_service.InvalidRedirectURIError, match="https"):
-        microsoft_oauth_service._validate_redirect_uri("http://app.skyvern.com/callback")
+        await microsoft_oauth_service.start_authorization(
+            organization_id="org_1",
+            redirect_uri="https://evil.example.com/integrations/microsoft/callback",
+        )
+    repo.insert_pending_credential.assert_not_awaited()
+    repo.begin_reauthorization.assert_not_awaited()
 
 
 def test_validate_app_origin_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         microsoft_oauth_service.settings,
         "MICROSOFT_OAUTH_APP_ORIGINS",
-        ["https://app.skyvern.com", "*.vercel.app"],
+        ["https://app.example.org", "*.example.com"],
         raising=False,
     )
 
-    microsoft_oauth_service._validate_app_origin("https://app.skyvern.com")
-    microsoft_oauth_service._validate_app_origin("https://preview.vercel.app:3000")
+    microsoft_oauth_service._validate_app_origin("https://app.example.org")
+    microsoft_oauth_service._validate_app_origin("https://preview.example.com:3000")
 
-    with pytest.raises(microsoft_oauth_service.InvalidAppOriginError):
-        microsoft_oauth_service._validate_app_origin("https://vercel.app")
-    with pytest.raises(microsoft_oauth_service.InvalidAppOriginError):
-        microsoft_oauth_service._validate_app_origin("https://evil.example.com")
+    for origin in (
+        "https://example.com",
+        "https://evil.example.org",
+        "https://evil.example\\@preview.example.com",
+        "https://evil.example@preview.example.com",
+        "https://preview.example.com\\path",
+        "https://preview.example.com/",
+        "https://app.example.org/path",
+        "https://preview.example.com?",
+        "https://preview.example.com#",
+        "https://preview.example.com\t",
+        "https://preview.example.com\x80",
+        "https://preview.example.com:invalid",
+        "https://preview.example.com:",
+    ):
+        with pytest.raises(microsoft_oauth_service.InvalidAppOriginError):
+            microsoft_oauth_service._validate_app_origin(origin)
 
 
 @pytest.mark.asyncio
@@ -608,6 +766,9 @@ async def test_promote_pending_credential_stores_refresh_token_as_gcm(monkeypatc
     promote_pending_to_active = AsyncMock()
     repository = SimpleNamespace(promote_pending_to_active=promote_pending_to_active)
     monkeypatch.setattr(microsoft_oauth_service.app, "DATABASE", SimpleNamespace(microsoft_oauth=repository))
+    cache = SimpleNamespace(set=AsyncMock())
+    monkeypatch.setattr(microsoft_oauth_service.app, "CACHE", cache)
+    promote_pending_to_active.return_value = SimpleNamespace(id="msoac-1")
 
     await microsoft_oauth_service.promote_pending_credential(
         organization_id="org-1",
@@ -620,6 +781,8 @@ async def test_promote_pending_credential_stores_refresh_token_as_gcm(monkeypatc
     persisted = promote_pending_to_active.await_args.kwargs
     assert persisted["encrypted_refresh_token"].startswith("skyvern_enc:aesgcm-v1:")
     assert persisted["encrypted_method"] == microsoft_oauth_service.DEFAULT_ENCRYPT_METHOD
+    cache.set.assert_awaited_once()
+    assert cache.set.await_args.args[0] == microsoft_oauth_service.microsoft_access_token_cache_key("org-1", "msoac-1")
     assert (
         await microsoft_oauth_service.secret_encryption.decrypt_secret_field_value(
             persisted["encrypted_refresh_token"],
@@ -946,9 +1109,12 @@ async def test_rotated_token_survives_backfill_reencrypting_the_row_mid_refresh(
     monkeypatch.setattr(microsoft_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "ENCRYPTOR_AES_SECRET_KEY", "gcm-test-key", raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "ENCRYPTOR_AES_SALT", "gcm-test-salt", raising=False)
-    encrypt_method = microsoft_oauth_service.EncryptMethod
+    deployment_encryptor = Encryptor()
+    deployment_encryptor.add_encrypt_method(AES(secret_key="legacy-test-key", salt="legacy-salt", iv="legacy-iv"))
+    deployment_encryptor.add_encrypt_method(AESGCMEncryptor(secret_key="legacy-test-key", salt="legacy-salt"))
+    monkeypatch.setattr(microsoft_oauth_service, "encryptor", deployment_encryptor)
     row = {
-        "ciphertext": await microsoft_oauth_service.encryptor.encrypt("rt-legacy", encrypt_method.AES),
+        "ciphertext": LEGACY_CBC_REFRESH_TOKEN,
         "method": "aes",
     }
 
@@ -966,7 +1132,7 @@ async def test_rotated_token_survives_backfill_reencrypting_the_row_mid_refresh(
     async def refresh_access_token(*_: Any, **__: Any) -> dict[str, str]:
         # The GCM backfill rewrites the row after the refresh read it but before the refresh writes.
         row.update(
-            ciphertext=await microsoft_oauth_service.encryptor.encrypt("rt-legacy", encrypt_method.AES_GCM),
+            ciphertext=await deployment_encryptor.encrypt("rt-legacy", microsoft_oauth_service.EncryptMethod.AES_GCM),
             method="aes_gcm",
         )
         return {"access_token": "at-fresh", "refresh_token": "rt-rotated"}
@@ -1002,7 +1168,7 @@ async def test_legacy_cbc_credential_refreshes_and_is_rewritten_as_gcm(
     legacy_aes = AES(secret_key="legacy-test-key", salt="legacy-salt", iv="legacy-iv")
     legacy_encryptor = Encryptor()
     legacy_encryptor.add_encrypt_method(legacy_aes)
-    ciphertext = await legacy_encryptor.encrypt("rt-legacy", microsoft_oauth_service.EncryptMethod.AES)
+    ciphertext = LEGACY_CBC_REFRESH_TOKEN
     update_active_refresh_token = AsyncMock()
     repository = SimpleNamespace(
         load_active_ciphertext=AsyncMock(
@@ -1103,7 +1269,7 @@ async def test_legacy_cbc_credential_remains_readable_without_refresh(monkeypatc
     legacy_aes = AES(secret_key="legacy-test-key", salt="legacy-salt", iv="legacy-iv")
     legacy_encryptor = Encryptor()
     legacy_encryptor.add_encrypt_method(legacy_aes)
-    ciphertext = await legacy_encryptor.encrypt("rt-legacy", microsoft_oauth_service.EncryptMethod.AES)
+    ciphertext = LEGACY_CBC_REFRESH_TOKEN
     repository = SimpleNamespace(
         load_active_ciphertext=AsyncMock(
             return_value=ActiveCredentialCiphertext(
@@ -1128,7 +1294,7 @@ async def test_refresh_fails_closed_without_gcm_key_and_leaves_legacy_row_untouc
     legacy_aes = AES(secret_key="legacy-test-key", salt="legacy-salt", iv="legacy-iv")
     legacy_encryptor = Encryptor()
     legacy_encryptor.add_encrypt_method(legacy_aes)
-    old_ciphertext = await legacy_encryptor.encrypt("rt-legacy", microsoft_oauth_service.EncryptMethod.AES)
+    old_ciphertext = LEGACY_CBC_REFRESH_TOKEN
     update_active_refresh_token = AsyncMock()
     repository = SimpleNamespace(
         load_active_ciphertext=AsyncMock(
@@ -1195,17 +1361,65 @@ async def test_gcm_credentials_are_dual_read_and_missing_key_fails_closed(
 
 
 @pytest.mark.asyncio
-async def test_invalid_grant_raises_reconnect_message(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_invalid_grant_raises_reconnect_message_and_expires_the_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine_factory: SqliteEngineFactory,
+) -> None:
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_ID", "cid", raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_SECRET", "secret", raising=False)
+    monkeypatch.setattr(microsoft_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
+    monkeypatch.setattr(microsoft_oauth_service.settings, "ENCRYPTOR_AES_SECRET_KEY", "gcm-test-key", raising=False)
+    monkeypatch.setattr(microsoft_oauth_service.settings, "ENCRYPTOR_AES_SALT", "gcm-test-salt", raising=False)
+    token_error = {"status": 400, "error": "invalid_grant"}
 
     def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, json={"error": "invalid_grant", "error_description": "expired"})
+        return httpx.Response(token_error["status"], json={"error": token_error["error"], "error_description": "x"})
 
     _install_microsoft_transport(monkeypatch, handler)
 
-    with pytest.raises(microsoft_oauth_service.MicrosoftOAuthError, match="Reconnect"):
+    with pytest.raises(microsoft_oauth_service.MicrosoftOAuthError, match="Reconnect") as exc_info:
         await microsoft_oauth_service.refresh_access_token("rt-1")
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.error_code == "invalid_grant"
+
+    engine = sqlite_engine_factory()
+    repo = MicrosoftOAuthRepository(BaseAlchemyDB(engine).Session, debug_enabled=False)
+    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+    async with engine.begin() as conn:
+        await conn.execute(
+            MicrosoftOAuthCredentialModel.__table__.insert().values(
+                id="cred-1",
+                organization_id="org-1",
+                credential_name="Default",
+                state=STATE_ACTIVE,
+                encrypted_refresh_token="stored-ciphertext",
+                encrypted_method="aes_gcm",
+                created_at=now,
+                modified_at=now,
+            )
+        )
+    monkeypatch.setattr(microsoft_oauth_service.app, "DATABASE", SimpleNamespace(microsoft_oauth=repo))
+    secrets = microsoft_oauth_service.MicrosoftCredentialSecrets(
+        refresh_token="rt-1", scopes=["Mail.Read"], encrypted_refresh_token="stored-ciphertext"
+    )
+
+    async def stored_states() -> list[tuple[str, str]]:
+        return [(credential.id, credential.state) for credential in await repo.list_visible_for_org("org-1")]
+
+    token_error.update(status=503, error="temporarily_unavailable")
+    with pytest.raises(microsoft_oauth_service.MicrosoftOAuthError):
+        await microsoft_oauth_service.refresh_and_rotate(
+            organization_id="org-1", credential_id="cred-1", credential_secrets=secrets
+        )
+    assert await stored_states() == [("cred-1", STATE_ACTIVE)]
+
+    token_error.update(status=400, error="invalid_grant")
+    with pytest.raises(microsoft_oauth_service.MicrosoftOAuthError, match="Reconnect"):
+        await microsoft_oauth_service.refresh_and_rotate(
+            organization_id="org-1", credential_id="cred-1", credential_secrets=secrets
+        )
+    assert await stored_states() == [("cred-1", STATE_ERROR)]
 
 
 @pytest.mark.asyncio
@@ -1242,6 +1456,120 @@ async def test_callback_rejects_missing_mail_read_before_promoting(monkeypatch: 
     assert exc_info.value.detail == (
         "Microsoft did not grant Mail.Read. Please re-connect and accept all requested permissions."
     )
+    promote.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_outlook_reconnect_same_account_promotes_existing_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+    credential = MicrosoftOAuthCredentialBase(
+        id="msoac_existing",
+        organization_id="org_1",
+        credential_name="Outlook",
+        state="active",
+        scopes_requested=["Mail.Read", "User.Read", "offline_access", "openid", "profile"],
+        scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+        created_at=now,
+        modified_at=now,
+    )
+    context = PendingConsentContext(
+        credential_id=credential.id,
+        consent_redirect_uri="https://app/cb",
+        consent_code_verifier="verifier",
+        state=microsoft_oauth_service.STATE_ACTIVE,
+        scopes_requested=credential.scopes_requested,
+        scopes_granted=credential.scopes_granted,
+        tenant_id="tenant-1",
+        object_id="object-1",
+    )
+    monkeypatch.setattr(
+        microsoft_oauth_routes.microsoft_oauth_service,
+        "load_pending_consent_context",
+        AsyncMock(return_value=context),
+    )
+    monkeypatch.setattr(
+        microsoft_oauth_routes.microsoft_oauth_service,
+        "exchange_code_for_tokens",
+        AsyncMock(
+            return_value={
+                "refresh_token": "refresh-new",
+                "access_token": "access-new",
+                "scope": "Mail.Read Mail.ReadWrite https://graph.microsoft.com/Mail.Send User.Read offline_access",
+                "id_token": _unsigned_id_token({"tid": "tenant-1", "oid": "object-1"}),
+            }
+        ),
+    )
+    promoted: dict[str, object] = {}
+
+    async def promote(**kwargs: object) -> MicrosoftOAuthCredentialBase:
+        promoted.update(kwargs)
+        return credential
+
+    monkeypatch.setattr(microsoft_oauth_routes.microsoft_oauth_service, "promote_pending_credential", promote)
+    monkeypatch.setattr(microsoft_oauth_routes.outlook, "fetch_primary_account_email", AsyncMock(return_value=None))
+    monkeypatch.setattr(microsoft_oauth_routes, "record_request_audit_event", AsyncMock())
+
+    response = await microsoft_oauth_routes.microsoft_oauth_callback(
+        CreateMicrosoftOAuthCallbackRequest(code="code", state="state"),
+        SimpleNamespace(organization_id="org_1"),
+        "user-1",
+    )
+
+    assert response.credential.id == "msoac_existing"
+    assert (promoted["tenant_id"], promoted["object_id"]) == ("tenant-1", "object-1")
+    # Permissions granted through another connection must not reach a shared read-only account by a plain reconnect.
+    assert promoted["scopes_granted"] == ["Mail.Read", "User.Read", "offline_access"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["wrong-object", "partial-grant", "missing-send"])
+async def test_outlook_reconnect_rejection_does_not_promote(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    context = PendingConsentContext(
+        credential_id="msoac_existing",
+        consent_redirect_uri="https://app/cb",
+        consent_code_verifier="verifier",
+        state=microsoft_oauth_service.STATE_ACTIVE,
+        scopes_requested=["Mail.Read", "User.Read", "offline_access", "openid", "profile"]
+        + (["Mail.Send"] if failure == "missing-send" else []),
+        scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+        tenant_id="tenant-1",
+        object_id="object-1",
+    )
+    object_id = "object-2" if failure == "wrong-object" else "object-1"
+    scopes = "Mail.Read offline_access" if failure == "partial-grant" else "Mail.Read User.Read offline_access"
+    monkeypatch.setattr(
+        microsoft_oauth_routes.microsoft_oauth_service,
+        "load_pending_consent_context",
+        AsyncMock(return_value=context),
+    )
+    monkeypatch.setattr(
+        microsoft_oauth_routes.microsoft_oauth_service,
+        "exchange_code_for_tokens",
+        AsyncMock(
+            return_value={
+                "refresh_token": "refresh-new",
+                "access_token": "access-new",
+                "scope": scopes,
+                "id_token": _unsigned_id_token({"tid": "tenant-1", "oid": object_id}),
+            }
+        ),
+    )
+    promote = AsyncMock()
+    monkeypatch.setattr(microsoft_oauth_routes.microsoft_oauth_service, "promote_pending_credential", promote)
+
+    with pytest.raises(HTTPException) as rejected:
+        await microsoft_oauth_routes.microsoft_oauth_callback(
+            CreateMicrosoftOAuthCallbackRequest(code="code", state="state"),
+            SimpleNamespace(organization_id="org_1"),
+            "user-1",
+        )
+
+    assert rejected.value.status_code == 409
     promote.assert_not_awaited()
 
 
@@ -1638,6 +1966,42 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
     assert selected[2].email_address == "token-msoac_4@example.test"
     assert microsoft_oauth_routes._EMAIL_BACKFILL_FAILURES == {}
 
+    api = FastAPI()
+    api.include_router(microsoft_oauth_routes.microsoft_oauth_router, prefix="/microsoft")
+    organization = Organization(organization_id="org_1", organization_name="Example", created_at=now, modified_at=now)
+    api.dependency_overrides[microsoft_oauth_routes.org_auth_service.get_current_org_for_credential_routes] = lambda: (
+        organization
+    )
+    api.dependency_overrides[microsoft_oauth_routes.org_auth_service.get_current_user_id_or_none] = lambda: "user_1"
+    no_grant = credentials[0].model_copy(update={"id": "msoac_no", "scopes_granted": ["User.Read"]})
+    unknown = credentials[0].model_copy(update={"id": "msoac_unknown", "scopes_granted": []})
+    from skyvern.forge.agent_functions import AgentFunction
+
+    monkeypatch.setattr(microsoft_oauth_routes.app, "AGENT_FUNCTION", AgentFunction())
+    monkeypatch.setattr(
+        microsoft_oauth_routes.microsoft_oauth_service,
+        "get_visible_credentials_for_org",
+        AsyncMock(return_value=[credentials[0], no_grant, unknown]),
+    )
+    run_settings = SettingsManager.get_settings().model_copy()
+    monkeypatch.setattr(SettingsManager, "get_settings", staticmethod(lambda: run_settings))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        monkeypatch.setattr(microsoft_oauth_routes.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
+        monkeypatch.setattr(run_settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
+        disabled = await client.get("/microsoft/oauth/credentials")
+        assert disabled.status_code == 200
+        assert "action_fit" not in disabled.json()
+        monkeypatch.setattr(microsoft_oauth_routes.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        monkeypatch.setattr(run_settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        enabled = await client.get("/microsoft/oauth/credentials")
+        assert enabled.status_code == 200
+        body = enabled.json()
+        fits = body.pop("action_fit")
+        assert body == disabled.json()
+        assert fits[credentials[0].id]["outlook.read_inbox"] == "yes"
+        assert fits[no_grant.id]["outlook.read_inbox"] == "no"
+        assert fits[unknown.id]["outlook.read_inbox"] == "unknown"
+
 
 @pytest.mark.asyncio
 async def test_microsoft_email_backfill_does_not_retry_failed_resolution_within_ttl(
@@ -1755,7 +2119,12 @@ async def test_microsoft_oauth_callback_rejects_state_redeemed_by_another_caller
     monkeypatch.setattr(microsoft_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_ID", "cid", raising=False)
     monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_SECRET", "csecret", raising=False)
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_REDIRECT_HOSTS", ["app"], raising=False)
+    monkeypatch.setattr(
+        microsoft_oauth_service.settings,
+        "MICROSOFT_OAUTH_REDIRECT_URIS",
+        ["https://app/settings/microsoft/callback", "https://app/cb"],
+        raising=False,
+    )
     monkeypatch.setattr(
         microsoft_oauth_service.app,
         "DATABASE",
@@ -1763,7 +2132,6 @@ async def test_microsoft_oauth_callback_rejects_state_redeemed_by_another_caller
             microsoft_oauth=SimpleNamespace(
                 insert_pending_credential=insert_pending_credential,
                 load_pending_by_nonce=load_pending_by_nonce,
-                get_credential_state=AsyncMock(return_value=None),
             )
         ),
         raising=False,

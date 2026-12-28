@@ -12,6 +12,7 @@ PLAYWRIGHT_DEFAULT_TIMEOUT_MS = 30_000
 class _PlaywrightContextInputDefaults:
     timeout_ms: float
     strict_selectors: bool
+    registered: bool = False
 
 
 class PlaywrightInputDefaults:
@@ -82,7 +83,9 @@ def register_playwright_input_context(
     existing = _CONTEXT_DEFAULTS.get(context_id)
     if existing is not None and existing[0]() is context:
         return
-    defaults = _PlaywrightContextInputDefaults(timeout_ms=timeout_ms, strict_selectors=strict_selectors)
+    defaults = _PlaywrightContextInputDefaults(
+        timeout_ms=timeout_ms, strict_selectors=strict_selectors, registered=True
+    )
     try:
         reference = weakref.ref(context, lambda _reference: _drop_context(context_id))
     except TypeError:
@@ -121,3 +124,12 @@ def playwright_input_defaults_for_page(page: Page) -> PlaywrightInputDefaults:
         return defaults
     _PAGE_DEFAULTS[page_id] = (page_reference, defaults)
     return defaults
+
+
+def known_playwright_input_defaults_for_page(page: Page) -> PlaywrightInputDefaults | None:
+    """Read tracked defaults only for a context registered by browser setup."""
+    context = page.context
+    entry = _CONTEXT_DEFAULTS.get(id(context))
+    if entry is None or entry[0]() is not context or not entry[1].registered:
+        return None
+    return playwright_input_defaults_for_page(page)

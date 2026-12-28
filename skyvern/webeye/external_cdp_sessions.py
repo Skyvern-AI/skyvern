@@ -4,7 +4,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 import structlog
-from playwright.async_api import Playwright, async_playwright
+from playwright.async_api import Browser, Playwright, async_playwright
 
 from skyvern.constants import BROWSER_CLOSE_TIMEOUT
 from skyvern.exceptions import (
@@ -35,6 +35,7 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.cdp_discovery import resolve_websocket_url
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, bind_download_interceptor_to_context
+from skyvern.webeye.frame_documents import ensure_frame_document_recorder
 from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
 from skyvern.webeye.persistent_sessions_manager import PersistentSessionsManager
 from skyvern.webeye.real_browser_state import RealBrowserState
@@ -74,6 +75,8 @@ async def _close_at_external_deadline(
         if row.runnable_id != runnable_id or row.runnable_generation_id != runnable_generation_id:
             await _detach_lost_lease(manager, deadlines, session_id, organization_id)
             return
+        # A machine-hosted debug session's deadline moves while the editor keeps using it.
+        browser_session = row
     while True:
         # Unregistered while closing, so the close path's own disarm cannot cancel the retry.
         if deadlines.get(session_id) is asyncio.current_task():
@@ -255,11 +258,39 @@ async def connect_external_cdp_browser(cdp_url: str) -> RealBrowserState:
         if pw is not None:
             await _stop_driver(pw)
         raise
+    return await _adopt_external_browser(pw, browser)
+
+
+async def connect_bridged_cdp_browser(address: str, headers: dict[str, str]) -> RealBrowserState:
+    """Attach to a browser behind Skyvern's own CDP bridge (a desktop machine's), dialed with a one-use token. The
+    address is the server's, so it skips caller-address checks and discovery; the token is never logged."""
+    pw: Playwright | None = None
+    try:
+        async with asyncio.timeout(EXTERNAL_CDP_CONNECT_TIMEOUT_MS / 1000):
+            pw = await async_playwright().start()
+            default_evaluate_to_main_world(pw)
+            browser = await pw.chromium.connect_over_cdp(
+                address, headers=headers, timeout=EXTERNAL_CDP_CONNECT_TIMEOUT_MS
+            )
+    except Exception as error:
+        if pw is not None:
+            await _stop_driver(pw)
+        LOG.warning("Bridged CDP browser is unreachable", error_type=type(error).__name__)
+        raise ExternalBrowserUnavailable("connection failed") from None
+    except BaseException:
+        if pw is not None:
+            await _stop_driver(pw)
+        raise
+    return await _adopt_external_browser(pw, browser)
+
+
+async def _adopt_external_browser(pw: Playwright, browser: Browser) -> RealBrowserState:
     if not browser.contexts:
         await _stop_driver(pw)
         raise ExternalBrowserUnavailable("the browser exposes no default context")
     browser_context = browser.contexts[0]
     browser_context._skyvern_external_browser = True  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(browser_context)
     # Ownership only, as for an adopted session: page-level Fetch would put a fail-closed request gate on the
     # caller's own tabs. A run rebinds it to its download scope when it acquires the browser.
     await bind_download_interceptor_to_context(

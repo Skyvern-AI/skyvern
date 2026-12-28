@@ -1,21 +1,30 @@
 from __future__ import annotations
 
+from asyncio import CancelledError
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from datetime import datetime, timezone
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from skyvern.exceptions import CredentialFolderNotFound
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
-from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
+from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.exceptions import CredentialSitesChangedError, NotFoundError
-from skyvern.forge.sdk.db.models import CredentialModel, OrganizationBitwardenCollectionModel, TOTPCodeModel
+from skyvern.forge.sdk.db.models import (
+    BrowserProfileModel,
+    CredentialFolderModel,
+    CredentialModel,
+    OrganizationBitwardenCollectionModel,
+    TOTPCodeModel,
+)
 from skyvern.forge.sdk.db.repositories.proxy_pin_update import apply_proxy_pin_to_model, normalize_proxy_pin_for_create
-from skyvern.forge.sdk.db.utils import serialize_proxy_location
+from skyvern.forge.sdk.db.utils import deserialize_proxy_location, serialize_proxy_location
 from skyvern.forge.sdk.schemas.credentials import (
     Credential,
     CredentialType,
@@ -38,6 +47,9 @@ from skyvern.utils.phone_validation import (
 )
 from skyvern.utils.strings import canonical_uuid_or_original, is_uuid
 
+if TYPE_CHECKING:
+    from skyvern.forge.sdk.db.repositories.browser_sessions import BrowserSessionsRepository
+
 _UNSET = object()
 
 
@@ -59,6 +71,26 @@ def _totp_identifiers_match(left: str, right: str) -> bool:
         looks_like_phone_identifier(left)
         and looks_like_phone_identifier(right)
         and bool(_phone_identifier_aliases(left) & _phone_identifier_aliases(right))
+    )
+
+
+async def _sync_auto_created_profile_pin(
+    session: AsyncSession, credential: CredentialModel, previous_proxy_session_id: str | None
+) -> None:
+    """Runs read the fixed IP from the linked profile first, so an auto-created profile's copy must follow the login."""
+    if not credential.browser_profile_id or credential.proxy_session_id == previous_proxy_session_id:
+        return
+    await session.execute(
+        update(BrowserProfileModel)
+        .where(
+            BrowserProfileModel.browser_profile_id == credential.browser_profile_id,
+            BrowserProfileModel.organization_id == credential.organization_id,
+            BrowserProfileModel.deleted_at.is_(None),
+            BrowserProfileModel.proxy_session_id == previous_proxy_session_id,
+            # Only auto-created profiles carry the login's id in their name; hand-linked ones keep their own IP.
+            BrowserProfileModel.name.endswith(f"({credential.credential_id})", autoescape=True),
+        )
+        .values(proxy_location=credential.proxy_location, proxy_session_id=credential.proxy_session_id)
     )
 
 
@@ -138,7 +170,7 @@ class CredentialRepository(BaseRepository):
                     result.setdefault(requested_item, set()).add(credential_id)
         return result
 
-    @db_operation("create_credential")
+    @db_operation("create_credential", expected_errors=(CredentialFolderNotFound,))
     async def create_credential(
         self,
         organization_id: str,
@@ -159,6 +191,8 @@ class CredentialRepository(BaseRepository):
         created_by: str | None = None,
         vault_id: str | None = None,
         is_passkey_setup_pending: bool | None = None,
+        folder_id: str | None = None,
+        authorize_create: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> Credential:
         proxy_location, proxy_session_id = normalize_proxy_pin_for_create(
             proxy_location=proxy_location,
@@ -166,6 +200,19 @@ class CredentialRepository(BaseRepository):
         )
         serialized_proxy_location = serialize_proxy_location(proxy_location)
         async with self.Session() as session:
+            if folder_id is not None:
+                folder = await session.scalar(
+                    select(CredentialFolderModel)
+                    .where(
+                        CredentialFolderModel.folder_id == folder_id,
+                        CredentialFolderModel.organization_id == organization_id,
+                    )
+                    .with_for_update()
+                )
+                if folder is None or folder.deleted_at is not None:
+                    raise CredentialFolderNotFound(folder_id)
+                if authorize_create is not None:
+                    await authorize_create(session)
             credential = CredentialModel(
                 organization_id=organization_id,
                 name=name,
@@ -185,6 +232,7 @@ class CredentialRepository(BaseRepository):
                 proxy_session_id=proxy_session_id,
                 created_by=created_by,
                 is_passkey_setup_pending=is_passkey_setup_pending,
+                folder_id=folder_id,
             )
             session.add(credential)
             await session.flush()
@@ -521,6 +569,82 @@ class CredentialRepository(BaseRepository):
             ).first()
             return credential.browser_profile_id if credential else None
 
+    @db_operation("claim_temporary_test_login_credential_for_deletion")
+    async def claim_temporary_test_login_credential_for_deletion(
+        self, credential_id: str, organization_id: str
+    ) -> Credential | None:
+        """Soft-delete an eligible credential and return its vault metadata to the cleanup owner."""
+        prefix = "_test_login_"
+        async with self.Session() as session:
+            query = (
+                update(CredentialModel)
+                .where(
+                    CredentialModel.credential_id == credential_id,
+                    CredentialModel.organization_id == organization_id,
+                    CredentialModel.deleted_at.is_(None),
+                    CredentialModel.is_test_login_temporary.is_(True),
+                    CredentialModel.browser_profile_id.is_(None),
+                    func.substr(CredentialModel.name, 1, len(prefix)) == prefix,
+                )
+                .values(deleted_at=naive_utc_now())
+                .returning(CredentialModel)
+            )
+            row = (await session.scalars(query)).one_or_none()
+            credential = Credential.model_validate(row) if row is not None else None
+            await session.commit()
+            return credential
+
+    @db_operation("publish_credential_browser_profile")
+    async def publish_credential_browser_profile(
+        self,
+        browser_sessions: BrowserSessionsRepository,
+        *,
+        credential_id: str,
+        organization_id: str,
+        expected_browser_profile_id: str | None,
+        expected_credential_modified_at: datetime,
+        profile_id: str,
+        source_browser_type: str | None,
+        test_url: str,
+        on_confirmed_precommit_failure: Callable[[], None],
+    ) -> bool:
+        async with self.Session() as session:
+            try:
+                credential = await session.scalar(
+                    update(CredentialModel)
+                    .where(
+                        CredentialModel.credential_id == credential_id,
+                        CredentialModel.organization_id == organization_id,
+                        CredentialModel.deleted_at.is_(None),
+                        CredentialModel.browser_profile_id == expected_browser_profile_id,
+                        CredentialModel.modified_at == to_naive_utc(expected_credential_modified_at),
+                    )
+                    .values(browser_profile_id=profile_id, tested_url=test_url)
+                    .returning(CredentialModel)
+                )
+                if credential is None:
+                    return False
+                _drop_extra_sites_on_tested_site(credential)
+                await browser_sessions.create_browser_profile(
+                    organization_id=organization_id,
+                    name=f"Profile - {credential.name} ({credential_id})",
+                    description=f"Browser profile from credential test for {credential.name}",
+                    source_browser_type=source_browser_type,
+                    proxy_location=deserialize_proxy_location(credential.proxy_location),
+                    proxy_session_id=credential.proxy_session_id,
+                    browser_profile_id=profile_id,
+                    session=session,
+                )
+            except BaseException:
+                # Signal reclamation after rollback and preserve the publication error on cleanup failure.
+                with suppress(Exception, CancelledError):
+                    await session.rollback()
+                    on_confirmed_precommit_failure()
+                raise
+            # Once commit starts, an error or cancellation can leave a durable profile.
+            await session.commit()
+            return True
+
     @db_operation("get_credential")
     async def get_credential(self, credential_id: str, organization_id: str) -> Credential | None:
         async with self.Session() as session:
@@ -653,9 +777,8 @@ class CredentialRepository(BaseRepository):
                 .filter_by(credential_id=credential_id)
                 .filter_by(organization_id=organization_id)
                 .filter(CredentialModel.deleted_at.is_(None))
+                .with_for_update()
             )
-            if expected_site_urls is not None:
-                query = query.with_for_update()
             credential = (await session.scalars(query)).first()
             if not credential:
                 raise NotFoundError(f"Credential {credential_id} not found")
@@ -689,6 +812,7 @@ class CredentialRepository(BaseRepository):
                 credential.is_test_login_temporary = is_test_login_temporary
             if is_passkey_setup_pending is not None:
                 credential.is_passkey_setup_pending = is_passkey_setup_pending
+            previous_proxy_session_id = credential.proxy_session_id
             apply_proxy_pin_to_model(
                 credential,
                 entity_id=credential_id,
@@ -703,6 +827,7 @@ class CredentialRepository(BaseRepository):
             if pin_saved_session_ip and not credential.proxy_session_id:
                 credential.proxy_location = serialize_proxy_location(ProxyLocation.RESIDENTIAL_ISP)
                 credential.proxy_session_id = generate_proxy_session_id(credential_id)
+            await _sync_auto_created_profile_pin(session, credential, previous_proxy_session_id)
             await session.commit()
             await session.refresh(credential)
             return Credential.model_validate(credential)
@@ -797,6 +922,7 @@ class CredentialRepository(BaseRepository):
                 credential.tested_url = tested_url
             if tested_url:
                 _drop_extra_sites_on_tested_site(credential)
+            previous_proxy_session_id = credential.proxy_session_id
             apply_proxy_pin_to_model(
                 credential,
                 entity_id=credential_id,
@@ -805,6 +931,7 @@ class CredentialRepository(BaseRepository):
                 unset=_UNSET,
                 rotate_proxy_session_id=rotate_proxy_session_id,
             )
+            await _sync_auto_created_profile_pin(session, credential, previous_proxy_session_id)
             await session.commit()
             await session.refresh(credential)
             return Credential.model_validate(credential)

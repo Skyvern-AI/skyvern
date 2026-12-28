@@ -5,13 +5,7 @@ import {
   QueryClientProvider,
   QueryObserver,
 } from "@tanstack/react-query";
-import {
-  act,
-  cleanup,
-  render,
-  renderHook,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -20,11 +14,11 @@ import { toast } from "@/components/ui/use-toast";
 import { Status } from "@/api/types";
 import { retryTransientNetworkFailures } from "@/api/QueryClient";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { RunPaneActions } from "@/routes/workflows/studio/runview/RunPaneHeader";
 import { useExecutingBlockRun } from "@/routes/workflows/studio/useExecutingBlockRun";
 import { useStudioRunSignals } from "@/routes/workflows/studio/useStudioRunSignals";
 
 import {
+  MODEL_LABEL_POLL_INTERVAL_MS,
   getRunStatusRefetchInterval,
   getWatchedRunRefetchInterval,
   POLL_OUTAGE_BUDGET_MS,
@@ -188,6 +182,52 @@ describe("getRunStatusRefetchInterval", () => {
         data: { status: Status.Completed },
         dataUpdatedAt: now,
         errorUpdatedAt: 0,
+      }),
+    ).toBe(false);
+  });
+
+  test("a run that just failed is re-read until the model classifier's label lands", () => {
+    const finishedSecondsAgo = (seconds: number) =>
+      new Date(Date.now() - seconds * 1000).toISOString().replace("Z", "");
+    const interval = (data: object) =>
+      getRunStatusRefetchInterval({
+        status: "success",
+        data: data as Parameters<typeof getRunStatusRefetchInterval>[0]["data"],
+        dataUpdatedAt: Date.now(),
+        errorUpdatedAt: 0,
+      });
+    const rule = [
+      { category: "WEBSITE_ERROR", confidence_float: 0.6, reasoning: "" },
+    ];
+    expect(
+      interval({
+        status: Status.Failed,
+        finished_at: finishedSecondsAgo(30),
+        failure_category: rule,
+      }),
+    ).toBe(MODEL_LABEL_POLL_INTERVAL_MS);
+    expect(
+      interval({
+        status: Status.Failed,
+        finished_at: finishedSecondsAgo(30),
+        failure_category: [
+          { category: "AUTH_FAILURE", reason_code: "failure_classifier_v2" },
+          ...rule,
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      interval({
+        status: Status.Failed,
+        finished_at: finishedSecondsAgo(600),
+        failure_category: rule,
+      }),
+    ).toBe(false);
+    expect(
+      interval({
+        status: Status.Canceled,
+        finished_at: finishedSecondsAgo(30),
+        failure_category: null,
       }),
     ).toBe(false);
   });
@@ -465,19 +505,6 @@ describe("studio consumers of a retained run payload", () => {
     });
 
     expect(result.current).toBe(false);
-  });
-
-  test("the run pane's actions menu renders nothing", () => {
-    const client = makeClient();
-    seedRetained(client, RUN_B_ID, buildRun(RUN_A_ID, Status.Completed));
-    const Harness = harness(client, `/agents/wpid_1/studio?wr=${RUN_B_ID}`);
-    const { container } = render(
-      <Harness>
-        <RunPaneActions />
-      </Harness>,
-    );
-
-    expect(container.textContent).toBe("");
   });
 });
 

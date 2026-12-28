@@ -66,7 +66,7 @@ vi.mock("@/hooks/useRerender", () => ({
   }),
 }));
 vi.mock("@/components/EngineSelector", () => ({
-  RunEngineSelector: (props: { value: unknown }) => (
+  BlockEngineRow: (props: { value: unknown }) => (
     <div
       data-testid="engine-selector"
       data-value={props.value === null ? "null" : String(props.value)}
@@ -136,15 +136,6 @@ vi.mock("../../nodes/components/BlockExecutionOptions", () => ({
         </button>
       ) : null}
     </div>
-  ),
-}));
-
-vi.mock("../../nodes/DisableCache", () => ({
-  DisableCache: (props: { disableCache: boolean }) => (
-    <div
-      data-testid="disable-cache"
-      data-disabled={String(props.disableCache)}
-    />
   ),
 }));
 
@@ -415,7 +406,6 @@ describe("LoginBlockForm (SKY-9374)", () => {
     expect(screen.getByTestId("model-selector")).toBeDefined();
     expect(screen.getByTestId("engine-selector")).toBeDefined();
     expect(screen.getByTestId("block-execution-options")).toBeDefined();
-    expect(screen.getByTestId("disable-cache")).toBeDefined();
     expect(screen.getByPlaceholderText("Default: 10")).toBeDefined();
     // Error-mapping editor only appears when the mapping is non-null —
     // default fixture is "null" so the editor stays hidden even after

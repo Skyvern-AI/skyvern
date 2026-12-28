@@ -5,8 +5,8 @@ import functools
 import os
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, NoReturn, TypedDict
@@ -16,6 +16,8 @@ import structlog
 from skyvern.config import settings
 from skyvern.constants import BROWSER_CLOSE_TIMEOUT
 from skyvern.exceptions import (
+    BrowserSessionOwnershipConflict,
+    CredentialUseRefused,
     FailedToNavigateToUrl,
     MissingBrowserState,
     MissingBrowserStateForBrowserSession,
@@ -54,6 +56,9 @@ from skyvern.forge.sdk.streaming.registries import (
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.browser_settings import BrowserSettingsSource, requested_timezone_id
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, read_browser_type
+from skyvern.utils.redacted_input_values import scrub_redacted_values_from_har
+from skyvern.utils.run_data_scrub import scrub_shared_console_log
+from skyvern.utils.secret_redaction import REDACTION_FAILED_STUB
 from skyvern.webeye.browser_acquisition_sample import (
     FALLBACK_TARGET_CLASSICAL_ENGINE,
     browser_acquisition_scope,
@@ -66,7 +71,12 @@ from skyvern.webeye.browser_engine import (
     BrowserEngineSelection,
     resolve_browser_engine,
 )
-from skyvern.webeye.browser_factory import BrowserContextFactory, rebind_download_dir
+from skyvern.webeye.browser_factory import (
+    BrowserContextFactory,
+    MachineBrowserAttach,
+    machine_browser_for_run,
+    rebind_download_dir,
+)
 from skyvern.webeye.browser_manager import BrowserCleanupResult, BrowserManager, SupersededRunClaim
 from skyvern.webeye.browser_runtime_events import (
     AcquireMode,
@@ -80,7 +90,7 @@ from skyvern.webeye.browser_settings_receipts import (
     measure_timezone_receipt,
     record_session_timezone_receipt,
 )
-from skyvern.webeye.browser_state import BrowserState, raise_if_browser_connection_lost
+from skyvern.webeye.browser_state import BrowserState, failed_start_reaches_model, raise_if_browser_connection_lost
 from skyvern.webeye.cdp_frame_publisher import (
     CDPFramePublisher,
     stream_key_for_task,
@@ -97,13 +107,24 @@ from skyvern.webeye.display_recorder import (
 )
 from skyvern.webeye.persistent_sessions_manager import PBS_TASK_RUNNABLE_TYPE
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
+from skyvern.webeye.redacted_screen_mask import mask_redacted_values_on_screen
 from skyvern.webeye.session_cookies import persist_session_cookies
 from skyvern.webeye.video_utils import prepare_recording_for_upload
 
 if TYPE_CHECKING:
+    from playwright.async_api import Page
+
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserType
 
 LOG = structlog.get_logger()
+
+
+@contextmanager
+def _credential_use_refusal() -> Iterator[None]:
+    try:
+        yield
+    except PermissionError as exc:
+        raise CredentialUseRefused(*exc.args) from exc
 
 
 class _BrowserStateGenerationKwargs(TypedDict, total=False):
@@ -251,7 +272,7 @@ async def _rebind_pbs_download_dir(
     download_run_id: str,
     browser_session_id: str,
 ) -> None:
-    if browser_state.browser_artifacts.download_binding == DownloadBinding.SESSION_DIR:
+    if DownloadBinding.is_session_owned(browser_state.browser_artifacts.download_binding):
         # Provider-owned remote binding: preserve the provider-selected destination. Re-pointing to a
         # run-scoped dir would overwrite it, so skip the rebind.
         LOG.info(
@@ -328,6 +349,23 @@ def _retain_run_dialog_answers(
     )
 
 
+def _bind_browser_run(
+    browser_state: BrowserState,
+    workflow_run_id: str | None,
+    *,
+    task_id: str | None = None,
+    browser_session_id: str | None = None,
+    acquire: bool = True,
+) -> None:
+    app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, workflow_run_id)
+    if acquire:
+        browser_state.bind_runtime_event_context(
+            BrowserRuntimeLogContext.for_run(
+                workflow_run_id=workflow_run_id, task_id=task_id, browser_session_id=browser_session_id
+            )
+        )
+
+
 async def _on_browser_state_acquired(
     browser_state: BrowserState,
     workflow_run_id: str | None,
@@ -338,24 +376,51 @@ async def _on_browser_state_acquired(
     browser_session_id: str | None = None,
     acquire: bool = True,
     handoff: bool = False,
+    manager: RealBrowserManager,
 ) -> BrowserState:
     browser_context = browser_state.browser_context
     if browser_context is not None:
         _retain_run_dialog_answers(browser_state, workflow_run_id, parent_workflow_run_id, live_run_ids)
         await app.AGENT_FUNCTION.on_browser_context_acquired(browser_context, workflow_run_id)
+        await mask_redacted_values_on_screen(browser_context, (workflow_run_id, parent_workflow_run_id, *live_run_ids))
+    if manager.is_local_browser_state_retired(browser_state):
+        raise MissingBrowserState("Local browser driver is retiring")
     if handoff:
         # The run still bound to this browser owns any loss latched up to here; rebinding would hide it.
         raise_if_browser_connection_lost(browser_state, workflow_run_id=workflow_run_id)
     if acquire:
-        browser_state.bind_runtime_event_context(
-            BrowserRuntimeLogContext.for_run(
-                workflow_run_id=workflow_run_id,
-                task_id=task_id,
-                browser_session_id=browser_session_id,
-            )
-        )
+        _bind_browser_run(browser_state, workflow_run_id, task_id=task_id, browser_session_id=browser_session_id)
         browser_state.record_browser_acquisition("reuse")
     return browser_state
+
+
+async def _hand_over_failed_start(
+    error: FailedToNavigateToUrl,
+    browser_state: BrowserState,
+    on_failed_start: Callable[[FailedToNavigateToUrl], None] | None,
+) -> bool:
+    """Whether a start URL that did not load went to on_failed_start, so the browser finishes setting up."""
+    if on_failed_start is None or not await failed_start_reaches_model(error, browser_state):
+        return False
+    on_failed_start(error)
+    return True
+
+
+async def _navigate_start(
+    browser_state: BrowserState,
+    page: Page,
+    url: str,
+    on_failed_start: Callable[[FailedToNavigateToUrl], None] | None,
+) -> None:
+    """Open a start URL on an existing page, handing an ordinary failure to on_failed_start. A dropped CDP
+    connection is re-raised: the caller reconnects or fails the run, since the model has no browser to act in."""
+    try:
+        await browser_state.navigate_to_url(page=page, url=url)
+    except FailedToNavigateToUrl as start_error:
+        if _is_cached_cdp_drop_error(start_error) or not await _hand_over_failed_start(
+            start_error, browser_state, on_failed_start
+        ):
+            raise
 
 
 def _merge_proxy_session_headers(
@@ -569,6 +634,57 @@ class RealBrowserManager(BrowserManager):
             expected_browser_state=expected_browser_state,
         )
         return released or (owner is None and expected_runnable_generation_id is None)
+
+    def _held_session_id_for_lookup(self, run_key: str, state: BrowserState) -> str | None:
+        lease = self._persistent_session_leases.get(run_key)
+        session_id = lease.session_id if lease is not None and lease.browser_state is state else None
+        if session_id is None:
+            # A close deferred for attached streams holds the run's lease while its browser stays published.
+            params = pending_deferred_close_params(run_key)
+            if params is not None and params.expected_browser_state is state:
+                session_id = params.browser_session_id
+        if session_id is None:
+            return None
+        note_lookup = getattr(app.PERSISTENT_SESSIONS_MANAGER, "note_workflow_browser_lookup", None)
+        # False when the session manager holds the wrapper back, as while work bound to it still runs down.
+        return session_id if callable(note_lookup) and note_lookup(session_id, run_key, state) is False else None
+
+    def _keep_lease_until_deferred_release(
+        self,
+        workflow_run_id: str,
+        lease: _PersistentSessionLease | None,
+        stream_tombstone: _ClosingStreamState | None,
+        superseded: Callable[[], bool],
+    ) -> None:
+        """A release the session manager deferred keeps the run's lease and stream tombstone until it has ended."""
+        pending = getattr(app.PERSISTENT_SESSIONS_MANAGER, "pending_owner_release", None)
+        if lease is None or not callable(pending):
+            return
+        release: asyncio.Future[bool] | None = pending(
+            lease.session_id,
+            lease.organization_id,
+            expected_runnable_id=lease.runnable_id,
+            expected_runnable_generation_id=lease.runnable_generation_id,
+            expected_browser_state=lease.browser_state,
+        )
+        if release is None:
+            return
+        session_id = lease.session_id
+
+        def settled(finished: asyncio.Future[bool]) -> None:
+            if finished.cancelled() or finished.exception() is not None or finished.result() is not True:
+                LOG.warning(
+                    "Deferred persistent-session release did not complete; leaving the row to the reaper",
+                    workflow_run_id=workflow_run_id,
+                    browser_session_id=session_id,
+                )
+            self._discard_session_lease(workflow_run_id, lease)
+            if not superseded():
+                complete_stream_teardown(workflow_run_id)
+            elif stream_tombstone is not None:
+                complete_owned_stream_teardown(workflow_run_id, stream_tombstone)
+
+        release.add_done_callback(settled)
 
     def _discard_session_lease(self, run_id: str, lease: _PersistentSessionLease | None) -> None:
         if lease is not None and self._persistent_session_leases.get(run_id) is lease:
@@ -948,8 +1064,30 @@ class RealBrowserManager(BrowserManager):
         runtime_event_context: BrowserRuntimeLogContext | None = None,
         profile_read_only: bool = False,
         timezone_id: str | None = None,
+        profile_export_fork: bool = False,
     ) -> BrowserState:
         requested_at_monotonic = time.monotonic()
+        if browser_session_id:
+            await app.AGENT_FUNCTION.refuse_replacement_browser(browser_session_id)
+        # Every new browser passes here, so a run targeted at a machine can never get a hosted one.
+        machine_attach = await machine_browser_for_run(
+            organization_id,
+            engine_workflow_run_id or workflow_run_id,
+            task_id,
+            browser_address=browser_address,
+            browser_session_id=browser_session_id,
+        )
+        if machine_attach is not None:
+            # The machine's browser keeps its own network, profile and clock.
+            LOG.info(
+                "Run settings left out for a machine's browser",
+                workflow_run_id=workflow_run_id,
+                proxy_location=str(proxy_location) if proxy_location else None,
+                browser_profile_id=browser_profile_id,
+                timezone_id=timezone_id,
+            )
+            browser_address, cdp_connect_headers = machine_attach.browser_address, machine_attach.cdp_connect_headers
+            proxy_location, browser_profile_id, timezone_id, user_browser_type = None, None, None, None
         acquisition_context = runtime_event_context or BrowserRuntimeLogContext.for_run(
             workflow_run_id=engine_workflow_run_id or workflow_run_id,
             task_id=task_id,
@@ -1041,7 +1179,9 @@ class RealBrowserManager(BrowserManager):
                         user_browser_type=user_browser_type,
                         engine_selection=selection,
                         _reconcile_persistent_init_scripts=browser_session_id is not None,
+                        **(MachineBrowserAttach.ATTACH_ONLY_KWARGS if machine_attach else {}),
                         **({"timezone_id": timezone_id} if timezone_id is not None else {}),
+                        **({"_profile_export_fork": True} if profile_export_fork else {}),
                     )
                 except BaseException:
                     # start() launched the local Node driver; stop it (time-bounded) so a failed context
@@ -1098,6 +1238,19 @@ class RealBrowserManager(BrowserManager):
                 )
                 # An application-level retry across engines: the eventual success is not a first-try one.
                 note_fallback_target(FALLBACK_TARGET_CLASSICAL_ENGINE)
+                if machine_attach is not None:
+                    # The attach token is one-use and the failed boot may have spent it.
+                    machine_attach = await machine_browser_for_run(
+                        organization_id,
+                        engine_workflow_run_id or workflow_run_id,
+                        task_id,
+                        browser_address=None,
+                        browser_session_id=browser_session_id,
+                    )
+                    if machine_attach is None:
+                        raise
+                    browser_address = machine_attach.browser_address
+                    cdp_connect_headers = machine_attach.cdp_connect_headers
                 self._repin_engine_selection(run_key, boot_fallback)
                 app.AGENT_FUNCTION.note_browser_relaunch(None, "engine_fallback")
                 return await _start(boot_fallback)
@@ -1113,6 +1266,8 @@ class RealBrowserManager(BrowserManager):
             self._forget_run_publication(page_id, browser_state)
 
     def _publish_run_browser(self, workflow_run_id: str, browser_state: BrowserState, *, exclusive: bool) -> bool:
+        if self.is_local_browser_state_retired(browser_state):
+            return False
         # A superseded execution never publishes over the registration that replaced it, even after that one exits.
         owner = run_owner(workflow_run_id)
         if is_superseded_owner(workflow_run_id, owner) or is_displaced_owner(owner):
@@ -1132,6 +1287,8 @@ class RealBrowserManager(BrowserManager):
         return True
 
     def _alias_task(self, task_id: str, workflow_run_id: str | None, browser_state: BrowserState) -> None:
+        if self.is_local_browser_state_retired(browser_state):
+            return
         self.pages[task_id] = browser_state
         publication = self._run_publications.get(workflow_run_id) if workflow_run_id else None
         if publication is not None and publication.browser_state is browser_state:
@@ -1165,7 +1322,7 @@ class RealBrowserManager(BrowserManager):
     async def _reject_superseded_publication(
         self, workflow_run_id: str, browser_state: BrowserState, *, exclusive: bool
     ) -> NoReturn:
-        if exclusive:
+        if exclusive and not self.is_local_browser_state_retired(browser_state):
             await self._close_unpublished(browser_state)
         owner = run_owner(workflow_run_id)
         attempt_number = owner.registration.attempt_number if owner is not None else None
@@ -1249,6 +1406,50 @@ class RealBrowserManager(BrowserManager):
         )
         self._session_lease_owners[workflow_run_id] = (lease, adopter)
 
+    def is_local_browser_state_retired(self, browser_state: BrowserState) -> bool:
+        return browser_state in self._retired_browser_states
+
+    def claim_local_driver_retirement(
+        self,
+        workflow_run_id: str,
+        owner: RunOwner,
+        browser_state: BrowserState,
+        session_id: str,
+        organization_id: str,
+        runnable_id: str,
+        generation: str,
+    ) -> bool:
+        publication = self._run_publications.get(workflow_run_id)
+        lease = self._persistent_session_leases.get(workflow_run_id)
+        lease_owner = self._session_lease_owners.get(workflow_run_id)
+        if (
+            self.is_local_browser_state_retired(browser_state)
+            or lease is None
+            or lease.browser_state is not browser_state
+            or (lease.session_id, lease.organization_id, lease.runnable_id, lease.runnable_generation_id)
+            != (session_id, organization_id, runnable_id, generation)
+            or lease_owner is None
+            or lease_owner[0] is not lease
+            or not owner.is_same(lease_owner[1])
+            or self._driven_session_refcounts.get(session_id, 0) != 0
+            or self._acquiring_session_runnables.get(runnable_id, 0) != 0
+            or not is_registered_owner(workflow_run_id, owner)
+            or publication is None
+            or not owner.is_same(publication.owner)
+            or publication.browser_state is not browser_state
+            or self.pages.get(workflow_run_id) is not browser_state
+            or self._live_run_ids_sharing(browser_state) != {workflow_run_id}
+            or any(key != workflow_run_id and state.pw is browser_state.pw for key, state in self.pages.items())
+            or any(
+                entry.browser_state.pw is browser_state.pw
+                for entries in self._displaced_run_publications.values()
+                for entry in entries
+            )
+        ):
+            return False
+        self._retired_browser_states.add(browser_state)
+        return True
+
     def is_held_by_newer_adopter(self, workflow_run_id: str, owner: RunOwner, browser_state: BrowserState) -> bool:
         # A rebind revoking the adopter's authority leaves its disposal duty: its cleanup claims this record by identity.
         publication = self._run_publications.get(workflow_run_id)
@@ -1259,6 +1460,9 @@ class RealBrowserManager(BrowserManager):
         )
 
     def _adopt_run_resources(self, workflow_run_id: str, browser_state: BrowserState) -> None:
+        if self.is_local_browser_state_retired(browser_state):
+            return
+        app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, workflow_run_id)
         # Runs before the adopter's first await, so a superseded execution's claim either precedes it or loses.
         # A superseded execution touching the cache must not take ownership back from its registered successor.
         owner = run_owner(workflow_run_id)
@@ -1379,41 +1583,55 @@ class RealBrowserManager(BrowserManager):
         await browser_state.close(close_browser_on_completion=True, persist_session_state=False)
         return True
 
-    def get_for_task(self, task_id: str, workflow_run_id: str | None = None) -> BrowserState | None:
-        if task_id in self.pages:
-            if workflow_run_id:
-                self._adopt_run_resources(workflow_run_id, self.pages[task_id])
-            return self.pages[task_id]
-
-        if workflow_run_id and workflow_run_id in self.pages:
+    def get_for_task(
+        self, task_id: str, workflow_run_id: str | None = None, *, raise_on_hold: bool = False
+    ) -> BrowserState | None:
+        task_state = self.pages.get(task_id)
+        run_state = self.pages.get(workflow_run_id) if workflow_run_id else None
+        state = task_state if task_state is not None else run_state
+        if state is None:
+            return None
+        if workflow_run_id:
+            if (held_session_id := self._held_session_id_for_lookup(workflow_run_id, state)) is not None:
+                if raise_on_hold:
+                    raise BrowserSessionOwnershipConflict(held_session_id)
+                return None
+        if self.is_local_browser_state_retired(state):
+            return None
+        if task_state is None:
             LOG.info(
                 "Browser state for task not found. Using browser state for workflow run",
                 sampling=True,
                 task_id=task_id,
                 workflow_run_id=workflow_run_id,
             )
-            self._alias_task(task_id, workflow_run_id, self.pages[workflow_run_id])
-            self._adopt_run_resources(workflow_run_id, self.pages[task_id])
-            return self.pages[task_id]
-
-        return None
+            self._alias_task(task_id, workflow_run_id, state)
+        if workflow_run_id:
+            self._adopt_run_resources(workflow_run_id, state)
+        return state
 
     async def get_or_create_for_task(
         self,
         task: Task,
         browser_session_id: str | None = None,
+        *,
+        before_navigation: Callable[[BrowserState], None] | None = None,
+        on_failed_start: Callable[[FailedToNavigateToUrl], None] | None = None,
     ) -> BrowserState:
-        if task.workflow_run_id:
-            await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
-                None,
-                task.workflow_run_id,
-                organization_id=task.organization_id,
-                browser_session_id=browser_session_id,
-            )
-        elif task.requested_by and (browser_session_id or task.totp_identifier):
-            await app.AGENT_FUNCTION.enforce_task_credential_use(task, browser_session_id)
+        with _credential_use_refusal():
+            if task.workflow_run_id:
+                await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
+                    None,
+                    task.workflow_run_id,
+                    organization_id=task.organization_id,
+                    browser_session_id=browser_session_id,
+                )
+            elif task.requested_by and (browser_session_id or task.totp_identifier):
+                await app.AGENT_FUNCTION.enforce_task_credential_use(task, browser_session_id)
 
-        browser_state = self.get_for_task(task_id=task.task_id, workflow_run_id=task.workflow_run_id)
+        browser_state = self.get_for_task(
+            task_id=task.task_id, workflow_run_id=task.workflow_run_id, raise_on_hold=True
+        )
         lost_external_browser = False
         if browser_state is not None:
             if browser_session_id and not browser_state.is_connected():
@@ -1439,6 +1657,7 @@ class RealBrowserManager(BrowserManager):
                     live_run_ids=self._live_run_ids_sharing(browser_state),
                     task_id=task.task_id,
                     browser_session_id=browser_session_id,
+                    manager=self,
                 )
 
         if browser_session_id:
@@ -1533,7 +1752,12 @@ class RealBrowserManager(BrowserManager):
             if browser_state is not None:
                 page = await browser_state.get_working_page()
                 if page:
-                    await browser_state.navigate_to_url(page=page, url=task.url)
+                    _bind_browser_run(
+                        browser_state, task.workflow_run_id, task_id=task.task_id, browser_session_id=browser_session_id
+                    )
+                    if task.url and before_navigation is not None:
+                        before_navigation(browser_state)
+                    await _navigate_start(browser_state, page, task.url, on_failed_start)
                 else:
                     LOG.warning("Browser state has no page", workflow_run_id=task.workflow_run_id)
 
@@ -1590,22 +1814,30 @@ class RealBrowserManager(BrowserManager):
                 task.workflow_run_id, browser_state, exclusive=created_exclusive_browser
             )
         self._alias_task(task.task_id, task.workflow_run_id, browser_state)
+        _bind_browser_run(
+            browser_state, task.workflow_run_id, task_id=task.task_id, browser_session_id=browser_session_id
+        )
 
         # The URL here is only used when creating a new page, and not when using an existing page.
         # This will make sure browser_state.page is not None.
-        await browser_state.get_or_create_page(
-            url=task.url,
-            proxy_location=proxy_location,
-            task_id=task.task_id,
-            workflow_permanent_id=task.workflow_permanent_id,
-            organization_id=task.organization_id,
-            extra_http_headers=extra_http_headers,
-            cdp_connect_headers=task.cdp_connect_headers,
-            browser_address=task.browser_address,
-            # Keep quarantine deduplication on the workflow run without changing browser-context scoping.
-            navigation_run_id=task.workflow_run_id or task.task_id,
-            browser_session_id=browser_session_id,
-        )
+        try:
+            await browser_state.get_or_create_page(
+                url=task.url,
+                proxy_location=proxy_location,
+                task_id=task.task_id,
+                workflow_permanent_id=task.workflow_permanent_id,
+                organization_id=task.organization_id,
+                extra_http_headers=extra_http_headers,
+                cdp_connect_headers=task.cdp_connect_headers,
+                browser_address=task.browser_address,
+                # Keep quarantine deduplication on the workflow run without changing browser-context scoping.
+                navigation_run_id=task.workflow_run_id or task.task_id,
+                browser_session_id=browser_session_id,
+                before_navigation=before_navigation,
+            )
+        except FailedToNavigateToUrl as start_error:
+            if not await _hand_over_failed_start(start_error, browser_state, on_failed_start):
+                raise
         await self._start_frame_publisher(
             browser_state=browser_state,
             workflow_run_id=task.workflow_run_id,
@@ -1632,6 +1864,7 @@ class RealBrowserManager(BrowserManager):
             live_run_ids=self._live_run_ids_sharing(browser_state),
             task_id=task.task_id,
             browser_session_id=browser_session_id,
+            manager=self,
         )
 
     async def get_or_create_for_workflow_run(
@@ -1644,6 +1877,7 @@ class RealBrowserManager(BrowserManager):
         browser_session_runnable_id: str | None = None,
         browser_session_runnable_generation_id: str | None = None,
         before_navigation: Callable[[BrowserState], None] | None = None,
+        on_failed_start: Callable[[FailedToNavigateToUrl], None] | None = None,
     ) -> BrowserState:
         parent_workflow_run_id = workflow_run.parent_workflow_run_id
         workflow_run_id = workflow_run.workflow_run_id
@@ -1651,14 +1885,15 @@ class RealBrowserManager(BrowserManager):
             browser_profile_id = workflow_run.browser_profile_id
 
         # Shared run/task/SDK attachment boundary; route guards remain early 403s.
-        await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
-            None,
-            workflow_run_id,
-            organization_id=workflow_run.organization_id,
-            browser_profile_id=browser_profile_id,
-            browser_session_id=browser_session_id,
-            requested_by=workflow_run.requested_by,
-        )
+        with _credential_use_refusal():
+            await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
+                None,
+                workflow_run_id,
+                organization_id=workflow_run.organization_id,
+                browser_profile_id=browser_profile_id,
+                browser_session_id=browser_session_id,
+                requested_by=workflow_run.requested_by,
+            )
 
         context = skyvern_context.current()
         # A synthetic run never begins the session; only an explicit runnable can acquire it.
@@ -1699,6 +1934,7 @@ class RealBrowserManager(BrowserManager):
                     browser_session_id=browser_session_id,
                     acquire=acquire,
                     handoff=browser_state.active_run_owner not in (None, workflow_run_id),
+                    manager=self,
                 )
 
         # When an explicit browser_session_id is provided (e.g. from a workflow
@@ -1769,6 +2005,7 @@ class RealBrowserManager(BrowserManager):
                             self._live_run_ids_sharing(browser_state),
                             browser_session_id=browser_session_id,
                             handoff=browser_state.active_run_owner is not None,
+                            manager=self,
                         )
                     except MissingBrowserState:
                         if self.pages.get(workflow_run_id) is browser_state:
@@ -1854,10 +2091,13 @@ class RealBrowserManager(BrowserManager):
                 page = await browser_state.get_working_page()
                 if page:
                     if url and navigate:
+                        _bind_browser_run(
+                            browser_state, workflow_run_id, browser_session_id=browser_session_id, acquire=acquire
+                        )
                         if before_navigation is not None:
                             before_navigation(browser_state)
                         try:
-                            await browser_state.navigate_to_url(page=page, url=url)
+                            await _navigate_start(browser_state, page, url, on_failed_start)
                         except FailedToNavigateToUrl as nav_exc:
                             if not _is_cached_cdp_drop_error(nav_exc):
                                 raise
@@ -1881,7 +2121,7 @@ class RealBrowserManager(BrowserManager):
                             )
                             # The evicted state's CDP is dead, so it must not stay registered for
                             # the run once the reconnect below replaces or fails to replace it.
-                            if self.pages.get(workflow_run_id) is browser_state:
+                            if browser_state is not None and self.pages.get(workflow_run_id) is browser_state:
                                 self.pages.pop(workflow_run_id, None)
                                 self._forget_run_publication(workflow_run_id, browser_state)
                             browser_state = await app.PERSISTENT_SESSIONS_MANAGER.get_browser_state(
@@ -1922,9 +2162,15 @@ class RealBrowserManager(BrowserManager):
                                 await _rebind_pbs_download_dir(browser_state, download_run_id, browser_session_id)
                             page = await browser_state.get_working_page()
                             if page is not None:
+                                _bind_browser_run(
+                                    browser_state,
+                                    workflow_run_id,
+                                    browser_session_id=browser_session_id,
+                                    acquire=acquire,
+                                )
                                 if before_navigation is not None:
                                     before_navigation(browser_state)
-                                await browser_state.navigate_to_url(page=page, url=url)
+                                await _navigate_start(browser_state, page, url, on_failed_start)
                             else:
                                 # The fresh CDP connection has no working page (e.g. the
                                 # prior context closed its last tab during the dead-CDP
@@ -1986,6 +2232,9 @@ class RealBrowserManager(BrowserManager):
                 browser_session_id=browser_session_id,
                 user_browser_type=read_browser_type(workflow_run),
                 timezone_id=launch_timezone_id,
+                profile_export_fork=bool(
+                    launched_session and browser_profile_id and launched_session.generate_browser_profile
+                ),
             )
 
             if browser_session_id:
@@ -2015,25 +2264,31 @@ class RealBrowserManager(BrowserManager):
         # subsequent parent blocks.
         if parent_workflow_run_id and not browser_session_id:
             self.pages[parent_workflow_run_id] = browser_state
+            app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, parent_workflow_run_id)
 
         # The URL here is only used when creating a new page, and not when using an existing page.
         # This will make sure browser_state.page is not None.
+        _bind_browser_run(browser_state, workflow_run_id, browser_session_id=browser_session_id, acquire=acquire)
         # When navigate is False, the URL has already been used for proxy selection in
         # _create_browser_state above; we skip navigation so the caller (e.g. a generated
         # script) performs the first goto itself, avoiding a redundant page load.
-        await browser_state.get_or_create_page(
-            url=url if navigate else None,
-            proxy_location=proxy_location,
-            workflow_run_id=workflow_run.workflow_run_id,
-            workflow_permanent_id=workflow_run.workflow_permanent_id,
-            organization_id=workflow_run.organization_id,
-            extra_http_headers=extra_http_headers,
-            cdp_connect_headers=workflow_run.cdp_connect_headers,
-            browser_address=workflow_run.browser_address,
-            browser_profile_id=browser_profile_id,
-            browser_session_id=browser_session_id,
-            before_navigation=before_navigation,
-        )
+        try:
+            await browser_state.get_or_create_page(
+                url=url if navigate else None,
+                proxy_location=proxy_location,
+                workflow_run_id=workflow_run.workflow_run_id,
+                workflow_permanent_id=workflow_run.workflow_permanent_id,
+                organization_id=workflow_run.organization_id,
+                extra_http_headers=extra_http_headers,
+                cdp_connect_headers=workflow_run.cdp_connect_headers,
+                browser_address=workflow_run.browser_address,
+                browser_profile_id=browser_profile_id,
+                browser_session_id=browser_session_id,
+                before_navigation=before_navigation,
+            )
+        except FailedToNavigateToUrl as start_error:
+            if not await _hand_over_failed_start(start_error, browser_state, on_failed_start):
+                raise
         if launched_session is not None and requested_timezone_id(launched_session.browser_settings) is not None:
             await record_session_timezone_receipt(launched_session, await browser_state.get_working_page())
         await _record_run_timezone_receipt(
@@ -2055,7 +2310,17 @@ class RealBrowserManager(BrowserManager):
             self._live_run_ids_sharing(browser_state),
             browser_session_id=browser_session_id,
             acquire=acquire,
+            manager=self,
         )
+
+    def share_run_browser(self, from_workflow_run_id: str, to_workflow_run_id: str) -> None:
+        """Makes one run's open browser another's too, for nested runs on a machine that has a single browser. Runs
+        look only one parent up, so a browser opened two levels away would otherwise be opened twice."""
+        browser_state = self.get_for_workflow_run(from_workflow_run_id)
+        if browser_state is None or self.pages.get(to_workflow_run_id) is browser_state:
+            return
+        self.pages[to_workflow_run_id] = browser_state
+        app.WORKFLOW_CONTEXT_MANAGER.note_browser_use(browser_state, to_workflow_run_id)
 
     def get_for_workflow_run(
         self, workflow_run_id: str, parent_workflow_run_id: str | None = None
@@ -2063,15 +2328,20 @@ class RealBrowserManager(BrowserManager):
         # Priority: parent first, then own entry.
         # Callers that need to avoid parent inheritance must omit parent_workflow_run_id.
         # See get_or_create_for_workflow_run() for the two-phase lookup pattern.
-        if parent_workflow_run_id and parent_workflow_run_id in self.pages:
-            return self.pages[parent_workflow_run_id]
-
-        if workflow_run_id in self.pages:
-            # Any lookup by the run's registered execution takes the entry over, so a superseded one cannot close it.
-            self._adopt_run_resources(workflow_run_id, self.pages[workflow_run_id])
-            return self.pages[workflow_run_id]
-
-        return None
+        key = (
+            parent_workflow_run_id
+            if parent_workflow_run_id and parent_workflow_run_id in self.pages
+            else workflow_run_id
+        )
+        state = self.pages.get(key)
+        if state is None or self.is_local_browser_state_retired(state):
+            return None
+        if self._held_session_id_for_lookup(key, state) is not None:
+            return None
+        if key == workflow_run_id:
+            # Take over the entry for the registered execution so a superseded one cannot close it.
+            self._adopt_run_resources(workflow_run_id, state)
+        return state
 
     def set_video_artifact_for_task(self, task: Task, artifacts: list[VideoArtifact]) -> None:
         for run_key in (task.workflow_run_id, task.task_id):
@@ -2198,11 +2468,30 @@ class RealBrowserManager(BrowserManager):
         workflow_id: str = "",
         workflow_run_id: str = "",
     ) -> bytes:
+        path = browser_state.browser_artifacts.har_path if browser_state else None
+        if not settings.BROWSER_HAR_RECORDING_ENABLED and not path:
+            return b""
         if browser_state:
-            path = browser_state.browser_artifacts.har_path
-            if path and os.path.exists(path=path):
-                with open(path, "rb") as f:
-                    return f.read()
+            artifacts = browser_state.browser_artifacts
+            if path and (har_data := artifacts._network_recording):
+                artifacts._network_recording = None
+                try:
+                    inputs_by_run = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_browser(
+                        browser_state, workflow_run_id or None
+                    )
+                    values = {value for inputs in inputs_by_run for value in inputs}
+                    if not values:
+                        return har_data
+                    return await asyncio.to_thread(scrub_redacted_values_from_har, har_data, values)
+                except Exception as error:
+                    # Only the type: the text of an error can quote the recording.
+                    LOG.warning(
+                        "Network recording scrub failed; storing no recording",
+                        workflow_run_id=workflow_run_id or None,
+                        task_id=task_id or None,
+                        error_type=type(error).__name__,
+                    )
+                    return b""
         LOG.warning(
             "HAR data not found for task",
             task_id=task_id,
@@ -2227,7 +2516,32 @@ class RealBrowserManager(BrowserManager):
             )
             return b""
 
-        return await browser_state.browser_artifacts.read_browser_console_log()
+        browser_log = await browser_state.browser_artifacts.read_browser_console_log()
+        if not browser_log:
+            return browser_log
+        # Every run that used this browser wrote into this one file, and each of them stores it.
+        try:
+            contexts = app.WORKFLOW_CONTEXT_MANAGER
+            run_id = workflow_run_id or None
+            secret_values = contexts.shared_browser_secret_values(browser_state, run_id)
+            inputs_by_run = contexts.redacted_values_for_browser(browser_state, run_id)
+            if not secret_values and not any(inputs_by_run):
+                return browser_log
+            # An input can be a part of a sign-in link, which the run's own scrub would then miss.
+            secret_values |= contexts.runtime_secret_values_for_artifacts(run_id)
+            placeholder_ids = contexts.registered_placeholder_ids_for_run(run_id)
+            return await asyncio.to_thread(
+                scrub_shared_console_log, browser_log, secret_values, inputs_by_run, placeholder_ids
+            )
+        except Exception:
+            # The values come from other runs too, and none of them may stop this run's cleanup.
+            LOG.warning(
+                "Console log scrub failed; withholding the log",
+                workflow_run_id=workflow_run_id or None,
+                task_id=task_id or None,
+                exc_info=True,
+            )
+            return REDACTION_FAILED_STUB
 
     async def close(self) -> None:
         LOG.info("Closing BrowserManager")
@@ -2651,6 +2965,10 @@ class RealBrowserManager(BrowserManager):
                 )
                 if release_complete:
                     self._discard_session_lease(workflow_run_id, session_lease)
+                else:
+                    self._keep_lease_until_deferred_release(
+                        workflow_run_id, session_lease, stream_tombstone, superseded
+                    )
                 LOG.info("Released browser session", browser_session_id=browser_session_id)
             else:
                 LOG.warning(
@@ -2713,6 +3031,7 @@ class RealBrowserManager(BrowserManager):
                 live_run_ids=self._live_run_ids_sharing(browser_state),
                 task_id=context.task_id if context else None,
                 browser_session_id=browser_session_id,
+                manager=self,
             )
 
         if browser_session_id:
@@ -2779,8 +3098,11 @@ class RealBrowserManager(BrowserManager):
                 script_id=script_id,
                 organization_id=organization_id,
                 browser_session_id=browser_session_id,
+                workflow_permanent_id=context.workflow_permanent_id if context else None,
             )
 
+        if self.is_local_browser_state_retired(browser_state):
+            raise MissingBrowserState("Local browser driver is retiring")
         if script_id:
             self.pages[script_id] = browser_state
         await browser_state.get_or_create_page(
@@ -2799,6 +3121,7 @@ class RealBrowserManager(BrowserManager):
             live_run_ids=self._live_run_ids_sharing(browser_state),
             task_id=context.task_id if context else None,
             browser_session_id=browser_session_id,
+            manager=self,
         )
 
     async def cleanup_for_script(
@@ -2909,5 +3232,6 @@ class RealBrowserManager(BrowserManager):
 
     def get_for_script(self, script_id: str | None = None) -> BrowserState | None:
         if script_id and script_id in self.pages:
-            return self.pages[script_id]
+            state = self.pages[script_id]
+            return None if self.is_local_browser_state_retired(state) else state
         return None

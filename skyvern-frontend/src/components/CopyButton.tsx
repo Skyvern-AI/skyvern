@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { CheckIcon, CopyIcon } from "@radix-ui/react-icons";
 
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,7 @@ function CopyButton({
   id,
   tabIndex,
   onFocus,
+  onCopied,
 }: {
   // A getter defers building the copied text until click, so callers rendering
   // many buttons (e.g. per JSON-tree row) don't serialize on every render.
@@ -22,16 +23,21 @@ function CopyButton({
   id?: string;
   tabIndex?: number;
   onFocus?: () => void;
+  onCopied?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = async () => {
+  const handleCopy = async (e: MouseEvent<HTMLButtonElement>) => {
+    // Copy buttons often sit inside clickable rows; copying must not also navigate.
+    e.stopPropagation();
     if (copied) {
       return;
     }
-    await copyText(typeof value === "function" ? value() : value);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (await copyText(typeof value === "function" ? value() : value)) {
+      setCopied(true);
+      onCopied?.();
+      setTimeout(() => setCopied(false), 1500);
+    }
   };
 
   return (

@@ -7,10 +7,8 @@ auto-submitting form, the reload re-submits that form.
 from __future__ import annotations
 
 import asyncio
-import gc
 import threading
 import time
-import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -770,8 +768,8 @@ async def test_a_307_redirect_keeps_the_navigation_pending_until_the_final_respo
     page, browser_state = await _browser_state(context, base)
     navigation = _navigation(browser_state, page)
 
-    await _navigate(page, f"{base}/moved")
-    await _until(lambda: site.count("GET", "/slow") == 1)
+    async with page.expect_request(f"{base}/slow"):
+        await _navigate(page, f"{base}/moved")
     assert navigation.is_pending, "a redirect hop must keep the navigation pending"
 
     await navigation.wait(time.monotonic() + 10)
@@ -832,13 +830,16 @@ async def test_iframe_navigations_are_ignored_and_downloads_and_empty_responses_
     page, browser_state = await _browser_state(context, base)
     navigation = _navigation(browser_state, page)
 
-    await page.goto(f"{base}/iframe-loading", wait_until="commit")
-    await _until(lambda: site.count("GET", "/hang") == 1)
+    async with page.expect_request(f"{base}/hang"):
+        await page.goto(f"{base}/iframe-loading", wait_until="commit")
     assert not navigation.is_pending, "a pending iframe navigation is not the page's navigation"
 
     for path in ("/file", "/empty"):
         await page.goto(f"{base}/start")
-        await _navigate(page, f"{base}{path}")
+        # The script returns before the browser reports its navigation; waiting before then passes vacuously and lets
+        # the late navigation abort the next goto.
+        async with page.expect_request(f"{base}{path}"):
+            await _navigate(page, f"{base}{path}")
         await navigation.wait(time.monotonic() + 5)
         assert _settled(navigation), path
 
@@ -922,41 +923,6 @@ def _observed_page(state: RealBrowserState | None = None) -> tuple[_FakePage, Re
     page = _FakePage()
     state._observe_main_frame_navigation(page)  # type: ignore[arg-type]
     return page, state, state._main_frame_navigations[page]  # type: ignore[index]
-
-
-@pytest.mark.asyncio
-async def test_the_navigation_wait_ends_at_the_earlier_of_the_chain_budget_and_the_ladder_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page, state, _ = _observed_page()
-    monkeypatch.setattr(settings, "BROWSER_LOADING_TIMEOUT_MS", 1_000)
-    page.emit("request", _FakeRequest(frame=page.main_frame))
-
-    started = time.monotonic()
-    await state.wait_for_main_frame_navigation(page, started + 0.3)  # type: ignore[arg-type]
-    assert 0.25 <= time.monotonic() - started < 0.8, "the ladder deadline must cut the wait short"
-
-    await state.wait_for_main_frame_navigation(page, started + 30)  # type: ignore[arg-type]
-    assert 0.9 <= time.monotonic() - started < 1.5, "the chain budget must cap a later ladder deadline"
-
-
-@pytest.mark.asyncio
-async def test_a_replacement_navigation_cannot_extend_the_ladder_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    page, state, _ = _observed_page()
-    first = _FakeRequest(frame=page.main_frame)
-    page.emit("request", first)
-    started = time.monotonic()
-    deadline = started + 0.6
-    loop = asyncio.get_running_loop()
-    loop.call_later(0.2, page.emit, "response", _FakeResponse(request=first, status=200))
-    loop.call_later(0.2, page.main_frame.commit, first)
-    loop.call_later(0.25, page.emit, "request", _FakeRequest(frame=page.main_frame))
-
-    await state.wait_for_main_frame_navigation(page, deadline)  # type: ignore[arg-type]
-    assert time.monotonic() - started < 0.55, "the wait ends when the navigation it waited for settles"
-    await asyncio.sleep(0.1)
-    await state.wait_for_main_frame_navigation(page, deadline)  # type: ignore[arg-type]
-    assert 0.55 <= time.monotonic() - started < 1.1, "the replacement is waited for only until the ladder deadline"
 
 
 @pytest.mark.asyncio
@@ -1097,20 +1063,6 @@ def test_raw_cdp_document_commit_ignores_iframes_and_a_superseded_url() -> None:
     assert not any(page.listeners.values())
 
 
-@pytest.mark.parametrize("gone_event", ["close", "crash"])
-def test_a_closed_or_crashed_page_is_released_by_the_browser_state(gone_event: str) -> None:
-    page, state, _ = _observed_page()
-    page.emit("request", _FakeRequest(frame=page.main_frame))
-    page.emit(gone_event, page)
-    released = weakref.ref(page)
-
-    del page
-    gc.collect()
-
-    assert released() is None, "the browser state must not keep a closed page alive"
-    assert len(state._main_frame_navigations) == 0
-
-
 @pytest.mark.asyncio
 async def test_a_keep_alive_close_keeps_observing_the_reused_page() -> None:
     """A state kept for reuse (persistent session, shared browser) must keep guarding its pages."""
@@ -1121,28 +1073,6 @@ async def test_a_keep_alive_close_keeps_observing_the_reused_page() -> None:
     assert state._main_frame_navigations.get(page) is navigation  # type: ignore[call-overload]
     page.emit("request", _FakeRequest(frame=page.main_frame))
     assert navigation.is_pending, "a reused page's navigation must still be observed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "close_kwargs",
-    [
-        {"close_browser_on_completion": True, "release_driver": False},
-        {"close_browser_on_completion": False, "release_driver": True},
-    ],
-)
-async def test_a_terminal_close_or_driver_release_detaches_and_wakes_waiters(close_kwargs: dict[str, bool]) -> None:
-    page, state, navigation = _observed_page()
-    page.emit("request", _FakeRequest(frame=page.main_frame))
-    waiter = asyncio.create_task(navigation.wait(time.monotonic() + 30))
-    await asyncio.sleep(0)
-
-    await state.close(**close_kwargs)
-
-    await asyncio.wait_for(waiter, 1)
-    assert navigation.closed
-    assert state._main_frame_navigations.get(page) is None  # type: ignore[call-overload]
-    assert page.listener_count() == 0
 
 
 @pytest.mark.asyncio

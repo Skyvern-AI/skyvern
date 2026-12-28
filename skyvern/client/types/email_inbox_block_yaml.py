@@ -4,6 +4,7 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .email_organize_action import EmailOrganizeAction
 from .email_inbox_block_yaml_email_client import EmailInboxBlockYamlEmailClient
 
 
@@ -23,7 +24,19 @@ class EmailInboxBlockYaml(UniversalBaseModel):
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
     email_client: EmailInboxBlockYamlEmailClient
+    credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
+    connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    message_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run.
+    """
+
+    trigger_email: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty.
+    """
+
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
     sender: typing.Optional[str] = None
@@ -31,6 +44,21 @@ class EmailInboxBlockYaml(UniversalBaseModel):
     newer_than_days: typing.Optional[int] = None
     max_results: typing.Optional[int] = None
     include_body: typing.Optional[bool] = None
+    download_attachments: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Download non-inline attachments from matched emails for downstream blocks.
+    """
+
+    organize_action: typing.Optional[EmailOrganizeAction] = None
+    organize_label: typing.Optional[str] = None
+    unread_only: typing.Optional[bool] = None
+    skip_label: typing.Optional[str] = None
+    received_since_run_start: typing.Optional[bool] = None
+    received_after: typing.Optional[str] = None
+    max_wait_seconds: typing.Optional[int] = None
+    skip_known_senders: typing.Optional[bool] = None
+    skip_senders: typing.Optional[typing.List[str]] = None
+    checked_label: typing.Optional[str] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:

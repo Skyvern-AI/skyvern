@@ -15,22 +15,25 @@ import json
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Awaitable, Callable, Literal
+from urllib.parse import urlencode
 
 import structlog
 import yaml
 from pydantic import Field
 
+from skyvern.client.core.api_error import ApiError
 from skyvern.client.errors import BadRequestError, NotFoundError
-from skyvern.forge.sdk.copilot.code_block_steps import derive_code_block_steps
 from skyvern.forge.sdk.workflow.block_notes import block_labels, carry_forward_block_notes
+from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps
 from skyvern.forge.sdk.workflow.models.parameter import (
     ParameterType,
     WorkflowParameterType,
     is_sensitive_workflow_parameter,
 )
+from skyvern.forge.sdk.workflow.response_value_caps import MCP_TRUNCATION_REASON, is_non_completed_envelope
 from skyvern.schemas.run_enums import TERMINAL_STATUSES
 from skyvern.schemas.runs import ProxyLocation
-from skyvern.schemas.workflows import BlockType
+from skyvern.schemas.workflows import REFERENCE_CLEARED_WARNING_CODE, BlockType
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest as WorkflowCreateYAMLRequestSchema
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
@@ -49,7 +52,13 @@ from ._workflow_http import (
     update_workflow_folder_raw,
     update_workflow_raw,
 )
-from .response import MCP_MAX_RESPONSE_BYTES, MCP_MAX_RESPONSE_CHARS, _response_size, within_response_limits
+from .response import (
+    MCP_MAX_RESPONSE_BYTES,
+    MCP_MAX_RESPONSE_CHARS,
+    _response_size,
+    _response_size_bytes,
+    within_response_limits,
+)
 
 LOG = structlog.get_logger()
 _SUMMARY_TOP_LEVEL_KEY_LIMIT = 8
@@ -108,11 +117,35 @@ def _serialize_workflow(wf: Any) -> dict[str, Any]:
         "created_at": coerce_timestamp(_get_value(wf, "created_at")),
         "modified_at": coerce_timestamp(_get_value(wf, "modified_at")),
     }
-    for caching_field in ("run_with", "code_version", "adaptive_caching"):
-        val = _get_value(wf, caching_field)
+    for optional_field in (
+        "run_with",
+        "code_version",
+        "adaptive_caching",
+        "browser_type",
+        "reuse_browser_session",
+        "mask_secrets",
+        "build_source",
+        "effective_default_engine",
+    ):
+        val = _get_value(wf, optional_field)
         if val is not None:
-            data[caching_field] = val
+            data[optional_field] = val
     return data
+
+
+def _code_block_warning_messages(wf: Any) -> list[str]:
+    """The save response's block and field notices, one line per notice, for the tool result's warnings."""
+    warnings = _get_value(wf, "code_block_warnings")
+    return [_save_notice_message(warning) for warning in (warnings if isinstance(warnings, list) else [])]
+
+
+def _save_notice_message(warning: Any) -> str:
+    label = _get_value(warning, "block_label")
+    message = _get_value(warning, "message")
+    if label is None:
+        return str(message)
+    kind = "Block" if _get_value(warning, "code") == REFERENCE_CLEARED_WARNING_CODE else "Code block"
+    return f"{kind} `{label}`: {message}"
 
 
 def _serialize_workflow_full(wf: Any) -> dict[str, Any]:
@@ -131,6 +164,44 @@ def _serialize_workflow_full(wf: Any) -> dict[str, Any]:
     else:
         data["workflow_definition"] = str(wf_def)
     return data
+
+
+_RUN_BROWSER_FIELDS = ("browser_seed_source", "browser_settings_receipt", "browser_type", "reuse_browser_session")
+_COMPACT_ATTEMPT_FIELDS = ("attempt_number", "status", "error_codes", "retry_decision", "decision_reason")
+
+
+def _add_retry_and_browser_fields(data: dict[str, Any], run: Any, *, compact: bool) -> None:
+    """Add retry status and browser provenance. Read defensively: the typed SDK model or an older server may lack them.
+
+    A compact payload lists `attempts` only once a retry has happened, without each attempt's failure text,
+    to keep run lists small.
+    """
+    retry_pending = _get_value(run, "retry_pending")
+    if retry_pending is not None:
+        data["retry_pending"] = bool(retry_pending)
+    for field in ("attempt", "next_attempt_at"):
+        value = _get_value(run, field)
+        if value is not None:
+            data[field] = _jsonable(value)
+    attempts = _jsonable(_get_value(run, "attempts"))
+    if isinstance(attempts, list) and attempts:
+        if not compact:
+            data["attempts"] = attempts
+        elif len(attempts) > 1:
+            data["attempts"] = [
+                {
+                    key: attempt[key]
+                    for key in _COMPACT_ATTEMPT_FIELDS
+                    if isinstance(attempt, dict) and attempt.get(key) not in (None, [])
+                }
+                for attempt in attempts
+            ]
+    for field in _RUN_BROWSER_FIELDS:
+        value = _get_value(run, field)
+        if value is not None:
+            data[field] = _jsonable(value)
+    if _get_value(run, "start_fresh_browser") is True:
+        data["start_fresh_browser"] = True
 
 
 def _serialize_run(run: Any) -> dict[str, Any]:
@@ -154,12 +225,14 @@ def _serialize_run(run: Any) -> dict[str, Any]:
         "recording_url",
         "app_url",
         "browser_session_id",
+        "browser_profile_id",
         "run_with",
         "ai_fallback",
     ):
         val = getattr(run, field, None)
         if val is not None:
             data[field] = str(val) if not isinstance(val, (str, int, bool)) else val
+    _add_retry_and_browser_fields(data, run, compact=False)
 
     if hasattr(run, "output") and run.output is not None:
         try:
@@ -261,8 +334,9 @@ def _scan_output_value(value: Any, stats: dict[str, Any], depth: int = 0) -> Non
         return
 
     if isinstance(value, dict):
+        payload_counts = not is_non_completed_envelope(value)
         for key, nested_value in value.items():
-            if key == "extracted_information" and nested_value is not None:
+            if key == "extracted_information" and nested_value is not None and payload_counts:
                 stats["has_extracted_information"] = True
             if key in _SCREENSHOT_LIST_KEYS and isinstance(nested_value, list):
                 stats["nested_screenshot_count"] += len(nested_value)
@@ -429,6 +503,10 @@ _RUN_LIST_DETAILS_HINT = (
 
 
 _BLOCK_FAILURE_PREVIEW_COUNT = 3
+# A truncation marker is ~200 bytes, so shorter strings are never worth replacing.
+_MIN_MARKED_STRING_CHARS = 64
+# Outputs above this lose their long strings before any smaller output (a summary, a note) does.
+_LARGE_OUTPUT_BYTES = 10_000
 
 
 def _failed_block_rows(run: Any) -> list[dict[str, Any]]:
@@ -461,6 +539,105 @@ async def _block_screenshot_url(row: dict[str, Any]) -> str | None:
     return None
 
 
+def _long_strings(outputs: dict[str, Any]) -> list[tuple[int, Any, Any, str]]:
+    """Every string inside ``outputs`` long enough to be worth a marker, as (size, container, key, output key)."""
+    found: list[tuple[int, Any, Any, str]] = []
+    stack: list[tuple[Any, Any, str]] = [(outputs, key, key) for key in outputs]
+    while stack:
+        container, key, output_key = stack.pop()
+        value = container[key]
+        if isinstance(value, str) and len(value) > _MIN_MARKED_STRING_CHARS:
+            found.append((_response_size_bytes(value), container, key, output_key))
+        elif isinstance(value, dict):
+            stack.extend((value, nested_key, output_key) for nested_key in value)
+        elif isinstance(value, list):
+            stack.extend((value, index, output_key) for index in range(len(value)))
+    return found
+
+
+def _truncation_marker(original_size: int, hint: str) -> dict[str, Any]:
+    return {
+        "truncated": True,
+        "reason": MCP_TRUNCATION_REASON,
+        "original_size_bytes": original_size,
+        "hint": hint,
+    }
+
+
+def _trim_outputs_to_fit(
+    outputs: dict[str, Any],
+    untrimmed_size: int,
+    build_result: Callable[[dict[str, Any], str], dict[str, Any]],
+    *,
+    label: str,
+    hint: str,
+) -> dict[str, Any] | None:
+    """Replace the largest values in ``outputs`` with markers until the built result fits, else None."""
+    trimmed_outputs = copy.deepcopy(outputs)
+    trimmed_keys: set[str] = set()
+
+    def _warning() -> str:
+        return (
+            f"Replaced values in {label} {', '.join(k for k in outputs if k in trimmed_keys)} with "
+            f"truncation markers so the response fits the MCP response size limit "
+            f"({MCP_MAX_RESPONSE_CHARS} chars / {MCP_MAX_RESPONSE_BYTES} bytes). {hint}"
+        )
+
+    def _marker_size(original_size: int) -> int:
+        return _response_size_bytes(_truncation_marker(original_size, hint))
+
+    # Count the warning the trimmed result will carry; each newly trimmed key adds its name to it below.
+    estimated_size = untrimmed_size + _response_size_bytes(_warning())
+    original_sizes = {key: _response_size_bytes(value) for key, value in outputs.items()}
+    if estimated_size - sum(original_sizes.values()) > MCP_MAX_RESPONSE_BYTES:
+        return None
+    current_sizes = dict(original_sizes)
+    # What replacing each output's remaining long strings would still save, per output.
+    string_savings = dict.fromkeys(outputs, 0)
+    pending: list[tuple[int, int, Any, Any, str]] = []
+    for size, container, slot_key, output_key in _long_strings(trimmed_outputs):
+        saving = size - _marker_size(size)
+        if saving > 0:
+            pending.append((saving, size, container, slot_key, output_key))
+            string_savings[output_key] += saving
+    # Small outputs (a summary, a note) lose their strings only after every large output has.
+    pending.sort(key=lambda entry: (original_sizes[entry[4]] > _LARGE_OUTPUT_BYTES, entry[0]))
+    replaced_outputs: set[str] = set()
+
+    while True:
+        while pending and pending[-1][4] in replaced_outputs:
+            pending.pop()
+        # Long strings first, largest first, while replacing them could still make the response fit.
+        # Otherwise the bulk is many small values, so replace the output holding the most of it.
+        if pending and estimated_size - sum(string_savings.values()) <= MCP_MAX_RESPONSE_BYTES:
+            saving, size, container, slot_key, output_key = pending.pop()
+            container[slot_key] = _truncation_marker(size, hint)
+            string_savings[output_key] -= saving
+            current_sizes[output_key] -= saving
+        else:
+            whole_savings = {
+                key: current_sizes[key] - _marker_size(original_sizes[key])
+                for key in outputs
+                if key not in replaced_outputs
+            }
+            worth_replacing = [key for key, whole_saving in whole_savings.items() if whole_saving > 0]
+            if not worth_replacing:
+                return None
+            output_key = max(worth_replacing, key=lambda key: current_sizes[key] - string_savings[key])
+            saving = whole_savings[output_key]
+            trimmed_outputs[output_key] = _truncation_marker(original_sizes[output_key], hint)
+            replaced_outputs.add(output_key)
+            string_savings[output_key] = 0
+        if output_key not in trimmed_keys:
+            trimmed_keys.add(output_key)
+            estimated_size += len(output_key.encode()) + 2
+        estimated_size -= saving
+        if estimated_size <= MCP_MAX_RESPONSE_BYTES:
+            trimmed_result = build_result(trimmed_outputs, _warning())
+            if within_response_limits(trimmed_result):
+                return trimmed_result
+
+
 def _serialize_run_summary(run: Any) -> dict[str, Any]:
     run_id = _get_run_id(run)
     run_type = _get_value(run, "run_type")
@@ -484,6 +661,8 @@ def _serialize_run_summary(run: Any) -> dict[str, Any]:
         "created_at": _jsonable(_get_value(run, "created_at")),
         "trigger_type": _jsonable(_get_value(run, "trigger_type")),
         "copilot_session_id": _get_value(run, "copilot_session_id"),
+        # An older self-hosted API returns only the old key.
+        "ember_session_id": _get_value(run, "ember_session_id") or _get_value(run, "copilot_session_id"),
         "artifact_summary": artifact_summary or None,
         "output_summary": output_summary,
     }
@@ -521,6 +700,7 @@ def _serialize_run_summary(run: Any) -> dict[str, Any]:
     if failed_blocks:
         summary["block_failures"] = {"total": len(failed_blocks)}
 
+    _add_retry_and_browser_fields(summary, run, compact=True)
     return {key: value for key, value in summary.items() if value is not None}
 
 
@@ -564,6 +744,7 @@ def _serialize_run_full(run: Any) -> dict[str, Any]:
         if value is not None:
             data[ts_field] = _jsonable(value)
 
+    _add_retry_and_browser_fields(data, run, compact=False)
     return {key: value for key, value in data.items() if value is not None}
 
 
@@ -630,6 +811,7 @@ _WORKFLOW_UPDATE_PRESERVED_TOP_LEVEL_FIELDS = (
     "run_sequentially",
     "sequential_key",
 )
+_WORKFLOW_UPDATE_PRESERVED_DEFINITION_FIELDS = ("retry_policy", "browser_settings", "completion_contract")
 
 
 def _deep_merge(base: Any, override: Any) -> Any:
@@ -694,6 +876,10 @@ def _normalize_json_definition(raw: Any) -> dict[str, Any]:
         return raw
 
     merged = _deep_merge(raw, normalized.model_dump(mode="json"))
+    # The schema serializer masks header values; the backend must receive the caller's own values.
+    for key in ("extra_http_headers", "cdp_connect_headers"):
+        if key in raw:
+            merged[key] = raw[key]
     return merged
 
 
@@ -889,6 +1075,39 @@ async def _inject_workflow_update_top_level_settings(
         # Key-presence check (not `is not None`): a stored explicit None must survive omission too.
         if field in existing_workflow:
             raw[field] = existing_workflow[field]
+            changed = True
+
+    return _dump_definition_dict(raw, parsed_format) if changed else definition
+
+
+async def _inject_workflow_update_definition_settings(
+    definition: str,
+    fmt: str,
+    fetch_existing: Callable[[], Awaitable[dict[str, Any]]],
+) -> str:
+    """Keep the saved retry_policy, browser_settings and completion_contract when an update omits them; null clears.
+
+    Normalization writes an explicit null for every omitted key, and the server reads null as "clear".
+    """
+
+    raw, parsed_format = _load_definition_dict(definition, fmt)
+    if raw is None or parsed_format is None:
+        return definition
+    inner = raw.get("workflow_definition")
+    if not isinstance(inner, dict):
+        return definition
+
+    missing_fields = [field for field in _WORKFLOW_UPDATE_PRESERVED_DEFINITION_FIELDS if field not in inner]
+    if not missing_fields:
+        return definition
+
+    existing_definition = (await fetch_existing()).get("workflow_definition")
+    if not isinstance(existing_definition, dict):
+        return definition
+    changed = False
+    for field in missing_fields:
+        if existing_definition.get(field) is not None:
+            inner[field] = existing_definition[field]
             changed = True
 
     return _dump_definition_dict(raw, parsed_format) if changed else definition
@@ -1319,6 +1538,15 @@ async def _inject_workflow_update_parameters(
     modified = _auto_wire_code_block_parameter_keys(raw, protected_keys, existing_labels) or converted
 
     if protected_keys:
+        existing_by_key = {param["key"]: _strip_runtime_fields(param) for param in existing_params}
+        for param in update_params:
+            if isinstance(param, dict) and param.get("key") in protected_keys:
+                existing_param = existing_by_key[param["key"]]
+                if any(existing_param.get(name) != value for name, value in _strip_runtime_fields(param).items()):
+                    warnings.append(
+                        f"Parameter '{param['key']}': the update kept the existing credential. "
+                        "Create a new workflow or use the web app to change it."
+                    )
         # Remove any protected params the caller may have included (may have stale data)
         update_params = [p for p in update_params if not (isinstance(p, dict) and p.get("key") in protected_keys)]
         # Inject all protected params from the existing workflow, stripping runtime-only
@@ -1518,7 +1746,7 @@ def _parse_definition(definition: str, fmt: str) -> tuple[dict[str, Any] | None,
 def guard_definition_size(
     fn: Callable[..., Awaitable[dict[str, Any]]],
 ) -> Callable[..., Awaitable[dict[str, Any]]]:
-    """Return a structured CLI fallback when a workflow definition cannot fit in one MCP response."""
+    """Trim an oversized workflow definition to fit one MCP response, else return a structured CLI fallback."""
 
     signature = inspect.signature(fn)
 
@@ -1527,9 +1755,9 @@ def guard_definition_size(
         # Coupled to the wrapped tool's `version` parameter name; a rename silently drops --version from the hint.
         version = signature.bind_partial(*args, **kwargs).arguments.get("version")
         result = await fn(*args, **kwargs)
-        response_chars = _response_size(result)
-        if response_chars <= MCP_MAX_RESPONSE_CHARS:
+        if within_response_limits(result):
             return result
+        response_chars = _response_size(result)
 
         data = result.get("data")
         if not result.get("ok") or not isinstance(data, dict):
@@ -1540,6 +1768,39 @@ def guard_definition_size(
 
         workflow_id = str(data.get("workflow_permanent_id") or "<wpid>")
         version_arg = f" --version {version}" if version is not None else ""
+        http_hint = (
+            "Fetch the full definition over the HTTP API at "
+            f"/v1/workflows/{workflow_id}{f'?version={version}' if version is not None else ''}."
+        )
+        trimmed_hint = (
+            "This definition was trimmed to fit the MCP response, so values may be truncation markers and it "
+            f"cannot be saved back. {http_hint}"
+        )
+        trimmed_pointers = {
+            key: {**data[key], "hint": trimmed_hint}
+            for key in ("code_block_pointer", "skills")
+            if isinstance(data.get(key), dict)
+        }
+        fitting = _trim_outputs_to_fit(
+            definition,
+            _response_size_bytes(result),
+            lambda trimmed, warning: make_result(
+                "skyvern_workflow_get",
+                data={**data, **trimmed_pointers, "workflow_definition": trimmed},
+                timing_ms=result.get("timing_ms"),
+                warnings=[warning, trimmed_hint, *(result.get("warnings") or [])],
+            ),
+            label="workflow_definition field(s)",
+            hint=http_hint,
+        )
+        # A top-level key replaced whole (all of `blocks`) leaves too little to read, so refuse instead.
+        trimmed_definition = fitting["data"]["workflow_definition"] if fitting else {}
+        if fitting and not any(
+            isinstance(value, dict) and value.get("reason") == MCP_TRUNCATION_REASON
+            for value in trimmed_definition.values()
+        ):
+            return fitting
+
         blocks = definition.get("blocks")
         parameters = definition.get("parameters")
         code_block_pointer = _code_block_pointer(
@@ -1659,8 +1920,9 @@ async def skyvern_workflow_get(
     arguments like query/search/page/page_size/only_workflows. To find a workflow by name or see what
     exists, call skyvern_workflow_list first, then pass the returned workflow_id here.
 
-    For very large workflows, run
-    `skyvern workflow get --id <wpid> --definition-file wf.json`, edit wf.json, then run
+    When a definition is too large for one response, its largest values come back as truncation markers
+    and the response carries a warning; such a definition cannot be saved back. To edit a very large
+    workflow, run `skyvern workflow get --id <wpid> --definition-file wf.json`, edit wf.json, then run
     `skyvern workflow update --id <wpid> --definition @wf.json`.
     The update replaces the whole workflow definition.
 
@@ -1733,6 +1995,12 @@ async def skyvern_workflow_get(
     )
 
 
+def _run_list_extra_query(include_child_runs: bool, tags: list[str] | None) -> str:
+    params = [("include_child_runs", "true")] if include_child_runs else []
+    params.extend(("tags", tag) for tag in tags or [])
+    return urlencode(params, safe=":")
+
+
 async def skyvern_workflow_run_list(
     workflow_id: Annotated[str, "Workflow permanent ID (starts with wpid_)"],
     page: Annotated[int, Field(description="Page number (1-based)", ge=1)] = 1,
@@ -1757,6 +2025,17 @@ async def skyvern_workflow_run_list(
             )
         ),
     ] = False,
+    tags: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Filter by run tags, up to 20 terms. Each term is a label (production), a group (env:*), "
+                "or a group:label (env:prod). Terms in different groups must all match; labels in the "
+                "same group are alternatives. Only a run's current tag values match."
+            ),
+            max_length=20,
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     """List runs for a specific workflow. Use this when you have a workflow permanent ID
     and need to browse its run history with pagination and optional filters.
@@ -1774,6 +2053,7 @@ async def skyvern_workflow_run_list(
                 search_key=search_key,
                 error_code=error_code,
                 include_child_runs=include_child_runs,
+                tags=tags,
             )
             runs = await list_runs(page=page, page_size=page_size)
             has_more = False
@@ -1801,6 +2081,7 @@ async def skyvern_workflow_run_list(
                 error=make_error(ErrorCode.API_ERROR, str(e), "Check your API key and workflow run filters"),
             )
 
+    extra_query = _run_list_extra_query(include_child_runs, tags)
     return make_result(
         "skyvern_workflow_run_list",
         data={
@@ -1811,10 +2092,11 @@ async def skyvern_workflow_run_list(
             "count": len(runs),
             "has_more": has_more,
             "include_child_runs": include_child_runs,
+            **({"tags": tags} if tags else {}),
             "run_details_hint": _RUN_LIST_DETAILS_HINT,
             "sdk_equivalent": (
-                f"# No SDK argument yet — GET /v1/workflows/{workflow_id}/runs?include_child_runs=true"
-                if include_child_runs
+                f"# No SDK argument yet — GET /v1/workflows/{workflow_id}/runs?{extra_query}"
+                if extra_query
                 else (
                     f"await skyvern.get_workflow_runs_by_id(workflow_id={workflow_id!r}, "
                     f"page={page}, page_size={page_size})"
@@ -1861,6 +2143,8 @@ async def skyvern_workflow_create(
 
     Skill instructions can be stored in `workflow_definition.workflow_system_prompt`; see
     skyvern_workflow_get for the read/preserve flow and format caveats.
+
+    If the user asks Ember or Copilot to build the workflow, use skyvern_ember_send instead.
     """
     if format not in ("json", "yaml", "auto"):
         return make_result(
@@ -1921,7 +2205,12 @@ async def skyvern_workflow_create(
     fmt_label = "json_definition" if json_def is not None else "yaml_definition"
     folder_str = f", folder_id={folder_id!r}" if folder_id is not None else ""
     data["sdk_equivalent"] = f"await skyvern.create_workflow({fmt_label}=<definition>{folder_str})"
-    return make_result("skyvern_workflow_create", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_create",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_update(
@@ -1948,7 +2237,9 @@ async def skyvern_workflow_update(
     from the code. Existing code blocks are never migrated to those defaults.
 
     Preserve `workflow_definition.workflow_system_prompt` when updating — omitting it clears it; see
-    skyvern_workflow_get for the safe get → edit → update flow and format caveats."""
+    skyvern_workflow_get for the safe get → edit → update flow and format caveats. Omitting
+    `workflow_definition.retry_policy`, `workflow_definition.browser_settings` or
+    `workflow_definition.completion_contract` keeps the saved value; send null to clear it."""
     if err := validate_workflow_id(workflow_id, "skyvern_workflow_update"):
         return err
 
@@ -1975,6 +2266,7 @@ async def skyvern_workflow_update(
     try:
         definition = await _inject_workflow_update_proxy_default(definition, format, fetch_existing)
         definition = await _inject_workflow_update_top_level_settings(definition, format, fetch_existing)
+        definition = await _inject_workflow_update_definition_settings(definition, format, fetch_existing)
         definition = await _inject_workflow_update_code_block_prompt_defaults(definition, format, fetch_existing)
         definition = _inject_code_block_derived_steps(definition, format)
         definition, param_warnings = await _inject_workflow_update_parameters(definition, format, fetch_existing)
@@ -2049,7 +2341,12 @@ async def skyvern_workflow_update(
     data["sdk_equivalent"] = f"await skyvern.update_workflow({workflow_id!r}, {fmt_label}=<definition>)"
     if param_warnings:
         data["warnings"] = param_warnings
-    return make_result("skyvern_workflow_update", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_update",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_delete(
@@ -2078,18 +2375,19 @@ async def skyvern_workflow_delete(
         try:
             await skyvern.delete_workflow(workflow_id)
             timer.mark("sdk")
-        except NotFoundError:
-            return make_result(
-                "skyvern_workflow_delete",
-                ok=False,
-                timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.WORKFLOW_NOT_FOUND,
-                    f"Workflow {workflow_id!r} not found",
-                    "Verify the workflow ID with skyvern_workflow_list",
-                ),
-            )
         except Exception as e:
+            # The generated client raises a bare ApiError for this route's 404, not NotFoundError.
+            if isinstance(e, ApiError) and e.status_code == 404:
+                return make_result(
+                    "skyvern_workflow_delete",
+                    ok=False,
+                    timing_ms=timer.timing_ms,
+                    error=make_error(
+                        ErrorCode.WORKFLOW_NOT_FOUND,
+                        f"Workflow {workflow_id!r} not found",
+                        "Verify the workflow ID with skyvern_workflow_list",
+                    ),
+                )
             LOG.error("workflow_delete_failed", workflow_id=workflow_id, error=str(e))
             return make_result(
                 "skyvern_workflow_delete",
@@ -2200,6 +2498,15 @@ async def skyvern_workflow_run(
             "Null inherits from the workflow setting."
         ),
     ] = None,
+    browser_profile_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Browser profile (bp_...) to start this run's browser from, for this run only. "
+                "Null uses the workflow's own browser settings. Cannot be combined with browser_session_id."
+            )
+        ),
+    ] = None,
     verbosity: Annotated[
         Literal["summary", "full"],
         Field(description="Return compact run output or the full response, subject to the final size caps."),
@@ -2214,6 +2521,17 @@ async def skyvern_workflow_run(
     or use wait=false and poll with skyvern_workflow_status."""
     if err := validate_workflow_id(workflow_id, "skyvern_workflow_run"):
         return err
+
+    if browser_profile_id is not None and browser_session_id is not None:
+        return make_result(
+            "skyvern_workflow_run",
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                "browser_profile_id cannot be combined with browser_session_id: a live session is the browser for the run.",
+                "Pass either a browser session to continue in, or a browser profile to start from.",
+            ),
+        )
 
     parsed_params: dict[str, Any] | None = None
     if parameters is not None:
@@ -2260,6 +2578,7 @@ async def skyvern_workflow_run(
                 run_with=run_with,
                 max_steps_override=max_steps_override,
                 ai_fallback=ai_fallback,
+                browser_profile_id=browser_profile_id,
             )
             timer.mark("sdk")
         except asyncio.TimeoutError:
@@ -2300,7 +2619,11 @@ async def skyvern_workflow_run(
     wait_str = f", wait_for_completion=True, timeout={timeout_seconds}" if wait else ""
     overrides_str = "".join(
         f", {name}={value!r}"
-        for name, value in (("max_steps_override", max_steps_override), ("ai_fallback", ai_fallback))
+        for name, value in (
+            ("max_steps_override", max_steps_override),
+            ("ai_fallback", ai_fallback),
+            ("browser_profile_id", browser_profile_id),
+        )
         if value is not None
     )
     data["sdk_equivalent"] = (
@@ -2403,6 +2726,26 @@ async def skyvern_workflow_status(
     if within_response_limits(result):
         return result
 
+    # Replace the largest values first until the payload fits, so one oversized output (a whole
+    # parsed document, or one loop iteration's) does not take every small output down with it.
+    full_data = result["data"]
+    outputs = full_data.get("output")
+    if verbosity == "full" and isinstance(outputs, dict) and outputs:
+        fitting = _trim_outputs_to_fit(
+            outputs,
+            _response_size_bytes(result),
+            lambda trimmed, warning: make_result(
+                "skyvern_workflow_status",
+                data={**full_data, "output": trimmed},
+                timing_ms=timer.timing_ms,
+                warnings=[warning, *status_warnings],
+            ),
+            label="output(s)",
+            hint=f"Fetch the full output over the HTTP API at /v1/runs/{run_id}.",
+        )
+        if fitting:
+            return fitting
+
     # The generic size cap preserves only top-level `ok`/`error`/`*_id`, and this result
     # nests the run under `data` — so it would strip run_id and status and leave a polling
     # caller nothing to act on. Degrade to the compact payload instead; the full output is
@@ -2426,6 +2769,9 @@ async def skyvern_workflow_status(
     # back to the identifiers a poller needs so it never lands in the stripped envelope,
     # plus the download references, which are otherwise unreachable over MCP.
     minimal: dict[str, Any] = {"run_id": run_id, "status": summary_data.get("status")}
+    for retry_field in ("retry_pending", "next_attempt_at"):
+        if retry_field in summary_data:
+            minimal[retry_field] = summary_data[retry_field]
     if run_id.startswith("wr_"):
         minimal["sdk_equivalent"] = f"await skyvern_workflow_status(run_id={run_id!r}, verbosity='summary')"
     else:

@@ -3,9 +3,11 @@ from __future__ import annotations
 from hashlib import sha256
 from typing import Any
 
-from jinja2.sandbox import SandboxedEnvironment
+from skyvern.forge.sdk.workflow.definition_limits import (
+    parse_bounded_identity_template_source,
+    render_bounded_identity_template,
+)
 
-_JINJA_ENV = SandboxedEnvironment()
 _PROFILE_SEGMENT_PATH = "profile_segments"
 _PROFILE_SEGMENT_DIGEST_LENGTH = 24
 
@@ -21,15 +23,18 @@ def validate_browser_profile_key(browser_profile_key: str | None) -> str | None:
     normalized = normalize_browser_profile_key(browser_profile_key)
     if normalized is None:
         return None
-    _JINJA_ENV.parse(normalized)
+    parse_bounded_identity_template_source(normalized)
     return normalized
 
 
-def render_browser_profile_key(browser_profile_key: str | None, parameters: dict[str, Any]) -> str | None:
+def render_browser_profile_key(
+    browser_profile_key: str | None,
+    parameters: dict[str, Any],
+) -> str | None:
     normalized = normalize_browser_profile_key(browser_profile_key)
     if normalized is None:
         return None
-    rendered = _JINJA_ENV.from_string(normalized).render(parameters)
+    rendered = render_bounded_identity_template(normalized, parameters)
     return rendered.strip() or None
 
 

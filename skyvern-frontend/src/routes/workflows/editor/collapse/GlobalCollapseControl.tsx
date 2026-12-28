@@ -48,7 +48,7 @@ export function GlobalCollapseControl() {
   // If every collapsible block is currently collapsed, the next press
   // expands all. Otherwise (some or none collapsed) the next press
   // collapses all — matching the "collapse everything with one click"
-  // primary use case from Aaron's dogfood. NB: `[].every` returns true,
+  // primary use case from internal dogfooding. NB: `[].every` returns true,
   // which would flip the icon to "expand all" for an empty workflow —
   // safe today only because the early return at line 44 short-circuits
   // before this runs.

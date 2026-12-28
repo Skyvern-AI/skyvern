@@ -1,5 +1,6 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { parseServerDate } from "./timeFormat";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -9,16 +10,22 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Server stamps without an offset are UTC.
-export function parseServerStamp(stamp: string): number {
-  return Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(stamp) ? stamp : `${stamp}Z`);
+export function parsePageParam(value: string | null): number {
+  const page = Number(value);
+  return Number.isInteger(page) && page >= 1 ? page : 1;
 }
 
+export function parseServerStamp(stamp: string): number {
+  return parseServerDate(stamp)?.getTime() ?? NaN;
+}
+
+// Stopwatch style: "2:05", and "1:02:05" once it passes an hour.
 export function formatElapsedSeconds(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${m}:${s.toString().padStart(2, "0")}`;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const ss = (seconds % 60).toString().padStart(2, "0");
+  return h > 0 ? `${h}:${m.toString().padStart(2, "0")}:${ss}` : `${m}:${ss}`;
 }
 
 const clampToZero = (n: number) => Math.max(n, 0);
@@ -57,19 +64,7 @@ export function toDate(
   time: string,
   defaultDate: Date | null = new Date(0),
 ): Date | null {
-  time = time.replace(/\.(\d{3})\d*/, ".$1");
-
-  if (!time.endsWith("Z")) {
-    time += "Z";
-  }
-
-  const date = new Date(time);
-
-  if (isNaN(date.getTime())) {
-    return defaultDate;
-  }
-
-  return date;
+  return parseServerDate(time) ?? defaultDate;
 }
 
 /** Returns a date in the format 'July 14th at 4:52pm' */

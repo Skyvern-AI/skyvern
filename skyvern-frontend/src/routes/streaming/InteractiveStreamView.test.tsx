@@ -241,8 +241,22 @@ describe("InteractiveStreamView URL bar", () => {
 describe("InteractiveStreamView take-control overlay", () => {
   it("takes control on a click anywhere on the read-only picture, not just the button", () => {
     const props = baseProps();
-    render(<InteractiveStreamView {...props} />);
+    const offline = { ...props, inputReady: false };
+    const { rerender } = render(
+      <InteractiveStreamView {...offline} inputOutage="reconnecting" />,
+    );
+    expect(screen.queryByTestId("take-control-overlay")).toBeNull();
+    expect(
+      screen.getByText("Reconnecting. Clicks and typing are off."),
+    ).toBeTruthy();
 
+    rerender(<InteractiveStreamView {...offline} inputOutage="lost" />);
+    expect(
+      screen.getByText("Clicks and typing are off. Refresh the page."),
+    ).toBeTruthy();
+
+    rerender(<InteractiveStreamView {...props} />);
+    expect(screen.queryByText(/Clicks and typing are off/)).toBeNull();
     fireEvent.click(screen.getByTestId("take-control-overlay"));
 
     expect(props.setUserIsControlling).toHaveBeenCalledWith(true);
@@ -402,24 +416,29 @@ function observeOneResize({
     CapturingResizeObserver;
 
   return {
-    fire(render: () => void) {
+    async fire(render: () => void) {
       render();
-      const img = document.querySelector("img") as HTMLImageElement;
-      Object.defineProperty(img, "naturalWidth", {
-        value: naturalWidth,
-        configurable: true,
+      const imgs = document.querySelectorAll("img");
+      imgs.forEach((img) => {
+        Object.defineProperty(img, "naturalWidth", {
+          value: naturalWidth,
+          configurable: true,
+        });
+        Object.defineProperty(img, "naturalHeight", {
+          value: naturalHeight,
+          configurable: true,
+        });
       });
-      Object.defineProperty(img, "naturalHeight", {
-        value: naturalHeight,
-        configurable: true,
-      });
+      // Lets the pending frame swap finish and report the picture's shape.
+      await act(async () => {});
+      const frame = imgs[0]!.parentElement as HTMLElement;
       act(() => {
         capturedCallback?.(
           [{ contentRect: { height } } as ResizeObserverEntry],
           {} as ResizeObserver,
         );
       });
-      return img;
+      return frame;
     },
     restore() {
       (globalThis as { ResizeObserver: unknown }).ResizeObserver = original;
@@ -428,39 +447,39 @@ function observeOneResize({
 }
 
 describe("InteractiveStreamView preview width", () => {
-  it("derives width from observed height and the image's aspect ratio, not the fed-back width", () => {
+  it("derives width from observed height and the image's aspect ratio, not the fed-back width", async () => {
     const observer = observeOneResize({
       height: 450,
       naturalWidth: 1600,
       naturalHeight: 900,
     });
 
-    const img = observer.fire(() =>
+    const frame = await observer.fire(() =>
       render(<InteractiveStreamView {...baseProps()} />),
     );
 
-    expect(img.parentElement?.style.width).toBe("800px");
+    expect(frame.parentElement?.style.width).toBe("800px");
 
     observer.restore();
   });
 
-  it("clamps that width to the pane, so a pane taller than the picture letterboxes instead of cropping", () => {
+  it("clamps that width to the pane, so a pane taller than the picture letterboxes instead of cropping", async () => {
     const observer = observeOneResize({
       height: 450,
       naturalWidth: 1600,
       naturalHeight: 900,
     });
 
-    const img = observer.fire(() =>
+    const frame = await observer.fire(() =>
       render(<InteractiveStreamView {...baseProps()} />),
     );
 
-    expect(img.parentElement?.className).toContain("max-w-full");
+    expect(frame.parentElement?.className).toContain("max-w-full");
 
     observer.restore();
   });
 
-  it("hands the measured width to a parent that owns the frame instead of framing itself", () => {
+  it("hands the measured width to a parent that owns the frame instead of framing itself", async () => {
     const onFrameWidthChange = vi.fn();
     const observer = observeOneResize({
       height: 450,
@@ -469,7 +488,7 @@ describe("InteractiveStreamView preview width", () => {
     });
 
     let unmount = () => {};
-    const img = observer.fire(() => {
+    const frame = await observer.fire(() => {
       ({ unmount } = render(
         <InteractiveStreamView
           {...baseProps()}
@@ -480,8 +499,8 @@ describe("InteractiveStreamView preview width", () => {
 
     expect(onFrameWidthChange).toHaveBeenCalledWith(800);
     // The parent draws the window at that width, so we must not also draw one.
-    expect(img.parentElement?.style.width).toBe("");
-    expect(img.parentElement?.className).not.toContain("shadow-elevated");
+    expect(frame.parentElement?.style.width).toBe("");
+    expect(frame.parentElement?.className).not.toContain("shadow-elevated");
 
     // Otherwise the parent's frame stays pinned to a preview that's gone.
     unmount();

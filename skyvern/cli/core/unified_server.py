@@ -8,13 +8,23 @@ This server provides:
 from __future__ import annotations
 
 import secrets
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
+from typing import TypeAlias
 
 import httpx
 import structlog
-from aiohttp import WSMsgType, web
+from aiohttp import ClientWebSocketResponse, WSCloseCode, WSMessage, WSMsgType, web
 
 LOG = structlog.get_logger()
+
+_MAX_WS_MESSAGE_BYTES = 256 * 1024 * 1024
+_WebSocket: TypeAlias = web.WebSocketResponse | ClientWebSocketResponse
+
+
+def _close_message(reason: str) -> bytes:
+    """Cut a close reason to the 123 bytes of UTF-8 that a close frame can hold."""
+    return reason.encode()[:123].decode(errors="ignore").encode()
 
 
 @dataclass
@@ -174,7 +184,7 @@ class UnifiedServer:
         )
 
         # Set up client-facing WebSocket with heartbeat to keep connection alive
-        ws_client = web.WebSocketResponse(heartbeat=30.0)
+        ws_client = web.WebSocketResponse(heartbeat=30.0, max_msg_size=_MAX_WS_MESSAGE_BYTES)
         await ws_client.prepare(request)
 
         # Connect to Chrome's CDP WebSocket with connect timeout and heartbeat
@@ -182,39 +192,70 @@ class UnifiedServer:
         timeout = aiohttp.ClientTimeout(total=None, connect=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             try:
-                async with session.ws_connect(chrome_ws_url, heartbeat=30.0) as ws_chrome:
+                async with session.ws_connect(
+                    chrome_ws_url, heartbeat=30.0, max_msg_size=_MAX_WS_MESSAGE_BYTES
+                ) as ws_chrome:
                     LOG.info("CDP WebSocket connected to Chrome", path=path)
 
-                    # Bidirectional message relay
-                    async def relay_client_to_chrome() -> None:
-                        async for msg in ws_client:
-                            if msg.type == WSMsgType.TEXT:
-                                await ws_chrome.send_str(msg.data)
-                            elif msg.type == WSMsgType.BINARY:
-                                await ws_chrome.send_bytes(msg.data)
-                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
-                                break
+                    async def forward(
+                        source: _WebSocket, other: _WebSocket, sending: AbstractAsyncContextManager[None]
+                    ) -> tuple[WSMessage, _WebSocket]:
+                        """Forward messages until `source` ends. Return the message that says how, and `other`."""
+                        while True:
+                            # A write to a side that has ended fails, and the task that reads from it says how it ended.
+                            with suppress(ConnectionError):
+                                msg = await source.receive()
+                                async with sending:
+                                    if msg.type == WSMsgType.TEXT:
+                                        await other.send_str(msg.data)
+                                    elif msg.type == WSMsgType.BINARY:
+                                        await other.send_bytes(msg.data)
+                                    else:
+                                        return msg, other
 
-                    async def relay_chrome_to_client() -> None:
-                        async for msg in ws_chrome:
-                            if msg.type == WSMsgType.TEXT:
-                                await ws_client.send_str(msg.data)
-                            elif msg.type == WSMsgType.BINARY:
-                                await ws_client.send_bytes(msg.data)
-                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
-                                break
-
-                    # Run both relay tasks concurrently
-                    await asyncio.gather(
-                        relay_client_to_chrome(),
-                        relay_chrome_to_client(),
-                        return_exceptions=True,
+                    to_client = asyncio.Lock()
+                    from_client = asyncio.create_task(forward(ws_client, ws_chrome, nullcontext()))
+                    from_chrome = asyncio.create_task(forward(ws_chrome, ws_client, to_client))
+                    try:
+                        await asyncio.wait({from_client, from_chrome}, return_when=asyncio.FIRST_COMPLETED)
+                        side, ended = ("Chrome", from_chrome) if from_chrome.done() else ("client", from_client)
+                        # A send that is cancelled while aiohttp compresses its message logs a traceback.
+                        # Only messages to the client are compressed.
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(to_client.acquire(), timeout=5)
+                    finally:
+                        # The other task may be sending to a side that no longer reads.
+                        from_client.cancel()
+                        from_chrome.cancel()
+                        # A task that still reads would end its side with a code of its own.
+                        await asyncio.gather(from_client, from_chrome, return_exceptions=True)
+                    msg, other = ended.result()
+                    if msg.type == WSMsgType.CLOSE:
+                        code, reason = msg.data or WSCloseCode.OK, msg.extra or ""
+                    elif isinstance(msg.data, aiohttp.WebSocketError):
+                        code, reason = msg.data.code, f"{side}: {msg.data}"
+                    else:
+                        code, reason = WSCloseCode.ABNORMAL_CLOSURE, f"{side}: {msg.data or 'no close message'}"
+                    normal = code in (WSCloseCode.OK, WSCloseCode.GOING_AWAY)
+                    # A driver that stops after a good run leaves without a close message.
+                    log = LOG.info if normal or msg.type == WSMsgType.CLOSED else LOG.warning
+                    log(
+                        "CDP WebSocket connection closed normally" if normal else "CDP WebSocket connection ended",
+                        path=path,
+                        ended_by=side,
+                        close_code=int(code),
+                        # An address in a close reason can hold a key in its query.
+                        close_reason=reason.partition("?")[0],
                     )
-                    LOG.info("CDP WebSocket connection closed normally", path=path)
+                    # 1006 may not be sent.
+                    await other.close(
+                        code=WSCloseCode.INTERNAL_ERROR if code == WSCloseCode.ABNORMAL_CLOSURE else code,
+                        message=_close_message(reason),
+                    )
             except aiohttp.ClientError as e:
                 LOG.error("CDP WebSocket connection error", path=path, error=str(e))
                 if not ws_client.closed:
-                    await ws_client.close(code=1011, message=str(e).encode())
+                    await ws_client.close(code=1011, message=_close_message(str(e)))
 
         return ws_client
 

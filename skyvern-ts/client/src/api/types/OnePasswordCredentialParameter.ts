@@ -7,6 +7,8 @@ export interface OnePasswordCredentialParameter {
     workflow_id: string;
     vault_id: string;
     item_id: string;
+    totp_field_name?: string;
+    totp_identifier?: string;
     created_at: string;
     modified_at: string;
     deleted_at?: string;

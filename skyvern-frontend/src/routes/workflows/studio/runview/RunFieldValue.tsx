@@ -10,7 +10,7 @@ import {
 import { CopyButton } from "@/components/CopyButton";
 import { Button } from "@/components/ui/button";
 
-import { JsonExplorer } from "../../workflowRun/blockDetail/BlockInspector";
+import { JsonExplorer } from "../../workflowRun/blockDetail/JsonExplorer";
 
 // Clamped, copyable text box shared by primitive run field values and block
 // prompts. line-clamp-6 caps the collapsed height so a long pasted document or

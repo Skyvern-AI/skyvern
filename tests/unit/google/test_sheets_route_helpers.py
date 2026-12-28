@@ -4,20 +4,24 @@ Focuses on _mint_access_token's exception triage so DB outages don't get
 mislabeled as user reconnect prompts.
 """
 
+from collections.abc import Callable
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import OperationalError
 
+from skyvern.forge import app
 from skyvern.forge.sdk.routes import google_sheets as sheets_routes
+from skyvern.forge.sdk.services import org_auth_service
 
 
 def _patch_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """MagicMock's __aexit__ returns truthy by default, which would suppress
     in-block exceptions; pin it to None so raises propagate to the caller."""
-    from skyvern.forge import app
-
     monkeypatch.setattr(
         app,
         "DATABASE",
@@ -73,3 +77,77 @@ async def test_mint_access_token_returns_409_reconnect_on_decrypt_failure(monkey
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["code"] == "reconnect_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page_token", "all_drives"),
+    [
+        ("tok-1", True),
+        # A "load more" continues in the mode its token was issued in.
+        ("all:tok-1", True),
+        ("user:tok-1", False),
+    ],
+)
+async def test_list_spreadsheets_route_keeps_page_token_search_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_sheets_transport: Callable[[Callable[[httpx.Request], httpx.Response]], None],
+    page_token: str,
+    all_drives: bool,
+) -> None:
+    captured: dict[str, str | None] = {}
+
+    def google(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("Authorization")
+        return httpx.Response(
+            200,
+            json={
+                "nextPageToken": "tok-2",
+                "incompleteSearch": True,
+                "files": [
+                    {
+                        "id": "1xyz",
+                        "name": "Leads",
+                        "modifiedTime": "2026-04-10T00:00:00Z",
+                        "webViewLink": "https://docs.google.com/spreadsheets/d/1xyz",
+                    },
+                    {"id": "", "name": "skip-empty-id"},
+                ],
+            },
+        )
+
+    async def mint(org_id: str, credential_id: str) -> str:
+        return "at-1"
+
+    real_client = httpx.AsyncClient
+    mock_sheets_transport(google)
+    monkeypatch.setattr(sheets_routes, "_mint_access_token", mint)
+    api = FastAPI()
+    api.include_router(sheets_routes.google_sheets_router, prefix="/v1/google/sheets")
+    api.dependency_overrides[org_auth_service.get_current_org] = lambda: SimpleNamespace(organization_id="o_1")
+
+    async with real_client(transport=httpx.ASGITransport(app=api), base_url="http://skyvern.test") as client:
+        response = await client.get(
+            "/v1/google/sheets/spreadsheets",
+            params={"credential_id": "cred_1", "q": "leads", "page_token": page_token, "page_size": 50},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["next_page_token"] == ("all:tok-2" if all_drives else "user:tok-2")
+    assert [s["id"] for s in body["spreadsheets"]] == ["1xyz"]
+    assert captured["auth"] == "Bearer at-1"
+    params = parse_qs(urlparse(captured["url"]).query)
+    assert params["pageSize"] == ["50"]
+    assert params["pageToken"] == ["tok-1"]
+    assert params["supportsAllDrives"] == ["true"]
+    assert params["includeItemsFromAllDrives"] == ["true"]
+    if all_drives:
+        assert params["corpora"] == ["allDrives"]
+        assert "incompleteSearch" in params["fields"][0]
+        assert body["incomplete_search"] is True
+    else:
+        assert "corpora" not in params
+        assert params["fields"] == ["nextPageToken,files(id,name,modifiedTime,webViewLink)"]
+        assert "incomplete_search" not in body

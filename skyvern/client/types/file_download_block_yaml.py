@@ -3,7 +3,10 @@
 import typing
 
 import pydantic
+import typing_extensions
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from ..core.serialization import FieldMetadata
+from .file_download_target import FileDownloadTarget
 from .run_engine import RunEngine
 
 
@@ -22,10 +25,41 @@ class FileDownloadBlockYaml(UniversalBaseModel):
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    download_target: typing.Optional[FileDownloadTarget] = None
+    s3bucket: typing_extensions.Annotated[typing.Optional[str], FieldMetadata(alias="s3_bucket")] = None
+    aws_access_key_id: typing.Optional[str] = None
+    aws_secret_access_key: typing.Optional[str] = None
+    region_name: typing.Optional[str] = None
+    endpoint_url: typing.Optional[str] = None
+    azure_storage_account_name: typing.Optional[str] = None
+    azure_storage_account_key: typing.Optional[str] = None
+    azure_tenant_id: typing.Optional[str] = None
+    azure_client_id: typing.Optional[str] = None
+    azure_client_secret: typing.Optional[str] = None
+    azure_blob_container_name: typing.Optional[str] = None
+    google_credential_id: typing.Optional[str] = None
+    google_drive_folder_id: typing.Optional[str] = None
+    sftp_host: typing.Optional[str] = None
+    sftp_port: typing.Optional[int] = None
+    sftp_username: typing.Optional[str] = None
+    sftp_password: typing.Optional[str] = None
+    sftp_private_key: typing.Optional[str] = None
+    sftp_private_key_passphrase: typing.Optional[str] = None
+    sftp_remote_path: typing.Optional[str] = None
+    sftp_host_key: typing.Optional[str] = None
+    sftp_source_path: typing.Optional[str] = None
+    path: typing.Optional[str] = None
+    prompt: typing.Optional[str] = None
+    continue_on_empty: typing.Optional[bool] = None
     navigation_goal: str
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise.
+    """
+
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
     max_steps_per_run: typing.Optional[int] = None

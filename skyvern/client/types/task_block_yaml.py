@@ -26,6 +26,11 @@ class TaskBlockYaml(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise.
+    """
+
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
     data_schema: typing.Optional[TaskBlockYamlDataSchema] = None

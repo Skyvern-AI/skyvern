@@ -19,6 +19,7 @@ class CustomLlmConfig(UniversalBaseModel):
     max_completion_tokens: typing.Optional[int] = None
     temperature: typing.Optional[float] = None
     reasoning_effort: typing.Optional[str] = None
+    extra_parameters: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

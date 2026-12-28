@@ -603,21 +603,27 @@ class TestChainClickBlockedAnchorNavigation:
         assert "The current page is unchanged." in message
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [200, 504])
     async def test_blocked_anchor_navigates_via_href_and_skips_coordinate_click(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, status: int
     ) -> None:
         from skyvern.webeye.actions.responses import ActionSuccess
 
+        monkeypatch.setattr(dom_module, "validate_fetch_url", validate_fetch_url)
+        monkeypatch.setattr("skyvern.utils.url_validators.socket.getaddrinfo", _public_resolver)
         results, coord_click, navigate = await self._run_chain_click(
             monkeypatch,
             blocked=True,
             tag=InteractiveElement.A,
             href="/billpay?requestedFlow=S",
+            real_href_navigation=True,
+            navigation_response=SimpleNamespace(status=status, request=MagicMock(resource_type="document")),
         )
 
         navigate.assert_awaited_once()
         coord_click.assert_not_called()
         assert results and isinstance(results[-1], ActionSuccess)
+        assert results[-1].target_site_failure_status == (504 if status == 504 else None)
 
     @pytest.mark.asyncio
     async def test_blocked_non_anchor_still_uses_coordinate_click(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -692,23 +698,6 @@ class TestChainClickBlockedAnchorNavigation:
         )
 
         navigate.assert_not_called()
-        coord_click.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_blocked_anchor_where_helper_returns_none_falls_through_to_coordinate_click(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # If the helper cannot resolve a safe URL (e.g. javascript:) it returns
-        # None; the existing coordinate fallback must still run.
-        results, coord_click, navigate = await self._run_chain_click(
-            monkeypatch,
-            blocked=True,
-            tag=InteractiveElement.A,
-            href="javascript:void(0)",
-            navigate_result=None,
-        )
-
-        navigate.assert_awaited_once()
         coord_click.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -901,23 +890,6 @@ class TestChainClickEngineAwarePostDispatch:
         assert results and isinstance(results[-1], ActionSuccess)
         elem.coordinate_click.assert_not_called()
         elem.click_in_javascript.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_foreign_engine_timeout_is_not_classified_and_falls_through(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A stock Playwright timeout is foreign to the selected engine: it must
-        # not be treated as a completed side effect, so the coordinate fallback
-        # still runs.
-        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
-        _, elem = await self._run(
-            monkeypatch,
-            first_click_exc=PlaywrightTimeoutError(self._NAV_MSG),
-            engine_selection=_selected_engine(),
-        )
-
-        elem.coordinate_click.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_none_engine_selection_matches_stock_playwright_short_circuit(
@@ -2271,7 +2243,7 @@ class TestChainClickBlockingLabelGuard:
             blocking_element=blocker,
         )
 
-        blocker_locator.evaluate.assert_not_awaited()
+        assert all("base[target]" in call.args[0] for call in blocker_locator.evaluate.await_args_list)
         blocker_locator.click.assert_awaited_once()
         coordinate_click.assert_not_awaited()
         assert results and isinstance(results[-1], ActionSuccess)

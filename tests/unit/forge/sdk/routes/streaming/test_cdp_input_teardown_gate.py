@@ -8,6 +8,7 @@ from fastapi import WebSocketDisconnect
 from skyvern.forge.sdk.routes.streaming import cdp_input
 from skyvern.forge.sdk.streaming import registries
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import ScopedTime
 
 
@@ -19,11 +20,45 @@ def _browser_session_stream_agent_functions() -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize("failure", ["transient", "sustained", "denied"])
+@pytest.mark.parametrize("failure", ["transient", "sustained", "denied", "cancel"])
 @pytest.mark.asyncio
 async def test_cdp_reauthorization_retries_transient_errors_within_grace(
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
+    if failure == "cancel":
+
+        async def immediate_sleep(_delay: float) -> None:
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(cdp_input, "asyncio", ScopedAsyncio(sleep=immediate_sleep))
+        close = AsyncMock()
+        lookup_started = False
+
+        async def reauthorize_with_race() -> bool:
+            nonlocal lookup_started
+            if lookup_started:
+                await asyncio.Event().wait()
+            lookup_started = True
+            future = asyncio.get_running_loop().create_future()
+
+            def finish_and_cancel() -> None:
+                future.set_result(True)
+                task.cancel()
+
+            asyncio.get_running_loop().call_soon(finish_and_cancel)
+            return await asyncio.wait_for(future, timeout=1)
+
+        task = asyncio.create_task(
+            cdp_input._reauthorize_stream_periodically(SimpleNamespace(close=close), reauthorize_with_race, {})
+        )
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return
+
     monkeypatch.setattr(cdp_input, "STREAM_AUTHORIZATION_RECHECK_SECONDS", 0.01)
     clock = ScopedTime()
     monkeypatch.setattr(cdp_input, "time", clock)
@@ -72,7 +107,7 @@ async def test_public_workflow_stream_rejects_attach_after_closing_tombstone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workflow_run_id = "wr_late_attach"
-    websocket = SimpleNamespace(close=AsyncMock(), send_json=AsyncMock())
+    websocket = SimpleNamespace(headers={}, close=AsyncMock(), send_json=AsyncMock())
     workflow_run = SimpleNamespace(
         workflow_run_id=workflow_run_id,
         organization_id="org_stream",
@@ -99,7 +134,7 @@ async def test_public_workflow_stream_rejects_attach_after_closing_tombstone(
 async def test_cdp_connect_authorization_lookup_error_uses_retryable_close_code(
     monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
-    websocket = SimpleNamespace(close=AsyncMock(), send_json=AsyncMock())
+    websocket = SimpleNamespace(headers={}, close=AsyncMock(), send_json=AsyncMock())
     agent_functions = SimpleNamespace(authorize_browser_session_stream=AsyncMock(side_effect=RuntimeError("lookup")))
     channel = SimpleNamespace(close=AsyncMock())
     fake_app = SimpleNamespace(
@@ -155,6 +190,7 @@ async def test_browser_session_route_releases_adopted_browser_state_on_teardown(
     fake_page = SimpleNamespace(context=_FakeContext(), url="https://example.test/")
 
     websocket = SimpleNamespace(
+        headers={},
         close=AsyncMock(),
         send_json=AsyncMock(),
         receive_text=AsyncMock(side_effect=WebSocketDisconnect()),
@@ -203,6 +239,7 @@ async def test_browser_session_route_detaches_input_before_releasing_browser_sta
 
     fake_page = SimpleNamespace(context=_FakeContext(), url="https://example.test/")
     websocket = SimpleNamespace(
+        headers={},
         close=AsyncMock(),
         send_json=AsyncMock(),
         receive_text=AsyncMock(side_effect=WebSocketDisconnect()),
@@ -247,6 +284,7 @@ async def test_browser_session_route_releases_after_cancelled_input_session_clos
     fake_page = SimpleNamespace(context=_FakeContext(), url="https://example.test/")
 
     websocket = SimpleNamespace(
+        headers={},
         close=AsyncMock(),
         send_json=AsyncMock(),
         receive_text=AsyncMock(side_effect=WebSocketDisconnect()),
@@ -297,7 +335,7 @@ async def test_browser_session_route_reauthorizes_and_closes_when_access_is_revo
         await disconnected.wait()
         raise WebSocketDisconnect()
 
-    websocket = SimpleNamespace(close=close, send_json=AsyncMock(), receive_text=receive_text)
+    websocket = SimpleNamespace(headers={}, close=close, send_json=AsyncMock(), receive_text=receive_text)
     agent_functions = SimpleNamespace(
         authorize_browser_session_stream=AsyncMock(return_value=True),
         browser_session_stream_reauthorization_required=AsyncMock(return_value=True),
@@ -342,13 +380,14 @@ async def test_workflow_run_route_authorizes_only_resolved_persistent_sessions(
         browser_session_stream_reauthorization_required=AsyncMock(return_value=True),
         reauthorize_browser_session_stream=AsyncMock(return_value=False),
         reauthorize_workflow_run_stream=AsyncMock(return_value=False),
+        browser_session_console_enabled=AsyncMock(return_value=False),
     )
 
     async def close(*, code: int = 1000, reason: str = "") -> None:
         close_calls.append((code, reason))
         disconnect.set()
 
-    websocket = SimpleNamespace(close=close, send_json=AsyncMock())
+    websocket = SimpleNamespace(headers={}, close=close, send_json=AsyncMock())
     workflow_run = SimpleNamespace(organization_id="org_stream", status=WorkflowRunStatus.running)
     lookup_count = 0
 
@@ -376,7 +415,7 @@ async def test_workflow_run_route_authorizes_only_resolved_persistent_sessions(
         async def close(self) -> None:
             return None
 
-    channel = SimpleNamespace(client_id="client_run_auth", interactor="agent", close=AsyncMock())
+    channel = SimpleNamespace(client_id="client_run_auth", interactor="agent", console_enabled=False, close=AsyncMock())
     monkeypatch.setattr(cdp_input, "app", fake_app)
     monkeypatch.setattr(cdp_input, "auth", AsyncMock(return_value="org_stream"))
     monkeypatch.setattr(cdp_input, "get_request_principal", lambda: principal)
@@ -392,8 +431,9 @@ async def test_workflow_run_route_authorizes_only_resolved_persistent_sessions(
         assert agent_functions.authorize_browser_session_stream.await_count == 0
         return object()
 
-    async def run_input_loop(*_args: object, **_kwargs: object) -> None:
+    async def run_input_loop(*_args: object, **kwargs: object) -> None:
         assert agent_functions.authorize_browser_session_stream.await_count == int(has_initial_session)
+        assert kwargs["controlled_browser_session_id"] == (browser_session_id if has_initial_session else None)
         if expects_reauthorization:
             await disconnect.wait()
         raise WebSocketDisconnect()

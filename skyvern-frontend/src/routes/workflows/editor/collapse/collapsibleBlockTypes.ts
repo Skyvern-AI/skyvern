@@ -21,6 +21,7 @@ const COLLAPSIBLE_NODE_TYPE_TO_BLOCK_TYPE: Record<string, WorkflowBlockType> = {
   login: "login",
   wait: "wait",
   terminate: "terminate",
+  computerUse: "computer_use",
   agentStep: "agent_step",
   fileDownload: "file_download",
   pdfParser: "pdf_parser",
@@ -37,6 +38,7 @@ const COLLAPSIBLE_NODE_TYPE_TO_BLOCK_TYPE: Record<string, WorkflowBlockType> = {
   pdfFill: "pdf_fill",
   splitPdf: "split_pdf",
   dataExport: "data_export",
+  integrationAction: "integration_action",
   loop: "for_loop",
   conditional: "conditional",
 };

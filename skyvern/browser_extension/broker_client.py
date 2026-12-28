@@ -28,6 +28,7 @@ from skyvern.browser_extension.broker_protocol import (
     OPERATION_FRAME_LIMIT,
     PREAUTH_FRAME_LIMIT,
     encode_frame,
+    enlarge_send_buffer,
     is_valid_nonce,
     new_nonce,
     peer_uid_from_transport,
@@ -118,6 +119,7 @@ class BrokerClient:
         auto_spawn: bool = True,
         operator: bool = False,
     ) -> None:
+        self.shared_tab_start: bool = False
         self.port = port
         self.bound_port = port
         self.paths = broker_paths(port, base_dir=base_dir)
@@ -238,18 +240,13 @@ class BrokerClient:
         return result
 
     async def ensure_root_lease(self) -> dict[str, Any] | None:
-        """Ensure this client owns at least one tab and return its snapshot.
-
-        A multi-client broker grants a tab lease: it adopts a free user-shared tab or
-        creates a scoped about:blank tab. An M1 exclusive broker does not know the
-        operation; fall back to its behavior, where the filtered snapshot is already
-        exclusive to this client.
-        """
         if self.scoped_tabs:
             return dict(self.scoped_tabs[0])
+        if not self.shared_tab_start:
+            return None
         await self.start()
         try:
-            result = await self._control_request("lease.acquire_default", {}, 20.0)
+            result = await self._control_request("lease.acquire_default", {"adopt_shared": True}, 20.0)
         except BrowserExtensionBrokerError as exc:
             if exc.code == "OP_NOT_ALLOWED":
                 return None
@@ -283,6 +280,11 @@ class BrokerClient:
             # M1 brokers predate lease origins and retain their exclusive-client behavior.
             await self.request("debugger.detach", {"tabId": tab_id}, timeout=2.0)
         self.scoped_tabs = [tab for tab in self.scoped_tabs if tab["tabId"] != tab_id]
+
+    async def handback_tab(self, tab_id: int) -> bool:
+        await self.start()
+        result = await self._control_request("lease.handback", {"tabId": tab_id}, 35.0)
+        return result.get("handedBack") is True
 
     async def broker_status(self) -> dict[str, Any]:
         await self.start()
@@ -1329,6 +1331,7 @@ async def _open_control_connection(
             or peer_uid_from_transport(transport_socket) != os.getuid()
         ):
             raise BrowserExtensionBrokerError("UNSAFE_PATH", "Broker control peer has the wrong owner")
+        enlarge_send_buffer(transport_socket)
         validate_run_directory(paths, expected_identity=identity)
         _validate_control_endpoint(paths)
     except BaseException:

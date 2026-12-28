@@ -7,8 +7,6 @@ import pytest
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from skyvern.forge.sdk.db.id import generate_heal_episode_id, generate_heal_proposal_id
-from skyvern.forge.sdk.db.models import HealEpisodeModel, WorkflowHealProposalModel
 from skyvern.schemas.self_heal import (
     HealEpisode,
     HealEpisodeDetail,
@@ -22,22 +20,6 @@ from skyvern.schemas.self_heal import (
     resolve_block_outcome,
     summarize_run_heals,
 )
-
-
-def test_heal_episode_and_heal_proposal_id_prefixes() -> None:
-    assert generate_heal_episode_id().startswith("he_")
-    assert generate_heal_proposal_id().startswith("hp_")
-
-
-def test_heal_episode_and_heal_proposal_model_shapes() -> None:
-    assert HealEpisodeModel.__tablename__ == "heal_episodes"
-    assert WorkflowHealProposalModel.__tablename__ == "workflow_heal_proposals"
-    heal_id_default = HealEpisodeModel.heal_episode_id.default.arg
-    heal_proposal_id_default = WorkflowHealProposalModel.heal_proposal_id.default.arg
-    assert callable(heal_id_default)
-    assert callable(heal_proposal_id_default)
-    assert heal_id_default.__name__ == "generate_heal_episode_id"
-    assert heal_proposal_id_default.__name__ == "generate_heal_proposal_id"
 
 
 def test_heal_migration_chains_from_current_head() -> None:

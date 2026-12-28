@@ -27,7 +27,7 @@ function inputHas(selector: string, value: string) {
   return document.querySelector<HTMLInputElement>(selector)?.value === value;
 }
 
-// Walks the user from the copilot credential card through the credential modal for a known demo site.
+// Walks the user from the Ember credential card through the credential modal for a known demo site.
 // Each step advances when the user does it, so the popovers carry no Next button.
 function useDemoLoginGuide(loginUrl: string | undefined, active: boolean) {
   const login = active ? getDemoLogin(loginUrl) : null;
@@ -47,7 +47,7 @@ function useDemoLoginGuide(loginUrl: string | undefined, active: boolean) {
         element: "[data-tour='credential-connect']",
         title: "Add the demo login",
         description:
-          "This is a public demo site, so its login is shared. Click Connect credential to save it.",
+          "This is a public demo site, so its login is shared. Click Add credential to save it.",
         side: "right",
         done: () =>
           document.querySelector("[data-tour='credential-username']") !== null,
@@ -69,7 +69,7 @@ function useDemoLoginGuide(loginUrl: string | undefined, active: boolean) {
       {
         element: "[data-tour='credential-save']",
         title: "Save it",
-        description: "Copilot signs in with it and keeps building.",
+        description: "Ember signs in with it and keeps building.",
         side: "right",
         done: () => false,
       },

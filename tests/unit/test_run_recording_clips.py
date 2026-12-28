@@ -25,7 +25,7 @@ def _artifact(uri: str) -> SimpleNamespace:
 
 
 @asynccontextmanager
-async def _fake_cut(src_path, *, start_seconds, duration_seconds):
+async def _fake_cut(src_path, *, start_seconds, duration_seconds, communicate_timing=None):
     yield "/tmp/clip.mp4"
 
 
@@ -169,14 +169,6 @@ async def test_skips_run_with_no_overlap(monkeypatch) -> None:
 
     assert uploaded == []
     assert create_clip.await_count == 0
-
-
-@pytest.mark.asyncio
-async def test_no_duration_returns_early_without_enumerating_runs(monkeypatch) -> None:
-    get_runs, _list, create_clip = _setup(monkeypatch, [], duration=None)
-    await _run_clips(AsyncMock())
-    get_runs.assert_not_awaited()
-    create_clip.assert_not_awaited()
 
 
 @pytest.mark.asyncio

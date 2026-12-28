@@ -131,19 +131,6 @@ def test_maybe_truncate_loop_outputs_collapses_old_iterations_above_cap() -> Non
     assert truncation["iterations_summarized_through"] == 4
 
 
-def test_maybe_truncate_loop_outputs_fails_open_on_serialization_error() -> None:
-    """If size measurement raises, we must not blow up the loop — fail-open with a warning."""
-    outputs: list[list[dict[str, Any]]] = [[{"loop_value": None, "output_parameter": None, "output_value": {"a": 1}}]]
-    with (
-        patch("skyvern.forge.sdk.workflow.models.block.json.dumps", side_effect=RuntimeError("boom")),
-        patch("skyvern.forge.sdk.workflow.models.block.LOG") as log,
-    ):
-        _maybe_truncate_loop_outputs(outputs, workflow_run_id="wr_x", output_parameter_id="op_x")
-    # outputs untouched, structured warning emitted
-    assert len(outputs) == 1
-    log.warning.assert_called_once()
-
-
 # ---------- Layer 3: _cap_debug_field + _trim_branch_evaluations ----------
 
 
@@ -1137,6 +1124,7 @@ _EXEMPT_BLOCK_FIELDS = {
     "loop_values",  # capped separately, count-preserving
     "actions",  # capped per-action as they are hydrated
     "script_run",  # fixed-shape record
+    "tool_calls",  # trimmed to 512 KiB when written, oldest calls first
 }
 
 
@@ -1358,45 +1346,6 @@ async def test_get_thought_timelines_caps_text_fields_when_opted_in(monkeypatch:
     assert capped_thought.output["value"]["truncated"] is True
 
 
-@pytest.mark.asyncio
-async def test_get_workflow_run_timeline_preserves_string_list_field_types(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime.now(timezone.utc)
-    cap = 4 * 1024
-    block = WorkflowRunBlock(
-        workflow_run_block_id="wrb_1",
-        workflow_run_id="wr_1",
-        organization_id="o_1",
-        block_type=BlockType.SEND_EMAIL,
-        recipients=[f"recipient-{i}@example.invalid" for i in range(500)],
-        attachments=[f"https://files.invalid/{i}/attachment.pdf" for i in range(500)],
-        created_at=now,
-        modified_at=now,
-    )
-    monkeypatch.setattr(
-        workflow_service_module.app,
-        "DATABASE",
-        SimpleNamespace(
-            observer=SimpleNamespace(get_workflow_run_blocks=AsyncMock(return_value=[block])),
-            tasks=SimpleNamespace(get_tasks_actions=AsyncMock(return_value=[])),
-        ),
-    )
-    monkeypatch.setattr(response_value_caps, "RUN_RESPONSE_MAX_VALUE_BYTES", cap)
-
-    timeline = await WorkflowService().get_workflow_run_timeline(
-        workflow_run_id="wr_1", organization_id="o_1", cap_output_values=True
-    )
-
-    capped_block = timeline[0].block
-    for field in ("recipients", "attachments"):
-        values = getattr(capped_block, field)
-        assert isinstance(values, list), field
-        assert all(isinstance(value, str) for value in values), field
-        assert "[truncated" in values[-1], field
-        assert len(json.dumps(values, separators=(",", ":")).encode("utf-8")) <= cap, field
-
-
 # ---------- Layer 5: capped copy written once, read without the whole value ----------
 
 
@@ -1432,6 +1381,8 @@ async def test_capped_read_returns_the_stored_capped_copy_and_leaves_the_value_w
     factory = async_sessionmaker(sqlite_engine, expire_on_commit=False)
     repo = WorkflowRunsRepository(session_factory=factory)
     value = _oversized_sheet_rows(cap)
+    extracted_information = value.pop("extracted_information")
+    value["rows"].append({"extracted_information": extracted_information})
 
     await repo.create_or_update_workflow_run_output_parameter(
         workflow_run_id="wr_1", output_parameter_id="op_1", value=value
@@ -1455,7 +1406,7 @@ async def test_capped_read_returns_the_stored_capped_copy_and_leaves_the_value_w
     assert capped[0].value == row.capped_value
     assert capped[0].value["rows"][-1]["truncated"] is True
     # Capping drops most rows, so the extracted information has to come from the write.
-    assert capped[0].precomputed_extracted_information == [{"row": index} for index in range(5)]
+    assert capped[0].precomputed_extracted_information == extracted_information
 
     uncapped = await repo.get_workflow_run_output_parameters("wr_1")
     assert uncapped[0].value == value

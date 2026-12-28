@@ -25,6 +25,11 @@ class LoginBlockYaml(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise.
+    """
+
     navigation_goal: typing.Optional[str] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
@@ -36,6 +41,7 @@ class LoginBlockYaml(UniversalBaseModel):
     complete_criterion: typing.Optional[str] = None
     terminate_criterion: typing.Optional[str] = None
     complete_verification: typing.Optional[bool] = None
+    include_action_history_in_verification: typing.Optional[bool] = None
     skip_saved_profile: typing.Optional[bool] = None
 
     if IS_PYDANTIC_V2:

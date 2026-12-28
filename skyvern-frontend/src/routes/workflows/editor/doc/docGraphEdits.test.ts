@@ -18,6 +18,7 @@ import {
   checkLabel,
   findOutputUsers,
   hasSettingsBeyondText,
+  isBlankStep,
   moveBlock,
   newStepLabel,
   referencesAt,
@@ -31,7 +32,11 @@ import {
   contextInputsFedBy,
   type DocGraph,
 } from "./docGraphEdits";
-import { withLineSetting } from "./docLineSettings";
+import {
+  isWaitAmountLine,
+  waitSecondsFromLine,
+  withLineSetting,
+} from "./docLineSettings";
 import { block, code, conditional, forLoop, settings } from "./docTestBlocks";
 
 function graphOf(blocks: WorkflowBlock[], finallyLabel: string | null = null) {
@@ -816,6 +821,27 @@ describe("a Wait's line sets its time", () => {
     expect(getDocMissingSettings(zero)).toEqual(["Seconds"]);
     expect(getDocMissingSettings(pause)).toEqual([]);
   });
+
+  test("a Wait line that is only an amount sets the wait and is not a note", () => {
+    expect(["2", "10 min", "wait 10 seconds"].map(isWaitAmountLine)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(isWaitAmountLine("let the page settle")).toBe(false);
+  });
+
+  test("a Wait amount in words (one..sixty-nine) counts, but only with a unit", () => {
+    expect(
+      [
+        "two seconds",
+        "Wait twenty-one seconds",
+        "sixteen sec",
+        "one minute",
+      ].map(waitSecondsFromLine),
+    ).toEqual([2, 21, 16, 60]);
+    expect(waitSecondsFromLine("wait for one of the pages")).toBeNull();
+  });
 });
 
 describe("new step text", () => {
@@ -882,6 +908,21 @@ describe("back to plain text", () => {
     );
   });
 
+  test("an empty step goes and leaves a note spot where it stood", () => {
+    const graph = graphOf([
+      code("first", "empty", { prompt: "Open the page" }),
+      code("empty", null),
+    ]);
+    const result = toNote(graph, idOf(graph, "empty"))!;
+    expect(result.note).toEqual({
+      ownerNodeId: idOf(graph, "first"),
+      placement: "trailing",
+    });
+    expect(
+      (shape(result.graph) as Array<{ label: string }>).map((b) => b.label),
+    ).toEqual(["first"]);
+  });
+
   test("a step with settings beyond its text is not offered as plain text", () => {
     const graph = graphOf([
       code("configured", "plain", { code: "print(1)" }),
@@ -891,6 +932,72 @@ describe("back to plain text", () => {
       graph.nodes.find((n) => n.id === idOf(graph, label))!;
     expect(hasSettingsBeyondText(node("configured"))).toBe(true);
     expect(hasSettingsBeyondText(node("plain"))).toBe(false);
+  });
+
+  test("a step holding only screenshots can become plain text, and its screenshots go under the note", () => {
+    const shot = (file_id: string, placement: string) => ({
+      file_id,
+      caption: null,
+      placement,
+    });
+    const graph = graphOf([
+      code("shots", "next", {
+        doc_images: [shot("a", "above"), shot("b", "block")],
+      }),
+      code("next", null, {
+        prompt: "Send the report",
+        doc_images: [shot("c", "above")],
+      }),
+    ]);
+    const shots = graph.nodes.find((n) => n.id === idOf(graph, "shots"))!;
+    expect(hasSettingsBeyondText(shots)).toBe(false);
+    expect(isBlankStep(shots)).toBe(false);
+
+    const result = toNote(graph, shots.id)!;
+    expect(result.note).toEqual({
+      ownerNodeId: idOf(graph, "next"),
+      placement: "above",
+    });
+    const next = result.graph.nodes.find((n) => n.id === idOf(graph, "next"))!;
+    expect((next.data as { docImages: unknown }).docImages).toEqual([
+      shot("a", "above"),
+      shot("b", "above"),
+      shot("c", "above"),
+    ]);
+  });
+
+  test("images the agent reads are a setting plain text can't keep; screenshots for people are not", () => {
+    const shot = { file_id: "file_a", caption: null, placement: "block" };
+    const graph = graphOf([
+      code("people", "agent", { doc_images: [shot] }),
+      code("agent", null, { prompt_images: [shot] }),
+    ]);
+    const node = (label: string) =>
+      graph.nodes.find((n) => n.id === idOf(graph, label))!;
+    expect(hasSettingsBeyondText(node("people"))).toBe(false);
+    expect(hasSettingsBeyondText(node("agent"))).toBe(true);
+  });
+
+  test("a duplicated step merged back into a note lists each screenshot once", () => {
+    const shot = { file_id: "file_a", caption: null, placement: "above" };
+    const graph = graphOf([
+      code("copy", "next", { doc_images: [shot] }),
+      code("next", null, { prompt: "Send it", doc_images: [shot] }),
+    ]);
+    const result = toNote(graph, idOf(graph, "copy"))!;
+    const next = result.graph.nodes.find((n) => n.id === idOf(graph, "next"))!;
+    expect((next.data as { docImages: unknown }).docImages).toEqual([shot]);
+  });
+
+  test("a switch turned off from its on-by-default setting counts as a setting", () => {
+    const graph = graphOf([
+      block("http_request", "fetch", null, { follow_redirects: false }),
+      block("http_request", "untouched", null),
+    ]);
+    const node = (label: string) =>
+      graph.nodes.find((n) => n.id === idOf(graph, label))!;
+    expect(hasSettingsBeyondText(node("fetch"))).toBe(true);
+    expect(hasSettingsBeyondText(node("untouched"))).toBe(false);
   });
 });
 

@@ -3,12 +3,18 @@ import { useCallback } from "react";
 import { ClockIcon } from "@radix-ui/react-icons";
 import { usePostHog } from "posthog-js/react";
 
+import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
 import { StreamStatusPanel } from "@/routes/streaming/StreamDiagnostics";
 import type { StreamState } from "@/routes/streaming/streamState";
 import { usePageSlots } from "@/store/PageSlots";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
-import { runStartupPlaceholder } from "./browserPaneView";
+import { runStarting, runStartupPlaceholder } from "./browserPaneView";
+import {
+  BROWSER_START_FAILURE_MESSAGES,
+  BrowserStartFailureActions,
+  useBrowserStartFailure,
+} from "./browserStartFailure";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { RunLiveStream } from "./runview/RunLiveStream";
@@ -29,12 +35,22 @@ export function BrowserTab() {
     visuals,
     runId,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
+    runningBrowserSessionId,
   } = useBrowserPaneView();
+  const startFailure = useBrowserStartFailure();
   const postHog = usePostHog();
-  const { firstRunWaitCard: FirstRunWaitCard } = usePageSlots();
+  const {
+    firstRunWaitCard: FirstRunWaitCard,
+    machineBrowserPanel: MachineBrowserPanel,
+  } = usePageSlots();
+  const showsComputer = useStudioBrowserStore((s) => s.showsComputer);
   const setRunStreamState = useStudioBrowserStore((s) => s.setRunStreamState);
+  const setRunningBrowserStreamState = useStudioBrowserStore(
+    (s) => s.setEmberRunningBrowserStreamState,
+  );
 
   const {
     workflowRun,
@@ -70,20 +86,32 @@ export function BrowserTab() {
     [runId, setRunStreamState],
   );
 
+  const onRunningBrowserStreamStateChange = useCallback(
+    (state: StreamState) => {
+      if (runningBrowserSessionId) {
+        setRunningBrowserStreamState(state, runningBrowserSessionId);
+      }
+    },
+    [runningBrowserSessionId, setRunningBrowserStreamState],
+  );
+
   // A running run outside the debug session streams through its own per-run
   // socket; everything else lives on the shared debug-session singleton.
   // (The runId check re-narrows for TS; "run" already implies it.)
   const showRunStream = liveSurface === "run" && runId != null;
 
   return (
-    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-950">
+    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-elevation1">
       {view === "live" ? (
-        showRunStream ? (
+        liveSurface === "starting" ? (
+          <StreamStatusPanel diagnostic={runStarting(showsComputer)} />
+        ) : showRunStream ? (
           workflowRun && runIsRetryWaiting(workflowRun) ? (
             <StreamStatusPanel
               diagnostic={{
                 title: "Retry pending",
-                detail: "The browser reconnects when the next attempt starts.",
+                detail:
+                  "The live view reconnects when the next attempt starts.",
                 pending: true,
               }}
             />
@@ -91,9 +119,9 @@ export function BrowserTab() {
             // Mounting the stream while the run is still queued opens a
             // socket the backend never feeds; wait until it actually runs.
             <StreamStatusPanel
-              diagnostic={runStartupPlaceholder(workflowRun)}
+              diagnostic={runStartupPlaceholder(workflowRun, showsComputer)}
               footer={
-                FirstRunWaitCard ? (
+                FirstRunWaitCard && !showsComputer ? (
                   <FirstRunWaitCard phase="run_provisioning" />
                 ) : undefined
               }
@@ -105,6 +133,29 @@ export function BrowserTab() {
               browserSessionId={workflowRun?.browser_session_id ?? null}
               interactive={isPaused}
               onStreamStateChange={onRunStreamStateChange}
+            />
+          )
+        ) : liveSurface === "selected" && runningBrowserSessionId ? (
+          <BrowserSessionStream
+            key={runningBrowserSessionId}
+            browserSessionId={runningBrowserSessionId}
+            onStreamStateChange={onRunningBrowserStreamStateChange}
+            centered
+          />
+        ) : startFailure ? (
+          <StreamStatusPanel
+            diagnostic={{
+              title: BROWSER_START_FAILURE_MESSAGES[startFailure.kind],
+            }}
+          >
+            <BrowserStartFailureActions failure={startFailure} />
+          </StreamStatusPanel>
+        ) : debugBrowserSessionId && debugMachineId ? (
+          MachineBrowserPanel ? (
+            <MachineBrowserPanel machineId={debugMachineId} />
+          ) : (
+            <StreamStatusPanel
+              diagnostic={{ title: "The browser is open on your machine." }}
             />
           )
         ) : debugBrowserSessionId ? (

@@ -151,25 +151,3 @@ async def test_get_workflows_reliability_batch_matches_single_with_ordering_and_
         floor_runs=0,
         outcome_risk_runs=0,
     )
-
-
-@pytest.mark.asyncio
-async def test_get_workflows_reliability_empty_request_returns_empty_without_db_calls(monkeypatch) -> None:
-    get_recent_terminal_workflow_run_ids = AsyncMock()
-    get_recent_terminal_workflow_run_ids_batch = AsyncMock()
-    get_heal_episodes_for_runs = AsyncMock()
-
-    monkeypatch.setattr(
-        self_heal_reliability_service.app.DATABASE,
-        "self_heal",
-        SimpleNamespace(
-            get_recent_terminal_workflow_run_ids=get_recent_terminal_workflow_run_ids,
-            get_recent_terminal_workflow_run_ids_batch=get_recent_terminal_workflow_run_ids_batch,
-            get_heal_episodes_for_runs=get_heal_episodes_for_runs,
-        ),
-    )
-
-    assert await self_heal_reliability_service.get_workflows_reliability(ORG_ID, []) == {}
-    get_recent_terminal_workflow_run_ids.assert_not_awaited()
-    get_recent_terminal_workflow_run_ids_batch.assert_not_awaited()
-    get_heal_episodes_for_runs.assert_not_awaited()

@@ -19,17 +19,22 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Literal, Sequence
+from urllib.parse import urlsplit
 
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.url_validators import validate_fetch_url
-from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame
+from skyvern.webeye.http_interception import http_interception
+from skyvern.webeye.navigation import revalidate_redirect_chain
+from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame, ensure_png_bytes
 
 from .guards import CREDENTIAL_HINT, GuardError, validate_wait_until
 from .js_dispatch import under_action_deadline
+from .localhost import is_localhost_url
 from .page_change import is_page_change_error
 from .perception_telemetry import track_perception_probe
 
@@ -42,7 +47,7 @@ _SKYVERN_PAGE_MODULE = "skyvern.core.script_generations.skyvern_page"
 
 
 def is_skyvern_page(page: Any) -> bool:
-    # Importing skyvern_page loads the whole server graph, and an instance cannot exist before its module does.
+    # Importing skyvern_page costs time and memory at boot, and an instance cannot exist before its module does.
     module = sys.modules.get(_SKYVERN_PAGE_MODULE)
     return module is not None and isinstance(page, module.SkyvernPage)
 
@@ -136,9 +141,8 @@ _COORDINATE_PASSWORD_TARGET_JS = """
 """
 
 LOCALHOST_RECOVERY_HINT = (
-    "Run `pip install skyvern && skyvern browser serve --tunnel` to bridge "
-    "your local dev server to a cloud browser via ngrok. "
-    "Or use `local=true` in skyvern_browser_session_create for a local browser."
+    "This browser session can't open localhost URLs. If the MCP server runs on your own machine, use `local=true` in "
+    "skyvern_browser_session_create so its local browser can reach your dev server."
 )
 
 
@@ -234,12 +238,25 @@ async def do_navigate(
     except SkyvernHTTPException as e:
         raise GuardError(str(e), "Use a valid public HTTP(S) URL") from e
 
+    def validate_redirect(hop_url: str) -> None:
+        if can_access_localhost and is_localhost_url(hop_url):
+            return
+        validate_fetch_url(hop_url)
+
+    # SkyvernPage.goto would check the address again without the localhost exception.
+    open_url = page._goto_checked_url if settings.ENABLE_URL_VALIDATION and is_skyvern_page(page) else page.goto
+
     # Commit first so a navigation that never reaches the document still fails, then wait for
     # the requested lifecycle state separately: a page whose `load` never fires is navigated,
     # not failed, and reporting the weaker state beats a false failure on a usable page.
     started = time.monotonic()
     async with under_action_deadline(budget_ms=timeout if timeout > 0 else None):
-        await page.goto(validated_url, timeout=timeout, wait_until="commit")
+        response = await open_url(validated_url, timeout=timeout, wait_until="commit")
+        if settings.ENABLE_URL_VALIDATION:
+            try:
+                await revalidate_redirect_chain(response, validate_redirect, open_url)
+            except BlockedHost as e:
+                raise GuardError(str(e), "Use a public HTTP(S) URL") from e
         requested = wait_until or "load"
         load_state = "commit"
         if requested != "commit":
@@ -310,7 +327,8 @@ async def do_screenshot(
             restore.add_done_callback(_CURSOR_RESTORES.discard)
             if not cancelled:
                 await restore
-    return ScreenshotResult(data=data, full_page=full_page, viewport_css_px=viewport_css_px)
+    png = await asyncio.to_thread(ensure_png_bytes, data)
+    return ScreenshotResult(data=png, full_page=full_page, viewport_css_px=viewport_css_px)
 
 
 async def _viewport_css_px(page: Any) -> tuple[int, int] | None:
@@ -729,7 +747,7 @@ async def do_network_route(
     mock_body: str | None = None,
     mock_content_type: str | None = None,
 ) -> NetworkRouteResult:
-    """Register a route handler on the Playwright page and track in SessionState."""
+    """Register owned Fetch interception for the page and track it in SessionState."""
 
     async def _handler(route: Any) -> None:
         try:
@@ -741,6 +759,29 @@ async def do_network_route(
                     headers["content-type"] = mock_content_type
                 elif mock_body is not None:
                     headers["content-type"] = "application/json"
+                request = route.request
+                request_headers = {name.lower(): value for name, value in request.headers.items()}
+                origin = request_headers.get("origin")
+                target = urlsplit(request.url)
+                if (
+                    origin
+                    and target.scheme in {"http", "https"}
+                    and origin.strip() != f"{target.scheme}://{target.netloc}"
+                ):
+                    cors_headers = {
+                        "access-control-allow-origin": origin,
+                        "access-control-allow-credentials": "true",
+                        "vary": "Origin",
+                    }
+                    if request.method == "OPTIONS" and "access-control-request-method" in request_headers:
+                        cors_headers["access-control-allow-methods"] = request_headers["access-control-request-method"]
+                        if "access-control-request-headers" in request_headers:
+                            cors_headers["access-control-allow-headers"] = request_headers[
+                                "access-control-request-headers"
+                            ]
+                        await route.fulfill(status=204, headers=cors_headers, body="")
+                        return
+                    headers.update(cors_headers)
                 await route.fulfill(
                     status=mock_status,
                     headers=headers if headers else None,
@@ -756,16 +797,15 @@ async def do_network_route(
 
     page_id = id(raw_page)
     page_routes = state.active_routes.setdefault(page_id, set())
+    owner = http_interception(raw_page.context)
+    state._http_interceptors.add(owner)
 
     # Re-register: unroute existing handler for this pattern first
     if url_pattern in page_routes:
-        try:
-            await raw_page.unroute(url_pattern)
-            page_routes.discard(url_pattern)
-        except Exception:
-            pass
+        await owner.unroute_page(raw_page, url_pattern)
+        page_routes.discard(url_pattern)
 
-    await raw_page.route(url_pattern, _handler)
+    await owner.route_page(raw_page, url_pattern, _handler)
     page_routes.add(url_pattern)
 
     return NetworkRouteResult(
@@ -781,7 +821,7 @@ async def do_network_unroute(raw_page: Any, state: Any, url_pattern: str) -> Net
     page_routes = state.active_routes.get(page_id, set())
     removed = url_pattern in page_routes
     if removed:
-        await raw_page.unroute(url_pattern)
+        await http_interception(raw_page.context).unroute_page(raw_page, url_pattern)
         page_routes.discard(url_pattern)
 
     return NetworkUnrouteResult(

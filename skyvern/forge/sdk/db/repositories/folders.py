@@ -11,7 +11,7 @@ from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.models import BrowserRecordingModel, FolderModel, WorkflowModel, WorkflowScheduleModel
 from skyvern.forge.sdk.db.protocols import WorkflowReader
-from skyvern.forge.sdk.db.utils import convert_to_workflow
+from skyvern.forge.sdk.db.utils import convert_to_workflow, escape_like_term
 from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 
@@ -82,11 +82,11 @@ class FoldersRepository(BaseRepository):
                 stmt = stmt.where(FolderModel.folder_id.in_(accessible_folder_ids))
 
             if search_query:
-                search_pattern = f"%{search_query}%"
+                search_pattern = f"%{escape_like_term(search_query)}%"
                 stmt = stmt.filter(
                     or_(
-                        FolderModel.title.ilike(search_pattern),
-                        FolderModel.description.ilike(search_pattern),
+                        FolderModel.title.ilike(search_pattern, escape="\\"),
+                        FolderModel.description.ilike(search_pattern, escape="\\"),
                     )
                 )
 

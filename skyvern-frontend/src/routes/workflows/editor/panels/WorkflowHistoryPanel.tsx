@@ -136,7 +136,7 @@ function WorkflowHistoryPanelContent({
           onClick={handleCompare}
           disabled={!canCompare || isLoading}
         >
-          Visual Compare
+          Compare
         </Button>
       </div>
 
@@ -204,6 +204,7 @@ function WorkflowHistoryPanelContent({
                             <div className="min-w-0 flex-1">
                               <WorkflowCreatorLabel
                                 createdBy={workflow.edited_by}
+                                placeholder="-"
                               />
                             </div>
                           </div>

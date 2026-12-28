@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
-from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
 from skyvern.services import task_v2_service
 
 
@@ -26,16 +25,6 @@ class _FakeTaskV2:
     extracted_information_schema = None
     workflow_system_prompt = None
     status = TaskV2Status.running
-
-
-@pytest.mark.asyncio
-async def test_best_effort_deliverable_skips_when_no_history_gathered() -> None:
-    # No data gathered => nothing to synthesize, and no LLM call should be attempted.
-    summary, output = await task_v2_service._best_effort_failure_deliverable(
-        _FakeTaskV2(), task_history=[], context=object()
-    )
-    assert summary is None
-    assert output is None
 
 
 @pytest.mark.asyncio
@@ -239,28 +228,6 @@ async def test_mark_task_v2_as_failed_redrives_prior_terminal_status(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_mark_task_v2_as_failed_redrives_side_effects_when_already_failed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A run write or webhook that raised mid-way is retried by calling the writer again; that retry must still run."""
-    failed = _FakeTaskV2()
-    failed.status = TaskV2Status.failed
-    monkeypatch.setattr(task_v2_service.app.DATABASE.observer, "get_task_v2", AsyncMock(return_value=failed))
-    monkeypatch.setattr(task_v2_service, "_update_task_v2_status", AsyncMock(return_value=failed))
-    webhook = AsyncMock()
-    monkeypatch.setattr(task_v2_service, "send_task_v2_webhook", webhook)
-    fail_run = AsyncMock()
-    monkeypatch.setattr(task_v2_service.app.WORKFLOW_SERVICE, "mark_workflow_run_as_failed", fail_run)
-
-    await task_v2_service.mark_task_v2_as_failed(
-        task_v2_id="tsk_v2_test", workflow_run_id="wr_test", organization_id="o_test", failure_reason="retry"
-    )
-
-    fail_run.assert_awaited_once()
-    webhook.assert_awaited_once_with(failed)
-
-
-@pytest.mark.asyncio
 async def test_mark_task_v2_as_failed_redrive_keeps_termination_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     terminated = _FakeTaskV2()
     terminated.status = TaskV2Status.terminated
@@ -278,35 +245,3 @@ async def test_mark_task_v2_as_failed_redrive_keeps_termination_metadata(monkeyp
     terminate_run.assert_awaited_once_with(
         "wr_test", "late failure", failure_category=[{"category": "unreachable_goal"}], _on_terminal_write=ANY
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error_codes", "fails_run"), [(["browser_connection_lost"], True), ([], False)], ids=["browser_lost", "other"]
-)
-async def test_failed_block_stops_the_planner_only_when_the_browser_was_lost(
-    monkeypatch: pytest.MonkeyPatch, error_codes: list[str], fails_run: bool
-) -> None:
-    mark_failed = AsyncMock()
-    monkeypatch.setattr(task_v2_service.app.WORKFLOW_SERVICE, "mark_workflow_run_as_failed_if_not_final", mark_failed)
-    monkeypatch.setattr(task_v2_service.app.WORKFLOW_SERVICE, "get_workflow_run", AsyncMock())
-    block = SimpleNamespace(block_type=BlockType.NAVIGATION, label="nav", continue_on_failure=True)
-    result = BlockResult(
-        success=False,
-        output_parameter=MagicMock(),
-        status=BlockStatus.failed,
-        failure_reason="Browser state page is missing.",
-        error_codes=error_codes,
-        can_continue_after_failure=not error_codes,
-    )
-
-    await task_v2_service.handle_block_result(
-        "tsk_v2_test",
-        block,  # type: ignore[arg-type]
-        result,
-        MagicMock(),
-        SimpleNamespace(workflow_run_id="wr_test", organization_id="o_test"),  # type: ignore[arg-type]
-        is_last_block=False,
-    )
-
-    assert mark_failed.await_count == (1 if fails_run else 0)

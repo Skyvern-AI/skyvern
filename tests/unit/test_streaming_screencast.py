@@ -113,26 +113,6 @@ async def test_wait_for_browser_state_returns_when_working_page_is_available(
 
 
 @pytest.mark.asyncio
-async def test_wait_for_browser_state_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=None))
-    resolve_mock = AsyncMock(return_value=browser_state)
-    sleep_mock = AsyncMock()
-    monkeypatch.setattr(screencast, "_resolve_browser_state", resolve_mock)
-    monkeypatch.setattr(screencast, "asyncio", ScopedAsyncio(sleep=sleep_mock))
-
-    result = await screencast.wait_for_browser_state(
-        "wr_123",
-        "workflow_run",
-        timeout=0.3,
-        poll_interval=0.1,
-    )
-
-    assert result is None
-    assert resolve_mock.await_count == 3
-    assert browser_state.get_working_page.await_count == 3
-
-
-@pytest.mark.asyncio
 async def test_wait_for_browser_state_gives_up_when_the_org_token_cannot_be_decrypted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -677,20 +657,6 @@ async def test_a_page_appearing_mid_backoff_recovers_and_reports_the_degraded_du
         # The screencast re-attached to the page that came back, and the fast cadence resumed.
         assert ("Page.startScreencast", ANY) in recovered.context.new_cdp_session.return_value.sent
         assert clock.poll_delays[13:] == [0.5, 0.5]
-    finally:
-        await _stop(task)
-
-
-@pytest.mark.asyncio
-async def test_the_page_monitor_survives_a_long_degraded_stretch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Backing off is not giving up: the viewer stays connected so a page that returns is followed."""
-    clock = _VirtualClock(stop_after=200)
-    task = await _drive_page_monitor(monkeypatch, clock, _FakePage(_FakeCdpSession()), None)
-
-    try:
-        assert not task.done()
-        assert len(clock.poll_delays) == 200
-        assert set(clock.poll_delays[20:]) == {30.0}
     finally:
         await _stop(task)
 

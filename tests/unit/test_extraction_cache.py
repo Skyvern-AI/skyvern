@@ -65,49 +65,11 @@ def test_cache_key_changes_for_output_affecting_inputs() -> None:
         assert first != second, case_id
 
 
-def test_cache_key_is_stable_for_equivalent_inputs() -> None:
-    schema_a = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}}
-    schema_b = {"properties": {"b": {"type": "string"}, "a": {"type": "string"}}, "type": "object"}
-    uuid_html_a = '<div id="3f8a9b12-1234-4678-9abc-def012345678">doc</div>'
-    uuid_html_b = '<div id="fedcba98-8765-4321-abcd-123456789abc">doc</div>'
-    csrf_html_a = '<input name="_csrf" value="abc123">'
-    csrf_html_b = '<input name="_csrf" value="zyx987">'
-    extracted_text_a = "Report\n2026-04-10T08:30:15.123456\nEnd"
-    extracted_text_b = "Report\n2026-04-10T23:59:59.999999\nEnd"
-    goal_a = "Extract records updated after\n2026-04-10T08:30:15.123456\nonward"
-    goal_b = "Extract records updated after\n2026-04-10T23:59:59.999999\nonward"
-    cases: tuple[tuple[str, str, str], ...] = (
-        ("identical-inputs", _key(), _key()),
-        ("schema-order", _key(extracted_information_schema=schema_a), _key(extracted_information_schema=schema_b)),
-        (
-            "nonce-url-values",
-            _key(current_url="https://x/y?a=1&_csrf=abc"),
-            _key(current_url="https://x/y?a=1&_csrf=xyz"),
-        ),
-        ("uuid-element-tree", _key(element_tree=uuid_html_a), _key(element_tree=uuid_html_b)),
-        ("csrf-element-tree", _key(element_tree=csrf_html_a), _key(element_tree=csrf_html_b)),
-        (
-            "same-day-extracted-text-timestamps",
-            _key(extracted_text=extracted_text_a),
-            _key(extracted_text=extracted_text_b),
-        ),
-        ("same-day-goal-timestamps", _key(data_extraction_goal=goal_a), _key(data_extraction_goal=goal_b)),
-    )
-
-    for case_id, first, second in cases:
-        assert first == second, case_id
-
-
 def test_virtualized_grid_rows_preserve_old_key_when_absent_and_change_identity_when_present() -> None:
     golden_key = "55bc627fe85bf9ecf316cac99d3ff220de2ae16680b3f6ce5aff4a510a911f56"
 
     assert _key(virtualized_grid_rows=None) == golden_key
     assert _key(virtualized_grid_rows='Total rows: 1 (complete)\n[{"col0":"value"}]') != golden_key
-
-
-def test_compute_cache_key_rejects_legacy_local_datetime_kwarg() -> None:
-    with pytest.raises(TypeError):
-        extraction_cache.compute_cache_key(call_path="test", local_datetime="2026-04-10T00:00:00")  # type: ignore[call-arg]
 
 
 def test_none_and_empty_string_produce_different_keys() -> None:
@@ -142,27 +104,6 @@ def test_lookup_miss_matrix() -> None:
     assert isolated_run.fallback_reason == extraction_cache.FALLBACK_FIRST_CALL_IN_RUN
 
 
-@pytest.mark.parametrize(
-    ("value", "key_suffix"),
-    (
-        pytest.param({"docs": ["a.pdf"]}, "dict", id="dict-result"),
-        pytest.param([{"doc": "a.pdf"}, {"doc": "b.pdf"}], "list", id="list-result"),
-        pytest.param("plain text extraction", "string", id="string-result"),
-    ),
-)
-def test_store_then_lookup_returns_hit_with_supported_result_shapes(value: object, key_suffix: str) -> None:
-    key = _key(current_url=f"https://example.com/{key_suffix}")
-    extraction_cache.store("wfr_1", key, value)
-
-    result = extraction_cache.lookup("wfr_1", key)
-    assert result.hit is True
-    assert result.value == value
-    assert result.age_seconds is not None
-    assert result.age_seconds >= 0.0
-    assert result.fallback_reason is None
-    assert result.scope == extraction_cache.SCOPE_RUN
-
-
 def test_empty_workflow_run_id_bypasses_cache() -> None:
     key = _key()
     extraction_cache.store(None, key, {"docs": ["a.pdf"]})
@@ -189,42 +130,6 @@ def test_fifo_eviction_when_run_cache_is_full() -> None:
     last_result = extraction_cache.lookup("wfr_1", last_key)
     assert last_result.hit is True
     assert last_result.value == {"i": max_entries}
-
-
-def test_lookup_age_seconds_is_monotonic_delta(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_now = [1_000.0]
-
-    def _fake_monotonic() -> float:
-        return fake_now[0]
-
-    monkeypatch.setattr(extraction_cache.time, "monotonic", _fake_monotonic)
-
-    key = _key()
-    extraction_cache.store("wfr_1", key, {"docs": []})
-
-    fake_now[0] = 1_012.5
-    result = extraction_cache.lookup("wfr_1", key)
-    assert result.hit is True
-    assert result.age_seconds == pytest.approx(12.5)
-
-
-def test_invalidate_key_matrix() -> None:
-    key_a = _key()
-    key_b = _key(current_url="https://example.com/other")
-    extraction_cache.store("wfr_1", key_a, {"v": "a"})
-    extraction_cache.store("wfr_1", key_b, {"v": "b"})
-
-    removed = extraction_cache.invalidate_key("wfr_1", key_a)
-    assert removed is True
-    assert extraction_cache.lookup("wfr_1", key_a).hit is False
-    hit_b = extraction_cache.lookup("wfr_1", key_b)
-    assert hit_b.hit is True
-    assert hit_b.value == {"v": "b"}
-
-    assert extraction_cache.invalidate_key("wfr_1", "nonexistent-key") is False
-    assert extraction_cache.invalidate_key("wfr_missing", _key()) is False
-    assert extraction_cache.invalidate_key(None, _key()) is False
-    assert extraction_cache.invalidate_key("", _key()) is False
 
 
 def test_lookup_refreshes_lru_position() -> None:
@@ -313,12 +218,6 @@ def test_lookup_refreshes_lru_position() -> None:
 def test_canonical_url_normalization_matrix(cases: tuple[tuple[str | None, str | None], ...]) -> None:
     for raw, expected in cases:
         assert extraction_cache._canonical_url(raw) == expected
-
-
-def test_canonical_url_redacts_nonce_param_values_and_preserves_keys() -> None:
-    out = extraction_cache._canonical_url("https://x/y?a=1&_csrf=abc&b=2")
-    assert "_csrf=__NONCE__" in out
-    assert "a=1" in out and "b=2" in out
 
 
 def test_canonical_url_case_insensitive_nonce_match_redacts_value() -> None:

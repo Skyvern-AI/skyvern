@@ -5,7 +5,10 @@ import typing
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
 from .aws_secret_parameter import AwsSecretParameter
+from .email_body_format import EmailBodyFormat
+from .email_transport import EmailTransport
 from .output_parameter import OutputParameter
+from .send_email_block_credential_source import SendEmailBlockCredentialSource
 
 
 class SendEmailBlock(UniversalBaseModel):
@@ -33,11 +36,19 @@ class SendEmailBlock(UniversalBaseModel):
     recipients: typing.List[str]
     subject: str
     body: str
+    body_format: typing.Optional[EmailBodyFormat] = None
     file_attachments: typing.Optional[typing.List[str]] = None
     custom_smtp_host: typing.Optional[str] = None
     custom_smtp_port: typing.Optional[int] = None
     custom_smtp_username: typing.Optional[str] = None
     custom_smtp_password: typing.Optional[str] = None
+    transport: typing.Optional[EmailTransport] = None
+    credential_id: typing.Optional[str] = None
+    credential_source: typing.Optional[SendEmailBlockCredentialSource] = None
+    connection_id: typing.Optional[str] = None
+    reply_to_message_id: typing.Optional[str] = None
+    cc: typing.Optional[typing.List[str]] = None
+    bcc: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

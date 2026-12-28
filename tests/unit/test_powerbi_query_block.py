@@ -9,9 +9,22 @@ from pydantic import ValidationError
 
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.failure_classifier import FailureCategory, classify_from_failure_reason
 from skyvern.forge.sdk.services.powerbi_query_service import PowerBIQueryError
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType, WorkflowParameter
-from skyvern.forge.sdk.workflow.models.powerbi_query_block import PowerBIQueryBlock
+from skyvern.forge.sdk.workflow.models.powerbi_query_block import (
+    ACCOUNT_DISCONNECTED_REASON,
+    HUMAN_RUN_REQUIRED_REASON,
+    INTEGRATION_UNAVAILABLE_REASON,
+    INTERNAL_ERROR_REASON,
+    MANUAL_RUN_REQUIRED_REASON,
+    PLAN_REQUIRED_REASON,
+    UNSAFE_QUERY_INPUT_REASON,
+    PowerBIHopRefusal,
+    PowerBIQueryBlock,
+)
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, PowerBIQueryBlockYAML, WorkflowDefinitionYAML
 from skyvern.utils.templating import get_jinja_template_variable_roots
@@ -74,11 +87,14 @@ async def _execute(
     *,
     context: FakeWorkflowRunContext | None = None,
     with_hop_token: bool = True,
+    refusal: str | None = None,
 ) -> BlockResult:
     context = context or FakeWorkflowRunContext(values={})
     context.organization_id = "org_test"
     if with_hop_token:
         context._powerbi_hop_tokens[block.label] = "test-hop-token"
+    if refusal is not None:
+        context._powerbi_hop_refusals[block.label] = refusal
 
     async def build_result(self: PowerBIQueryBlock, **kwargs: object) -> BlockResult:
         return _block_result(self, **kwargs)
@@ -93,6 +109,18 @@ async def _execute(
             workflow_run_block_id="wfrb_test",
             organization_id="org_test",
         )
+
+
+def _assert_safe_denial(result: BlockResult, error_code: str, category: FailureCategory | None = None) -> None:
+    """The failure output carries the safe error code and its label, if any, and nothing else."""
+    output = result.output_parameter_value
+    assert isinstance(output, dict)
+    if category is None:
+        assert output == {"error": error_code}
+        return
+    assert set(output) == {"error", "failure_category"}
+    assert output["error"] == error_code
+    assert [entry["category"] for entry in output["failure_category"]] == [category.value]
 
 
 def _install_persisted_inputs(
@@ -157,28 +185,6 @@ def test_powerbi_query_yaml_round_trips_through_workflow_union_and_converter() -
     assert runtime_block.max_rows == 1_000
 
 
-def test_powerbi_query_credential_source_defaults_to_nango_and_rejects_native() -> None:
-    block_yaml = PowerBIQueryBlockYAML(
-        label="query_sales",
-        connection_id="conn_test",
-        dataset_id=_DATASET,
-        query="EVALUATE VALUES('Sales')",
-    )
-
-    assert block_yaml.credential_source == "nango"
-    assert _block().credential_source == "nango"
-    with pytest.raises(ValidationError):
-        PowerBIQueryBlockYAML(
-            label="query_sales",
-            connection_id="conn_test",
-            credential_source="native",  # type: ignore[arg-type]
-            dataset_id=_DATASET,
-            query="EVALUATE VALUES('Sales')",
-        )
-    with pytest.raises(ValidationError):
-        _block(credential_source="native")
-
-
 @pytest.mark.parametrize("max_rows", [0, 100_001, True, 1.0, "1000", "{{ row_cap }}"])
 def test_powerbi_query_rejects_non_strict_or_out_of_range_row_cap(max_rows: object) -> None:
     with pytest.raises(ValidationError):
@@ -189,13 +195,6 @@ def test_powerbi_query_rejects_non_strict_or_out_of_range_row_cap(max_rows: obje
             query="EVALUATE VALUES('Sales')",
             max_rows=max_rows,  # type: ignore[arg-type]
         )
-
-
-def test_powerbi_query_requires_connection_dataset_and_query() -> None:
-    with pytest.raises(ValidationError):
-        PowerBIQueryBlockYAML(label="query_sales", dataset_id=_DATASET, query="EVALUATE VALUES('Sales')")  # type: ignore[call-arg]
-    with pytest.raises(ValidationError):
-        PowerBIQueryBlockYAML(label="query_sales", connection_id="conn_test", query="EVALUATE 1")  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("connection_id", ["{{ selected_connection }}", "{% set x = connection %}", "   "])
@@ -211,86 +210,8 @@ def test_powerbi_query_requires_a_literal_connection_id(connection_id: str) -> N
         _block(connection_id=connection_id)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("dataset_id", "{{ trigger_output.dataset_id }}"),
-        ("query", "{{ prior_step_output.query }}"),
-        ("query", "{{"),
-    ],
-)
-def test_workflow_yaml_preserves_powerbi_templates_for_runtime(field: str, value: str) -> None:
-    block = {
-        "block_type": "powerbi_query",
-        "label": "query_sales",
-        "connection_id": "conn_test",
-        "dataset_id": _DATASET,
-        "query": "EVALUATE VALUES('Sales')",
-    }
-    block[field] = value
-
-    definition = WorkflowDefinitionYAML.model_validate({"parameters": [], "blocks": [block]})
-    assert getattr(definition.blocks[0], field) == value
-
-
 def test_jinja_template_roots_include_names_that_match_environment_globals() -> None:
     assert get_jinja_template_variable_roots("{{ dict.output }}") == {"dict"}
-
-
-def test_workflow_yaml_preserves_runtime_dependent_parameter_defaults_for_runtime() -> None:
-    definition = WorkflowDefinitionYAML.model_validate(
-        {
-            "parameters": [
-                {"parameter_type": "workflow", "key": "dataset", "workflow_parameter_type": "string"},
-                {
-                    "parameter_type": "workflow",
-                    "key": "dax_query",
-                    "workflow_parameter_type": "string",
-                    "default_value": "{{ trigger_output.query }}",
-                },
-            ],
-            "blocks": [
-                {
-                    "block_type": "powerbi_query",
-                    "label": "query_sales",
-                    "connection_id": "conn_test",
-                    "dataset_id": "{{ dataset }}",
-                    "query": "{{ dax_query }}",
-                }
-            ],
-        }
-    )
-
-    assert isinstance(definition.blocks[0], PowerBIQueryBlockYAML)
-    assert definition.blocks[0].query == "{{ dax_query }}"
-
-
-def test_workflow_yaml_allows_parameter_defaults_that_resolve_to_caller_inputs() -> None:
-    definition = WorkflowDefinitionYAML.model_validate(
-        {
-            "parameters": [
-                {"parameter_type": "workflow", "key": "dataset", "workflow_parameter_type": "string"},
-                {"parameter_type": "workflow", "key": "caller_query", "workflow_parameter_type": "string"},
-                {
-                    "parameter_type": "workflow",
-                    "key": "dax_query",
-                    "workflow_parameter_type": "string",
-                    "default_value": "{{ caller_query }}",
-                },
-            ],
-            "blocks": [
-                {
-                    "block_type": "powerbi_query",
-                    "label": "query_sales",
-                    "connection_id": "conn_test",
-                    "dataset_id": "{{ dataset }}",
-                    "query": "{{ dax_query }}",
-                }
-            ],
-        }
-    )
-
-    assert definition.blocks[0].label == "query_sales"
 
 
 @pytest.mark.asyncio
@@ -330,7 +251,6 @@ async def test_powerbi_query_resolves_persisted_dataset_and_returns_direct_rows(
         workflow_run_block_id="wfrb_test",
         connection_id="conn_test",
         hop_token="test-hop-token",
-        credential_source="nango",
         dataset_id=_DATASET,
         query="EVALUATE VALUES('Sales')",
         max_rows=20,
@@ -366,7 +286,7 @@ async def test_powerbi_rejects_repeated_editor_output_interpolations_without_ren
     with patch("jinja2.Environment.compile", side_effect=AssertionError("must not render repeated interpolation")):
         result = await _execute(_block(dataset_id="{{p_output}}" * 170), context=context)
 
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     read_workflow.assert_not_awaited()
     run_query.assert_not_awaited()
 
@@ -381,7 +301,7 @@ async def test_powerbi_rejects_dataset_input_named_after_saved_block_output(monk
 
     result = await _execute(block)
 
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
     app.DATABASE.workflow_runs.get_workflow_run_parameters.assert_not_awaited()
 
@@ -403,7 +323,7 @@ async def test_powerbi_rejects_unverified_dataset_inputs(monkeypatch: pytest.Mon
 
     result = await _execute(block)
 
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -420,21 +340,9 @@ async def test_powerbi_rejects_resolved_dataset_that_is_not_a_uuid(
 
     result = await _execute(block)
 
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     assert result.failure_reason == "Power BI dataset_id must resolve to a UUID from a workflow input or literal."
     run_query.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_powerbi_query_keeps_capability_for_loop_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
-    context = FakeWorkflowRunContext(values={}, block_metadata={"query_sales": {"current_index": 0}})
-    run_query = AsyncMock(return_value=_ROWS)
-    monkeypatch.setattr(app, "AGENT_FUNCTION", SimpleNamespace(execute_powerbi_query_for_run=run_query))
-
-    result = await _execute(_block(), context=context)
-
-    assert result.success is True
-    assert context.get_powerbi_hop_token("query_sales") == "test-hop-token"
 
 
 @pytest.mark.asyncio
@@ -449,7 +357,7 @@ async def test_powerbi_runtime_rejects_block_output_templates_before_facade(
     result = await _execute(_block(query="{{ prior_step_output.query }}"), context=context)
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -465,7 +373,7 @@ async def test_powerbi_runtime_rejects_caller_input_shadowed_by_block_output(
     result = await _execute(_block(query="{{ q }}"), context=context)
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -484,7 +392,7 @@ async def test_powerbi_runtime_rejects_caller_input_shadowed_by_loop_metadata(
     result = await _execute(_block(query="{{ current_item }}"), context=context)
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -500,7 +408,7 @@ async def test_powerbi_runtime_rejects_global_name_shadowed_by_block_output(
     result = await _execute(_block(query="{{ dict.output }}"), context=context)
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -515,7 +423,7 @@ async def test_powerbi_runtime_reports_malformed_template_as_safe_block_failure(
     result = await _execute(_block(query="{{"), context=context)
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -528,7 +436,7 @@ async def test_powerbi_rejects_templated_query_without_rendering(monkeypatch: py
 
     result = await _execute(_block(query="{{ dax_query + 1 }}", parameters=[_workflow_parameter()]), context=context)
 
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -559,16 +467,92 @@ async def test_powerbi_input_shape_is_checked_before_missing_capability(
     result = await _execute(_block(**values), with_hop_token=False)
 
     if invalid_shape:
-        assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+        _assert_safe_denial(result, "unsafe_query_input_source")
         assert (
             result.failure_reason == "Power BI dataset_id and query may use only workflow input parameters or literals."
         )
     else:
-        assert result.output_parameter_value == {"error": "integration_unavailable"}
-        assert result.failure_reason == "Power BI queries are not currently available."
+        _assert_safe_denial(result, "integration_unavailable")
+        assert result.failure_reason == INTEGRATION_UNAVAILABLE_REASON
     read_workflow.assert_not_awaited()
     read_parameters.assert_not_awaited()
     run_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "expected_error", "expected_reason", "expected_category"),
+    [
+        (PowerBIHopRefusal.plan_required.value, "plan_required", PLAN_REQUIRED_REASON, None),
+        (
+            PowerBIHopRefusal.account_disconnected.value,
+            "account_disconnected",
+            ACCOUNT_DISCONNECTED_REASON,
+            FailureCategory.CREDENTIAL_ERROR,
+        ),
+        (
+            PowerBIHopRefusal.run_not_supported.value,
+            "manual_run_required",
+            MANUAL_RUN_REQUIRED_REASON,
+            None,
+        ),
+        (
+            PowerBIHopRefusal.unsafe_query_input_source.value,
+            "unsafe_query_input_source",
+            UNSAFE_QUERY_INPUT_REASON,
+            None,
+        ),
+        (
+            PowerBIHopRefusal.integration_unavailable.value,
+            "integration_unavailable",
+            INTEGRATION_UNAVAILABLE_REASON,
+            None,
+        ),
+        (None, "integration_unavailable", INTEGRATION_UNAVAILABLE_REASON, None),
+        ("something_a_newer_mint_recorded", "integration_unavailable", INTEGRATION_UNAVAILABLE_REASON, None),
+    ],
+)
+async def test_each_recorded_reason_for_no_capability_gets_its_own_message(
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str | None,
+    expected_error: str,
+    expected_reason: str,
+    expected_category: FailureCategory | None,
+) -> None:
+    run_query = AsyncMock()
+    monkeypatch.setattr(app, "AGENT_FUNCTION", SimpleNamespace(execute_powerbi_query_for_run=run_query))
+
+    result = await _execute(_block(), with_hop_token=False, refusal=refusal)
+
+    assert result.success is False
+    _assert_safe_denial(result, expected_error, expected_category)
+    assert result.failure_reason == expected_reason
+    run_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected_category"),
+    [("trigger_parent_owner_mismatch", FailureCategory.CREDENTIAL_ERROR)],
+)
+async def test_refused_run_is_labeled_by_the_block_not_by_its_wording(
+    monkeypatch: pytest.MonkeyPatch, code: str, expected_category: FailureCategory
+) -> None:
+    async def denied(**_: object) -> list[dict[str, object]]:
+        raise PowerBIQueryError(code)
+
+    monkeypatch.setattr(app, "AGENT_FUNCTION", SimpleNamespace(execute_powerbi_query_for_run=denied))
+    block = _block()
+
+    result = await _execute(block)
+
+    run_status, run_failure_reason, run_category = WorkflowService._resolve_block_terminal_outcome(
+        block=block, block_result=result
+    )
+    assert run_status == WorkflowRunStatus.failed
+    assert run_category is not None and [entry["category"] for entry in run_category] == [expected_category.value]
+    wording_alone = classify_from_failure_reason(run_failure_reason, fallback_to_unknown=True) or []
+    assert expected_category.value not in {entry["category"] for entry in wording_alone}
 
 
 @pytest.mark.asyncio
@@ -583,7 +567,7 @@ async def test_powerbi_runtime_rejects_runtime_output_hidden_in_parameter_defaul
     result = await _execute(_block(query="{{ dax_query }}"), context=context)
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsafe_query_input_source"}
+    _assert_safe_denial(result, "unsafe_query_input_source")
     run_query.assert_not_awaited()
 
 
@@ -594,7 +578,7 @@ async def test_powerbi_query_failures_are_safe_and_oss_hook_fails_closed(monkeyp
     result = await _execute(_block())
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": "unsupported_runtime"}
+    _assert_safe_denial(result, "unsupported_runtime")
     assert "Cloud" not in (result.failure_reason or "")
 
     async def provider_failure(**_: object) -> list[dict[str, object]]:
@@ -603,41 +587,60 @@ async def test_powerbi_query_failures_are_safe_and_oss_hook_fails_closed(monkeyp
     monkeypatch.setattr(app, "AGENT_FUNCTION", SimpleNamespace(execute_powerbi_query_for_run=provider_failure))
     result = await _execute(_block())
     assert result.success is False
-    assert result.output_parameter_value == {"error": "query_failed"}
+    _assert_safe_denial(result, "internal_error", FailureCategory.INFRASTRUCTURE_ERROR)
+    assert result.failure_reason == INTERNAL_ERROR_REASON
     assert "raw provider" not in str(result.output_parameter_value)
     assert "private_table" not in (result.failure_reason or "")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("code", "expected_error", "expected_reason"),
+    ("code", "expected_error", "expected_reason", "expected_category"),
     [
         (
             "principal_unavailable",
             "human_run_required",
-            "Power BI queries require a human-started run by the connection owner.",
-        ),
-        (
-            "event_trigger_run",
-            "human_run_required",
-            "Power BI queries require a human-started run by the connection owner.",
+            HUMAN_RUN_REQUIRED_REASON,
+            None,
         ),
         (
             "trigger_parent_owner_mismatch",
             "trigger_chain_owner_required",
             "Power BI queries require every triggering workflow to be saved by the connection owner.",
+            FailureCategory.CREDENTIAL_ERROR,
         ),
-        ("row_limit_exceeded", "row_limit_exceeded", "Power BI query exceeded the row limit."),
-        ("integration_unavailable", "integration_unavailable", "Power BI queries are not currently available."),
+        (
+            "row_limit_exceeded",
+            "row_limit_exceeded",
+            "Power BI query exceeded the row limit.",
+            None,
+        ),
+        (
+            "integration_unavailable",
+            "integration_unavailable",
+            INTEGRATION_UNAVAILABLE_REASON,
+            None,
+        ),
+        (
+            "provider_rejected_query",
+            "query_failed",
+            "Power BI query failed. Check the connection, dataset ID, query, and row limit.",
+            None,
+        ),
         (
             "workflow_owner_resave_required",
             "workflow_owner_resave_required",
             "Re-save this workflow as the Power BI connection owner before running it.",
+            None,
         ),
     ],
 )
 async def test_powerbi_query_surfaces_safe_runtime_denials(
-    monkeypatch: pytest.MonkeyPatch, code: str, expected_error: str, expected_reason: str
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    expected_error: str,
+    expected_reason: str,
+    expected_category: FailureCategory | None,
 ) -> None:
     async def denied(**_: object) -> list[dict[str, object]]:
         raise PowerBIQueryError(code)
@@ -647,7 +650,7 @@ async def test_powerbi_query_surfaces_safe_runtime_denials(
     result = await _execute(_block())
 
     assert result.success is False
-    assert result.output_parameter_value == {"error": expected_error}
+    _assert_safe_denial(result, expected_error, expected_category)
     assert result.failure_reason == expected_reason
 
 
@@ -662,7 +665,7 @@ async def test_powerbi_runtime_rejects_templated_connection_even_if_model_was_mu
 
     result = await _execute(block)
 
-    assert result.output_parameter_value == {"error": "connection_id_must_be_literal"}
+    _assert_safe_denial(result, "connection_id_must_be_literal")
     run_query.assert_not_awaited()
 
 

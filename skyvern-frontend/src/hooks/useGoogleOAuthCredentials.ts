@@ -11,9 +11,11 @@ import {
 } from "@/api/types";
 import { useToast } from "@/components/ui/use-toast";
 import { useHasCapability } from "@/store/PageSlots";
+import { accountLabel } from "@/util/accountLabel";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
+  GOOGLE_REQUIRED_SCOPE_RULES,
 } from "@/util/googleScopes";
 
 const BROADCAST_CHANNEL_NAME = "skyvern:google-oauth-credentials";
@@ -77,6 +79,34 @@ export function getGoogleOAuthCredentialScopesRequested(
   return normalizeGoogleOAuthScopes(credential.scopes_requested) ?? [];
 }
 
+// The list response keys each account's action fit and owner flag by credential id; carry them on the credential.
+export function credentialsWithActionFit(
+  data: GoogleOAuthCredentialListResponse,
+): GoogleOAuthCredential[] {
+  return data.credentials.map((credential) => ({
+    ...credential,
+    action_fit: data.action_fit?.[credential.id],
+    connected_by_you: data.connected_by_you?.[credential.id],
+    shared_by: data.shared_by?.[credential.id],
+    gmail_organize_available: data.gmail_organize_available === true,
+  }));
+}
+
+export function oauthAccountLabel(
+  credential: {
+    credential_name: string;
+    email_address?: string | null;
+  },
+  appNames: readonly string[],
+): string {
+  return accountLabel(
+    credential.credential_name,
+    credential.email_address,
+    appNames,
+    "Unnamed account",
+  );
+}
+
 export function isGoogleOAuthCredentialActive(
   credential: GoogleOAuthCredential,
 ): boolean {
@@ -90,8 +120,12 @@ export function hasGoogleOAuthCredentialScopes(
   credential: GoogleOAuthCredential,
   requiredScopes: readonly string[],
 ): boolean {
-  const granted = new Set(getGoogleOAuthCredentialScopesGranted(credential));
-  return requiredScopes.every((scope) => granted.has(scope));
+  const grantedScopes = getGoogleOAuthCredentialScopesGranted(credential);
+  const granted = new Set(grantedScopes);
+  return requiredScopes.every((scope) => {
+    const rule = GOOGLE_REQUIRED_SCOPE_RULES.get(scope);
+    return rule ? rule(grantedScopes) : granted.has(scope);
+  });
 }
 
 export function attemptedGoogleOAuthIntegrationScopes(
@@ -102,7 +136,11 @@ export function attemptedGoogleOAuthIntegrationScopes(
   const requested = getGoogleOAuthCredentialScopesRequested(credential);
   if (requested.length > 0) {
     const requestedSet = new Set(requested);
-    return requiredScopes.every((scope) => requestedSet.has(scope));
+    return requiredScopes.every((scope) =>
+      scope === GOOGLE_GMAIL_REQUIRED_SCOPES[0]
+        ? (GOOGLE_REQUIRED_SCOPE_RULES.get(scope)?.(requested) ?? false)
+        : requestedSet.has(scope),
+    );
   }
   return hasGoogleOAuthCredentialScopes(credential, capabilityScopes);
 }
@@ -148,9 +186,25 @@ export function getDefaultGoogleOAuthCredentialId(
 
 type ApiError = { response?: { data?: { detail?: string } } } & Error;
 
-function extractApiErrorMessage(error: unknown, fallback: string): string {
+export function extractApiErrorMessage(
+  error: unknown,
+  fallback: string,
+): string {
   const err = error as ApiError | undefined;
   return err?.response?.data?.detail || err?.message || fallback;
+}
+
+export function googleAccountConnectedToast(shared = false) {
+  return shared
+    ? {
+        title: "Google account connected",
+        description:
+          "Any run in your organization can use it. To change that, go to Integrations.",
+      }
+    : {
+        title: "Success",
+        description: "Google account connected successfully",
+      };
 }
 
 export function useGoogleOAuthCredentials({
@@ -185,6 +239,7 @@ export function useGoogleOAuthCredentials({
     data: credentials,
     isLoading,
     isFetching,
+    isSuccess,
     error,
     refetch: refetchCredentials,
   } = useQuery<GoogleOAuthCredential[]>({
@@ -199,7 +254,9 @@ export function useGoogleOAuthCredentials({
           ? "/google/oauth/credentials?include_email=true"
           : "/google/oauth/credentials",
       );
-      return (response.data as GoogleOAuthCredentialListResponse).credentials;
+      return credentialsWithActionFit(
+        response.data as GoogleOAuthCredentialListResponse,
+      );
     },
     // Moderate staleness so multiple GoogleOAuthCredentialSelector instances
     // (one per Google Sheets block in a workflow) don't all refetch on every
@@ -246,15 +303,12 @@ export function useGoogleOAuthCredentials({
         .post("/google/oauth/callback", data)
         .then((response) => response.data as GoogleOAuthCredentialResponse);
     },
-    onSuccess: () => {
+    onSuccess: (response) => {
       queryClient.invalidateQueries({
         queryKey: ["googleOAuthCredentials"],
       });
       broadcastGoogleOAuthCredentialsChanged();
-      toast({
-        title: "Success",
-        description: "Google account connected successfully",
-      });
+      toast(googleAccountConnectedToast(response.credential.is_shared));
     },
     onError: (error: unknown) => {
       toast({
@@ -307,6 +361,51 @@ export function useGoogleOAuthCredentials({
     },
   });
 
+  const makePersonalMutation = useMutation({
+    mutationFn: async (credentialId: string) => {
+      const client = await getClient(credentialGetter);
+      return await client.post(
+        `/google/oauth/credentials/${credentialId}/make-personal`,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
+      broadcastGoogleOAuthCredentialsChanged();
+      toast({ title: "Account is personal" });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Error",
+        description: extractApiErrorMessage(
+          error,
+          "Failed to make account personal",
+        ),
+        variant: "destructive",
+      });
+    },
+  });
+
+  const shareMutation = useMutation({
+    mutationFn: async (credentialId: string) => {
+      const client = await getClient(credentialGetter);
+      return await client.post(
+        `/google/oauth/credentials/${credentialId}/share`,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
+      broadcastGoogleOAuthCredentialsChanged();
+      toast({ title: "Account shared with organization" });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Error",
+        description: extractApiErrorMessage(error, "Failed to share account"),
+        variant: "destructive",
+      });
+    },
+  });
+
   const deleteCredentialMutation = useMutation({
     mutationFn: async (credentialId: string) => {
       if (!canDelete) {
@@ -343,6 +442,7 @@ export function useGoogleOAuthCredentials({
     credentials: credentials ?? [],
     isLoading,
     isFetching,
+    isSuccess,
     error,
     refetchCredentials,
     startAuthorize: authorizeMutation.mutateAsync,
@@ -355,5 +455,9 @@ export function useGoogleOAuthCredentials({
     isDeletingCredential: deleteCredentialMutation.isPending,
     renameCredentialAsync: renameCredentialMutation.mutateAsync,
     isRenamingCredential: renameCredentialMutation.isPending,
+    makePersonalAsync: makePersonalMutation.mutateAsync,
+    isMakingPersonal: makePersonalMutation.isPending,
+    shareAsync: shareMutation.mutateAsync,
+    isSharing: shareMutation.isPending,
   };
 }

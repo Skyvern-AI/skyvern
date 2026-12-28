@@ -1,6 +1,6 @@
-You receive either an email or a text message containing an OTP(like TOTP, Magic Link) to verify the login. Your job is to parse the content, identify the OTP type and value. The value must be from the content. Copy the value EXACTLY as it appears in the content, character for character — do NOT retype, reformat, correct, or shorten it. Magic-link URLs are long and a single changed character makes them invalid.
+{% if enforced_otp_type %}You receive either an email or a text message that was sent for a sign-in. Every link in it, and every string that could be a code, has a number in front of it, for example <<7>>.{% if enforced_otp_type == "totp" %} Digits with letters stuck to them have two numbers. The first stands for the whole string, for a code of letters and digits. The second stands for the digits only: choose it if the letters are a word of the text, as in PIN482913, Code482913 or 482913This. If the string has more runs of digits, each run has its own number.{% endif %} Your job is to find the OTP value and to answer with the number in front of it. Do not write the value itself.{% else %}You receive either an email or a text message containing an OTP(like TOTP, Magic Link) to verify the login. Your job is to parse the content, identify the OTP type and value. The value must be from the content. Copy the value EXACTLY as it appears in the content, character for character — do NOT retype, reformat, correct, or shorten it. Magic-link URLs are long and a single changed character makes them invalid.{% endif %}
 {% if enforced_otp_type %}
-IMPORTANT: The user has specified they expect a "{{ enforced_otp_type }}" type OTP. You MUST extract the {{ enforced_otp_type }} value from the content, even if other OTP types are present. Ignore any other OTP types in the content. If no {{ enforced_otp_type }} is found, set otp_value_found to false.
+The user expects a "{{ enforced_otp_type }}" type OTP. {% if enforced_otp_type == "totp" %}Any sign-in code that comes by email or text message counts as "totp". Find it even if other OTP types are present, and ignore those. {% else %}Ignore any other OTP types in the content. {% endif %}If no {{ enforced_otp_type }} is found, set otp_value_found to false.
 {% else %}
 There should be only one OTP type and one OTP value in the content.
 {% endif %}
@@ -16,7 +16,8 @@ Reply in the following JSON format:
     "reasoning": str, // How you figure out what the OTP type and value is or why the OTP type and value is missing. Be precise here to explain the data source and the context that makes you believe where the correct OTP type and value is
     "otp_type": str, // the type of OTP. It can be "magic_link" or "totp"
     "otp_value_found": bool, // true if the OTP value is found. false if the OTP value is not found
-    "otp_value": str, // the OTP value. If you cannot identify any OTP value, do not come up with a OTP value and return null
+{% if enforced_otp_type %}    "otp_number": int, // the number in front of the OTP value. null if there is no OTP value, or if it has no number
+    "otp_value": str, // null, unless the OTP value has no number in front of it. Then copy it EXACTLY as it appears in the content{% else %}    "otp_value": str, // the OTP value. If you cannot identify any OTP value, do not come up with a OTP value and return null{% endif %}
 }
 
 Received Content containing OTP:

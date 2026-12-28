@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Literal
 
@@ -11,7 +12,8 @@ from pydantic import BaseModel, Field
 from skyvern.config import settings
 from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT
 from skyvern.forge import app
-from skyvern.forge.sdk.artifact.storage.base import BaseStorage
+from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
+from skyvern.forge.sdk.artifact.storage.base import BaseStorage, BrowserSessionArtifactLookup
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     API_BROWSER_SESSION_CREATED_BY,
@@ -23,9 +25,50 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     seconds_until_external_deadline,
 )
 from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.request_reads import defer_file_link_issuance, note_returned_file_links
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsReceipt
 
 LOG = structlog.get_logger()
+
+
+async def _read_browser_session_artifacts(
+    browser_session_ids: Collection[str], organization_id: str
+) -> tuple[BrowserSessionArtifactLookup, bool]:
+    """Read the downloads and recordings of all the sessions at once and answer each session's lookup from them.
+
+    The second value is true if the read succeeded or reached its time limit.
+    """
+    by_session_and_type: dict[tuple[str, ArtifactType], list[Artifact]] = {}
+    read_error: Exception | None = None
+    try:
+        async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT) as deadline:
+            artifacts = await app.DATABASE.artifacts.list_artifacts_for_browser_sessions(
+                browser_session_ids=browser_session_ids,
+                organization_id=organization_id,
+                artifact_types=(ArtifactType.DOWNLOAD, ArtifactType.RECORDING),
+            )
+    except Exception as exc:
+        # A broken socket raises the same ``TimeoutError`` as our own limit.
+        if deadline.expired():
+            LOG.warning("Timeout getting browser session artifacts", browser_session_count=len(browser_session_ids))
+        else:
+            read_error = exc
+    else:
+        for artifact in artifacts:
+            if artifact.browser_session_id is not None:
+                key = (artifact.browser_session_id, artifact.artifact_type)
+                by_session_and_type.setdefault(key, []).append(artifact)
+
+    loaded_organization_id = organization_id
+
+    async def lookup(*, browser_session_id: str, organization_id: str, artifact_type: ArtifactType) -> list[Artifact]:
+        if read_error is not None:
+            raise RuntimeError("Could not read browser session artifacts") from read_error
+        if organization_id != loaded_organization_id:
+            return []
+        return by_session_and_type.get((browser_session_id, artifact_type), [])
+
+    return lookup, read_error is None
 
 
 class BrowserSessionResponse(BaseModel):
@@ -43,7 +86,10 @@ class BrowserSessionResponse(BaseModel):
     )
     runnable_type: str | None = Field(
         None,
-        description="Type of the current runnable associated with this session (workflow, task etc)",
+        description=(
+            "Type of the current runnable associated with this session (workflow, task etc). "
+            "`copilot_build_test_prestart` marks a browser Ember started before a test run."
+        ),
         examples=["task", "workflow_run"],
     )
     runnable_id: str | None = Field(
@@ -91,11 +137,10 @@ class BrowserSessionResponse(BaseModel):
         description="What the browser reported after launch for the requested settings. Null until it is measured, "
         "and always null when no settings were requested.",
     )
-    vnc_streaming_supported: bool = Field(False, description="Whether the browser session supports VNC streaming")
-    stream_transport: str | None = Field(
-        None,
-        description='Live-view transport for this session: "vnc" or "cdp". Resolved on the single-session fetch only; null elsewhere.',
-        examples=["vnc", "cdp"],
+    vnc_streaming_supported: bool = Field(
+        False,
+        description="Whether the browser session can serve a live view. Named before live view moved from VNC to "
+        "CDP screencast; kept for compatibility.",
     )
     download_path: str | None = Field(None, description="The path where the browser session downloads files")
     downloaded_files: list[FileInfo] | None = Field(
@@ -104,7 +149,9 @@ class BrowserSessionResponse(BaseModel):
     recordings: list[FileInfo] | None = Field(None, description="The list of video recordings from the browser session")
     started_at: datetime | None = Field(None, description="Timestamp when the session was started")
     completed_at: datetime | None = Field(None, description="Timestamp when the session was completed")
-    created_by: str | None = Field(None, description="ID of the user who created the session")
+    created_by: str | None = Field(
+        None, description="ID of the user who created the session, or `copilot`. `copilot` means Ember."
+    )
     created_at: datetime = Field(
         description="Timestamp when the session was created (the timestamp for the initial request)"
     )
@@ -135,13 +182,11 @@ class BrowserSessionResponse(BaseModel):
         # False deliberately preserves the existing permissive timeout behavior for PATCH,
         # active-list, and history responses; the single-session GET opts into strict lookup.
         fail_download_lookup: bool = False,
-        # Resolving the transport costs a per-session infrastructure lookup, and the list
-        # endpoints serialize an unpaginated set concurrently. Only the single-session fetch —
-        # the one live view actually reads — pays for it.
-        include_stream_transport: bool = False,
-        # The fan-out endpoints already gather across sessions, so overlapping one session's two
-        # listings there only doubles the request's peak pool checkouts; the polled GET opts in.
+        # When list routes query storage, they do so in parallel. Overlapping both listings would double concurrency.
         concurrent_listings: bool = False,
+        # List routes supply these values to avoid per-session reads.
+        live_view_supported: bool | None = None,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> BrowserSessionResponse:
         """
         Creates a BrowserSessionResponse from a PersistentBrowserSession object.
@@ -169,10 +214,12 @@ class BrowserSessionResponse(BaseModel):
             async def list_downloads() -> list[FileInfo]:
                 try:
                     async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
-                        return await storage.get_shared_downloaded_files_in_browser_session(
-                            organization_id=browser_session.organization_id,
-                            browser_session_id=browser_session.persistent_browser_session_id,
-                        )
+                        with defer_file_link_issuance():
+                            return await storage.get_shared_downloaded_files_in_browser_session(
+                                organization_id=browser_session.organization_id,
+                                browser_session_id=browser_session.persistent_browser_session_id,
+                                artifact_lookup=artifact_lookup,
+                            )
                 except asyncio.TimeoutError:
                     LOG.warning(
                         "Timeout getting downloaded files",
@@ -188,10 +235,12 @@ class BrowserSessionResponse(BaseModel):
             async def list_recordings() -> list[FileInfo]:
                 try:
                     async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
-                        listed = await storage.get_shared_recordings_in_browser_session(
-                            organization_id=browser_session.organization_id,
-                            browser_session_id=browser_session.persistent_browser_session_id,
-                        )
+                        with defer_file_link_issuance():
+                            listed = await storage.get_shared_recordings_in_browser_session(
+                                organization_id=browser_session.organization_id,
+                                browser_session_id=browser_session.persistent_browser_session_id,
+                                artifact_lookup=artifact_lookup,
+                            )
                         if listed:
                             listed = await app.AGENT_FUNCTION.select_browser_session_recordings(
                                 organization_id=browser_session.organization_id,
@@ -226,6 +275,18 @@ class BrowserSessionResponse(BaseModel):
             # Sort recordings by modified_at in descending order (newest first)
             # Treat None as "oldest".
             recordings.sort(key=lambda f: (f.modified_at is not None, f.modified_at), reverse=True)
+            note_returned_file_links(
+                "browser_session",
+                browser_session.persistent_browser_session_id,
+                ArtifactType.RECORDING,
+                ((file_info.url, file_info.artifact_id) for file_info in recordings),
+            )
+            note_returned_file_links(
+                "browser_session",
+                browser_session.persistent_browser_session_id,
+                ArtifactType.DOWNLOAD,
+                ((file_info.url, file_info.artifact_id) for file_info in downloaded_files),
+            )
 
         browser_address = None
         if artifacts_accessible:
@@ -236,18 +297,6 @@ class BrowserSessionResponse(BaseModel):
                 # A registered external browser is dialed only in-process, never minted a router URL.
                 upstream_cdp_url=None if is_external_cdp_session(browser_session) else browser_session.upstream_cdp_url,
             )
-
-        stream_transport: str | None = None
-        if include_stream_transport and artifacts_accessible:
-            # The response contract admits exactly two transport words; anything else a resolver
-            # produces is withheld rather than serialized to clients.
-            stream_transport = await app.AGENT_FUNCTION.resolve_stream_transport(
-                browser_session_id=browser_session.persistent_browser_session_id,
-                organization_id=browser_session.organization_id,
-                ip_address=browser_session.ip_address,
-            )
-            if stream_transport not in ("vnc", "cdp"):
-                stream_transport = None
 
         external = is_external_cdp_session(browser_session)
         remaining_lifetime_seconds = (
@@ -267,11 +316,14 @@ class BrowserSessionResponse(BaseModel):
             browser_address_redacted=not artifacts_accessible,
             vnc_streaming_supported=artifacts_accessible
             and bool(browser_session.ip_address or browser_session.browser_address)
-            and await app.AGENT_FUNCTION.supports_live_view(
-                browser_session.persistent_browser_session_id,
-                ip_address=browser_session.ip_address,
+            and (
+                live_view_supported
+                if live_view_supported is not None
+                else await app.AGENT_FUNCTION.supports_live_view(
+                    browser_session.persistent_browser_session_id,
+                    ip_address=browser_session.ip_address,
+                )
             ),
-            stream_transport=stream_transport,
             app_url=app_url,
             started_at=browser_session.started_at,
             completed_at=browser_session.completed_at,
@@ -293,3 +345,38 @@ class BrowserSessionResponse(BaseModel):
             source="external" if external else "managed",
             remaining_lifetime_seconds=remaining_lifetime_seconds,
         )
+
+    @classmethod
+    async def from_browser_sessions(
+        cls, browser_sessions: Sequence[PersistentBrowserSession], storage: BaseStorage, *, organization_id: str
+    ) -> list[BrowserSessionResponse]:
+        """Convert one organization's sessions in a batch. Call inside ``Session.reading()`` to share the connection."""
+        live_view_ids = await app.AGENT_FUNCTION.browser_session_ids_with_live_view(browser_sessions)
+        artifact_lookup: BrowserSessionArtifactLookup | None = None
+        rows_are_complete = False
+        # Storage uses artifact rows only when the keyring is set. Each conversion checks access after this read, so the
+        # rows exclude files added to a session after its check.
+        if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
+            artifact_lookup, rows_read = await _read_browser_session_artifacts(
+                {browser_session.persistent_browser_session_id for browser_session in browser_sessions}, organization_id
+            )
+            rows_are_complete = rows_read and storage.artifact_rows_are_complete
+
+        async def convert(browser_session: PersistentBrowserSession) -> BrowserSessionResponse:
+            return await cls.from_browser_session(
+                browser_session,
+                storage,
+                live_view_supported=browser_session.persistent_browser_session_id in live_view_ids,
+                artifact_lookup=artifact_lookup,
+            )
+
+        if rows_are_complete:
+            # No conversion waits for storage. Converting one at a time lets the access checks share the connection.
+            responses = [await convert(browser_session) for browser_session in browser_sessions]
+            # The checks cached their decisions in the caller's context. The caller's later checks must not reuse them.
+            app.AGENT_FUNCTION.forget_authorization_decisions()
+            return responses
+        # Storage listings can take seconds, so return the connection to the pool and convert all sessions at once.
+        # Each listing must directly follow its session's access check, so both stay in one task.
+        async with app.DATABASE.Session.released():
+            return await asyncio.gather(*[convert(browser_session) for browser_session in browser_sessions])

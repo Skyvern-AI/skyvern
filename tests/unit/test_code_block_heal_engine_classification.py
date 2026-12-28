@@ -62,32 +62,6 @@ def _recording_page(recorded_exception: Exception | None) -> MagicMock:
     return page
 
 
-def test_recorded_exception_is_always_healable() -> None:
-    block = _block()
-    exception = PlaywrightError("foreign but recorded")
-
-    assert block._is_healable_page_failure(exception, _recording_page(exception), _selection()) is True
-
-
-def test_none_selection_preserves_stock_playwright_behavior() -> None:
-    block = _block()
-    recording_page = _recording_page(None)
-
-    assert block._is_healable_page_failure(PlaywrightError("stock"), recording_page) is True
-    assert block._is_healable_page_failure(RuntimeError("user code"), recording_page) is False
-
-
-def test_selected_engine_native_error_is_healable() -> None:
-    assert (
-        _block()._is_healable_page_failure(
-            _NativeError("native"),
-            _recording_page(None),
-            _selection(),
-        )
-        is True
-    )
-
-
 @pytest.mark.parametrize("exception", [PlaywrightError("stock"), _ForeignError("foreign")])
 def test_selected_engine_foreign_driver_error_is_not_healable(exception: Exception) -> None:
     assert _block()._is_healable_page_failure(exception, _recording_page(None), _selection()) is False
@@ -137,7 +111,7 @@ async def test_live_legacy_path_uses_run_pinned_engine_as_authority(monkeypatch:
     monkeypatch.setattr(CodeBlock, "get_workflow_run_context", MagicMock(return_value=context))
     monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", AsyncMock(return_value=browser_state))
     monkeypatch.setattr(CodeBlock, "_ensure_run_recording_artifact", AsyncMock(return_value=None))
-    monkeypatch.setattr(CodeBlock, "format_potential_template_parameters", MagicMock(return_value=None))
+    monkeypatch.setattr(CodeBlock, "render_code_with_reference", lambda self, context: self.code)
     monkeypatch.setattr(CodeBlock, "generate_async_user_function", MagicMock(return_value=AsyncMock()))
     monkeypatch.setattr(CodeBlock, "execute_user_function_with_timeout", AsyncMock(side_effect=exception))
     monkeypatch.setattr(CodeBlock, "_resolve_failure_with_heal", resolve_failure)

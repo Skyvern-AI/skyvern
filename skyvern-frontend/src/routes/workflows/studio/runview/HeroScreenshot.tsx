@@ -21,6 +21,8 @@ export type HeroSelection =
       kind: "block";
       workflowRunBlockId: string;
       blockType: string | null;
+      failed?: boolean;
+      newestActionScreenshotId?: string | null;
     }
   | {
       kind: "thought";

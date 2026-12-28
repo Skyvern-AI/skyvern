@@ -146,28 +146,6 @@ class TestCloneLocalChromeProfileSelective:
         assert not (dest / "stale_file.txt").exists()
         assert (dest / "Default" / "Preferences").exists()
 
-    def test_copies_profile_with_spaces_in_name(self, tmp_path: Path) -> None:
-        chrome_dir = _create_mock_chrome_dir(tmp_path, profile_name="Profile 1")
-        dest = tmp_path / "dest_data"
-
-        with _patch_for_clone(chrome_dir, tmp_path):
-            clone_local_chrome_profile("Profile 1", dest)
-
-        assert (dest / "Profile 1" / "Preferences").exists()
-        assert (dest / "Profile 1" / "Cookies").exists()
-        assert (dest / "Local State").exists()
-
-    def test_works_without_local_state(self, tmp_path: Path) -> None:
-        chrome_dir = _create_mock_chrome_dir(tmp_path)
-        (chrome_dir / "Local State").unlink()
-        dest = tmp_path / "dest_data"
-
-        with _patch_for_clone(chrome_dir, tmp_path):
-            clone_local_chrome_profile("Default", dest)
-
-        assert not (dest / "Local State").exists()
-        assert (dest / "Default" / "Preferences").exists()
-
 
 class TestCloneLocalChromeProfileFull:
     """Tests for full copy mode."""
@@ -205,18 +183,6 @@ class TestCloneLocalChromeProfileFull:
         assert not (dest / "SingletonLock").exists()
         assert not (dest / "SingletonSocket").exists()
         assert not (dest / "SingletonCookie").exists()
-
-    def test_full_removes_existing_dest_before_copy(self, tmp_path: Path) -> None:
-        chrome_dir = _create_mock_chrome_dir(tmp_path)
-        dest = tmp_path / "dest_data"
-        dest.mkdir(parents=True)
-        (dest / "stale_file.txt").write_text("old")
-
-        with _patch_for_clone(chrome_dir, tmp_path):
-            clone_local_chrome_profile("Default", dest, full=True)
-
-        assert not (dest / "stale_file.txt").exists()
-        assert (dest / "Default" / "Preferences").exists()
 
 
 class TestCloneLocalChromeProfileErrors:

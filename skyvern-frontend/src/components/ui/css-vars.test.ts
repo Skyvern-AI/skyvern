@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 // surface depend on. Without these vars, focus rings and input borders
 // fall back to browser defaults and the dashboard looks unstyled.
 //
-// The 3 index.css files (cloud / eval / src) are separate entrypoints —
-// each app loads exactly one. Asserting all three define the vars in both
+// The 2 index.css files (cloud / src) are separate entrypoints —
+// each app loads exactly one. Asserting both define the vars in both
 // :root and .dark prevents a regression where one entrypoint silently
 // drops a token that another entrypoint still ships.
 
@@ -23,11 +23,7 @@ function entrypoint(dir: string): string | null {
   }
   return `${dir}/index.css`;
 }
-const CSS_FILES = [
-  "skyvern-frontend/src",
-  "skyvern-frontend/cloud",
-  "skyvern-frontend/eval",
-]
+const CSS_FILES = ["skyvern-frontend/src", "skyvern-frontend/cloud"]
   .map(entrypoint)
   .filter((f): f is string => f !== null);
 
@@ -89,7 +85,7 @@ describe.each(CSS_FILES)("%s defines DS token vars", (file) => {
   });
 });
 
-describe("shared semantic tokens are consistent across cloud/eval/src", () => {
+describe("shared semantic tokens are consistent across cloud/src", () => {
   function tokenValue(css: string, selector: string, token: string): string {
     const block = blockBetween(css, selector);
     const m = block.match(new RegExp(`${token}:\\s*([^;]+);`));
@@ -109,7 +105,7 @@ describe("shared semantic tokens are consistent across cloud/eval/src", () => {
     ["dark-mode --cta", "--cta", ".dark"],
     ["dark-mode --cta-hover", "--cta-hover", ".dark"],
   ] as const)(
-    "%s is the same value in all 3 entrypoints",
+    "%s is the same value in both entrypoints",
     (_, token, selector) => {
       expectConsistentToken(token, selector);
     },

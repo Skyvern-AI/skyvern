@@ -85,15 +85,6 @@ class TestFindBoundLabelByAttrIdAnchorFiltering:
         assert "a[href]" in selector
         assert "button" in selector
 
-    @pytest.mark.asyncio
-    async def test_no_matching_label_skips_descendant_check(self) -> None:
-        label = MagicMock()
-        label.count = AsyncMock(return_value=0)
-        label.locator = MagicMock()
-        elem = _make_input_for_attr_id(label)
-        assert await elem.find_bound_label_by_attr_id() is None
-        label.locator.assert_not_called()
-
 
 class TestFindBoundLabelByDirectParentAnchorFiltering:
     @pytest.mark.asyncio

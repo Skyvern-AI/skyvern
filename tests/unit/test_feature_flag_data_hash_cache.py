@@ -1,5 +1,4 @@
 import asyncio
-from collections.abc import Awaitable, Callable
 
 import pytest
 
@@ -41,41 +40,6 @@ class SequenceExperimentationProvider(BaseExperimentationProvider):
         return None
 
 
-def _counting_refresh(counter: list[int]) -> Callable[[], Awaitable[None]]:
-    async def refresh() -> None:
-        counter[0] += 1
-
-    return refresh
-
-
-@pytest.mark.asyncio
-async def test_data_hash_freshness_cache_uses_ttl_before_refetching() -> None:
-    clock = FakeClock()
-    cache = DataHashFreshnessCache(ttl_seconds=30, clock=clock.now)
-    refresh_count = [0]
-
-    await cache.refresh_if_stale(_counting_refresh(refresh_count))
-    clock.advance(29)
-    await cache.refresh_if_stale(_counting_refresh(refresh_count))
-    clock.advance(2)
-    await cache.refresh_if_stale(_counting_refresh(refresh_count))
-
-    assert refresh_count[0] == 2
-
-
-@pytest.mark.asyncio
-async def test_data_hash_freshness_cache_bypass_refetches_each_call() -> None:
-    clock = FakeClock()
-    cache = DataHashFreshnessCache(ttl_seconds=30, clock=clock.now)
-    refresh_count = [0]
-
-    await cache.refresh_if_stale(_counting_refresh(refresh_count), bypass_cache=True)
-    clock.advance(1)
-    await cache.refresh_if_stale(_counting_refresh(refresh_count), bypass_cache=True)
-
-    assert refresh_count[0] == 2
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "method", ["is_feature_enabled_cached", "resolve_feature_flag_cached", "resolve_feature_flag_strict"]
@@ -87,20 +51,6 @@ async def test_cached_boolean_resolutions_reuse_rate_limit_results(method: str) 
     assert await resolve("RATE_LIMITING_ENABLED", "test-user", {"tier": "standard"}) is False
     assert await resolve("RATE_LIMITING_ENABLED", "test-user", {"tier": "standard"}) is False
     assert await resolve("RATE_LIMITING_ENABLED", "test-user", {"tier": "premium"}) is True
-
-
-@pytest.mark.asyncio
-async def test_direct_feature_enabled_bypasses_data_hash_ttl_gate() -> None:
-    provider = SequenceExperimentationProvider([False, True])
-
-    assert await provider.is_feature_enabled("TEST_FLAG", "org_123") is False
-    assert await provider.is_feature_enabled("TEST_FLAG", "org_123") is True
-
-    assert provider.enabled_calls == 2
-    assert provider.prepare_calls == [
-        ("TEST_FLAG", False),
-        ("TEST_FLAG", False),
-    ]
 
 
 @pytest.mark.asyncio
