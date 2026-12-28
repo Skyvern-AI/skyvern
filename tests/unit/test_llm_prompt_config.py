@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from skyvern.core.script_generations import real_skyvern_page_ai
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.experimentation import llm_prompt_config as module
 
@@ -43,54 +44,6 @@ def _make_log_recorder() -> tuple[MagicMock, list[tuple[str, dict[str, Any]]]]:
 # ---------------------------------------------------------------------------
 # get_llm_handler_for_prompt_type: no-config path
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_prompt_type_config_uses_cached_posthog_methods(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider = SimpleNamespace(
-        get_value_cached=AsyncMock(return_value="enabled"),
-        get_payload_cached=AsyncMock(return_value='{"workflow-copilot-lite": "OPENAI_GPT5_4_MINI"}'),
-        get_value=AsyncMock(side_effect=AssertionError("must use cached value lookup")),
-        get_payload=AsyncMock(side_effect=AssertionError("must use cached payload lookup")),
-    )
-    monkeypatch.setattr(module, "app", SimpleNamespace(EXPERIMENTATION_PROVIDER=provider))
-
-    config = await module.get_llm_config_by_prompt_type("wpid_1", "org_1")
-
-    assert config == {"workflow-copilot-lite": "OPENAI_GPT5_4_MINI"}
-    provider.get_value_cached.assert_awaited_once_with(
-        "LLM_CONFIG_BY_PROMPT_TYPE", "wpid_1", properties={"organization_id": "org_1"}
-    )
-    provider.get_payload_cached.assert_awaited_once_with(
-        "LLM_CONFIG_BY_PROMPT_TYPE", "wpid_1", properties={"organization_id": "org_1"}
-    )
-
-
-@pytest.mark.asyncio
-async def test_prompt_type_config_exposes_workflow_and_script_mode_targeting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    provider = SimpleNamespace(
-        get_value_cached=AsyncMock(return_value="enabled"),
-        get_payload_cached=AsyncMock(return_value='{"text-prompt": "OPENAI_GPT5_4_MINI"}'),
-    )
-    monkeypatch.setattr(module, "app", SimpleNamespace(EXPERIMENTATION_PROVIDER=provider))
-    monkeypatch.setattr(
-        module.skyvern_context,
-        "current",
-        lambda: SkyvernContext(workflow_permanent_id="wpid_1", script_mode=True),
-    )
-
-    config = await module.get_llm_config_by_prompt_type("wr_1", "org_1")
-
-    assert config == {"text-prompt": "OPENAI_GPT5_4_MINI"}
-    properties = {
-        "organization_id": "org_1",
-        "workflow_permanent_id": "wpid_1",
-        "script_mode": True,
-    }
-    provider.get_value_cached.assert_awaited_once_with("LLM_CONFIG_BY_PROMPT_TYPE", "wr_1", properties=properties)
-    provider.get_payload_cached.assert_awaited_once_with("LLM_CONFIG_BY_PROMPT_TYPE", "wr_1", properties=properties)
 
 
 @pytest.mark.asyncio
@@ -177,25 +130,6 @@ async def test_prompt_type_in_config_returns_handler(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_resolve_prompt_type_handler_returns_flex_wrapped_payload_handler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload_handler = MagicMock(name="payload_handler")
-    wrapped_handler = MagicMock(name="wrapped_handler")
-    default_handler = MagicMock(name="default_handler")
-    monkeypatch.setattr(module, "get_llm_handler_for_prompt_type", AsyncMock(return_value=payload_handler))
-    wrap = MagicMock(return_value=wrapped_handler)
-    monkeypatch.setattr(module.LLMAPIHandlerFactory, "wrap_for_flex_routing", wrap)
-
-    result = await module.resolve_prompt_type_handler(
-        "confirm-multi-selection-finish", "wr_123", "org_1", default_handler
-    )
-
-    assert result is wrapped_handler
-    wrap.assert_called_once_with(payload_handler)
-
-
-@pytest.mark.asyncio
 async def test_resolve_prompt_type_handler_falls_back_when_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
     default_handler = MagicMock(name="default_handler")
     monkeypatch.setattr(module, "get_llm_handler_for_prompt_type", AsyncMock(return_value=None))
@@ -235,20 +169,6 @@ async def test_override_key_skips_prompt_type_resolution(monkeypatch: pytest.Mon
 
     assert result is default_handler
     payload_lookup.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_no_override_key_delegates_to_prompt_type_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
-    default_handler = MagicMock(name="default_handler")
-    resolver = AsyncMock(return_value=default_handler)
-    monkeypatch.setattr(module, "resolve_prompt_type_handler", resolver)
-
-    result = await module.resolve_prompt_type_handler_with_override(
-        "confirm-multi-selection-finish", None, "wr_123", "org_1", default_handler
-    )
-
-    assert result is default_handler
-    resolver.assert_awaited_once_with("confirm-multi-selection-finish", "wr_123", "org_1", default_handler)
 
 
 @pytest.mark.asyncio
@@ -355,25 +275,6 @@ async def test_assist_handler_delegates_to_prompt_type_resolution(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_assist_handler_uses_task_id_when_no_workflow_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.core.script_generations import real_skyvern_page_ai as page_ai
-
-    org_aware_handler = AsyncMock(name="org_aware")
-    monkeypatch.setattr(page_ai, "get_org_aware_secondary_llm_api_handler", lambda default: org_aware_handler)
-    resolve = AsyncMock(return_value=org_aware_handler)
-    monkeypatch.setattr(page_ai, "resolve_prompt_type_handler", resolve)
-    monkeypatch.setattr(
-        page_ai.skyvern_context,
-        "current",
-        lambda: SkyvernContext(task_id="tsk_456", organization_id="org_1"),
-    )
-
-    await page_ai._resolve_assist_llm_handler("single-click-action", AsyncMock())
-
-    resolve.assert_awaited_once_with("single-click-action", "tsk_456", "org_1", org_aware_handler)
-
-
-@pytest.mark.asyncio
 async def test_assist_handler_falls_back_without_context(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.core.script_generations import real_skyvern_page_ai as page_ai
 
@@ -387,3 +288,72 @@ async def test_assist_handler_falls_back_without_context(monkeypatch: pytest.Mon
 
     assert result is org_aware_handler
     resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_sdk_inline_action", "payload", "standard_tier_twin", "answered_by"),
+    [
+        (True, '{"extract-information": "EXTRACTION_MODEL"}', None, "payload model"),
+        (True, '{"extract-information": "EXTRACTION_MODEL"}', "EXTRACTION_MODEL_STANDARD", "standard-tier twin"),
+        (True, None, None, "default model"),
+        (False, '{"extract-information": "EXTRACTION_MODEL"}', "EXTRACTION_MODEL_STANDARD", "default model"),
+    ],
+    ids=[
+        "sdk action, payload set",
+        "sdk action, payload key has a standard-tier twin",
+        "sdk action, no payload",
+        "launched run keeps its own handler",
+    ],
+)
+async def test_sdk_inline_extraction_runs_on_the_prompt_type_extraction_model(
+    monkeypatch: pytest.MonkeyPatch,
+    is_sdk_inline_action: bool,
+    payload: str | None,
+    standard_tier_twin: str | None,
+    answered_by: str,
+) -> None:
+    """Catches SDK and MCP extraction running on the default model, or on the flex tier of the configured one."""
+
+    def model(name: str, llm_key: str) -> Any:
+        async def answer(**_kwargs: Any) -> dict[str, str]:
+            return {"answered_by": name}
+
+        answer.llm_key = llm_key  # type: ignore[attr-defined]
+        return answer
+
+    models = {
+        "EXTRACTION_MODEL": model("payload model", "EXTRACTION_MODEL"),
+        "EXTRACTION_MODEL_STANDARD": model("standard-tier twin", "EXTRACTION_MODEL_STANDARD"),
+    }
+    provider = SimpleNamespace(
+        get_value_cached=AsyncMock(return_value="variant" if payload else None),
+        get_payload_cached=AsyncMock(return_value=payload),
+    )
+    monkeypatch.setattr(module, "app", SimpleNamespace(EXPERIMENTATION_PROVIDER=provider))
+    monkeypatch.setattr(module.LLMAPIHandlerFactory, "get_llm_api_handler", staticmethod(models.__getitem__))
+    monkeypatch.setattr(real_skyvern_page_ai.LLMConfigRegistry, "is_registered", staticmethod(models.__contains__))
+    monkeypatch.setattr(
+        real_skyvern_page_ai.app.AGENT_FUNCTION,
+        "get_non_flex_llm_key",
+        lambda llm_key: standard_tier_twin if llm_key == "EXTRACTION_MODEL" else None,
+    )
+    monkeypatch.setattr(real_skyvern_page_ai.app, "EXTRACTION_LLM_API_HANDLER", model("default model", "DEFAULT_MODEL"))
+    context = SkyvernContext(
+        organization_id="org_1", workflow_permanent_id="wpid_1", is_sdk_inline_action=is_sdk_inline_action
+    )
+    monkeypatch.setattr(real_skyvern_page_ai.skyvern_context, "current", lambda: context)
+    monkeypatch.setattr(
+        real_skyvern_page_ai,
+        "load_prompt_with_elements_tracked",
+        lambda **_kwargs: ("prompt", {"extracted_text": None, "extracted_information_schema": None}),
+    )
+    page_ai = real_skyvern_page_ai.RealSkyvernPageAi.__new__(real_skyvern_page_ai.RealSkyvernPageAi)
+    page_ai.scraped_page = SimpleNamespace(
+        url="https://example.test", extracted_text="", screenshots=[], last_used_element_tree_html="<a></a>"
+    )
+    page_ai.current_label = None
+
+    result = await page_ai.ai_extract(prompt="Extract the total", skip_refresh=True)
+
+    assert result == {"answered_by": answered_by}

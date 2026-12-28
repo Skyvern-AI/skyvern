@@ -120,7 +120,7 @@ async def _run_workflow_and_build_response(
     response = WorkflowRunResponse(
         run_id=workflow_run.workflow_run_id,
         run_type=RunType.workflow_run,
-        status=str(workflow_run.status),
+        status=str(workflow_run.status_for_reads),
         failure_reason=workflow_run.failure_reason,
         created_at=workflow_run.created_at,
         modified_at=workflow_run.modified_at,
@@ -239,9 +239,6 @@ async def login(
                 bitwarden_item_id=login_request.bitwarden_item_id,
                 url_parameter_key=login_request.url,
                 description="The ID of the bitwarden collection to use for login",
-                bitwarden_client_id_aws_secret_key="SKYVERN_BITWARDEN_CLIENT_ID",
-                bitwarden_client_secret_aws_secret_key="SKYVERN_BITWARDEN_CLIENT_SECRET",
-                bitwarden_master_password_aws_secret_key="SKYVERN_BITWARDEN_MASTER_PASSWORD",
                 totp_identifier=resolved_totp_identifier,
             )
         ]

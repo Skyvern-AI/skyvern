@@ -5,4 +5,8 @@ export interface UploadFileResponse {
     s3_uri: string;
     /** Presigned URL to access the uploaded file */
     presigned_url: string;
+    /** Identifier for this upload. Pass it to DELETE /v1/files/{file_id} to delete the file. */
+    file_id?: string;
+    /** When the file will be deleted, if a retention_days was supplied. Null means the file has no expiry of its own and follows the organization's data retention policy. */
+    expires_at?: string;
 }

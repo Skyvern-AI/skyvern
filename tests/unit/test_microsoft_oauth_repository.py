@@ -9,6 +9,7 @@ from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
 from skyvern.forge.sdk.db.models import MicrosoftOAuthCredentialModel
 from skyvern.forge.sdk.db.repositories.microsoft_oauth import (
     STATE_ACTIVE,
+    STATE_ERROR,
     STATE_REVOKED,
     IncompatibleScopeProfileError,
     MicrosoftOAuthRepository,
@@ -133,6 +134,59 @@ async def test_reauthorization_promotes_existing_connection_in_place_and_replace
     payload = await repo.load_active_ciphertext("o_test", "msoac_reconnect")
     assert payload is not None
     assert payload.encrypted_refresh_token == "cipher-new"
+
+    await _seed_active_connection(repo, "msoac_ownerless", initiating_user_id=None)
+    ownerless = await repo.begin_reauthorization(
+        **{**common, "credential_id": "msoac_ownerless"},
+        consent_nonce="nonce-ownerless",
+        consent_code_verifier="verifier-ownerless",
+    )
+    assert ownerless is not None
+    await repo.promote_pending_to_active(
+        organization_id="o_test",
+        nonce="nonce-ownerless",
+        encrypted_refresh_token="cipher-ownerless-reconnected",
+        encrypted_method=EncryptMethod.AES,
+        scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+        initiating_user_id="user-1",
+        tenant_id="tenant-1",
+        object_id="object-1",
+        now=now,
+    )
+    payload = await repo.load_active_ciphertext("o_test", "msoac_ownerless")
+    assert payload is not None and payload.initiating_user_id == "user-1"
+
+    for credential_id, no_person in (("msoac_empty_owner", ""), ("msoac_key_owner", "o_test_user")):
+        await _seed_active_connection(repo, credential_id, initiating_user_id=no_person)
+        reconnect = await repo.begin_reauthorization(
+            **{**common, "credential_id": credential_id},
+            consent_nonce=f"nonce-{credential_id}",
+            consent_code_verifier=f"verifier-{credential_id}",
+        )
+        assert reconnect is not None
+        await repo.promote_pending_to_active(
+            organization_id="o_test",
+            nonce=f"nonce-{credential_id}",
+            encrypted_refresh_token="cipher-empty-owner-reconnected",
+            encrypted_method=EncryptMethod.AES,
+            scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+            initiating_user_id="user-1",
+            tenant_id="tenant-1",
+            object_id="object-1",
+            now=now,
+        )
+        payload = await repo.load_active_ciphertext("o_test", credential_id)
+        assert payload is not None and payload.initiating_user_id == "user-1"
+
+    await _seed_active_connection(
+        repo, "msoac_sender", scopes=["Mail.Read", "Mail.Send", "User.Read", "offline_access", "openid", "profile"]
+    )
+    read_only_reconnect = await repo.begin_reauthorization(
+        **{**common, "credential_id": "msoac_sender"},
+        consent_nonce="nonce-sender",
+        consent_code_verifier="verifier-sender",
+    )
+    assert read_only_reconnect is not None and "Mail.Send" in read_only_reconnect.scopes_requested
 
 
 @pytest.mark.asyncio
@@ -420,7 +474,7 @@ async def test_powerbi_rows_are_listed_and_managed_only_by_their_owner(
 
 
 @pytest.mark.asyncio
-async def test_update_active_refresh_token_only_rewrites_expected_ciphertext(
+async def test_token_guarded_writes_only_apply_to_the_expected_ciphertext(
     repo: MicrosoftOAuthRepository,
     engine: AsyncEngine,
 ) -> None:
@@ -466,6 +520,29 @@ async def test_update_active_refresh_token_only_rewrites_expected_ciphertext(
     assert rotated is True
     assert stale is False
     assert stored == "encrypted-rotated"
+
+    # A refresh that loaded the pre-rotation token must not expire the row that was rotated since.
+    stale_expiry = await repo.mark_needs_reconnect(
+        organization_id="o_test",
+        credential_id="msoac_rotation",
+        expected_encrypted_refresh_token="encrypted-old",
+        now=now + datetime.timedelta(minutes=3),
+    )
+    assert stale_expiry is False
+    assert [credential.id for credential in await repo.list_active_for_org("o_test")] == ["msoac_rotation"]
+
+    expired = await repo.mark_needs_reconnect(
+        organization_id="o_test",
+        credential_id="msoac_rotation",
+        expected_encrypted_refresh_token="encrypted-rotated",
+        now=now + datetime.timedelta(minutes=4),
+    )
+    assert expired is True
+    assert await repo.list_active_for_org("o_test") == []
+    assert await repo.load_active_ciphertext(organization_id="o_test", credential_id="msoac_rotation") is None
+    assert [(credential.id, credential.state) for credential in await repo.list_visible_for_org("o_test")] == [
+        ("msoac_rotation", STATE_ERROR)
+    ]
 
 
 @pytest.mark.asyncio

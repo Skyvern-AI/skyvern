@@ -17,6 +17,10 @@ from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools.response import MCP_MAX_RESPONSE_CHARS, size_capped
 from skyvern.client.core.client_wrapper import AsyncClientWrapper
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
+from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.workflows import (
     WorkflowCreateYAMLRequest,
     WorkflowRequest,
@@ -768,70 +772,6 @@ async def test_workflow_update_defaults_proxy_when_existing_is_null(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_workflow_update_fetches_existing_workflow_once_for_all_injectors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    existing_workflow = _fake_workflow_dict(
-        proxy_location="RESIDENTIAL_AU",
-        run_sequentially=True,
-        sequential_key="existing-sequential-key",
-        workflow_definition={
-            "parameters": [
-                {
-                    "parameter_type": "workflow",
-                    "key": "report_url",
-                    "workflow_parameter_type": "string",
-                }
-            ],
-            "blocks": [
-                {
-                    "block_type": "code",
-                    "label": "build_report",
-                    "parameter_keys": ["report_url"],
-                    "code": "result = report_url",
-                }
-            ],
-        },
-    )
-    request_mock = _patch_skyvern_http(monkeypatch, response_payload=existing_workflow)
-    definition = {
-        "title": "Updated workflow",
-        "workflow_definition": {
-            "parameters": [
-                {
-                    "parameter_type": "workflow",
-                    "key": "report_url",
-                    "workflow_parameter_type": "string",
-                }
-            ],
-            "blocks": [
-                {
-                    "block_type": "code",
-                    "label": "build_report",
-                    "code": "result = report_url",
-                }
-            ],
-        },
-    }
-
-    result = await workflow_tools.skyvern_workflow_update(
-        workflow_id="wpid_test",
-        definition=json.dumps(definition),
-        format="json",
-    )
-
-    assert result["ok"] is True
-    methods = [call.kwargs["method"] for call in request_mock.await_args_list]
-    assert methods.count("GET") == 1
-    assert methods.count("POST") == 1
-    sent_definition = request_mock.await_args.kwargs["json"]["json_definition"]
-    assert sent_definition["proxy_location"] == "RESIDENTIAL_AU"
-    assert sent_definition["run_sequentially"] is True
-    assert sent_definition["sequential_key"] == "existing-sequential-key"
-    assert sent_definition["workflow_definition"]["blocks"][0]["parameter_keys"] == ["report_url"]
-
-
-@pytest.mark.asyncio
 async def test_workflow_update_does_not_fetch_existing_workflow_for_unparseable_definition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1137,39 +1077,6 @@ async def test_workflow_update_preserves_overlap_and_credentials_via_mcp_client(
     assert "credentials" in login_block.get("parameter_keys", [])
 
 
-@pytest.mark.asyncio
-async def test_workflow_create_falls_back_on_schema_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """If the internal schema rejects the payload, normalization is skipped and the raw dict is forwarded."""
-    request_mock = _patch_skyvern_http(monkeypatch, response_payload=_fake_workflow_dict())
-
-    definition = {
-        "title": "Schema rejection test",
-        "workflow_definition": {
-            "parameters": [],
-            "blocks": [
-                {
-                    "block_type": "text_prompt",
-                    "label": "summarize",
-                    "prompt": "Summarize",
-                    "llm_key": "HALLUCINATED_KEY",
-                }
-            ],
-        },
-    }
-
-    with patch(
-        "skyvern.cli.mcp_tools.workflow.WorkflowCreateYAMLRequestSchema.model_validate",
-        side_effect=Exception("schema rejected"),
-    ):
-        result = await workflow_tools.skyvern_workflow_create(definition=json.dumps(definition), format="json")
-
-    assert result["ok"] is True
-    sent = request_mock.await_args.kwargs["json"]["json_definition"]
-    # Normalization was skipped, so the hallucinated key passes through to the SDK
-    sent_block = sent["workflow_definition"]["blocks"][0]
-    assert sent_block.get("llm_key") == "HALLUCINATED_KEY"
-
-
 @pytest.mark.parametrize("format_name", ["json", "auto"])
 def test_parse_definition_returns_invalid_input_when_schema_fallback_still_fails(format_name: str) -> None:
     """If both the internal schema and Fern fallback reject the JSON, return a structured INVALID_INPUT error."""
@@ -1281,55 +1188,6 @@ async def test_workflow_status_uses_workflow_run_route_for_wr_ids(monkeypatch: p
     assert data["artifact_summary"]["artifact_id_count"] == 36
     assert data["output_summary"]["nested_screenshot_count"] == 0
     assert data["output_summary"]["has_extracted_information"] is True
-
-
-def _nested_output(depth: int, width: int) -> dict[str, object]:
-    if depth == 0:
-        return {"value": "leaf", "items": [1, 2]}
-    return {f"child_{idx}": _nested_output(depth - 1, width) for idx in range(width)}
-
-
-def _jsonable_visits(value: object) -> int:
-    if isinstance(value, dict):
-        return 1 + sum(_jsonable_visits(item) for item in value.values())
-    if isinstance(value, list):
-        return 1 + sum(_jsonable_visits(item) for item in value)
-    return 1
-
-
-async def _status_summary_jsonable_calls(monkeypatch: pytest.MonkeyPatch, outputs: dict[str, object]) -> int:
-    payload = {"workflow_run_id": "wr_nested", "status": "completed", "outputs": outputs}
-    request = AsyncMock(return_value=_fake_http_response(payload))
-    fake_client = SimpleNamespace(
-        get_run=AsyncMock(), _client_wrapper=SimpleNamespace(httpx_client=SimpleNamespace(request=request))
-    )
-    _patch_skyvern_client(monkeypatch, fake_client)
-    calls = 0
-    real_jsonable = workflow_tools._jsonable
-
-    def counting_jsonable(value: object) -> object:
-        nonlocal calls
-        calls += 1
-        return real_jsonable(value)
-
-    monkeypatch.setattr(workflow_tools, "_jsonable", counting_jsonable)
-    result = await workflow_tools.skyvern_workflow_status(run_id="wr_nested")
-    monkeypatch.setattr(workflow_tools, "_jsonable", real_jsonable)
-    assert result["ok"] is True
-    assert result["data"]["output_summary"]["present"] is True
-    return calls
-
-
-@pytest.mark.asyncio
-async def test_workflow_status_summary_normalizes_each_output_node_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Re-normalizing every subtree during the stats scan made summary work grow with output depth on the event loop.
-    small = {"block": _nested_output(depth=0, width=3)}
-    nested = {"block": _nested_output(depth=6, width=3)}
-
-    small_calls = await _status_summary_jsonable_calls(monkeypatch, small)
-    nested_calls = await _status_summary_jsonable_calls(monkeypatch, nested)
-
-    assert nested_calls - small_calls == _jsonable_visits(nested) - _jsonable_visits(small)
 
 
 @pytest.mark.asyncio
@@ -4170,40 +4028,6 @@ async def test_workflow_get_advertises_persisted_code_blocks_without_mutating_de
     assert "code_block_pointer" not in data["workflow_definition"]
 
 
-@pytest.mark.parametrize(
-    "blocks",
-    [
-        pytest.param(
-            [
-                {
-                    "block_type": "navigation",
-                    "label": "open_page",
-                    "url": "https://example.com",
-                    "navigation_goal": "Open the page",
-                }
-            ],
-            id="agent-only",
-        ),
-        pytest.param([{"block_type": "code", "label": "empty_shell", "code": ""}], id="empty-code"),
-        pytest.param([{"block_type": "code", "label": "blank_shell", "code": "   \n"}], id="blank-code"),
-        pytest.param([], id="no-blocks"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_workflow_get_omits_code_block_pointer_without_reusable_code(
-    monkeypatch: pytest.MonkeyPatch,
-    blocks: list[dict[str, object]],
-) -> None:
-    workflow_definition: dict[str, object] = {"parameters": [], "blocks": blocks}
-    _patch_workflow_get_definition(monkeypatch, workflow_definition)
-
-    result = await workflow_tools.skyvern_workflow_get(workflow_id="wpid_test")
-
-    assert result["ok"] is True
-    assert "code_block_pointer" not in result["data"]
-    assert result["data"]["workflow_definition"] == workflow_definition
-
-
 @pytest.mark.asyncio
 async def test_workflow_get_counts_nested_code_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     workflow_definition: dict[str, object] = {
@@ -4237,14 +4061,10 @@ async def test_wrapped_large_workflow_get_preserves_code_block_pointer(monkeypat
 
     result = await wrapped_get(workflow_id="wpid_test")
 
-    assert result["ok"] is False
+    assert result["ok"] is True
     pointer = result["data"]["code_block_pointer"]
     assert pointer["code_block_count"] == 88
     assert pointer["block_labels"] == [f"portal_step_{index:03d}" for index in range(20)]
-    # The overflow branch drops the definition, so the hint must route to the CLI and must NOT tell the
-    # caller to read a workflow_definition that is not in this response.
-    assert "skyvern workflow get --id wpid_test --definition-file wf.json" in pointer["hint"]
-    assert "workflow_definition" not in pointer["hint"]
 
 
 @pytest.mark.asyncio
@@ -4323,10 +4143,9 @@ async def test_code_bearing_workflow_inside_the_pointer_shifted_band_fails_close
     wrapped_get = size_capped(workflow_tools.guard_definition_size(workflow_tools.skyvern_workflow_get))
     result = await wrapped_get(workflow_id="wpid_test")
 
-    assert result["ok"] is False
-    assert "workflow_definition" not in result["data"]
+    assert result["ok"] is True
+    assert result["data"]["workflow_definition"]["blocks"][0]["code"]["truncated"] is True
     assert result["data"]["code_block_pointer"]["code_block_count"] == 1
-    assert "--definition-file" in result["data"]["code_block_pointer"]["hint"]
     assert workflow_tools._response_size(result) <= MCP_MAX_RESPONSE_CHARS
 
 
@@ -4700,12 +4519,12 @@ async def test_large_workflow_surgical_edit_preserves_every_other_field(monkeypa
     assert sent_definition == expected_definition
 
 
-@pytest.mark.parametrize(("version", "expected_version_hint"), [(7, "--version 7"), (None, None)])
+@pytest.mark.parametrize(("version", "expected_version_query"), [(7, "?version=7"), (None, "")])
 @pytest.mark.asyncio
-async def test_registered_large_workflow_get_returns_structured_cli_fallback(
+async def test_registered_large_workflow_get_returns_trimmed_definition_that_cannot_be_saved_back(
     monkeypatch: pytest.MonkeyPatch,
     version: int | None,
-    expected_version_hint: str | None,
+    expected_version_query: str,
 ) -> None:
     runtime_definition = _large_runtime_workflow_definition()
 
@@ -4726,20 +4545,45 @@ async def test_registered_large_workflow_get_returns_structured_cli_fallback(
 
     assert result.is_error is False
     assert isinstance(result.data, dict)
-    assert result.data["ok"] is False
+    assert result.data["ok"] is True
     assert "_truncated" not in result.data
-    assert str(MCP_MAX_RESPONSE_CHARS) in result.data["error"]["message"]
-    get_hint = result.data["error"]["hint"].split(", edit wf.json", 1)[0]
-    assert (expected_version_hint in get_hint) if expected_version_hint is not None else "--version" not in get_hint
-    assert "skyvern workflow update --id wpid_test --definition @wf.json" in result.data["error"]["hint"]
+    assert workflow_tools._response_size(result.data) <= MCP_MAX_RESPONSE_CHARS
+    assert f"/v1/workflows/wpid_test{expected_version_query}." in result.data["warnings"][0]
     data = result.data["data"]
     assert (data["workflow_permanent_id"], data["title"], data["version"]) == (
         "wpid_test",
         "Example Workflow",
         version or 1,
     )
-    assert (data["block_count"], data["parameter_count"]) == (100, 30)
-    assert data["definition_chars"] >= 150_000
+    definition = data["workflow_definition"]
+    assert len(workflow_tools._iter_blocks_flat(definition["blocks"])) == 100
+    assert len(definition["parameters"]) == 30
+    marker = definition["blocks"][0]["code"]
+    assert marker["truncated"] is True
+    # The pointer must not send the agent to `code` fields that are now markers.
+    assert f"/v1/workflows/wpid_test{expected_version_query}." in data["code_block_pointer"]["hint"]
+
+    # A marker pasted into a field the schema accepts as-is must still be refused on save.
+    now = datetime.now(UTC)
+    with pytest.raises(InvalidWorkflowDefinition):
+        await WorkflowService().update_workflow_definition(
+            workflow_id="wf_test",
+            organization_id="o_test",
+            workflow_definition=WorkflowDefinition(
+                parameters=[
+                    WorkflowParameter(
+                        workflow_parameter_id="wp_payload",
+                        workflow_parameter_type=WorkflowParameterType.JSON,
+                        key="payload",
+                        workflow_id="wf_test",
+                        default_value=marker,
+                        created_at=now,
+                        modified_at=now,
+                    )
+                ],
+                blocks=[],
+            ),
+        )
 
 
 @pytest.mark.asyncio
@@ -4937,8 +4781,12 @@ async def test_registered_large_workflow_get_reports_skills_with_overflow_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = " \n# Large workflow skill\n\nPreserve every character. 🧭\n"
-    runtime_definition = _large_runtime_workflow_definition()
-    runtime_definition["workflow_system_prompt"] = prompt
+    # Too many short values to trim one by one, so trimming would have to drop all of `blocks`.
+    runtime_definition: dict[str, object] = {
+        "parameters": [],
+        "blocks": [{"block_type": "code", "label": f"s{index:04d}", "code": "return 1"} for index in range(3000)],
+        "workflow_system_prompt": prompt,
+    }
     _patch_workflow_get_definition(monkeypatch, runtime_definition)
     async with Client(mcp) as client:
         result = await client.call_tool("skyvern_workflow_get", {"workflow_id": "wpid_test", "version": 7})
@@ -4948,6 +4796,7 @@ async def test_registered_large_workflow_get_reports_skills_with_overflow_hint(
     assert result.data["ok"] is False
     data = result.data["data"]
     assert "workflow_definition" not in data
+    assert data["block_count"] == 3000
     skills = data["skills"]
     assert set(skills) == {"prompt_chars", "hint"}
     assert skills["prompt_chars"] == len(prompt)

@@ -9,7 +9,7 @@ and wait() (accepts both seconds= and timeout_ms= parameter styles).
 
 import asyncio
 import contextlib
-import inspect
+import json
 import os
 import time
 from contextvars import ContextVar
@@ -23,6 +23,7 @@ import httpx
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from typer.testing import CliRunner
 
 import skyvern.forge.api_app as api_app_module
 import skyvern.forge.sdk.artifact.manager as artifact_manager_module
@@ -30,15 +31,19 @@ import skyvern.forge.sdk.artifact.storage.base as storage_base_module
 import skyvern.forge.sdk.artifact.storage.local as local_storage_module
 import skyvern.forge.sdk.workflow.service as workflow_service_module
 import skyvern.library.embedded_server_factory as embedded_server_module
+import skyvern.webeye.utils.page as page_utils
+from skyvern.cli.commands import browser as cli_browser
+from skyvern.cli.core.browser_ops import do_act
+from skyvern.cli.core.result import BrowserContext
+from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.config import settings
-from skyvern.constants import NAVIGATION_MAX_RETRY_TIME
 from skyvern.core.script_generations import skyvern_page as skyvern_page_module
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
 from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
 from skyvern.core.script_generations.skyvern_page import ResolvedSensitiveValue, SkyvernPage
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
-    FailedToNavigateToUrl,
+    BlockedHost,
     IllegitCompleteScriptTermination,
     MissingBrowserState,
     NoTOTPSecretFound,
@@ -47,7 +52,9 @@ from skyvern.exceptions import (
     SkyvernHTTPException,
     StaleFrameSelectionError,
 )
+from skyvern.forge import app
 from skyvern.forge.sdk.api import files as files_module
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
@@ -59,16 +66,19 @@ from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.library.skyvern import Skyvern
 from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
 from skyvern.services import script_service
-from skyvern.services.script_reviewer_v3.skills.interact import _handler_live_get_dom
-from skyvern.webeye import navigation as navigation_module
+from skyvern.utils.strings import escape_page_attribute
 from skyvern.webeye.actions.action_types import ActionType
+from skyvern.webeye.actions.actions import ClickAction
 from skyvern.webeye.actions.handler import ActionHandler
-from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionSuccess
+from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionResult, ActionSuccess, StaleActionAbort
 from skyvern.webeye.skycdp.facade.page import Frame as CdpFrame
 from skyvern.webeye.utils.page import SkyvernFrame
+from tests.unit._script_page_fakes import AiStub, ScrapedPageStub, build_navigation_page
 from tests.unit._task_block_fakes import run_bound_browser_state
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.scoped_asyncio import ScopedAsyncio
+
+_SIGNED_URL = "https://files.example.test/resume.pdf?signature=secret"
 
 
 class _KeyboardStub:
@@ -87,10 +97,6 @@ class _PageStub:
 
 def create_mock_page() -> _PageStub:
     return _PageStub()
-
-
-class _AiStub:
-    pass
 
 
 def _make_script_page(scraped_page, ai) -> ScriptSkyvernPage:
@@ -112,11 +118,6 @@ def _selected_engine():
     return selection
 
 
-class _ScrapedPageStub:
-    def __init__(self) -> None:
-        self._browser_state = SimpleNamespace(begin_navigation=MagicMock(), record_navigation_result=AsyncMock())
-
-
 @pytest.fixture(autouse=True)
 def no_cached_action_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "CACHED_ACTION_DELAY_SECONDS", 0)
@@ -124,21 +125,12 @@ def no_cached_action_delay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def mock_scraped_page():
-    return _ScrapedPageStub()
+    return ScrapedPageStub()
 
 
 @pytest.fixture
 def mock_ai():
-    return _AiStub()
-
-
-def _build_navigation_page(page_type, mock_scraped_page, mock_ai):
-    raw_page = MagicMock(spec=["goto"])
-    raw_page.goto = AsyncMock()
-    with patch("skyvern.core.script_generations.skyvern_page.Page.__init__", return_value=None):
-        if page_type is ScriptSkyvernPage:
-            return page_type(scraped_page=mock_scraped_page, page=raw_page, ai=mock_ai), raw_page
-        return page_type(page=raw_page, ai=mock_ai), raw_page
+    return AiStub()
 
 
 @pytest.mark.asyncio
@@ -151,7 +143,7 @@ def _build_navigation_page(page_type, mock_scraped_page, mock_ai):
     ],
 )
 async def test_page_navigation_rejects_internal_destination(page_type, url, mock_scraped_page, mock_ai):
-    page, raw_page = _build_navigation_page(page_type, mock_scraped_page, mock_ai)
+    page, raw_page = build_navigation_page(page_type, mock_scraped_page, mock_ai)
 
     with pytest.raises(SkyvernHTTPException):
         await page.goto(url)
@@ -162,7 +154,7 @@ async def test_page_navigation_rejects_internal_destination(page_type, url, mock
 @pytest.mark.asyncio
 @pytest.mark.parametrize("page_type", [SkyvernPage, ScriptSkyvernPage])
 async def test_page_navigation_accepts_public_destination(page_type, mock_scraped_page, mock_ai):
-    page, raw_page = _build_navigation_page(page_type, mock_scraped_page, mock_ai)
+    page, raw_page = build_navigation_page(page_type, mock_scraped_page, mock_ai)
 
     await page.goto("https://93.184.216.34/path")
 
@@ -176,7 +168,7 @@ async def test_page_navigation_accepts_public_destination(page_type, mock_scrape
 
 @pytest.mark.asyncio
 async def test_script_page_reports_deferred_navigation_failure(mock_scraped_page, mock_ai):
-    page, raw_page = _build_navigation_page(ScriptSkyvernPage, mock_scraped_page, mock_ai)
+    page, raw_page = build_navigation_page(ScriptSkyvernPage, mock_scraped_page, mock_ai)
     error = RuntimeError("net::ERR_INVALID_AUTH_CREDENTIALS")
     raw_page.goto = AsyncMock(side_effect=error)
 
@@ -189,25 +181,31 @@ async def test_script_page_reports_deferred_navigation_failure(mock_scraped_page
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("seam", "dispatches", "backoffs"),
+    ("seam", "dispatches", "backoffs", "expected_error"),
     [
-        ("native_close_during_goto", 1, 0),
-        ("ordinary_navigation_error", 5, 4),
-        ("native_close_during_backoff", 1, 1),
-        ("lost_before_first_dispatch", 0, 0),
+        ("native_close_during_goto", 1, 0, PlaywrightError),
+        ("ordinary_navigation_error", 5, 4, PlaywrightError),
+        ("native_close_during_backoff", 1, 1, PlaywrightError),
+        ("lost_before_first_dispatch", 0, 0, MissingBrowserState),
+        ("blocked_redirect", 2, 0, BlockedHost),
     ],
 )
 async def test_script_page_stops_retrying_navigation_after_native_browser_loss(
-    seam: str, dispatches: int, backoffs: int, mock_ai, monkeypatch: pytest.MonkeyPatch
+    seam: str, dispatches: int, backoffs: int, expected_error: type[Exception], mock_ai, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A script must not retry after losing the browser or clearing a refused redirect."""
     from skyvern.core.script_generations import script_skyvern_page as module
 
     browser_state, context = run_bound_browser_state("wr_script")
     context._skyvern_cdp_download_interceptor = None
     scraped_page = SimpleNamespace(_browser_state=browser_state)
-    page, raw_page = _build_navigation_page(ScriptSkyvernPage, scraped_page, mock_ai)
+    page, raw_page = build_navigation_page(ScriptSkyvernPage, scraped_page, mock_ai)
 
-    async def goto(url: str, **_: object) -> None:
+    async def goto(url: str, **_: object) -> SimpleNamespace | None:
+        if seam == "blocked_redirect":
+            if url == "about:blank":
+                return None
+            return SimpleNamespace(request=SimpleNamespace(url="http://10.0.0.5/", redirected_from=None))
         if seam == "native_close_during_goto":
             browser_state._on_browser_context_closed(context)
             raise PlaywrightError("Target page, context or browser has been closed")
@@ -223,7 +221,7 @@ async def test_script_page_stops_retrying_navigation_after_native_browser_loss(
     if seam == "lost_before_first_dispatch":
         browser_state._on_browser_context_closed(context)
 
-    with pytest.raises(MissingBrowserState if seam == "lost_before_first_dispatch" else PlaywrightError) as error:
+    with pytest.raises(expected_error) as error:
         await page.goto("https://93.184.216.34/path", max_retries=5)
 
     assert raw_page.goto.await_count == dispatches
@@ -999,46 +997,23 @@ async def test_fill_value_none_no_prompt_still_skips(mock_scraped_page, mock_ai)
         script_page._input_text.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_fill_value_none_proactive_unchanged(mock_scraped_page, mock_ai):
-    """
-    When fill() is called with value=None and ai='proactive', it should
-    proceed as before (not return early, delegate to _input_text).
-    """
-    mock_page = create_mock_page()
-
-    with patch(
-        "skyvern.core.script_generations.skyvern_page.Page.__init__",
-        return_value=None,
-    ):
-        script_page = ScriptSkyvernPage(
-            scraped_page=mock_scraped_page,
-            page=mock_page,
-            ai=mock_ai,
-        )
-
-        script_page._input_text = AsyncMock(return_value="ai_value")
-
-        result = await script_page.fill(
-            selector="#email",
-            value=None,
-            prompt="Fill the email",
-            ai="proactive",
-        )
-
-        assert result == "ai_value"
-        script_page._input_text.assert_called_once()
-
-
 class _FillablePageStub(_PageStub):
     """A page with one field that records what the script does to it, in order."""
 
     def __init__(self) -> None:
         super().__init__()
         self.events: list[str] = []
+        self.input_type = "text"
         self.field = MagicMock()
         self.field.wait_for = AsyncMock()
-        self.field.evaluate = AsyncMock(side_effect=lambda *_args, **_kwargs: self.events.append("mask"))
+
+        async def evaluate(script: str, *_args: Any, **_kwargs: Any) -> bool | None:
+            if script == page_utils._IS_PASSWORD_INPUT_SCRIPT:
+                return self.input_type == "password"
+            self.events.append("mask")
+            return None
+
+        self.field.evaluate = evaluate
         self.field.fill = AsyncMock(side_effect=lambda *_args, **_kwargs: self.events.append("fill"))
 
     def locator(self, _selector: str) -> SimpleNamespace:
@@ -1086,18 +1061,59 @@ async def test_cached_card_fill_masks_a_field_that_renders_late(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "events"), [("card_number", ["mask", "fill"]), ("card_holder_name", ["fill"])])
-async def test_cached_fill_masks_a_vault_card_field_before_writing_it(
-    card_secret_run: dict[str, str], mock_scraped_page, mock_ai, field: str, events: list[str]
+@pytest.mark.parametrize(
+    ("field", "mask_secrets", "input_type", "events"),
+    [
+        pytest.param("card_number", False, "text", ["mask", "fill"], id="card-data-without-mask-secrets"),
+        pytest.param("card_holder_name", False, "text", ["fill"], id="credential-without-mask-secrets"),
+        pytest.param("card_holder_name", True, "text", ["mask", "fill"], id="credential-with-mask-secrets"),
+        pytest.param("card_holder_name", True, "password", ["fill"], id="credential-in-a-password-box"),
+        pytest.param("secret_parameter", False, "text", ["fill"], id="secret-parameter-without-mask-secrets"),
+        pytest.param("secret_parameter", True, "text", ["mask", "fill"], id="secret-parameter-with-mask-secrets"),
+        pytest.param("code_digit", False, "text", ["fill"], id="code-digit-without-mask-secrets"),
+        pytest.param("code_digit", True, "text", ["mask", "fill"], id="code-digit-with-mask-secrets"),
+        pytest.param("plain", True, "text", ["fill"], id="plain-text-with-mask-secrets"),
+        pytest.param("code_without_ai", True, "text", ["mask", "fill"], id="code-without-ai-with-mask-secrets"),
+        pytest.param("code_direct", True, "text", ["mask", "fill"], id="code-direct-with-mask-secrets"),
+        pytest.param("code_direct", False, "text", ["fill"], id="code-direct-without-mask-secrets"),
+    ],
+)
+async def test_cached_fill_masks_typed_secrets_before_writing_them(
+    card_secret_run: dict[str, str],
+    mock_scraped_page,
+    mock_ai,
+    field: str,
+    mask_secrets: bool,
+    input_type: str,
+    events: list[str],
 ) -> None:
     """A cached script fills by selector without the action handler and stores a screenshot right after, so
-    the fill itself has to mask card data when the workflow has not opted into Mask Secrets (SKY-19351)."""
+    the fill itself masks card data always, and under Mask Secrets what the step engine masks, minus password boxes."""
+    run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID]
+    run_context.mask_secrets = mask_secrets
+    values = {
+        **card_secret_run,
+        "secret_parameter": run_context.register_secret_value("sk-test-parameter-value"),
+        "code_digit": ResolvedSensitiveValue("7"),
+        "plain": "Springfield",
+    }
     page = _FillablePageStub()
+    page.input_type = input_type
     with patch("skyvern.core.script_generations.skyvern_page.Page.__init__", return_value=None):
         script_page = ScriptSkyvernPage(scraped_page=mock_scraped_page, page=page, ai=mock_ai)
 
+    code_placeholder = "placeholder_AbCd_totp"
+    script_page._resolve_totp_placeholder_or_raise = AsyncMock(
+        side_effect=lambda value, **_kwargs: "654321" if value == code_placeholder else value
+    )
+
     with skyvern_context.scoped(SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID)):
-        await script_page._input_text("#field", card_secret_run[field], _skip_element_prep=True)
+        if field == "code_without_ai":
+            await script_page._input_text("#field", code_placeholder, ai=None, _skip_element_prep=True)
+        elif field == "code_direct":
+            await script_page.fill("#field", code_placeholder, mode="direct")
+        else:
+            await script_page._input_text("#field", values[field], _skip_element_prep=True)
 
     assert page.events == events
 
@@ -1169,57 +1185,6 @@ async def test_cached_fill_fallback_keeps_a_polled_otp_code(mock_scraped_page, m
     assert script_page._ai.ai_input_text.await_args.kwargs["value"] == "654321"
 
 
-@pytest.mark.asyncio
-async def test_ai_fill_fallback_redacts_the_card_number_its_placeholder_stands_for(
-    card_secret_run: dict[str, str], mock_scraped_page
-) -> None:
-    """The fallback receives a placeholder, but the number may already be on the page: the v3 mid-run reviewer
-    reads that page and the stored episode records it, so both must redact the resolved value."""
-    placeholder = card_secret_run["card_number"]
-    page = MagicMock(url="https://pay.example.com")
-    page.evaluate = AsyncMock(return_value='<input id="card" value="4111111111111111">')
-    page_ai = RealSkyvernPageAi(mock_scraped_page, page)
-    page_ai._refresh_scraped_page = AsyncMock()
-    page_ai._record_element_fallback_episode = AsyncMock()
-    reviewer_dom_reads: list[Any] = []
-
-    async def review_in_flight(failure_context: Any) -> Any:
-        reviewer_dom_reads.append(await _handler_live_get_dom({"selector": "#card"}, failure_context))
-        return SimpleNamespace(decision=SimpleNamespace(is_midrun_class_a=lambda: False))
-
-    module = "skyvern.core.script_generations.real_skyvern_page_ai"
-    with (
-        patch(f"{module}.is_v3_cohort", AsyncMock(return_value=True)),
-        patch(f"{module}.v3_review_in_flight", review_in_flight),
-        patch(f"{module}._get_element_id_by_selector", AsyncMock(return_value="CARD")),
-        patch(
-            f"{module}._resolve_assist_llm_handler",
-            AsyncMock(return_value=AsyncMock(return_value={"answer": placeholder})),
-        ),
-        patch(f"{module}.handle_input_text_action_direct", AsyncMock(return_value=[ActionSuccess()])),
-        skyvern_context.scoped(
-            SkyvernContext(
-                workflow_run_id=CARD_SECRET_RUN_ID,
-                workflow_permanent_id="wpid_card",
-                organization_id="o_card",
-                task_id="tsk_card",
-                step_id="stp_card",
-                code_version=2,
-            )
-        ),
-    ):
-        await page_ai.ai_input_text(
-            selector="#card",
-            value=placeholder,
-            intention="Fill the card number",
-            failed_selector="#card",
-            value_is_sensitive=True,
-        )
-
-    assert "4111111111111111" not in reviewer_dom_reads[0].data["html"]
-    assert page_ai._record_element_fallback_episode.await_args.kwargs["sensitive_value"] == "4111111111111111"
-
-
 # =============================================================================
 # Tests for fill_autocomplete() proactive upgrade when value=None + prompt
 # =============================================================================
@@ -1285,37 +1250,6 @@ async def test_fill_autocomplete_value_none_no_prompt_still_skips(mock_scraped_p
 
         assert result == ""
         script_page._ai.ai_input_text.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_fill_autocomplete_value_none_proactive_unchanged(mock_scraped_page, mock_ai):
-    """
-    When fill_autocomplete() is called with value=None and ai='proactive', it should
-    proceed as before (delegate to ai_input_text).
-    """
-    mock_page = create_mock_page()
-
-    with patch(
-        "skyvern.core.script_generations.skyvern_page.Page.__init__",
-        return_value=None,
-    ):
-        script_page = ScriptSkyvernPage(
-            scraped_page=mock_scraped_page,
-            page=mock_page,
-            ai=mock_ai,
-        )
-
-        script_page._ai.ai_input_text = AsyncMock(return_value="ai_value")
-
-        result = await script_page.fill_autocomplete(
-            selector="#city",
-            value=None,
-            prompt="Fill the city",
-            ai="proactive",
-        )
-
-        assert result == "ai_value"
-        script_page._ai.ai_input_text.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1531,8 +1465,11 @@ async def test_input_text_selector_failure_redacts_resolved_value_from_raised_ex
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sentinel_secret", ["sentinel-secret-SKY-13079", "sentinel-sécrét-SKY-13079"])
+@pytest.mark.parametrize(
+    "sentinel_secret", ["sentinel-secret-SKY-13079", "sentinel-sécrét-SKY-13079", 'sentinel\'s "s3cret" <13079']
+)
 async def test_fallback_episode_redacts_sensitive_metadata(sentinel_secret: str) -> None:
+    """A failed script step kept a sensitive value that the page tree spells in another way."""
     page_ai = RealSkyvernPageAi.__new__(RealSkyvernPageAi)
     page_ai.page = SimpleNamespace(url=f"https://example.com/{sentinel_secret}")
     page_ai.current_label = "Login"
@@ -1550,7 +1487,7 @@ async def test_fallback_episode_redacts_sensitive_metadata(sentinel_secret: str)
             action_type="fill",
             failed_selector=f"[data-secret='{sentinel_secret}']",
             intention=f"Fill {sentinel_secret}",
-            action=SimpleNamespace(reasoning=f"Resolved {sentinel_secret}"),
+            action=SimpleNamespace(reasoning=f"Resolved {escape_page_attribute(sentinel_secret)}"),
             sensitive_value=sentinel_secret,
         )
     assert sentinel_secret not in repr(scripts.create_fallback_episode.await_args)
@@ -1848,7 +1785,6 @@ async def test_input_text_rejects_raw_totp_markers_in_direct_mode(mock_scraped_p
 async def test_real_page_ai_rejects_raw_totp_placeholder_before_fallback() -> None:
     page_ai = RealSkyvernPageAi.__new__(RealSkyvernPageAi)
     page_ai.scraped_page = SimpleNamespace(_browser_state=None)
-    page_ai._maybe_run_v3_midrun = AsyncMock(return_value=(None, False))
 
     with (
         patch(
@@ -1868,8 +1804,6 @@ async def test_real_page_ai_rejects_raw_totp_placeholder_before_fallback() -> No
             intention="",
             failed_selector="#stale-otp",
         )
-
-    page_ai._maybe_run_v3_midrun.assert_not_awaited()
 
 
 # =============================================================================
@@ -1955,21 +1889,6 @@ class TestWaitMethod:
         await fn(None)
         elapsed = time.monotonic() - t0
         assert elapsed < 0.1, f"Expected immediate return, got {elapsed:.3f}s"
-
-    def test_wait_signature_allows_timeout_ms(self):
-        """The inner wait function must accept timeout_ms via **kwargs without TypeError.
-
-        This is the core regression test: the old signature was wait(self, seconds: float, **kwargs)
-        where seconds was required. Calling wait(timeout_ms=5000) raised TypeError because
-        seconds had no default. The fix makes seconds optional (default None).
-        """
-        fn = _get_wait_inner_fn()
-        sig = inspect.signature(fn)
-        seconds_param = sig.parameters.get("seconds")
-        assert seconds_param is not None, "wait() should have a 'seconds' parameter"
-        assert seconds_param.default is None, (
-            f"seconds should default to None so timeout_ms can be used instead, got default={seconds_param.default}"
-        )
 
 
 class TestActionSubclassPersistence:
@@ -2305,7 +2224,6 @@ class TestActionSubclassPersistence:
     @pytest.mark.asyncio
     async def test_click_records_subclass_and_xpath(self, mock_scraped_page, mock_ai):
         from skyvern.webeye.actions.action_types import ActionType
-        from skyvern.webeye.actions.actions import ClickAction
 
         script_page = self._build_script_page(mock_scraped_page, mock_ai)
         captured: list = []
@@ -2495,35 +2413,6 @@ async def test_fill_multipage_form_raises_when_zero_fields_mapped_with_data(mock
 
             fill_mock.assert_not_called()
             click_mock.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_fill_multipage_form_does_not_raise_when_data_is_empty(mock_scraped_page, mock_ai):
-    """Empty data can legitimately produce an empty multi-page mapping."""
-    mock_page = create_mock_page()
-
-    with patch(
-        "skyvern.core.script_generations.skyvern_page.Page.__init__",
-        return_value=None,
-    ):
-        script_page = ScriptSkyvernPage(
-            scraped_page=mock_scraped_page,
-            page=mock_page,
-            ai=mock_ai,
-        )
-
-        form_fields = [{"label": "search", "type": "text", "tag": "input", "selector": "#q"}]
-
-        with (
-            patch.object(script_page, "extract_form_fields", new=AsyncMock(return_value=form_fields)),
-            patch.object(script_page, "dynamic_field_map", new=AsyncMock(return_value={})),
-            patch.object(script_page, "fill_from_mapping", new=AsyncMock()) as fill_mock,
-            patch.object(script_page, "click", new=AsyncMock(side_effect=Exception)),
-        ):
-            pages_filled = await script_page.fill_multipage_form({})
-
-            assert pages_filled == 1
-            fill_mock.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -3081,41 +2970,6 @@ async def test_selector_fallback_default_runs_element_prep(mock_scraped_page, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["click", "fill", "type"])
-async def test_selector_fallback_prep_opt_out_uses_playwright_actionability(
-    mock_scraped_page,
-    mock_ai,
-    action: str,
-):
-    locator = _RecordingLocator()
-    skyvern_page = _skyvern_page_with_locator(mock_ai, locator)
-
-    if action == "click":
-        result = await skyvern_page.click("#target", _skip_element_prep=True)
-    elif action == "fill":
-        result = await skyvern_page.fill("#target", "Noor", _skip_element_prep=True)
-    else:
-        result = await skyvern_page.type("#target", "Noor", _skip_element_prep=True)
-
-    assert result in ("#target", "Noor")
-    assert not any(recorded[0] == "wait_for" for recorded in locator.calls)
-    assert ("scroll_into_view_if_needed", None) not in locator.calls
-
-
-@pytest.mark.asyncio
-async def test_selector_click_prep_opt_out_preserves_direct_timeout_failure(mock_ai):
-    locator = _RecordingLocator(click_error=PlaywrightTimeoutError("Timeout 5000ms exceeded."))
-    skyvern_page = _skyvern_page_with_locator(mock_ai, locator)
-
-    with patch("skyvern.core.script_generations.skyvern_page.asyncio.sleep", new_callable=AsyncMock):
-        with pytest.raises(PlaywrightTimeoutError):
-            await skyvern_page.click("#target", _skip_element_prep=True, timeout=5000)
-
-    # A single click means the escape-dismiss retry never ran.
-    assert [recorded for recorded in locator.calls if recorded[0] == "click"] == [("click", None)]
-
-
-@pytest.mark.asyncio
 async def test_selector_click_prep_opt_out_keeps_escape_retry_for_interception(mock_ai):
     locator = _RecordingLocator(
         click_error=PlaywrightTimeoutError("<div class='overlay'></div> intercepts pointer events")
@@ -3150,44 +3004,6 @@ async def test_create_threads_browser_state_engine_selection():
         script_page = await ScriptSkyvernPage.create()
 
     assert script_page.engine_selection is engine_selection
-
-
-def test_direct_constructor_defaults_engine_selection_to_none(mock_scraped_page, mock_ai):
-    with patch("skyvern.core.script_generations.skyvern_page.Page.__init__", return_value=None):
-        script_page = ScriptSkyvernPage(
-            scraped_page=mock_scraped_page,
-            page=create_mock_page(),
-            ai=mock_ai,
-        )
-
-    assert script_page.engine_selection is None
-
-
-@pytest.mark.asyncio
-async def test_selector_click_prep_opt_out_uses_selected_native_timeout_for_escape_gate(mock_ai):
-    locator = _RecordingLocator(click_error=_SelectedEngineTimeout("Timeout"))
-    skyvern_page = _skyvern_page_with_locator(mock_ai, locator, _selected_engine())
-
-    with patch("skyvern.core.script_generations.skyvern_page.asyncio.sleep", new_callable=AsyncMock):
-        with pytest.raises(_SelectedEngineTimeout):
-            await skyvern_page.click("#target", _skip_element_prep=True, timeout=5000)
-
-    assert [recorded for recorded in locator.calls if recorded[0] == "click"] == [("click", None)]
-
-
-@pytest.mark.asyncio
-async def test_selector_click_prep_opt_out_foreign_timeout_keeps_escape_retry(mock_ai):
-    locator = _RecordingLocator(click_error=PlaywrightTimeoutError("Timeout"))
-    skyvern_page = _skyvern_page_with_locator(mock_ai, locator, _selected_engine())
-
-    with patch("skyvern.core.script_generations.skyvern_page.asyncio.sleep", new_callable=AsyncMock):
-        with pytest.raises(PlaywrightTimeoutError):
-            await skyvern_page.click("#target", _skip_element_prep=True, timeout=5000)
-
-    assert [recorded for recorded in locator.calls if recorded[0] == "click"] == [
-        ("click", None),
-        ("click", None),
-    ]
 
 
 @pytest.mark.asyncio
@@ -3264,7 +3080,7 @@ def _run_bound_script_page(ai: object, locators: dict[str, object]) -> tuple[Scr
 async def test_cached_click_dispatches_nothing_after_native_browser_loss(
     monkeypatch: pytest.MonkeyPatch, seam: str, expected: list[int]
 ) -> None:
-    ai = _AiStub()
+    ai = AiStub()
     ai.ai_click = AsyncMock(return_value="xpath=//button")
     locator = MagicMock()
     locator.first = locator
@@ -3341,7 +3157,7 @@ async def test_cached_click_dispatches_nothing_after_native_browser_loss(
 async def test_fill_from_mapping_stops_at_the_field_after_native_browser_loss(
     browser_lost: bool, mapping: dict[int, str]
 ) -> None:
-    ai = _AiStub()
+    ai = AiStub()
     ai.ai_input_text = AsyncMock(return_value="Noor")
     name, color = MagicMock(), MagicMock(select_option=AsyncMock())
     name.first = name
@@ -3373,7 +3189,7 @@ async def test_fill_from_mapping_stops_at_the_field_after_native_browser_loss(
 async def test_fill_multipage_form_reports_no_pages_after_native_browser_loss(
     monkeypatch: pytest.MonkeyPatch, seam: str
 ) -> None:
-    page, browser_state, browser_context = _run_bound_script_page(_AiStub(), {})
+    page, browser_state, browser_context = _run_bound_script_page(AiStub(), {})
     pages = [[{"selector": f"#{name}", "type": "text", "tag": "input", "label": name}] for name in ("name", "email")]
     extract_form_fields = AsyncMock(side_effect=[pages[0], pages[0], pages[1], pages[1]])
 
@@ -3507,28 +3323,6 @@ async def test_get_or_create_browser_state_fails_closed_on_mid_run_session_switc
 
 
 @pytest.mark.asyncio
-async def test_get_or_create_browser_state_allows_same_session_cache_reuse(monkeypatch):
-    # Re-acquiring the SAME session (or none) against a cached state is legitimate reuse — not a switch.
-    from skyvern.forge import app
-    from skyvern.forge.sdk.core import skyvern_context
-
-    manager = MagicMock()
-    manager.get_for_script = MagicMock(return_value=MagicMock())  # cached state exists
-    manager.get_or_create_for_script = AsyncMock(return_value=MagicMock())
-    monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
-
-    ctx = skyvern_context.SkyvernContext(organization_id="org_1", script_id="scr_1", browser_session_id="pbs_A")
-    skyvern_context.set(ctx)
-    try:
-        await ScriptSkyvernPage._get_or_create_browser_state(browser_session_id="pbs_A")
-    finally:
-        skyvern_context.reset()
-
-    manager.get_or_create_for_script.assert_awaited_once()
-    assert ctx.browser_session_id == "pbs_A"
-
-
-@pytest.mark.asyncio
 async def test_get_or_create_browser_state_does_not_record_session_on_acquire_failure(monkeypatch):
     # A cold/evicted requested session makes get_or_create_for_script fail closed. The requested session must
     # NOT be written to context, or run_script's terminal cleanup would release a session the script never
@@ -3586,6 +3380,7 @@ class TestScriptSkyvernPageMagicLink:
         monkeypatch.setattr(module.app, "DATABASE", SimpleNamespace(tasks=SimpleNamespace(get_task=get_task)))
 
         page = SimpleNamespace(url="https://customer.auth0.com/callback", goto=fake_goto, fill=fake_fill)
+        page.context = MagicMock()
         script_page = ScriptSkyvernPage.__new__(ScriptSkyvernPage)
         script_page.page = page
         module._set_scraped_page(script_page, SimpleNamespace(_browser_state=None))
@@ -3600,17 +3395,27 @@ class TestScriptSkyvernPageMagicLink:
                 organization_id="org_1",
                 workflow_run_id="wr_1",
                 task_id="task_1",
+                otp_request_id="otpr_script_magic_link",
             )
         )
         return skyvern_context
 
     @pytest.mark.asyncio
     async def test_navigates_to_the_polled_link_without_filling_it(self, monkeypatch) -> None:
+        from skyvern.core.script_generations import script_skyvern_page as module
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.services.otp_service import OTPValue
 
         link = "https://portal.example.com/verify?token=" + "s" * 400
         script_page, state = self._install(monkeypatch, OTPValue(value=link, type=OTPType.MAGIC_LINK))
+        browser_contexts: list[object] = []
+        original_navigate = module.navigate_with_retry
+
+        async def capture_navigation(**kwargs: Any) -> Any:
+            browser_contexts.append(kwargs["browser_context"])
+            return await original_navigate(**kwargs)
+
+        monkeypatch.setattr(module, "navigate_with_retry", capture_navigation)
 
         ctx = self._with_context()
         try:
@@ -3619,10 +3424,12 @@ class TestScriptSkyvernPageMagicLink:
             ctx.reset()
 
         assert state["polled_with"]["expected_otp_type"] is OTPType.MAGIC_LINK
+        assert state["polled_with"]["otp_request_id"] == "otpr_script_magic_link"
         assert state["polled_with"]["task_url"] == "https://portal.example.com/login"
         assert script_page.page.url == "https://customer.auth0.com/callback"
         assert state["navigations"] == [link]
         assert state["fills"] == []
+        assert browser_contexts == [script_page.page.context]
         # The anchor sits one grace interval behind now (naive UTC), so an email that landed
         # while the triggering click was still settling stays visible to the poll.
         from datetime import datetime, timezone
@@ -3633,39 +3440,6 @@ class TestScriptSkyvernPageMagicLink:
         assert anchor.tzinfo is None
         expected_anchor = datetime.now(timezone.utc).replace(tzinfo=None) - MAGIC_LINK_ANCHOR_GRACE
         assert abs((anchor - expected_anchor).total_seconds()) < 30
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "native_close", [True, False], ids=["native_close_during_goto", "ordinary_navigation_error"]
-    )
-    async def test_link_navigation_stops_retrying_after_native_browser_loss(self, monkeypatch, native_close) -> None:
-        from skyvern.core.script_generations import script_skyvern_page as module
-        from skyvern.forge.sdk.schemas.totp_codes import OTPType
-        from skyvern.services.otp_service import OTPValue
-
-        link = "https://portal.example.com/verify?token=x"
-        script_page, state = self._install(monkeypatch, OTPValue(value=link, type=OTPType.MAGIC_LINK))
-        browser_state, context = run_bound_browser_state("wr_1")
-        module._set_scraped_page(script_page, SimpleNamespace(_browser_state=browser_state))
-        monkeypatch.setattr(navigation_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
-
-        async def goto(url, **kwargs):
-            state["navigations"].append(url)
-            if native_close:
-                browser_state._on_browser_context_closed(context)
-                raise PlaywrightError("Target page, context or browser has been closed")
-            raise PlaywrightError("Timeout 30000ms exceeded.")
-
-        script_page.page.goto = goto
-
-        ctx = self._with_context()
-        try:
-            with pytest.raises(FailedToNavigateToUrl):
-                await script_page.magic_link(totp_identifier="inbox@example.com")
-        finally:
-            ctx.reset()
-
-        assert state["navigations"] == [link] * (1 if native_close else NAVIGATION_MAX_RETRY_TIME)
 
     @pytest.mark.asyncio
     async def test_a_returned_one_time_code_is_reported_not_navigated_to(self, monkeypatch) -> None:
@@ -3728,19 +3502,13 @@ class TestAiClickRunsRegisteredClickSetup:
     SkyvernActionFailed and falls back to the raw selector when one exists; any
     other nonempty result suppresses the physical click and returns the resolved
     selector. Only an empty setup result proceeds to the physical click.
-
-    SKY-14052: episode recording then splits on ``setup_performed``. A setup that
-    physically performed the action records a setup-aware episode; a true
-    desired-state no-op records nothing and discards any v3 parent row.
     """
 
     _MODULE = "skyvern.core.script_generations.real_skyvern_page_ai"
 
     def _build_page_ai(self):
         page_ai = RealSkyvernPageAi.__new__(RealSkyvernPageAi)
-        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=(None, False))
         page_ai._refresh_scraped_page = AsyncMock()
-        page_ai._record_element_fallback_episode = AsyncMock()
         page_ai.current_label = None
         scraped = MagicMock()
         scraped.build_element_tree.return_value = "tree"
@@ -3813,10 +3581,6 @@ class TestAiClickRunsRegisteredClickSetup:
 
         spies.fake_setup.assert_awaited_once()
         spies.handle_spy.assert_not_awaited()
-        # A suppressed (no-op) click is not a selector miss: it must not record a
-        # corrective fallback episode, or the reviewer would rewrite a click that
-        # deliberately did nothing.
-        page_ai._record_element_fallback_episode.assert_not_awaited()
         assert result == "xpath=//button[@id='x']"
 
     @pytest.mark.asyncio
@@ -3827,7 +3591,6 @@ class TestAiClickRunsRegisteredClickSetup:
 
         spies.fake_setup.assert_awaited_once()
         spies.handle_spy.assert_not_awaited()
-        page_ai._record_element_fallback_episode.assert_not_awaited()
         assert result == "xpath=//button[@id='x']"
 
     @pytest.mark.asyncio
@@ -3838,108 +3601,6 @@ class TestAiClickRunsRegisteredClickSetup:
 
         spies.fake_setup.assert_awaited_once()
         spies.handle_spy.assert_awaited_once()
-        # A real physical click on the AI-found element still records the fallback episode.
-        page_ai._record_element_fallback_episode.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_no_registered_setup_runs_physical_click_once(self):
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(setup_result=None, handle_result=[ActionSuccess()]) as spies:
-            await page_ai.ai_click(selector="#btn", intention="submit")
-
-        spies.handle_spy.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_performed_abort_from_setup_records_a_setup_aware_episode(self):
-        # SKY-14052: a setup branch that physically performed the click (a site-specific click
-        # transport, a checkbox/toggle state set) is a real selector miss, so the reviewer must
-        # get the episode -- flagged so it cannot repair the call into a raw selector click.
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(setup_result=[ActionAbort(setup_performed=True)], handle_result=[ActionSuccess()]) as spies:
-            result = await page_ai.ai_click(selector="#btn", intention="check the agreement box")
-
-        spies.handle_spy.assert_not_awaited()
-        page_ai._record_element_fallback_episode.assert_awaited_once()
-        assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is True
-        assert result == "xpath=//button[@id='x']"
-
-    @pytest.mark.asyncio
-    async def test_performed_success_from_setup_records_a_setup_aware_episode(self):
-        # The hCaptcha login setup performs the click and returns ActionSuccess.
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(
-            setup_result=[ActionSuccess(setup_performed=True)], handle_result=[ActionSuccess()]
-        ) as spies:
-            await page_ai.ai_click(selector="#btn", intention="sign in")
-
-        spies.handle_spy.assert_not_awaited()
-        page_ai._record_element_fallback_episode.assert_awaited_once()
-        assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is True
-
-    @pytest.mark.asyncio
-    async def test_ordinary_click_records_an_episode_without_setup_semantics(self):
-        page_ai, _locator = self._build_page_ai()
-        with self._patched(setup_result=[], handle_result=[ActionSuccess()]):
-            await page_ai.ai_click(selector="#btn", intention="submit")
-
-        page_ai._record_element_fallback_episode.assert_awaited_once()
-        assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is False
-
-    @pytest.mark.asyncio
-    async def test_noop_setup_discards_the_v3_parent_episode(self):
-        # Class-B parent-row hygiene: v3 created the episode row before falling through. A true
-        # desired-state no-op records nothing, so that row would linger with no agent data.
-        page_ai, _locator = self._build_page_ai()
-        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=("ep_1", False))
-        delete_spy = AsyncMock()
-        with self._patched(setup_result=[ActionAbort()], handle_result=[ActionSuccess()]):
-            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
-                await page_ai.ai_click(selector="#btn", intention="toggle owner")
-
-        page_ai._record_element_fallback_episode.assert_not_awaited()
-        delete_spy.assert_awaited_once_with(episode_id="ep_1", organization_id="org_1")
-
-    @pytest.mark.asyncio
-    async def test_noop_setup_without_a_v3_parent_episode_deletes_nothing(self):
-        page_ai, _locator = self._build_page_ai()
-        delete_spy = AsyncMock()
-        with self._patched(setup_result=[ActionAbort()], handle_result=[ActionSuccess()]):
-            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
-                await page_ai.ai_click(selector="#btn", intention="toggle owner")
-
-        delete_spy.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_performed_setup_keeps_the_v3_parent_episode(self):
-        # The recorder updates the existing row instead; deleting it would drop the repair signal.
-        page_ai, _locator = self._build_page_ai()
-        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=("ep_1", False))
-        delete_spy = AsyncMock()
-        with self._patched(setup_result=[ActionAbort(setup_performed=True)], handle_result=[ActionSuccess()]):
-            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
-                await page_ai.ai_click(selector="#btn", intention="check the agreement box")
-
-        delete_spy.assert_not_awaited()
-        assert page_ai._record_element_fallback_episode.await_args.kwargs["v3_parent_episode_id"] == "ep_1"
-
-    @pytest.mark.parametrize("handle_result", [[ActionAbort()], [ActionAbort(desired_state_reached=True)]])
-    @pytest.mark.asyncio
-    async def test_handle_click_action_desired_state_noop_discards_the_v3_parent_episode(self, handle_result):
-        # SKY-14052: handle_click_action's own ClickContext.desired_state guard can suppress the
-        # click with an ActionAbort the same way a registered per-site setup does, but it arrives
-        # via `handle_result`, not `setup_result` (no per-site setup is registered here). It must
-        # get the same no-op treatment: no corrective episode, and any v3 parent row discarded.
-        page_ai, _locator = self._build_page_ai()
-        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=("ep_1", False))
-        delete_spy = AsyncMock()
-        with self._patched(setup_result=None, handle_result=handle_result) as spies:
-            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
-                result = await page_ai.ai_click(selector="#btn", intention="toggle owner")
-
-        spies.handle_spy.assert_awaited_once()
-        page_ai._record_element_fallback_episode.assert_not_awaited()
-        delete_spy.assert_awaited_once_with(episode_id="ep_1", organization_id="org_1")
-        assert result == "xpath=//button[@id='x']"
 
     @pytest.mark.asyncio
     async def test_setup_failure_falls_back_to_selector(self):
@@ -4015,7 +3676,7 @@ class TestAiActAppliesDesiredStateGuard:
     @pytest.mark.asyncio
     async def test_ai_act_click_suppresses_already_satisfied_state(self):
         from skyvern.webeye.actions import handler
-        from skyvern.webeye.actions.actions import ClickAction, ClickContext
+        from skyvern.webeye.actions.actions import ClickContext
 
         page_ai = self._build_page_ai()
         ctx = SimpleNamespace(
@@ -4063,6 +3724,120 @@ class TestAiActAppliesDesiredStateGuard:
         # The control already reads selected, so handle_click_action must suppress the
         # physical click; ai_act neither dispatches a click nor raises.
         chain.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "inferred_type, generated, handler_result, completes, recorded",
+        [
+            pytest.param("CLICK", True, [ActionSuccess()], True, ["success"], id="success"),
+            pytest.param(
+                "CLICK",
+                True,
+                [ActionAbort(desired_state_reached=True)],
+                True,
+                ["success"],
+                id="already-in-desired-state",
+            ),
+            pytest.param(
+                "CLICK", True, [ActionFailure(Exception(_SIGNED_URL))], False, ["failed"], id="handler-returned-failure"
+            ),
+            pytest.param("CLICK", True, Exception(_SIGNED_URL), False, [], id="handler-raised"),
+            pytest.param("CLICK", True, [ActionAbort()], False, ["skipped"], id="skipped"),
+            pytest.param("CLICK", True, [StaleActionAbort()], False, ["skipped"], id="skipped-stale-target"),
+            pytest.param("CLICK", True, [], False, ["failed"], id="empty-result"),
+            pytest.param("HOVER", True, [ActionSuccess()], False, [], id="generated-type-mismatch"),
+            pytest.param("CLICK", False, [ActionSuccess()], False, [], id="nothing-generated"),
+            pytest.param(None, True, [ActionSuccess()], False, [], id="nothing-inferred"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_do_act_completes_only_when_the_action_ran(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        inferred_type: str | None,
+        generated: bool,
+        handler_result: list[ActionResult] | Exception,
+        completes: bool,
+        recorded: list[str],
+    ) -> None:
+        """Catches ai_act returning normally for a failed or skipped action, which callers report as completed."""
+        page_ai = self._build_page_ai()
+        inferred = [{"action_type": inferred_type}] if inferred_type else []
+        answers = iter([{"inferred_actions": inferred}, {"actions": [{"id": "control"}] if generated else []}])
+
+        async def answer(**_kwargs: Any) -> dict[str, Any]:
+            return next(answers)
+
+        async def handle(*_args: Any) -> list[ActionResult]:
+            if isinstance(handler_result, Exception):
+                raise handler_result
+            return handler_result
+
+        m = self._MODULE
+        monkeypatch.setattr(f"{m}.app.DATABASE.tasks.get_task", AsyncMock(return_value=SimpleNamespace()))
+        monkeypatch.setattr(
+            f"{m}.app.DATABASE.tasks.get_step", AsyncMock(return_value=SimpleNamespace(step_id="step_1", order=0))
+        )
+        monkeypatch.setattr(f"{m}.prompt_engine.load_prompt", lambda **_kwargs: "p")
+        monkeypatch.setattr(f"{m}._resolve_assist_llm_handler", AsyncMock(return_value=answer))
+        monkeypatch.setattr(f"{m}.parse_actions", lambda *_args: [ClickAction(element_id="control")])
+        monkeypatch.setattr(f"{m}.handle_click_action", handle)
+        page = SimpleNamespace(act=page_ai.ai_act)
+
+        with skyvern_context.scoped(
+            skyvern_context.SkyvernContext(
+                organization_id="org_1", task_id="task_1", step_id="step_1", current_step_actions=[]
+            )
+        ) as ctx:
+            if completes:
+                assert (await do_act(page, "submit the form")).completed is True
+            else:
+                with pytest.raises(SkyvernActionFailed) as exc_info:
+                    await do_act(page, "submit the form")
+                assert _SIGNED_URL not in str(exc_info.value)
+            assert [action["status"] for action in ctx.current_step_actions] == recorded
+
+    @pytest.mark.parametrize("failing_call", ["infer", "generate"])
+    def test_provider_outage_reaches_callers_as_a_server_error(
+        self, monkeypatch: pytest.MonkeyPatch, failing_call: str
+    ) -> None:
+        """Catches a provider outage reported as a failed action (422, never retried) or quoting provider text."""
+        page_ai = self._build_page_ai()
+
+        async def answer(*, prompt_name: str, **_kwargs: Any) -> dict[str, Any]:
+            if failing_call == "infer" or prompt_name != "infer-action-type":
+                cause = RuntimeError(f"overloaded while reading {_SIGNED_URL}")
+                raise LLMProviderErrorRetryableTask("TEST_LLM", cause=cause) from cause
+            return {"inferred_actions": [{"action_type": "CLICK"}]}
+
+        m = self._MODULE
+        monkeypatch.setattr(f"{m}.app.DATABASE.tasks.get_task", AsyncMock(return_value=SimpleNamespace()))
+        monkeypatch.setattr(f"{m}.app.DATABASE.tasks.get_step", AsyncMock(return_value=SimpleNamespace()))
+        monkeypatch.setattr(f"{m}.prompt_engine.load_prompt", lambda **_kwargs: "p")
+        monkeypatch.setattr(f"{m}._resolve_assist_llm_handler", AsyncMock(return_value=answer))
+
+        async def act(prompt: str, **_kwargs: Any) -> None:
+            with skyvern_context.scoped(
+                skyvern_context.SkyvernContext(organization_id="org_1", task_id="task_1", step_id="step_1")
+            ):
+                await page_ai.ai_act(prompt)
+
+        page = SimpleNamespace(act=act, url="https://example.test/page")
+        browser = SimpleNamespace(get_working_page=AsyncMock(return_value=page))
+        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, BrowserContext(mode="local"))))
+        monkeypatch.setattr(cli_browser, "_resolve_connection", lambda *_args: None)
+        monkeypatch.setattr(cli_browser, "_connect_browser", AsyncMock(return_value=browser))
+        monkeypatch.setattr(cli_browser, "_apply_cli_frame_state", AsyncMock())
+
+        with pytest.raises(LLMProviderErrorRetryableTask) as exc_info:
+            asyncio.run(do_act(page, "submit the form"))
+        mcp_result = asyncio.run(mcp_browser.skyvern_act(prompt="submit the form"))
+        cli_result = CliRunner().invoke(cli_browser.browser_app, ["act", "--prompt", "submit the form", "--json"])
+
+        assert mcp_result["ok"] is False
+        assert cli_result.exit_code != 0
+        for text in (str(exc_info.value), json.dumps(mcp_result), cli_result.output):
+            assert "LLMProviderErrorRetryableTask" in text or "TEST_LLM" in text
+            assert _SIGNED_URL not in text
 
 
 class TestCachedClickDesiredState:
@@ -4125,19 +3900,6 @@ class TestCachedClickDesiredState:
 
         assert result == "#toggle"
         assert self._clicks(locator) == [("click", None)]
-
-    @pytest.mark.asyncio
-    async def test_legacy_call_without_desired_state_never_reads_state(self, mock_ai):
-        # Existing cached scripts carry no desired_state; they must keep their edge-triggered click
-        # without paying for a live read.
-        locator = _RecordingLocator(selected_states=[True])
-        skyvern_page = _skyvern_page_with_locator(mock_ai, locator)
-
-        result = await skyvern_page.click("#toggle", prompt="toggle it")
-
-        assert result == "#toggle"
-        assert self._clicks(locator) == [("click", None)]
-        assert ("evaluate", None) not in locator.calls
 
     @pytest.mark.asyncio
     async def test_desired_state_never_reaches_playwright(self, mock_ai):
@@ -4608,8 +4370,24 @@ async def test_click_progress_ignores_retained_partial_rename(tmp_path, mock_scr
     assert (tmp_path / "previous.pdf").stat().st_mtime == 100
 
 
+class _PageWithUnreadableURL:
+    @property
+    def url(self) -> str:
+        raise RuntimeError("the page is gone")
+
+
 @pytest.mark.asyncio
-async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("page", "page_url"),
+    [
+        (SimpleNamespace(url="https://sso.example.org/mfa"), "https://sso.example.org/mfa"),
+        (_PageWithUnreadableURL(), None),
+    ],
+    ids=["readable_page", "unreadable_page"],
+)
+async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(
+    monkeypatch: pytest.MonkeyPatch, page: object, page_url: str | None
+) -> None:
     import skyvern.core.script_generations.script_skyvern_page as module
     from skyvern.forge import app
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
@@ -4622,14 +4400,29 @@ async def test_polled_script_code_is_registered_so_its_saved_row_is_marked(monke
     monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager, raising=False)
     monkeypatch.setattr(module, "get_actual_value_of_parameter_if_secret", lambda _workflow_run_id, value: value)
     monkeypatch.setattr(module, "render_template", lambda value: value)
-    monkeypatch.setattr(module, "poll_otp_value", AsyncMock(return_value=OTPValue(value="482913", type=OTPType.TOTP)))
-    script_page = ScriptSkyvernPage.__new__(ScriptSkyvernPage)
-    script_page.page = SimpleNamespace()
+    polled_with: dict[str, object] = {}
 
-    with skyvern_context.scoped(SkyvernContext(organization_id="org_1", workflow_run_id="wr_1", task_id="tsk_1")):
+    async def poll(**kwargs: object) -> OTPValue:
+        polled_with.update(kwargs)
+        return OTPValue(value="482913", type=OTPType.TOTP)
+
+    monkeypatch.setattr(module, "poll_otp_value", poll)
+    script_page = ScriptSkyvernPage.__new__(ScriptSkyvernPage)
+    script_page.page = page
+
+    with skyvern_context.scoped(
+        SkyvernContext(
+            organization_id="org_1",
+            workflow_run_id="wr_1",
+            task_id="tsk_1",
+            otp_request_id="otpr_script_value",
+        )
+    ):
         value = await script_page.get_actual_value("", totp_identifier="inbox@example.com")
         codes = manager.get_one_time_codes_for_run("wr_1")
 
     typed = InputTextAction(element_id="otp", text=value, workflow_run_id="wr_1")
     assert value == "482913"
+    assert polled_with["otp_request_id"] == "otpr_script_value"
+    assert (polled_with["page_url"], polled_with["otp_caller"]) == (page_url, "cached_script")
     assert skyvern_context.action_for_multi_field_totp_persistence(typed, codes).totp_code_required

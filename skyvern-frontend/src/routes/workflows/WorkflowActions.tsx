@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { Link } from "react-router-dom";
 
+import { DisabledReasonMenuItem } from "@/components/DisabledReasonMenuItem";
 import { GarbageIcon } from "@/components/icons/GarbageIcon";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -15,6 +17,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
+  BarChartIcon,
   BookmarkFilledIcon,
   BookmarkIcon,
   CopyIcon,
@@ -22,6 +25,11 @@ import {
   DownloadIcon,
   MixerHorizontalIcon,
 } from "@radix-ui/react-icons";
+import {
+  WorkflowFindingsButton,
+  WorkflowFindingsMenuItem,
+} from "@/components/WorkflowFindingsSlot";
+import { useWorkflowDeleteAccess } from "./hooks/useWorkflowDeleteAccess";
 import { useWorkflowRowActions } from "./hooks/useWorkflowRowActions";
 import { WorkflowApiResponse } from "./types/workflowTypes";
 
@@ -31,6 +39,7 @@ type Props = {
   hasParameters?: boolean;
   parametersExpanded?: boolean;
   onToggleParameters?: () => void;
+  analyticsPath?: string;
 };
 
 function WorkflowActions({
@@ -39,6 +48,7 @@ function WorkflowActions({
   hasParameters,
   parametersExpanded,
   onToggleParameters,
+  analyticsPath,
 }: Props) {
   const {
     clone,
@@ -49,15 +59,21 @@ function WorkflowActions({
     isTogglingTemplate,
   } = useWorkflowRowActions(workflow);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [issueLogOpen, setIssueLogOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const deleteAccess = useWorkflowDeleteAccess();
+  const canDelete = deleteAccess.canDelete(workflow.original_created_by);
 
   return (
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
+            ref={menuButtonRef}
             size="icon"
             variant="ghost"
             className="text-muted-foreground hover:text-foreground"
+            aria-label="More actions"
           >
             <DotsHorizontalIcon className="h-4 w-4" />
           </Button>
@@ -77,6 +93,22 @@ function WorkflowActions({
                     : "Show parameters"
                   : "No parameters"}
               </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+          {analyticsPath ? (
+            <>
+              <DropdownMenuItem asChild className="p-2">
+                <Link to={analyticsPath}>
+                  <BarChartIcon className="mr-2 h-4 w-4" />
+                  Analytics
+                </Link>
+              </DropdownMenuItem>
+              <WorkflowFindingsMenuItem
+                workflowPermanentId={workflow.workflow_permanent_id}
+                onSelect={() => setIssueLogOpen(true)}
+                className="p-2"
+              />
               <DropdownMenuSeparator />
             </>
           ) : null}
@@ -115,13 +147,23 @@ function WorkflowActions({
               </DropdownMenuSubContent>
             </DropdownMenuPortal>
           </DropdownMenuSub>
-          <DropdownMenuItem
-            className="p-2"
-            onSelect={() => setDeleteOpen(true)}
-          >
-            <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />
-            Delete Agent
-          </DropdownMenuItem>
+          {canDelete ? (
+            <DropdownMenuItem
+              className="p-2"
+              onSelect={() => setDeleteOpen(true)}
+            >
+              <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />
+              Delete Agent
+            </DropdownMenuItem>
+          ) : (
+            <DisabledReasonMenuItem
+              item={DropdownMenuItem}
+              className="p-2"
+              icon={<GarbageIcon className="mr-2 h-4 w-4 text-destructive" />}
+              label="Delete Agent"
+              reason={deleteAccess.deniedReason}
+            />
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       <ConfirmDialog
@@ -137,6 +179,15 @@ function WorkflowActions({
         }
         isPending={isDeleting}
         onConfirm={() => deleteWorkflow({ onSuccess: onSuccessfullyDeleted })}
+      />
+      <WorkflowFindingsButton
+        workflowPermanentId={workflow.workflow_permanent_id}
+        title={workflow.title}
+        surface="list"
+        placement="header"
+        open={issueLogOpen}
+        onOpenChange={setIssueLogOpen}
+        returnFocus={() => menuButtonRef.current?.focus()}
       />
     </>
   );

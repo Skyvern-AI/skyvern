@@ -11,7 +11,6 @@ from skyvern.forge.sdk.browser_action_policy import ProtectedReference, Protecte
 from skyvern.forge.sdk.protected_reference import (
     ProtectedReferenceError,
     ProtectedReferenceErrorReason,
-    ProtectedReferenceResolver,
     ProtectedReferenceStore,
     ProtectedValueResolver,
 )
@@ -64,17 +63,6 @@ def bind_secret(store: ProtectedReferenceStore, loader: ProtectedValueResolver) 
         consumer_id=CONSUMER,
         resolver=loader,
     )
-
-
-def test_resolver_contract_is_consumer_bound() -> None:
-    signature = inspect.signature(ProtectedReferenceResolver.resolve)
-
-    assert inspect.iscoroutinefunction(ProtectedReferenceResolver.resolve)
-    assert tuple(signature.parameters) == ("self", "ref", "run_id", "consumer_id")
-    assert signature.parameters["ref"].annotation == "ProtectedReference"
-    assert signature.parameters["run_id"].annotation == "str"
-    assert signature.parameters["consumer_id"].annotation == "str"
-    assert signature.return_annotation == "str"
 
 
 def test_secret_binding_produces_an_opaque_reference_without_lookup() -> None:

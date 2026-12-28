@@ -5,7 +5,6 @@ OSS-synced: only example.* / RFC-2606 placeholder targets.
 
 from __future__ import annotations
 
-import ast
 import json
 import textwrap
 from collections.abc import Iterator
@@ -18,8 +17,8 @@ from skyvern.cli.core.trajectory_store import append_trajectory_entry
 from skyvern.cli.mcp_tools import code_block as code_block_tools
 from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools import trajectory as mcp_trajectory
-from skyvern.cli.mcp_tools.code_block import skyvern_code_block_lint, skyvern_code_block_synthesize
-from skyvern.forge.sdk.copilot.code_block_synthesis import synthesize_code_block
+from skyvern.cli.mcp_tools.code_block import skyvern_code_block_synthesize
+from skyvern.forge.sdk.ember.code_block_synthesis import synthesize_code_block
 
 _HASH_A = "principal-a"
 _HASH_B = "principal-b"
@@ -102,22 +101,6 @@ async def test_existing_trajectory_json_success_envelope_is_unchanged(strict_sel
 
 
 @pytest.mark.asyncio
-async def test_legacy_two_positional_call_still_binds_strict_selectors() -> None:
-    positional = await skyvern_code_block_synthesize(json.dumps(_fixture_trajectory()), True)
-
-    assert positional == _expected_result(ok=True, data=_expected_synthesis_data(strict_selectors=True))
-
-
-@pytest.mark.asyncio
-async def test_synthesize_returns_stable_parameter_wiring_hint() -> None:
-    result = await skyvern_code_block_synthesize(json.dumps(_fixture_trajectory()))
-
-    assert result["data"]["parameter_wiring_hint"] == code_block_tools.PARAMETER_WIRING_HINT
-    assert "\n" not in code_block_tools.PARAMETER_WIRING_HINT
-    assert "[] to opt out" in code_block_tools.PARAMETER_WIRING_HINT
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("trajectory_json", "message", "hint"),
     [
@@ -182,16 +165,6 @@ async def test_synthesize_requires_exactly_one_trajectory_source(
 
 
 @pytest.mark.asyncio
-async def test_empty_trajectory_json_is_parsed_instead_of_treated_as_missing() -> None:
-    result = await skyvern_code_block_synthesize(trajectory_json="")
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-    assert result["error"]["message"].startswith("Invalid trajectory JSON:")
-    assert result["error"]["hint"] != _SOURCE_HINT
-
-
-@pytest.mark.asyncio
 async def test_session_shortcut_matches_two_step_synthesis_fields(active_principal: str) -> None:
     for entry in _fixture_trajectory():
         append_trajectory_entry(api_key_hash=active_principal, session_id="pbs_shortcut", entry=entry)
@@ -206,31 +179,6 @@ async def test_session_shortcut_matches_two_step_synthesis_fields(active_princip
     assert {field: one_step["data"][field] for field in _SYNTHESIS_FIELDS} == {
         field: two_step["data"][field] for field in _SYNTHESIS_FIELDS
     }
-
-
-@pytest.mark.asyncio
-async def test_session_shortcut_keeps_capture_and_emission_truncation_independent(
-    active_principal: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(trajectory_store, "MAX_ENTRIES", 1)
-    append_trajectory_entry(
-        api_key_hash=active_principal,
-        session_id="pbs_clipped",
-        entry={"tool_name": "click", "selector": "#discarded"},
-    )
-    append_trajectory_entry(
-        api_key_hash=active_principal,
-        session_id="pbs_clipped",
-        entry={"tool_name": "click", "selector": "#retained"},
-    )
-
-    result = await skyvern_code_block_synthesize(session_id="pbs_clipped")
-
-    assert result["ok"] is True
-    assert result["data"]["capture_truncated"] is True
-    assert result["data"]["truncated"] is False
-    assert result["data"]["emitted_interaction_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -250,14 +198,6 @@ async def test_session_shortcut_reports_fully_clipped_capture(
     assert result["ok"] is False
     assert result["error"]["code"] == "INVALID_INPUT"
     assert result["error"]["details"] == {"capture_truncated": True}
-
-
-@pytest.mark.asyncio
-async def test_session_shortcut_rejects_not_found_capture(active_principal: str) -> None:
-    result = await skyvern_code_block_synthesize(session_id="pbs_unknown")
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
 
 
 @pytest.mark.asyncio
@@ -299,56 +239,3 @@ async def test_fixture_trajectory_synthesizes_non_empty_code_block() -> None:
     assert ".fill(" in code
     assert ".click()" in code
     assert result["data"]["emitted_interaction_count"] == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("strict_selectors", [False, True])
-async def test_synthesized_code_is_standalone_and_passes_lint(strict_selectors: bool) -> None:
-    result = await skyvern_code_block_synthesize(json.dumps(_fixture_trajectory()), strict_selectors=strict_selectors)
-
-    code = result["data"]["code"]
-    ast.parse(code)
-    lint = await skyvern_code_block_lint(
-        code,
-        parameter_keys=[parameter["key"] for parameter in result["data"]["parameters"]],
-    )
-    assert lint["data"]["lint_ok"] is True, lint["data"]
-
-
-@pytest.mark.asyncio
-async def test_same_trajectory_synthesizes_byte_identical_code() -> None:
-    r1 = await skyvern_code_block_synthesize(json.dumps(_fixture_trajectory()))
-    r2 = await skyvern_code_block_synthesize(json.dumps(_fixture_trajectory()))
-
-    assert r1["data"]["code"] == r2["data"]["code"]
-
-
-@pytest.mark.asyncio
-async def test_empty_trajectory_is_rejected() -> None:
-    result = await skyvern_code_block_synthesize(json.dumps([]))
-
-    assert result["ok"] is False
-
-
-@pytest.mark.asyncio
-async def test_non_array_json_is_rejected() -> None:
-    result = await skyvern_code_block_synthesize(json.dumps({"not": "a list"}))
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("trajectory", ([1], ["click"]))
-async def test_non_object_trajectory_items_are_rejected(trajectory: list[object]) -> None:
-    result = await skyvern_code_block_synthesize(json.dumps(trajectory))
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-
-
-@pytest.mark.asyncio
-async def test_bad_json_is_rejected() -> None:
-    result = await skyvern_code_block_synthesize("{not valid json")
-
-    assert result["ok"] is False

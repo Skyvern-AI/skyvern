@@ -3,12 +3,22 @@ function normalizeUtcTimestamp(time: string): string {
   time = time.replace(/\.(\d{3})\d*/, ".$1");
 
   // Timezone-less timestamps are UTC (the backend serializes naive UTC
-  // datetimes); append 'Z' unless an offset is already present.
-  if (!/(?:Z|[+-]\d{2}:?\d{2})$/.test(time)) {
+  // datetimes); append 'Z' unless an offset is already present. Date-only
+  // strings already parse as UTC and some engines reject "YYYY-MM-DDZ".
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(time) &&
+    !/(?:Z|[+-]\d{2}:?\d{2})$/.test(time)
+  ) {
     time += "Z";
   }
 
   return time;
+}
+
+function parseServerDate(time: string | null | undefined): Date | null {
+  if (!time) return null;
+  const date = new Date(normalizeUtcTimestamp(time));
+  return isNaN(date.getTime()) ? null : date;
 }
 
 function basicLocalTimeFormat(time: string): string {
@@ -154,6 +164,7 @@ function formatDurationSeconds(seconds: number | null | undefined): string {
 
 export {
   normalizeUtcTimestamp,
+  parseServerDate,
   basicLocalTimeFormat,
   compactLocalDateTime,
   basicTimeFormat,

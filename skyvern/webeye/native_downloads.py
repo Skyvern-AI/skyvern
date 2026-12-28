@@ -1,10 +1,28 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from playwright.async_api import BrowserContext, Download
 
+from skyvern.forge.sdk.core.skyvern_context import _file_identity
+
 DOWNLOAD_FAILURE_READ_TIMEOUT_SECONDS = 5.0
+
+_SUGGESTED_NAMES: WeakKeyDictionary[BrowserContext, dict[tuple[int, int, int, int], str]] = WeakKeyDictionary()
+
+
+def record_suggested_download_name(context: BrowserContext, path: Path, suggested_name: str) -> None:
+    _SUGGESTED_NAMES.setdefault(context, {})[_file_identity(str(path))] = suggested_name
+
+
+def suggested_download_name(path: str) -> str | None:
+    """The browser's own suggestion for a file the download listener saved, None for any other file."""
+    with suppress(OSError):
+        identity = _file_identity(path)
+        return next((names[identity] for names in _SUGGESTED_NAMES.values() if identity in names), None)
+    return None
 
 
 class NativeDownloadAttempt:

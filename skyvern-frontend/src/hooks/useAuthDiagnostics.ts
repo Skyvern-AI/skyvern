@@ -1,7 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import axios from "axios";
 
-import { getClient } from "@/api/AxiosClient";
+import {
+  getClient,
+  isLocalOnlyRefusal,
+  type CredentialGetter,
+} from "@/api/AxiosClient";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 
 export type AuthStatusValue =
   | "missing_api_key"
@@ -17,15 +22,20 @@ export type AuthDiagnosticsResponse = {
   next_step?: string;
 };
 
-async function fetchDiagnostics(): Promise<AuthDiagnosticsResponse> {
-  const client = await getClient(null);
+async function fetchDiagnostics(
+  credentialGetter: CredentialGetter | null,
+): Promise<AuthDiagnosticsResponse> {
+  const client = await getClient(credentialGetter);
   try {
     const response = await client.get<AuthDiagnosticsResponse>(
       "/internal/auth/status",
     );
     return response.data;
   } catch (error) {
-    if (axios.isAxiosError(error) && error.response?.status === 404) {
+    if (
+      isLocalOnlyRefusal(error) ||
+      (axios.isAxiosError(error) && error.response?.status === 404)
+    ) {
       return { status: "ok" };
     }
     throw error;
@@ -33,9 +43,10 @@ async function fetchDiagnostics(): Promise<AuthDiagnosticsResponse> {
 }
 
 function useAuthDiagnostics() {
+  const credentialGetter = useCredentialGetter();
   return useQuery<AuthDiagnosticsResponse, Error>({
     queryKey: ["internal", "auth", "status"],
-    queryFn: fetchDiagnostics,
+    queryFn: () => fetchDiagnostics(credentialGetter),
     retry: false,
     refetchOnWindowFocus: false,
   });

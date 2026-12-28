@@ -68,10 +68,18 @@ export interface WorkflowRunRequestInput {
      * Identifier for the TOTP/2FA/MFA code when the code is pushed to Skyvern. Refer to https://www.skyvern.com/docs/credentials/totp#option-3-push-code-to-skyvern for more details.
      */
     totp_identifier?: string;
+    /**
+     * Explicit request marker for strict run-bound OTP delivery. When present, only codes carrying the exact same marker are accepted.
+     */
+    otp_request_id?: string;
     /** ID of a Skyvern browser session to reuse, having it continue from the current screen state */
     browser_session_id?: string;
+    /** Override whether this run reuses the workflow's managed browser session. Null inherits the workflow setting. Without login credentials, a browser profile key, or a sequential key, reuse is workflow-scoped: every run shares one browser and its signed-in state, so treat the workflow as single-account. */
+    reuse_browser_session?: boolean;
     /** ID of a browser profile to reuse for this workflow run */
     browser_profile_id?: string;
+    /** When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login. */
+    start_fresh_browser?: boolean;
     /** The maximum number of scrolls for the post action screenshot. When it's None or 0, it takes the current viewpoint screenshot. */
     max_screenshot_scrolls?: number;
     /** Timeout this workflow run after the configured elapsed runtime in minutes. When omitted, the platform default is 240 minutes. The maximum configurable value is 480 minutes. */
@@ -86,8 +94,14 @@ export interface WorkflowRunRequestInput {
     ai_fallback?: boolean;
     /** Whether to run the workflow with agent or code. Null inherits from the workflow setting. */
     run_with?: string;
+    /** Browser engine for this run, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). Overrides the workflow-level setting. Null inherits from the workflow. */
+    browser_type?: string;
     /** String key/value metadata to attach to this workflow run for analytics tag filtering. */
     run_metadata?: Record<string, string | undefined>;
+    /**
+     * Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+     */
+    file_ids?: string[];
 }
 
 export namespace WorkflowRunRequestInput {

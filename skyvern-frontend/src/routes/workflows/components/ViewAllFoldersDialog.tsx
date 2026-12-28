@@ -89,7 +89,7 @@ function ViewAllFoldersDialog({
         >
           {(isFetching || isTyping) && folders.length === 0 ? (
             // Show 12 skeleton cards while typing or fetching
-            <div className="grid grid-cols-3 gap-4">
+            <div className="grid grid-cols-3 gap-4 max-md:grid-cols-1 max-md:gap-2">
               {Array.from({ length: 12 }).map((_, index) => (
                 <div
                   key={`skeleton-${index}`}
@@ -111,7 +111,7 @@ function ViewAllFoldersDialog({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-3 gap-4">
+              <div className="grid grid-cols-3 gap-4 max-md:grid-cols-1 max-md:gap-2">
                 {folders.map((folder) => (
                   <FolderCard
                     key={folder.folder_id}

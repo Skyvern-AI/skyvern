@@ -1,25 +1,33 @@
+import copy
+import hashlib
 import hmac
 import json
 import typing
 from collections.abc import Iterable
+from datetime import datetime
 from typing import Any
 
 import pydantic
-import pydantic.json
 import structlog
+
+# Imported eagerly: `pydantic.json` loads this lazily, and a first load under freezegun keys its encoders on the fake
+# datetime class, so real datetimes stop serializing for the rest of the process.
+from pydantic.deprecated.json import pydantic_encoder
 from sqlalchemy import Column, ColumnElement, Table, func, inspect, or_
+from sqlalchemy.engine import Row
 
 from skyvern.constants import SCRUBBED_VALUE
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
-from skyvern.forge.sdk.copilot.context import TurnNarrativePayload
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.id import OUTPUT_PARAMETER_PREFIX
 from skyvern.forge.sdk.db.models import (
     ActionModel,
     ArtifactModel,
     AWSSecretParameterModel,
     BitwardenLoginCredentialParameterModel,
     BitwardenSensitiveInformationParameterModel,
+    EmberChatMessageModel,
     OrganizationAuthTokenModel,
     OrganizationModel,
     OutputParameterModel,
@@ -29,7 +37,6 @@ from skyvern.forge.sdk.db.models import (
     StepModel,
     TaskModel,
     TaskV2Model,
-    WorkflowCopilotChatMessageModel,
     WorkflowModel,
     WorkflowParameterModel,
     WorkflowRunBlockModel,
@@ -38,10 +45,14 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunParameterModel,
     WorkflowScheduleModel,
 )
+from skyvern.forge.sdk.ember.context import TurnNarrativePayload
 from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import EncryptMethod, TokenDecryptionError
 from skyvern.forge.sdk.models import Step, StepStatus
-from skyvern.forge.sdk.schemas.copilot_turn_outcome import TurnOutcome
+from skyvern.forge.sdk.schemas.ember import EmberAttachedFile
+from skyvern.forge.sdk.schemas.ember import EmberChatMessage as EmberChatMessageSchema
+from skyvern.forge.sdk.schemas.ember import EmberMessageFeedback
+from skyvern.forge.sdk.schemas.ember_turn_outcome import TurnOutcome
 from skyvern.forge.sdk.schemas.har_evidence import without_final_har_user_match
 from skyvern.forge.sdk.schemas.organizations import (
     AzureClientSecretCredential,
@@ -55,9 +66,6 @@ from skyvern.forge.sdk.schemas.organizations import (
 )
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
-from skyvern.forge.sdk.schemas.workflow_copilot import CopilotAttachedFile
-from skyvern.forge.sdk.schemas.workflow_copilot import WorkflowCopilotChatMessage as WorkflowCopilotChatMessageSchema
-from skyvern.forge.sdk.schemas.workflow_copilot import WorkflowCopilotMessageFeedback
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
 from skyvern.forge.sdk.schemas.workflow_schedules import WorkflowSchedule
 from skyvern.forge.sdk.workflow import response_value_caps
@@ -67,7 +75,9 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenLoginCredentialParameter,
     BitwardenSensitiveInformationParameter,
     OutputParameter,
+    ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.workflow import (
@@ -90,36 +100,8 @@ from skyvern.schemas.runs import GeoTarget, ProxyLocation, ProxyLocationInput, S
 from skyvern.schemas.scripts import Script, ScriptBlock, ScriptFile
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.webeye.actions.actions import (
+    ACTION_TYPE_TO_CLASS,
     Action,
-    ActionType,
-    CheckboxAction,
-    ClickAction,
-    ClosePageAction,
-    CompleteAction,
-    DownloadFileAction,
-    DragAction,
-    ExecuteJsAction,
-    ExtractAction,
-    GoBackAction,
-    GoForwardAction,
-    GotoUrlAction,
-    HoverAction,
-    InputTextAction,
-    KeypressAction,
-    LeftMouseAction,
-    MoveAction,
-    NewTabAction,
-    NullAction,
-    PasteTextAction,
-    ReloadPageAction,
-    ScrollAction,
-    SelectOptionAction,
-    SolveCaptchaAction,
-    SwitchTabAction,
-    TerminateAction,
-    UploadFileAction,
-    VerificationCodeAction,
-    WaitAction,
 )
 
 LOG = structlog.get_logger()
@@ -128,7 +110,7 @@ _MODEL_TIMESTAMP_FIELDS = frozenset({"started_at", "finished_at", "created_at", 
 _NARRATIVE_PAYLOAD_ADAPTER: pydantic.TypeAdapter[TurnNarrativePayload] = pydantic.TypeAdapter(TurnNarrativePayload)
 
 
-def summarize_copilot_chat_title(content: str, max_length: int = 120) -> str:
+def summarize_ember_chat_title(content: str, max_length: int = 120) -> str:
     # Collapse the opening message to one line so multi-line prompts read cleanly in the history dropdown.
     collapsed = " ".join(content.split())
     if len(collapsed) <= max_length:
@@ -139,10 +121,6 @@ def summarize_copilot_chat_title(content: str, max_length: int = 120) -> str:
 def escape_like_term(term: str) -> str:
     # Escape SQL LIKE metacharacters so user input matches literally; pair with ilike(escape="\\").
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def nullable_column_equals(column: Any, value: Any) -> Any:
-    return column.is_(None) if value is None else column == value
 
 
 def browser_settings_receipt_replaceable(column: Column[Any], receipt: BrowserSettingsReceipt) -> ColumnElement[bool]:
@@ -264,39 +242,6 @@ def serialize_proxy_location(proxy_location: ProxyLocationInput) -> str | None:
     return result
 
 
-# Mapping of action types to their corresponding action classes
-ACTION_TYPE_TO_CLASS = {
-    ActionType.CLICK: ClickAction,
-    ActionType.INPUT_TEXT: InputTextAction,
-    ActionType.PASTE_TEXT: PasteTextAction,
-    ActionType.UPLOAD_FILE: UploadFileAction,
-    ActionType.DOWNLOAD_FILE: DownloadFileAction,
-    ActionType.NULL_ACTION: NullAction,
-    ActionType.TERMINATE: TerminateAction,
-    ActionType.COMPLETE: CompleteAction,
-    ActionType.SELECT_OPTION: SelectOptionAction,
-    ActionType.CHECKBOX: CheckboxAction,
-    ActionType.WAIT: WaitAction,
-    ActionType.HOVER: HoverAction,
-    ActionType.SOLVE_CAPTCHA: SolveCaptchaAction,
-    ActionType.RELOAD_PAGE: ReloadPageAction,
-    ActionType.CLOSE_PAGE: ClosePageAction,
-    ActionType.NEW_TAB: NewTabAction,
-    ActionType.SWITCH_TAB: SwitchTabAction,
-    ActionType.EXTRACT: ExtractAction,
-    ActionType.SCROLL: ScrollAction,
-    ActionType.KEYPRESS: KeypressAction,
-    ActionType.MOVE: MoveAction,
-    ActionType.DRAG: DragAction,
-    ActionType.VERIFICATION_CODE: VerificationCodeAction,
-    ActionType.LEFT_MOUSE: LeftMouseAction,
-    ActionType.GOTO_URL: GotoUrlAction,
-    ActionType.GO_BACK: GoBackAction,
-    ActionType.GO_FORWARD: GoForwardAction,
-    ActionType.EXECUTE_JS: ExecuteJsAction,
-}
-
-
 def _scrub_nul_chars(obj: typing.Any) -> typing.Any:
     # PG text/jsonb cannot store NUL; strip it pre-serialization so strings that
     # spell out the escape sequence (\u0000) are not affected.
@@ -318,7 +263,7 @@ def _custom_json_serializer(*args, **kwargs) -> str:
     """
     if args:
         args = (_scrub_nul_chars(args[0]),) + args[1:]
-    return json.dumps(*args, default=pydantic.json.pydantic_encoder, **kwargs)
+    return json.dumps(*args, default=pydantic_encoder, **kwargs)
 
 
 def as_stored_json(value: typing.Any) -> typing.Any:
@@ -442,10 +387,14 @@ def prefer_capped_columns(table: Table, *, raw: str, capped: str) -> list[Column
     ]
 
 
-def convert_to_task(task_obj: TaskModel, debug_enabled: bool = False, workflow_permanent_id: str | None = None) -> Task:
+def convert_to_task(
+    task_obj: TaskModel | Row[tuple[Any, ...]], debug_enabled: bool = False, workflow_permanent_id: str | None = None
+) -> Task:
     if debug_enabled:
         LOG.debug("Converting TaskModel to Task", task_id=task_obj.task_id)
-    extracted_information = task_obj.extracted_information
+    extracted_information = (
+        task_obj._mapping.get("extracted_information") if isinstance(task_obj, Row) else task_obj.extracted_information
+    )
     if extracted_information is not None and not isinstance(extracted_information, (dict, list, str)):
         # LLM extraction can store a bare JSON scalar (bool/int/float); coerce to its JSON
         # string form so one such row can't fail Task validation and break a whole listing.
@@ -466,6 +415,7 @@ def convert_to_task(task_obj: TaskModel, debug_enabled: bool = False, workflow_p
         webhook_failure_reason=task_obj.webhook_failure_reason,
         totp_verification_url=task_obj.totp_verification_url,
         totp_identifier=task_obj.totp_identifier,
+        otp_request_id=task_obj.otp_request_id,
         navigation_goal=task_obj.navigation_goal,
         data_extraction_goal=task_obj.data_extraction_goal,
         navigation_payload=task_obj.navigation_payload,
@@ -510,13 +460,13 @@ def convert_to_task_v2(task_v2_model: TaskV2Model, debug_enabled: bool = False) 
     return TaskV2.model_validate(task_v2_data)
 
 
-def convert_to_workflow_copilot_chat_message(
-    message_model: WorkflowCopilotChatMessageModel, debug_enabled: bool = False
-) -> WorkflowCopilotChatMessageSchema:
+def convert_to_ember_chat_message(
+    message_model: EmberChatMessageModel, debug_enabled: bool = False
+) -> EmberChatMessageSchema:
     if debug_enabled:
         LOG.debug(
-            "Converting WorkflowCopilotChatMessage to WorkflowCopilotChatMessageSchema",
-            workflow_copilot_chat_message_id=message_model.workflow_copilot_chat_message_id,
+            "Converting EmberChatMessage to EmberChatMessageSchema",
+            workflow_copilot_chat_message_id=message_model.ember_chat_message_id,
         )
     raw_outcome = message_model.turn_outcome
     parsed_outcome: TurnOutcome | None = None
@@ -526,7 +476,7 @@ def convert_to_workflow_copilot_chat_message(
         except Exception as exc:
             LOG.warning(
                 "Failed to parse TurnOutcome from chat row, treating as None",
-                workflow_copilot_chat_message_id=message_model.workflow_copilot_chat_message_id,
+                workflow_copilot_chat_message_id=message_model.ember_chat_message_id,
                 error=_safe_error(exc),
             )
             parsed_outcome = None
@@ -540,26 +490,26 @@ def convert_to_workflow_copilot_chat_message(
             # while every chat still holds rows written under the previous shape.
             LOG.warning(
                 "Failed to parse the narrative payload from a chat row, treating as None",
-                workflow_copilot_chat_message_id=message_model.workflow_copilot_chat_message_id,
+                workflow_copilot_chat_message_id=message_model.ember_chat_message_id,
                 error=_safe_error(exc),
             )
             raw_narrative = None
             narrative_payload_unreadable = True
     raw_attachments = message_model.attached_files
-    attached_files: list[CopilotAttachedFile] = []
+    attached_files: list[EmberAttachedFile] = []
     if isinstance(raw_attachments, list):
         for entry in raw_attachments:
             try:
-                attached_files.append(CopilotAttachedFile.model_validate(entry))
+                attached_files.append(EmberAttachedFile.model_validate(entry))
             except Exception as exc:
                 LOG.warning(
                     "Failed to parse an attached file from a chat row, dropping it",
-                    workflow_copilot_chat_message_id=message_model.workflow_copilot_chat_message_id,
+                    workflow_copilot_chat_message_id=message_model.ember_chat_message_id,
                     error=_safe_error(exc),
                 )
-    message = WorkflowCopilotChatMessageSchema(
-        workflow_copilot_chat_message_id=message_model.workflow_copilot_chat_message_id,
-        workflow_copilot_chat_id=message_model.workflow_copilot_chat_id,
+    message = EmberChatMessageSchema(
+        workflow_copilot_chat_message_id=message_model.ember_chat_message_id,
+        workflow_copilot_chat_id=message_model.ember_chat_id,
         sender=message_model.sender,
         content=message_model.content,
         audio_artifact_id=message_model.audio_artifact_id,
@@ -576,10 +526,10 @@ def convert_to_workflow_copilot_chat_message(
     return message
 
 
-def _message_feedback_from_row(message_model: WorkflowCopilotChatMessageModel) -> WorkflowCopilotMessageFeedback | None:
+def _message_feedback_from_row(message_model: EmberChatMessageModel) -> EmberMessageFeedback | None:
     if message_model.feedback_rating not in ("up", "down") or message_model.feedback_at is None:
         return None
-    return WorkflowCopilotMessageFeedback(
+    return EmberMessageFeedback(
         rating=message_model.feedback_rating,
         reason=message_model.feedback_reason,
         rated_at=message_model.feedback_at,
@@ -663,6 +613,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -674,6 +627,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -685,6 +641,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -695,6 +654,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             token=token,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -723,6 +685,7 @@ def convert_to_artifact(artifact_model: ArtifactModel, debug_enabled: bool = Fal
         bundle_key=artifact_model.bundle_key,
         checksum=artifact_model.checksum,
         configured_name_sha256=artifact_model.configured_name_sha256,
+        download_filename=artifact_model.download_filename,
         file_size=artifact_model.file_size,
         task_id=artifact_model.task_id,
         step_id=artifact_model.step_id,
@@ -736,6 +699,85 @@ def convert_to_artifact(artifact_model: ArtifactModel, debug_enabled: bool = Fal
         modified_at=artifact_model.modified_at,
         organization_id=artifact_model.organization_id,
     )
+
+
+# Every field in which a block of April 2024 could hold parameters.
+_OLD_PARAMETER_FIELDS = (
+    "parameters",
+    "loop_over",
+    "smtp_host",
+    "smtp_port",
+    "smtp_username",
+    "smtp_password",
+    "output_parameter",
+)
+
+
+def _complete_old_definition(stored: dict[str, Any], workflow_id: str, created_at: datetime) -> dict[str, Any]:
+    """A copy that has what older versions did not store: until May 2024 a block could have no output parameter, and
+    until April 2024 a loop held a single `loop_block` and the definition had no `parameters`."""
+    definition = copy.deepcopy(stored)
+    blocks: list[dict[str, Any]] = []
+    unvisited = list(definition["blocks"])
+    while unvisited:
+        block = unvisited.pop(0)
+        if "loop_block" in block and "loop_blocks" not in block:
+            block["loop_blocks"] = [block.pop("loop_block")]
+        blocks.append(block)
+        unvisited.extend(block.get("loop_blocks") or [])
+
+    if "parameters" not in definition:
+        held = [block.get(field) for block in blocks for field in _OLD_PARAMETER_FIELDS]
+        used = [item for value in held if value for item in (value if isinstance(value, list) else [value])]
+        used += [item["source"] for item in used if item.get("source")]
+        definition["parameters"] = list({item["key"]: item for item in used}.values())
+
+    parameters: list[dict[str, Any]] = definition["parameters"]
+    owned = {block["output_parameter"]["key"] for block in blocks if block.get("output_parameter")}
+    taken = owned | {parameter["key"] for parameter in parameters}
+    unowned = {
+        parameter["key"]: parameter
+        for parameter in parameters
+        if parameter["parameter_type"] == ParameterType.OUTPUT and parameter["key"] not in owned
+    }
+    for block in blocks:
+        if block.get("output_parameter") is not None:
+            continue
+        key = default_key = f"{block['label']}_output"
+        output = unowned.pop(key, None)
+        if output is None:
+            number = 1
+            while key in taken:
+                number += 1
+                key = f"{default_key}_{number}"
+            taken.add(key)
+            # The same id on every load, so that a value a run stored under it is found again.
+            digest = hashlib.sha256(f"{workflow_id}:{key}".encode()).digest()
+            output = OutputParameter(
+                output_parameter_id=f"{OUTPUT_PARAMETER_PREFIX}_{int.from_bytes(digest[:8]) >> 1}",
+                key=key,
+                description=f"Output parameter for block {block['label']}",
+                workflow_id=workflow_id,
+                created_at=created_at,
+                modified_at=created_at,
+            ).model_dump()
+            parameters.append(output)
+        block["output_parameter"] = output
+    return definition
+
+
+def load_workflow_definition(stored: dict[str, Any], *, workflow_id: str, created_at: datetime) -> WorkflowDefinition:
+    """Read the definition of a workflow row. A row of an older shape is completed in memory only: what is saved today
+    stays strict, and the row stays as it is."""
+    try:
+        return WorkflowDefinition.model_validate(stored)
+    except pydantic.ValidationError:
+        try:
+            completed = _complete_old_definition(stored, workflow_id, created_at)
+        except (AttributeError, KeyError, TypeError):
+            # No version stored such a shape, so the call below raises the first error again.
+            completed = stored
+    return WorkflowDefinition.model_validate(completed)
 
 
 def convert_to_workflow(
@@ -782,7 +824,11 @@ def convert_to_workflow(
         is_saved_task=workflow_model.is_saved_task,
         is_template=is_template,
         description=workflow_model.description,
-        workflow_definition=WorkflowDefinition.model_validate(workflow_model.workflow_definition),
+        workflow_definition=load_workflow_definition(
+            workflow_model.workflow_definition,
+            workflow_id=workflow_model.workflow_id,
+            created_at=workflow_model.created_at,
+        ),
         created_at=workflow_model.created_at,
         modified_at=workflow_model.modified_at,
         deleted_at=workflow_model.deleted_at,
@@ -804,6 +850,7 @@ def convert_to_workflow(
         created_by=workflow_model.created_by,
         edited_by=workflow_model.edited_by,
         edited_for=workflow_model.edited_for,
+        requested_by=workflow_model.requested_by,
         build_source=workflow_model.build_source,
     )
 
@@ -842,6 +889,7 @@ def convert_to_workflow_run(
         webhook_failure_reason=workflow_run_model.webhook_failure_reason,
         totp_verification_url=workflow_run_model.totp_verification_url,
         totp_identifier=workflow_run_model.totp_identifier,
+        otp_request_id=workflow_run_model.otp_request_id,
         queued_at=workflow_run_model.queued_at,
         started_at=workflow_run_model.started_at,
         finished_at=workflow_run_model.finished_at,
@@ -871,7 +919,7 @@ def convert_to_workflow_run(
         browser_settings=workflow_run_model.browser_settings,
         browser_settings_receipt=workflow_run_model.browser_settings_receipt,
         ignore_inherited_workflow_system_prompt=workflow_run_model.ignore_inherited_workflow_system_prompt,
-        copilot_session_id=workflow_run_model.copilot_session_id,
+        copilot_session_id=workflow_run_model.ember_session_id,
         requested_by=workflow_run_model.requested_by,
         created_by=workflow_run_model.created_by,
         credits_used=workflow_run_model.credits_used or 0,
@@ -895,6 +943,7 @@ def convert_to_workflow_parameter(
         workflow_parameter_type=workflow_parameter_type,
         workflow_id=workflow_parameter_model.workflow_id,
         default_value=workflow_parameter_type.convert_value(workflow_parameter_model.default_value),
+        sensitivity=WorkflowParameterSensitivity(workflow_parameter_model.sensitivity),
         key=workflow_parameter_model.key,
         description=workflow_parameter_model.description,
         created_at=workflow_parameter_model.created_at,

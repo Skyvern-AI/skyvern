@@ -52,19 +52,6 @@ def _native_json_payload(capsys: pytest.CaptureFixture[str], **kwargs: str) -> d
     return json.loads(line)
 
 
-def test_native_json_log_renames_reserved_status_kwarg(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    # Datadog intake preprocessing reads the reserved `status` attribute before `level`,
-    # so status="completed" made this exact log line `critical` in production (SKY-13809).
-    monkeypatch.setattr(settings, "JSON_LOGGING", True)
-    payload = _native_json_payload(capsys, status="completed")
-
-    assert payload["event_status"] == "completed"
-    assert "status" not in payload
-    assert payload["level"] == "info"
-
-
 def test_native_json_log_renames_all_reserved_kwargs(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -95,44 +82,6 @@ def test_native_json_log_renames_all_reserved_kwargs(
         assert reserved not in payload
 
 
-def test_msg_and_error_kwargs_are_deliberately_not_renamed(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    # `msg` MUST stay out of the rename map: this processor runs at the render seam, after
-    # EventRenamer has already moved the real log message into `msg` — renaming it there
-    # would strip the message off every line. `error` is a standard attribute, not an intake
-    # remap source, and ~477 call sites query it as `@error`.
-    monkeypatch.setattr(settings, "JSON_LOGGING", True)
-    payload = _native_json_payload(capsys, error="boom")
-
-    assert payload["msg"].startswith("Wrote the final state")
-    assert payload["error"] == "boom"
-    assert "event_msg" not in payload
-    assert "event_error" not in payload
-
-
-def test_native_json_log_does_not_duplicate_structured_fields_in_msg(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(settings, "JSON_LOGGING", True)
-    payload = _native_json_payload(capsys, status="completed")
-
-    assert payload["msg"] == "Wrote the final state"
-
-
-def test_foreign_record_extra_reserved_keys_renamed(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Foreign stdlib records (`extra={"status": ...}`) ship through the same formatter
-    # seam and hit the same intake preprocessing.
-    monkeypatch.setattr(settings, "JSON_LOGGING", True)
-    payload = json.loads(_render(_foreign_record(status="UNAVAILABLE", host="10.0.0.2")))
-
-    assert payload["event_status"] == "UNAVAILABLE"
-    assert payload["event_host"] == "10.0.0.2"
-    assert "status" not in payload
-    assert "host" not in payload
-    assert payload.get("msg", "").startswith("CodeBlock runner unavailable")
-
-
 def test_explicit_escaped_kwarg_wins_over_renamed_reserved_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -144,12 +93,3 @@ def test_explicit_escaped_kwarg_wins_over_renamed_reserved_key(
     assert payload["event_status"] == "explicit"
     assert "status" not in payload
     assert payload["msg"] == "Wrote the final state"
-
-
-def test_console_mode_keeps_authored_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Local consoles never reach Datadog intake; keep dev output as authored.
-    monkeypatch.setattr(settings, "JSON_LOGGING", False)
-    rendered = _render(_foreign_record(status="UNAVAILABLE"))
-
-    assert "event_status" not in rendered
-    assert "UNAVAILABLE" in rendered

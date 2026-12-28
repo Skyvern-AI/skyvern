@@ -8,6 +8,8 @@ export interface CredentialParameter {
     credential_id: string;
     credential_ids?: string[];
     selection_strategy?: string;
+    fallback_credential_ids?: string[];
+    fallback_trigger?: string;
     created_at: string;
     modified_at: string;
     deleted_at?: string;

@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import random
 import socket
 import ssl
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -21,8 +22,17 @@ import structlog
 
 from skyvern.exceptions import BlockedHost, InvalidUrl, UnresolvableHost
 from skyvern.forge import app
+from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.run_enums import WebhookDeliveryStatus
+from skyvern.services.webhook_headers import (
+    UnreadableWebhookHeaders,
+    WebhookHeadersError,
+    WebhookHeadersLoadError,
+    get_organization_webhook_headers,
+    headers_for_url,
+    merge_webhook_headers,
+)
 from skyvern.utils.url_validators import BLOCKED_HOST_ALLOWLIST_HINT, validate_fetch_url_with_resolved_ips
 
 LOG = structlog.get_logger()
@@ -45,6 +55,18 @@ WEBHOOK_DELIVERY_MAX_RETRY_AFTER_SECONDS = 30.0
 # The share of the workflow webhook grace (retry_policy.WEBHOOK_FALLBACK_GRACE_SECONDS) that one delivery's retries may
 # use; bound_webhook_request lets the request in flight run one request window past it, which the grace leaves room for.
 WEBHOOK_DELIVERY_BUDGET_SECONDS = 150.0
+HIDDEN_RECEIVER_BODY = (
+    "The response is hidden because the request carried your organization's webhook headers. "
+    "Check your receiver's logs."
+)
+OMITTED_WEBHOOK_OUTPUT_REASON = "webhook_receiver_rejected_payload_size"
+# After a 413 the block outputs take at most this share of the bytes they took in the refused request. The share is
+# of the outputs, not of the whole body, so fields that cannot be left out never force small outputs out.
+REDUCED_WEBHOOK_OUTPUTS_DIVISOR = 4
+
+# Given the request body a receiver refused as too large, returns a smaller signed body and its signature headers,
+# or None when nothing more can be left out.
+ReduceWebhookPayload = Callable[[str], Awaitable[tuple[str, dict[str, str]] | None]]
 
 
 # The paths that send a run's final webhook without an attempt claim; a skipped send logs which one it was.
@@ -57,6 +79,7 @@ FinalWebhookFinalizer = Literal[
     "terminal_side_effects",
     "failed_before_execution",
     "sequential_credential_rejection",
+    "replay",
 ]
 
 
@@ -76,6 +99,9 @@ class PreparedWorkflowWebhook:
     headers: dict[str, str]
     execution_status: WorkflowRunStatus | None = None
     execution_finished_at: datetime | None = None
+    # Whether the payload still has the top-level `outputs` key, the older copy of `output`.
+    legacy_keys_present: bool | None = None
+    reduce_payload: ReduceWebhookPayload | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -147,7 +173,7 @@ def refine_exhausted_webhook_delivery(
 def _attribute_delivery_error(error: BaseException) -> WebhookDeliveryStatus:
     # deliver_webhook returns the target's own status as a response, so an HTTPStatusError or
     # ProxyError can only come from a hop in front of the target, such as the NAT egress proxy.
-    if isinstance(error, (httpx.ProxyError, httpx.HTTPStatusError)):
+    if isinstance(error, (WebhookHeadersError, httpx.ProxyError, httpx.HTTPStatusError)):
         return WebhookDeliveryStatus.exhausted_platform
     if isinstance(error, BlockedHost) and not isinstance(error, UnresolvableHost):
         return WebhookDeliveryStatus.exhausted_customer_config
@@ -191,6 +217,8 @@ def _is_customer_endpoint_failure(error: BaseException) -> bool:
 
 
 def describe_delivery_error(exc: Exception) -> str:
+    if isinstance(exc, WebhookHeadersError):
+        return str(exc)
     # httpx timeout exceptions stringify to "", which made both persisted
     # failure reasons and retry logs unactionable.
     text = str(exc).strip()
@@ -282,6 +310,73 @@ def _compute_backoff_delay(attempt: int, base_delay_seconds: float, response: ht
     return base_delay_seconds * (2**attempt) + random.uniform(0, base_delay_seconds)
 
 
+def _hide_receiver_body(response: httpx.Response, custom_headers: dict[str, str]) -> httpx.Response:
+    if not custom_headers:
+        return response
+    # A receiver can repeat a secret header value in its response, in any encoding.
+    return httpx.Response(
+        response.status_code,
+        headers={name: value for name, value in response.headers.items() if name == "retry-after"},
+        text=HIDDEN_RECEIVER_BODY,
+    )
+
+
+def _json_bytes(value: Any) -> int:
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def omit_largest_webhook_outputs(payload: dict[str, Any], *, run_id: str) -> int:
+    """Replace the largest block outputs with a marker until the outputs are small enough; returns how many."""
+    containers = [payload[name] for name in ("output", "outputs") if isinstance(payload.get(name), dict)]
+    sizes: dict[str, int] = {}
+    outputs_bytes = 0
+    for container in containers:
+        for key, value in container.items():
+            if isinstance(value, dict) and value.get("reason") == OMITTED_WEBHOOK_OUTPUT_REASON:
+                continue
+            size = _json_bytes(value)
+            outputs_bytes += size
+            sizes[key] = max(sizes.get(key, 0), size)
+    excess = outputs_bytes - outputs_bytes // REDUCED_WEBHOOK_OUTPUTS_DIVISOR
+    omitted = 0
+    for key, size in sorted(sizes.items(), key=lambda item: item[1], reverse=True):
+        if excess <= 0:
+            break
+        marker = {
+            "omitted": True,
+            "reason": OMITTED_WEBHOOK_OUTPUT_REASON,
+            "output_key": key,
+            "original_size_bytes": size,
+            "retrieve": f"GET /v1/runs/{run_id}",
+        }
+        marker_size = _json_bytes(marker)
+        if size <= marker_size:
+            break
+        for container in containers:
+            if key in container:
+                excess -= _json_bytes(container[key]) - marker_size
+                container[key] = dict(marker)
+        omitted += 1
+    return omitted
+
+
+def _reduce_and_sign_workflow_webhook(
+    refused_payload: str, run_id: str, api_key: str
+) -> tuple[str, dict[str, str]] | None:
+    payload = json.loads(refused_payload)
+    if not omit_largest_webhook_outputs(payload, run_id=run_id):
+        return None
+    signed = generate_skyvern_webhook_signature(payload=payload, api_key=api_key)
+    return signed.signed_payload, signed.headers
+
+
+def workflow_webhook_payload_reducer(run_id: str, api_key: str) -> ReduceWebhookPayload:
+    async def reduce_payload(refused_payload: str) -> tuple[str, dict[str, str]] | None:
+        return await asyncio.to_thread(_reduce_and_sign_workflow_webhook, refused_payload, run_id, api_key)
+
+    return reduce_payload
+
+
 async def deliver_webhook_with_retries(
     url: str,
     payload: str,
@@ -292,6 +387,7 @@ async def deliver_webhook_with_retries(
     max_attempts: int = WEBHOOK_DELIVERY_MAX_ATTEMPTS,
     base_delay_seconds: float = WEBHOOK_DELIVERY_RETRY_BASE_DELAY_SECONDS,
     attempts: WebhookDeliveryAttempts | None = None,
+    reduce_payload: ReduceWebhookPayload | None = None,
 ) -> httpx.Response:
     parsed_url = urlparse(url)
     if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
@@ -306,34 +402,76 @@ async def deliver_webhook_with_retries(
     last_response: httpx.Response | None = None
     last_exc: Exception | None = None
 
+    config = None
     for attempt in range(max_attempts):
         attempts.count = attempt + 1
+        custom_headers: dict[str, str] = {}
         try:
+            if config is None:
+                try:
+                    async with asyncio.timeout(attempts.deadline - time.monotonic()):
+                        config = await get_organization_webhook_headers(organization_id)
+                except UnreadableWebhookHeaders:
+                    raise
+                except Exception:  # noqa: BLE001 - never expose stored content from a failed read.
+                    raise WebhookHeadersLoadError() from None
             validated_url, resolved_ips = await asyncio.to_thread(validate_fetch_url_with_resolved_ips, url)
+            custom_headers = headers_for_url(config, validated_url)
             response = await app.AGENT_FUNCTION.deliver_webhook(
                 url=validated_url,
                 payload=payload,
-                headers=headers,
+                headers=merge_webhook_headers(headers, custom_headers),
                 timeout_seconds=timeout_seconds,
                 organization_id=organization_id,
                 run_id=run_id,
                 resolved_ips=resolved_ips,
                 attempts=attempts,
             )
+            response = _hide_receiver_body(response, custom_headers)
             last_response = response
             last_exc = None
             if 200 <= response.status_code < 300:
                 return response
+            if (
+                response.status_code == 413
+                and reduce_payload is not None
+                and attempt < max_attempts - 1
+                and attempts.has_budget_for(timeout_seconds)
+            ):
+                refused_bytes = len(payload.encode("utf-8"))
+                reduced = await reduce_payload(payload)
+                if reduced is None:
+                    LOG.info(
+                        "Not resending webhook after a 413; no block output is left to leave out",
+                        url=url,
+                        run_id=run_id,
+                        organization_id=organization_id,
+                        refused_payload_bytes=refused_bytes,
+                    )
+                else:
+                    payload, headers = reduced
+                    LOG.info(
+                        "Resending webhook with its largest outputs left out after the receiver answered 413",
+                        url=url,
+                        run_id=run_id,
+                        organization_id=organization_id,
+                        attempt=attempt + 1,
+                        refused_payload_bytes=refused_bytes,
+                        reduced_payload_bytes=len(payload.encode("utf-8")),
+                    )
+                    continue
             if not is_retryable_status(response.status_code):
                 return response
         except httpx.HTTPStatusError as exc:
             # NAT egress proxy client calls resp.raise_for_status(), so a proxy-side
             # 5xx surfaces here rather than as a returned Response.
+            exc.response = _hide_receiver_body(exc.response, custom_headers)
             last_response = exc.response
             last_exc = exc
             if not is_retryable_status(exc.response.status_code):
                 raise
         except (
+            WebhookHeadersLoadError,
             httpx.TimeoutException,
             httpx.NetworkError,
             httpx.RemoteProtocolError,

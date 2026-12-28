@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from skyvern.exceptions import InvalidCredentialId, SkyvernHTTPException
+from skyvern.forge.failure_classifier import FAILURE_CLASSIFIER_V2_REASON_CODE
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
@@ -34,6 +35,7 @@ from skyvern.schemas.workflows import (
     CredentialParameterYAML,
     WorkflowDefinitionYAML,
 )
+from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 
 
@@ -77,6 +79,7 @@ def _workflow_run(
     workflow_schedule_id: str | None = None,
     copilot_session_id: str | None = None,
     start_fresh_browser: bool | None = None,
+    otp_request_id: str | None = None,
 ) -> WorkflowRun:
     now = datetime.now(timezone.utc)
     return WorkflowRun(
@@ -99,6 +102,7 @@ def _workflow_run(
         workflow_schedule_id=workflow_schedule_id,
         copilot_session_id=copilot_session_id,
         start_fresh_browser=start_fresh_browser,
+        otp_request_id=otp_request_id,
         trigger_type=WorkflowRunTriggerType.api,
         created_at=now,
         modified_at=now,
@@ -255,6 +259,24 @@ def test_the_final_recording_match_claim_is_not_a_credential_category(categories
 
 
 @pytest.mark.parametrize(
+    ("model_label", "failure_reason", "matches"),
+    [
+        # The model's label alone never starts a fallback (ADR 0028)...
+        ("AUTH_FAILURE", "Timed out waiting for the page", False),
+        # ...and a list holding only the model's entry is reclassified from the failure reason, as an empty list is.
+        ("ELEMENT_NOT_FOUND", "The password was incorrect during login", True),
+    ],
+)
+def test_the_model_classifier_label_leaves_the_fallback_decision_unchanged(
+    model_label: str, failure_reason: str, matches: bool
+) -> None:
+    model = {"category": model_label, "confidence_float": 0.9, "reason_code": FAILURE_CLASSIFIER_V2_REASON_CODE}
+    workflow_run = _workflow_run(failure_category=[model], failure_reason=failure_reason)
+
+    assert _trigger_matches(workflow_run, CREDENTIAL_FAILURES) is matches
+
+
+@pytest.mark.parametrize(
     "status",
     [WorkflowRunStatus.failed, WorkflowRunStatus.terminated, WorkflowRunStatus.timed_out],
 )
@@ -402,6 +424,19 @@ async def test_any_failure_fallback_is_not_started_after_the_run_lost_its_browse
     assert result is None
     run_workflow_mock.assert_not_awaited()
 
+    strict_run = _workflow_run(
+        workflow_run_id="wr_strict",
+        failure_category=[{"category": "AUTH_FAILURE"}],
+        otp_request_id="otpr_strict",
+    )
+    strict_result, strict_run_workflow_mock, _ = await _run_fallback_retry(
+        workflow_run=strict_run,
+        parameters=[login],
+    )
+
+    assert strict_result is None
+    assert "context_at_call" not in strict_run_workflow_mock.captured
+
 
 _RENDER_TEXT = (
     "Failed to format CodeBlock parameters. Missing key or attribute in `login.password` (field code, line 3)."
@@ -458,12 +493,18 @@ _POWERBI_OUTPUT = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("ending_block_type", "fallback_starts"),
-    [(BlockType.CODE, True), (BlockType.POWERBI_QUERY, False)],
-    ids=["same-label-on-another-block", "powerbi-refusal"],
+    ("ending_block_type", "transport", "fallback_starts"),
+    [
+        (BlockType.CODE, None, True),
+        (BlockType.POWERBI_QUERY, None, False),
+        (BlockType.SEND_EMAIL, "gmail", False),
+        (BlockType.SEND_EMAIL, "outlook", False),
+        (BlockType.SEND_EMAIL, "smtp", True),
+    ],
+    ids=["same-label-on-another-block", "powerbi-refusal", "gmail-send", "outlook-send", "smtp-send"],
 )
 async def test_credential_failures_fallback_ignores_a_powerbi_refusal_labeled_credential_error(
-    ending_block_type: BlockType, fallback_starts: bool
+    ending_block_type: BlockType, transport: str | None, fallback_starts: bool
 ) -> None:
     workflow_run = _workflow_run(
         failure_category=_POWERBI_OUTPUT["failure_category"],
@@ -475,7 +516,7 @@ async def test_credential_failures_fallback_ignores_a_powerbi_refusal_labeled_cr
     result, run_workflow_mock, _ = await _run_fallback_retry(
         workflow_run=workflow_run,
         parameters=[login],
-        block_rows=[("failed", _POWERBI_TEXT, _POWERBI_OUTPUT, ending_block_type)],
+        block_rows=[("failed", _POWERBI_TEXT, {**_POWERBI_OUTPUT, "transport": transport}, ending_block_type)],
     )
 
     assert (result is not None) is fallback_starts
@@ -837,7 +878,7 @@ async def test_completed_run_bails_before_flag_check_and_db_reads() -> None:
 
 
 @pytest.mark.asyncio
-async def test_copilot_scoped_run_does_not_retry() -> None:
+async def test_ember_scoped_run_does_not_retry() -> None:
     workflow_run = _workflow_run(
         failure_category=[{"category": "AUTH_FAILURE"}],
         copilot_session_id="cs_1",
@@ -1169,7 +1210,7 @@ async def test_clean_up_workflow_preserves_body_success_without_retrying_finally
     persist_browser_session = AsyncMock()
     service._persist_workflow_browser_session_if_needed = persist_browser_session  # type: ignore[method-assign]
     browser_cleanup_result = SimpleNamespace(
-        browser_state=object(),
+        browser_state=SimpleNamespace(browser_artifacts=BrowserArtifacts()),
         tasks=[],
         all_workflow_task_ids=[],
         child_workflow_run_ids=[],

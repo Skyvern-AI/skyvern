@@ -11,7 +11,7 @@ from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterType, is_secret_input_parameter
 
 LOG = structlog.get_logger()
 
@@ -135,7 +135,9 @@ async def setup(
         for key in parameters:
             if key in parameters_in_workflow_context:
                 parameter = parameters_in_workflow_context[key]
-                if parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID:
+                if parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID or (
+                    is_secret_input_parameter(parameter)
+                ):
                     parameters[key] = workflow_run_context.values[key]
         # An absent at-will credential needs no backfill here: RunContext wraps parameters in
         # SafeParameters, so generated code indexing context.parameters[key] already resolves a

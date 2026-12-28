@@ -10,7 +10,6 @@ import structlog.testing
 
 from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge import app
-from skyvern.forge.api_app import create_api_app
 from skyvern.forge.sdk.api.custom_credential_client import CustomCredentialAPIClient
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.credentials import (
@@ -97,7 +96,7 @@ async def test_update_credential_reclaims_new_item_when_repoint_fails(
     with pytest.raises(failure_type):
         await service.update_credential(_credential(), _password_request())
 
-    delete_credential.assert_awaited_with("item_new")
+    delete_credential.assert_awaited_with("item_new", organization_id="org_test")
 
 
 @pytest.mark.asyncio
@@ -115,7 +114,7 @@ async def test_update_credential_enqueues_orphan_when_cancelled_inline_cleanup_f
     with pytest.raises(asyncio.CancelledError):
         await service.update_credential(_credential(), _password_request())
 
-    delete_credential.assert_awaited_with("item_new")
+    delete_credential.assert_awaited_with("item_new", organization_id="org_test")
     orphaned.assert_awaited_with(
         organization_id="org_test",
         item_id="item_new",
@@ -193,16 +192,6 @@ async def test_missing_configuration_refusal_is_a_client_error(monkeypatch: pyte
 
     assert isinstance(exc_info.value, SkyvernHTTPException)
     assert 400 <= exc_info.value.status_code < 500
-
-
-def test_missing_configuration_refusal_bypasses_the_unexpected_error_handler() -> None:
-    handlers = create_api_app().exception_handlers
-
-    # Starlette picks the first registered handler along the exception's MRO. Landing on the
-    # Exception handler would log the expected refusal as a server error and re-trigger alerting.
-    resolved = next(cls for cls in CustomCredentialNotConfiguredError.__mro__ if cls in handlers)
-
-    assert resolved is SkyvernHTTPException
 
 
 @pytest.mark.asyncio

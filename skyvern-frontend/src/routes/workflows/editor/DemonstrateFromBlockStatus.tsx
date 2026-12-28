@@ -45,7 +45,7 @@ function DemonstrateFromBlockStatus() {
     if (!pending || step !== "start" || !startDemonstration || cancelling)
       return;
     setPending(null);
-    startDemonstration({ insertion: pending.insertion });
+    startDemonstration({ insertion: pending.insertion, keepBrowser: true });
   }, [cancelling, pending, setPending, startDemonstration, step]);
 
   if (!pending) return null;
@@ -108,7 +108,10 @@ function DemonstrateFromBlockStatus() {
               disabled={!startDemonstration}
               onClick={() => {
                 setPending(null);
-                startDemonstration?.({ insertion: pending.insertion });
+                startDemonstration?.({
+                  insertion: pending.insertion,
+                  keepBrowser: true,
+                });
               }}
             >
               Record from here
@@ -135,7 +138,7 @@ function DemonstrateFromBlockStatus() {
             </p>
             <p className="mt-1 text-xs text-slate-400">
               {step === "start" && !startDemonstration
-                ? "Recording starts once Copilot and the browser are ready."
+                ? "Recording starts once Ember and the browser are ready."
                 : `Running ${pending.prefixLabels.join(", ")}. You'll demonstrate ${pending.blockLabel} when they finish.`}
             </p>
           </div>

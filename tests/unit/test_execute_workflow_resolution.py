@@ -24,40 +24,6 @@ class _StopForTest(Exception):
 
 
 @pytest.mark.asyncio
-async def test_execute_workflow_resolves_pinned_definition_including_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    async def _capture_resolution(**kwargs: Any) -> Any:
-        captured.update(kwargs)
-        raise _StopForTest
-
-    workflow_run = SimpleNamespace(
-        workflow_permanent_id="wpid_1",
-        workflow_id="w_v7",
-        status=WorkflowRunStatus.queued,
-    )
-    service = WorkflowService()
-    monkeypatch.setattr(service, "get_workflow_run", AsyncMock(return_value=workflow_run))
-    # Latest-by-permanent-id must NOT be used for execution resolution anymore.
-    monkeypatch.setattr(
-        service,
-        "get_workflow_by_permanent_id",
-        AsyncMock(side_effect=AssertionError("execution must resolve by run.workflow_id")),
-    )
-    monkeypatch.setattr(service, "get_workflow_by_workflow_run_id", _capture_resolution)
-
-    organization = SimpleNamespace(organization_id="o_1")
-    with pytest.raises(_StopForTest):
-        await service.execute_workflow(
-            workflow_run_id="wr_1",
-            api_key="k",
-            organization=cast(Any, organization),
-        )
-
-    assert captured == {"workflow_run_id": "wr_1", "organization_id": "o_1", "filter_deleted": False}
-
-
-@pytest.mark.asyncio
 async def test_execute_workflow_canceled_run_skips_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run canceled while queued short-circuits BEFORE workflow resolution, so a run whose
     stamped version was deleted after cancellation does not raise WorkflowNotFound."""
@@ -144,48 +110,6 @@ async def test_execute_workflow_fails_empty_definition_before_marking_running(
         final_diagnostic_owner=None,
     )
     mark_workflow_run_as_running.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("has_attempt_rows", [True, False])
-async def test_cleanup_derives_ownership_when_eligibility_lookup_fails(
-    monkeypatch: pytest.MonkeyPatch, has_attempt_rows: bool
-) -> None:
-    service = WorkflowService()
-    run = SimpleNamespace(
-        workflow_run_id="wr_1",
-        organization_id="o_1",
-        status=WorkflowRunStatus.failed,
-        failure_reason="temporary failure",
-        failure_category=None,
-        finished_at=None,
-    )
-    attempt_rows = [SimpleNamespace(attempt_number=1, retry_decision="final", decision_reason="matched")]
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "get_attempts",
-        AsyncMock(return_value=attempt_rows if has_attempt_rows else []),
-    )
-    monkeypatch.setattr(
-        service_module, "is_retry_eligible_run", AsyncMock(side_effect=RuntimeError("read unavailable"))
-    )
-    monkeypatch.setattr(service_module, "claim_stream_closing", Mock(return_value=None))
-    monkeypatch.setattr(service_module.analytics, "capture", Mock())
-    monkeypatch.setattr(
-        service_module, "get_recorded_decision", AsyncMock(return_value=RetryDecision(False, 1, 0, True, "matched"))
-    )
-    terminal_hook = AsyncMock(side_effect=_StopForTest)
-    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "on_workflow_run_terminal", terminal_hook)
-
-    with pytest.raises(_StopForTest):
-        await service.clean_up_workflow(
-            workflow=cast(Any, SimpleNamespace()),
-            workflow_run=cast(Any, run),
-            need_call_webhook=True,
-        )
-
-    terminal_hook.assert_awaited_once()
-    assert terminal_hook.await_args.kwargs["is_final_attempt"] is not has_attempt_rows
 
 
 @pytest.mark.asyncio

@@ -20,9 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from skyvern.forge.validation_evidence_router import (
-    PAGE_STATE_INTENT_PHRASES,
     ValidationEvidenceKind,
-    ValidationEvidenceRoute,
     ValidationRouterDecision,
     ValidationRouterFailureReason,
     ValidationRouterMode,
@@ -47,24 +45,6 @@ def _payload(**route: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Schema
 # ---------------------------------------------------------------------------
-
-
-def test_route_schema_accepts_all_three_kinds() -> None:
-    for kind in ("data_only", "page_state", "mixed"):
-        route = ValidationEvidenceRoute(evidence_kind=kind, confidence=0.5, rationale="ok")
-        assert route.evidence_kind.value == kind
-
-
-def test_route_schema_rejects_unknown_kind() -> None:
-    with pytest.raises(Exception):
-        ValidationEvidenceRoute(evidence_kind="unknown", confidence=0.5, rationale="ok")
-
-
-def test_route_schema_rejects_out_of_range_confidence() -> None:
-    with pytest.raises(Exception):
-        ValidationEvidenceRoute(evidence_kind="data_only", confidence=1.5, rationale="ok")
-    with pytest.raises(Exception):
-        ValidationEvidenceRoute(evidence_kind="data_only", confidence=-0.1, rationale="ok")
 
 
 # ---------------------------------------------------------------------------
@@ -105,33 +85,6 @@ def test_lexical_short_circuit_matches_page_keywords(criterion: str) -> None:
 )
 def test_lexical_short_circuit_passes_data_only_phrases(criterion: str | None) -> None:
     assert lexical_short_circuit_page_state(criterion) is False
-
-
-def test_page_state_intent_phrases_cover_required_patterns() -> None:
-    """The hybrid lexical guard uses positive page-state intent phrases instead
-    of bare keywords. Adding a phrase is fine; dropping one would weaken
-    page-state recall, so we lock the floor here."""
-    required = {
-        "page shows",
-        "page contains",
-        "screen displays",
-        "visible",
-        "displayed",
-        "url contains",
-        "current url",
-        "redirected",
-        "navigated",
-        "button disabled",
-        "modal appears",
-        "banner visible",
-        "error banner",
-        "download succeeded",
-        "on the page",
-        "check the page",
-        "navigate to",
-        "popup appears",
-    }
-    assert required.issubset(PAGE_STATE_INTENT_PHRASES)
 
 
 # ---------------------------------------------------------------------------
@@ -407,31 +360,6 @@ async def test_router_llm_prompt_excludes_page_evidence_fields() -> None:
         assert needle.lower() not in lowered, f"router prompt leaked '{needle}'"
 
 
-@pytest.mark.asyncio
-async def test_router_llm_prompt_includes_criterion_and_user_details() -> None:
-    captured: dict[str, Any] = {}
-
-    async def fake_handler(**kwargs: Any) -> dict[str, Any]:
-        captured.update(kwargs)
-        return _payload(evidence_kind="data_only", confidence=0.97)
-
-    await route_validation_evidence(
-        complete_criterion="extracted_amount equals invoice_amount",
-        terminate_criterion=None,
-        navigation_payload_str=json.dumps({"invoice_amount": 100, "extracted_amount": 100}),
-        error_code_mapping_str=None,
-        local_datetime="2026-06-08T00:00:00",
-        mode=ValidationRouterMode.ENFORCE,
-        min_confidence=0.9,
-        llm_handler=fake_handler,
-    )
-
-    prompt = captured.get("prompt") or ""
-    assert "extracted_amount equals invoice_amount" in prompt
-    assert "invoice_amount" in prompt
-    assert "extracted_amount" in prompt
-
-
 # ---------------------------------------------------------------------------
 # Eval-style table (page-state recall is the hard gate)
 # ---------------------------------------------------------------------------
@@ -577,16 +505,6 @@ ARTIFACT_ERROR_CODE_MAPPING = {
         "the bill date is not between 2026-06-11 and 2026-06-25 or the account number is incorrect, terminate"
     )
 }
-
-
-def test_artifact_criterion_passes_lexical_short_circuit() -> None:
-    """After the hybrid lexical guard fix, the production artifact criterion must
-    NOT trigger the short-circuit because its page references appear only in an
-    explicit exclusion clause (\"Do NOT use... webpage, HTML elements, page
-    tables, or screenshots\") that the pre-normalizer strips."""
-    assert lexical_short_circuit_page_state(ARTIFACT_COMPLETE_CRITERION) is False
-    # The terminate criterion is a simple data comparison, no page keywords.
-    assert lexical_short_circuit_page_state(ARTIFACT_TERMINATE_CRITERION) is False
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ type SummaryLabels = {
   browserTypeOptions?: Array<BrowserTypeOption>;
 };
 
-type GroupId = "model" | "runs" | "safety" | "browser" | "runwith" | "webhook";
+type GroupId = "model" | "runs" | "safety" | "browser" | "webhook";
 
 type SummarySegment = { text: string; changed: boolean; title?: string };
 
@@ -28,15 +28,11 @@ type ChangedSetting = {
   title?: string;
 };
 
-// The backend stores this key on workflows saved without an explicit one.
-const DEFAULT_SCRIPT_CACHE_KEY = "default";
-
 const GROUP_IDS: ReadonlyArray<GroupId> = [
   "model",
   "runs",
   "safety",
   "browser",
-  "runwith",
   "webhook",
 ];
 
@@ -66,11 +62,6 @@ function headerCount(headers: WorkflowStartNodeData["extraHttpHeaders"]) {
   }
 }
 
-// A null, empty or "agent" run_with runs the agent, which is the default every New Agent path creates.
-function runsWithCode(data: WorkflowStartNodeData): boolean {
-  return data.runWith === "code";
-}
-
 function changedSettings(
   data: WorkflowStartNodeData,
   labels: SummaryLabels,
@@ -92,6 +83,7 @@ function changedSettings(
       });
   };
   const headers = headerCount(data.extraHttpHeaders);
+  const cdpHeaders = headerCount(data.cdpConnectHeaders);
 
   add(data.model?.model_name, "model", "model", labels.modelLabel ?? "");
   add(data.workflowSystemPrompt, "prompt", "model", "Custom prompt");
@@ -149,22 +141,17 @@ function changedSettings(
     `${headers} header${headers === 1 ? "" : "s"}`,
   );
   add(
+    cdpHeaders,
+    "cdpHeaders",
+    "browser",
+    `${cdpHeaders} CDP header${cdpHeaders === 1 ? "" : "s"}`,
+  );
+  add(
     data.maxScreenshotScrolls != null,
     "scrolls",
     "browser",
     `${data.maxScreenshotScrolls} scrolls`,
   );
-
-  add(runsWithCode(data), "runWith", "runwith", "Code");
-  if (runsWithCode(data)) {
-    add(data.aiFallback === false, "aiFallback", "runwith", "AI fallback off");
-    add(
-      data.scriptCacheKey && data.scriptCacheKey !== DEFAULT_SCRIPT_CACHE_KEY,
-      "codeKey",
-      "runwith",
-      "Code key set",
-    );
-  }
 
   add(
     data.webhookCallbackUrl,
@@ -202,9 +189,6 @@ function buildGroupSummaries(
       ["proxy", proxyLabel(ProxyLocation.Residential)],
       ["reuse", "Fresh session"],
     ],
-    runwith: runsWithCode(data)
-      ? [["aiFallback", "AI fallback on"]]
-      : [["runWith", "Skyvern Agent"]],
     webhook: [["webhook", "No webhook"]],
   };
   const out = {} as Record<GroupId, Array<SummarySegment>>;

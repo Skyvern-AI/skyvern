@@ -26,6 +26,9 @@ export type FileDownloadNodeData = NodeBaseData & {
   endpointUrl: string | null;
   azureStorageAccountName: string | null;
   azureStorageAccountKey: string | null;
+  azureTenantId: string | null;
+  azureClientId: string | null;
+  azureClientSecret: string | null;
   azureBlobContainerName: string | null;
   googleCredentialId: string | null;
   googleDriveFolderId: string | null;
@@ -71,6 +74,9 @@ export const fileDownloadNodeDefaultData: FileDownloadNodeData = {
   endpointUrl: null,
   azureStorageAccountName: null,
   azureStorageAccountKey: null,
+  azureTenantId: null,
+  azureClientId: null,
+  azureClientSecret: null,
   azureBlobContainerName: null,
   googleCredentialId: null,
   googleDriveFolderId: null,

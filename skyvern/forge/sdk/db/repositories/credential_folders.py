@@ -129,6 +129,7 @@ class CredentialFoldersRepository(BaseRepository):
                 select(CredentialFolderModel)
                 .filter_by(folder_id=folder_id, organization_id=organization_id)
                 .filter(CredentialFolderModel.deleted_at.is_(None))
+                .with_for_update()
             )
             folder_result = await session.execute(folder_stmt)
             folder = folder_result.scalar_one_or_none()
@@ -198,28 +199,29 @@ class CredentialFoldersRepository(BaseRepository):
         # written as a non-existent "" id and trip the folder foreign key.
         folder_id = folder_id or None
         async with self.Session() as session:
+            # Folder row before credential row: folder delete locks in this order, so the reverse can deadlock.
+            folder_model = None
+            if folder_id:
+                folder_model = await session.scalar(
+                    select(CredentialFolderModel)
+                    .where(
+                        CredentialFolderModel.folder_id == folder_id,
+                        CredentialFolderModel.organization_id == organization_id,
+                    )
+                    .with_for_update()
+                )
             credential = await session.scalar(
                 select(CredentialModel).where(CredentialModel.credential_id == credential_id).with_for_update()
             )
             if credential is None or credential.organization_id != organization_id or credential.deleted_at is not None:
                 return None
-
-            # Validate the target folder in-org and bump its modified_at in a single fetch
-            if folder_id:
-                folder_model = await session.scalar(
-                    select(CredentialFolderModel).where(CredentialFolderModel.folder_id == folder_id).with_for_update()
-                )
-                if (
-                    folder_model is None
-                    or folder_model.organization_id != organization_id
-                    or folder_model.deleted_at is not None
-                ):
-                    raise ValueError(f"Credential folder {folder_id} not found")
+            if folder_id and (folder_model is None or folder_model.deleted_at is not None):
+                raise ValueError(f"Credential folder {folder_id} not found")
 
             if authorize_move is not None:
                 await authorize_move(session)
 
-            if folder_id:
+            if folder_model is not None:
                 folder_model.modified_at = datetime.now(timezone.utc)
 
             credential.folder_id = folder_id

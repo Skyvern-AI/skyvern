@@ -29,6 +29,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     extract_filename,
     finish_requested_download_for_context,
     is_download_response,
+    unsaved_downloads_since,
 )
 
 
@@ -4291,7 +4292,18 @@ class TestDataUrlDownloadCapture:
         assert not interceptor._active_recovery_markers
 
     @pytest.mark.asyncio
-    async def test_disable_cancellation_finishes_owned_drain_and_teardown(self) -> None:
+    @pytest.mark.parametrize(
+        "mode", ["default", "repeat_cancel", "timeout_with_failed_peer", "joined_failure_finishes_teardown"]
+    )
+    async def test_disable_cancellation_finishes_owned_drain_and_teardown(
+        self, mode: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if mode == "joined_failure_finishes_teardown":
+            await self._check_joined_failure_finishes_teardown()
+            return
+        if mode != "default":
+            await self._check_strict_detach_completion(mode, monkeypatch)
+            return
         interceptor = _make_interceptor()
         started = asyncio.Event()
         release = asyncio.Event()
@@ -4321,6 +4333,76 @@ class TestDataUrlDownloadCapture:
         assert interceptor._browser_download_listener is None
         assert not interceptor._active_recovery_markers
         assert not interceptor._recovery_request_ids
+
+    async def _check_joined_failure_finishes_teardown(self) -> None:
+        interceptor = _make_interceptor()
+        failure = RuntimeError("browser session detach failed")
+        page_detached: list[str] = []
+
+        async def failed_detach() -> None:
+            raise failure
+
+        async def page_detach() -> None:
+            page_detached.append("page")
+
+        interceptor._browser_session = MagicMock(detach=failed_detach)
+        interceptor._cdp_sessions.append(MagicMock(send=AsyncMock(), detach=page_detach))
+        interceptor._enabled = True
+
+        with pytest.raises(RuntimeError) as caught:
+            await asyncio.wait_for(interceptor.disable(join_detaches=True), timeout=2)
+
+        # The failure surfaces only after the page phase ran, so a fenced retry starts from a fully torn-down state.
+        assert caught.value is failure
+        assert page_detached == ["page"]
+        assert not interceptor._cdp_sessions
+        assert interceptor._browser_session is None
+        assert interceptor._enabled is False
+
+    async def _check_strict_detach_completion(self, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        interceptor = _make_interceptor()
+        started, cleaning, proceed, finished = (asyncio.Event() for _ in range(4))
+
+        async def slow_detach() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await proceed.wait()
+                finished.set()
+
+        async def failed_detach() -> None:
+            raise RuntimeError("peer detach failed")
+
+        if mode == "repeat_cancel":
+            interceptor._browser_session = MagicMock(detach=slow_detach)
+        else:
+            monkeypatch.setattr(mod, "CDP_SESSION_DETACH_TIMEOUT_SECONDS", 0.02)
+            interceptor._cdp_sessions.extend(
+                [MagicMock(send=AsyncMock(), detach=slow_detach), MagicMock(send=AsyncMock(), detach=failed_detach)]
+            )
+        disabling = asyncio.create_task(interceptor.disable(join_detaches=True))
+        try:
+            async with asyncio.timeout(2):
+                await started.wait()
+                if mode == "repeat_cancel":
+                    disabling.cancel("original cancellation")
+                await cleaning.wait()
+                disabling.cancel("later cancellation")
+                await asyncio.sleep(0)
+                assert not disabling.done()
+                proceed.set()
+                if mode == "repeat_cancel":
+                    with pytest.raises(asyncio.CancelledError, match="original cancellation"):
+                        await disabling
+                else:
+                    with pytest.raises(TimeoutError):
+                        await disabling
+                assert finished.is_set()
+        finally:
+            proceed.set()
+            await asyncio.gather(disabling, return_exceptions=True)
 
 
 class TestDirectHttpDownloadAuthAndHtmlGuard:
@@ -6367,13 +6449,34 @@ def test_publish_accepts_bom_prefixed_xlsx_across_streaming_threshold(tmp_path: 
     assert saved is not None and saved.read_bytes() == payload
 
 
-def test_publish_accepts_pdf_header_after_leading_newline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    ("payload", "saved"),
+    [
+        pytest.param(b"\n%PDF-1.7 report", True, id="newline"),
+        pytest.param(b"[BEGIN]\n%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", True, id="text_line"),
+        pytest.param(
+            b"--part\r\nContent-Type: application/pdf\r\n\r\n"
+            b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\r\n--part--\r\n",
+            True,
+            id="multipart_envelope",
+        ),
+        pytest.param(b"Export failed. A PDF starts with\n%PDF-1.7\n", False, id="text_error_quotes_header"),
+        pytest.param(b'{"error":"bad source: %PDF-1.4 1 0 obj"}', False, id="json_error_quotes_header_and_object"),
+    ],
+)
+def test_publish_pdf_with_bytes_before_header(tmp_path: Path, payload: bytes, saved: bool, streamed: bool) -> None:
+    """Catches a real PDF behind a text line being dropped, and an error body that quotes the header being saved."""
     interceptor = _make_interceptor(output_dir=str(tmp_path))
-    payload = b"\n%PDF-1.7 report"
+    threshold = len(payload) if streamed else len(payload) + 1
+    with _stream_limits(threshold=threshold, cap=len(payload) + 1):
+        result = interceptor.publish_download_bytes(payload, "report.pdf", "application/pdf")
 
-    saved = interceptor.publish_download_bytes(payload, "report.pdf", "application/pdf")
-
-    assert saved is not None and saved.read_bytes() == payload
+    if saved:
+        assert result is not None and result.read_bytes() == payload
+    else:
+        assert result is None
+        assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -6887,6 +6990,29 @@ class TestReplayCandidates:
         assert interceptor.replay_candidates() == {}
         tally = interceptor.download_tally()
         assert (tally.saved, tally.unsolicited_failures) == ((1, {}) if accepted else (0, {"capture_failed": 1}))
+
+    @pytest.mark.parametrize(
+        ("lost", "selected", "unsaved"),
+        [(False, False, {}), (True, False, {"capture_failed": 1}), (True, True, {"capture_failed": 1})],
+        ids=["declined", "lost-before-listing", "lost-before-its-selected-save"],
+    )
+    @pytest.mark.asyncio
+    async def test_only_a_candidate_the_model_left_unselected_is_not_an_unsaved_download(
+        self, tmp_path: Path, lost: bool, selected: bool, unsaved: dict[str, int]
+    ) -> None:
+        interceptor = self._interceptor(tmp_path)
+        before = interceptor.download_tally()
+        [handle] = await self._hold(interceptor, self._REPLY)
+        with patch.object(interceptor, "_artifact_scope_is_active", return_value=not lost):
+            if selected:
+                assert interceptor.resolve_replay_candidates(frozenset({handle})) == []
+            elif lost:
+                assert interceptor.replay_candidates() == {}
+            else:
+                interceptor.resolve_replay_candidates(frozenset())
+        tally = interceptor.download_tally()
+        assert tally.unsolicited_failures == {"capture_failed": 1}
+        assert unsaved_downloads_since(before, tally) == unsaved
 
     @pytest.mark.asyncio
     async def test_mixed_candidates_publish_only_the_selected_one(self, tmp_path: Path) -> None:

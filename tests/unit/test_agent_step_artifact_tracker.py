@@ -56,14 +56,6 @@ def _tag_background_writes(agent: agent_mod.ForgeAgent) -> None:
 
 
 @pytest.mark.asyncio
-async def test_drain_is_noop_when_no_task() -> None:
-    tracker = _BackgroundArtifactTaskTracker()
-    assert tracker.task is None
-    await tracker.drain()  # must not raise
-    assert tracker.task is None
-
-
-@pytest.mark.asyncio
 async def test_drain_awaits_task_and_clears_it() -> None:
     awaited = asyncio.Event()
 

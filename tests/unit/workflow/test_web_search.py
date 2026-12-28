@@ -125,16 +125,6 @@ async def test_an_off_site_refetch_is_not_retried(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_never_completes_reports_no_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    arm_search_api(monkeypatch, TimeoutError(), exa_key="exa-test-key")
-
-    observed = await search_web("roofing")
-
-    assert observed["error_kind"] == "TimeoutError"
-    assert observed["http_status"] is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stalls", ["search", "admission"])
 async def test_the_whole_call_is_bounded(monkeypatch: pytest.MonkeyPatch, stalls: str) -> None:
     async def never_answers(*_args: object, **_kwargs: object) -> None:

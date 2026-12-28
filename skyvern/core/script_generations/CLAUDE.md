@@ -1,5 +1,9 @@
 # Script Generation & Caching
 
+> **Status:** no run generates, regenerates or reviews scripts anymore. `generate_script_if_needed` and
+> `_generate_pending_script_for_block` have no callers and are waiting for deletion. Stored scripts can still run.
+> The sections below describe how generation worked.
+
 ## Overview
 
 Script generation converts workflow runs into executable Python code that can be cached and reused. This enables "run with code" mode where workflows execute via cached scripts instead of the AI agent.

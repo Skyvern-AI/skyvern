@@ -21,10 +21,7 @@ export function DocKeyLabel({
   return (
     <span className="inline-flex items-center gap-2">
       {label}
-      {/* The tooltip is the inverse of the page, so the dimmed key is too: slate-300 on dark, slate-600 on light, both over 4.5:1. */}
-      <span className="text-slate-300 dark:text-slate-600">
-        {docShortcut(keys, shift).label}
-      </span>
+      <span className="opacity-70">{docShortcut(keys, shift).label}</span>
     </span>
   );
 }

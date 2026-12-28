@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
+from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowTagEventModel
 from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -310,6 +311,7 @@ def _route_app() -> Iterator[tuple[FastAPI, MagicMock, dict[str, object]]]:
     # template=true path: empty global list short-circuits to [] before any service call.
     app_mock.STORAGE.retrieve_global_workflows = AsyncMock(return_value=[])
     app_mock.AGENT_FUNCTION.is_workflow_tagging_enabled = AsyncMock(return_value=True)
+    app_mock.DATABASE.workflows.count_workflows_by_organization_id = AsyncMock(return_value=ListTotal(3, False))
 
     with pytest.MonkeyPatch.context() as module_patches:
         test_app = shared_route_app(module_patches)
@@ -336,6 +338,13 @@ def test_route_no_tags_param_passes_none(route_client: TestClient) -> None:
     resp = route_client.get("/v1/workflows")
     assert resp.status_code == 200, resp.text
     assert route_client.captured["workflow_tags"] is None  # type: ignore[attr-defined]
+    assert "X-Total-Count" not in resp.headers
+
+    counted = route_client.get("/v1/workflows", params=[("include_total", "true")])
+    assert counted.status_code == 200, counted.text
+    assert counted.json() == resp.json()
+    assert counted.headers["X-Total-Count"] == "3"
+    assert "X-Total-Count-Capped" not in counted.headers
 
 
 def test_route_empty_tags_is_noop(route_client: TestClient) -> None:
@@ -418,6 +427,7 @@ def test_route_tags_with_template_rejected(route_client: TestClient) -> None:
 
 
 def test_route_template_without_tags_allowed(route_client: TestClient) -> None:
-    # template=true alone must still work (no tags filter applied).
-    resp = route_client.get("/v1/workflows", params=[("template", "true")])
+    # template=true (even with include_total) must still work and never counts (no tags filter applied).
+    resp = route_client.get("/v1/workflows", params=[("template", "true"), ("include_total", "true")])
     assert resp.status_code == 200, resp.text
+    assert "X-Total-Count" not in resp.headers

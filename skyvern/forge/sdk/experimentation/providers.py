@@ -2,6 +2,7 @@ import asyncio
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from time import monotonic
 from typing import Any, Literal
 
@@ -161,6 +162,7 @@ class DataHashFreshnessCache:
 
 class BaseExperimentationProvider(ABC):
     def __init__(self) -> None:
+        self._resolution_cache_guard: AbstractContextManager[object] = nullcontext()
         self.result_map: TTLCache = TTLCache(maxsize=EXPERIMENTATION_CACHE_MAX_SIZE, ttl=EXPERIMENTATION_CACHE_TTL)
         self.variant_map: TTLCache = TTLCache(maxsize=EXPERIMENTATION_CACHE_MAX_SIZE, ttl=EXPERIMENTATION_CACHE_TTL)
         self.payload_map: TTLCache = TTLCache(maxsize=EXPERIMENTATION_CACHE_MAX_SIZE, ttl=EXPERIMENTATION_CACHE_TTL)
@@ -182,21 +184,30 @@ class BaseExperimentationProvider(ABC):
         """Load whatever flag data evaluations read, ahead of the first one; a no-op when there is none."""
         return None
 
+    def is_configured_for(self, feature_name: str) -> bool:
+        """Whether callers should evaluate this key instead of using their unconfigured fallback."""
+        return True
+
+    def is_feature_enabled_in_memory(self, feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
+        """Resolve a flag synchronously using local data."""
+        return False
+
     def invalidate_resolution_caches(self) -> int:
         """Drop all cached resolutions; returns how many entries were dropped."""
-        dropped = (
-            len(self.result_map)
-            + len(self.tri_state_map)
-            + len(self.strict_tri_state_map)
-            + len(self.variant_map)
-            + len(self.payload_map)
-        )
-        self.result_map.clear()
-        self.tri_state_map.clear()
-        self.strict_tri_state_map.clear()
-        self.variant_map.clear()
-        self.payload_map.clear()
-        return dropped
+        with self._resolution_cache_guard:
+            dropped = (
+                len(self.result_map)
+                + len(self.tri_state_map)
+                + len(self.strict_tri_state_map)
+                + len(self.variant_map)
+                + len(self.payload_map)
+            )
+            self.result_map.clear()
+            self.tri_state_map.clear()
+            self.strict_tri_state_map.clear()
+            self.variant_map.clear()
+            self.payload_map.clear()
+            return dropped
 
     async def is_feature_enabled(self, feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
         await self._prepare_feature_flag_resolution(feature_name, cached=False)
@@ -225,11 +236,12 @@ class BaseExperimentationProvider(ABC):
         # Freshness first: a provider that reloads flag data here may
         # invalidate the maps, so a hit below is generation-consistent.
         await self._prepare_feature_flag_resolution(feature_name, cached=True)
-        if cache_key in self.result_map:
-            feature_flag_value = self.result_map[cache_key]
-        else:
-            feature_flag_value = await self._is_feature_enabled(feature_name, distinct_id, properties)
-            self.result_map[cache_key] = feature_flag_value
+        with self._resolution_cache_guard:
+            if cache_key in self.result_map:
+                feature_flag_value = self.result_map[cache_key]
+            else:
+                feature_flag_value = await self._is_feature_enabled(feature_name, distinct_id, properties)
+                self.result_map[cache_key] = feature_flag_value
         record_feature_flag_resolution(
             feature_name=feature_name,
             resolution_kind="enabled",
@@ -258,11 +270,12 @@ class BaseExperimentationProvider(ABC):
         """Resolve a tri-state flag without allowing providers to swallow evaluation errors."""
         cache_key = _make_cache_key(feature_name, distinct_id, properties)
         await self._prepare_feature_flag_resolution(feature_name, cached=True)
-        if cache_key in self.strict_tri_state_map:
-            resolved = self.strict_tri_state_map[cache_key]
-        else:
-            resolved = await self._resolve_feature_flag_strict(feature_name, distinct_id, properties)
-            self.strict_tri_state_map[cache_key] = resolved
+        with self._resolution_cache_guard:
+            if cache_key in self.strict_tri_state_map:
+                resolved = self.strict_tri_state_map[cache_key]
+            else:
+                resolved = await self._resolve_feature_flag_strict(feature_name, distinct_id, properties)
+                self.strict_tri_state_map[cache_key] = resolved
         record_feature_flag_resolution(
             feature_name=feature_name,
             resolution_kind="enabled",
@@ -275,11 +288,12 @@ class BaseExperimentationProvider(ABC):
     ) -> bool | None:
         cache_key = _make_cache_key(feature_name, distinct_id, properties)
         await self._prepare_feature_flag_resolution(feature_name, cached=True)
-        if cache_key in self.tri_state_map:
-            resolved = self.tri_state_map[cache_key]
-        else:
-            resolved = await self._resolve_feature_flag(feature_name, distinct_id, properties)
-            self.tri_state_map[cache_key] = resolved
+        with self._resolution_cache_guard:
+            if cache_key in self.tri_state_map:
+                resolved = self.tri_state_map[cache_key]
+            else:
+                resolved = await self._resolve_feature_flag(feature_name, distinct_id, properties)
+                self.tri_state_map[cache_key] = resolved
         record_feature_flag_resolution(
             feature_name=feature_name,
             resolution_kind="enabled",
@@ -318,11 +332,12 @@ class BaseExperimentationProvider(ABC):
     async def get_value_cached(self, feature_name: str, distinct_id: str, properties: dict | None = None) -> str | None:
         cache_key = _make_cache_key(feature_name, distinct_id, properties)
         await self._prepare_feature_flag_resolution(feature_name, cached=True)
-        if cache_key in self.variant_map:
-            variant = self.variant_map[cache_key]
-        else:
-            variant = await self._get_value(feature_name, distinct_id, properties)
-            self.variant_map[cache_key] = variant
+        with self._resolution_cache_guard:
+            if cache_key in self.variant_map:
+                variant = self.variant_map[cache_key]
+            else:
+                variant = await self._get_value(feature_name, distinct_id, properties)
+                self.variant_map[cache_key] = variant
         record_feature_flag_resolution(
             feature_name=feature_name,
             resolution_kind="value",
@@ -337,11 +352,12 @@ class BaseExperimentationProvider(ABC):
         variant a caller already read rather than overwriting it with the payload."""
         cache_key = _make_cache_key(feature_name, distinct_id, properties)
         await self._prepare_feature_flag_resolution(feature_name, cached=True)
-        if cache_key in self.payload_map:
-            payload = self.payload_map[cache_key]
-        else:
-            payload = await self._get_payload(feature_name, distinct_id, properties)
-            self.payload_map[cache_key] = payload
+        with self._resolution_cache_guard:
+            if cache_key in self.payload_map:
+                payload = self.payload_map[cache_key]
+            else:
+                payload = await self._get_payload(feature_name, distinct_id, properties)
+                self.payload_map[cache_key] = payload
         if record:
             record_feature_flag_resolution(
                 feature_name=feature_name,
@@ -354,6 +370,9 @@ class BaseExperimentationProvider(ABC):
 class NoOpExperimentationProvider(BaseExperimentationProvider):
     def __init__(self) -> None:
         super().__init__()
+
+    def is_configured_for(self, feature_name: str) -> bool:
+        return False
 
     async def _is_feature_enabled(self, feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
         return False

@@ -64,7 +64,9 @@ if __name__ == "__main__":
     from skyvern.forge.forge_app_initializer import _ensure_server_logging_configured
 
     _ensure_server_logging_configured()
-    analytics.capture("skyvern-oss-run-server")
+    # Cloud settings register later, inside the app factory, so read the distribution from the configured modules.
+    distribution = "cloud" if "cloud" in settings.ADDITIONAL_MODULES else settings.ANALYTICS_DISTRIBUTION
+    analytics.capture("skyvern-oss-run-server", {"skyvern_distribution": distribution})
     port = settings.PORT
     LOG.info("Agent server starting.", host="0.0.0.0", port=port)
     load_dotenv()
@@ -96,7 +98,7 @@ if __name__ == "__main__":
         reload_excludes=reload_excludes,
         factory=True,
         timeout_keep_alive=settings.UVICORN_TIMEOUT_KEEP_ALIVE,
-        ws="websockets-sansio",
+        ws="skyvern.forge.ws_protocol:FlowControlledWebSocketsProtocol",
         ws_max_size=max_file_upload_ws_message_size(settings.MAX_UPLOAD_FILE_SIZE),
         # Let cdp_input emit its 120s setup-time close before Uvicorn's liveness timeout.
         ws_ping_interval=20.0,

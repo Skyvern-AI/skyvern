@@ -5,6 +5,9 @@ export const CredentialVaultType = {
     Bitwarden: "bitwarden",
     AzureVault: "azure_vault",
     Gcp: "gcp",
+    AwsSecretsManager: "aws_secrets_manager",
     Custom: "custom",
+    Onepassword: "onepassword",
+    BitwardenConnected: "bitwarden_connected",
 } as const;
 export type CredentialVaultType = (typeof CredentialVaultType)[keyof typeof CredentialVaultType];

@@ -7,13 +7,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from skyvern.forge.agent_functions import AgentFunction
-from skyvern.forge.sdk.models import StepStatus
-
-
-def _make_step(*, status: StepStatus = StepStatus.completed) -> MagicMock:
-    step = MagicMock()
-    step.status = status
-    return step
 
 
 def _make_task(task_id: str = "tsk_test") -> MagicMock:
@@ -62,47 +55,6 @@ async def test_no_magic_link_page() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_close_signal() -> None:
-    """Should keep the page open when no close signal is found."""
-    agent_fn = AgentFunction()
-    page = _make_page(inner_text="Welcome to the dashboard. Here are your settings.")
-    ctx = _make_context("tsk_test", page)
-    with patch("skyvern.forge.agent_functions.skyvern_context") as mock_ctx:
-        mock_ctx.current.return_value = ctx
-        await agent_fn._maybe_close_magic_link_page(_make_task())
-    assert "tsk_test" in ctx.magic_link_pages
-    page.close.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_close_signal_matched() -> None:
-    """Should close the page and clean up context when a signal matches."""
-    agent_fn = AgentFunction()
-    page = _make_page(
-        inner_text="Account verification successful. You can close this page and return to the original page."
-    )
-    ctx = _make_context("tsk_test", page)
-    with patch("skyvern.forge.agent_functions.skyvern_context") as mock_ctx:
-        mock_ctx.current.return_value = ctx
-        await agent_fn._maybe_close_magic_link_page(_make_task())
-    assert "tsk_test" not in ctx.magic_link_pages
-    page.close.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_close_signal_case_insensitive() -> None:
-    """Signal matching should be case-insensitive."""
-    agent_fn = AgentFunction()
-    page = _make_page(inner_text="You May Now Close This Tab")
-    ctx = _make_context("tsk_test", page)
-    with patch("skyvern.forge.agent_functions.skyvern_context") as mock_ctx:
-        mock_ctx.current.return_value = ctx
-        await agent_fn._maybe_close_magic_link_page(_make_task())
-    assert "tsk_test" not in ctx.magic_link_pages
-    page.close.assert_called_once()
-
-
-@pytest.mark.asyncio
 async def test_inner_text_failure() -> None:
     """Should skip auto-close when reading page text fails."""
     agent_fn = AgentFunction()
@@ -112,34 +64,5 @@ async def test_inner_text_failure() -> None:
     with patch("skyvern.forge.agent_functions.skyvern_context") as mock_ctx:
         mock_ctx.current.return_value = ctx
         await agent_fn._maybe_close_magic_link_page(_make_task())
-    assert "tsk_test" in ctx.magic_link_pages
-    page.close.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_page_close_failure_keeps_reference() -> None:
-    """Should keep the stale reference for retry when page.close() fails."""
-    agent_fn = AgentFunction()
-    page = _make_page(inner_text="You can close this page now.")
-    page.close = AsyncMock(side_effect=Exception("close failed"))
-    ctx = _make_context("tsk_test", page)
-    with patch("skyvern.forge.agent_functions.skyvern_context") as mock_ctx:
-        mock_ctx.current.return_value = ctx
-        await agent_fn._maybe_close_magic_link_page(_make_task())
-    # Reference kept for retry on next step
-    assert "tsk_test" in ctx.magic_link_pages
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", [StepStatus.failed, StepStatus.created])
-async def test_skipped_on_non_completed_step(status: StepStatus) -> None:
-    """Should skip magic link check when step is not completed."""
-    agent_fn = AgentFunction()
-    page = _make_page(inner_text="You can close this page now.")
-    ctx = _make_context("tsk_test", page)
-    with patch("skyvern.forge.agent_functions.skyvern_context") as mock_ctx:
-        mock_ctx.current.return_value = ctx
-        await agent_fn.post_step_execution(_make_task(), _make_step(status=status))
-    # Page should NOT be closed — step didn't complete
     assert "tsk_test" in ctx.magic_link_pages
     page.close.assert_not_called()

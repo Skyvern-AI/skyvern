@@ -19,6 +19,8 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 
+import { type PrintPageCaptureFormat } from "@/routes/workflows/types/workflowTypes";
+
 import { type AppNode } from "..";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import { type PrintPageNode, type PrintPageNodeData } from "./types";
@@ -46,6 +48,7 @@ function PrintPageEditorBody({
 }) {
   const {
     editable,
+    captureFormat,
     format,
     printBackground,
     includeTimestamp,
@@ -62,56 +65,89 @@ function PrintPageEditorBody({
     blockId,
   );
   const update = useUpdate<PrintPageNode["data"]>({ id: blockId, editable });
+  const isPdf = captureFormat !== "png";
 
   return (
     <div data-testid="print-page-block-form" className="space-y-4">
       <div className="space-y-4">
         <div className="flex items-center justify-between">
-          <Label className="text-xs text-tertiary-foreground">
-            Page Format
-          </Label>
+          <Label className="text-xs text-tertiary-foreground">Save as</Label>
           <Select
-            value={format}
-            onValueChange={(value) => update({ format: value })}
+            value={captureFormat}
+            onValueChange={(value) =>
+              update({ captureFormat: value as PrintPageCaptureFormat })
+            }
             disabled={!editable}
           >
-            <SelectTrigger className="nopan w-36 text-xs">
+            <SelectTrigger
+              className="nopan w-36 text-xs"
+              data-testid="capture-format-select"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="A4">A4</SelectItem>
-              <SelectItem value="Letter">Letter</SelectItem>
-              <SelectItem value="Legal">Legal</SelectItem>
-              <SelectItem value="Tabloid">Tabloid</SelectItem>
+              <SelectItem value="pdf">PDF</SelectItem>
+              <SelectItem value="png">Screenshot (PNG)</SelectItem>
             </SelectContent>
           </Select>
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex gap-2">
-            <Label className="text-xs text-tertiary-foreground">
-              Print Background
-            </Label>
-            <HelpTooltip content="Include CSS background colors and images in the PDF" />
-          </div>
-          <Switch
-            checked={printBackground}
-            onCheckedChange={(checked) => update({ printBackground: checked })}
-            disabled={!editable}
-          />
-        </div>
-        <div className="flex items-center justify-between">
-          <div className="flex gap-2">
-            <Label className="text-xs font-normal text-tertiary-foreground">
-              Headers & Footers
-            </Label>
-            <HelpTooltip content="Adds date, title, URL, and page numbers to the PDF" />
-          </div>
-          <Switch
-            checked={includeTimestamp}
-            onCheckedChange={(checked) => update({ includeTimestamp: checked })}
-            disabled={!editable}
-          />
-        </div>
+        {isPdf ? (
+          <>
+            <div className="flex items-center justify-between">
+              <Label className="text-xs text-tertiary-foreground">
+                Page Format
+              </Label>
+              <Select
+                value={format}
+                onValueChange={(value) => update({ format: value })}
+                disabled={!editable}
+              >
+                <SelectTrigger
+                  className="nopan w-36 text-xs"
+                  data-testid="page-format-select"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="A4">A4</SelectItem>
+                  <SelectItem value="Letter">Letter</SelectItem>
+                  <SelectItem value="Legal">Legal</SelectItem>
+                  <SelectItem value="Tabloid">Tabloid</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-center justify-between">
+              <div className="flex gap-2">
+                <Label className="text-xs text-tertiary-foreground">
+                  Print Background
+                </Label>
+                <HelpTooltip content="Include CSS background colors and images in the PDF" />
+              </div>
+              <Switch
+                checked={printBackground}
+                onCheckedChange={(checked) =>
+                  update({ printBackground: checked })
+                }
+                disabled={!editable}
+              />
+            </div>
+            <div className="flex items-center justify-between">
+              <div className="flex gap-2">
+                <Label className="text-xs font-normal text-tertiary-foreground">
+                  Headers & Footers
+                </Label>
+                <HelpTooltip content="Adds date, title, URL, and page numbers to the PDF" />
+              </div>
+              <Switch
+                checked={includeTimestamp}
+                onCheckedChange={(checked) =>
+                  update({ includeTimestamp: checked })
+                }
+                disabled={!editable}
+              />
+            </div>
+          </>
+        ) : null}
       </div>
       <Separator />
       <Accordion type="single" collapsible defaultValue="advanced">
@@ -140,16 +176,20 @@ function PrintPageEditorBody({
                   className="nopan text-xs"
                 />
               </div>
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-normal text-tertiary-foreground">
-                  Landscape
-                </Label>
-                <Switch
-                  checked={landscape}
-                  onCheckedChange={(checked) => update({ landscape: checked })}
-                  disabled={!editable}
-                />
-              </div>
+              {isPdf ? (
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-normal text-tertiary-foreground">
+                    Landscape
+                  </Label>
+                  <Switch
+                    checked={landscape}
+                    onCheckedChange={(checked) =>
+                      update({ landscape: checked })
+                    }
+                    disabled={!editable}
+                  />
+                </div>
+              ) : null}
             </div>
           </AccordionContent>
         </AccordionItem>

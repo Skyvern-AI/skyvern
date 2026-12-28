@@ -411,7 +411,11 @@ async def test_transport_error_is_wrapped(monkeypatch: pytest.MonkeyPatch) -> No
     assert exc_info.value.status_code == 0
 
 
-def test_build_inbound_sms_url_strips_trailing_slashes() -> None:
-    assert twilio_service.build_inbound_sms_url("https://api.example.com///", "smsc_123", "secret") == (
-        "https://api.example.com/v1/sms/inbound/smsc_123?token=secret"
+def test_build_inbound_sms_url_strips_trailing_slashes_and_carries_no_token() -> None:
+    assert twilio_service.build_inbound_sms_url("https://api.example.com///", "smsc_123") == (
+        "https://api.example.com/v1/sms/inbound/smsc_123"
+    )
+    assert twilio_service.build_inbound_sms_urls("https://api.example.com///", "smsc_123", "secret") == (
+        "https://api.example.com/v1/sms/inbound/smsc_123",
+        "https://api.example.com/v1/sms/inbound/smsc_123?token=secret",
     )

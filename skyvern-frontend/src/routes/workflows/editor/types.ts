@@ -1,6 +1,7 @@
 import {
   CredentialFallbackTrigger,
   CredentialSelectionStrategy,
+  WorkflowParameterSensitivity,
   WorkflowParameterValueType,
 } from "../types/workflowTypes";
 
@@ -130,6 +131,7 @@ export type ParametersState = Array<
       dataType: WorkflowParameterValueType;
       description?: string | null;
       defaultValue: unknown;
+      sensitivity?: WorkflowParameterSensitivity;
     }
   | {
       key: string;

@@ -1,5 +1,6 @@
 import { ClickIcon } from "@/components/icons/ClickIcon";
 import { GoogleSheetsIcon } from "@/components/icons/GoogleSheetsIcon";
+import { integrationLogo } from "@/components/icons/integrationLogos";
 import { PowerBIIcon } from "@/components/icons/PowerBIIcon";
 import { WorkflowBlockType } from "../../types/workflowTypes";
 import {
@@ -7,6 +8,7 @@ import {
   CodeIcon,
   CrossCircledIcon,
   CursorTextIcon,
+  DesktopIcon,
   DownloadIcon,
   EnvelopeClosedIcon,
   ExternalLinkIcon,
@@ -14,6 +16,7 @@ import {
   GlobeIcon,
   HandIcon,
   ListBulletIcon,
+  Link2Icon,
   LockOpen1Icon,
   MagnifyingGlassIcon,
   StopwatchIcon,
@@ -29,9 +32,16 @@ import { RobotIcon } from "@/components/icons/RobotIcon";
 type Props = {
   workflowBlockType: WorkflowBlockType;
   className?: string;
+  integrationLogo?: string;
 };
 
-function WorkflowBlockIcon({ workflowBlockType, className }: Props) {
+function WorkflowBlockIcon({
+  workflowBlockType,
+  className,
+  integrationLogo: logoKey,
+}: Props) {
+  const IntegrationLogo = integrationLogo(logoKey);
+  if (IntegrationLogo) return <IntegrationLogo className={className} />;
   switch (workflowBlockType) {
     case "action": {
       return <ClickIcon className={className} />;
@@ -95,6 +105,9 @@ function WorkflowBlockIcon({ workflowBlockType, className }: Props) {
     case "terminate": {
       return <CrossCircledIcon className={className} />;
     }
+    case "computer_use": {
+      return <DesktopIcon className={className} />;
+    }
     case "agent_step": {
       return <TargetIcon className={className} />;
     }
@@ -133,6 +146,9 @@ function WorkflowBlockIcon({ workflowBlockType, className }: Props) {
     }
     case "powerbi_query": {
       return <PowerBIIcon className={className} />;
+    }
+    case "integration_action": {
+      return <Link2Icon className={className} />;
     }
   }
 }

@@ -3,17 +3,21 @@ from __future__ import annotations
 import datetime
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, case, false, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import Select
 
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.models import GmailSendDispatchModel, GoogleOAuthCredentialModel
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
-from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
+from skyvern.forge.sdk.schemas.google_oauth import DEFAULT_CREDENTIAL_NAME, GoogleOAuthCredentialBase
 from skyvern.schemas.emails import GmailSendErrorCode
 
 LOG = structlog.get_logger()
@@ -57,6 +61,7 @@ class PendingConsentContext:
     scopes_granted: tuple[str, ...] = ()
     email_address: str | None = None
     google_subject: str | None = None
+    is_claim: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,7 @@ class ActiveCredentialCiphertext:
     scopes_granted: list[str]
     client_id: str | None = None
     credential_version: datetime.datetime | None = None
+    initiating_user_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,8 +104,66 @@ class RevocableCiphertext:
     encrypted_method: EncryptMethod | None = None
 
 
+@dataclass(frozen=True)
+class GoogleCredentialAccess:
+    organization_id: str
+    user_id: str | None
+    action: Literal["list", "use", "manage", "claim"]
+    shared_credential_ids: Select[tuple[str]] | None = None
+
+    def valid_for(self, organization_id: str, action: Literal["list", "use", "manage", "claim"]) -> bool:
+        return bool(
+            self.action == action
+            and self.organization_id
+            and self.organization_id == organization_id
+            and (self._has_human_owner() or (action in {"list", "use"} and self.shared_credential_ids is not None))
+        )
+
+    def _has_human_owner(self) -> bool:
+        return bool(
+            self.user_id and self.user_id == self.user_id.strip() and self.user_id != f"{self.organization_id}_user"
+        )
+
+    def predicate(self, action: Literal["list", "use", "manage", "claim"]) -> ColumnElement[bool]:
+        if not self.valid_for(self.organization_id, action):
+            return false()
+        if action == "claim":
+            if self.shared_credential_ids is None:
+                return false()
+            return and_(
+                GoogleOAuthCredentialModel.organization_id == self.organization_id,
+                GoogleOAuthCredentialModel.id.in_(self.shared_credential_ids),
+                GoogleOAuthCredentialModel.initiating_user_id.is_(None),
+                or_(
+                    GoogleOAuthCredentialModel.google_subject.is_not(None),
+                    GoogleOAuthCredentialModel.email_address.is_not(None),
+                ),
+            )
+        owner: ColumnElement[bool] = (
+            GoogleOAuthCredentialModel.initiating_user_id == self.user_id if self._has_human_owner() else false()
+        )
+        if action in {"list", "use"} and self.shared_credential_ids is not None:
+            owner = or_(owner, GoogleOAuthCredentialModel.id.in_(self.shared_credential_ids))
+        return and_(GoogleOAuthCredentialModel.organization_id == self.organization_id, owner)
+
+
 class GoogleOAuthRepository(BaseRepository):
     """All DB access for Google OAuth credentials. Owns session lifecycle."""
+
+    def _can_create(self, organization_id: str, access: GoogleCredentialAccess | None) -> bool:
+        return access is None or access.valid_for(organization_id, "manage")
+
+    def _access_filter(
+        self,
+        organization_id: str,
+        access: GoogleCredentialAccess | None,
+        action: Literal["list", "use", "manage", "claim"],
+    ) -> ColumnElement[bool]:
+        if access is None:
+            return true()
+        if not access.valid_for(organization_id, action):
+            return false()
+        return access.predicate(action)
 
     @db_operation("insert_pending_credential")
     async def insert_pending_credential(
@@ -114,7 +178,11 @@ class GoogleOAuthRepository(BaseRepository):
         consent_code_verifier: str,
         consent_app_origin: str | None = None,
         client_id: str | None = None,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> GoogleOAuthCredentialBase:
+        if not self._can_create(organization_id, access):
+            raise PermissionError("Google credential access denied")
         async with self.Session() as session:
             model = GoogleOAuthCredentialModel(
                 id=credential_id,
@@ -130,6 +198,7 @@ class GoogleOAuthRepository(BaseRepository):
                 consent_app_origin=consent_app_origin,
                 consent_code_verifier=consent_code_verifier,
                 client_id=client_id,
+                initiating_user_id=access.user_id if access else None,
             )
             session.add(model)
             await session.flush()
@@ -143,6 +212,8 @@ class GoogleOAuthRepository(BaseRepository):
         organization_id: str,
         nonce: str,
         now: datetime.datetime | None = None,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> PendingConsentContext | None:
         # Reject expired rows here so the route layer doesn't burn Google's one-time
         # auth code on a doomed exchange — promote_pending_to_active would catch the
@@ -169,6 +240,9 @@ class GoogleOAuthRepository(BaseRepository):
                 GoogleOAuthCredentialModel.organization_id == organization_id,
                 GoogleOAuthCredentialModel.state.in_([STATE_PENDING_CONSENT, STATE_ACTIVE, STATE_ERROR]),
                 GoogleOAuthCredentialModel.consent_expires_at >= cutoff,
+                self._access_filter(
+                    organization_id, access, "claim" if access and access.action == "claim" else "manage"
+                ),
             )
             row = (await session.execute(stmt)).one_or_none()
             if row is None:
@@ -184,22 +258,49 @@ class GoogleOAuthRepository(BaseRepository):
                 scopes_granted=tuple(row[7] or ()),
                 email_address=row[8],
                 google_subject=row[9],
+                is_claim=access is not None and access.action == "claim",
             )
 
     @db_operation("get_credential")
-    async def get_credential(self, organization_id: str, credential_id: str) -> GoogleOAuthCredentialBase | None:
+    async def get_credential(
+        self, organization_id: str, credential_id: str, *, access: GoogleCredentialAccess | None = None
+    ) -> GoogleOAuthCredentialBase | None:
         async with self.Session() as session:
             row = (
                 await session.execute(
                     select(GoogleOAuthCredentialModel).where(
                         GoogleOAuthCredentialModel.id == credential_id,
                         GoogleOAuthCredentialModel.organization_id == organization_id,
+                        self._access_filter(organization_id, access, access.action if access else "list"),
                     )
                 )
             ).scalar_one_or_none()
             if row is None:
                 return None
             return GoogleOAuthCredentialBase.model_validate(row, from_attributes=True)
+
+    @db_operation("get_authorized_credential")
+    async def get_authorized_credential(
+        self, organization_id: str, credential_id: str, *, access: GoogleCredentialAccess
+    ) -> tuple[GoogleOAuthCredentialBase, bool] | None:
+        shared = (
+            GoogleOAuthCredentialModel.id.in_(access.shared_credential_ids)
+            if access.shared_credential_ids is not None
+            else false()
+        )
+        async with self.Session() as session:
+            row = (
+                await session.execute(
+                    select(GoogleOAuthCredentialModel, shared).where(
+                        GoogleOAuthCredentialModel.id == credential_id,
+                        GoogleOAuthCredentialModel.organization_id == organization_id,
+                        self._access_filter(organization_id, access, access.action),
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            return GoogleOAuthCredentialBase.model_validate(row[0], from_attributes=True), bool(row[1])
 
     @db_operation("begin_reauthorization", expected_errors=(GmailSendUpgradeUnavailableError,))
     async def begin_reauthorization(
@@ -216,6 +317,8 @@ class GoogleOAuthRepository(BaseRepository):
         requested_scopes: list[str] | None = None,
         fallback_scopes: list[str] | None = None,
         adjust_scopes: Callable[[GoogleOAuthCredentialBase, list[str]], list[str]] | None = None,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> GoogleOAuthCredentialBase | None:
         """Stamp a fresh consent challenge onto an existing connectable row so re-auth
         preserves the credential id.
@@ -231,6 +334,9 @@ class GoogleOAuthRepository(BaseRepository):
                     GoogleOAuthCredentialModel.id == credential_id,
                     GoogleOAuthCredentialModel.organization_id == organization_id,
                     GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    self._access_filter(
+                        organization_id, access, "claim" if access and access.action == "claim" else "manage"
+                    ),
                 )
                 .with_for_update()
             )
@@ -264,6 +370,8 @@ class GoogleOAuthRepository(BaseRepository):
         credential_id: str,
         now: datetime.datetime,
         expected_version: datetime.datetime | None = None,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> str | None:
         """Flip an active credential to ``error`` after its refresh token is rejected upstream.
 
@@ -274,6 +382,7 @@ class GoogleOAuthRepository(BaseRepository):
                 GoogleOAuthCredentialModel.id == credential_id,
                 GoogleOAuthCredentialModel.organization_id == organization_id,
                 GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+                self._access_filter(organization_id, access, "use"),
             ]
             if expected_version is not None:
                 filters.append(GoogleOAuthCredentialModel.modified_at == expected_version)
@@ -293,12 +402,15 @@ class GoogleOAuthRepository(BaseRepository):
         organization_id: str,
         new_client_id: str | None,
         now: datetime.datetime,
-    ) -> int:
+        *,
+        access: GoogleCredentialAccess | None = None,
+    ) -> list[str]:
         async with self.Session() as session:
             filters = [
                 GoogleOAuthCredentialModel.organization_id == organization_id,
                 GoogleOAuthCredentialModel.state == STATE_ACTIVE,
                 GoogleOAuthCredentialModel.client_id.is_not(None),
+                self._access_filter(organization_id, access, "manage"),
             ]
             if new_client_id is not None:
                 filters.append(GoogleOAuthCredentialModel.client_id != new_client_id)
@@ -309,10 +421,46 @@ class GoogleOAuthRepository(BaseRepository):
                     state=STATE_ERROR,
                     modified_at=now,
                 )
+                .returning(GoogleOAuthCredentialModel.id)
             )
-            result = await session.execute(stmt)
+            flipped = list((await session.execute(stmt)).scalars().all())
             await session.commit()
-            return result.rowcount or 0
+            return flipped
+
+    @db_operation("count_active_mismatched_client")
+    async def count_active_mismatched_client(
+        self, organization_id: str, new_client_id: str | None, *, access: GoogleCredentialAccess | None = None
+    ) -> int:
+        filters = [
+            GoogleOAuthCredentialModel.organization_id == organization_id,
+            GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+            GoogleOAuthCredentialModel.client_id.is_not(None),
+            self._access_filter(organization_id, access, "manage"),
+        ]
+        if new_client_id is not None:
+            filters.append(GoogleOAuthCredentialModel.client_id != new_client_id)
+        async with self.Session() as session:
+            return int(
+                await session.scalar(select(func.count()).select_from(GoogleOAuthCredentialModel).where(*filters)) or 0
+            )
+
+    @db_operation("list_active_mismatched_client_ids")
+    async def list_active_mismatched_client_ids(
+        self, organization_id: str, new_client_id: str | None, *, access: GoogleCredentialAccess | None = None
+    ) -> list[str]:
+        filters = [
+            GoogleOAuthCredentialModel.organization_id == organization_id,
+            GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+            GoogleOAuthCredentialModel.client_id.is_not(None),
+            self._access_filter(organization_id, access, "manage"),
+        ]
+        if new_client_id is not None:
+            filters.append(GoogleOAuthCredentialModel.client_id != new_client_id)
+        async with self.Session() as session:
+            return list((await session.scalars(select(GoogleOAuthCredentialModel.id).where(*filters))).all())
+
+    async def _record_shared(self, session: AsyncSession, organization_id: str, credential_id: str) -> None:
+        """Open-source builds have no personal accounts, so there is no sharing to record."""
 
     @db_operation("promote_pending_to_active")
     async def promote_pending_to_active(
@@ -323,9 +471,31 @@ class GoogleOAuthRepository(BaseRepository):
         encrypted_method: EncryptMethod,
         scopes_granted: list[str],
         now: datetime.datetime,
+        initiating_user_id: str | None = None,
         google_subject: str | None = None,
         email_address: str | None = None,
+        *,
+        credential_id: str | None = None,
+        access: GoogleCredentialAccess | None = None,
+        default_name: str | None = None,
+        share: bool = False,
     ) -> GoogleOAuthCredentialBase:
+        if access is not None and initiating_user_id != access.user_id:
+            raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
+        claim = access is not None and access.action == "claim"
+        if claim and (not google_subject or not email_address):
+            raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
+        claim_identity = (
+            or_(
+                GoogleOAuthCredentialModel.google_subject == google_subject,
+                and_(
+                    GoogleOAuthCredentialModel.google_subject.is_(None),
+                    func.lower(func.trim(GoogleOAuthCredentialModel.email_address)) == email_address,
+                ),
+            )
+            if claim
+            else true()
+        )
         async with self.Session() as session:
             # Promotes both a first-connect row (``pending_consent``) and an in-place re-auth of an
             # existing ``active``/``error`` row: whichever row currently holds this nonce receives the
@@ -336,8 +506,11 @@ class GoogleOAuthRepository(BaseRepository):
                 .where(
                     GoogleOAuthCredentialModel.consent_nonce == nonce,
                     GoogleOAuthCredentialModel.organization_id == organization_id,
+                    GoogleOAuthCredentialModel.id == credential_id if credential_id is not None else true(),
                     GoogleOAuthCredentialModel.state.in_([STATE_PENDING_CONSENT, STATE_ACTIVE, STATE_ERROR]),
                     GoogleOAuthCredentialModel.consent_expires_at >= now,
+                    self._access_filter(organization_id, access, "claim" if claim else "manage"),
+                    claim_identity,
                 )
                 .values(
                     state=STATE_ACTIVE,
@@ -346,6 +519,9 @@ class GoogleOAuthRepository(BaseRepository):
                     scopes_granted=scopes_granted,
                     email_address=func.coalesce(email_address, GoogleOAuthCredentialModel.email_address),
                     google_subject=func.coalesce(google_subject, GoogleOAuthCredentialModel.google_subject),
+                    initiating_user_id=(
+                        initiating_user_id if access is None or claim else GoogleOAuthCredentialModel.initiating_user_id
+                    ),
                     consent_nonce=None,
                     consent_redirect_uri=None,
                     consent_expires_at=None,
@@ -355,6 +531,25 @@ class GoogleOAuthRepository(BaseRepository):
                 )
                 .returning(GoogleOAuthCredentialModel)
             )
+            if default_name is not None:
+                names = await session.scalars(
+                    select(GoogleOAuthCredentialModel.credential_name).where(
+                        GoogleOAuthCredentialModel.organization_id == organization_id,
+                        GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    )
+                )
+                taken = {name.strip().casefold() for name in names}
+                candidate = default_name
+                suffix = 2
+                while candidate.strip().casefold() in taken:
+                    candidate = f"{default_name} {suffix}"
+                    suffix += 1
+                stmt = stmt.values(
+                    credential_name=case(
+                        (GoogleOAuthCredentialModel.credential_name == DEFAULT_CREDENTIAL_NAME, candidate),
+                        else_=GoogleOAuthCredentialModel.credential_name,
+                    )
+                )
             promoted = (await session.execute(stmt)).scalar_one_or_none()
             if promoted is None:
                 fallback = (
@@ -362,6 +557,9 @@ class GoogleOAuthRepository(BaseRepository):
                         select(GoogleOAuthCredentialModel).where(
                             GoogleOAuthCredentialModel.consent_nonce == nonce,
                             GoogleOAuthCredentialModel.organization_id == organization_id,
+                            GoogleOAuthCredentialModel.id == credential_id if credential_id is not None else true(),
+                            self._access_filter(organization_id, access, "claim" if claim else "manage"),
+                            claim_identity,
                         )
                     )
                 ).scalar_one_or_none()
@@ -372,6 +570,9 @@ class GoogleOAuthRepository(BaseRepository):
                     raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
                 raise InvalidConsentNonceError("OAuth consent nonce expired")
             result = GoogleOAuthCredentialBase.model_validate(promoted, from_attributes=True)
+            if share:
+                await self._record_shared(session, organization_id, result.id)
+                result.is_shared = True
             await session.commit()
             LOG.info(
                 "Promoted pending Google OAuth credential",
@@ -381,13 +582,16 @@ class GoogleOAuthRepository(BaseRepository):
             return result
 
     @db_operation("list_active_for_org")
-    async def list_active_for_org(self, organization_id: str) -> list[GoogleOAuthCredentialBase]:
+    async def list_active_for_org(
+        self, organization_id: str, *, access: GoogleCredentialAccess | None = None
+    ) -> list[GoogleOAuthCredentialBase]:
         async with self.Session() as session:
             stmt = (
                 select(GoogleOAuthCredentialModel)
                 .where(
                     GoogleOAuthCredentialModel.organization_id == organization_id,
                     GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+                    self._access_filter(organization_id, access, "list"),
                 )
                 .order_by(GoogleOAuthCredentialModel.created_at.desc())
             )
@@ -395,27 +599,49 @@ class GoogleOAuthRepository(BaseRepository):
             return [GoogleOAuthCredentialBase.model_validate(r, from_attributes=True) for r in rows]
 
     @db_operation("list_for_org")
-    async def list_for_org(self, organization_id: str) -> list[GoogleOAuthCredentialBase]:
+    async def list_for_org(
+        self, organization_id: str, *, access: GoogleCredentialAccess | None = None
+    ) -> list[GoogleOAuthCredentialBase]:
         """Return every credential row for the organization, regardless of state."""
         async with self.Session() as session:
             stmt = (
                 select(GoogleOAuthCredentialModel)
-                .where(GoogleOAuthCredentialModel.organization_id == organization_id)
+                .where(
+                    GoogleOAuthCredentialModel.organization_id == organization_id,
+                    self._access_filter(organization_id, access, "list"),
+                )
                 .order_by(GoogleOAuthCredentialModel.created_at.desc())
             )
             rows = (await session.execute(stmt)).scalars().all()
             return [GoogleOAuthCredentialBase.model_validate(r, from_attributes=True) for r in rows]
 
     @db_operation("list_visible_for_org")
-    async def list_visible_for_org(self, organization_id: str) -> list[GoogleOAuthCredentialBase]:
+    async def list_visible_for_org(
+        self, organization_id: str, *, access: GoogleCredentialAccess | None = None
+    ) -> list[GoogleOAuthCredentialBase]:
         async with self.Session() as session:
             stmt = (
                 select(GoogleOAuthCredentialModel)
                 .where(
                     GoogleOAuthCredentialModel.organization_id == organization_id,
                     GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    self._access_filter(organization_id, access, "list"),
                 )
                 .order_by(GoogleOAuthCredentialModel.created_at.desc())
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [GoogleOAuthCredentialBase.model_validate(r, from_attributes=True) for r in rows]
+
+    @db_operation("list_hidden_for_org")
+    async def list_hidden_for_org(
+        self, organization_id: str, *, access: GoogleCredentialAccess
+    ) -> list[GoogleOAuthCredentialBase]:
+        async with self.Session() as session:
+            stmt = select(GoogleOAuthCredentialModel).where(
+                GoogleOAuthCredentialModel.organization_id == organization_id,
+                GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                # A row with no owner makes the filter NULL, and NOT NULL would drop it.
+                self._access_filter(organization_id, access, "list").is_not(True),
             )
             rows = (await session.execute(stmt)).scalars().all()
             return [GoogleOAuthCredentialBase.model_validate(r, from_attributes=True) for r in rows]
@@ -425,6 +651,8 @@ class GoogleOAuthRepository(BaseRepository):
         self,
         organization_id: str,
         credential_id: str,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> ActiveCredentialCiphertext | None:
         async with self.Session() as session:
             stmt = select(
@@ -433,15 +661,17 @@ class GoogleOAuthRepository(BaseRepository):
                 GoogleOAuthCredentialModel.scopes_granted,
                 GoogleOAuthCredentialModel.client_id,
                 GoogleOAuthCredentialModel.modified_at,
+                GoogleOAuthCredentialModel.initiating_user_id,
             ).where(
                 GoogleOAuthCredentialModel.id == credential_id,
                 GoogleOAuthCredentialModel.organization_id == organization_id,
                 GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+                self._access_filter(organization_id, access, "use"),
             )
             row = (await session.execute(stmt)).one_or_none()
             if row is None:
                 return None
-            ciphertext, method, scopes, client_id, credential_version = row
+            ciphertext, method, scopes, client_id, credential_version, initiating_user_id = row
             if not ciphertext or not method:
                 return None
             return ActiveCredentialCiphertext(
@@ -450,6 +680,7 @@ class GoogleOAuthRepository(BaseRepository):
                 scopes_granted=list(scopes or []),
                 client_id=client_id,
                 credential_version=credential_version,
+                initiating_user_id=initiating_user_id,
             )
 
     @db_operation("load_ciphertext_for_revoke")
@@ -457,6 +688,8 @@ class GoogleOAuthRepository(BaseRepository):
         self,
         organization_id: str,
         credential_id: str,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> RevocableCiphertext:
         async with self.Session() as session:
             stmt = select(
@@ -466,6 +699,7 @@ class GoogleOAuthRepository(BaseRepository):
                 GoogleOAuthCredentialModel.id == credential_id,
                 GoogleOAuthCredentialModel.organization_id == organization_id,
                 GoogleOAuthCredentialModel.state != STATE_REVOKED,
+                self._access_filter(organization_id, access, "manage"),
             )
             row = (await session.execute(stmt)).one_or_none()
             if row is None:
@@ -486,6 +720,8 @@ class GoogleOAuthRepository(BaseRepository):
         credential_id: str,
         credential_name: str,
         now: datetime.datetime,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> GoogleOAuthCredentialBase | None:
         async with self.Session() as session:
             stmt = (
@@ -494,6 +730,7 @@ class GoogleOAuthRepository(BaseRepository):
                     GoogleOAuthCredentialModel.id == credential_id,
                     GoogleOAuthCredentialModel.organization_id == organization_id,
                     GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    self._access_filter(organization_id, access, "manage"),
                 )
                 .values(credential_name=credential_name, modified_at=now)
                 .returning(GoogleOAuthCredentialModel)
@@ -518,6 +755,7 @@ class GoogleOAuthRepository(BaseRepository):
         encrypted_method: EncryptMethod,
         now: datetime.datetime,
         expected_encrypted_refresh_token: str,
+        access: GoogleCredentialAccess | None = None,
     ) -> bool:
         async with self.Session() as session:
             stmt = (
@@ -527,6 +765,7 @@ class GoogleOAuthRepository(BaseRepository):
                     GoogleOAuthCredentialModel.organization_id == organization_id,
                     GoogleOAuthCredentialModel.state == STATE_ACTIVE,
                     GoogleOAuthCredentialModel.encrypted_refresh_token == expected_encrypted_refresh_token,
+                    self._access_filter(organization_id, access, "use"),
                 )
                 .values(
                     encrypted_refresh_token=encrypted_refresh_token,
@@ -547,12 +786,14 @@ class GoogleOAuthRepository(BaseRepository):
         email_address: str,
         only_if_null: bool,
         expected_version: datetime.datetime | None = None,
+        access: GoogleCredentialAccess | None = None,
     ) -> bool:
         async with self.Session() as session:
             filters = [
                 GoogleOAuthCredentialModel.id == credential_id,
                 GoogleOAuthCredentialModel.organization_id == organization_id,
                 GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+                self._access_filter(organization_id, access, "use"),
             ]
             if only_if_null:
                 filters.append(GoogleOAuthCredentialModel.email_address.is_(None))
@@ -577,6 +818,8 @@ class GoogleOAuthRepository(BaseRepository):
         organization_id: str,
         credential_id: str,
         now: datetime.datetime,
+        *,
+        access: GoogleCredentialAccess | None = None,
     ) -> str | None:
         async with self.Session() as session:
             stmt = (
@@ -585,6 +828,7 @@ class GoogleOAuthRepository(BaseRepository):
                     GoogleOAuthCredentialModel.id == credential_id,
                     GoogleOAuthCredentialModel.organization_id == organization_id,
                     GoogleOAuthCredentialModel.state != STATE_REVOKED,
+                    self._access_filter(organization_id, access, "manage"),
                 )
                 .values(
                     state=STATE_REVOKED,
@@ -617,6 +861,37 @@ class GoogleOAuthRepository(BaseRepository):
                 )
             ).scalar_one_or_none()
             return _to_gmail_send_dispatch(row) if row is not None else None
+
+    @db_operation("get_gmail_send_run_id")
+    async def get_gmail_send_run_id(
+        self,
+        *,
+        organization_id: str,
+        provider_message_id: str,
+        email_address: str,
+    ) -> str | None:
+        """The run whose accepted Gmail send produced this message from this mailbox, through any connection in the
+        organization. Takes no caller access on purpose: the match is organization-wide, not one person's."""
+        async with self.Session() as session:
+            return (
+                await session.execute(
+                    select(GmailSendDispatchModel.workflow_run_id)
+                    .join(
+                        GoogleOAuthCredentialModel,
+                        and_(
+                            GoogleOAuthCredentialModel.id == GmailSendDispatchModel.credential_id,
+                            GoogleOAuthCredentialModel.organization_id == GmailSendDispatchModel.organization_id,
+                        ),
+                    )
+                    .where(
+                        GmailSendDispatchModel.organization_id == organization_id,
+                        GmailSendDispatchModel.provider_message_id == provider_message_id,
+                        GmailSendDispatchModel.status == DISPATCH_ACCEPTED,
+                        func.lower(GoogleOAuthCredentialModel.email_address) == func.lower(email_address),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
 
     @db_operation("claim_gmail_send_dispatch")
     async def claim_gmail_send_dispatch(

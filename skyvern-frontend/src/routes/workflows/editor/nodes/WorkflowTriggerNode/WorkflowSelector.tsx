@@ -18,6 +18,7 @@ interface WorkflowSelectorProps {
   workflowTitle: string;
   onTitleChange: (title: string) => void;
   excludeWorkflowPermanentId?: string;
+  placeholder?: string;
 }
 
 function WorkflowSelector({
@@ -27,6 +28,7 @@ function WorkflowSelector({
   workflowTitle,
   onTitleChange,
   excludeWorkflowPermanentId,
+  placeholder = "Select an agent to trigger...",
 }: WorkflowSelectorProps) {
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -139,9 +141,7 @@ function WorkflowSelector({
           ) : value ? (
             <span className="text-tertiary-foreground">{value}</span>
           ) : (
-            <span className="text-muted-foreground">
-              Select an agent to trigger...
-            </span>
+            <span className="text-muted-foreground">{placeholder}</span>
           )}
         </div>
         <div className="flex items-center gap-1 pr-2">

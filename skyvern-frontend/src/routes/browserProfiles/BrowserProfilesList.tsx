@@ -1,3 +1,11 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneList,
+  PhoneListMessage,
+  PhoneListSkeleton,
+} from "@/components/phone/PhoneList";
 import { ReloadIcon } from "@radix-ui/react-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
@@ -36,6 +44,7 @@ import {
 } from "@/components/ui/table";
 import { useBrowserProfilesQuery } from "@/routes/workflows/hooks/useBrowserProfilesQuery";
 import { useBrowserProfileCreateStore } from "@/store/useBrowserProfileCreateStore";
+import { parsePageParam } from "@/util/utils";
 
 import { BrowserProfileItem } from "./BrowserProfileItem";
 
@@ -45,8 +54,9 @@ type Props = {
 };
 
 function BrowserProfilesList({ searchKey, managed }: Props = {}) {
+  const isPhone = useIsBelowMd();
   const [searchParams, setSearchParams] = useSearchParams();
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const itemsPerPage = searchParams.get("page_size")
     ? Number(searchParams.get("page_size"))
     : 10;
@@ -165,6 +175,131 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
     }
   }
 
+  const profileRows = pageItems.map((profile, index) => (
+    <BrowserProfileItem
+      key={profile.browser_profile_id}
+      profile={profile}
+      index={index}
+      selected={isSelected(profile.browser_profile_id)}
+      hasSelection={isPhone ? selectedProfiles.length > 0 : selected.size > 0}
+      onSelect={handleSelect}
+    />
+  ));
+  const bulkActions = (
+    <>
+      {selectedProfiles.length > 0 && (
+        <SelectionBar
+          count={selectedProfiles.length}
+          isOperating={isBulkOperating}
+          onSelectAll={allSelected ? undefined : toggleSelectAll}
+          onClear={clearSelection}
+        >
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive max-md:text-destructive-text"
+            disabled={isBulkOperating}
+            onClick={() =>
+              setDeleteDialog({
+                open: true,
+                targets: selectedProfiles.map(
+                  (profile) => profile.browser_profile_id,
+                ),
+              })
+            }
+          >
+            <GarbageIcon className="mr-1.5 h-4 w-4" />
+            Delete
+          </Button>
+        </SelectionBar>
+      )}
+      <ConfirmDialog
+        open={deleteDialog.open}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteDialog({ open: false, targets: [] });
+          }
+        }}
+        title={`Delete ${deleteDialog.targets.length} browser profile${
+          deleteDialog.targets.length === 1 ? "" : "s"
+        }?`}
+        description={
+          <p>
+            {deleteDialog.targets.length}{" "}
+            {deleteDialog.targets.length === 1
+              ? "browser profile"
+              : "browser profiles"}{" "}
+            will be permanently deleted. Linked credentials are unlinked
+            automatically; any agents pinned to these profiles will need
+            repointing.
+          </p>
+        }
+        itemCount={deleteDialog.targets.length}
+        isPending={isBulkOperating}
+        onConfirm={() => {
+          void handleBulkDeleteConfirm();
+        }}
+      />
+    </>
+  );
+
+  if (isPhone) {
+    if (isLoading) return <PhoneListSkeleton />;
+    if (isError) {
+      return (
+        <PhoneListMessage>
+          <p>Couldn’t load browser profiles.</p>
+          <Button
+            className="mt-3 h-11"
+            variant="secondary"
+            onClick={() => refetch()}
+            disabled={isFetching}
+          >
+            Retry
+          </Button>
+        </PhoneListMessage>
+      );
+    }
+    return (
+      <>
+        {pageItems.length === 0 && !showPlaceholderRow ? (
+          <PhoneListMessage>
+            {hasSearch
+              ? "No matching profiles."
+              : managed
+                ? "No auto-managed profiles yet."
+                : "No browser profiles found."}
+          </PhoneListMessage>
+        ) : (
+          <PhoneList>
+            {showPlaceholderRow && activeCreate && (
+              <PhoneCard
+                title={activeCreate.name}
+                leading={
+                  <PhoneCardIcon>
+                    <ReloadIcon className="size-4 animate-spin" />
+                  </PhoneCardIcon>
+                }
+              >
+                Creating profile…
+              </PhoneCard>
+            )}
+            {profileRows}
+          </PhoneList>
+        )}
+        {(page > 1 || !isNextDisabled) && (
+          <SimplePagination
+            page={page}
+            hasNext={!isNextDisabled}
+            onPageChange={(nextPage) =>
+              setParamPatch({ page: String(nextPage) })
+            }
+          />
+        )}
+        {bulkActions}
+      </>
+    );
+  }
   if (isLoading) {
     return (
       <div className="space-y-3">
@@ -229,7 +364,7 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
 
   return (
     <div className="space-y-4">
-      <div className="overflow-hidden rounded-lg border border-border">
+      <div>
         <Table className="min-w-[960px] table-fixed">
           <TableHeader>
             <TableRow className="group/header">
@@ -243,9 +378,11 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
               />
               <TableHead className="w-[20%] truncate">Name</TableHead>
               <TableHead className="w-[37%] truncate">Description</TableHead>
-              <TableHead className="w-[15%] truncate">Source Browser</TableHead>
+              <TableHead className="w-[15%] truncate">Source browser</TableHead>
               <TableHead className="w-[15%] truncate">Created</TableHead>
-              <TableHead className="w-32 text-right">Actions</TableHead>
+              <TableHead className="w-32">
+                <span className="sr-only">Actions</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -260,30 +397,13 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
                     </span>
                   </div>
                 </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell>
-                  <span className="opacity-50">—</span>
-                </TableCell>
+                <TableCell />
+                <TableCell />
+                <TableCell />
+                <TableCell />
               </TableRow>
             ) : null}
-            {pageItems.map((profile, index) => (
-              <BrowserProfileItem
-                key={profile.browser_profile_id}
-                profile={profile}
-                index={index}
-                selected={isSelected(profile.browser_profile_id)}
-                hasSelection={selected.size > 0}
-                onSelect={handleSelect}
-              />
-            ))}
+            {profileRows}
           </TableBody>
         </Table>
         <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
@@ -321,58 +441,7 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
           />
         </div>
       </div>
-      {selectedProfiles.length > 0 && (
-        <SelectionBar
-          count={selectedProfiles.length}
-          isOperating={isBulkOperating}
-          onClear={clearSelection}
-        >
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-            disabled={isBulkOperating}
-            onClick={() =>
-              setDeleteDialog({
-                open: true,
-                targets: selectedProfiles.map(
-                  (profile) => profile.browser_profile_id,
-                ),
-              })
-            }
-          >
-            <GarbageIcon className="mr-1.5 h-4 w-4" />
-            Delete
-          </Button>
-        </SelectionBar>
-      )}
-      <ConfirmDialog
-        open={deleteDialog.open}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDeleteDialog({ open: false, targets: [] });
-          }
-        }}
-        title={`Delete ${deleteDialog.targets.length} browser profile${
-          deleteDialog.targets.length === 1 ? "" : "s"
-        }?`}
-        description={
-          <p>
-            {deleteDialog.targets.length}{" "}
-            {deleteDialog.targets.length === 1
-              ? "browser profile"
-              : "browser profiles"}{" "}
-            will be permanently deleted. Linked credentials are unlinked
-            automatically; any agents pinned to these profiles will need
-            repointing.
-          </p>
-        }
-        itemCount={deleteDialog.targets.length}
-        isPending={isBulkOperating}
-        onConfirm={() => {
-          void handleBulkDeleteConfirm();
-        }}
-      />
+      {bulkActions}
     </div>
   );
 }

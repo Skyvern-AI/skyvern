@@ -1,4 +1,5 @@
 import {
+  MixerHorizontalIcon,
   OpenInNewWindowIcon,
   ReloadIcon,
   TokensIcon,
@@ -25,6 +26,8 @@ type Props = {
   labelSuggestions?: Array<string>;
   valueSuggestionsByKey?: Map<string, Array<string>>;
   selectedCount?: number;
+  // Rows with an inline inputs panel get a Show/Hide inputs item.
+  inputsToggle?: { expanded: boolean; onToggle: () => void };
   onNavigate: (path: string) => void;
   // The row renderer; place the provided kebab last in the actions cell. It is
   // null while a selection is active (row menus yield to the bulk bar).
@@ -41,11 +44,22 @@ function RunRowActions({
   labelSuggestions = [],
   valueSuggestionsByKey,
   selectedCount = 0,
+  inputsToggle,
   onNavigate,
   children,
 }: Props) {
   const isMultiSelect = selectedCount > 1;
 
+  const inputsItems: Array<RowActionItem> = inputsToggle
+    ? [
+        {
+          kind: "item",
+          label: inputsToggle.expanded ? "Hide inputs" : "Show inputs",
+          icon: <MixerHorizontalIcon className="mr-2 h-4 w-4" />,
+          onSelect: inputsToggle.onToggle,
+        },
+      ]
+    : [];
   const items: Array<RowActionItem> = [];
   if (isMultiSelect) {
     items.push(
@@ -58,14 +72,18 @@ function RunRowActions({
         ),
       },
       { kind: "separator" },
+      ...inputsItems,
     );
   } else {
-    items.push({
-      kind: "item",
-      label: "Open run",
-      icon: <OpenInNewWindowIcon className="mr-2 h-4 w-4" />,
-      onSelect: () => onNavigate(runPath),
-    });
+    items.push(
+      {
+        kind: "item",
+        label: "Open run",
+        icon: <OpenInNewWindowIcon className="mr-2 h-4 w-4" />,
+        onSelect: () => onNavigate(runPath),
+      },
+      ...inputsItems,
+    );
     if (rerunPath) {
       items.push({
         kind: "item",

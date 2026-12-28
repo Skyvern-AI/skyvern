@@ -6,4 +6,6 @@ export interface CredentialParameterYaml {
     credential_id: string;
     credential_ids?: string[];
     selection_strategy?: string;
+    fallback_credential_ids?: string[];
+    fallback_trigger?: string;
 }

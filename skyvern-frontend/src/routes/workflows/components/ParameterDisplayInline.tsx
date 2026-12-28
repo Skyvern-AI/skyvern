@@ -52,7 +52,7 @@ function ParameterDisplayInline({
   }
 
   return (
-    <div className={cn("ml-8 space-y-2 py-4", className)}>
+    <div className={cn("space-y-2 py-4 md:ml-8", className)}>
       <div className="mb-3 text-sm font-medium">{title}</div>
       <div className="space-y-2">
         {parameters.map((parameter) => {
@@ -63,10 +63,10 @@ function ParameterDisplayInline({
             <div
               key={parameter.key}
               className={cn(
-                "grid gap-6 rounded border bg-white p-3 text-sm dark:border-slate-800 dark:bg-slate-900",
+                "grid gap-2 rounded border bg-white p-3 text-sm dark:border-slate-800 dark:bg-slate-900 md:gap-6",
                 showDescription
-                  ? "grid-cols-[minmax(200px,1fr)_minmax(200px,1fr)_minmax(300px,2fr)]"
-                  : "grid-cols-[minmax(200px,1fr)_minmax(300px,2fr)]",
+                  ? "md:grid-cols-[minmax(200px,1fr)_minmax(200px,1fr)_minmax(300px,2fr)]"
+                  : "md:grid-cols-[minmax(200px,1fr)_minmax(300px,2fr)]",
                 matches &&
                   "shadow-[0_0_15px_rgba(59,130,246,0.3)] ring-2 ring-blue-500/50",
               )}

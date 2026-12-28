@@ -17,7 +17,6 @@ interface BrowserSession {
   browser_type?: BrowserSessionType | null;
   generate_browser_profile?: boolean;
   vnc_streaming_supported: boolean;
-  stream_transport?: string | null;
   created_by?: string | null;
   source: "managed" | "external";
   remaining_lifetime_seconds?: number | null;

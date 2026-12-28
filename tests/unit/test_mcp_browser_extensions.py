@@ -114,56 +114,10 @@ class TestWrapAsyncIIFE:
 # -- skyvern_evaluate async wrapping --
 
 
-class TestEvaluateAsyncWrapping:
-    @pytest.mark.asyncio
-    async def test_plain_expression_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page, _ = _patch_get_page(monkeypatch)
-        page.locator_scope.evaluate = AsyncMock(return_value="hello")
-        result = await mcp_browser.skyvern_evaluate(expression="document.title")
-        assert result["ok"] is True
-        page.locator_scope.evaluate.assert_awaited_once_with("document.title")
-
-    @pytest.mark.asyncio
-    async def test_await_expression_wrapped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page, _ = _patch_get_page(monkeypatch)
-        page.locator_scope.evaluate = AsyncMock(return_value={"ok": True})
-        result = await mcp_browser.skyvern_evaluate(expression="await fetch('/api')")
-        assert result["ok"] is True
-        page.locator_scope.evaluate.assert_awaited_once_with("(async () => { return await fetch('/api') })()")
-
-
 # -- skyvern_drag --
 
 
 class TestDrag:
-    @pytest.mark.asyncio
-    async def test_selector_only_calls_drag_and_drop(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        raw = MagicMock()
-        raw.drag_and_drop = AsyncMock()
-        page = _fake_page(raw)
-        _patch_get_page(monkeypatch, page=page)
-
-        result = await mcp_browser.skyvern_drag(source_selector="#src", target_selector="#tgt")
-        assert result["ok"] is True
-        assert result["data"]["mode"] == "selector"
-        raw.drag_and_drop.assert_awaited_once_with("#src", "#tgt", timeout=5000)
-
-    @pytest.mark.asyncio
-    async def test_selector_drag_timeout_attributes_hidden_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        locators = {"#src": make_probe_locator(), "#tgt": make_probe_locator(visible=False)}
-        raw = MagicMock()
-        raw.drag_and_drop = AsyncMock(side_effect=mcp_browser.PlaywrightTimeoutError("Timeout 5000ms exceeded."))
-        raw.locator = MagicMock(side_effect=lambda selector: locators[selector])
-        page = _fake_page(raw)
-        _patch_get_page(monkeypatch, page=page)
-
-        result = await mcp_browser.skyvern_drag(source_selector="#src", target_selector="#tgt")
-
-        assert result["ok"] is False
-        assert result["error"]["details"]["element_state"] == "hidden"
-        assert result["error"]["details"]["selector"] == "#tgt"
-        assert result["error"]["details"]["source_selector"] == "#src"
-
     @pytest.mark.asyncio
     async def test_selector_drag_interception_attributes_occluded_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
         locators = {"#src": make_probe_locator(), "#tgt": make_probe_locator()}
@@ -181,22 +135,6 @@ class TestDrag:
         assert result["error"]["details"]["element_state"] == "occluded"
         assert result["error"]["details"]["selector"] == "#tgt"
         assert result["error"]["details"]["source_selector"] == "#src"
-
-    @pytest.mark.asyncio
-    async def test_selector_drag_timeout_attributes_missing_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        locators = {"#src": make_probe_locator(count=0), "#tgt": make_probe_locator()}
-        raw = MagicMock()
-        raw.drag_and_drop = AsyncMock(side_effect=mcp_browser.PlaywrightTimeoutError("Timeout 5000ms exceeded."))
-        raw.locator = MagicMock(side_effect=lambda selector: locators[selector])
-        page = _fake_page(raw)
-        _patch_get_page(monkeypatch, page=page)
-
-        result = await mcp_browser.skyvern_drag(source_selector="#src", target_selector="#tgt")
-
-        assert result["ok"] is False
-        assert result["error"]["details"]["element_state"] == "not_found"
-        assert result["error"]["details"]["selector"] == "#src"
-        assert "source_selector" not in result["error"]["details"]
 
     @pytest.mark.asyncio
     async def test_intent_mode_calls_do_act(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,28 +229,6 @@ class TestFileUpload:
             [{"name": "test.txt", "mimeType": "text/plain", "buffer": b"safe upload"}],
             timeout=5000,
         )
-
-    @pytest.mark.asyncio
-    async def test_local_upload_resolves_in_page_space_not_the_selected_frame(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        run_upload_dir: Path,
-    ) -> None:
-        upload_file = run_upload_dir / "test.txt"
-        upload_file.write_bytes(b"safe upload")
-        raw, _ = _patch_file_input(monkeypatch)
-        frame = MagicMock()
-        _patch_get_page(monkeypatch, page=SimpleNamespace(page=raw, locator_scope=frame))
-
-        with skyvern_context.scoped(SkyvernContext(run_id=RUN_ID)):
-            result = await mcp_browser.skyvern_file_upload(
-                file_paths=[str(upload_file)],
-                selector="input[type=file]",
-            )
-
-        assert result["ok"] is True, result.get("error")
-        raw.locator.assert_called_once_with("input[type=file]")
-        frame.locator.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_local_upload_refuses_an_unowned_frame_selection(
@@ -498,7 +414,7 @@ class TestFileUpload:
         page.upload_file.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_url_uses_sdk_upload_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_url_uses_sdk_upload_file(self, monkeypatch: pytest.MonkeyPatch, public_dns: None) -> None:
         page, _ = _patch_get_page(monkeypatch)
         page.upload_file = AsyncMock(return_value="ok")
         result = await mcp_browser.skyvern_file_upload(

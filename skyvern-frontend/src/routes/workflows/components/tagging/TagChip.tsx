@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Cross2Icon } from "@radix-ui/react-icons";
 import {
   Tooltip,
@@ -5,33 +6,50 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { badgeVariants } from "@/components/ui/badge-variants";
 import { cn } from "@/util/utils";
 import { paletteDotClass } from "../../types/tagColors";
 
 type Props = {
-  // null = a standalone label (no group); rendered as just the value.
+  // null = a standalone label (no group).
   tagKey: string | null;
   value: string;
   description?: string | null;
-  // Palette color name for grouped tags. Ignored for standalone labels (which
-  // stay neutral) and for names outside the curated palette.
+  // Palette color name for grouped tags; it colours the dot only. Standalone labels
+  // and names outside the curated palette get the default dot.
   color?: string | null;
-  // Hide the `key: ` prefix while keeping grouped-tag color semantics — for
-  // surfaces that already display the group (e.g. rows under a group heading).
-  hideKey?: boolean;
   onRemove?: () => void;
   className?: string;
 };
 
-// Generic single-tag chip: a styled span (not Badge div) so it can be a Radix
-// TooltipTrigger `asChild` target. Grouped shows `key: value`, standalone the value.
+const DEFAULT_DOT = "bg-slate-400";
+
+function hoverContent(
+  tagKey: string | null,
+  value: string,
+  description: string | null | undefined,
+): ReactNode {
+  if (tagKey === null && !description) {
+    return null;
+  }
+  return (
+    <>
+      {tagKey !== null ? (
+        <div className="text-xs text-muted-foreground">{tagKey}</div>
+      ) : null}
+      <div className="text-xs">{value}</div>
+      {description ? (
+        <div className="mt-1 text-xs text-muted-foreground">{description}</div>
+      ) : null}
+    </>
+  );
+}
+
+// A span so it can be a Radix TooltipTrigger `asChild` target.
 function TagChip({
   tagKey,
   value,
   description,
   color,
-  hideKey = false,
   onRemove,
   className,
 }: Props) {
@@ -44,38 +62,29 @@ function TagChip({
     console.warn("[tags] skipping tag chip with a non-string key or value");
     return null;
   }
-  const label = tagKey === null ? value : `${tagKey}: ${value}`;
-  // Only grouped tags with a curated palette color get a leading dot; standalone
-  // labels and out-of-palette colors render no dot. The chip surface stays neutral.
-  const dotClass = tagKey !== null ? paletteDotClass(color) : "";
+  const grouped = tagKey !== null;
+  const label = grouped ? `${tagKey}: ${value}` : value;
+  const dotClass = (grouped && paletteDotClass(color)) || DEFAULT_DOT;
   const chip = (
     <span
       className={cn(
-        badgeVariants({ variant: "secondary" }),
-        "min-w-0 max-w-full gap-1 font-normal",
+        "inline-flex min-w-0 max-w-full items-center whitespace-nowrap border-0 bg-slate-500/10 py-0 font-normal text-tertiary-foreground",
         className,
+        // After className so row-density overrides can't change the chip's height or padding.
+        "h-5 gap-1.5 rounded-md px-1.5 text-xs leading-5",
       )}
     >
-      {dotClass ? (
-        <span
-          aria-hidden="true"
-          className={cn("inline-block h-2 w-2 shrink-0 rounded-full", dotClass)}
-        />
-      ) : null}
-      <span className="truncate">
-        {tagKey !== null && !hideKey ? (
-          <>
-            <span className="font-medium">{tagKey}</span>
-            <span className="text-muted-foreground">: </span>
-          </>
-        ) : null}
-        {value}
-      </span>
+      <span
+        aria-hidden="true"
+        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotClass)}
+      />
+      {grouped ? <span className="sr-only">{tagKey}: </span> : null}
+      <span className="truncate">{value}</span>
       {onRemove ? (
         <button
           type="button"
           aria-label={`Remove ${label}`}
-          className="ml-0.5 shrink-0 rounded-sm opacity-70 hover:opacity-100"
+          className="-mr-0.5 shrink-0 rounded-sm opacity-60 hover:opacity-100"
           onClick={(event) => {
             event.stopPropagation();
             onRemove();
@@ -87,7 +96,8 @@ function TagChip({
     </span>
   );
 
-  if (!description) {
+  const hover = hoverContent(tagKey, value, description);
+  if (!hover) {
     return chip;
   }
 
@@ -96,7 +106,7 @@ function TagChip({
       <Tooltip>
         <TooltipTrigger asChild>{chip}</TooltipTrigger>
         <TooltipContent className="max-w-xs break-words">
-          {description}
+          {hover}
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>

@@ -11,8 +11,8 @@ export type WebSocketConnectParams = {
 };
 
 /**
- * The server keys each live view's channels by client id, so every mounted stream needs its own;
- * the sockets one stream opens share it so take/cede control finds that stream's VNC channel.
+ * The server keys each live view's channels by client id, so every mounted stream needs its own,
+ * shared by all the sockets that stream opens.
  */
 export function generateClientId(): string {
   try {

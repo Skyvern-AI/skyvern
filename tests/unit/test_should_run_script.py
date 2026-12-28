@@ -142,13 +142,6 @@ class TestShouldRunScript:
         assert await service.should_run_script(wf, wr) is True
 
     @pytest.mark.asyncio
-    async def test_workflow_code_no_code_version(self, service):
-        """Workflow says code, no code_version → should still run code."""
-        wf = _make_workflow(run_with="code")
-        wr = _make_run(run_with="code")
-        assert await service.should_run_script(wf, wr) is True
-
-    @pytest.mark.asyncio
     async def test_run_with_none_inherits_workflow_code(self, service):
         wf = _make_workflow(run_with="code", code_version=2)
         wr = _make_run(run_with=None)

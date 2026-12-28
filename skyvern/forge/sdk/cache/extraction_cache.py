@@ -8,23 +8,18 @@ output schema are identical across iterations, but we still pay the full LLM
 cost each time. This cache keys on the content that actually affects the
 extraction output and skips the LLM call on a hit.
 
-This module is the v2 in-process tier. A cross-run Redis tier (SKY-8873) sits
-behind the `lookup_cross_run_extraction_cache` / `store_cross_run_extraction_cache`
-hooks on `AgentFunction` — this module stays OSS-safe and scope-neutral.
-
 Scope and lifetime:
 - In-process tier scoped by `workflow_run_id`. Cache entries for a different
   run are isolated, and a run's entries can be cleared via `clear_workflow_run`
   (e.g. at run end).
-- Purely in-memory, per-process. Cross-run / cross-worker persistence is
-  handled by the cloud-side Redis tier behind the AgentFunction hooks.
+- Purely in-memory, per-process.
 - Two-tier eviction:
     - **Outer** (workflow runs): LRU with a cap of `_MAX_WORKFLOW_RUNS`.
       Reads and writes refresh the run's position via `move_to_end`.
     - **Inner** (entries per run): FIFO with a cap of `_MAX_ENTRIES_PER_RUN`.
       Oldest entry is popped when the limit is exceeded.
 
-Key derivation (shared with the cross-run tier):
+Key derivation:
 - Hashes only the inputs that determine the LLM's output:
     - element tree (HTML, canonicalized to collapse transient IDs)
     - extracted page text (ISO-timestamp lines collapsed to date prefix)
@@ -44,11 +39,7 @@ Key derivation (shared with the cross-run tier):
       The prompt is sent to the LLM as the `system` message; changing it
       changes the output even if all user-prompt inputs are identical, so two
       calls that differ only in workflow_system_prompt must not collide.
-- Date is intentionally NOT in the key. Two calls on byte-identical page
-  content are semantically the same extraction regardless of wall-clock
-  date; relying on the content hash keeps hit rate up for scheduled
-  workflows that run many days apart on stable pages. Staleness is bounded
-  by the Redis TTL and the shadow-mode FP gate (SKY-8871).
+- Wall-clock time is omitted from the key. Reuse is scoped to the workflow run.
 - Two calls with identical values hash to the same key. Any meaningful change
   (new page content, different schema, etc.) produces a fresh key and a miss.
 """
@@ -73,19 +64,13 @@ _MAX_WORKFLOW_RUNS = 256
 # Sentinel hashed in place of None so that None and "" produce different keys.
 _NULL_SENTINEL = "\x00__NULL__"
 
-# Cache scope identifiers. "run" is the in-process per-workflow-run tier;
-# "wpid" is the Redis cross-run tier keyed on workflow_permanent_id
-# (SKY-8873). "global" is reserved for a future cross-WPID tier.
 SCOPE_RUN = "run"
-SCOPE_WPID = "wpid"
 
 # Fallback reasons emitted on cache misses. Used by log-based metrics to
 # distinguish first-call-in-run (unavoidable) from key-not-found (possible
 # normalization opportunity) from lookup_error (bug or infra issue).
 FALLBACK_FIRST_CALL_IN_RUN = "first_call_in_run"
 FALLBACK_KEY_NOT_FOUND = "key_not_found"
-# Reserved for the TTL-backed Redis cache in v4 (SKY-8874). Never emitted in v1.
-FALLBACK_TTL_EXPIRED = "ttl_expired"
 FALLBACK_LOOKUP_ERROR = "lookup_error"
 
 
@@ -517,12 +502,7 @@ def compute_cache_key(
     ``extract_information_for_navigation_goal``'s inputs and produce the same
     SHA otherwise.
 
-    Date is intentionally omitted: two calls on the same page content are
-    semantically the same extraction regardless of wall-clock date. The
-    in-prompt ``{{ local_datetime }}`` interpolation is not part of the
-    key — if the scraped content is identical, the cached result is valid.
-    Staleness is bounded by the Redis TTL (cross-run tier) and the shadow-
-    mode FP gate (SKY-8871) that compares cached vs fresh on a sampled rate.
+    The rendered local datetime is omitted from the key. Reuse is scoped to the workflow run.
     """
 
     def _s(v: str | None) -> str:

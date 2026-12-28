@@ -92,6 +92,9 @@ Sent only when you pass it
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
+| `last_verified_login_at` | `datetime \| None` |  |
+| `linked_credential_id` | `str \| None` |  |
+| `linked_credential_name` | `str \| None` |  |
 
 </Accordion>
 
@@ -171,6 +174,9 @@ TypeScript: `profileId`
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
+| `last_verified_login_at` | `datetime \| None` |  |
+| `linked_credential_id` | `str \| None` |  |
+| `linked_credential_name` | `str \| None` |  |
 
 </Accordion>
 
@@ -197,6 +203,69 @@ import { Skyvern } from "@skyvern/client";
 
 const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
 const result = await skyvern.getBrowserProfile("bp_123");
+console.log(result);
+```
+</CodeGroup>
+
+---
+
+## get_browser_profile_usage
+
+List the workflows, credentials, and recent runs that depend on a browser profile.
+
+<CodeGroup>
+```python Python
+await skyvern.get_browser_profile_usage(profile_id: str) -> BrowserProfileUsage
+```
+
+```typescript TypeScript
+skyvern.getBrowserProfileUsage(profileId: string): Promise<BrowserProfileUsage>
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"profile_id"} type={"str"} required>
+The ID of the browser profile. browser_profile_id starts with `bp_`
+
+TypeScript: `profileId`
+</ParamField>
+
+**Returns** `BrowserProfileUsage` · TypeScript `Promise<BrowserProfileUsage>`
+
+<Accordion title="BrowserProfileUsage fields">
+
+| Field | Type | Description |
+|---|---|---|
+| `workflows` | `list[BrowserProfileUsageWorkflow] \| None` |  |
+| `credentials` | `list[BrowserProfileUsageCredential] \| None` |  |
+| `recent_seeded_run_count` | `int \| None` |  |
+
+</Accordion>
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.get_browser_profile_usage(profile_id="bp_123")
+    print(result)
+
+
+asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.getBrowserProfileUsage("bp_123");
 console.log(result);
 ```
 </CodeGroup>
@@ -271,6 +340,9 @@ Default: `None`
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
+| `last_verified_login_at` | `datetime \| None` |  |
+| `linked_credential_id` | `str \| None` |  |
+| `linked_credential_name` | `str \| None` |  |
 
 </Accordion>
 
@@ -382,6 +454,9 @@ Sent only when you pass it
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
+| `last_verified_login_at` | `datetime \| None` |  |
+| `linked_credential_id` | `str \| None` |  |
+| `linked_credential_name` | `str \| None` |  |
 
 </Accordion>
 

@@ -35,9 +35,13 @@ import {
   useGoogleOAuthCredentials,
   type GmailCapability,
 } from "@/hooks/useGoogleOAuthCredentials";
+import {
+  type IntegrationCatalogEntry,
+  useIntegrationCatalogQuery,
+} from "@/hooks/useIntegrationCatalogQuery";
 import { useTwilioCredentialQuery } from "@/hooks/useTwilioIntegration";
 import {
-  GOOGLE_DRIVE_REQUIRED_SCOPES,
+  GOOGLE_DRIVE_STEP_SCOPES,
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_SHEETS_BLOCK_REQUIRED_SCOPES,
   gmailScopeProfile,
@@ -53,7 +57,24 @@ import {
 } from "./googleOAuth";
 import { TwilioIntegrationPanel } from "./twilio/TwilioIntegrationPanel";
 
-const integrations = [
+type GoogleTile = {
+  id: string;
+  title: string;
+  description: string;
+  scopeProfile: string;
+  capabilityScopes: readonly string[];
+};
+
+type GoogleCatalogEntry = IntegrationCatalogEntry & {
+  name: string;
+  description: string;
+  oauthProvider?: string | null;
+  oauthScopeProfile?: string | null;
+  requiredScopes?: readonly string[] | null;
+  capabilityScopes?: readonly string[] | null;
+};
+
+const integrations: readonly GoogleTile[] = [
   {
     id: "google_sheets",
     title: "Google Sheets",
@@ -64,7 +85,8 @@ const integrations = [
   {
     id: "gmail",
     title: "Gmail",
-    description: "Read verification codes and send email from your agents.",
+    description:
+      "Read emails, including verification codes, and send emails from your agents.",
     scopeProfile: "gmail",
     capabilityScopes: GOOGLE_GMAIL_REQUIRED_SCOPES,
   },
@@ -73,9 +95,33 @@ const integrations = [
     title: "Google Drive",
     description: "Upload generated files to connected Drive accounts.",
     scopeProfile: "google_drive",
-    capabilityScopes: GOOGLE_DRIVE_REQUIRED_SCOPES,
+    capabilityScopes: GOOGLE_DRIVE_STEP_SCOPES,
   },
-] as const;
+];
+
+// Every other live entry on Skyvern's own Google sign-in gets a tile from the served catalog.
+function catalogGoogleTiles(
+  entries: readonly GoogleCatalogEntry[],
+): GoogleTile[] {
+  const builtIn = new Set(integrations.map((tile) => tile.id));
+  return entries.flatMap((entry) =>
+    entry.status === "live" &&
+    entry.oauthProvider === "google" &&
+    entry.oauthScopeProfile &&
+    !builtIn.has(entry.id)
+      ? [
+          {
+            id: entry.id,
+            title: entry.name,
+            description: entry.description,
+            scopeProfile: entry.oauthScopeProfile,
+            capabilityScopes:
+              entry.capabilityScopes ?? entry.requiredScopes ?? [],
+          },
+        ]
+      : [],
+  );
+}
 
 function Integrations() {
   const [connectingId, setConnectingId] = useState<string | null>(null);
@@ -113,13 +159,15 @@ function Integrations() {
   const hasTwilioCredentialError =
     isTwilioCredentialError || Boolean(twilioCredentialError);
 
-  const connect = async (integration: (typeof integrations)[number]) => {
+  const catalog = useIntegrationCatalogQuery<GoogleCatalogEntry>();
+  const tiles = [...integrations, ...catalogGoogleTiles(catalog.data ?? [])];
+
+  const connect = async (integration: GoogleTile) => {
     setConnectingId(integration.id);
     try {
       const response = await startAuthorize({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
-        credential_name: integration.title,
         scope_profile:
           (integration.id === "gmail" ? newGmailScopeProfile : null) ??
           integration.scopeProfile,
@@ -189,7 +237,8 @@ function Integrations() {
         <CardHeader className="border-b-2">
           <CardTitle className="text-lg">Google Integrations</CardTitle>
           <CardDescription>
-            Connect Google accounts for Sheets, Gmail, and Drive workflows.
+            Connect Google accounts for Sheets, Gmail, Drive, and Calendar
+            workflows.
           </CardDescription>
         </CardHeader>
         <CardContent className="p-6">
@@ -198,7 +247,7 @@ function Integrations() {
       </Card>
 
       <div className="grid gap-4 md:grid-cols-2">
-        {integrations.map((integration) => {
+        {tiles.map((integration) => {
           const isGmail = integration.id === "gmail";
           const matchingCredentials = credentials.filter((credential) => {
             if (isGmail) {

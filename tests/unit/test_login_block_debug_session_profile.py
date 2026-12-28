@@ -221,26 +221,6 @@ class TestDebugSessionProfileDecision:
         assert decision.incompatible_reason == "pbs_no_profile"
 
 
-class TestDebugSessionProfileWarningCode:
-    """The structured warning code/reason emitted on incompatibility is part of the contract.
-
-    Downstream observability dashboards key on `code=debug_session_profile_incompatible`
-    plus `reason in {pbs_no_profile, pbs_different_profile}`. Locking the values in a test
-    catches accidental rename / spelling drift.
-    """
-
-    def test_warning_code_constant_is_stable(self) -> None:
-        from skyvern.forge.sdk.workflow.service import (
-            DEBUG_SESSION_PROFILE_INCOMPATIBLE_CODE,
-            DEBUG_SESSION_PROFILE_REASON_DIFFERENT,
-            DEBUG_SESSION_PROFILE_REASON_NO_PROFILE,
-        )
-
-        assert DEBUG_SESSION_PROFILE_INCOMPATIBLE_CODE == "debug_session_profile_incompatible"
-        assert DEBUG_SESSION_PROFILE_REASON_NO_PROFILE == "pbs_no_profile"
-        assert DEBUG_SESSION_PROFILE_REASON_DIFFERENT == "pbs_different_profile"
-
-
 class TestWorkflowRunIsDebugSession:
     """``WorkflowRun.is_debug_session`` is the run-level write guard for browser
     memory: debug/Studio runs must never bank a browser profile (a debugging

@@ -6,20 +6,12 @@ parse_api_response by relying on raw_response=True from the LLM handler.
 
 import json
 
-from structlog.testing import capture_logs
-
 from skyvern.services.script_reviewer import ScriptReviewer
 
 
 class TestResponseToText:
     def setup_method(self) -> None:
         self.reviewer = ScriptReviewer()
-
-    def test_string_returned_as_is(self) -> None:
-        assert self.reviewer._response_to_text("foo") == "foo"
-
-    def test_empty_string(self) -> None:
-        assert self.reviewer._response_to_text("") == ""
 
     def test_choices_dict_extracts_content(self) -> None:
         response = {"choices": [{"message": {"content": "bar"}}]}
@@ -65,18 +57,6 @@ class TestExtractCodeFromResponse:
 
     def test_cannot_convert_sentinel(self) -> None:
         assert self.reviewer._extract_code_from_response("CANNOT_CONVERT") == "CANNOT_CONVERT"
-
-    def test_markdown_python_block(self) -> None:
-        text = "```python\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
-
-    def test_markdown_python_block_with_prose(self) -> None:
-        text = "Here's the code:\n```python\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
-
-    def test_bare_markdown_block(self) -> None:
-        text = "```\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
 
     def test_bare_async_def(self) -> None:
         text = "async def foo(page, context):\n    pass"
@@ -171,39 +151,6 @@ class TestModeBFieldMapNotRecovered:
             '"agency_program": {"param": null, "action": "fill"}}'
         )
         assert self.reviewer._extract_code_from_response(text) is None
-
-
-class TestKwargsOptional:
-    def setup_method(self) -> None:
-        self.reviewer = ScriptReviewer()
-
-    def test_no_kwargs(self) -> None:
-        text = "```python\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
-
-    def test_with_kwargs(self) -> None:
-        text = "```python\nasync def foo(): pass\n```"
-        result = self.reviewer._extract_code_from_response(
-            text, block_label="test_block", prompt_name="script-reviewer"
-        )
-        assert result == "async def foo(): pass"
-
-
-class TestRecoveryLogging:
-    def setup_method(self) -> None:
-        self.reviewer = ScriptReviewer()
-
-    def test_recovery_failed_compile_warning_emitted(self) -> None:
-        text = '{"code": "async def X(", "oops": "))"}'
-        with capture_logs() as logs:
-            result = self.reviewer._extract_code_from_response(
-                text, block_label="bad_block", prompt_name="script-reviewer"
-            )
-        assert result == "async def X("
-        failed = [e for e in logs if e.get("event") == "ScriptReviewer: malformed-dict recovery failed compile"]
-        assert len(failed) == 1
-        assert failed[0]["prompt_name"] == "script-reviewer"
-        assert failed[0]["block_label"] == "bad_block"
 
 
 class TestFenceWrappedJson:

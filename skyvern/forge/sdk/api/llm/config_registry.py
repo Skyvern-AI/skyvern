@@ -16,12 +16,20 @@ from skyvern.schemas.llm import LiteLLMParams, LLMConfig, LLMRouterConfig
 LOG = structlog.get_logger()
 
 FLEX_EXECUTION_TIMEOUT_SECONDS = 180.0
+GEMINI_4_STANDARD_RATES = {
+    "hydrogen": {"input": 1.5e-06, "cached": 7.5e-08, "output": 7.5e-06},
+    "neon": {"input": 3e-06, "cached": 1.5e-07, "output": 1.5e-05},
+    "carbon": {"input": 4e-06, "cached": 2e-07, "output": 2e-05},
+}
+GEMINI_4_VARIANTS = tuple(GEMINI_4_STANDARD_RATES)
 # Variant key -> upstream model name. The key also builds the llm keys and settings, e.g. OPENAI_GPT6_1_SOL.
 GPT6_MODEL_NAMES: dict[str, str] = {
     "astra": "gpt-6-astra",
     "sol": "gpt-6-sol",
     "1_sol": "gpt-6.1-sol",
     "1_terra": "gpt-6.1-terra",
+    "2_sol": "gpt-6.2-sol",
+    "3_astra": "gpt-6.3-astra",
     "luna": "gpt-6-luna",
 }
 GPT6_REASONING_EFFORT: dict[str, str] = {
@@ -29,6 +37,8 @@ GPT6_REASONING_EFFORT: dict[str, str] = {
     "sol": "medium",
     "1_sol": "medium",
     "1_terra": "medium",
+    "2_sol": "medium",
+    "3_astra": "xhigh",
     "luna": settings.GPT6_LUNA_REASONING_EFFORT,
 }
 XAI_GROK_4_5_MODEL = "xai/grok-4.5"
@@ -155,6 +165,11 @@ class LLMConfigRegistry:
     def is_registered(cls, llm_key: str) -> bool:
         """True if `llm_key` has been explicitly registered (no synthesis fallbacks)."""
         return llm_key in cls._configs
+
+    @classmethod
+    def is_us_only(cls, llm_key: str) -> bool:
+        config = cls._configs.get(llm_key)
+        return config is not None and config.us_only
 
     @staticmethod
     def validate_config(llm_key: str, config: LLMRouterConfig | LLMConfig) -> None:
@@ -775,6 +790,17 @@ if settings.ENABLE_ANTHROPIC:
         ),
     )
     _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_2_FABLE",
+        LLMConfig(
+            "anthropic/claude-fable-5-2",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
         "ANTHROPIC_CLAUDE5_OPUS",
         LLMConfig(
             "anthropic/claude-opus-5",
@@ -812,6 +838,28 @@ if settings.ENABLE_ANTHROPIC:
         "ANTHROPIC_CLAUDE5_5_HAIKU",
         LLMConfig(
             "anthropic/claude-haiku-5-5",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_6_OPUS",
+        LLMConfig(
+            "anthropic/claude-opus-5-6",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_6_SONNET",
+        LLMConfig(
+            "anthropic/claude-sonnet-5-6",
             ["ANTHROPIC_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -986,6 +1034,28 @@ if settings.ENABLE_BEDROCK:
         "BEDROCK_ANTHROPIC_CLAUDE5_5_HAIKU_INFERENCE_PROFILE",
         LLMConfig(
             "bedrock/us.anthropic.claude-haiku-5-5",
+            ["AWS_REGION"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "BEDROCK_ANTHROPIC_CLAUDE5_6_OPUS_INFERENCE_PROFILE",
+        LLMConfig(
+            "bedrock/us.anthropic.claude-opus-5-6",
+            ["AWS_REGION"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "BEDROCK_ANTHROPIC_CLAUDE5_6_SONNET_INFERENCE_PROFILE",
+        LLMConfig(
+            "bedrock/global.anthropic.claude-sonnet-5-6",
             ["AWS_REGION"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -1466,7 +1536,55 @@ if settings.ENABLE_VOLCENGINE:
         ),
     )
 
+
+def _gemini_4_params() -> LiteLLMParams:
+    level = "medium" if settings.GEMINI_INCLUDE_THOUGHT else "low"
+    # Skyvern uses thinking_level to skip budget injection, but LiteLLM only sends the nested field.
+    return LiteLLMParams(
+        thinking_level=level, extra_body={"generationConfig": {"thinkingConfig": {"thinkingLevel": level}}}
+    )
+
+
+if settings.ENABLE_GEMINI or settings.ENABLE_VERTEX_AI:
+    litellm.register_model(
+        {
+            f"{provider}/gemini-4-{variant}": {
+                "litellm_provider": "gemini" if provider == "gemini" else "vertex_ai-language-models",
+                "mode": "chat",
+                "max_input_tokens": 1048576,
+                "max_output_tokens": 65536,
+                "max_tokens": 65536,
+                "input_cost_per_token": rates["input"],
+                "output_cost_per_token": rates["output"],
+                "output_cost_per_reasoning_token": rates["output"],
+                "cache_read_input_token_cost": rates["cached"],
+                "supports_prompt_caching": True,
+                "supports_reasoning": True,
+                "supports_vision": True,
+                "supports_function_calling": True,
+                "supports_response_schema": True,
+                "supports_system_messages": True,
+                "supports_tool_choice": True,
+            }
+            for variant, rates in GEMINI_4_STANDARD_RATES.items()
+            for provider in ("gemini", "vertex_ai")
+        }
+    )
+
 if settings.ENABLE_GEMINI:
+    for gemini_variant in GEMINI_4_VARIANTS:
+        _register_builtin_config(
+            f"GEMINI_4_{gemini_variant.upper()}",
+            LLMConfig(
+                f"gemini/gemini-4-{gemini_variant}",
+                ["GEMINI_API_KEY"],
+                supports_vision=True,
+                add_assistant_prefix=False,
+                max_completion_tokens=65536,
+                litellm_params=_gemini_4_params(),
+            ),
+        )
+
     _register_builtin_config(
         "GEMINI_FLASH_2_0",
         LLMConfig(
@@ -1787,6 +1905,23 @@ if settings.ENABLE_VERTEX_AI:
     api_base: str | None = None
     if settings.VERTEX_LOCATION == "global" and settings.VERTEX_PROJECT_ID:
         api_base = f"https://aiplatform.googleapis.com/v1/projects/{settings.VERTEX_PROJECT_ID}/locations/global/publishers/google/models"
+
+    for gemini_variant in GEMINI_4_VARIANTS:
+        gemini_model = f"gemini-4-{gemini_variant}"
+        gemini_key = f"VERTEX_GEMINI_4_{gemini_variant.upper()}"
+        gemini_params = _gemini_4_params()
+        gemini_params["api_base"] = f"{api_base}/{gemini_model}" if api_base else None
+        gemini_params["vertex_location"] = settings.VERTEX_LOCATION
+        gemini_params["vertex_credentials"] = settings.VERTEX_CREDENTIALS
+        gemini_config = LLMConfig(
+            f"vertex_ai/{gemini_model}",
+            [],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=65536,
+            litellm_params=gemini_params,
+        )
+        _register_builtin_config(gemini_key, gemini_config)
 
     _register_builtin_config(
         "VERTEX_GEMINI_3_PRO",

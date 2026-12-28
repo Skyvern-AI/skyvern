@@ -104,7 +104,7 @@ export function ForwardingAddressPanel({
             confirmation, and your Microsoft 365 policy.
           </p>
           <a
-            href="https://docs.skyvern.com/developers/credentials/handle-2fa"
+            href="https://docs.skyvern.com/credentials#forward-email-to-skyvern"
             target="_blank"
             rel="noopener noreferrer"
             className="underline underline-offset-2"

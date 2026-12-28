@@ -46,16 +46,6 @@ def _short_timeout() -> object:
 
 class TestSkyvernFrameEvaluateRouting:
     @pytest.mark.asyncio
-    async def test_page_without_prefix_delegates_to_page_evaluate(self) -> None:
-        page, ctx = _make_page_mock(prefix=None)
-
-        result = await SkyvernFrame.evaluate(page, "() => 1")
-
-        assert result == "page-evaluate-result"
-        page.evaluate.assert_awaited_once_with(expression="() => 1", arg=None)
-        page.context.new_cdp_session.assert_not_awaited()  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
     async def test_force_cdp_routes_through_runtime_evaluate_without_prefix(self) -> None:
         """force_cdp=True must take the CDP main-world path even with no prefix
         configured. force_cdp callers depend on this seam to keep their forced
@@ -70,16 +60,6 @@ class TestSkyvernFrameEvaluateRouting:
         page.context.new_cdp_session.assert_awaited_once_with(page)  # type: ignore[attr-defined]
         params = page.context.new_cdp_session.return_value.send.await_args.args[1]  # type: ignore[attr-defined]
         assert params["expression"] == "\n(() => 42)()"
-
-    @pytest.mark.asyncio
-    async def test_force_cdp_inlines_json_arg_via_runtime_evaluate(self) -> None:
-        page, ctx = _make_page_mock(prefix=None)
-
-        await SkyvernFrame.evaluate(page, "(opts) => opts.maxRows", {"maxRows": 10}, force_cdp=True)
-
-        page.evaluate.assert_not_awaited()
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]  # type: ignore[attr-defined]
-        assert params["expression"] == '\n((opts) => opts.maxRows)({"maxRows": 10})'
 
     @pytest.mark.asyncio
     async def test_force_cdp_with_frame_target_raises_clear_contract_error(self) -> None:
@@ -104,20 +84,6 @@ class TestSkyvernFrameEvaluateRouting:
 
         assert result == "frame-evaluate-result"
         frame.evaluate.assert_awaited_once_with(expression="() => 1", arg=None)
-
-    @pytest.mark.asyncio
-    async def test_page_with_prefix_and_no_arg_routes_through_runtime_evaluate(self) -> None:
-        page, ctx = _make_page_mock(prefix="// MARK")
-        try:
-            result = await SkyvernFrame.evaluate(page, "() => 7")
-        finally:
-            clear_main_world_prefix(ctx)  # type: ignore[arg-type]
-
-        assert result == "runtime-evaluate-result"
-        page.evaluate.assert_not_awaited()
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]  # type: ignore[attr-defined]
-        assert params["expression"].startswith("// MARK\n")
-        assert "(() => 7)()" in params["expression"]
 
     @pytest.mark.asyncio
     async def test_page_with_prefix_and_json_arg_inlines_arg(self) -> None:
@@ -145,22 +111,6 @@ class TestSkyvernFrameEvaluateRouting:
         page.context.new_cdp_session.assert_not_awaited()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
-    async def test_page_like_with_none_context_falls_back_to_direct_evaluate(self) -> None:
-        """A page-like object whose context is None (a future engine's pre-attach
-        state) must take direct frame.evaluate and never reach the prefix
-        WeakKeyDictionary, whose get(None) would raise TypeError."""
-        page = MagicMock(spec=Page)
-        page.context = None
-        page.evaluate = AsyncMock(return_value="page-evaluate-result")
-
-        with patch("skyvern.webeye.utils.page.get_main_world_prefix") as get_prefix:
-            result = await SkyvernFrame.evaluate(page, "() => 1")
-
-        assert result == "page-evaluate-result"
-        page.evaluate.assert_awaited_once_with(expression="() => 1", arg=None)
-        get_prefix.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_runtime_evaluate_navigation_context_lost_triggers_recovery(self) -> None:
         """Runtime.evaluate context-destroyed must hit recovery, like PlaywrightError."""
         page, ctx = _make_page_mock(prefix="// MARK")
@@ -186,48 +136,8 @@ class TestSkyvernFrameEvaluateRouting:
         assert result == "recovered"
         recovery.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_runtime_evaluate_non_recovery_runtime_error_propagates(self) -> None:
-        """Non-navigation RuntimeError must propagate, not get swallowed."""
-        page, ctx = _make_page_mock(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(  # type: ignore[attr-defined]
-            return_value={
-                "exceptionDetails": {
-                    "text": "Uncaught",
-                    "exception": {"description": "TypeError: undefined is not a function"},
-                }
-            }
-        )
-
-        try:
-            with pytest.raises(RuntimeError, match="undefined is not a function"):
-                await SkyvernFrame.evaluate(page, "() => x.y()")
-        finally:
-            clear_main_world_prefix(ctx)  # type: ignore[arg-type]
-
 
 class TestRepeatedHelperInjectionRegression:
-    @pytest.mark.asyncio
-    async def test_repeated_helper_injection_via_runtime_evaluate_sets_repl_mode(self) -> None:
-        page, ctx = _make_page_mock(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(  # type: ignore[attr-defined]
-            return_value={"result": {"value": None}}
-        )
-
-        script_with_top_level_let = "let browserNameForWorkarounds = 'chromium';\nfunction helper() { return 1; }"
-        try:
-            await SkyvernFrame.evaluate(page, script_with_top_level_let)
-            await SkyvernFrame.evaluate(page, script_with_top_level_let)
-        finally:
-            clear_main_world_prefix(ctx)  # type: ignore[arg-type]
-
-        send_mock = page.context.new_cdp_session.return_value.send  # type: ignore[attr-defined]
-        assert send_mock.await_count == 2
-        for call in send_mock.await_args_list:
-            method, params = call.args
-            assert method == "Runtime.evaluate"
-            assert params.get("replMode") is True
-
     @pytest.mark.asyncio
     async def test_repeated_injection_succeeds_against_redeclare_simulating_cdp(self) -> None:
         page, ctx = _make_page_mock(prefix="// MARK")

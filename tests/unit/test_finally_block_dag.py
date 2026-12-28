@@ -9,9 +9,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import pytest
-
-from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
 from skyvern.forge.sdk.workflow.models.block import (
     BranchCondition,
     ConditionalBlock,
@@ -125,18 +122,6 @@ class TestStripFinallyBlockReferences:
         assert cond.next_block_label is None
         assert [branch.next_block_label for branch in cond.branch_conditions] == ["block_1", None]
 
-    def test_noop_when_no_finally_block(self):
-        block_1 = _make_task_block("block_1", next_block_label="block_2")
-        block_2 = _make_task_block("block_2")
-
-        result = WorkflowService._strip_finally_block_references(
-            [block_1, block_2],
-            "nonexistent_finally",
-        )
-
-        assert len(result) == 2
-        assert result[0].next_block_label == "block_2"
-
 
 class TestBuildWorkflowGraphWithFinallyBlock:
     """Tests that _build_workflow_graph succeeds after stripping finally block references."""
@@ -224,24 +209,32 @@ class TestBuildWorkflowGraphWithFinallyBlock:
         assert default_next_map["branch_a_terminal"] is None
         assert default_next_map["branch_b_terminal"] is None
 
-    def test_dag_validation_without_finally_block(self):
-        block_1 = _make_task_block("block_1", next_block_label="block_2")
-        block_2 = _make_task_block("block_2")
+    def test_dag_validation_with_conditional_merging_into_own_branch_target_and_terminal_pointing_to_finally(self):
+        cond_block = ConditionalBlock(
+            label="check",
+            output_parameter=_make_output_parameter("check"),
+            next_block_label="draft",
+            branch_conditions=[
+                BranchCondition(
+                    next_block_label="draft",
+                    criteria={"criteria_type": "jinja2_template", "expression": "{{ true }}"},
+                ),
+                BranchCondition(next_block_label="report", is_default=True),
+            ],
+        )
+        dag_blocks = WorkflowService._strip_finally_block_references(
+            [
+                cond_block,
+                _make_task_block("draft", next_block_label="review"),
+                _make_task_block("review", next_block_label="report"),
+                _make_task_block("report", next_block_label="finally_block"),
+                _make_http_block("finally_block"),
+            ],
+            "finally_block",
+        )
 
-        svc = WorkflowService()
-        start_label, label_to_block, default_next_map = svc._build_workflow_graph([block_1, block_2])
+        start_label, label_to_block, default_next_map = WorkflowService()._build_workflow_graph(dag_blocks)
 
-        assert start_label == "block_1"
-        assert set(label_to_block.keys()) == {"block_1", "block_2"}
-        assert default_next_map["block_1"] == "block_2"
-
-    def test_dag_validation_fails_without_stripping_finally_block(self):
-        """Without stripping, a block referencing the removed finally block causes an error."""
-        block_1 = _make_task_block("block_1", next_block_label="block_2")
-        block_2 = _make_task_block("block_2", next_block_label="finally_block")
-        # Manually exclude the finally block but do NOT nullify the edge
-        dag_blocks = [block_1, block_2]
-
-        svc = WorkflowService()
-        with pytest.raises(InvalidWorkflowDefinition, match="unknown next_block_label"):
-            svc._build_workflow_graph(dag_blocks)
+        assert start_label == "check"
+        assert set(label_to_block.keys()) == {"check", "draft", "review", "report"}
+        assert default_next_map["report"] is None

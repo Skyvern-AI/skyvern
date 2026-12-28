@@ -4,7 +4,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { badgeVariants } from "@/components/ui/badge-variants";
 import { cn } from "@/util/utils";
 import {
   normalizeWorkflowTags,
@@ -28,14 +27,15 @@ type Props = {
   // Drop reserved skyvern.* tags entirely — for table rows, where system
   // metadata duplicates real columns (e.g. skyvern.status vs the STATUS cell).
   hideSystemTags?: boolean;
-  // Row-density styling: single line, smaller quieter chips.
+  // Row-density styling: single line, width-capped chips.
   compact?: boolean;
   className?: string;
   onRemove?: (tag: Tag) => void;
 };
 
-const COMPACT_CHIP_CLASS = "h-5 max-w-40 px-1.5 py-0";
-const SYSTEM_CHIP_CLASS = "border-border bg-transparent text-muted-foreground";
+const COMPACT_CHIP_CLASS = "max-w-40";
+const SYSTEM_CHIP_CLASS =
+  "border border-border bg-transparent text-muted-foreground";
 
 // Generic list of tag chips with a "+N" overflow affordance. Standalone labels
 // sort first, then grouped by key, for stable ordering across renders.
@@ -97,13 +97,7 @@ function TagChipList({
         <TooltipProvider>
           <Tooltip>
             <TooltipTrigger asChild>
-              <span
-                className={cn(
-                  badgeVariants({ variant: "outline" }),
-                  "cursor-default font-normal text-muted-foreground",
-                  compact && COMPACT_CHIP_CLASS,
-                )}
-              >
+              <span className="inline-flex h-5 shrink-0 cursor-default items-center whitespace-nowrap rounded-md bg-slate-500/10 px-1.5 text-xs font-normal leading-5 text-tertiary-foreground">
                 +{hidden.length}
               </span>
             </TooltipTrigger>
