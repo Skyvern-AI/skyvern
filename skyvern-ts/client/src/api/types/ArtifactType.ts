@@ -39,6 +39,7 @@ export const ArtifactType = {
     Pdf: "pdf",
     StepArchive: "step_archive",
     TaskArchive: "task_archive",
+    SearchResponse: "search_response",
     Download: "download",
     Unknown: "unknown",
 } as const;

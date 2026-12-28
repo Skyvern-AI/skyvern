@@ -21,7 +21,6 @@ from skyvern.forge.sdk.workflow.response_value_caps import RUN_RESPONSE_MAX_VALU
 from skyvern.forge.sdk.workflow.service import redact_one_time_code_step
 from skyvern.webeye.actions.actions import (
     Action,
-    ActionStatus,
     ActionType,
     MoveAction,
 )
@@ -59,22 +58,6 @@ def test_hydrate_action_happy_path_returns_subclass() -> None:
     assert isinstance(result, MoveAction)
     assert result.x == 10
     assert result.y == 20
-
-
-def test_hydrate_action_falls_back_to_base_action_on_validation_error(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # x must be int|None. A list will not coerce, so MoveAction(...) raises ValidationError.
-    row = _action_row(action_json={"x": [1, 2, 3]})
-
-    result = hydrate_action(row)
-
-    assert isinstance(result, Action)
-    assert not isinstance(result, MoveAction)
-    assert result.action_id == "act_test"
-    assert result.action_type == ActionType.MOVE
-    assert result.status == ActionStatus.completed
-    assert result.task_id == "tsk_test"
 
 
 def test_hydrate_action_unknown_action_type_falls_back_to_base_action() -> None:

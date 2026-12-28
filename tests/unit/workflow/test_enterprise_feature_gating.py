@@ -183,6 +183,9 @@ def test_collects_gated_model_on_split_pdf_block() -> None:
         ("claude-fable-5", "Anthropic Claude Fable 5"),
         ("claude-fable-5-1", "Anthropic Claude Fable 5.1"),
         ("claude-opus-5", "Anthropic Claude Opus 5"),
+        ("claude-opus-5-6", "Anthropic Claude Opus 5.6"),
+        ("claude-opus-5-6-medium", "Anthropic Claude Opus 5.6 (medium)"),
+        ("claude-opus-5-6-high", "Anthropic Claude Opus 5.6 (high)"),
     ],
 )
 def test_collects_enterprise_model_alias_features(model_name: str, feature_name: str) -> None:

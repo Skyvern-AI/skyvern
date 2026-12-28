@@ -25,13 +25,16 @@ import {
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/use-toast";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { CodeEditor } from "@/routes/workflows/components/CodeEditor";
 import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
 import { ApiWebhookActionsMenu } from "@/components/ApiWebhookActionsMenu";
 import { WebhookReplayDialog } from "@/components/WebhookReplayDialog";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { buildTaskRunPayload } from "@/util/taskRunPayload";
 import { PlayIcon, ReloadIcon } from "@radix-ui/react-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -67,8 +70,8 @@ function TaskDetails() {
   const taskId = useFirstParam("taskId", "runId");
   const runBasePath = runViewTabBasePath(useParams()) ?? `/runs/${taskId}`;
   const credentialGetter = useCredentialGetter();
+  const copyApiCredential = useCopyApiCredential();
   const queryClient = useQueryClient();
-  const apiCredential = useApiCredential();
 
   const {
     data: task,
@@ -254,7 +257,7 @@ function TaskDetails() {
 
                 const headers: Record<string, string> = {
                   "Content-Type": "application/json",
-                  "x-api-key": apiCredential ?? "<your-api-key>",
+                  "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
                 };
 
                 if (includeOverrideHeader) {

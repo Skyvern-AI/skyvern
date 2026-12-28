@@ -27,6 +27,7 @@ import { AzureClientSecretCredentialTokenForm } from "@/components/AzureClientSe
 import { CustomCredentialServiceConfigForm } from "@/components/CustomCredentialServiceConfigForm";
 import { CustomLLMConfigForm } from "@/components/CustomLLMConfigForm";
 import { OrgLLMDefaultsCard } from "@/components/OrgLLMDefaultsCard";
+import { WebhookHeadersCard } from "@/components/WebhookHeadersCard";
 import { GoogleOAuthClientConfigForm } from "@/components/GoogleOAuthClientConfigForm";
 import { useVersionQuery } from "@/hooks/useVersionQuery";
 import { formatVersion, getAppVersion } from "@/util/version";
@@ -168,6 +169,7 @@ function Settings() {
           <CustomLLMConfigForm />
         </CardContent>
       </Card>
+      <WebhookHeadersCard />
       <EmailForwardingSettings />
       <OrgLLMDefaultsCard />
       {(getAppVersion() !== "development" || versionData?.version) && (

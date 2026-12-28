@@ -1,7 +1,13 @@
 import pytest
 from jinja2.exceptions import SecurityError
+from jinja2.sandbox import SandboxedEnvironment
 
+from skyvern.core.script_generations import real_skyvern_page_ai
+from skyvern.forge.sdk.workflow import context_manager
+from skyvern.forge.sdk.workflow.models import _jinja, block
+from skyvern.services import script_service, workflow_script_service
 from skyvern.utils.templating import get_missing_variables
+from tests.unit.conftest import make_block_output_parameter
 
 
 @pytest.mark.parametrize(
@@ -40,3 +46,25 @@ def test_get_missing_variables(template, data, expected):
 def test_get_missing_variables_never_renders_gadgets_unsandboxed(gadget):
     with pytest.raises(SecurityError):
         get_missing_variables(gadget, {})
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        block.jinja_sandbox_env,
+        context_manager.jinja_sandbox_env,
+        _jinja.jinja_json_finalize_required_binding_env,
+        _jinja.jinja_json_finalize_strict_env,
+        real_skyvern_page_ai.jinja_sandbox_env,
+        script_service.jinja_sandbox_env,
+        workflow_script_service.jinja_sandbox_env,
+        workflow_script_service.strict_jinja_sandbox_env,
+    ],
+)
+def test_workflow_templates_read_only_the_fields_of_a_model(env: SandboxedEnvironment) -> None:
+    """Catches a workflow template that can use more of a model than its fields."""
+    data = {"parameter": make_block_output_parameter("first_output")}
+    assert env.from_string("{{ parameter.key }}").render(data) == "first_output"
+    assert env.from_string("{{ parameter.model_fields_set | default('no field') }}").render(data) == "no field"
+    with pytest.raises(SecurityError):
+        env.from_string("{{ parameter.model_dump() }}").render(data)

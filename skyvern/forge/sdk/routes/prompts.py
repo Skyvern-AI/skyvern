@@ -12,6 +12,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     InvalidLLMResponseFormat,
     InvalidLLMResponseType,
     LLMProviderError,
+    USOnlyModelRequiredError,
 )
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.routes.routers import base_router
@@ -90,7 +91,8 @@ async def improve_prompt(
         "Improving prompt",
         use_case=use_case,
         organization_id=current_org.organization_id,
-        context=request.context,
+        prompt_length=len(request.prompt),
+        context_keys_count=len(request.context or {}),
     )
 
     try:
@@ -119,7 +121,7 @@ async def improve_prompt(
             "Prompt improved",
             use_case=use_case,
             organization_id=current_org.organization_id,
-            prompt=request.prompt,
+            prompt_length=len(request.prompt),
             **llm_response_log_metadata(output),
         )
 
@@ -254,6 +256,8 @@ async def summarize_output(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Failed to summarize output. Please try again later.",
         )
+    except USOnlyModelRequiredError:
+        raise
     except Exception:
         LOG.error("Unexpected error summarizing output", exc_info=True)
         raise HTTPException(

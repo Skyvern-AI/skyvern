@@ -28,6 +28,12 @@ modifying existing ones, ensure that:
 Violating this invariant would allow any caller with a valid API key to
 exfiltrate stored passwords, card numbers, and secrets — which is the
 exact threat the vault architecture is designed to prevent.
+
+The invariant also covers the secrets an organization saves to connect its
+own vault. The Bitwarden and 1Password responses have no field for the secret.
+The Azure and custom credential service responses do, so each route that
+returns one must first pass it through ``_redact_azure_client_secret`` or
+``_redact_custom_credential_secret``; no type enforces that.
 """
 
 import asyncio
@@ -36,20 +42,25 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from functools import partial
 from typing import Annotated, Any, NoReturn
 
 import pyotp
 import structlog
-from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, Path, Query, Response, status
+from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, Path, Query, Request, Response, status
 from onepassword.client import Client as OnePasswordClient
 from onepassword.errors import DesktopSessionExpiredException, RateLimitExceededException
 from onepassword.types import Item
+from pydantic import AnyHttpUrl, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.config import settings
 from skyvern.exceptions import (
+    BITWARDEN_VERIFICATION_REQUIRED_MESSAGE,
     BitwardenCredentialsRejectedError,
+    BitwardenUnlockError,
+    BitwardenVerificationRequiredError,
     BrowserProfileNotFound,
     CredentialSourceNotConfiguredError,
 )
@@ -63,12 +74,16 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.agent_functions import OnePasswordTelemetryErrorClass, record_request_audit_event
 from skyvern.forge.sdk.api.files import discard_temp_working_dir
+from skyvern.forge.sdk.api.llm.exceptions import USOnlyModelRequiredError
+from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowBuildSource
 from skyvern.forge.sdk.db.exceptions import CredentialSitesChangedError
 from skyvern.forge.sdk.db.models import CredentialFolderModel
+from skyvern.forge.sdk.executor.async_executor import CredentialProfileCreation
+from skyvern.forge.sdk.executor.background_task_executor import BackgroundTaskExecutor
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.routes.code_samples import (
     CREATE_CREDENTIAL_CODE_SAMPLE_CREDIT_CARD_PYTHON,
@@ -86,6 +101,7 @@ from skyvern.forge.sdk.routes.code_samples import (
     UPDATE_CREDENTIAL_CODE_SAMPLE_PYTHON,
     UPDATE_CREDENTIAL_CODE_SAMPLE_TS,
 )
+from skyvern.forge.sdk.routes.otp_bound import OTP_BOUND_ROUTE, is_otp_bound_route
 from skyvern.forge.sdk.routes.pagination import MAX_PAGE, MAX_PAGE_SIZE
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.trigger_type import workflow_run_trigger_type_from_user_agent
@@ -181,10 +197,10 @@ from skyvern.forge.sdk.services.credentials import (
 from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepassword_token, to_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal, synthetic_user_id
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
-from skyvern.forge.sdk.workflow.browser_session_persistence import retrieve_persisted_workflow_browser_state_dir
+from skyvern.forge.sdk.workflow.browser_session_persistence import retrieve_persisted_workflow_browser_snapshot
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterType
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody, WorkflowRunStatus
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody, WorkflowRun, WorkflowRunStatus
 from skyvern.schemas.credential_folders import (
     CredentialFolder,
     CredentialFolderCreate,
@@ -205,7 +221,6 @@ from skyvern.schemas.workflows import (
     WorkflowStatus,
 )
 from skyvern.services.otp_service import (
-    InsufficientCreditsForOTPParse,
     OTPValue,
     parse_otp_login,
     redact_otp_identifier_for_log,
@@ -267,6 +282,20 @@ async def _should_redact_org_credential_secrets(organization_id: str) -> bool:
     return await app.AGENT_FUNCTION.should_redact_organization_credential_secrets(
         get_request_principal(), organization_id
     )
+
+
+def _require_https_credential_service(config: CustomCredentialServiceConfig) -> None:
+    if not settings.ENABLE_URL_VALIDATION:
+        return
+    try:
+        is_https = AnyHttpUrl(config.api_base_url).scheme == "https"
+    except ValidationError:
+        is_https = False
+    if not is_https:
+        raise HTTPException(
+            status_code=400,
+            detail="The API base URL of the credential service must start with https://",
+        )
 
 
 async def _restore_redacted_custom_credential_secret(
@@ -508,15 +537,11 @@ def _cache_totp_code_preview(
     )
 
 
-@legacy_base_router.post(
-    "/totp",
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
-)
+@legacy_base_router.post("/totp")
 @legacy_base_router.post("/totp/", include_in_schema=False)
 @base_router.post(
     "/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     summary="Send TOTP code",
     description="Forward a TOTP (2FA, MFA) email or sms message containing the code to Skyvern. This endpoint stores the code in database so that Skyvern can use it while running tasks/workflows.",
     tags=["Credentials"],
@@ -535,13 +560,44 @@ def _cache_totp_code_preview(
 @base_router.post(
     "/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
+)
+@base_router.post(
+    "/otp-bound/credentials/totp",
+    response_model=TOTPCode,
+    include_in_schema=False,
+    dependencies=[OTP_BOUND_ROUTE],
+)
+@base_router.post(
+    "/otp-bound/credentials/totp/",
+    response_model=TOTPCode,
+    include_in_schema=False,
+    dependencies=[OTP_BOUND_ROUTE],
 )
 async def send_totp_code(
     data: TOTPCodeCreate,
     curr_org: Organization = Depends(org_auth_service.get_current_org_for_credential_routes),
+    request: Request = None,  # type: ignore[assignment]
 ) -> TOTPCode:
+    guarded = is_otp_bound_route(request)
+    if guarded and data.otp_request_id is None:
+        raise HTTPException(status_code=400, detail="otp_request_id is required on the otp-bound delivery endpoint")
+    if not guarded and data.otp_request_id is not None:
+        raise HTTPException(
+            status_code=400, detail="otp_request_id is accepted only on the otp-bound delivery endpoint"
+        )
+    if data.otp_request_id is not None and data.task_id is None and data.workflow_run_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Strict OTP delivery requires an exact task_id or workflow_run_id owner",
+        )
+    if (
+        data.otp_request_id is not None
+        and data.expired_at is not None
+        and to_naive_utc(data.expired_at) <= naive_utc_now()
+    ):
+        raise HTTPException(status_code=400, detail="Strict OTP delivery is already expired")
+
     totp_identifier = normalize_identifier_if_email(data.totp_identifier)
     redacted_totp_identifier = redact_otp_identifier_for_log(data.totp_identifier)
     LOG.info(
@@ -553,24 +609,72 @@ async def send_totp_code(
         workflow_run_id=data.workflow_run_id,
     )
     # validate task_id, workflow_id, workflow_run_id are valid ids in db if provided
+    task = None
+    task_v2 = None
+    workflow_run = None
+    resolved_task_id = data.task_id
+    resolved_workflow_run_id = data.workflow_run_id
     if data.task_id:
         task = await app.DATABASE.tasks.get_task(data.task_id, curr_org.organization_id)
         if not task:
-            raise HTTPException(status_code=400, detail=f"Invalid task id: {data.task_id}")
+            if data.otp_request_id is not None:
+                task_v2 = await app.DATABASE.observer.get_task_v2(data.task_id, curr_org.organization_id)
+            if task_v2 is None:
+                raise HTTPException(status_code=400, detail=f"Invalid task id: {data.task_id}")
+            if task_v2.otp_request_id != data.otp_request_id:
+                raise HTTPException(status_code=400, detail="OTP request marker does not match the task-v2 owner")
+            if task_v2.status.is_final():
+                raise HTTPException(status_code=409, detail="Strict OTP delivery task-v2 owner is terminal")
+            if task_v2.workflow_run_id is None:
+                raise HTTPException(status_code=409, detail="Strict OTP delivery task-v2 owner has no backing run")
+            resolved_task_id = None
+            resolved_workflow_run_id = task_v2.workflow_run_id
+        else:
+            if data.otp_request_id is not None and task.otp_request_id != data.otp_request_id:
+                raise HTTPException(status_code=400, detail="OTP request marker does not match the task owner")
+            if data.otp_request_id is not None and task.status.is_final():
+                raise HTTPException(status_code=409, detail="Strict OTP delivery task owner is terminal")
     if data.workflow_id:
         workflow = await app.DATABASE.workflows.get_workflow(data.workflow_id, curr_org.organization_id)
         if not workflow:
             raise HTTPException(status_code=400, detail=f"Invalid workflow id: {data.workflow_id}")
     if data.workflow_run_id:
-        workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(data.workflow_run_id, curr_org.organization_id)
+        if resolved_workflow_run_id is not None and resolved_workflow_run_id != data.workflow_run_id:
+            raise HTTPException(status_code=400, detail="Task and workflow-run owners do not match")
+        resolved_workflow_run_id = data.workflow_run_id
+    if resolved_workflow_run_id is not None:
+        workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+            resolved_workflow_run_id, curr_org.organization_id
+        )
         if not workflow_run:
-            raise HTTPException(status_code=400, detail=f"Invalid workflow run id: {data.workflow_run_id}")
+            raise HTTPException(status_code=400, detail=f"Invalid workflow run id: {resolved_workflow_run_id}")
+        if data.otp_request_id is not None and workflow_run.otp_request_id != data.otp_request_id:
+            raise HTTPException(status_code=400, detail="OTP request marker does not match the workflow-run owner")
+        if data.otp_request_id is not None and workflow_run.status.is_final():
+            raise HTTPException(status_code=409, detail="Strict OTP delivery workflow-run owner is terminal")
+    if data.otp_request_id is not None and task is not None and task.workflow_run_id is not None:
+        if resolved_workflow_run_id is not None and resolved_workflow_run_id != task.workflow_run_id:
+            raise HTTPException(status_code=400, detail="Task and workflow-run owners do not match")
+        resolved_workflow_run_id = task.workflow_run_id
+        if workflow_run is None:
+            workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                resolved_workflow_run_id, curr_org.organization_id
+            )
+            if workflow_run is None or workflow_run.otp_request_id != data.otp_request_id:
+                raise HTTPException(
+                    status_code=400, detail="OTP request marker does not match the task's workflow owner"
+                )
+    resolved_workflow_id = data.workflow_id
+    if data.otp_request_id is not None and workflow_run is not None:
+        if resolved_workflow_id is not None and resolved_workflow_id != workflow_run.workflow_id:
+            raise HTTPException(status_code=400, detail="Workflow and workflow-run owners do not match")
+        resolved_workflow_id = workflow_run.workflow_id
     workflow_references = {
         (kind, value)
         for kind, value in (
-            ("task_id", data.task_id),
-            ("workflow_id", data.workflow_id),
-            ("workflow_run_id", data.workflow_run_id),
+            ("task_id", resolved_task_id),
+            ("workflow_id", resolved_workflow_id),
+            ("workflow_run_id", resolved_workflow_run_id),
         )
         if value is not None
     }
@@ -595,24 +699,16 @@ async def send_totp_code(
         )
     content = data.content.strip()
     otp_value: OTPValue | None = OTPValue(value=content)
-    otp_parse_skipped_for_insufficient_credits = False
     parse_exception_type_name: str | None = None
     # We assume the user is sending the code directly when the length of code is less than or equal to 10
     if len(content) > 10:
         try:
-            otp_value = await parse_otp_login(content, curr_org.organization_id)
-        except InsufficientCreditsForOTPParse:
-            otp_value = None
-            otp_parse_skipped_for_insufficient_credits = True
+            otp_value = await parse_otp_login(content[: settings.TOTP_RAW_CONTENT_MAX_LENGTH], curr_org.organization_id)
+        except USOnlyModelRequiredError:
+            raise
         except Exception as e:
             otp_value = None
             parse_exception_type_name = type(e).__name__
-
-    if otp_parse_skipped_for_insufficient_credits and len(data.content) > settings.TOTP_RAW_CONTENT_MAX_LENGTH:
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient credits to parse OTP content",
-        )
 
     if parse_exception_type_name:
         # parse_otp_login raised, meaning the OTP-extraction dependency (LLM backend)
@@ -624,8 +720,9 @@ async def send_totp_code(
             organization_id=curr_org.organization_id,
             totp_identifier=redacted_totp_identifier,
             task_id=data.task_id,
-            workflow_id=data.workflow_id,
-            workflow_run_id=data.workflow_run_id,
+            workflow_id=resolved_workflow_id,
+            workflow_run_id=resolved_workflow_run_id,
+            otp_request_id=data.otp_request_id,
             content_length=len(data.content),
             exception_type=parse_exception_type_name,
         )
@@ -635,13 +732,15 @@ async def send_totp_code(
         )
 
     if not otp_value:
+        if data.otp_request_id is not None:
+            raise HTTPException(status_code=400, detail="Strict OTP delivery must contain a parseable code")
         if len(data.content) > settings.TOTP_RAW_CONTENT_MAX_LENGTH:
             raise HTTPException(status_code=400, detail="Failed to parse otp login")
         raw_row = await app.DATABASE.otp.create_raw_otp_code(
             organization_id=curr_org.organization_id,
             totp_identifier=totp_identifier,
             content=data.content,
-            task_id=data.task_id,
+            task_id=resolved_task_id,
             workflow_id=data.workflow_id,
             workflow_run_id=data.workflow_run_id,
             source=data.source,
@@ -659,18 +758,73 @@ async def send_totp_code(
             content=pending.model_dump_json(), status_code=200, media_type="application/json"
         )
 
-    return await app.DATABASE.otp.create_otp_code(
+    create = (
+        app.DATABASE.otp.create_otp_code_if_new if data.otp_request_id is not None else app.DATABASE.otp.create_otp_code
+    )
+    created = await create(
         organization_id=curr_org.organization_id,
         totp_identifier=totp_identifier,
         content=data.content,
         code=otp_value.value,
-        task_id=data.task_id,
-        workflow_id=data.workflow_id,
-        workflow_run_id=data.workflow_run_id,
+        task_id=resolved_task_id,
+        workflow_id=resolved_workflow_id,
+        workflow_run_id=resolved_workflow_run_id,
+        otp_request_id=data.otp_request_id,
         source=data.source,
         expired_at=data.expired_at,
         otp_type=otp_value.get_otp_type(),
     )
+    if created is None:
+        raise HTTPException(status_code=409, detail="Strict OTP delivery is a duplicate")
+    return created
+
+
+def _otp_code_references(code: TOTPCode) -> set[tuple[str, str]]:
+    """A code's run and task references; its workflow only when it has neither, since runs name their own workflow."""
+    references = {
+        (kind, value) for kind, value in (("workflow_run_id", code.workflow_run_id), ("task_id", code.task_id)) if value
+    }
+    if not references and code.workflow_id:
+        references.add(("workflow_id", code.workflow_id))
+    return references
+
+
+async def _otp_codes_with_usable_credentials(
+    principal: RequestPrincipal | None,
+    organization_id: str,
+    codes: list[TOTPCode],
+    *,
+    searched_identifier: str | None,
+) -> list[TOTPCode]:
+    filed = {normalize_identifier(code.totp_identifier) for code in codes}
+    # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
+    searched = (
+        {normalize_identifier(searched_identifier)} if searched_identifier and "@" in searched_identifier else set()
+    )
+    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+        filed | searched, organization_id
+    )
+    searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
+    references_by_code = {code.totp_code_id: _otp_code_references(code) for code in codes}
+    bound_credential_ids = await app.AGENT_FUNCTION.credential_ids_bound_to_workflow_references(
+        organization_id, set().union(*references_by_code.values())
+    )
+    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
+        principal,
+        "credential.use",
+        set().union(*credential_ids_by_identifier.values(), *(ids for ids in bound_credential_ids.values() if ids)),
+    )
+    usable: list[TOTPCode] = []
+    for code in codes:
+        required = [bound_credential_ids.get(reference) for reference in references_by_code[code.totp_code_id]]
+        identifier_ids = searched_ids | credential_ids_by_identifier.get(
+            normalize_identifier(code.totp_identifier), set()
+        )
+        if identifier_ids:
+            required.append(identifier_ids)
+        if required and all(ids is not None and ids <= allowed_credential_ids for ids in required):
+            usable.append(code)
+    return usable
 
 
 @base_router.get(
@@ -732,7 +886,7 @@ async def get_totp_codes(
     offset = 0
     while len(codes) < limit and offset < scan_limit:
         page_limit = min(page_size, scan_limit - offset)
-        page = await app.DATABASE.otp.get_recent_otp_codes(
+        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
             organization_id=curr_org.organization_id,
             limit=page_limit,
             offset=offset,
@@ -741,9 +895,8 @@ async def get_totp_codes(
             workflow_run_id=workflow_run_id,
             totp_identifier=totp_identifier,
         )
-        if not page:
+        if not page_length:
             break
-        page_length = len(page)
         offset += page_length
 
         if workflow_restricted:
@@ -770,28 +923,16 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
-            credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-                {normalize_identifier(code.totp_identifier) for code in page}, curr_org.organization_id
+            page = await _otp_codes_with_usable_credentials(
+                principal, curr_org.organization_id, page, searched_identifier=totp_identifier
             )
-            credential_ids = set().union(*credential_ids_by_identifier.values())
-            allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-                principal, "credential.use", credential_ids
-            )
-            page = [
-                code
-                for code in page
-                if (
-                    (linked_ids := credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier))) is None
-                    and (code.workflow_id or code.workflow_run_id or code.task_id)
-                )
-                or (linked_ids is not None and linked_ids <= allowed_credential_ids)
-            ]
 
         codes.extend(page)
         if page_length < page_limit:
             break
 
-    if offset >= scan_limit and len(codes) < limit:
+    # Unrestricted orgs read one page; a short result there means undecryptable rows were skipped, not an ACL miss.
+    if restricted and offset >= scan_limit and len(codes) < limit:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="OTP search reached its access scan limit; add a filter and retry.",
@@ -1199,10 +1340,12 @@ async def test_login(
         title=f"Login Test - {data.username}",
         description="Auto-generated workflow to test login credentials",
         persist_browser_session=True,
+        mask_secrets=False,
         workflow_definition=workflow_definition_yaml,
         status=WorkflowStatus.auto_generated,
     )
 
+    workflow_run: WorkflowRun | None = None
     try:
         # Mark before workflow setup so any member cleanup can only target this test-login row.
         credential = await app.DATABASE.credentials.update_credential(**update_kwargs)
@@ -1233,57 +1376,37 @@ async def test_login(
             created_by=current_user_id,
         )
 
-        await AsyncExecutorFactory.get_executor().execute_workflow(
-            request=None,
+        await _execute_credential_test_workflow(
             background_tasks=background_tasks,
             organization=current_org,
-            workflow_id=workflow_run.workflow_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-            workflow_permanent_id=workflow_run.workflow_permanent_id,
-            max_steps_override=None,
-            api_key=None,
-            browser_session_id=None,
-            block_labels=None,
-            block_outputs=None,
-        )
-    except Exception:
-        # Clean up the orphaned temporary credential if workflow setup fails
-        LOG.exception(
-            "Workflow setup failed for test_login, cleaning up temporary credential",
+            workflow_run=workflow_run,
             credential_id=credential_id,
-            organization_id=organization_id,
-        )
-        try:
-            await _delete_temporary_test_login_credential(
-                credential_id=credential_id,
-                organization_id=organization_id,
-                reason="workflow setup error",
-            )
-        except Exception:
-            LOG.warning(
-                "Failed to clean up temporary credential after workflow setup error",
-                credential_id=credential_id,
-                exc_info=True,
-            )
-        raise
-
-    # Always schedule profile creation for test_login — the entire purpose of this
-    # endpoint is to create a temporary credential with a browser profile. This differs
-    # from test_credential, which conditionally checks data.save_browser_profile because
-    # that endpoint tests an existing credential that may or may not need a profile.
-    task = asyncio.create_task(
-        _create_browser_profile_after_workflow(
-            credential_id=credential_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-            workflow_id=workflow_run.workflow_id,
-            workflow_permanent_id=workflow.workflow_permanent_id,
-            organization_id=organization_id,
             credential_name=f"_test_login_{data.username}",
             test_url=data.url,
+            save_browser_profile=True,
+            clean_up_temporary_login_on_timeout=True,
+            expected_credential_modified_at=credential.modified_at if isinstance(app.STORAGE, S3Storage) else None,
         )
-    )
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    except Exception:
+        LOG.exception(
+            "Workflow setup or dispatch failed for test_login",
+            credential_id=credential_id,
+            organization_id=organization_id,
+        )
+        if workflow_run is None:
+            try:
+                await _delete_temporary_test_login_credential(
+                    credential_id=credential_id,
+                    organization_id=organization_id,
+                    reason="workflow setup error",
+                )
+            except Exception:
+                LOG.warning(
+                    "Failed to clean up temporary credential after workflow setup error",
+                    credential_id=credential_id,
+                    exc_info=True,
+                )
+        raise
 
     LOG.info(
         "Login test started",
@@ -1358,6 +1481,16 @@ async def test_credential(
                 browser_profile_id=existing_browser_profile_id,
             )
             existing_browser_profile_id = None
+        elif (
+            data.save_browser_profile
+            and await app.DATABASE.browser_sessions.is_browser_profile_access_scoped(
+                organization_id=organization_id, profile=profile
+            )
+            and not await app.AGENT_FUNCTION.workflow_run_can_use_browser_profile(
+                organization_id, None, existing_browser_profile_id
+            )
+        ):
+            raise HTTPException(status_code=403, detail="Browser profile not accessible")
 
     LOG.info(
         "Testing credential",
@@ -1397,6 +1530,7 @@ async def test_credential(
         title=f"Credential Test - {credential.name}",
         description=f"Auto-generated workflow to test credential {credential_id}",
         persist_browser_session=data.save_browser_profile,
+        mask_secrets=False,
         workflow_definition=workflow_definition_yaml,
         status=WorkflowStatus.auto_generated,
     )
@@ -1431,18 +1565,23 @@ async def test_credential(
             created_by=current_user_id,
         )
 
-        await AsyncExecutorFactory.get_executor().execute_workflow(
-            request=None,
+        await _execute_credential_test_workflow(
             background_tasks=background_tasks,
             organization=current_org,
-            workflow_id=workflow_run.workflow_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-            workflow_permanent_id=workflow_run.workflow_permanent_id,
-            max_steps_override=None,
-            api_key=None,
-            browser_session_id=None,
-            block_labels=None,
-            block_outputs=None,
+            workflow_run=workflow_run,
+            credential_id=credential_id,
+            credential_name=credential.name,
+            test_url=data.url,
+            save_browser_profile=data.save_browser_profile,
+            existing_browser_profile_id=existing_browser_profile_id,
+            expected_browser_profile_id=credential.browser_profile_id,
+            expected_credential_modified_at=(
+                credential.modified_at
+                if data.save_browser_profile
+                and existing_browser_profile_id is None
+                and isinstance(app.STORAGE, S3Storage)
+                else None
+            ),
         )
     except Exception:
         LOG.exception(
@@ -1451,22 +1590,6 @@ async def test_credential(
             organization_id=organization_id,
         )
         raise
-
-    if data.save_browser_profile:
-        task = asyncio.create_task(
-            _create_browser_profile_after_workflow(
-                credential_id=credential_id,
-                workflow_run_id=workflow_run.workflow_run_id,
-                workflow_id=workflow_run.workflow_id,
-                workflow_permanent_id=workflow.workflow_permanent_id,
-                organization_id=organization_id,
-                credential_name=credential.name,
-                test_url=data.url,
-                existing_browser_profile_id=existing_browser_profile_id,
-            )
-        )
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
 
     LOG.info(
         "Credential test started",
@@ -1725,6 +1848,71 @@ async def cancel_credential_test(
     return CancelTestResponse(status="canceled")
 
 
+async def _execute_credential_test_workflow(
+    *,
+    background_tasks: BackgroundTasks,
+    organization: Organization,
+    workflow_run: WorkflowRun,
+    credential_id: str,
+    credential_name: str,
+    test_url: str,
+    save_browser_profile: bool,
+    clean_up_temporary_login_on_timeout: bool = False,
+    existing_browser_profile_id: str | None = None,
+    expected_browser_profile_id: str | None = None,
+    expected_credential_modified_at: datetime | None = None,
+) -> None:
+    executor = AsyncExecutorFactory.get_executor()
+    execute = executor.execute_workflow
+    if save_browser_profile:
+        task = asyncio.create_task(
+            _create_browser_profile_after_workflow(
+                credential_id=credential_id,
+                workflow_run_id=workflow_run.workflow_run_id,
+                workflow_id=workflow_run.workflow_id,
+                workflow_permanent_id=workflow_run.workflow_permanent_id,
+                organization_id=organization.organization_id,
+                credential_name=credential_name,
+                test_url=test_url,
+                clean_up_temporary_login_on_timeout=clean_up_temporary_login_on_timeout,
+                existing_browser_profile_id=existing_browser_profile_id,
+                expected_browser_profile_id=expected_browser_profile_id,
+                expected_credential_modified_at=expected_credential_modified_at,
+            )
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+        if existing_browser_profile_id is None and isinstance(app.STORAGE, S3Storage):
+            creation = CredentialProfileCreation(
+                credential_id, expected_browser_profile_id, expected_credential_modified_at
+            )
+            if isinstance(executor, BackgroundTaskExecutor):
+                finalizer = partial(
+                    credential_creation_service.finalize_credential_profile_creation,
+                    creation=creation,
+                    organization_id=organization.organization_id,
+                    workflow_run_id=workflow_run.workflow_run_id,
+                    test_url=test_url,
+                )
+                execute = partial(execute, credential_profile_options={"finalizer": finalizer})
+            else:
+                execute = partial(execute, credential_profile_options={"creation": creation})
+
+    await execute(
+        request=None,
+        background_tasks=background_tasks,
+        organization=organization,
+        workflow_id=workflow_run.workflow_id,
+        workflow_run_id=workflow_run.workflow_run_id,
+        workflow_permanent_id=workflow_run.workflow_permanent_id,
+        max_steps_override=None,
+        api_key=None,
+        browser_session_id=None,
+        block_labels=None,
+        block_outputs=None,
+    )
+
+
 async def _create_browser_profile_after_workflow(
     credential_id: str,
     workflow_run_id: str,
@@ -1734,12 +1922,34 @@ async def _create_browser_profile_after_workflow(
     credential_name: str,
     test_url: str,
     existing_browser_profile_id: str | None = None,
+    expected_browser_profile_id: str | None = None,
+    expected_credential_modified_at: datetime | None = None,
+    *,
+    clean_up_temporary_login_on_timeout: bool = False,
 ) -> None:
     """Poll the run and persist the captured session on success: a re-save overwrites
     ``existing_browser_profile_id`` in place, otherwise a new profile is created and linked."""
     max_polls = 120  # ~10 minutes at 5s intervals
     poll_interval = 5
     session_dir: str | None = None
+
+    async def clean_up_temporary_login(reason: str) -> None:
+        if not credential_name.startswith("_test_login_"):
+            return
+        try:
+            await _delete_temporary_test_login_credential(
+                credential_id=credential_id,
+                organization_id=organization_id,
+                reason=reason,
+            )
+        except Exception:
+            LOG.warning(
+                "Failed to delete temporary credential after login test",
+                credential_id=credential_id,
+                organization_id=organization_id,
+                reason=reason,
+                exc_info=True,
+            )
 
     try:
         for _ in range(max_polls):
@@ -1766,23 +1976,23 @@ async def _create_browser_profile_after_workflow(
                     workflow_run_id=workflow_run_id,
                     status=status,
                 )
-                # Clean up temporary credentials created by test-login
-                if credential_name.startswith("_test_login_"):
-                    try:
-                        await _delete_temporary_test_login_credential(
-                            credential_id=credential_id,
-                            organization_id=organization_id,
-                            reason="failed test",
-                        )
-                    except Exception:
-                        LOG.warning(
-                            "Failed to delete temporary credential after failed test",
-                            credential_id=credential_id,
-                            organization_id=organization_id,
-                            exc_info=True,
-                        )
+                await clean_up_temporary_login("failed test")
                 return
 
+            storage = app.STORAGE
+            if isinstance(storage, S3Storage) and existing_browser_profile_id is None:
+                credential = await app.DATABASE.credentials.get_credential(credential_id, organization_id)
+                if (
+                    credential is None
+                    or credential.browser_profile_id != expected_browser_profile_id
+                    or (
+                        expected_credential_modified_at is not None
+                        and credential.modified_at != expected_credential_modified_at
+                    )
+                ):
+                    return
+
+            max_retries = _SESSION_PERSIST_MAX_RETRIES
             # Session persistence lags the run reaching completed (see clean_up_workflow),
             # so retrieval retries on a budget sized to that lag.
             workflow = await app.DATABASE.workflows.get_workflow(
@@ -1797,14 +2007,14 @@ async def _create_browser_profile_after_workflow(
                     workflow_permanent_id=workflow_permanent_id,
                 )
                 return
-            max_retries = _SESSION_PERSIST_MAX_RETRIES
             for attempt in range(max_retries):
-                session_dir = await retrieve_persisted_workflow_browser_state_dir(
+                snapshot = await retrieve_persisted_workflow_browser_snapshot(
                     organization_id=organization_id,
                     workflow=workflow,
                     workflow_run=workflow_run,
                 )
-                if session_dir:
+                if snapshot is not None:
+                    session_dir = snapshot.directory
                     break
                 if attempt < max_retries - 1:
                     LOG.info(
@@ -1848,6 +2058,21 @@ async def _create_browser_profile_after_workflow(
                 if not reused_existing:
                     target_profile_id = None
 
+            require_encryption = snapshot is not None and snapshot.encrypted
+            if isinstance(storage, S3Storage) and not reused_existing:
+                await credential_creation_service.save_new_credential_capture(
+                    storage=storage,
+                    creation=CredentialProfileCreation(
+                        credential_id, expected_browser_profile_id, expected_credential_modified_at
+                    ),
+                    organization_id=organization_id,
+                    directory=session_dir,
+                    writer=None,
+                    test_url=test_url,
+                    require_encryption=require_encryption,
+                )
+                return
+
             should_update_existing_profile_pin = False
             if not target_profile_id:
                 profile = await app.DATABASE.browser_sessions.create_browser_profile(
@@ -1877,10 +2102,11 @@ async def _create_browser_profile_after_workflow(
                     )
 
             # Overwrites in place when reusing an existing id.
-            await app.STORAGE.store_browser_profile(
+            await storage.store_browser_profile(
                 organization_id=organization_id,
                 profile_id=target_profile_id,
                 directory=session_dir,
+                require_encryption=require_encryption,
             )
             if reused_existing:
                 if should_update_existing_profile_pin:
@@ -1919,40 +2145,14 @@ async def _create_browser_profile_after_workflow(
             credential_id=credential_id,
             workflow_run_id=workflow_run_id,
         )
-        # Clean up temporary credentials on poll timeout
-        if credential_name.startswith("_test_login_"):
-            try:
-                await _delete_temporary_test_login_credential(
-                    credential_id=credential_id,
-                    organization_id=organization_id,
-                    reason="poll timeout",
-                )
-            except Exception:
-                LOG.warning(
-                    "Failed to delete temporary credential after poll timeout",
-                    credential_id=credential_id,
-                    exc_info=True,
-                )
+        if clean_up_temporary_login_on_timeout:
+            await clean_up_temporary_login("workflow polling timeout")
     except Exception:
         LOG.exception(
             "Failed to create browser profile from credential test",
             credential_id=credential_id,
             workflow_run_id=workflow_run_id,
         )
-        # Clean up temporary credentials on unexpected error
-        if credential_name.startswith("_test_login_"):
-            try:
-                await _delete_temporary_test_login_credential(
-                    credential_id=credential_id,
-                    organization_id=organization_id,
-                    reason="profile persistence error",
-                )
-            except Exception:
-                LOG.warning(
-                    "Failed to delete temporary credential after error",
-                    credential_id=credential_id,
-                    exc_info=True,
-                )
     finally:
         discard_temp_working_dir(session_dir)
 
@@ -2088,6 +2288,11 @@ async def update_credential(
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org_for_credential_routes),
 ) -> CredentialResponse:
+    if data.folder_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="folder_id cannot be changed by an update; use PUT /credentials/{credential_id}/folder",
+        )
     existing_credential = await app.DATABASE.credentials.get_credential(
         credential_id=credential_id, organization_id=current_org.organization_id
     )
@@ -2401,8 +2606,22 @@ async def delete_organization_credential(
         profile_id = credential.browser_profile_id
         if profile_id and await app.AGENT_FUNCTION.is_browser_memory_engine_enabled_for_org(organization_id):
             try:
+                profile = await app.DATABASE.browser_sessions.get_browser_profile(
+                    profile_id=profile_id, organization_id=organization_id
+                )
+                # A profile tied to a workflow or saved from a source keeps that access, so deleting the
+                # credential only drops the link.
+                if profile is not None and await app.DATABASE.browser_sessions.is_browser_profile_access_scoped(
+                    organization_id=organization_id, profile=profile
+                ):
+                    LOG.warning(
+                        "browser_memory.credential_profile_kept",
+                        organization_id=organization_id,
+                        credential_id=credential_id,
+                        browser_profile_id=profile_id,
+                    )
                 # Narrow accepted race: a concurrent re-link between this check and the delete below.
-                if await app.DATABASE.browser_sessions.has_live_browser_profile_references(
+                elif await app.DATABASE.browser_sessions.has_live_browser_profile_references(
                     profile_id=profile_id,
                     organization_id=organization_id,
                     exclude_credential_id=credential_id,
@@ -3413,16 +3632,6 @@ async def _onepassword_metadata_by_vault(
         raise _onepassword_error_response(error, fallback_detail=fallback_detail) from error
 
 
-async def _authorize_onepassword_folder(organization_id: str, folder_id: str | None, action: str) -> None:
-    if folder_id is None:
-        return
-    if await app.DATABASE.credential_folders.get_credential_folder(folder_id, organization_id) is None:
-        raise HTTPException(status_code=404, detail=f"Credential folder {folder_id} not found")
-    await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
-        get_request_principal(), action, {("folder_id", folder_id)}
-    )
-
-
 def _onepassword_item_url(item: Item) -> str | None:
     return item.websites[0].url if item.websites else None
 
@@ -3444,7 +3653,7 @@ async def import_onepassword_credentials(
     current_user_id: Annotated[str | None, Depends(org_auth_service.get_current_user_id_or_none)],
 ) -> ImportOnePasswordCredentialsResponse:
     organization_id = current_org.organization_id
-    await _authorize_onepassword_folder(organization_id, data.folder_id, "credential.create")
+    await credential_creation_service.authorize_credential_folder(organization_id, data.folder_id, "credential.create")
     await credential_creation_service.authorize_vault_item_reimport(
         organization_id, CredentialVaultType.ONEPASSWORD, [(item.vault_id, item.item_id) for item in data.items]
     )
@@ -3516,7 +3725,7 @@ async def refresh_onepassword_credentials(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
 ) -> RefreshOnePasswordCredentialsResponse:
     organization_id = current_org.organization_id
-    await _authorize_onepassword_folder(organization_id, data.folder_id, "credential.update")
+    await credential_creation_service.authorize_credential_folder(organization_id, data.folder_id, "credential.update")
     folder_id_is_null = "folder_id" in data.model_fields_set and data.folder_id is None
     credentials = await app.DATABASE.credentials.get_onepassword_credentials(
         organization_id,
@@ -3688,8 +3897,8 @@ async def list_bitwarden_items(
 
     try:
         items = await BitwardenService.list_item_overviews(
-            client_id=None,
-            client_secret=None,
+            client_id=org_auth_token.credential.client_id,
+            client_secret=org_auth_token.credential.client_secret,
             master_password=org_auth_token.credential.master_password,
             bw_organization_id=current_org.bw_organization_id,
             bw_collection_ids=current_org.bw_collection_ids,
@@ -3703,7 +3912,12 @@ async def list_bitwarden_items(
             error=str(e),
             exc_info=True,
         )
-        if isinstance(e, BitwardenCredentialsRejectedError):
+        if isinstance(e, BitwardenVerificationRequiredError):
+            raise HTTPException(
+                status_code=400,
+                detail=BITWARDEN_VERIFICATION_REQUIRED_MESSAGE,
+            ) from e
+        if isinstance(e, (BitwardenCredentialsRejectedError, BitwardenUnlockError)):
             raise HTTPException(
                 status_code=400,
                 detail="Bitwarden rejected the credentials; check your Bitwarden credentials in Settings",
@@ -3732,9 +3946,6 @@ async def update_onepassword_token(
 ) -> CreateOnePasswordTokenResponse:
     """
     Create or update a OnePassword service account token for the current organization.
-
-    This endpoint ensures only one valid OnePassword token exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         await asyncio.wait_for(_validate_onepassword_service_account_token(data.token), timeout=10.0)
@@ -3765,14 +3976,7 @@ async def update_onepassword_token(
         ) from e
 
     try:
-        # Invalidate any existing valid OnePassword tokens for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.onepassword_service_account,
-        )
-
-        # Create the new token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.onepassword_service_account,
             token=data.token,
@@ -3879,7 +4083,7 @@ async def clear_org_auth_credential(
 
 
 def _to_safe_bitwarden_response(auth_token: BitwardenOrganizationAuthToken) -> BitwardenCredentialResponse:
-    """Strip master_password from the response for security."""
+    """Strip master_password and client_secret from the response for security."""
     safe_token = BitwardenOrganizationAuthTokenSafe(
         id=auth_token.id,
         organization_id=auth_token.organization_id,
@@ -3887,7 +4091,9 @@ def _to_safe_bitwarden_response(auth_token: BitwardenOrganizationAuthToken) -> B
         valid=auth_token.valid,
         created_at=auth_token.created_at,
         modified_at=auth_token.modified_at,
-        credential=BitwardenCredentialSafe(email=auth_token.credential.email),
+        credential=BitwardenCredentialSafe(
+            email=auth_token.credential.email, client_id=auth_token.credential.client_id
+        ),
     )
     return BitwardenCredentialResponse(token=safe_token)
 
@@ -3972,6 +4178,16 @@ async def update_bitwarden_credential(
     If a valid credential already exists, it will be invalidated before creating the new one.
     """
     try:
+        if bool(request.credential.client_id) != bool(request.credential.client_secret):
+            raise HTTPException(
+                status_code=422,
+                detail="Enter both the client ID and the client secret of your Bitwarden personal API key, or neither.",
+            )
+        if request.credential.client_id and not request.credential.client_id.startswith("user."):
+            raise HTTPException(
+                status_code=422,
+                detail="Use a Bitwarden personal API key. Its client ID starts with 'user.'.",
+            )
         # Atomically invalidate old + create new in a single transaction
         auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
@@ -4012,7 +4228,7 @@ async def update_bitwarden_credential(
     "/credentials/azure_credential/get",
     response_model=AzureClientSecretCredentialResponse,
     summary="Get Azure Client Secret Credential",
-    description="Retrieves the current Azure Client Secret Credential for the organization.",
+    description="Retrieves the current Azure Client Secret Credential for the organization. The client_secret is always masked.",
     include_in_schema=False,
 )
 @base_router.get(
@@ -4038,9 +4254,7 @@ async def get_azure_client_secret_credential(
                 detail="No Azure Client Secret Credential found for this organization",
             )
 
-        if await _should_redact_org_credential_secrets(current_org.organization_id):
-            auth_token = _redact_azure_client_secret(auth_token)
-        return AzureClientSecretCredentialResponse(token=auth_token)
+        return AzureClientSecretCredentialResponse(token=_redact_azure_client_secret(auth_token))
 
     except HTTPException:
         raise
@@ -4076,14 +4290,9 @@ async def update_azure_client_secret_credential(
 ) -> AzureClientSecretCredentialResponse:
     """
     Create or update an Azure Client Secret Credential for the current organization.
-
-    This endpoint ensures only one valid Azure Client Secret Credential exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         credential = request.credential
-        redact_secrets = await _should_redact_org_credential_secrets(current_org.organization_id)
-        # A redacted form echoes the sentinel even if the caller's role changed since the read.
         if credential.client_secret == _REDACTED_ORG_CREDENTIAL_SECRET:
             existing = await app.DATABASE.organizations.get_valid_org_auth_token(
                 organization_id=current_org.organization_id,
@@ -4098,14 +4307,7 @@ async def update_azure_client_secret_credential(
                 raise HTTPException(status_code=409, detail="Azure tenant or client changed; enter the secret again")
             credential = credential.model_copy(update={"client_secret": existing.credential.client_secret})
 
-        # Invalidate any existing valid Azure Client Secret Credential for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.azure_client_secret_credential,
-        )
-
-        # Create the new Azure token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.azure_client_secret_credential,
             token=credential,
@@ -4123,9 +4325,7 @@ async def update_azure_client_secret_credential(
             OrganizationAuthTokenType.azure_client_secret_credential.value,
         )
 
-        if redact_secrets:
-            auth_token = _redact_azure_client_secret(auth_token)
-        return AzureClientSecretCredentialResponse(token=auth_token)
+        return AzureClientSecretCredentialResponse(token=_redact_azure_client_secret(auth_token))
 
     except HTTPException:
         raise
@@ -4166,7 +4366,7 @@ async def get_custom_credential_service_status(
     "/credentials/custom_credential/get",
     response_model=CustomCredentialServiceConfigResponse,
     summary="Get Custom Credential Service Configuration",
-    description="Retrieves the current custom credential service configuration for the organization.",
+    description="Retrieves the current custom credential service configuration for the organization. The api_token is always masked.",
     include_in_schema=False,
 )
 @base_router.get(
@@ -4192,10 +4392,7 @@ async def get_custom_credential_service_config(
                 detail="No custom credential service configuration found for this organization",
             )
 
-        redact_secrets = await _should_redact_org_credential_secrets(current_org.organization_id)
-        if redact_secrets:
-            auth_token = _redact_custom_credential_secret(auth_token)
-        return CustomCredentialServiceConfigResponse(token=auth_token)
+        return CustomCredentialServiceConfigResponse(token=_redact_custom_credential_secret(auth_token))
 
     except HTTPException:
         raise
@@ -4231,28 +4428,15 @@ async def update_custom_credential_service_config(
 ) -> CustomCredentialServiceConfigResponse:
     """
     Create or update a custom credential service configuration for the current organization.
-
-    This endpoint ensures only one valid custom credential service configuration exists per organization.
-    If a valid configuration already exists, it will be invalidated before creating the new one.
     """
     try:
-        redact_secrets = await _should_redact_org_credential_secrets(current_org.organization_id)
+        _require_https_credential_service(request.config)
         config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
 
-        # Invalidate any existing valid custom credential service configuration for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.custom_credential_service,
-        )
-
-        # Store the configuration as JSON in the token field
-        config_json = json.dumps(config.model_dump())
-
-        # Create the new configuration
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.custom_credential_service,
-            token=config_json,
+            token=json.dumps(config.model_dump()),
         )
 
         LOG.info(
@@ -4267,9 +4451,7 @@ async def update_custom_credential_service_config(
             OrganizationAuthTokenType.custom_credential_service.value,
         )
 
-        if redact_secrets:
-            auth_token = _redact_custom_credential_secret(auth_token)
-        return CustomCredentialServiceConfigResponse(token=auth_token)
+        return CustomCredentialServiceConfigResponse(token=_redact_custom_credential_secret(auth_token))
 
     except HTTPException:
         raise
@@ -4307,6 +4489,7 @@ async def test_custom_credential_service_connection(
     to verify the service is reachable and the token is valid.
     Uses the shared URL validator for scheme/host validation (respects ALLOWED_HOSTS / BLOCKED_HOSTS).
     """
+    _require_https_credential_service(request.config)
     config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
     api_base_url = config.api_base_url
     api_token = config.api_token
@@ -4325,6 +4508,7 @@ async def test_custom_credential_service_connection(
             url=validated_url,
             headers={"Authorization": f"Bearer {api_token}"},
             timeout=10,
+            read_body=False,
         )
 
         if 200 <= status_code < 300:
@@ -4367,19 +4551,6 @@ async def _delete_temporary_test_login_credential(
     organization_id: str,
     reason: str,
 ) -> None:
-    credential = await app.DATABASE.credentials.get_credential(
-        credential_id=credential_id,
-        organization_id=organization_id,
-    )
-    if not credential or not credential.name.startswith("_test_login_"):
-        return
-
-    vault_type = credential.vault_type or CredentialVaultType.BITWARDEN
-    credential_service = await _get_credential_vault_service(vault_type_override=vault_type)
-    await credential_service.delete_credential(credential)
-    LOG.info(
-        "Deleted temporary credential",
-        credential_id=credential_id,
-        organization_id=organization_id,
-        reason=reason,
+    await credential_creation_service.delete_unlinked_temporary_test_login_credential(
+        credential_id, organization_id, reason=reason
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 
+import httpx
 import typer
 from rich.panel import Panel
 
@@ -14,6 +15,7 @@ from skyvern.utils.env_paths import EnvIntent
 
 from .commands._output import output, output_error
 from .console import console
+from .core.api_key_errors import raise_for_rejected_api_key
 
 tasks_app = typer.Typer(help="Manage Skyvern tasks and operations.")
 
@@ -41,7 +43,13 @@ def _get_client(api_key: str | None = None, *, action: str = "", json_mode: bool
     key = api_key or os.getenv("SKYVERN_API_KEY") or settings.SKYVERN_API_KEY
     if key != "PLACEHOLDER" and not settings.is_skyvern_base_url_explicitly_configured:
         output_error(CLOUD_URL_OPT_IN_MESSAGE, action=action, json_mode=json_mode)
-    return Skyvern(base_url=settings.SKYVERN_BASE_URL, api_key=key)
+    return Skyvern(
+        base_url=settings.SKYVERN_BASE_URL,
+        api_key=key,
+        httpx_client=httpx.Client(
+            timeout=60, follow_redirects=True, event_hooks={"response": [raise_for_rejected_api_key]}
+        ),
+    )
 
 
 def _list_workflow_tasks(client: Skyvern, run_id: str) -> list[dict]:

@@ -1,33 +1,19 @@
 import pytest
 
 from skyvern.config import settings
-from skyvern.schemas.proxy_location import GeoTarget, ProxyLocation, runtime_proxy_location
+from skyvern.schemas.proxy_location import GeoTarget, ProxyLocation, ProxyLocationInput, runtime_proxy_location
+
+GEO_TARGET = GeoTarget(country="GB", city="London")
+CUSTOM_PROXY = {"url": "http://proxy.example.com:8080"}
 
 
-def test_runtime_proxy_location_preserves_legacy_default_when_rollout_disabled(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("default_none_enabled", [False, True])
+@pytest.mark.parametrize("selected", [None, ProxyLocation.RESIDENTIAL, ProxyLocation.NONE, GEO_TARGET, CUSTOM_PROXY])
+def test_only_a_missing_proxy_location_takes_the_rollout_default(
+    monkeypatch: pytest.MonkeyPatch, selected: ProxyLocationInput, default_none_enabled: bool
 ) -> None:
-    monkeypatch.setattr(settings, "RUNTIME_PROXY_DEFAULT_NONE_ENABLED", False)
+    """Catches a default that ignores its rollout setting or replaces the exit a user chose."""
+    monkeypatch.setattr(settings, "RUNTIME_PROXY_DEFAULT_NONE_ENABLED", default_none_enabled)
+    default = ProxyLocation.NONE if default_none_enabled else ProxyLocation.RESIDENTIAL
 
-    assert runtime_proxy_location(None) == ProxyLocation.RESIDENTIAL
-
-
-def test_runtime_proxy_location_defaults_missing_value_to_no_proxy_when_rollout_enabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(settings, "RUNTIME_PROXY_DEFAULT_NONE_ENABLED", True)
-
-    assert runtime_proxy_location(None) == ProxyLocation.NONE
-
-
-def test_runtime_proxy_location_preserves_explicit_proxy_values() -> None:
-    assert runtime_proxy_location(ProxyLocation.RESIDENTIAL) == ProxyLocation.RESIDENTIAL
-    assert runtime_proxy_location(ProxyLocation.NONE) == ProxyLocation.NONE
-
-
-def test_runtime_proxy_location_preserves_geotarget_and_custom_proxy_values() -> None:
-    geo_target = GeoTarget(country="GB", city="London")
-    custom_proxy = {"url": "http://proxy.example.com:8080"}
-
-    assert runtime_proxy_location(geo_target) is geo_target
-    assert runtime_proxy_location(custom_proxy) is custom_proxy
+    assert runtime_proxy_location(selected) is (default if selected is None else selected)

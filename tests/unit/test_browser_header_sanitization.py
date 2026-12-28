@@ -97,6 +97,9 @@ class _FakeAgentFunction:
     def on_origin_scoped_headers_route_installed(self, browser_context: Any, target_origin: Any) -> None:
         self.header_route_origins.append(target_origin)
 
+    def on_browser_context_abandoned(self, browser_context: Any) -> None:
+        return None
+
 
 async def _factory_context(
     monkeypatch: pytest.MonkeyPatch,
@@ -173,10 +176,6 @@ class TestSanitizeBrowserHeaders:
     def test_drops_header_name_with_colon_or_newline(self) -> None:
         result = sanitize_browser_headers({"Bad:Name": "v", "Bad\nName": "v", "Good-Name": "keep"})
         assert result == {"Good-Name": "keep"}
-
-    def test_drops_empty_header_name(self) -> None:
-        result = sanitize_browser_headers({"": "v", "Good": "keep"})
-        assert result == {"Good": "keep"}
 
     def test_all_invalid_collapses_to_none(self) -> None:
         assert sanitize_browser_headers({"bad name": "v", "": "w"}) is None

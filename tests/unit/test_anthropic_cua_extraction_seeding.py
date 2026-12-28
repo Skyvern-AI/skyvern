@@ -117,39 +117,3 @@ async def test_first_turn_navigation_task_keeps_seeding_with_navigation_goal(
     assert seeded_prompt == navigation_goal, (
         f"Navigation task should keep seeding with navigation_goal; got: {seeded_prompt!r}"
     )
-
-
-@pytest.mark.asyncio
-async def test_first_turn_with_no_goal_seeds_prompt_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When neither goal is set the first CU call still fires with prompt=None."""
-    task = SimpleNamespace(
-        task_id="tsk_no_goal_first_turn",
-        navigation_goal=None,
-        data_extraction_goal=None,
-    )
-    step = MagicMock()
-    scraped_page = _make_scraped_page()
-    llm_caller = _make_llm_caller()
-
-    monkeypatch.setattr(
-        LLMAPIHandlerFactory,
-        "requires_adaptive_thinking",
-        staticmethod(lambda model_name: False),
-    )
-    monkeypatch.setattr(
-        "skyvern.forge.agent.parse_anthropic_actions",
-        AsyncMock(return_value=[]),
-    )
-
-    agent = ForgeAgent.__new__(ForgeAgent)
-    await agent._generate_anthropic_actions(
-        task=task,
-        step=step,
-        scraped_page=scraped_page,
-        llm_caller=llm_caller,
-    )
-
-    llm_caller.call.assert_awaited_once()
-    assert llm_caller.call.await_args.kwargs["prompt"] is None

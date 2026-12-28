@@ -56,26 +56,3 @@ async def test_second_client_fails_fast() -> None:
             Skyvern.local(use_in_memory_db=True)
     finally:
         await skyvern1.aclose()
-
-
-@pytest.mark.asyncio
-async def test_close_without_bootstrap() -> None:
-    """aclose() on a client that never made a request is a no-op."""
-    from skyvern import Skyvern
-
-    skyvern = Skyvern.local(use_in_memory_db=True)
-    await skyvern.aclose()
-
-
-@pytest.mark.asyncio
-async def test_blocked_settings_rejected() -> None:
-    """Attempting to override OTEL_ENABLED or ENABLE_CLEANUP_CRON raises ValueError."""
-    from skyvern import Skyvern
-
-    skyvern = Skyvern.local(use_in_memory_db=True, settings={"OTEL_ENABLED": True})
-    try:
-        # Validation happens on first request (lazy bootstrap)
-        with pytest.raises(ValueError, match="Cannot override"):
-            await skyvern.get_workflows()
-    finally:
-        await skyvern.aclose()

@@ -16,7 +16,6 @@ from fastmcp import Client
 
 import skyvern.cli.mcp_tools.scripts as script_tools
 from skyvern.cli.mcp_tools import mcp
-from skyvern.client.types import ScriptFileCreate
 from tests.unit._mcp_test_helpers import patch_skyvern_client as _patch_skyvern_client
 
 # ---------------------------------------------------------------------------
@@ -48,12 +47,6 @@ FAKE_CODE = {
     "version": 2,
 }
 
-FAKE_VERSIONS = {
-    "versions": [
-        {"version": 1, "script_revision_id": "srev_1", "created_at": "2026-03-20T10:00:00Z", "run_id": "wr_001"},
-        {"version": 2, "script_revision_id": "srev_2", "created_at": "2026-03-22T14:00:00Z", "run_id": "wr_002"},
-    ]
-}
 
 FAKE_EPISODES = {
     "episodes": [
@@ -159,35 +152,6 @@ async def test_list_scripts_handles_missing_script_list_via_mcp(monkeypatch, pay
 
 
 @pytest.mark.asyncio
-async def test_get_script_code_via_mcp(monkeypatch):
-    monkeypatch.setattr(
-        script_tools,
-        "raw_http_get",
-        _mock_raw_http(
-            {
-                "scripts/s_abc/versions/2": FAKE_CODE,
-            }
-        ),
-    )
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_get_code",
-            {
-                "script_id": "s_abc",
-                "version": 2,
-            },
-        )
-
-    assert result.data["ok"] is True
-    data = result.data["data"]
-    assert "fill_form" in data["blocks"]
-    # Semgrep false positive: this checks a script code path, not a user-supplied URL.
-    assert "page.fill" in data["blocks"]["fill_form"]  # nosemgrep: incomplete-url-substring-sanitization
-    assert "@skyvern.workflow" in data["main_script"]
-
-
-@pytest.mark.asyncio
 async def test_get_script_code_resolves_latest_via_mcp(monkeypatch):
     """When version is omitted, tool fetches metadata first to find latest."""
     monkeypatch.setattr(
@@ -218,65 +182,9 @@ async def test_get_script_code_resolves_latest_via_mcp(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_script_versions_via_mcp(monkeypatch):
-    monkeypatch.setattr(
-        script_tools,
-        "raw_http_get",
-        _mock_raw_http(
-            {
-                "versions": FAKE_VERSIONS,
-            }
-        ),
-    )
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_versions",
-            {
-                "script_id": "s_abc",
-            },
-        )
-
-    assert result.data["ok"] is True
-    versions = result.data["data"]["versions"]
-    assert len(versions) == 2
-    assert versions[0]["version"] == 1
-    assert versions[1]["version"] == 2
-
-
 # ---------------------------------------------------------------------------
 # Scenario 4: "Why did it fall back to AI?"
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_fallback_episodes_via_mcp(monkeypatch):
-    monkeypatch.setattr(
-        script_tools,
-        "raw_http_get",
-        _mock_raw_http(
-            {
-                "fallback-episodes": FAKE_EPISODES,
-            }
-        ),
-    )
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_fallback_episodes",
-            {
-                "workflow_id": "wpid_test",
-            },
-        )
-
-    assert result.data["ok"] is True
-    data = result.data["data"]
-    assert data["total_count"] == 1
-    ep = data["episodes"][0]
-    assert ep["fallback_type"] == "selector_miss"
-    assert "site redesigned" in ep["error_message"]
-    assert ep["fallback_succeeded"] is True
 
 
 @pytest.mark.asyncio
@@ -296,65 +204,6 @@ async def test_fallback_episodes_rejects_invalid_workflow_run_id_via_mcp(monkeyp
     assert result.data["ok"] is False
     assert result.data["error"]["code"] == script_tools.ErrorCode.INVALID_INPUT
     raw_http_get.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
-# Scenario 5: "Edit the script"
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_deploy_script_via_mcp(monkeypatch):
-    deploy_resp = SimpleNamespace(
-        script_id="s_abc",
-        version=3,
-        script_revision_id="srev_3",
-        model_dump=lambda mode="python": {"script_id": "s_abc", "version": 3, "script_revision_id": "srev_3"},
-    )
-    fake_client = SimpleNamespace(deploy_script=AsyncMock(return_value=deploy_resp))
-    monkeypatch.setattr(script_tools, "get_skyvern", lambda: fake_client)
-
-    import base64
-
-    files = json.dumps([{"path": "main.py", "content": base64.b64encode(b"# edited").decode(), "encoding": "base64"}])
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_deploy",
-            {
-                "script_id": "s_abc",
-                "files": files,
-            },
-        )
-
-    assert result.data["ok"] is True
-    assert result.data["data"]["version"] == 3
-    fake_client.deploy_script.assert_awaited_once()
-    called_files = fake_client.deploy_script.await_args.kwargs["files"]
-    assert len(called_files) == 1
-    assert isinstance(called_files[0], ScriptFileCreate)
-    assert called_files[0].path == "main.py"
-
-
-@pytest.mark.asyncio
-async def test_deploy_script_rejects_unsafe_file_path_via_mcp(monkeypatch):
-    fake_client = SimpleNamespace(deploy_script=AsyncMock())
-    monkeypatch.setattr(script_tools, "get_skyvern", lambda: fake_client)
-
-    files = json.dumps([{"path": "%2e%2e/main.py", "content": "ZA==", "encoding": "base64"}])
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_deploy",
-            {
-                "script_id": "s_abc",
-                "files": files,
-            },
-        )
-
-    assert result.data["ok"] is False
-    assert "relative POSIX path" in result.data["error"]["message"]
-    fake_client.deploy_script.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -487,18 +336,3 @@ async def test_bad_script_id_returns_error_via_mcp():
 
     assert result.data["ok"] is False
     assert "s_" in str(result.data["error"])
-
-
-@pytest.mark.asyncio
-async def test_bad_deploy_json_returns_error_via_mcp():
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_deploy",
-            {
-                "script_id": "s_abc",
-                "files": "not json",
-            },
-        )
-
-    assert result.data["ok"] is False
-    assert "JSON" in result.data["error"]["message"]

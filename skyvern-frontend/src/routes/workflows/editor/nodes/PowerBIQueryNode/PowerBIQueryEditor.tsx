@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { PowerBIAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { usePageSlots } from "@/store/PageSlots";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
@@ -48,7 +48,8 @@ function PowerBIQueryEditorBody({
     editable: data.editable,
   });
   const scopeReadOnly = useWorkflowScopeReadOnly();
-  const { powerBIDatasetPicker: DatasetPicker } = usePageSlots();
+  const { powerBIDatasetPicker: DatasetPicker, powerBIDaxAssist: DaxAssist } =
+    usePageSlots();
   const [showTemplate, setShowTemplate] = useState(
     () => data.datasetId.includes("{{") || data.datasetId.includes("{%"),
   );
@@ -72,13 +73,13 @@ function PowerBIQueryEditorBody({
           </Label>
           <HelpTooltip content="Choose a connected Power BI account with dataset-read access." />
         </div>
-        <CredentialSourceSelector
-          provider="powerbi"
+        <PowerBIAccountSelector
+          nodeId={blockId}
           credentialSource={data.credentialSource ?? "native"}
           connectionId={data.connectionId}
           disabled={!canEdit}
-          onChange={(credentialSource, connectionId) =>
-            update({ credentialSource, connectionId })
+          onChange={(connectionId) =>
+            update({ credentialSource: "native", connectionId })
           }
         />
       </div>
@@ -89,8 +90,12 @@ function PowerBIQueryEditorBody({
         </Label>
         {DatasetPicker ? (
           <DatasetPicker
+            credentialSource={data.credentialSource}
             connectionId={
-              data.credentialSource === "nango" ? data.connectionId : ""
+              data.credentialSource === "nango" ||
+              data.credentialSource === "native"
+                ? data.connectionId
+                : ""
             }
             value={data.datasetId}
             disabled={!canEdit}
@@ -124,6 +129,18 @@ function PowerBIQueryEditorBody({
           />
         ) : null}
       </div>
+
+      {DaxAssist ? (
+        <DaxAssist
+          credentialSource={data.credentialSource}
+          connectionId={data.connectionId}
+          datasetId={data.datasetId}
+          currentQuery={data.query}
+          maxRows={data.maxRows}
+          disabled={!canEdit}
+          onUse={(query) => update({ query })}
+        />
+      ) : null}
 
       <div className="space-y-2">
         <div className="flex gap-2">

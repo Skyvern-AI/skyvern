@@ -95,11 +95,31 @@ def _serialize_credential(cred: Any) -> dict[str, Any]:
         "credential_type": str(cred.credential_type),
     }
 
+    # Read defensively: the typed SDK model may not declare these yet.
+    for field in (
+        "vault_type",
+        "browser_profile_id",
+        "auto_profile_disabled",
+        "pin_saved_session_ip",
+        "run_sequentially",
+    ):
+        value = getattr(cred, field, None)
+        if value is not None:
+            data[field] = str(value) if field == "vault_type" else value
+    upstream_missing_at = getattr(cred, "upstream_missing_at", None)
+    if upstream_missing_at is not None:
+        data["upstream_missing_at"] = (
+            upstream_missing_at.isoformat() if hasattr(upstream_missing_at, "isoformat") else str(upstream_missing_at)
+        )
+
     # Serialize the credential metadata (no secrets)
     c = cred.credential
     if hasattr(c, "username"):
         data["username"] = c.username
         data["totp_type"] = str(c.totp_type) if hasattr(c, "totp_type") and c.totp_type else None
+        has_totp = getattr(c, "has_totp", None)
+        if has_totp is not None:
+            data["has_totp"] = has_totp
     elif hasattr(c, "last_four"):
         data["card_last_four"] = c.last_four
         data["card_brand"] = c.brand
@@ -620,7 +640,11 @@ async def skyvern_bitwarden_config_get() -> dict[str, Any]:
 async def skyvern_bitwarden_config_set(
     email: Annotated[str, Field(description="Bitwarden account email")],
 ) -> dict[str, Any]:
-    """Store the Bitwarden credential using BITWARDEN_MASTER_PASSWORD from the MCP server environment."""
+    """Store the Bitwarden credential using BITWARDEN_MASTER_PASSWORD from the MCP server environment.
+
+    Saving replaces the whole Bitwarden credential and removes any saved personal API key; to keep or add a key,
+    save it in Skyvern's Bitwarden settings.
+    """
     if has_api_key_override():
         return _request_scoped_provider_config_error("skyvern_bitwarden_config_set")
 
@@ -651,7 +675,15 @@ async def skyvern_bitwarden_config_set(
                 ),
             )
 
-    return make_result("skyvern_bitwarden_config_set", data=_safe_config_payload(data), timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_bitwarden_config_set",
+        data=_safe_config_payload(data),
+        timing_ms=timer.timing_ms,
+        warnings=[
+            "Saving replaces the whole Bitwarden credential and removes any saved personal API key; to keep or add a key, "
+            "save it in Skyvern's Bitwarden settings."
+        ],
+    )
 
 
 async def skyvern_bitwarden_config_clear() -> dict[str, Any]:

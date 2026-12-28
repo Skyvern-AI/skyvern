@@ -2,15 +2,20 @@ import asyncio
 import io
 import threading
 import zipfile
+from collections.abc import Callable
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from skyvern.config import settings
+from skyvern.forge.sdk.artifact.har_encryption import TASK_ARCHIVE_HAR_MEMBER, is_sealed, open_har
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
+from tests.unit.forge.sdk.artifact.storage.test_helpers import artifact_root
 
 
 def _step(step_id: str, order: int, task_id: str = "tsk_block") -> Step:
@@ -163,7 +168,13 @@ async def test_a_background_turn_flush_against_a_stalled_store_ends_at_its_deadl
 @pytest.mark.asyncio
 async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     monkeypatch: pytest.MonkeyPatch,
+    workflow_context_manager_factory: Callable[..., WorkflowContextManager],
 ) -> None:
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_HAR_FILES", False)
+    monkeypatch.setattr(
+        "skyvern.forge.sdk.artifact.manager.app.WORKFLOW_CONTEXT_MANAGER",
+        workflow_context_manager_factory(workflow_run_id="wr_archive"),
+    )
     manager = ArtifactManager()
     turn = _step("stp_turn_1", 1)
     manager.accumulate_llm_call_to_archive(step=turn, request=b"request")
@@ -186,17 +197,19 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
 
     monkeypatch.setattr(ArtifactManager, "_build_zip", staticmethod(_recording_build_zip))
     monkeypatch.setattr("skyvern.forge.sdk.artifact.manager._bundling_enabled", lambda: True)
+    archive_uri = "s3://artifacts/archive"
     monkeypatch.setattr(
         "skyvern.forge.sdk.artifact.manager.app.STORAGE",
-        SimpleNamespace(build_uri=lambda **kwargs: f"s3://artifacts/{kwargs['artifact_id']}", store_artifact=_store),
+        SimpleNamespace(build_uri=lambda **kwargs: archive_uri, store_artifact=_store),
     )
     monkeypatch.setattr("skyvern.forge.sdk.artifact.manager.app.DATABASE.artifacts.bulk_create_artifacts", _bulk_create)
 
     await manager.flush_step_archive(turn.step_id)
+    har = b'{"log":{"entries":[]}}'
     await manager.create_task_archive(
         step=turn,
         entries={
-            "browser_console.log": (ArtifactType.BROWSER_CONSOLE_LOG, b"console line"),
+            TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har),
             "trace.zip": (ArtifactType.TRACE, b"PK trace"),
         },
         workflow_run_id="wr_archive",
@@ -208,10 +221,40 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     # Same bytes as building on the loop: member names, order and compress types are unchanged.
     assert [data for _, data in stored] == [
         build_zip({"llm_request_0.json": b"request", "scrape.html": page}),
-        build_zip({"browser_console.log": b"console line", "trace.zip": b"PK trace"}),
+        build_zip({TASK_ARCHIVE_HAR_MEMBER: har, "trace.zip": b"PK trace"}),
     ]
     with zipfile.ZipFile(io.BytesIO(stored[1][1])) as zf:
         assert [(info.filename, info.compress_type) for info in zf.infolist()] == [
-            ("browser_console.log", zipfile.ZIP_DEFLATED),
+            (TASK_ARCHIVE_HAR_MEMBER, zipfile.ZIP_DEFLATED),
             ("trace.zip", zipfile.ZIP_STORED),
         ]
+
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_HAR_FILES", True)
+    monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", (artifact_root(),))
+    await manager.create_task_archive(
+        step=turn,
+        entries={
+            TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har),
+            "trace.zip": (ArtifactType.TRACE, b"PK trace"),
+        },
+        workflow_run_id="wr_archive",
+    )
+    with zipfile.ZipFile(io.BytesIO(stored[-1][1])) as zf:
+        assert zf.read("trace.zip") == b"PK trace"
+        har_member = zf.read(TASK_ARCHIVE_HAR_MEMBER)
+        assert is_sealed(har_member)
+        assert open_har(har_member, organization_id=turn.organization_id, uri=archive_uri) == har
+
+    monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", ())
+    await manager.create_task_archive(
+        step=turn,
+        entries={
+            TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har),
+            "trace.zip": (ArtifactType.TRACE, b"PK trace"),
+        },
+    )
+    with zipfile.ZipFile(io.BytesIO(stored[-1][1])) as zf:
+        assert zf.namelist() == ["trace.zip"]
+    stored.clear()
+    await manager.create_task_archive(step=turn, entries={TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har)})
+    assert not stored

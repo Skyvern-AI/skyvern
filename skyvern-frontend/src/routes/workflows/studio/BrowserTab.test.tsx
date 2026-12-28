@@ -73,11 +73,10 @@ vi.mock("../hooks/useDebugSessionQuery", () => ({
 vi.mock("../hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: () => ({ data: mocks.runs, isPending: false }),
 }));
-vi.mock("@/hooks/useRuntimeConfig", () => ({
-  useBrowserStreamingMode: () => ({ browserStreamingMode: "vnc" }),
-  useStreamTransport: () => ({
-    streamTransport: mocks.streamExternal ? null : "vnc",
+vi.mock("@/hooks/useExternalBrowserSession", () => ({
+  useExternalBrowserSession: () => ({
     isExternal: mocks.streamExternal,
+    isLookupPending: false,
   }),
 }));
 vi.mock("posthog-js/react", () => ({
@@ -88,9 +87,6 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
 }));
 vi.mock("@/routes/streaming/StreamDiagnostics", () => ({
   EXTERNAL_BROWSER_DIAGNOSTIC: { title: "external" },
-  StreamModeBadge: ({ mode }: { mode: string }) => (
-    <span data-testid="stream-mode-badge">{mode}</span>
-  ),
   StreamStatusPanel: ({
     diagnostic,
   }: {
@@ -252,8 +248,7 @@ function renderBrowserPane(initialPath: string) {
       <TooltipProvider delayDuration={0}>
         <StudioShellContext.Provider
           value={{
-            copilotPortalEl: null,
-            panelPortalEl: null,
+            emberPortalEl: null,
             setEditorStreamSlot: () => {},
             setBrowserStreamSlot,
             setRunStreamSlot: () => {},
@@ -294,7 +289,7 @@ function LocationProbe() {
   return <div data-testid="location-search">{location.search}</div>;
 }
 
-const STUDIO_PATH = "/workflows/wpid_test/studio?panes=copilot,browser";
+const STUDIO_PATH = "/workflows/wpid_test/studio?panes=ember,browser";
 
 beforeEach(() => {
   useStudioBrowserStore.setState(initialBrowserState, true);
@@ -416,7 +411,9 @@ describe("BrowserTab view machine", () => {
     rerenderPane();
     expectLive();
     expect(
-      screen.getByText("The browser reconnects when the next attempt starts."),
+      screen.getByText(
+        "The live view reconnects when the next attempt starts.",
+      ),
     ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
@@ -457,7 +454,8 @@ describe("BrowserTab view machine", () => {
     ];
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&active=wrb_historical`);
 
-    const retryMessage = "The browser reconnects when the next attempt starts.";
+    const retryMessage =
+      "The live view reconnects when the next attempt starts.";
     expect(screen.queryByText(retryMessage)).toBeNull();
     expect(
       JSON.parse(
@@ -576,7 +574,7 @@ describe("BrowserTab view machine", () => {
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
   });
 
-  it("keeps a finished Copilot-focused run that ran in the debug session on the live debug browser", () => {
+  it("keeps a finished Ember-focused run that ran in the debug session on the live debug browser", () => {
     seedRun({ status: Status.Completed, browserSessionId: "pbs_test" });
     mocks.timeline = [
       buildBlockItem(
@@ -586,50 +584,50 @@ describe("BrowserTab view machine", () => {
       ),
     ];
     mocks.debugSession = { browser_session_id: "pbs_test" };
-    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=copilot`);
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember`);
 
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
     expect(screen.queryByTestId("hero-recording")).toBeNull();
     expect(screen.queryByTestId("hero-screenshot")).toBeNull();
   });
 
-  it("replays a finished Copilot-focused run that ran in its own browser", () => {
+  it("replays a finished Ember-focused run that ran in its own browser", () => {
     seedRun({
       status: Status.Completed,
       browserSessionId: "pbs_run",
       recordingUrl: "https://r.test/1.mp4",
     });
     mocks.debugSession = { browser_session_id: "pbs_test" };
-    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=copilot`);
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember`);
 
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
     expect(screen.queryByTestId("browser-pane-stream-slot")).toBeNull();
   });
 
-  it("shows the debug browser live while Copilot works in it over a failed run", () => {
+  it("shows the debug browser live while Ember works in it over a failed run", () => {
     seedRun({
       status: Status.Failed,
       browserSessionId: "pbs_run",
       recordingUrl: "https://r.test/1.mp4",
     });
     mocks.debugSession = { browser_session_id: "pbs_test" };
-    useStudioBrowserStore.setState({ copilotTurnActive: true });
+    useStudioBrowserStore.setState({ emberTurnActive: true });
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=pbs_test`);
 
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
     expect(screen.queryByTestId("run-live-stream")).toBeNull();
   });
 
-  it("names Copilot's browser while the run it focused is not finished", () => {
+  it("names Ember's browser while the run it focused is not finished", () => {
     seedRun({ status: Status.Running, browserSessionId: "pbs_run" });
     mocks.debugSession = { browser_session_id: "pbs_test" };
-    useStudioBrowserStore.setState({ copilotTurnActive: true });
+    useStudioBrowserStore.setState({ emberTurnActive: true });
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=pbs_test`);
 
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
     expect(
       screen
-        .getByRole("button", { name: "Copilot browser" })
+        .getByRole("button", { name: "Ember browser" })
         .getAttribute("aria-pressed"),
     ).toBe("true");
   });
@@ -638,7 +636,7 @@ describe("BrowserTab view machine", () => {
     ["names a browser the studio cannot show", "pbs_other", true],
     ["is left over from a turn that is no longer running", "pbs_test", false],
   ])(
-    "keeps the failed run's replay when the Copilot pin %s",
+    "keeps the failed run's replay when the Ember pin %s",
     (_case, pinned, turnActive) => {
       seedRun({
         status: Status.Failed,
@@ -646,7 +644,7 @@ describe("BrowserTab view machine", () => {
         recordingUrl: "https://r.test/1.mp4",
       });
       mocks.debugSession = { browser_session_id: "pbs_test" };
-      useStudioBrowserStore.setState({ copilotTurnActive: turnActive });
+      useStudioBrowserStore.setState({ emberTurnActive: turnActive });
       renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=${pinned}`);
 
       expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
@@ -655,7 +653,7 @@ describe("BrowserTab view machine", () => {
     },
   );
 
-  it("streams a finished run's own browser while Copilot inspects it there", async () => {
+  it("streams a finished run's own browser while Ember inspects it there", async () => {
     seedRun({
       status: Status.Failed,
       browserSessionId: "pbs_run",
@@ -666,7 +664,7 @@ describe("BrowserTab view machine", () => {
       browser_session_id: "pbs_run",
       completed_at: null,
     };
-    useStudioBrowserStore.setState({ copilotTurnActive: true });
+    useStudioBrowserStore.setState({ emberTurnActive: true });
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=pbs_run`);
 
     await waitFor(() =>
@@ -682,7 +680,7 @@ describe("BrowserTab view machine", () => {
     ).toBe("true");
   });
 
-  it("keeps the replay when Copilot names a finished run's browser that has closed", async () => {
+  it("keeps the replay when Ember names a finished run's browser that has closed", async () => {
     seedRun({
       status: Status.Failed,
       browserSessionId: "pbs_run",
@@ -693,7 +691,7 @@ describe("BrowserTab view machine", () => {
       browser_session_id: "pbs_run",
       completed_at: "2026-09-24T12:05:00",
     };
-    useStudioBrowserStore.setState({ copilotTurnActive: true });
+    useStudioBrowserStore.setState({ emberTurnActive: true });
     const { queryClient } = renderBrowserPane(
       `${STUDIO_PATH}&wr=wr_1&wrs=pbs_run`,
     );
@@ -710,7 +708,7 @@ describe("BrowserTab view machine", () => {
   it("shows the inspected step's screenshot when ?active= is set", () => {
     seedRun({ status: Status.Completed });
     mocks.debugSession = { browser_session_id: "pbs_test" };
-    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=copilot&active=act_1`);
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember&active=act_1`);
 
     const shot = screen.getByTestId("hero-screenshot");
     expect(JSON.parse(shot.getAttribute("data-selection") ?? "{}")).toEqual({
@@ -912,7 +910,7 @@ describe("BrowserTab view machine", () => {
     expect(screen.queryByTestId("run-live-stream")).toBeNull();
   });
 
-  it("says the browser is starting only until the run names one, in header and body alike", () => {
+  it("says the browser is starting only until the run names one, in header and body alike", async () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     seedRun({ status: Status.Created });
     const { unmount } = renderBrowserPane(STUDIO_PATH);
@@ -928,7 +926,7 @@ describe("BrowserTab view machine", () => {
     unmount();
 
     seedRun({ status: Status.Created, browserSessionId: "pbs_run" });
-    renderBrowserPane(STUDIO_PATH);
+    const { unmount: unmountReady } = renderBrowserPane(STUDIO_PATH);
     expect(screen.getByTestId("stream-status").textContent).toContain(
       "Browser ready",
     );
@@ -938,6 +936,37 @@ describe("BrowserTab view machine", () => {
     expect(
       screen.getByTestId("browser-pane-live-status").querySelector("svg"),
     ).toBeNull();
+    unmountReady();
+
+    // An Ember test getting its own browser replaces the previous run's
+    // recording and the debug browser until the run it started has loaded.
+    seedRun({
+      status: Status.Completed,
+      recordingUrl: "https://example.com/recording.webm",
+    });
+    useStudioBrowserStore.setState({
+      emberTurnActive: true,
+      emberTestStart: { workflowRunId: null },
+    });
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember`);
+    expect(screen.getByTestId("stream-status").textContent).toContain(
+      "Starting the browser",
+    );
+    expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
+      "Starting the browser",
+    );
+    expect(screen.queryByTestId("browser-pane-stream-slot")).toBeNull();
+    expect(screen.queryByTestId("hero-recording")).toBeNull();
+
+    act(() =>
+      useStudioBrowserStore.setState({
+        emberTestStart: { workflowRunId: "wr_1" },
+      }),
+    );
+    await waitFor(() =>
+      expect(useStudioBrowserStore.getState().emberTestStart).toBeNull(),
+    );
+    expect(screen.queryByText("Starting the browser")).toBeNull();
   });
 
   it("offers no record button in the studio browser header", () => {
@@ -1117,14 +1146,14 @@ describe("BrowserTab view machine", () => {
 });
 
 describe("BrowserTab pills and selection sync", () => {
-  it("keeps explicit view controls authoritative during Copilot focus", () => {
+  it("keeps explicit view controls authoritative during Ember focus", () => {
     seedRun({
       status: Status.Completed,
       browserSessionId: "pbs_test",
       recordingUrl: "https://r.test/1.mp4",
     });
     mocks.debugSession = { browser_session_id: "pbs_test" };
-    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=copilot`);
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember`);
 
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
 
@@ -1134,7 +1163,7 @@ describe("BrowserTab pills and selection sync", () => {
     fireEvent.click(screen.getByRole("button", { name: "Recording" }));
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Debug browser" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run browser" }));
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
   });
 
@@ -1259,13 +1288,6 @@ describe("BrowserTab pills and selection sync", () => {
 
     expect(screen.getByRole("button", { name: "Live" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Debug browser" })).toBeNull();
-  });
-});
-
-describe("stream-mode badge", () => {
-  it("does not show the transport badge in the browser pane", () => {
-    renderBrowserPane(STUDIO_PATH);
-    expect(screen.queryByTestId("stream-mode-badge")).toBeNull();
   });
 });
 

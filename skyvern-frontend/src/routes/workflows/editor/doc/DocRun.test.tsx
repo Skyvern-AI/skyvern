@@ -1,182 +1,17 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { Status } from "@/api/types";
 import { useBlockPlayRegistry } from "@/store/BlockPlayRegistryStore";
-import type { WorkflowRunBlock } from "../../types/workflowRunTypes";
 import type { WorkflowBlockNode } from "../nodes";
 import { getDocStepSummary } from "./docStepRegistry";
 import { DocConditional } from "./DocConditional";
 import { WorkflowDocActionsContext } from "./WorkflowDocActionsContext";
 import type { DocItem } from "./buildDocTree";
 import { DocRunStepButton } from "./DocRunStepButton";
-import { DocStepResult } from "./DocStepResult";
-import { DocScope } from "./DocScope";
-
-const docRun = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
-vi.mock("./useDocRun", () => ({
-  useDocRun: () => ({
-    loopsByLabel: new Map(),
-    blockRun: false,
-    unknownLabels: new Set<string>(),
-    ...docRun.current,
-  }),
-}));
-
-function block(overrides: Partial<WorkflowRunBlock>): WorkflowRunBlock {
-  return {
-    workflow_run_block_id: "wrb_1",
-    workflow_run_id: "wr_1",
-    parent_workflow_run_block_id: null,
-    block_type: "extraction",
-    label: "get_invoices",
-    status: Status.Completed,
-    duration: 9,
-    failure_reason: null,
-    actions: null,
-    output: { extracted_information: [{ n: 1 }, { n: 2 }, { n: 3 }] },
-    ...overrides,
-  } as WorkflowRunBlock;
-}
-
-function renderResult(b: WorkflowRunBlock, live = false) {
-  docRun.current = {
-    runId: "wr_1",
-    run: { downloaded_file_urls: [] },
-    blocksByLabel: new Map([[b.label as string, b]]),
-    live,
-  };
-  return render(
-    <QueryClientProvider client={new QueryClient()}>
-      <MemoryRouter>
-        <DocStepResult label={b.label as string} />
-      </MemoryRouter>
-    </QueryClientProvider>,
-  );
-}
 
 afterEach(() => {
   useBlockPlayRegistry.setState({ handles: {} });
-});
-
-describe("DocStepResult", () => {
-  it("says a step of a live run is waiting, and draws no screenshot box before a capture exists", () => {
-    docRun.current = {
-      runId: "wr_1",
-      run: { downloaded_file_urls: [] },
-      blocksByLabel: new Map([
-        [
-          "running_step",
-          block({ label: "running_step", status: Status.Running }),
-        ],
-      ]),
-      live: true,
-    };
-    const ui = (label: string) => (
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <DocStepResult label={label} />
-        </MemoryRouter>
-      </QueryClientProvider>
-    );
-    const waiting = render(ui("later_step"));
-    expect(screen.getByText("Waiting to run")).toBeTruthy();
-    waiting.unmount();
-    const running = render(ui("running_step"));
-    expect(screen.getByText("Running…")).toBeTruthy();
-    const box = running.container.querySelector<HTMLElement>(
-      "[data-testid=doc-step-live-thumbnail]",
-    );
-    expect(box === null || box.hidden).toBe(true);
-  });
-
-  it("shows nothing for a step an earlier run cannot speak for, even if that run failed it", () => {
-    renderResult(block({ status: Status.Failed, failure_reason: "old error" }));
-    expect(screen.getByTestId("doc-step-result")).toBeTruthy();
-    cleanup();
-    docRun.current = {
-      ...docRun.current,
-      unknownLabels: new Set(["get_invoices"]),
-    };
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <DocStepResult label="get_invoices" />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    expect(screen.queryByTestId("doc-step-result")).toBeNull();
-  });
-
-  it("shows a Stop step that stopped the run as done, not failed", () => {
-    renderResult(
-      block({
-        block_type: "terminate",
-        label: "stop_here",
-        status: Status.Terminated,
-        failure_reason:
-          "terminate block terminated. Reason: Nothing more to do",
-        output: null,
-      }),
-    );
-    const line = screen.getByText(/^Stopped/);
-    expect(line.className).not.toContain("text-destructive");
-  });
-
-  it("draws a step of a run still going elsewhere as running, not stopped", () => {
-    renderResult(block({ status: Status.Running }), true);
-    expect(screen.queryByText(/^Stopped/)).toBeNull();
-    expect(screen.queryByText(/Not reached/)).toBeNull();
-  });
-
-  it("states the outcome with its duration, links to the real run page and expands to the output", () => {
-    renderResult(block({}));
-    expect(screen.getByText("Found 3 items · 9s")).toBeTruthy();
-    expect(
-      screen.getByRole("link", { name: /open run/i }).getAttribute("href"),
-    ).toBe("/runs/wr_1");
-    expect(screen.queryByText("extracted_information")).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: /show result of get_invoices/i }),
-    );
-    expect(screen.getByText("extracted_information")).toBeTruthy();
-  });
-
-  it("shows the failure reason on a failed step and renders nothing for a step with no run row", () => {
-    const { container } = renderResult(
-      block({
-        status: Status.Failed,
-        failure_reason:
-          "Failed to create browser context. Executable missing at /opt/x/chrome\n+----+\n| Looks like it was just installed |\n+----+",
-      }),
-    );
-    expect(
-      screen.getByText(/^Failed: Failed to create browser context/),
-    ).toBeTruthy();
-    expect(screen.queryByText(/opt\/x\/chrome/)).toBeNull();
-    docRun.current = {
-      runId: "wr_1",
-      run: undefined,
-      blocksByLabel: new Map(),
-      live: false,
-    };
-    const empty = render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <DocStepResult label="other" />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    expect(
-      empty.container.querySelector("[data-testid=doc-step-result]"),
-    ).toBeNull();
-    expect(
-      container.querySelector("[data-testid=doc-step-result]"),
-    ).toBeTruthy();
-  });
 });
 
 vi.mock("../nodes/components/NodeHeader", () => ({
@@ -262,7 +97,7 @@ describe("getDocStepSummary wait", () => {
   });
 });
 
-describe("DocConditional on a run", () => {
+describe("DocConditional branches", () => {
   const conditional = {
     id: "c1",
     type: "conditional",
@@ -282,166 +117,31 @@ describe("DocConditional on a run", () => {
     nodeId: "c1",
     branches: [branch("b_if", "if"), branch("b_else", "otherwise")],
   } as unknown as Extract<DocItem, { kind: "conditional" }>;
-  const renderConditional = (
-    executed: string | null | undefined,
-    openBranch?: string,
-    opts: { skippedSteps?: number; edited?: boolean } = {},
-  ) => {
-    const shown = {
-      ...item,
-      branches: item.branches.map((b) =>
-        b.kind === "if" ? { ...b, stepCount: opts.skippedSteps ?? 0 } : b,
-      ),
-    } as typeof item;
-    docRun.current = {
-      runId: executed === undefined ? null : "wr_1",
-      blocksByLabel:
-        executed === undefined
-          ? new Map()
-          : new Map([
-              [
-                "check_box",
-                block({
-                  label: "check_box",
-                  block_type: "conditional",
-                  executed_branch_id: executed,
-                }),
-              ],
-            ]),
-      live: false,
-      unknownLabels: new Set(opts.edited ? ["check_box"] : []),
-    };
-    return render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <WorkflowDocActionsContext.Consumer>
-            {(actions) => (
-              <WorkflowDocActionsContext.Provider
-                value={{ ...actions, selectedBranch: () => openBranch }}
-              >
-                <DocConditional
-                  node={conditional}
-                  item={shown}
-                  byId={new Map()}
-                  editable={false}
-                  renderChildren={() => null}
-                />
-              </WorkflowDocActionsContext.Provider>
-            )}
-          </WorkflowDocActionsContext.Consumer>
-        </MemoryRouter>
-      </QueryClientProvider>,
+  const renderConditional = (openBranch?: string) =>
+    render(
+      <WorkflowDocActionsContext.Consumer>
+        {(actions) => (
+          <WorkflowDocActionsContext.Provider
+            value={{ ...actions, selectedBranch: () => openBranch }}
+          >
+            <DocConditional
+              node={conditional}
+              item={item}
+              byId={new Map()}
+              editable={false}
+              renderChildren={() => null}
+            />
+          </WorkflowDocActionsContext.Provider>
+        )}
+      </WorkflowDocActionsContext.Consumer>,
     );
-  };
   const tab = (name: RegExp) => screen.getByRole("tab", { name });
 
-  it("opens and marks the branch the run took", () => {
+  it("opens the branch the user picked, else the first", () => {
+    renderConditional();
+    expect(tab(/^if/i).getAttribute("aria-selected")).toBe("true");
+    cleanup();
     renderConditional("b_else");
     expect(tab(/otherwise/i).getAttribute("aria-selected")).toBe("true");
-    expect(tab(/otherwise/i).textContent).toMatch(/ran/);
-    expect(tab(/^if/i).textContent).not.toMatch(/ran/);
   });
-
-  it("says in plain words which branch was taken and that the other's steps were skipped", () => {
-    renderConditional("b_else", "b_if", { skippedSteps: 2 });
-    expect(screen.getByTestId("doc-step-result").textContent).toMatch(
-      /Took Otherwise/,
-    );
-    expect(screen.getByTestId("doc-branch-skipped").textContent).toBe(
-      "No, so these steps were skipped",
-    );
-  });
-
-  it("drops the ran badge and both plain-words lines once the conditional is edited since the run", () => {
-    renderConditional("b_else", "b_if", { skippedSteps: 2, edited: true });
-    expect(screen.queryByTestId("doc-step-result")).toBeNull();
-    expect(screen.queryByTestId("doc-branch-skipped")).toBeNull();
-    expect(screen.queryByText("ran")).toBeNull();
-  });
-
-  it("finds the branch by the steps that ran when the run predates a save", () => {
-    const tick = {
-      id: "t1",
-      type: "navigation",
-      data: { label: "tick_on" },
-    } as unknown as WorkflowBlockNode;
-    docRun.current = {
-      runId: "wr_1",
-      blocksByLabel: new Map([
-        [
-          "check_box",
-          block({
-            label: "check_box",
-            block_type: "conditional",
-            executed_branch_id: "old_id",
-          }),
-        ],
-        ["tick_on", block({ label: "tick_on" })],
-      ]),
-      live: false,
-    };
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <DocConditional
-            node={conditional}
-            item={
-              {
-                ...item,
-                branches: [
-                  item.branches[0]!,
-                  {
-                    ...item.branches[1]!,
-                    children: [{ kind: "step", nodeId: "t1" }],
-                  },
-                ],
-              } as typeof item
-            }
-            byId={new Map([["t1", tick]])}
-            editable={false}
-            renderChildren={() => null}
-          />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    expect(tab(/otherwise/i).getAttribute("aria-selected")).toBe("true");
-  });
-
-  it("does not guess a branch for a run that recorded none", () => {
-    renderConditional(null);
-    expect(tab(/^if/i).getAttribute("aria-selected")).toBe("true");
-    expect(screen.queryByText("ran")).toBeNull();
-  });
-
-  it("opens the first branch when there is no run", () => {
-    renderConditional(undefined);
-    expect(tab(/^if/i).getAttribute("aria-selected")).toBe("true");
-    expect(screen.queryByText("ran")).toBeNull();
-  });
-});
-
-it("shows the run result of an executed step in a read-only region", () => {
-  docRun.current = {
-    runId: "wr_1",
-    run: { downloaded_file_urls: [] },
-    blocksByLabel: new Map([["get_invoices", block({})]]),
-    live: false,
-  };
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <MemoryRouter>
-        <DocScope
-          items={[
-            {
-              kind: "unplaced",
-              nodeIds: ["n1"],
-              readOnlyReason: "Edit these steps in Visual",
-            } as DocItem,
-          ]}
-          byId={new Map([["n1", stepNode]])}
-        />
-      </MemoryRouter>
-    </QueryClientProvider>,
-  );
-  expect(screen.getByText("Found 3 items · 9s")).toBeTruthy();
 });

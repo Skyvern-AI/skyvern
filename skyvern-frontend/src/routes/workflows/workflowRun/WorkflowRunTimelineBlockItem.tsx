@@ -15,12 +15,24 @@ import {
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { InlineMarkdown } from "@/components/AgentMarkdown";
 import { statusIsFinalized } from "@/routes/tasks/types";
-import { formatDuration, toDuration } from "@/routes/workflows/utils";
-import { getWebSearchResultSummary } from "./blockResult";
+import { formatSeconds } from "@/util/timeFormat";
 import { StatusDot } from "./StatusDot";
 import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
+import { ToolCallIcon } from "../editor/nodes/AgentStepNode/ToolCallIcon";
+import {
+  type AgentStepTrailEntry,
+  agentStepCallActions,
+  agentStepTrail,
+  toolCallSummary,
+  toolCallTitle,
+} from "../studio/agentStepTrail";
+import {
+  useAgentStepOwnsSelectedCall,
+  useSelectAgentStepCall,
+  useSelectedAgentStepCall,
+} from "../studio/useAgentStepTrail";
 import { actionTypeIcons as timelineActionIcons } from "../components/actionTypeIcons";
 import { getActionDisplayStatus } from "../components/actionStatus";
 import {
@@ -30,8 +42,6 @@ import {
   isThoughtItem,
   isWorkflowRunBlock,
   ObserverThought,
-  gmailSendOutcomeSummary,
-  readGmailSendOutput,
   WorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "../types/workflowRunTypes";
@@ -56,6 +66,12 @@ import {
   type UnexecutedDefinedBlock,
 } from "./workflowTimelineUtils";
 import { WorkflowRunTimelineUnexecutedBlockItem } from "./WorkflowRunTimelineUnexecutedBlockItem";
+import {
+  timelineItemsContainBlockId,
+  useTimelineAutoRevealBlockId,
+  useTimelineFollowsLive,
+  useTimelineRevealsSelection,
+} from "./timelineRevealContext";
 
 type SkippedBranchGroup = {
   key: string;
@@ -85,11 +101,13 @@ type Props = {
   renderThoughts?: boolean;
   finallyBlockLabel?: string | null;
   workflowRunIsFinalized?: boolean;
+  hideActionIndex?: boolean;
+  // The agent step call that ran this block: the row selects that call and carries its title.
+  agentStepCall?: { title: string; select: () => void };
 };
 
 type LoopIterationGroup = {
   index: number | null;
-  currentValue: string | null;
   items: Array<WorkflowRunTimelineItem>;
 };
 
@@ -114,6 +132,23 @@ function prefersReducedMotion(): boolean {
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
   );
+}
+
+// scrollIntoView would also scroll the pane around the list and push what stands above it out of view.
+function scrollRowIntoList(row: HTMLElement | null) {
+  const list = row?.closest("[data-radix-scroll-area-viewport]");
+  if (!row || !list) return;
+  const rowBox = row.getBoundingClientRect();
+  const listBox = list.getBoundingClientRect();
+  const offset =
+    rowBox.top < listBox.top
+      ? rowBox.top - listBox.top
+      : Math.max(rowBox.bottom - listBox.bottom, 0);
+  if (offset === 0) return;
+  list.scrollBy({
+    top: offset,
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+  });
 }
 
 function IndentRails({ depth }: { depth: number }) {
@@ -155,7 +190,7 @@ function getRecordedActionMeta(action: ActionsApiResponse): {
 function formatActionDurationMs(durationMs: number): string {
   const seconds = durationMs / 1000;
   if (seconds >= 60) {
-    return formatDuration(toDuration(seconds));
+    return formatSeconds(seconds);
   }
   return `${seconds.toFixed(1).replace(/\.0$/, "")}s`;
 }
@@ -240,69 +275,6 @@ function getCodeActionRowPresentation(
   };
 }
 
-function countSchemaFields(value: WorkflowRunBlock["data_schema"]): number {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return 0;
-  const properties = "properties" in value ? value.properties : null;
-  if (
-    properties &&
-    typeof properties === "object" &&
-    !Array.isArray(properties)
-  ) {
-    return Object.keys(properties).length;
-  }
-  return Object.keys(value).length;
-}
-
-function getTimelineDescriptor(block: WorkflowRunBlock): string {
-  const description = normalizeInlineText(block.description);
-
-  if (block.block_type === WorkflowBlockTypes.Code) {
-    return (
-      description ??
-      normalizeInlineText(block.prompt) ??
-      normalizeInlineText(block.instructions) ??
-      "Code block"
-    );
-  }
-
-  const explicit =
-    description ??
-    normalizeInlineText(block.navigation_goal) ??
-    normalizeInlineText(block.data_extraction_goal) ??
-    normalizeInlineText(block.prompt) ??
-    normalizeInlineText(block.instructions) ??
-    normalizeInlineText(block.url);
-
-  if (explicit) return explicit;
-
-  if (block.block_type === "extraction") {
-    const fieldCount = countSchemaFields(block.data_schema);
-    if (fieldCount > 0) {
-      return `Extract ${fieldCount} ${fieldCount === 1 ? "field" : "fields"}`;
-    }
-  }
-
-  if (block.block_type === "for_loop") {
-    const valueCount = Array.isArray(block.loop_values)
-      ? block.loop_values.length
-      : 0;
-    return valueCount > 0
-      ? `Loop over ${valueCount} ${valueCount === 1 ? "value" : "values"}`
-      : "Loop over values";
-  }
-
-  if (block.block_type === "while_loop") {
-    return "Repeat while condition passes";
-  }
-
-  if (block.block_type === "conditional") {
-    const expression = normalizeInlineText(block.executed_branch_expression);
-    return expression ? `Branch on ${expression}` : "Branch on a condition";
-  }
-
-  return `${workflowBlockTitle[block.block_type]} block`;
-}
-
 function getLoopIterationGroups(
   items: Array<WorkflowRunTimelineItem>,
 ): Array<LoopIterationGroup> {
@@ -311,7 +283,6 @@ function getLoopIterationGroups(
 
   items.forEach((item) => {
     const currentIndex = isBlockItem(item) ? item.block.current_index : null;
-    const currentValue = isBlockItem(item) ? item.block.current_value : null;
 
     if (currentIndex === null) {
       unknownItems.push(item);
@@ -322,14 +293,10 @@ function getLoopIterationGroups(
     if (!groupsByKey.has(groupKey)) {
       groupsByKey.set(groupKey, {
         index: currentIndex,
-        currentValue,
         items: [],
       });
     }
     const group = groupsByKey.get(groupKey)!;
-    if (!group.currentValue && currentValue) {
-      group.currentValue = currentValue;
-    }
     group.items.push(item);
   });
 
@@ -349,7 +316,6 @@ function getLoopIterationGroups(
     } else {
       groupsByKey.set("index-0", {
         index: 0,
-        currentValue: null,
         items: unknownItems,
       });
     }
@@ -361,6 +327,15 @@ function getLoopIterationGroups(
     if (right.index === null) return 1;
     return left.index - right.index;
   });
+}
+
+function getActiveElementKey(
+  activeItem: WorkflowRunOverviewActiveElement,
+): string | null {
+  if (isWorkflowRunBlock(activeItem)) return activeItem.workflow_run_block_id;
+  if (isAction(activeItem)) return activeItem.action_id;
+  if (isObserverThought(activeItem)) return activeItem.thought_id;
+  return activeItem;
 }
 
 function timelineItemsContainActiveElement(
@@ -488,6 +463,113 @@ function TimelineSubItems({
   );
 }
 
+function AgentStepCallRow({
+  agentStep,
+  entry,
+  depth,
+  activeItem,
+  onActionClick,
+  workflowRunIsFinalized,
+}: {
+  agentStep: WorkflowRunBlock;
+  entry: AgentStepTrailEntry;
+  depth: number;
+  activeItem: WorkflowRunOverviewActiveElement;
+  onActionClick: (action: ActionItem) => void;
+  workflowRunIsFinalized?: boolean;
+}) {
+  const selectCall = useSelectAgentStepCall();
+  const selectedCall = useSelectedAgentStepCall();
+  const isSelected =
+    selectedCall?.workflowRunBlockId === agentStep.workflow_run_block_id &&
+    selectedCall.index === entry.call.index;
+  const title = toolCallTitle(entry.call);
+  const summary = toolCallSummary(entry.call);
+  const callActions = useMemo(
+    () => agentStepCallActions(agentStep, entry.call).reverse(),
+    [agentStep, entry.call],
+  );
+  return (
+    <>
+      <div className="flex min-h-[28px] items-stretch text-xs">
+        <IndentRails depth={depth} />
+        <div
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-1 pr-1.5 hover:bg-muted/60",
+            isSelected && "bg-slate-elevation4 dark:bg-slate-800",
+          )}
+          style={railHighlightStyle}
+        >
+          <div className="size-4 shrink-0" />
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              selectCall(agentStep, entry);
+            }}
+            aria-pressed={isSelected}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40"
+          >
+            <StatusDot status={entry.status} isFinalized={!entry.running} />
+            <span aria-hidden className="shrink-0">
+              <ToolCallIcon
+                tool={entry.call.tool}
+                blockType={entry.call.block_type}
+                className="size-3.5 text-tertiary-foreground"
+              />
+            </span>
+            <span className="w-7 shrink-0 text-[10px] tabular-nums text-muted-foreground dark:text-slate-500">
+              #{entry.call.index}
+            </span>
+            <span className="min-w-0 max-w-[12rem] truncate text-foreground dark:text-slate-200">
+              {title}
+            </span>
+            {summary && (
+              <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
+                {TIMELINE_DESCRIPTOR_SEPARATOR} {summary}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+      <TimelineActionRows
+        block={{ ...agentStep, actions: callActions }}
+        activeItem={isSelected ? null : activeItem}
+        depth={depth + 1}
+        codeSteps={[]}
+        onActionClick={onActionClick}
+        workflowRunIsFinalized={workflowRunIsFinalized}
+        hideIndex
+      />
+    </>
+  );
+}
+
+function AgentStepBlockCall({
+  agentStep,
+  entry,
+  child,
+  ...props
+}: Omit<Props, "block" | "subItems" | "agentStepCall"> & {
+  agentStep: WorkflowRunBlock;
+  entry: AgentStepTrailEntry;
+  child: NonNullable<AgentStepTrailEntry["child"]>;
+}) {
+  const selectCall = useSelectAgentStepCall();
+  return (
+    <WorkflowRunTimelineBlockItem
+      {...props}
+      block={child.block}
+      subItems={child.children}
+      hideActionIndex
+      agentStepCall={{
+        title: toolCallTitle(entry.call),
+        select: () => selectCall(agentStep, entry),
+      }}
+    />
+  );
+}
+
 type TimelineActionRowsProps = {
   block: WorkflowRunBlock;
   activeItem: WorkflowRunOverviewActiveElement;
@@ -495,6 +577,8 @@ type TimelineActionRowsProps = {
   codeSteps: Array<CodeBlockStep>;
   onActionClick: (action: ActionItem) => void;
   workflowRunIsFinalized?: boolean;
+  // Rows under an agent step's calls go unnumbered, so the calls keep the only numbered sequence.
+  hideIndex?: boolean;
 };
 
 function TimelineActionRows({
@@ -504,6 +588,7 @@ function TimelineActionRows({
   codeSteps,
   onActionClick,
   workflowRunIsFinalized,
+  hideIndex = false,
 }: TimelineActionRowsProps) {
   const actions = block.actions ?? [];
   const actionsTopDown = [...actions].reverse();
@@ -575,7 +660,7 @@ function TimelineActionRows({
                   {icon}
                 </span>
                 <span className="w-7 shrink-0 text-[10px] tabular-nums text-muted-foreground dark:text-slate-500">
-                  #{displayIndex}
+                  {!hideIndex && `#${displayIndex}`}
                 </span>
                 {tone === "error" ? (
                   <span className="shrink-0 text-[10px] text-rose-700 dark:text-rose-300">
@@ -764,9 +849,9 @@ type TimelineSkippedStepRowsProps = {
 };
 
 // Negative-space sibling of TimelineActionRows: when a code block fails partway,
-// its definition steps after the failure point never ran. Mirror the block-level
-// "didn't run" treatment (WorkflowRunTimelineUnexecutedBlockItem) one level down
-// — dimmed, hollow dashed marker, neutral slate (never the rose error tone).
+// its definition steps after the failure point never ran. These rows are the
+// step-level counterpart of WorkflowRunTimelineUnexecutedBlockItem, with their
+// own dimmed, hollow dashed marker in neutral slate (never the rose error tone).
 function TimelineSkippedStepRows({
   block,
   steps,
@@ -943,10 +1028,10 @@ function TimelineSkippedBranchGroup({
 
   return (
     <div>
-      <div className="flex min-h-[24px] items-stretch text-xs opacity-70">
+      <div className="flex min-h-[28px] items-stretch text-xs">
         <IndentRails depth={depth} />
         <div
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-0.5 pr-1.5 text-muted-foreground"
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-1 pr-1.5 text-muted-foreground"
           style={railHighlightStyle}
           title={title}
         >
@@ -970,21 +1055,26 @@ function TimelineSkippedBranchGroup({
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
-              className="size-2 shrink-0 rounded-full border border-dashed border-border dark:border-slate-500"
+              className="flex size-3.5 shrink-0 items-center justify-center"
               aria-hidden="true"
-            />
+            >
+              <StatusDot status={null} isFinalized />
+            </span>
             <span className="shrink-0 text-[10px] uppercase tracking-wide text-muted-foreground">
               {branchMarker}
             </span>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
               · {branchLabel}
             </span>
-            <span className="shrink-0 rounded bg-muted/60 px-1 text-[10px] text-muted-foreground">
+            <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">
               {branchReason}
             </span>
             <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
               {group.blocks.length}{" "}
               {group.blocks.length === 1 ? "block" : "blocks"}
+            </span>
+            <span className="sr-only">
+              Didn't run: this branch was not taken
             </span>
           </div>
         </div>
@@ -1005,6 +1095,12 @@ function TimelineSkippedBranchGroup({
   );
 }
 
+// Collapsing unmounts the row's content, so focus held inside it would fall to <body>.
+function moveFocusOutOfRowContent(row: HTMLDivElement | null) {
+  if (!row?.parentElement?.contains(document.activeElement)) return;
+  row.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus();
+}
+
 function WorkflowRunTimelineBlockItem({
   activeItem,
   activeIteration = null,
@@ -1021,11 +1117,12 @@ function WorkflowRunTimelineBlockItem({
   renderThoughts = false,
   finallyBlockLabel,
   workflowRunIsFinalized = false,
+  hideActionIndex = false,
+  agentStepCall,
 }: Props) {
   const isFinallyBlock = finallyBlockLabel && block.label === finallyBlockLabel;
-  const isRunning = block.status === Status.Running && !workflowRunIsFinalized;
   const duration =
-    block.duration !== null ? formatDuration(toDuration(block.duration)) : null;
+    block.duration !== null ? formatSeconds(block.duration) : null;
   const blockTypeTitle = workflowBlockTitle[block.block_type];
   const blockIndex = blockOrder?.get(block.workflow_run_block_id);
   const actions = block.actions ?? [];
@@ -1036,15 +1133,9 @@ function WorkflowRunTimelineBlockItem({
   const definitionCodeSteps = isCodeBlock
     ? (codeStepsByLabel?.get(block.label ?? "") ?? [])
     : [];
-  const blockName = block.label ?? blockTypeTitle;
-  const descriptor = getTimelineDescriptor(block);
-  const gmailSendOutput =
-    block.block_type === WorkflowBlockTypes.SendEmail
-      ? readGmailSendOutput(block.output)
-      : null;
-  const resultSummary = gmailSendOutput
-    ? gmailSendOutcomeSummary(gmailSendOutput)
-    : getWebSearchResultSummary(block);
+  const blockName =
+    agentStepCall?.title ??
+    (block.label?.trim() ? block.label : blockTypeTitle);
   const evaluationError = getConditionalEvaluationError(block);
   const showsActionRows = hasActions;
   // Code blocks without recorded actions fall back to their definition step
@@ -1085,6 +1176,58 @@ function WorkflowRunTimelineBlockItem({
   const hasRenderableNestedChildren = subItems.some(
     (item) => isBlockItem(item) || (renderThoughts && isThoughtItem(item)),
   );
+  const agentTrail = useMemo(
+    () =>
+      block.block_type === WorkflowBlockTypes.AgentStep
+        ? agentStepTrail(block, subItems)
+        : [],
+    [block, subItems],
+  );
+  const hasAgentTrail = agentTrail.length > 0;
+  // Child rows no call names, such as one whose call the last trail write missed, still list after the calls.
+  const unmatchedAgentChildren = useMemo(() => {
+    const matched = new Set<WorkflowRunTimelineItem | null>(
+      agentTrail.map((entry) => entry.child),
+    );
+    return subItems.filter((item) => !matched.has(item));
+  }, [agentTrail, subItems]);
+  // With a trail, each page action sits under its call; any action outside every call's window is listed after the calls.
+  const strayAgentActions = useMemo(() => {
+    if (!hasAgentTrail) {
+      return [];
+    }
+    const nested = new Set(
+      agentTrail.flatMap((entry) =>
+        agentStepCallActions(block, entry.call).map(
+          (action) => action.action_id,
+        ),
+      ),
+    );
+    return (block.actions ?? []).filter(
+      (action) => !nested.has(action.action_id),
+    );
+  }, [agentTrail, hasAgentTrail, block]);
+  // Calls are numbered by their index in the step, the same number the canvas trail shows.
+  const childOrder = useMemo(
+    () =>
+      hasAgentTrail
+        ? new Map([
+            ...(blockOrder ?? []),
+            ...agentTrail.flatMap(
+              (entry): Array<[string, number]> =>
+                entry.child
+                  ? [
+                      [
+                        entry.child.block.workflow_run_block_id,
+                        entry.call.index,
+                      ],
+                    ]
+                  : [],
+            ),
+          ])
+        : blockOrder,
+    [agentTrail, hasAgentTrail, blockOrder],
+  );
   // Only treat as a container when there are actual children to reveal.
   // Conditionals and loops can be defined as containers structurally, but if
   // the runtime didn't model any child blocks under them (e.g. conditionals
@@ -1092,6 +1235,7 @@ function WorkflowRunTimelineBlockItem({
   // nothing is worse than no chevron at all.
   const isContainer =
     hasRenderableNestedChildren ||
+    hasAgentTrail ||
     showsActionRows ||
     hasCodeSteps ||
     hasSkippedBranchBlocks;
@@ -1108,11 +1252,16 @@ function WorkflowRunTimelineBlockItem({
   const hasResolvedActiveIteration =
     activeIteration !== null &&
     loopIterationGroups.some((group) => group.index === activeIteration);
+  // A selected call of this agent step owns the highlight, not the frame it pinned.
+  const ownsSelectedCall = useAgentStepOwnsSelectedCall(
+    block.workflow_run_block_id,
+  );
   const isActiveBlock =
     ((isWorkflowRunBlock(activeItem) &&
       activeItem.workflow_run_block_id === block.workflow_run_block_id) ||
       ownsSelectedAction) &&
-    !(isLoopBlock && hasResolvedActiveIteration);
+    !(isLoopBlock && hasResolvedActiveIteration) &&
+    !ownsSelectedCall;
   const hasActiveDescendant = useMemo(
     () => timelineItemsContainActiveElement(subItems, activeItem),
     [subItems, activeItem],
@@ -1128,43 +1277,40 @@ function WorkflowRunTimelineBlockItem({
     isWorkflowRunBlock(activeItem) &&
     activeItem.workflow_run_block_id === block.workflow_run_block_id;
 
-  const [expanded, setExpanded] = useState(
-    isRunning ||
-      isActiveBlock ||
-      showsActionRows ||
-      hasSkippedBranchBlocks ||
-      hasActiveDescendant ||
+  const revealsSelection =
+    useTimelineRevealsSelection() &&
+    (hasActiveDescendant ||
       isLoopWithSelectedIteration ||
-      !hasRenderableNestedChildren,
+      ownsSelectedAction ||
+      ownsSelectedCall);
+  const autoRevealBlockId = useTimelineAutoRevealBlockId();
+  const holdsAutoRevealTarget = useMemo(
+    () =>
+      autoRevealBlockId === block.workflow_run_block_id ||
+      timelineItemsContainBlockId(subItems, autoRevealBlockId),
+    [block.workflow_run_block_id, subItems, autoRevealBlockId],
+  );
+  const [expanded, setExpanded] = useState(
+    revealsSelection || holdsAutoRevealTarget,
   );
   const userToggledRef = useRef(false);
+  const autoOpenedRef = useRef(holdsAutoRevealTarget);
+  const followsLive = useTimelineFollowsLive();
   const rowRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    userToggledRef.current = false;
-  }, [block.workflow_run_block_id]);
-
-  // Auto-expand when actions appear, an active descendant appears, or this
-  // block starts running.
-  // Skip once the user has explicitly toggled the chevron — their choice wins.
+  // Opens when the auto-revealed block moves under this row; a row the user toggled is theirs.
+  // For a followed run, a row opened this way closes once the running block leaves it or the run ends.
   useEffect(() => {
     if (userToggledRef.current) return;
-    if (
-      showsActionRows ||
-      hasSkippedBranchBlocks ||
-      hasActiveDescendant ||
-      isRunning ||
-      isLoopWithSelectedIteration
-    ) {
+    if (holdsAutoRevealTarget) {
+      autoOpenedRef.current = true;
       setExpanded(true);
+    } else if (followsLive && autoOpenedRef.current) {
+      autoOpenedRef.current = false;
+      moveFocusOutOfRowContent(rowRef.current);
+      setExpanded(false);
     }
-  }, [
-    showsActionRows,
-    hasSkippedBranchBlocks,
-    hasActiveDescendant,
-    isRunning,
-    isLoopWithSelectedIteration,
-  ]);
+  }, [autoRevealBlockId, holdsAutoRevealTarget, followsLive]);
 
   // A selection landing inside this block outranks an earlier collapse: that
   // collapse was a choice about the previous selection, not this one, and a
@@ -1172,26 +1318,24 @@ function WorkflowRunTimelineBlockItem({
   // selection's id, not the containment boolean — the boolean doesn't change
   // when the selection moves between two children of the same collapsed
   // container, and the activeItem object is rebuilt by every timeline poll.
-  const activeKey = isWorkflowRunBlock(activeItem)
-    ? activeItem.workflow_run_block_id
-    : isAction(activeItem)
-      ? activeItem.action_id
-      : isObserverThought(activeItem)
-        ? activeItem.thought_id
-        : activeItem;
+  const activeKey = getActiveElementKey(activeItem);
   useEffect(() => {
-    if (hasActiveDescendant || isLoopWithSelectedIteration) {
-      userToggledRef.current = false;
+    if (revealsSelection) {
       setExpanded(true);
     }
-  }, [activeKey, hasActiveDescendant, isLoopWithSelectedIteration]);
+  }, [activeKey, revealsSelection]);
 
-  // Follow the selection with the viewport, wherever it came from — the editor
-  // canvas, a deep link, the search jump, or the block detail. "nearest" makes
-  // this a no-op for a row that is already on screen, so clicking a visible row
-  // never moves the list under the pointer.
+  // A closed row stands in for the selection it hides, so the list always shows
+  // where the selection is.
+  const holdsHiddenSelection =
+    !expanded && (hasActiveDescendant || isLoopWithSelectedIteration);
+
+  // Follow the selection with the list, wherever it came from — the editor
+  // canvas, a deep link, the search jump, or the block detail. A row that is
+  // already in view stays put, so clicking a visible row never moves the list
+  // under the pointer.
   useEffect(() => {
-    if (!isActiveBlock) {
+    if (!isActiveBlock && !holdsHiddenSelection) {
       return;
     }
     // An ancestor revealing this row animates its height (see
@@ -1200,13 +1344,10 @@ function WorkflowRunTimelineBlockItem({
     // where it started. ponytail: one settle beats wiring animationend up
     // through every container.
     const id = window.setTimeout(() => {
-      rowRef.current?.scrollIntoView({
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-        block: "nearest",
-      });
+      scrollRowIntoList(rowRef.current);
     }, COLLAPSIBLE_SETTLE_MS);
     return () => window.clearTimeout(id);
-  }, [isActiveBlock]);
+  }, [isActiveBlock, holdsHiddenSelection]);
 
   const loopValues = Array.isArray(block.loop_values) ? block.loop_values : [];
 
@@ -1227,7 +1368,8 @@ function WorkflowRunTimelineBlockItem({
           className={cn(
             "flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-1 pr-1.5",
             "hover:bg-muted/60",
-            isActiveBlock && "bg-slate-elevation4 dark:bg-slate-800",
+            (isActiveBlock || holdsHiddenSelection) &&
+              "bg-slate-elevation4 dark:bg-slate-800",
           )}
           style={railHighlightStyle}
         >
@@ -1256,9 +1398,14 @@ function WorkflowRunTimelineBlockItem({
             type="button"
             onClick={(event) => {
               event.stopPropagation();
-              onBlockItemClick(block);
+              if (agentStepCall) {
+                agentStepCall.select();
+              } else {
+                onBlockItemClick(block);
+              }
             }}
             aria-pressed={isActiveBlock}
+            aria-current={holdsHiddenSelection ? "true" : undefined}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40"
           >
             <StatusDot
@@ -1281,17 +1428,9 @@ function WorkflowRunTimelineBlockItem({
                 #{blockIndex}
               </span>
             )}
-            <span className="min-w-0 max-w-[12rem] truncate text-foreground dark:text-slate-200">
+            <span className="min-w-0 flex-1 truncate text-foreground dark:text-slate-200">
               {blockName}
             </span>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
-              {TIMELINE_DESCRIPTOR_SEPARATOR} {descriptor}
-            </span>
-            {resultSummary && (
-              <span className="min-w-0 truncate text-muted-foreground dark:text-slate-500">
-                {TIMELINE_DESCRIPTOR_SEPARATOR} {resultSummary}
-              </span>
-            )}
             {evaluationError && (
               <span
                 className="shrink-0 rounded bg-warning/15 px-1 text-[10px] text-warning"
@@ -1333,7 +1472,7 @@ function WorkflowRunTimelineBlockItem({
       {isContainer && (
         <Collapsible open={expanded}>
           <CollapsibleContent className="overflow-hidden motion-safe:data-[state=closed]:animate-collapsible-up-fade motion-safe:data-[state=open]:animate-collapsible-down-fade">
-            {showsActionRows && (
+            {showsActionRows && !hasAgentTrail && (
               <TimelineActionRows
                 block={block}
                 activeItem={activeItem}
@@ -1341,6 +1480,7 @@ function WorkflowRunTimelineBlockItem({
                 codeSteps={definitionCodeSteps}
                 onActionClick={onActionClick}
                 workflowRunIsFinalized={workflowRunIsFinalized}
+                hideIndex={hideActionIndex}
               />
             )}
             {hasCodeSteps && (
@@ -1385,6 +1525,73 @@ function WorkflowRunTimelineBlockItem({
                 finallyBlockLabel={finallyBlockLabel}
                 workflowRunIsFinalized={workflowRunIsFinalized}
               />
+            ) : hasAgentTrail ? (
+              [
+                ...agentTrail.map((entry) =>
+                  entry.child ? (
+                    <AgentStepBlockCall
+                      key={`call-${entry.call.index}`}
+                      agentStep={block}
+                      entry={entry}
+                      child={entry.child}
+                      activeItem={activeItem}
+                      activeIteration={activeIteration}
+                      depth={depth + 1}
+                      blockOrder={childOrder}
+                      codeStepsByLabel={codeStepsByLabel}
+                      skippedBranchBlocksByConditionalId={
+                        skippedBranchBlocksByConditionalId
+                      }
+                      onActionClick={onActionClick}
+                      onBlockItemClick={onBlockItemClick}
+                      onIterationClick={onIterationClick}
+                      onThoughtClick={onThoughtClick}
+                      renderThoughts={renderThoughts}
+                      finallyBlockLabel={finallyBlockLabel}
+                      workflowRunIsFinalized={workflowRunIsFinalized}
+                    />
+                  ) : (
+                    <AgentStepCallRow
+                      key={`call-${entry.call.index}`}
+                      agentStep={block}
+                      entry={entry}
+                      depth={depth + 1}
+                      activeItem={activeItem}
+                      onActionClick={onActionClick}
+                      workflowRunIsFinalized={workflowRunIsFinalized}
+                    />
+                  ),
+                ),
+                <TimelineActionRows
+                  key="stray-actions"
+                  block={{ ...block, actions: strayAgentActions }}
+                  activeItem={activeItem}
+                  depth={depth + 1}
+                  codeSteps={[]}
+                  onActionClick={onActionClick}
+                  workflowRunIsFinalized={workflowRunIsFinalized}
+                  hideIndex
+                />,
+                <TimelineSubItems
+                  key="unmatched"
+                  items={unmatchedAgentChildren}
+                  activeItem={activeItem}
+                  activeIteration={activeIteration}
+                  depth={depth + 1}
+                  blockOrder={blockOrder}
+                  codeStepsByLabel={codeStepsByLabel}
+                  skippedBranchBlocksByConditionalId={
+                    skippedBranchBlocksByConditionalId
+                  }
+                  onActionClick={onActionClick}
+                  onBlockItemClick={onBlockItemClick}
+                  onIterationClick={onIterationClick}
+                  onThoughtClick={onThoughtClick}
+                  renderThoughts={renderThoughts}
+                  finallyBlockLabel={finallyBlockLabel}
+                  workflowRunIsFinalized={workflowRunIsFinalized}
+                />,
+              ]
             ) : (
               hasRenderableNestedChildren && (
                 <TimelineSubItems
@@ -1467,7 +1674,6 @@ function LoopIterationRows({
           loopBlock={loopBlock}
           group={group}
           groupIndex={groupIndex}
-          groupCount={groups.length}
           activeItem={activeItem}
           activeIteration={activeIteration}
           depth={depth}
@@ -1493,7 +1699,6 @@ type LoopIterationRowProps = {
   loopBlock: WorkflowRunBlock;
   group: LoopIterationGroup;
   groupIndex: number;
-  groupCount: number;
   activeItem: WorkflowRunOverviewActiveElement;
   activeIteration?: number | null;
   depth: number;
@@ -1519,7 +1724,6 @@ function LoopIterationRow({
   loopBlock,
   group,
   groupIndex,
-  groupCount,
   activeItem,
   activeIteration = null,
   depth,
@@ -1543,45 +1747,68 @@ function LoopIterationRow({
     [group.items],
   );
 
-  // Default open: latest group, running, or has active.
+  const revealsSelection = useTimelineRevealsSelection() && hasActiveDescendant;
+  const autoRevealBlockId = useTimelineAutoRevealBlockId();
+  const holdsAutoRevealTarget = useMemo(
+    () => timelineItemsContainBlockId(group.items, autoRevealBlockId),
+    [group.items, autoRevealBlockId],
+  );
   const [expanded, setExpanded] = useState(
-    groupIndex === groupCount - 1 ||
-      hasActiveDescendant ||
-      status === Status.Running,
+    revealsSelection || holdsAutoRevealTarget,
   );
   const userToggledRef = useRef(false);
-
-  useEffect(() => {
-    userToggledRef.current = false;
-  }, [loopBlock.workflow_run_block_id, group.index]);
-
-  // Mirror the block-row pattern: auto-expand when status flips to running
-  // or an active descendant appears, unless the user has explicitly
-  // collapsed this row.
+  const autoOpenedRef = useRef(holdsAutoRevealTarget);
+  const followsLive = useTimelineFollowsLive();
   useEffect(() => {
     if (userToggledRef.current) return;
-    if (hasActiveDescendant || status === Status.Running) {
+    if (holdsAutoRevealTarget) {
+      autoOpenedRef.current = true;
+      setExpanded(true);
+    } else if (followsLive && autoOpenedRef.current) {
+      autoOpenedRef.current = false;
+      moveFocusOutOfRowContent(rowRef.current);
+      setExpanded(false);
+    }
+  }, [autoRevealBlockId, holdsAutoRevealTarget, followsLive]);
+  const activeKey = getActiveElementKey(activeItem);
+  useEffect(() => {
+    if (revealsSelection) {
       setExpanded(true);
     }
-  }, [hasActiveDescendant, status]);
+  }, [activeKey, revealsSelection]);
 
   const iterationIndex = group.index !== null ? group.index : groupIndex;
   const iterationNumber = iterationIndex + 1;
-  const currentValuePreview = normalizeInlineText(group.currentValue);
   const isActiveIteration =
     isWorkflowRunBlock(activeItem) &&
     activeItem.workflow_run_block_id === loopBlock.workflow_run_block_id &&
     activeIteration === iterationIndex;
+  const holdsHiddenSelection = !expanded && hasActiveDescendant;
+
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!holdsHiddenSelection) {
+      return;
+    }
+    const id = window.setTimeout(() => {
+      scrollRowIntoList(rowRef.current);
+    }, COLLAPSIBLE_SETTLE_MS);
+    return () => window.clearTimeout(id);
+  }, [holdsHiddenSelection]);
 
   return (
     <div className="min-w-0">
-      <div className="flex min-h-[24px] items-stretch text-[11px] text-tertiary-foreground">
+      <div
+        ref={rowRef}
+        className="flex min-h-[24px] items-stretch text-[11px] text-tertiary-foreground"
+      >
         <IndentRails depth={depth} />
         <div
           className={cn(
             "flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-0.5 pr-1.5",
             "hover:bg-muted/60",
-            isActiveIteration && "bg-slate-elevation4 dark:bg-slate-800",
+            (isActiveIteration || holdsHiddenSelection) &&
+              "bg-slate-elevation4 dark:bg-slate-800",
           )}
           style={railHighlightStyle}
         >
@@ -1609,21 +1836,18 @@ function LoopIterationRow({
               if (onIterationClick) {
                 onIterationClick(loopBlock, iterationIndex);
               } else {
+                userToggledRef.current = true;
                 setExpanded((prev) => !prev);
               }
             }}
             aria-pressed={isActiveIteration}
+            aria-current={holdsHiddenSelection ? "true" : undefined}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40"
           >
             <StatusDot status={status} isFinalized={!!workflowRunIsFinalized} />
-            <span className="shrink-0 text-muted-foreground">
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
               Iteration {iterationNumber}
             </span>
-            {currentValuePreview && (
-              <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
-                · {currentValuePreview}
-              </span>
-            )}
           </button>
         </div>
       </div>

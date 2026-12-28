@@ -3,26 +3,31 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import dataclasses
+import functools
 import gc
 import json
 import re
 import time
 import urllib.parse
+import weakref
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from html import escape
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 import structlog
 from opentelemetry import trace as otel_trace
 from PIL import Image
 from playwright._impl._errors import Error as PlaywrightError
-from playwright.async_api import ElementHandle, Frame, Locator, Page
+from playwright.async_api import CDPSession, ElementHandle, Frame, Locator, Page
 
+from skyvern.config import settings as readiness_settings
 from skyvern.constants import PAGE_CONTENT_TIMEOUT, SKYVERN_DIR
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
@@ -50,6 +55,7 @@ from skyvern.webeye.browser_runtime_events import (
 )
 from skyvern.webeye.main_world_eval import evaluate_in_main_world, get_main_world_prefix
 from skyvern.webeye.navigation import redact_url_secrets
+from skyvern.webeye.utils._html_content import read_html
 from skyvern.webeye.utils.flutter_semantics import FLUTTER_STATE_JS, FlutterSemanticsState
 
 if TYPE_CHECKING:
@@ -281,10 +287,28 @@ async def apply_secret_visual_mask_to_active_element(page: Page) -> None:
 _SECRET_VISUAL_MASK_TIMEOUT_MS = 2000
 
 
-async def apply_secret_visual_mask_to_locator(locator: Locator, *, timeout: float) -> None:
+# The step engine's Mask Secrets rule leaves a password box alone, since it already hides its value. Follows a label to
+# its control first, as the mask itself does.
+_IS_PASSWORD_INPUT_SCRIPT = """(el) => {
+  if (!el.isContentEditable && !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) {
+    const label = el.closest ? el.closest("label") : null;
+    if (label && label.control) el = label.control;
+  }
+  return el.tagName === "INPUT" && String(el.getAttribute("type")).toLowerCase() === "password";
+}"""
+
+
+async def apply_secret_visual_mask_to_locator(
+    locator: Locator, *, timeout: float, skip_password_input: bool = False
+) -> None:
     # Waits for the field as long as the write that follows would, so a late render cannot outlast the mask and
     # take the value unmasked; a field that never comes raises here, as the write would have.
     await locator.wait_for(state="attached", timeout=timeout)
+    if skip_password_input:
+        # A probe that fails masks the field: masking a password box is harmless, leaving a secret legible is not.
+        with contextlib.suppress(Exception):
+            if await locator.evaluate(_IS_PASSWORD_INPUT_SCRIPT, timeout=_SECRET_VISUAL_MASK_TIMEOUT_MS):
+                return
     # A field that detaches or re-renders mid-evaluation fails the first attempt; the retry re-resolves the
     # locator to the element the write will also reach. Each attempt is capped, since the field has attached.
     for attempt in range(2):
@@ -454,7 +478,6 @@ JS_FUNCTION_DEFS = load_js_script()
 OTP_INPUT_PRIVACY_JS = JS_FUNCTION_DEFS.split("// BEGIN OTP INPUT PRIVACY\n", 1)[1].split(
     "// END OTP INPUT PRIVACY", 1
 )[0]
-OTP_SAFE_ELEMENT_HTML_JS = "(element) => {" + OTP_INPUT_PRIVACY_JS + "return otpSafeHtml(element);}"
 
 
 class _DomUtilsExpression(str):
@@ -530,6 +553,12 @@ def _is_readiness_timeout(exc: BaseException, engine_selection: BrowserEngineSel
     )
 
 
+class HttpUrlResponse(NamedTuple):
+    body: bytes
+    content_type: str
+    content_disposition: str
+
+
 class BlobTooLargeError(Exception):
     pass
 
@@ -584,12 +613,15 @@ _STANDARD_HTML_TAGS: frozenset[str] = frozenset(
 _LOADING_POLL_COUNT_CAP = 1000
 _LOADING_DESCRIPTOR_CHANGE_CAP = 10
 _LOADING_MATCH_COUNT_CAP = 25
+_LOADING_TRACK_TICK_MS = 100
+_LOADING_TRACK_STALE_MS = 500
 
 # Detects visible loading indicators and ships back a bounded, sanitized descriptor built inside the
-# page (never raw class/id/text/attribute strings), or null when nothing visible matches. Truthiness
-# preserves the original bare-bool loading semantics exactly: null -> not loading, descriptor -> loading.
+# page (never raw class/id/text/attribute strings), or null when nothing visible counts as loading (false when
+# that is only because matches were skipped). Truthiness preserves the original bare-bool loading semantics
+# exactly: null or false -> not loading, descriptor -> loading.
 LOADING_INDICATOR_PROBE_JS = f"""
-() => {{
+(budgetMs) => {{
     const selectors = [
         '[class*="spinner"]',
         '[class*="loading"]',
@@ -661,14 +693,52 @@ LOADING_INDICATOR_PROBE_JS = f"""
         }}
     }};
 
+    // A match that has stayed up for a whole wait budget stops counting as loading until it goes away. A page timer
+    // drops tracked matches that stop counting, and if it has not ticked recently every match starts over.
+    let tracked = null;
+    let now = 0;
+    try {{
+        if (budgetMs) {{
+            now = performance.now();
+            if (!(window.__skyvern_loading_tracked instanceof Map)) {{
+                window.__skyvern_loading_tracked = new Map();
+            }}
+            const held = window.__skyvern_loading_tracked;
+            if (held instanceof Map) {{
+                if (!held.timer || now - held.ticked > {_LOADING_TRACK_STALE_MS}) {{
+                    clearInterval(held.timer);
+                    held.timer = null;
+                    held.clear();
+                }}
+                tracked = held;
+            }}
+        }}
+    }} catch (e) {{
+        tracked = null;
+    }}
+
     let first = null;
     let count = 0;
+    let skipped = false;
     for (let sel = 0; sel < selectors.length; sel++) {{
         try {{
             const elements = document.querySelectorAll(selectors[sel]);
             for (const el of elements) {{
                 if (!isVisible(el)) continue;
                 if (sel === 0 && isInertAnchorSpinner(el)) continue;
+                if (tracked) {{
+                    try {{
+                        const since = tracked.get(el);
+                        if (since === undefined) {{
+                            if (tracked.size < {_LOADING_MATCH_COUNT_CAP}) tracked.set(el, now);
+                        }} else if (now - since >= budgetMs) {{
+                            skipped = true;
+                            continue;
+                        }}
+                    }} catch (e) {{
+                        tracked = null;
+                    }}
+                }}
                 count++;
                 if (first === null) {{
                     try {{
@@ -704,8 +774,37 @@ LOADING_INDICATOR_PROBE_JS = f"""
         if (count >= {_LOADING_MATCH_COUNT_CAP}) break;
     }}
 
+    try {{
+        if (tracked && tracked.size > 0 && !tracked.timer) {{
+            const otherSelectors = selectors.slice(1).join(',');
+            const stillCounts = (el) =>
+                el.isConnected &&
+                isVisible(el) &&
+                (el.matches(otherSelectors) || (el.matches(selectors[0]) && !isInertAnchorSpinner(el)));
+            tracked.ticked = now;
+            tracked.timer = setInterval(() => {{
+                try {{
+                    const tick = performance.now();
+                    if (tick - tracked.ticked > {_LOADING_TRACK_STALE_MS}) tracked.clear();
+                    for (const el of tracked.keys()) {{
+                        if (!stillCounts(el)) tracked.delete(el);
+                    }}
+                    tracked.ticked = tick;
+                }} catch (e) {{
+                    tracked.clear();
+                }}
+                if (tracked.size === 0) {{
+                    clearInterval(tracked.timer);
+                    tracked.timer = null;
+                }}
+            }}, {_LOADING_TRACK_TICK_MS});
+        }}
+    }} catch (e) {{
+        // With no timer running, the next check starts every match over.
+    }}
+
     if (first === null) {{
-        return null;
+        return skipped ? false : null;
     }}
     first.n = Math.min(count, {_LOADING_MATCH_COUNT_CAP});
     return first;
@@ -722,6 +821,7 @@ class LoadingIndicatorObservation:
     """
 
     detected: bool = False
+    skipped: bool = False
     poll_count: int = 0
     first: Any | None = None
     last: Any | None = None
@@ -768,6 +868,7 @@ def _loading_indicator_span_fields(observation: LoadingIndicatorObservation) -> 
     contributes nothing beyond the fixed, bounded, low-cardinality attribute set."""
     fields: dict[str, Any] = {
         "loading_indicator.detected": bool(observation.detected),
+        "loading_indicator.skipped": bool(observation.skipped),
         "loading_indicator.poll_count": min(max(observation.poll_count, 0), _LOADING_POLL_COUNT_CAP),
     }
     if not observation.detected:
@@ -1045,6 +1146,7 @@ class _CaptureDeadline:
     animations: Literal["allow", "disabled"] = "disabled"
     record_health: bool = True
     primary_stalled: bool = False
+    on_unanswered: Callable[[UnansweredRawCapture], None] | None = None
 
     def remaining_ms(self) -> int:
         # Never 0: Playwright reads a zero timeout as no timeout at all.
@@ -1225,6 +1327,19 @@ async def _control_screenshot(
 _monotonic = time.monotonic  # test seam: monkeypatch page_module._monotonic, never the time module
 
 
+class CaptureHookFailed(Exception):
+    """A capture's ``before_capture`` or ``after_capture`` hook raised, so the capture fails instead of falling back."""
+
+
+async def _run_capture_hook(hook: Callable[[], Awaitable[None]] | None) -> None:
+    if hook is None:
+        return
+    try:
+        await hook()
+    except Exception as exc:
+        raise CaptureHookFailed(str(exc) or type(exc).__name__) from exc
+
+
 async def _current_viewpoint_screenshot_helper(
     page: Page,
     file_path: str | None = None,
@@ -1233,6 +1348,8 @@ async def _current_viewpoint_screenshot_helper(
     mode: ScreenshotMode = ScreenshotMode.DETAILED,
     engine_selection: BrowserEngineSelection | None = None,
     capture: _CaptureDeadline | None = None,
+    before_capture: Callable[[], Awaitable[None]] | None = None,
+    after_capture: Callable[[], Awaitable[None]] | None = None,
 ) -> bytes:
     if page.is_closed():
         LOG.info(
@@ -1241,6 +1358,7 @@ async def _current_viewpoint_screenshot_helper(
             mode=mode.value if hasattr(mode, "value") else str(mode),
         )
         raise ScreenshotTargetClosed(error_message="Page is closed")
+    await _run_capture_hook(before_capture)
 
     # Capture page context for debugging screenshot issues
     url = redact_url_secrets(page.url)
@@ -1283,7 +1401,6 @@ async def _current_viewpoint_screenshot_helper(
         )
         if _records_health(capture):
             skyvern_context.record_browser_success()
-        return screenshot
     except Exception as e:
         # ActionDeadlineExceeded is our own canonical signal, not a driver error, so a pinned engine's
         # is_engine_error rejects it; exempt it here so it reaches the established terminal mapper (timeout)
@@ -1353,6 +1470,9 @@ async def _current_viewpoint_screenshot_helper(
         if _is_screenshot_no_drawn_area(e):
             raise ScreenshotPageHasNoDrawnArea(error_message=str(e)) from e
         raise FailedToTakeScreenshot(error_message=str(e)) from e
+    else:
+        await _run_capture_hook(after_capture)
+        return screenshot
 
 
 CDP_RESCUE_SESSION_TIMEOUT_SECONDS = 5
@@ -1367,6 +1487,16 @@ _CDP_RESCUE_RAW_FIRST_SUCCESS_RESERVE_SECONDS = 0.1
 # Left after the rescue's detach so the caller's terminal mapping still runs inside the capture deadline.
 _CDP_RESCUE_DEADLINE_MARGIN_SECONDS = 0.1
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+
+
+def ensure_png_bytes(data: bytes) -> bytes:
+    if data.startswith(_PNG_SIGNATURE):
+        return data
+    with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+        buffer = BytesIO()
+        image.convert("RGB").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 class _RescueDeclined:
@@ -1383,6 +1513,104 @@ class _RescueTimedOut:
 _RESCUE_TIMED_OUT = _RescueTimedOut()
 
 
+_T = TypeVar("_T")
+
+
+async def _wait_out(task: asyncio.Future[_T]) -> bool:
+    """Wait for ``task`` without cancelling it and retrieve its outcome; returns whether the waiter was cancelled."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            cancelled = True
+    if not task.cancelled():
+        task.exception()
+    return cancelled
+
+
+async def _detach_rescue_session(
+    session: CDPSession,
+    *,
+    page: Page,
+    engine_selection: BrowserEngineSelection | None,
+    timeout: float,
+    record_health: bool,
+) -> None:
+    """Detach on its own bound, since cancelling it sooner would leave a wedged session open browser-side. A cancelled
+    health-silent caller waits it out through repeated cancellation; any other caller drains it once."""
+    failure_log = LOG.warning if record_health else LOG.info
+
+    async def detach_with_observation() -> None:
+        detach_start = time.time()
+        try:
+            await asyncio.wait_for(session.detach(), timeout=timeout)
+        except Exception as exc:
+            # Same precedence as the capture/rescue classifier: a selected-engine target closure
+            # is TARGET_CLOSED, else a builtin/selected-engine timeout is TIMEOUT, else ERROR.
+            if _is_screenshot_target_closed(exc, engine_selection) or page.is_closed():
+                detach_outcome = ScreenshotOutcome.TARGET_CLOSED
+            elif isinstance(exc, TimeoutError) or is_engine_timeout(exc, engine_selection):
+                detach_outcome = ScreenshotOutcome.TIMEOUT
+            else:
+                detach_outcome = ScreenshotOutcome.ERROR
+            failure_log(
+                "Raw CDP rescue screenshot detach failed",
+                **_screenshot_observation_fields(
+                    primitive=ScreenshotPrimitive.CDP_RESCUE,
+                    stage=ScreenshotStage.DETACH,
+                    outcome=detach_outcome,
+                    elapsed_ms=(time.time() - detach_start) * 1000,
+                    timeout_budget_ms=timeout * 1000,
+                ),
+            )
+            raise
+
+    detach_task = asyncio.create_task(detach_with_observation())
+    if record_health:
+        with contextlib.suppress(Exception):
+            try:
+                await asyncio.shield(detach_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await detach_task
+                raise
+        return
+    if await _wait_out(detach_task):
+        raise asyncio.CancelledError
+
+
+@dataclasses.dataclass(eq=False)
+class UnansweredRawCapture:
+    """A health-silent raw capture the browser had not answered by its deadline, still attached on its CDP session."""
+
+    request: asyncio.Task[dict[str, Any]]
+    session: CDPSession
+    page: Page
+    engine_selection: BrowserEngineSelection | None
+    released: bool = False
+
+    def answered(self) -> bool:
+        return self.request.done()
+
+    async def release(self) -> None:
+        """Drop the request and its late frame, then detach the session; a cancelled caller still detaches first."""
+        if self.released:
+            return
+        self.released = True
+        self.request.cancel()
+        cancelled = await _wait_out(self.request)
+        await _detach_rescue_session(
+            self.session,
+            page=self.page,
+            engine_selection=self.engine_selection,
+            timeout=_CDP_RESCUE_RAW_FIRST_DETACH_RESERVE_SECONDS,
+            record_health=False,
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 async def _cdp_rescue_screenshot(
     page: Page,
     file_path: str | None,
@@ -1390,7 +1618,7 @@ async def _cdp_rescue_screenshot(
     engine_selection: BrowserEngineSelection | None = None,
     capture: _CaptureDeadline | None = None,
 ) -> bytes | _RescueDeclined | _RescueTimedOut | None:
-    """Return PNG bytes, a scaled-viewport decline, a timeout, or None after another failed or skipped rescue. With
+    """Return image bytes, a scaled-viewport decline, a timeout, or None after another failed or skipped rescue. With
     a ``capture`` deadline, every stage including detach ends before it, and a window too short for work plus detach
     is skipped."""
     session = None
@@ -1402,6 +1630,8 @@ async def _cdp_rescue_screenshot(
     failure_log = LOG.warning if record_health else LOG.info
     work_end: float | None = None
     cleanup_end: float | None = None
+    on_unanswered = capture.on_unanswered if capture is not None else None
+    request: asyncio.Task[dict[str, Any]] | None = None
 
     def _fields(reached: ScreenshotStage, outcome: ScreenshotOutcome) -> dict[str, Any]:
         return _screenshot_observation_fields(
@@ -1470,13 +1700,19 @@ async def _cdp_rescue_screenshot(
                 "captureBeyondViewport": False,
                 **({} if record_health else {"optimizeForSpeed": True}),
             }
-            result = await session.send("Page.captureScreenshot", params)
+            if on_unanswered is None:
+                result = await session.send("Page.captureScreenshot", params)
+            else:
+                # Shielded so a deadline leaves the request outstanding for the caller instead of abandoning it.
+                request = asyncio.create_task(session.send("Page.captureScreenshot", params))
+                result = await asyncio.shield(request)
         stage = ScreenshotStage.VALIDATION
         data = base64.b64decode(result.get("data", ""), validate=False)
-        if data[: len(_PNG_SIGNATURE)] != _PNG_SIGNATURE:
+        if not data.startswith((_PNG_SIGNATURE, _JPEG_SIGNATURE)):
             failure_log(
-                "Raw CDP rescue screenshot returned a non-PNG payload",
+                "Raw CDP rescue screenshot returned an unrecognized image payload",
                 payload_bytes=len(data),
+                payload_prefix=data[:4].hex(),
                 **_fields(ScreenshotStage.VALIDATION, ScreenshotOutcome.ERROR),
             )
             return None
@@ -1497,48 +1733,37 @@ async def _cdp_rescue_screenshot(
             exc_info=record_health,
             **_fields(stage, outcome),
         )
+        if (
+            on_unanswered is not None
+            and request is not None
+            and not request.done()
+            and session is not None
+            and stage == ScreenshotStage.CAPTURE
+            and outcome == ScreenshotOutcome.TIMEOUT
+        ):
+            on_unanswered(
+                UnansweredRawCapture(request=request, session=session, page=page, engine_selection=engine_selection)
+            )
+            request = None
+            session = None
         return _RESCUE_TIMED_OUT if outcome == ScreenshotOutcome.TIMEOUT else None
     finally:
-        # Owned cleanup: detach is synchronously awaited on its reserved bound. Cancelling it sooner would leave a
-        # wedged session open browser-side.
+        cancelled = False
+        if request is not None:
+            request.cancel()
+            cancelled = await _wait_out(request)
         if session is not None:
             if cleanup_end is not None:
                 detach_timeout = max(0.0, min(detach_timeout, cleanup_end - loop.time()))
-
-            async def detach_with_observation() -> None:
-                detach_start = time.time()
-                try:
-                    await asyncio.wait_for(session.detach(), timeout=detach_timeout)
-                except Exception as exc:
-                    # Same precedence as the capture/rescue classifier: a selected-engine target closure
-                    # is TARGET_CLOSED, else a builtin/selected-engine timeout is TIMEOUT, else ERROR.
-                    if _is_screenshot_target_closed(exc, engine_selection) or page.is_closed():
-                        detach_outcome = ScreenshotOutcome.TARGET_CLOSED
-                    elif isinstance(exc, TimeoutError) or is_engine_timeout(exc, engine_selection):
-                        detach_outcome = ScreenshotOutcome.TIMEOUT
-                    else:
-                        detach_outcome = ScreenshotOutcome.ERROR
-                    failure_log(
-                        "Raw CDP rescue screenshot detach failed",
-                        **_screenshot_observation_fields(
-                            primitive=ScreenshotPrimitive.CDP_RESCUE,
-                            stage=ScreenshotStage.DETACH,
-                            outcome=detach_outcome,
-                            elapsed_ms=(time.time() - detach_start) * 1000,
-                            timeout_budget_ms=detach_timeout * 1000,
-                        ),
-                    )
-                    raise
-
-            detach_task = asyncio.create_task(detach_with_observation())
-            with contextlib.suppress(Exception):
-                try:
-                    await asyncio.shield(detach_task)
-                except asyncio.CancelledError:
-                    # Drain the owned, already-bounded cleanup before propagating cancellation.
-                    with contextlib.suppress(Exception):
-                        await detach_task
-                    raise
+            await _detach_rescue_session(
+                session,
+                page=page,
+                engine_selection=engine_selection,
+                timeout=detach_timeout,
+                record_health=record_health,
+            )
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def take_element_screenshot(
@@ -1577,6 +1802,8 @@ async def _scrolling_screenshots_helper(
     engine_selection: BrowserEngineSelection | None = None,
     partial_frames: list[tuple[bytes, int]] | None = None,
     capture: _CaptureDeadline | None = None,
+    before_capture: Callable[[], Awaitable[None]] | None = None,
+    after_capture: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[list[bytes], list[int]]:
     url = redact_url_secrets(url) if url else url
     # page is the main frame and the index must be 0
@@ -1617,6 +1844,8 @@ async def _scrolling_screenshots_helper(
                 mode=mode,
                 engine_selection=engine_selection,
                 capture=capture,
+                before_capture=before_capture,
+                after_capture=after_capture,
             )
             screenshots.append(screenshot)
             positions.append(int(scroll_y_px))
@@ -1652,6 +1881,8 @@ async def _scrolling_screenshots_helper(
             mode=mode,
             engine_selection=engine_selection,
             capture=capture,
+            before_capture=before_capture,
+            after_capture=after_capture,
         )
         screenshots.append(screenshot)
         positions.append(0)
@@ -1727,7 +1958,9 @@ def _collect_after_stitch() -> None:
     gc.collect()
 
 
-def _stitch_screenshots_to_png(screenshots: list[bytes], positions: list[int]) -> bytes:
+def _stitch_screenshots_to_png(
+    screenshots: list[bytes], positions: list[int], collect_due: list[bool] | None = None
+) -> bytes:
     images: list[Image.Image] = []
     merged_img: Image.Image | None = None
     buffer: BytesIO | None = None
@@ -1746,6 +1979,85 @@ def _stitch_screenshots_to_png(screenshots: list[bytes], positions: list[int]) -
     finally:
         _close_screenshot_stitch_resources(images, merged_img, buffer)
         if len(images) > 1:
+            if collect_due is None:
+                _collect_after_stitch()
+            else:
+                collect_due.append(True)
+
+
+# One decoded stitch at a time per event loop, as when the stitch ran on the loop itself. Values are weak so a
+# finished loop is not kept alive by its bound lock; every holder and waiter keeps its own strong reference.
+_stitch_admission_locks: weakref.WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+# One process-owned worker runs every offloaded stitch, so the large decode/merge/encode allocations are not spread
+# across the shared default pool's threads; retained RSS grew as more pool threads did stitching. Each loop's
+# admission still allows at most one submitted stitch from that loop.
+_STITCH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screenshot-stitch")
+
+
+def _stitch_admission() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _stitch_admission_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _stitch_admission_locks[loop] = lock
+    return lock
+
+
+class _DeferredCancellation:
+    """Cancellation absorbed while a submitted stitch finishes, re-delivered with the same count afterwards."""
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self._task = task
+        self._absorbed = 0
+        self._undelivered = 0
+
+    def absorb(self) -> None:
+        self._task.uncancel()
+        self._absorbed += 1
+
+    def redeliver_soon(self) -> None:
+        # Queued rather than immediate, so it lands at the next suspension like a cancel requested while the loop
+        # was blocked; an immediate cancel would be claimed by the scroll restore's own timeout.
+        loop = asyncio.get_running_loop()
+        for _ in range(self._absorbed):
+            self._undelivered += 1
+            loop.call_soon(self._deliver)
+        self._absorbed = 0
+
+    def _deliver(self) -> None:
+        self._undelivered -= 1
+        self._task.cancel()
+
+    async def deliver_before_exit(self) -> None:
+        # The restore and fallback can finish without suspending, which would let the call return past a cancel.
+        if self._undelivered:
+            await asyncio.sleep(0)
+
+
+async def _stitch_screenshots_off_loop(
+    screenshots: list[bytes], positions: list[int], deferred: _DeferredCancellation
+) -> bytes:
+    """Caller holds the stitch admission. The submitted job cannot be interrupted, so cancellation waits for it."""
+    collect_due: list[bool] = []
+    job = asyncio.get_running_loop().run_in_executor(
+        _STITCH_EXECUTOR,
+        functools.partial(
+            contextvars.copy_context().run, _stitch_screenshots_to_png, screenshots, positions, collect_due
+        ),
+    )
+    try:
+        while not job.done():
+            try:
+                await asyncio.wait((job,))
+            except asyncio.CancelledError:
+                deferred.absorb()
+        return job.result()
+    finally:
+        if collect_due:
             _collect_after_stitch()
 
 
@@ -1820,6 +2132,7 @@ async (args) => {
             return { ok: false, status: response.status };
         }
         const contentType = response.headers.get('content-type') || '';
+        const contentDisposition = response.headers.get('content-disposition') || '';
         if (!response.body) return { ok: false, error: 'no_readable_stream' };
         const reader = response.body.getReader();
         const chunks = [];
@@ -1846,7 +2159,7 @@ async (args) => {
                     resolve({ ok: false, error: 'no_data_url_payload' });
                     return;
                 }
-                resolve({ ok: true, base64: result.substring(comma + 1), contentType });
+                resolve({ ok: true, base64: result.substring(comma + 1), contentType, contentDisposition });
             };
             reader.onerror = () => resolve({ ok: false, error: 'file_reader_error' });
             reader.readAsDataURL(blob);
@@ -2262,14 +2575,21 @@ class SkyvernFrame:
         *,
         force_cdp: bool = False,
         deadline: float | None = None,
+        check_active: Callable[[], None] | None = None,
     ) -> Any:
         async def evaluate_expression() -> Any:
+            if check_active is not None:
+                check_active()
             return await _dispatch_evaluate(frame, expression, arg, force_cdp=force_cdp)
 
         async def bootstrap_expression() -> Any:
+            if check_active is not None:
+                check_active()
             return await _dispatch_dom_utils_bootstrap(frame, arg, force_cdp=force_cdp)
 
         deadline_kwargs: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
+        if check_active is not None:
+            deadline_kwargs["check_active"] = check_active
         return await SkyvernFrame._evaluate_expression(
             frame=frame,
             expression=expression,
@@ -2310,6 +2630,7 @@ class SkyvernFrame:
         deadline: float | None = None,
         bootstrap_expression: Callable[[], Awaitable[Any]] | None = None,
         recover_navigation: bool = True,
+        check_active: Callable[[], None] | None = None,
     ) -> Any:
         if isinstance(expression, _DomUtilsExpression):
             if bootstrap_expression is None:
@@ -2351,6 +2672,7 @@ class SkyvernFrame:
                 initial_error=error_msg,
                 engine_selection=engine_selection,
                 deadline=deadline,
+                **({"check_active": check_active} if check_active is not None else {}),
             )
         except Exception as e:
             # A driver-native error from THIS run's engine (stock Playwright when no engine is
@@ -2369,6 +2691,7 @@ class SkyvernFrame:
                 initial_error=error_msg,
                 engine_selection=engine_selection,
                 deadline=deadline,
+                **({"check_active": check_active} if check_active is not None else {}),
             )
         skyvern_context.record_browser_success()
         return result
@@ -2382,6 +2705,7 @@ class SkyvernFrame:
         initial_error: str,
         engine_selection: BrowserEngineSelection | None = None,
         deadline: float | None = None,
+        check_active: Callable[[], None] | None = None,
     ) -> Any:
         # Multi-hop SSO/OIDC flows (especially response_mode=form_post) can destroy
         # the JS execution context several times in a row as the page auto-submits
@@ -2397,7 +2721,9 @@ class SkyvernFrame:
             return max(0.0, deadline - loop.time())
 
         last_error_msg = initial_error
+        check_active = check_active or (lambda: None)
         for attempt in range(1, _NAVIGATION_RECOVERY_MAX_ATTEMPTS + 1):
+            check_active()
             if _remaining_seconds() <= 0:
                 LOG.warning(
                     "Skyvern timed out trying to analyze the page after navigation recovery",
@@ -2414,6 +2740,7 @@ class SkyvernFrame:
             )
             settle_ms = min(_NAVIGATION_SETTLE_TIMEOUT_MS, _remaining_seconds() * 1000)
             await _wait_for_navigation_settle(frame, timeout_ms=settle_ms, engine_selection=engine_selection)
+            check_active()
 
             # The bootstrap call already IS the domUtils.js injection, so the retry below
             # re-injects it anyway; a separate injection pass would spend a second attempt
@@ -2441,6 +2768,7 @@ class SkyvernFrame:
                     skyvern_context.record_browser_timeout(BrowserOperation.EVALUATE, frame_kind=frame_kind_of(frame))
                     raise SkyvernPageAnalysisTimeout("Skyvern timed out trying to analyze the page") from error
                 except Exception as inject_err:
+                    check_active()
                     # RuntimeError (main-world Runtime.evaluate payloads) is engine-agnostic; the
                     # driver-native failure routes through the per-run engine identity. A foreign
                     # error is re-raised; cancellation never reaches here.
@@ -2464,6 +2792,7 @@ class SkyvernFrame:
                 skyvern_context.record_browser_timeout(BrowserOperation.EVALUATE, frame_kind=frame_kind_of(frame))
                 raise SkyvernPageAnalysisTimeout("Skyvern timed out trying to analyze the page")
             try:
+                check_active()
                 async with asyncio.timeout(retry_budget):
                     result = await cancellable_driver_call(evaluate_expression)
                 # The final evaluate answered, so this run-wide health tally is no longer stale.
@@ -2519,6 +2848,7 @@ class SkyvernFrame:
         max_size_bytes: int | None = None,
         probe: bool = False,
         raise_too_large: bool = False,
+        check_active: Callable[[], None] | None = None,
     ) -> tuple[bytes, str] | None:
         """Read Blob bytes and the media type exposed by its fetch response."""
         # probe=True is for best-effort multi-page fallback where the caller tries every open
@@ -2527,6 +2857,8 @@ class SkyvernFrame:
         give_up_log = LOG.debug if probe else LOG.error
         retry_log = LOG.debug if probe else LOG.warning
 
+        check_active = check_active or (lambda: None)
+        check_active()
         blob_origin = _blob_url_origin(blob_url)
         if blob_origin is not None:
             frames = _frames_for_blob_origin(page, blob_origin)
@@ -2546,6 +2878,7 @@ class SkyvernFrame:
         blob_arg: dict[str, Any] = {"url": blob_url, "maxSizeBytes": max_size_bytes}
         main_frame = page.main_frame
         for frame in frames:
+            check_active()
             try:
                 # Main-frame routes through evaluate_in_main_world so any
                 # context-level main-world prefix stays attached; sub-frames use
@@ -2555,12 +2888,14 @@ class SkyvernFrame:
                 else:
                     result = await frame.evaluate(_SAME_ORIGIN_FETCH_JS, blob_arg)
             except Exception:
+                check_active()
                 retry_log(
                     "blob URL in-frame fetch raised; trying next frame if any",
                     workflow_run_id=workflow_run_id,
                     exc_info=True,
                 )
                 continue
+            check_active()
             if isinstance(result, dict) and result.get("error") == "too_large":
                 LOG.warning(
                     "blob URL exceeds max size; not reading",
@@ -2613,7 +2948,31 @@ class SkyvernFrame:
         timeout_ms: float = SettingsManager.get_settings().BROWSER_ACTION_TIMEOUT_MS,
         headers: dict[str, str] | None = None,
         redirect: Literal["follow", "error"] = "follow",
+        check_active: Callable[[], None] | None = None,
     ) -> bytes | None:
+        response = await SkyvernFrame.read_http_url_response(
+            page,
+            url,
+            workflow_run_id=workflow_run_id,
+            max_size_bytes=max_size_bytes,
+            timeout_ms=timeout_ms,
+            headers=headers,
+            redirect=redirect,
+            check_active=check_active,
+        )
+        return response.body if response is not None else None
+
+    @staticmethod
+    async def read_http_url_response(
+        page: Page,
+        url: str,
+        workflow_run_id: str | None = None,
+        max_size_bytes: int | None = None,
+        timeout_ms: float = SettingsManager.get_settings().BROWSER_ACTION_TIMEOUT_MS,
+        headers: dict[str, str] | None = None,
+        redirect: Literal["follow", "error"] = "follow",
+        check_active: Callable[[], None] | None = None,
+    ) -> HttpUrlResponse | None:
         """Fetch an http(s) URL's bytes via an in-page fetch() inside a same-origin frame.
 
         Recovers a resource whose inline iframe render was refused by a frame-embedding policy
@@ -2625,6 +2984,9 @@ class SkyvernFrame:
         a caller with a larger whole-operation budget can widen it so a slow-but-alive server
         isn't rejected by the generic action timeout.
         """
+        lifetime_kwargs: dict[str, Any] = {"check_active": check_active} if check_active is not None else {}
+        check_active = check_active or (lambda: None)
+        check_active()
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return None
@@ -2639,6 +3001,7 @@ class SkyvernFrame:
             fetch_arg["headers"] = headers
         main_frame = page.main_frame
         for frame in frames:
+            check_active()
             # Route the main frame through the Page so SkyvernFrame.evaluate can attach any
             # context-level main-world prefix; sub-frames evaluate in-frame (prefixes are
             # page-scoped). SkyvernFrame.evaluate centralizes the main-world dispatch, timeout,
@@ -2646,15 +3009,21 @@ class SkyvernFrame:
             target: Page | Frame = page if frame is main_frame else frame
             try:
                 result = await SkyvernFrame.evaluate(
-                    frame=target, expression=_SAME_ORIGIN_FETCH_JS, arg=fetch_arg, timeout_ms=timeout_ms
+                    frame=target,
+                    expression=_SAME_ORIGIN_FETCH_JS,
+                    arg=fetch_arg,
+                    timeout_ms=timeout_ms,
+                    **lifetime_kwargs,
                 )
             except Exception:
+                check_active()
                 LOG.debug(
                     "same-origin URL in-frame fetch raised; trying next frame if any",
                     workflow_run_id=workflow_run_id,
                     exc_info=True,
                 )
                 continue
+            check_active()
             if isinstance(result, dict) and result.get("error") == "too_large":
                 LOG.warning(
                     "same-origin URL exceeds max size; not reading",
@@ -2669,9 +3038,12 @@ class SkyvernFrame:
             if not isinstance(b64_payload, str):
                 continue
             try:
-                return base64.b64decode(b64_payload, validate=True)
+                body = base64.b64decode(b64_payload, validate=True)
             except Exception:
                 continue
+            return HttpUrlResponse(
+                body, str(result.get("contentType") or ""), str(result.get("contentDisposition") or "")
+            )
         return None
 
     # -- cursor overlay helpers ------------------------------------------------
@@ -2721,10 +3093,16 @@ class SkyvernFrame:
         keep_partial_on_timeout: bool = False,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         """``timeout`` (ms) is one deadline over setup, viewports, rescue and scroll restore; an ineligible
         ``scrolling_number<=0`` capture, helper cleanup and a driver ignoring its own timeout can overshoot it. On expiry with ``keep_partial_on_timeout``,
-        captured viewports are stitched and returned, not written to ``file_path``."""
+        captured viewports are stitched and returned, not written to ``file_path``; ``on_unanswered`` owns, and
+        must release, a raw capture still unanswered at the deadline."""
+        if on_unanswered is not None and (record_health or scrolling_number > 0):
+            raise ValueError("on_unanswered needs a health-silent capture of the current viewport only")
         context = BrowserRuntimeLogContext.current()
         started = _monotonic()
         partial_frames: list[tuple[bytes, int]] | None = [] if keep_partial_on_timeout else None
@@ -2739,12 +3117,15 @@ class SkyvernFrame:
                 partial_frames=partial_frames,
                 animations=animations,
                 record_health=record_health,
+                on_unanswered=on_unanswered,
+                before_capture=before_capture,
+                after_capture=after_capture,
             )
         except Exception as exc:
             # Observe only the terminal request, after local timeout conversion and all fallbacks;
             # caller-owned cancellation bypasses this handler, and telemetry cannot replace the error.
             with contextlib.suppress(Exception):
-                if record_health:
+                if record_health and not isinstance(exc, CaptureHookFailed):
                     log_screenshot_failure(
                         LOG,
                         context=context.with_browser_dimensions_of(runtime_context),
@@ -2753,7 +3134,9 @@ class SkyvernFrame:
                         elapsed_ms=(_monotonic() - started) * 1000,
                     )
             if partial_frames and isinstance(exc, TimeoutError):
-                partial = _stitch_partial_frames(partial_frames)
+                admission = _stitch_admission()
+                async with admission:
+                    partial = _stitch_partial_frames(partial_frames)
                 if partial is not None:
                     return partial
             raise
@@ -2769,10 +3152,15 @@ class SkyvernFrame:
         partial_frames: list[tuple[bytes, int]] | None = None,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout / 1000
-        capture = _CaptureDeadline(at=deadline, animations=animations, record_health=record_health)
+        capture = _CaptureDeadline(
+            at=deadline, animations=animations, record_health=record_health, on_unanswered=on_unanswered
+        )
         # Outside the outer deadline: an ineligible capture keeps its full timeout and terminal mapping. An eligible
         # one ends by ``capture.at`` when Playwright honors its timeout; otherwise ``under_action_deadline`` bounds it.
         if scrolling_number <= 0:
@@ -2783,6 +3171,8 @@ class SkyvernFrame:
                 mode=mode,
                 engine_selection=engine_selection,
                 capture=capture,
+                before_capture=before_capture,
+                after_capture=after_capture,
             )
 
         if scrolling_number > SettingsManager.get_settings().MAX_NUM_SCREENSHOTS:
@@ -2799,6 +3189,8 @@ class SkyvernFrame:
         skyvern_frame: SkyvernFrame | None = None
         x: int | None = None
         y: int | None = None
+        deferred: _DeferredCancellation | None = None
+        disarmed = False
         capture_timeout = asyncio.timeout_at(deadline)
         try:
             async with capture_timeout:
@@ -2812,11 +3204,25 @@ class SkyvernFrame:
                         engine_selection=engine_selection,
                         partial_frames=partial_frames,
                         capture=capture,
+                        before_capture=before_capture,
+                        after_capture=after_capture,
                     )
-                    img_data = _stitch_screenshots_to_png(screenshots, positions)
-                    if file_path is not None:
-                        with open(file_path, "wb") as f:
-                            f.write(img_data)
+                    # A returned capture's stitch is never cut short by this deadline; a failed one falls back under it.
+                    if not capture_timeout.expired():
+                        capture_timeout.reschedule(None)
+                        disarmed = True
+                    admission = _stitch_admission()
+                    async with admission:
+                        task = asyncio.current_task()
+                        assert task is not None
+                        deferred = _DeferredCancellation(task)
+                        try:
+                            img_data = await _stitch_screenshots_off_loop(screenshots, positions, deferred)
+                            if file_path is not None:
+                                with open(file_path, "wb") as f:
+                                    f.write(img_data)
+                        finally:
+                            deferred.redeliver_soon()
 
                     end_time = time.time()
                     LOG.debug(
@@ -2830,7 +3236,11 @@ class SkyvernFrame:
                     x = None
                     y = None
                     raise
+                except CaptureHookFailed:
+                    raise
                 except Exception:
+                    if disarmed:
+                        capture_timeout.reschedule(deadline)
                     LOG.warning(
                         "Failed to take full page screenshot, fallback to use playwright full page screenshot",
                         exc_info=True,
@@ -2844,6 +3254,8 @@ class SkyvernFrame:
                         full_page=True,
                         engine_selection=engine_selection,
                         capture=capture,
+                        before_capture=before_capture,
+                        after_capture=after_capture,
                     )
         except TimeoutError:
             # Only this capture's own deadline may keep the captured viewports.
@@ -2851,15 +3263,19 @@ class SkyvernFrame:
                 partial_frames.clear()
             raise
         finally:
-            if skyvern_frame is not None and x is not None and y is not None:
-                # Courtesy restore of the pre-screenshot scroll position, kept outside the deadline block so a
-                # hung page here cannot discard captured bytes, but given only what remains of the same budget.
-                remaining = max(0.0, deadline - loop.time())
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(
-                        min(remaining, SettingsManager.get_settings().BROWSER_ACTION_TIMEOUT_MS / 1000)
-                    ):
-                        await skyvern_frame.safe_scroll_to_x_y(x, y)
+            try:
+                if skyvern_frame is not None and x is not None and y is not None:
+                    # Courtesy restore of the pre-screenshot scroll position, kept outside the deadline block so a
+                    # hung page here cannot discard captured bytes, but given only what remains of the same budget.
+                    remaining = max(0.0, deadline - loop.time())
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(
+                            min(remaining, SettingsManager.get_settings().BROWSER_ACTION_TIMEOUT_MS / 1000)
+                        ):
+                            await skyvern_frame.safe_scroll_to_x_y(x, y)
+            finally:
+                if deferred is not None:
+                    await deferred.deliver_before_exit()
 
     @staticmethod
     @traced(name="skyvern.browser.split_screenshots")
@@ -2917,7 +3333,7 @@ class SkyvernFrame:
     @traced(name="skyvern.browser.get_content")
     async def get_content(self, timeout: float = PAGE_CONTENT_TIMEOUT) -> str:
         async with asyncio.timeout(timeout):
-            return mask_otp_values_in_html(await self.frame.content())
+            return mask_otp_values_in_html(await read_html(self.frame, self.engine_selection))
 
     async def get_scroll_x_y(self) -> tuple[int, int]:
         js_script = with_dom_utils("() => getScrollXY()", ("getScrollXY",))
@@ -3408,6 +3824,20 @@ class SkyvernFrame:
                     return
                 await asyncio.sleep(0.1)
 
+    async def wait_for_agent_readiness(
+        self, *, enhanced: bool, animation_caller: str, deadline: float | None = None
+    ) -> None:
+        if not enhanced:
+            await self.safe_wait_for_animation_end(caller=animation_caller)
+            return
+        await self.wait_for_page_ready(
+            network_idle_timeout_ms=readiness_settings.PAGE_READY_NETWORK_IDLE_TIMEOUT_MS,
+            loading_indicator_timeout_ms=readiness_settings.PAGE_READY_LOADING_INDICATOR_TIMEOUT_MS,
+            dom_stable_ms=readiness_settings.PAGE_READY_DOM_STABLE_MS,
+            dom_stability_timeout_ms=readiness_settings.PAGE_READY_DOM_STABILITY_TIMEOUT_MS,
+            deadline=deadline,
+        )
+
     @traced(name="skyvern.browser.page_ready", role="wrapper")
     async def wait_for_page_ready(
         self,
@@ -3415,6 +3845,8 @@ class SkyvernFrame:
         loading_indicator_timeout_ms: float = 5000,
         dom_stable_ms: float = 300,
         dom_stability_timeout_ms: float = 3000,
+        *,
+        deadline: float | None = None,
     ) -> None:
         """
         Wait for page to be ready for interaction by checking multiple signals:
@@ -3481,7 +3913,12 @@ class SkyvernFrame:
             _ds_span.set_attribute("timeout_ms", dom_stability_timeout_ms)
             _ds_span.set_attribute("stable_ms", dom_stable_ms)
             try:
-                await self._wait_for_dom_stable(stable_ms=dom_stable_ms, timeout_ms=dom_stability_timeout_ms)
+                budget_ms = dom_stability_timeout_ms
+                if deadline is not None:
+                    budget_ms = min(budget_ms, (deadline - asyncio.get_running_loop().time()) * 1000)
+                if budget_ms <= 0:
+                    raise TimeoutError
+                await self._wait_for_dom_stable(stable_ms=dom_stable_ms, timeout_ms=budget_ms)
             except Exception as exc:
                 if _is_readiness_timeout(exc, self.engine_selection):
                     dom_stability_result = "timeout"
@@ -3509,11 +3946,14 @@ class SkyvernFrame:
                     frame=self.frame,
                     engine_selection=self.engine_selection,
                     expression=LOADING_INDICATOR_PROBE_JS,
+                    arg=timeout_ms,
                     timeout_ms=timeout_ms,
                 )
                 if observation is not None:
                     observation.poll_count += 1
                 if not loading_indicator:
+                    if observation is not None and loading_indicator is False:
+                        observation.skipped = True
                     LOG.debug("No loading indicators detected")
                     return
                 if observation is not None:
@@ -3528,7 +3968,15 @@ class SkyvernFrame:
         dom_stability_js = f"""
         () => new Promise((resolve) => {{
             let lastMutationTime = Date.now();
-            let resolved = false;
+            let checkTimer;
+            let expiryTimer;
+
+            const finish = (stable) => {{
+                observer.disconnect();
+                clearTimeout(checkTimer);
+                clearTimeout(expiryTimer);
+                resolve(stable);
+            }};
 
             const observer = new MutationObserver((mutations) => {{
                 // Filter out insignificant mutations (attribute changes on non-visible elements)
@@ -3558,25 +4006,25 @@ class SkyvernFrame:
             }});
 
             const checkStability = () => {{
-                if (resolved) return;
                 const timeSinceLastMutation = Date.now() - lastMutationTime;
                 if (timeSinceLastMutation >= {stable_ms}) {{
-                    resolved = true;
-                    observer.disconnect();
-                    resolve(true);
+                    finish(true);
                 }} else {{
-                    setTimeout(checkStability, 50);
+                    checkTimer = setTimeout(checkStability, 50);
                 }}
             }};
 
+            expiryTimer = setTimeout(() => finish(false), {timeout_ms});
             // Start checking after a brief delay to catch initial mutations
-            setTimeout(checkStability, 50);
+            checkTimer = setTimeout(checkStability, 50);
         }})
         """
 
-        await self.evaluate(
+        stable = await self.evaluate(
             frame=self.frame,
             engine_selection=self.engine_selection,
             expression=dom_stability_js,
             timeout_ms=timeout_ms,
         )
+        if stable is False:
+            raise TimeoutError

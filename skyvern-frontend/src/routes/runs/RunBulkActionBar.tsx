@@ -2,7 +2,8 @@ import { ChevronDownIcon, TokensIcon } from "@radix-ui/react-icons";
 import { useMemo, useState } from "react";
 
 import { getClient } from "@/api/AxiosClient";
-import { SelectionBar } from "@/components/SelectionBar";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import { PhoneBulkPicker, SelectionBar } from "@/components/SelectionBar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -36,6 +37,7 @@ type Props = {
   tagKeys: Array<TagKey>;
   labelSuggestions: Array<string>;
   valueSuggestionsByKey?: Map<string, Array<string>>;
+  onSelectAll?: () => void;
   onClearSelection: () => void;
 };
 
@@ -45,8 +47,10 @@ function RunBulkActionBar({
   tagKeys,
   labelSuggestions,
   valueSuggestionsByKey,
+  onSelectAll,
   onClearSelection,
 }: Props) {
+  const isPhone = useIsBelowMd();
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
   const [isOperating, setIsOperating] = useState(false);
@@ -120,49 +124,65 @@ function RunBulkActionBar({
     }
   }
 
+  const tagPicker = (
+    <TagPickerCommand
+      tagKeys={tagKeys}
+      labelSuggestions={labelSuggestions}
+      valueSuggestionsByKey={valueSuggestionsByKey}
+      currentTags={currentTags}
+      onApply={(tag) => void updateTags(tag, false)}
+      onRemove={(tag) => void updateTags(tag, true)}
+      error={tagError}
+      onErrorChange={setTagError}
+      disabled={isOperating}
+    />
+  );
   return (
     <SelectionBar
       count={selectedRunIds.length}
       isOperating={isOperating}
+      onSelectAll={onSelectAll}
       onClear={onClearSelection}
     >
-      <DropdownMenu
-        onOpenChange={(open) => {
-          if (!open) {
-            setTagError(null);
-          }
-        }}
-      >
-        <DropdownMenuTrigger asChild>
-          <Button size="sm" variant="ghost" disabled={isOperating}>
-            Actions
-            <ChevronDownIcon className="ml-1.5 h-4 w-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side="top" className="w-56">
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <TokensIcon className="mr-2 h-4 w-4" />
-              Tags
-            </DropdownMenuSubTrigger>
-            <DropdownMenuPortal>
-              <DropdownMenuSubContent className="w-72 p-0">
-                <TagPickerCommand
-                  tagKeys={tagKeys}
-                  labelSuggestions={labelSuggestions}
-                  valueSuggestionsByKey={valueSuggestionsByKey}
-                  currentTags={currentTags}
-                  onApply={(tag) => void updateTags(tag, false)}
-                  onRemove={(tag) => void updateTags(tag, true)}
-                  error={tagError}
-                  onErrorChange={setTagError}
-                  disabled={isOperating}
-                />
-              </DropdownMenuSubContent>
-            </DropdownMenuPortal>
-          </DropdownMenuSub>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      {isPhone ? (
+        <PhoneBulkPicker
+          label="Tags"
+          showLabel
+          icon={<TokensIcon className="size-[18px]" />}
+          disabled={isOperating}
+          onClose={() => setTagError(null)}
+        >
+          {tagPicker}
+        </PhoneBulkPicker>
+      ) : (
+        <DropdownMenu
+          onOpenChange={(open) => {
+            if (!open) {
+              setTagError(null);
+            }
+          }}
+        >
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="ghost" disabled={isOperating}>
+              Actions
+              <ChevronDownIcon className="ml-1.5 h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" side="top" className="w-56">
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <TokensIcon className="mr-2 h-4 w-4" />
+                Tags
+              </DropdownMenuSubTrigger>
+              <DropdownMenuPortal>
+                <DropdownMenuSubContent className="w-72 p-0">
+                  {tagPicker}
+                </DropdownMenuSubContent>
+              </DropdownMenuPortal>
+            </DropdownMenuSub>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
     </SelectionBar>
   );
 }

@@ -6,16 +6,27 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
-import { toast } from "@/components/ui/use-toast";
-import { copyText } from "@/util/copyText";
-import {
-  generateApiCommands,
-  describeCopiedCommand,
-  type ApiCommandOptions,
-} from "@/util/apiCommands";
+import { copyApiCommand } from "@/components/copyApiCommand";
+import { type ApiCommandOptions } from "@/util/apiCommands";
 
 interface Props {
   getOptions: () => ApiCommandOptions;
+}
+
+function CopyApiCommandMenuItems({ getOptions }: Props) {
+  const copyCommand = (kind: "cURL" | "PowerShell") =>
+    copyApiCommand(kind, getOptions);
+
+  return (
+    <>
+      <DropdownMenuItem onSelect={() => void copyCommand("cURL")}>
+        Copy cURL (Unix/Linux/macOS)
+      </DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => void copyCommand("PowerShell")}>
+        Copy PowerShell (Windows)
+      </DropdownMenuItem>
+    </>
+  );
 }
 
 function CopyApiCommandDropdown({ getOptions }: Props) {
@@ -28,37 +39,10 @@ function CopyApiCommandDropdown({ getOptions }: Props) {
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent>
-        <DropdownMenuItem
-          onSelect={() => {
-            const { curl } = generateApiCommands(getOptions());
-            copyText(curl).then(() => {
-              toast({
-                variant: "success",
-                title: "Copied to Clipboard",
-                description: describeCopiedCommand("cURL"),
-              });
-            });
-          }}
-        >
-          Copy cURL (Unix/Linux/macOS)
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          onSelect={() => {
-            const { powershell } = generateApiCommands(getOptions());
-            copyText(powershell).then(() => {
-              toast({
-                variant: "success",
-                title: "Copied to Clipboard",
-                description: describeCopiedCommand("PowerShell"),
-              });
-            });
-          }}
-        >
-          Copy PowerShell (Windows)
-        </DropdownMenuItem>
+        <CopyApiCommandMenuItems getOptions={getOptions} />
       </DropdownMenuContent>
     </DropdownMenu>
   );
 }
 
-export { CopyApiCommandDropdown };
+export { CopyApiCommandDropdown, CopyApiCommandMenuItems };

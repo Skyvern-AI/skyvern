@@ -162,7 +162,7 @@ def test_binding_migration_replaces_invalid_concurrent_index_on_postgres(
         assert unique is True
         oversized_key, _ = resolve_reuse_bound_key(
             SimpleNamespace(
-                workflow_definition=SimpleNamespace(blocks=[]),
+                workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
                 browser_profile_key="{{ payload }}",
                 sequential_key=None,
                 workflow_permanent_id="wpid",

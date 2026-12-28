@@ -6,9 +6,14 @@ export type ForwardingAddress = {
   email_config_id: string;
   email_address: string;
   org_slug: string;
-  match_mode: "dedicated" | "original_recipient";
+  match_mode:
+    | "dedicated"
+    | "original_recipient"
+    | "original_sender"
+    | "extracted";
   credential_id: string | null;
   sender_allowlist: string[] | null;
+  identifier_instruction?: string | null;
   status: "pending" | "active" | "disabled" | "revoked";
   last_received_at: string | null;
   has_pending_confirmation: boolean;
@@ -31,6 +36,7 @@ export type MintForwardingAddress = {
   credential_id?: string;
   match_mode: ForwardingAddress["match_mode"];
   sender_allowlist?: string[];
+  identifier_instruction?: string;
 };
 
 export function isForwardingAccessDenied(error: unknown): boolean {

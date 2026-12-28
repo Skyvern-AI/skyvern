@@ -26,7 +26,7 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
 }));
 
 vi.mock("@/hooks/useApiCredential", () => ({
-  useApiCredential: () => "api-key",
+  useCopyApiCredential: () => "api-key",
 }));
 
 vi.mock("@/hooks/useFeatureFlag", () => ({

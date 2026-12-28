@@ -31,6 +31,7 @@ function bulkResultToast({
   successTitle,
   failureTitle,
   partialTitle,
+  note,
 }: {
   succeeded: number;
   total: number;
@@ -38,9 +39,12 @@ function bulkResultToast({
   successTitle: (count: number) => string;
   failureTitle: (count: number) => string;
   partialTitle: (succeeded: number, failed: number) => string;
+  note?: string;
 }) {
   const failed = total - succeeded;
-  const description = results ? firstRejectionMessage(results) : undefined;
+  const rejection = results ? firstRejectionMessage(results) : undefined;
+  const description =
+    [rejection, note].filter((part) => part).join(" ") || undefined;
   if (failed === 0) {
     toast({
       title: successTitle(succeeded),

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+import datetime
+from typing import Literal
+
+from sqlalchemy import exists, select, update
 
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
@@ -213,6 +216,7 @@ class DebugRepository(BaseRepository):
         organization_id: str,
         user_id: str | None = None,
         workflow_permanent_id: str | None = None,
+        browser_session_id: str | None = None,
     ) -> list[DebugSession]:
         async with self.Session() as session:
             query = (
@@ -226,6 +230,8 @@ class DebugRepository(BaseRepository):
                 query = query.filter_by(user_id=user_id)
             if workflow_permanent_id:
                 query = query.filter_by(workflow_permanent_id=workflow_permanent_id)
+            if browser_session_id:
+                query = query.filter_by(browser_session_id=browser_session_id)
 
             models = (await session.scalars(query)).all()
 
@@ -237,6 +243,81 @@ class DebugRepository(BaseRepository):
             await session.commit()
 
             return debug_sessions
+
+    @db_operation("mark_debug_session_user_controlled")
+    async def mark_debug_session_user_controlled(self, *, organization_id: str, browser_session_id: str) -> None:
+        async with self.Session() as session:
+            await session.execute(
+                update(DebugSessionModel)
+                .where(DebugSessionModel.organization_id == organization_id)
+                .where(DebugSessionModel.browser_session_id == browser_session_id)
+                .where(DebugSessionModel.status == "created")
+                .where(DebugSessionModel.deleted_at.is_(None))
+                .where(DebugSessionModel.user_controlled_at.is_(None))
+                .values(user_controlled_at=datetime.datetime.now(datetime.UTC).replace(tzinfo=None))
+            )
+            await session.commit()
+
+    @db_operation("move_debug_session")
+    async def move_debug_session(
+        self,
+        *,
+        organization_id: str,
+        user_id: str,
+        workflow_permanent_id: str,
+        browser_session_id: str,
+        vnc_streaming_supported: bool,
+        from_browser_session_id: str | None = None,
+        unless_user_used: bool = False,
+    ) -> tuple[list[DebugSession], DebugSession] | Literal["row_moved", "user_used"]:
+        """Complete the active debug sessions and record one for browser_session_id in one transaction, so a reader
+        never finds the workflow without one and creates a browser of its own. Changes nothing when
+        from_browser_session_id is given and no active session names it, or when unless_user_used is set and a person
+        controlled that browser or ran a workflow in it outside Ember."""
+        async with self.Session() as session:
+            query = (
+                select(DebugSessionModel)
+                .filter_by(organization_id=organization_id)
+                .filter_by(user_id=user_id)
+                .filter_by(workflow_permanent_id=workflow_permanent_id)
+                .filter_by(deleted_at=None)
+                .filter_by(status="created")
+                # Locked so a take-control mark either lands first and is seen here, or finds the row completed.
+                .with_for_update()
+            )
+            if from_browser_session_id:
+                query = query.filter_by(browser_session_id=from_browser_session_id)
+            models = (await session.scalars(query)).all()
+            if from_browser_session_id and not models:
+                return "row_moved"
+            if unless_user_used and models:
+                ran_outside_ember = await session.scalar(
+                    select(
+                        exists()
+                        .where(WorkflowRunModel.organization_id == organization_id)
+                        .where(WorkflowRunModel.browser_session_id.in_([model.browser_session_id for model in models]))
+                        .where(WorkflowRunModel.parent_workflow_run_id.is_(None))
+                        .where(WorkflowRunModel.ember_session_id.is_(None))
+                    )
+                )
+                if ran_outside_ember or any(model.user_controlled_at is not None for model in models):
+                    return "user_used"
+            for model in models:
+                model.status = "completed"
+            new_model = DebugSessionModel(
+                organization_id=organization_id,
+                workflow_permanent_id=workflow_permanent_id,
+                user_id=user_id,
+                browser_session_id=browser_session_id,
+                vnc_streaming_supported=vnc_streaming_supported,
+                status="created",
+            )
+            session.add(new_model)
+            await session.flush()
+            completed = [DebugSession.model_validate(model) for model in models]
+            recorded = DebugSession.model_validate(new_model)
+            await session.commit()
+            return completed, recorded
 
     @db_operation("create_debug_session")
     async def create_debug_session(

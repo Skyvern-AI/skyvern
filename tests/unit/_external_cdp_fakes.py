@@ -17,6 +17,7 @@ from skyvern.config import settings
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.api_app import create_api_app
 from skyvern.forge.forge_app_initializer import start_forge_app
+from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.models import Base, PersistentBrowserSessionModel
 from skyvern.forge.sdk.db.repositories.browser_sessions import BrowserSessionsRepository
@@ -37,6 +38,8 @@ from tests.unit.shared_route_app import api_app_build_settings, lend_app
 
 TOKEN = "tok-9f3c1d7e5b"
 CDP_URL = f"wss://127.0.0.1:9333/devtools/browser/b1?token={TOKEN}"
+CDP_V2_TEST_KEY = "external-cdp-test-v2-key"
+CDP_V2_TEST_SALT = "external-cdp-test-v2-salt"
 ORG_A = "org_a"
 ORG_B = "org_b"
 
@@ -114,7 +117,9 @@ async def external_cdp_stack() -> AsyncIterator[SimpleNamespace]:
     DefaultPersistentSessionsManager._close_cleanup_tasks = {}
     DefaultPersistentSessionsManager._external_connect_locks = {}
     DefaultPersistentSessionsManager._external_deadlines = {}
-    manager = DefaultPersistentSessionsManager(database=SimpleNamespace(browser_sessions=repo))
+    manager = DefaultPersistentSessionsManager(
+        database=SimpleNamespace(browser_sessions=repo, Session=BaseAlchemyDB(engine).Session)
+    )
     caller = SimpleNamespace(organization_id=ORG_A)
     route_app = SimpleNamespace(
         DATABASE=manager.database, PERSISTENT_SESSIONS_MANAGER=manager, STORAGE=None, AGENT_FUNCTION=AgentFunction()
@@ -131,7 +136,11 @@ async def external_cdp_stack() -> AsyncIterator[SimpleNamespace]:
             patch.object(settings, "ENV", "local"),
             patch.dict(encryptor._methods),
         ):
-            register_aes_encryptor(secret_key="external-cdp-test-key")
+            register_aes_encryptor(
+                secret_key="external-cdp-test-key",
+                v2_secret_key=CDP_V2_TEST_KEY,
+                v2_salt=CDP_V2_TEST_SALT,
+            )
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=http_app), base_url="http://test") as client:
                 yield SimpleNamespace(
                     client=client, manager=manager, repo=repo, session_factory=session_factory, caller=caller

@@ -15,17 +15,17 @@ from skyvern.cli.mcp_commands import (
     SwitchTarget,
     _apply_profile_to_target,
     _build_profile,
-    _collect_profile_choices,
     _discover_switch_targets,
     _entry_kind,
     _list_profiles,
-    _load_profile_from_path,
     _patch_entry_with_profile,
+    _profile_from_target,
     _profile_to_mcp_url,
-    _sanitize_prompt_response,
     _save_profile,
     mcp_app,
 )
+
+pytestmark = pytest.mark.usefixtures("isolated_user_config_dir")
 
 
 def test_save_profile_and_list_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,24 +66,6 @@ def test_save_profile_restricts_permissions_on_posix(tmp_path: Path, monkeypatch
 
     assert stat.S_IMODE(saved_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(saved_path.parent.stat().st_mode) == 0o700
-
-
-def test_load_profile_from_path_rejects_non_string_fields(tmp_path: Path) -> None:
-    profile_path = tmp_path / "invalid.json"
-    profile_path.write_text(
-        json.dumps(
-            {
-                "name": "Work Prod",
-                "api_key": {"secret": "bad"},
-                "base_url": "https://api.skyvern.com",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="field 'api_key' must be a string"):
-        _load_profile_from_path(profile_path)
 
 
 def test_apply_profile_to_target_updates_local_entry_and_creates_backup(tmp_path: Path) -> None:
@@ -129,12 +111,14 @@ def test_apply_profile_to_target_updates_local_entry_and_creates_backup(tmp_path
     assert backup["mcpServers"]["Skyvern"]["env"]["SKYVERN_API_KEY"] == "old-key"
 
 
-def test_patch_entry_with_profile_updates_mcp_remote_bridge() -> None:
+@pytest.mark.parametrize("package", [["mcp-remote"], ["mcp-remote@0.19.0"], ["-y", "mcp-remote@0.19.0"]])
+def test_patch_entry_with_profile_updates_mcp_remote_bridge(package: list[str]) -> None:
+    """Catches a switch that leaves the old address in an entry that starts with -y."""
     profile = _build_profile("Cloud Alt", "new-key-1234567890", "https://alt.skyvern.example")
     entry = {
         "command": "npx",
         "args": [
-            "mcp-remote",
+            *package,
             "https://api.skyvern.com/mcp/",
             "--header",
             "x-api-key:old-key",
@@ -145,66 +129,106 @@ def test_patch_entry_with_profile_updates_mcp_remote_bridge() -> None:
 
     patched = _patch_entry_with_profile(entry, profile, config_format="json5")
 
-    assert patched["args"][0] == "mcp-remote"
-    assert patched["args"][1] == "https://alt.skyvern.example/mcp/"
+    assert _entry_kind(entry) == "mcp-remote bridge"
+    assert patched["args"][: len(package) + 1] == [*package, "https://alt.skyvern.example/mcp/"]
     assert patched["args"].count("--header") == 1
     assert "x-api-key:new-key-1234567890" in patched["args"]
     assert "x-api-key:old-key" not in patched["args"]
 
 
-def test_patch_entry_with_profile_updates_mcp_remote_bridge_even_with_env() -> None:
+@pytest.mark.parametrize(
+    ("app", "header", "env", "source_key", "new_header", "new_env"),
+    [
+        (
+            "Cursor",
+            "x-api-key:old-key",
+            {"DEBUG": "1", "SKYVERN_API_KEY": "do-not-touch"},
+            "old-key",
+            "x-api-key:new-key-1234567890",
+            {"DEBUG": "1", "SKYVERN_API_KEY": "do-not-touch"},
+        ),
+        (
+            "Claude Desktop",
+            "x-api-key:${SKYVERN_API_KEY}",
+            {"SKYVERN_API_KEY": "env-key"},
+            "env-key",
+            "x-api-key:${SKYVERN_API_KEY}",
+            {"SKYVERN_API_KEY": "new-key-1234567890"},
+        ),
+        (
+            "Claude Desktop",
+            "x-api-key:${SKYVERN_API_KEY}",
+            {"SKYVERN_API_KEY": "key-of-another-server", "SKYVERN_BASE_URL": "https://older.skyvern.example"},
+            None,
+            "x-api-key:${SKYVERN_API_KEY}",
+            {"SKYVERN_API_KEY": "new-key-1234567890"},
+        ),
+    ],
+)
+def test_patch_entry_with_profile_updates_mcp_remote_bridge_even_with_env(
+    app: str, header: str, env: dict, source_key: str | None, new_header: str, new_env: dict
+) -> None:
+    """Catches a switch that reads or writes the key in another place than the one that mcp-remote sends."""
     profile = _build_profile("Cloud Alt", "new-key-1234567890", "https://alt.skyvern.example")
     entry = {
         "command": "npx",
-        "args": [
-            "mcp-remote",
-            "https://api.skyvern.com/mcp/",
-            "--header",
-            "x-api-key:old-key",
-        ],
-        "env": {
-            "DEBUG": "1",
-            "SKYVERN_API_KEY": "do-not-touch",
-        },
+        "args": ["-y", "mcp-remote@0.19.0", "https://api.skyvern.com/mcp/", "--header", header],
+        "env": env,
     }
 
-    patched = _patch_entry_with_profile(entry, profile, config_format="json5")
+    source = _profile_from_target(SwitchTarget(app, Path("config.json"), "Skyvern", entry))
+    patched = _patch_entry_with_profile(entry, profile, app=app)
 
-    assert _entry_kind(entry) == "mcp-remote bridge"
-    assert "x-api-key:new-key-1234567890" in patched["args"]
-    assert patched["env"]["SKYVERN_API_KEY"] == "do-not-touch"
-
-
-def test_entry_kind_requires_exact_npx_for_mcp_remote_bridge() -> None:
-    entry = {
-        "command": "npx-wrapper",
-        "args": ["mcp-remote", "https://api.skyvern.com/mcp/"],
-    }
-
-    assert _entry_kind(entry) == "unsupported"
+    assert (source and (source.api_key, source.base_url)) == (source_key and (source_key, "https://api.skyvern.com"))
+    assert patched["args"] == ["-y", "mcp-remote@0.19.0", "https://alt.skyvern.example/mcp/", "--header", new_header]
+    assert patched["env"] == new_env
 
 
-def test_entry_kind_accepts_opencode_local_command_array() -> None:
-    entry = {
-        "type": "local",
-        "command": [sys.executable, "-m", "skyvern", "run", "mcp"],
-        "environment": {
-            "SKYVERN_BASE_URL": "http://localhost:8000",
-            "SKYVERN_API_KEY": "old-key",
-        },
-    }
-
-    assert _entry_kind(entry) == "local stdio"
-
-
-def test_sanitize_prompt_response_strips_arrow_escape_noise() -> None:
-    assert _sanitize_prompt_response("\x1b[C\x1b[C\x1b[Call") == "all"
+@pytest.mark.parametrize(
+    ("kind", "app", "entry"),
+    [
+        (
+            "local stdio",
+            "OpenCode",
+            {
+                "type": "local",
+                "command": [sys.executable, "-m", "skyvern", "run", "mcp"],
+                "environment": {"SKYVERN_BASE_URL": "http://localhost:8000", "SKYVERN_API_KEY": "old-key"},
+            },
+        ),
+        (
+            "unsupported",
+            "Codex",
+            {"url": "https://api.skyvern.com/mcp/", "env_http_headers": {"x-api-key": "SKYVERN_API_KEY"}},
+        ),
+        ("unsupported", "Cursor", {"url": "https://api.skyvern.com/mcp/", "headers": {"X-API-Key": "old-key"}}),
+        (
+            "unsupported",
+            "Claude Code (global)",
+            {
+                "command": "npx",
+                "args": [
+                    "-y",
+                    "mcp-remote",
+                    "https://api.skyvern.com/mcp/",
+                    "--header",
+                    "x-api-key:${SKYVERN_API_KEY}",
+                ],
+                "env": {"SKYVERN_API_KEY": "not-the-key-that-the-app-sends"},
+            },
+        ),
+    ],
+)
+def test_entry_kind_names_only_the_forms_that_we_write(kind: str, app: str, entry: dict) -> None:
+    """Catches a switch that changes an entry although it cannot replace the key that the app sends."""
+    assert _entry_kind(entry, app) == kind
 
 
 def test_profile_to_mcp_url_normalizes_user_base_url() -> None:
     assert _profile_to_mcp_url("https://api.skyvern.com") == "https://api.skyvern.com/mcp/"
     assert _profile_to_mcp_url("https://api.skyvern.com/") == "https://api.skyvern.com/mcp/"
     assert _profile_to_mcp_url("https://api.skyvern.com/mcp/") == "https://api.skyvern.com/mcp/"
+    assert _profile_to_mcp_url("https://api.skyvern.com/mcp/x/operate") == "https://api.skyvern.com/mcp/"
 
 
 def test_apply_profile_to_target_updates_codex_entry_and_creates_backup(tmp_path: Path) -> None:
@@ -312,10 +336,20 @@ def test_apply_profile_to_target_updates_opencode_local_jsonc_entry(tmp_path: Pa
     assert "env" not in written_entry
 
 
-def test_patch_entry_with_profile_preserves_openclaw_transport_and_extras() -> None:
-    profile = _build_profile("Prod", "new-key-1234567890", "https://alt.skyvern.example")
+@pytest.mark.parametrize(
+    ("url", "base_url", "new_url"),
+    [
+        ("https://api.skyvern.com/mcp/", "https://alt.skyvern.example", "https://alt.skyvern.example/mcp/"),
+        ("https://api.skyvern.com/mcp/x/operate", "https://api.skyvern.com", "https://api.skyvern.com/mcp/x/operate"),
+    ],
+)
+def test_patch_entry_with_profile_preserves_openclaw_transport_and_extras(
+    url: str, base_url: str, new_url: str
+) -> None:
+    """Catches a switch to a new key for the same server that drops the scope from the address."""
+    profile = _build_profile("Prod", "new-key-1234567890", base_url)
     entry = {
-        "url": "https://api.skyvern.com/mcp/",
+        "url": url,
         "transport": "streamable-http",
         "headers": {"x-api-key": "old-key"},
         "connectionTimeoutMs": 120000,
@@ -323,7 +357,7 @@ def test_patch_entry_with_profile_preserves_openclaw_transport_and_extras() -> N
 
     patched = _patch_entry_with_profile(entry, profile, config_format="json5")
 
-    assert patched["url"] == "https://alt.skyvern.example/mcp/"
+    assert patched["url"] == new_url
     assert patched["transport"] == "streamable-http"
     assert patched["headers"]["x-api-key"] == "new-key-1234567890"
     assert patched["connectionTimeoutMs"] == 120000
@@ -453,33 +487,6 @@ def test_apply_profile_to_target_repairs_openclaw_remote_shape_without_transport
     assert "type" not in entry
 
 
-def test_collect_profile_choices_includes_env_and_existing_config(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("skyvern.cli.mcp_commands._profile_store_dir", lambda: tmp_path / "profiles")
-    monkeypatch.setattr(
-        "skyvern.cli.mcp_commands._get_env_credentials",
-        lambda: ("env-key-1234567890", "https://api.skyvern.com"),
-    )
-
-    target = SwitchTarget(
-        name="Cursor",
-        config_path=tmp_path / "mcp.json",
-        entry_key="Skyvern",
-        entry={
-            "command": "npx",
-            "args": ["mcp-remote", "https://staging.skyvern.example/mcp/", "--header", "x-api-key:staging-key"],
-        },
-    )
-
-    choices = _collect_profile_choices([target])
-
-    assert len(choices) == 2
-    assert any(choice.label == "Current environment" for choice in choices)
-    assert any(choice.label == "Cursor current config" for choice in choices)
-
-
 def test_switch_uses_env_candidate_without_saved_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -605,82 +612,6 @@ def test_switch_manual_entry_does_not_prompt_for_profile_name_and_normalizes_rem
     assert entry["url"] == "https://alt.skyvern.example/mcp/"
 
 
-def test_switch_accepts_arrow_key_noise_in_target_prompt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config_a = tmp_path / "claude.json"
-    config_b = tmp_path / "codex.json"
-    for config_path in (config_a, config_b):
-        config_path.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "Skyvern": {
-                            "command": "skyvern",
-                            "args": ["run", "mcp"],
-                            "env": {
-                                "SKYVERN_BASE_URL": "http://localhost:8000",
-                                "SKYVERN_API_KEY": "old-key",
-                            },
-                        }
-                    }
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-
-    targets = [
-        SwitchTarget(
-            name="Claude Code (global)",
-            config_path=config_a,
-            entry_key="Skyvern",
-            entry={
-                "command": "skyvern",
-                "args": ["run", "mcp"],
-                "env": {
-                    "SKYVERN_BASE_URL": "http://localhost:8000",
-                    "SKYVERN_API_KEY": "old-key",
-                },
-            },
-        ),
-        SwitchTarget(
-            name="Codex",
-            config_path=config_b,
-            entry_key="Skyvern",
-            entry={
-                "command": "skyvern",
-                "args": ["run", "mcp"],
-                "env": {
-                    "SKYVERN_BASE_URL": "http://localhost:8000",
-                    "SKYVERN_API_KEY": "old-key",
-                },
-            },
-        ),
-    ]
-
-    monkeypatch.setattr("skyvern.cli.mcp_commands._discover_switch_targets", lambda: (targets, []))
-    monkeypatch.setattr(
-        "skyvern.cli.mcp_commands._select_profile",
-        lambda profile_name, discovered: MCPProfile(
-            name="Env",
-            api_key="env-key-1234567890",
-            base_url="https://api.skyvern.com",
-        ),
-    )
-    monkeypatch.setattr("skyvern.cli.mcp_commands._profile_store_dir", lambda: tmp_path / "profiles")
-
-    result = CliRunner().invoke(mcp_app, ["switch"], input="\x1b[C\x1b[C\x1b[Call\ny\n")
-
-    assert result.exit_code == 0
-    for config_path in (config_a, config_b):
-        written = json.loads(config_path.read_text(encoding="utf-8"))
-        assert written["mcpServers"]["Skyvern"]["env"]["SKYVERN_API_KEY"] == "env-key-1234567890"
-        assert written["mcpServers"]["Skyvern"]["env"]["SKYVERN_BASE_URL"] == "https://api.skyvern.com"
-
-
 def test_discover_switch_targets_finds_claude_code_and_codex(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -742,30 +673,3 @@ def test_discover_switch_targets_finds_claude_code_and_codex(
     assert discovered_by_name["OpenClaw"].entry_key == "skyvern"
     assert discovered_by_name["OpenClaw"].entry_path == ["mcp", "servers"]
     assert {name for name, _ in missing} == {"Claude Desktop", "Cursor", "Windsurf", "OpenCode", "Hermes"}
-
-
-def test_discover_switch_targets_reports_openclaw_invalid_nested_structure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    openclaw_config = tmp_path / "openclaw.json"
-    openclaw_config.write_text(json.dumps({"mcp": "bad"}) + "\n", encoding="utf-8")
-
-    monkeypatch.setattr("skyvern.cli.mcp_commands._claude_code_global_config_path", lambda: tmp_path / "missing-a.json")
-    monkeypatch.setattr(
-        "skyvern.cli.mcp_commands._claude_code_project_config_path", lambda: tmp_path / "missing-b.json"
-    )
-    monkeypatch.setattr("skyvern.cli.mcp_commands._claude_desktop_config_path", lambda: tmp_path / "missing-c.json")
-    monkeypatch.setattr("skyvern.cli.mcp_commands._cursor_config_path", lambda: tmp_path / "missing-d.json")
-    monkeypatch.setattr("skyvern.cli.mcp_commands._windsurf_config_path", lambda: tmp_path / "missing-e.json")
-    monkeypatch.setattr("skyvern.cli.mcp_commands._codex_config_path", lambda: tmp_path / "missing-f.toml")
-    monkeypatch.setattr("skyvern.cli.mcp_commands._openclaw_config_path", lambda: openclaw_config)
-    monkeypatch.setattr("skyvern.cli.mcp_commands._hermes_config_path", lambda: tmp_path / "missing-g.yaml")
-    monkeypatch.setattr("skyvern.cli.mcp_commands._opencode_config_path", lambda: tmp_path / "missing-g.json")
-
-    discovered, _missing = _discover_switch_targets()
-
-    openclaw_target = next(target for target in discovered if target.name == "OpenClaw")
-    assert openclaw_target.entry is None
-    assert openclaw_target.error is not None
-    assert "Invalid nested structure" in openclaw_target.error

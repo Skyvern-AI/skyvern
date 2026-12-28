@@ -14,6 +14,8 @@ export interface TaskBlockYaml {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    /** Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise. */
+    engine_pinned?: boolean;
     navigation_goal?: string;
     data_extraction_goal?: string;
     data_schema?: TaskBlockYaml.DataSchema;

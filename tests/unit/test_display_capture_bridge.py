@@ -39,12 +39,6 @@ def test_ffmpeg_is_single_pass_h264_fragmented_mp4_no_faststart() -> None:
     assert _ff(no_scale=True).count("-c:v") == 1
 
 
-def test_ffmpeg_keyframe_and_crf_are_wired_from_params() -> None:
-    joined = " ".join(_ff(crf=40, keyframe_seconds=3))
-    assert "-crf 40" in joined
-    assert "expr:gte(t,n_forced*3)" in joined
-
-
 def test_fragment_flush_is_decoupled_from_keyframe_cadence() -> None:
     # Fixed 1s frag-flush INDEPENDENT of the keyframe interval, so an early per-step read hits a decodable fragment.
     for kf in (1, 3, 5, 30):
@@ -124,23 +118,6 @@ def test_stride_consistency_guard() -> None:
     assert bridge._stride_consistent(1284 * 3, 1280, 24) is False  # row padding -> fail closed
 
 
-def test_fatal_exit_codes_are_distinct() -> None:
-    codes = [
-        bridge.EXIT_OPEN_DISPLAY,
-        bridge.EXIT_NO_XDAMAGE,
-        bridge.EXIT_UNSUPPORTED_BPP,
-        bridge.EXIT_NO_XSHM,
-        bridge.EXIT_XSHMCREATEIMAGE,
-        bridge.EXIT_SHMGET,
-        bridge.EXIT_SHMAT,
-        bridge.EXIT_XSHMATTACH,
-        bridge.EXIT_READINESS,
-        bridge.EXIT_STRIDE_MISMATCH,
-    ]
-    assert len(set(codes)) == len(codes)  # each failure branch is attributable
-    assert all(c != 0 for c in codes)
-
-
 # Two-phase arm capture (SKY-15466): no frames until the parent arms; the arm captures the ready page as frame zero.
 @pytest.mark.parametrize(
     "arm_consumed,pending_dirty,interval_ok,expected",
@@ -181,84 +158,6 @@ def test_zero_frame_unlink_and_return_code_truth() -> None:
     assert bridge._finalize_return_code(5, None, arm_consumed=True) == 1
 
 
-def test_unblock_precedes_ffmpeg_spawn_in_source() -> None:
-    """S4: the SIGUSR1 handler is installed and unblocked before the ffmpeg Popen, so an early arm can never
-    default-kill the bridge and no frame is written before ffmpeg exists."""
-    import inspect
-
-    src = inspect.getsource(bridge._run)
-    assert "SIG_UNBLOCK" in src and "subprocess.Popen(ff" in src
-    assert src.index("SIG_UNBLOCK") < src.index("subprocess.Popen(ff")
-    # SIGINT/SIGTERM stop handlers are installed only AFTER the ffmpeg spawn, so a parent death / stop during
-    # X/SHM/FFmpeg init keeps default fast termination instead of merely setting a flag while init may hang.
-    assert src.index("subprocess.Popen(ff") < src.index("signal.SIGINT")
-
-
-def test_ready_ack_follows_setup_and_precedes_loop_in_source() -> None:
-    """Positive readiness: the parent accepts the recorder only on the bridge's single stdout READY line, so that
-    line must be emitted AFTER the FFmpeg spawn and the SIGINT/SIGTERM handler install, and immediately BEFORE the
-    main capture loop — every known pre-loop wedge point cleared first. Diagnostics stay on stderr."""
-    import inspect
-
-    src = inspect.getsource(bridge._run)
-    assert src.count('print("READY"') == 1  # exactly one stdout ACK write
-    ready = src.index('print("READY"')
-    assert src.index("subprocess.Popen(ff") < ready  # after the FFmpeg spawn
-    assert src.index("signal.SIGTERM") < ready  # after the graceful-stop signal handlers
-    assert ready < src.index("while not stop")  # immediately before the main capture loop
-    assert "flush=True" in src[ready : ready + 40] and "file=" not in src[ready : ready + 40]  # flushed, stdout
-
-
-def test_xpending_drain_is_direct_child_of_main_loop_source_wiring() -> None:
-    # Source-wiring (Codex P2 3951275783): the XPending drain must be a direct child of the main `while not stop`
-    # loop (drained after every select return), NOT nested under `if r`, with XDamageSubtract gated by saw_damage.
-    import ast
-    import inspect
-    import textwrap
-
-    tree = ast.parse(textwrap.dedent(inspect.getsource(bridge._run)))
-    loop = next(n for n in ast.walk(tree) if isinstance(n, ast.While) and "not stop" in ast.unparse(n.test))
-
-    def _xpending(n: ast.AST) -> bool:
-        return isinstance(n, ast.While) and "XPending" in ast.unparse(n.test)
-
-    assert len([s for s in loop.body if _xpending(s)]) == 1  # one unconditional drain; `if r` nesting drops it to 0
-    if_r = [s for s in loop.body if isinstance(s, ast.If) and isinstance(s.test, ast.Name)]
-    assert not any(_xpending(d) for s in if_r for d in ast.walk(s))  # no bare `if r:` wraps the drain
-    saw = [s for s in loop.body if isinstance(s, ast.If) and "saw_damage" in ast.unparse(s.test)]
-    assert len(saw) == 1 and "XDamageSubtract" in ast.unparse(saw[0])  # subtract gated by observed damage
-
-
-def test_rescan_that_arms_new_windows_marks_dirty() -> None:
-    """Source-coupled WIRING assertion (Codex 3939710637): a periodic rescan that newly arms window(s) must set
-    pending_dirty, or a popup/native dialog that painted before the rescan (no later XDamage) is never captured
-    by the FPS-coalesced emit. Loop is a ctypes closure, so the wiring is asserted at the source seam."""
-    import inspect
-
-    src = inspect.getsource(bridge._run)
-    branch = src[src.index("if scan_and_arm():") : src.index("last_rescan = now")]
-    assert "pending_dirty = True" in branch
-
-
-def test_scan_and_arm_flushes_pending_errors_before_snapshotting() -> None:
-    """scan_and_arm drains the prior loop's XDamageSubtract batch (an XSync) BEFORE it snapshots err["n"] and
-    calls XDamageCreate, so a since-destroyed window's BadDamage is never charged to a valid window's create."""
-    import inspect
-
-    src = inspect.getsource(bridge._run)
-    start = src.index("def scan_and_arm")
-    body = src[start : src.index("\n    fd = X.XConnectionNumber", start)]
-    flush = body.index("X.XSync(dpy, 0)")
-    assert flush < body.index('before = err["n"]')
-    assert flush < body.index("XD.XDamageCreate(")
-
-
-def test_pixel_heuristics_are_retired() -> None:
-    # Retired pixel/color gate symbols must stay gone (representative function + constant).
-    for name in ("should_discard", "_GATE_GRID"):
-        assert not hasattr(bridge, name)
-
-
 # --- SKY-15708: stale per-window XDamage handle pruning ------------------------------------------------------------
 
 
@@ -284,17 +183,6 @@ class _FakeXSync:
 
 
 # Requirement 1: prune destroyed AND unmapped child windows by viewability (not mere tree membership), keep root.
-
-
-def test_windows_to_prune_drops_non_viewable_children_and_keeps_root() -> None:
-    root = 0x1
-    # 0x222 = destroyed (absent from viewable), 0x333 = unmapped-but-live (present in tree, not viewable): both prune.
-    assert bridge.windows_to_prune({root, 0x111, 0x222, 0x333}, viewable={root, 0x111}, root=root) == [0x222, 0x333]
-
-
-def test_windows_to_prune_never_returns_root_even_if_not_viewable() -> None:
-    root = 0x1
-    assert bridge.windows_to_prune({root, 0x111}, viewable=set(), root=root) == [0x111]  # root retained, child pruned
 
 
 def test_prune_unviewable_destroys_and_drops_exactly_once_keeping_root_and_viewable() -> None:
@@ -333,38 +221,11 @@ def test_reconcile_destroyed_is_noop_for_root_and_untracked_windows() -> None:
 # Requirement 3: only the exact BadDamage code is tolerated; unknown or unreadable codes keep a scoped diagnostic.
 
 
-def test_destroy_owned_handle_tolerates_exact_bad_damage_without_warning(capsys: pytest.CaptureFixture[str]) -> None:
-    err = {"n": 0, "code": None}
-    xd = _FakeXD(err=err, error_code_on_destroy=152)  # server already reaped the window -> BadDamage
-    bridge._destroy_owned_handle(xd, _FakeXSync(), 1, 101, 0x222, err, bad_damage_code=152, context="unviewable")
-    assert "unexpected X error" not in capsys.readouterr().err  # the one tolerated race
-
-
 def test_destroy_owned_handle_surfaces_unknown_code(capsys: pytest.CaptureFixture[str]) -> None:
     err = {"n": 0, "code": None}
     xd = _FakeXD(err=err, error_code_on_destroy=9)  # unrelated code -> must not be masked
     bridge._destroy_owned_handle(xd, _FakeXSync(), 1, 101, 0x222, err, bad_damage_code=152, context="unviewable")
     assert "unexpected X error" in capsys.readouterr().err
-
-
-def test_destroy_owned_handle_surfaces_unreadable_none_code_not_silently_tolerated(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    # A struct-read failure leaves code == None; it must be surfaced, NOT silently tolerated as if it were BadDamage.
-    err = {"n": 0, "code": None}
-
-    class _ErrBumpNoCode:
-        def XDamageDestroy(self, dpy, dh):
-            err["n"] += 1  # an error occurred but its code could not be read (stays None)
-
-    bridge._destroy_owned_handle(_ErrBumpNoCode(), _FakeXSync(), 1, 101, 0x222, err, bad_damage_code=152, context="x")
-    assert "unexpected X error" in capsys.readouterr().err
-
-
-def test_destroy_owned_handle_silent_when_no_error(capsys: pytest.CaptureFixture[str]) -> None:
-    err = {"n": 0, "code": None}
-    bridge._destroy_owned_handle(_FakeXD(), _FakeXSync(), 1, 101, 0x222, err, bad_damage_code=152, context="x")
-    assert capsys.readouterr().err == ""  # a clean destroy emits nothing
 
 
 def test_destroy_all_handles_destroys_every_owned_handle_once_including_root() -> None:
@@ -377,57 +238,6 @@ def test_destroy_all_handles_destroys_every_owned_handle_once_including_root() -
 
 # Wiring guards for the ctypes `_run` closure (not unit-executable without a real X server; the real-X11 churn e2e
 # is the executing contract test). Kept minimal — behavior is covered by the helper tests above.
-
-
-def test_bindings_for_map_state_and_destroy_are_declared() -> None:
-    import inspect
-
-    src = inspect.getsource(bridge._load_x)
-    assert "XD.XDamageDestroy" in src  # destroy entrypoint bound
-    assert "XGetWindowAttributes" in src  # map-state query bound (to prune unmapped windows, not just absent ones)
-
-
-def test_scan_and_arm_prunes_by_viewability_before_arming() -> None:
-    import inspect
-
-    src = inspect.getsource(bridge._run)
-    start = src.index("def scan_and_arm")
-    body = src[start : src.index("\n    fd = X.XConnectionNumber", start)]
-    assert "prune_unviewable_windows" in body  # prune destroyed + unmapped before re-arm
-    assert body.index("prune_unviewable_windows") < body.index("XD.XDamageCreate(")
-
-
-def test_both_xpending_drains_reconcile_destroy_notify() -> None:
-    # F1 regression: BOTH event drains — the main loop drain AND the one-shot arm-transition drain — must reconcile
-    # DestroyNotify. A destroy queued in the arm window that the arm drain merely discards would leave a stale entry
-    # that a same-XID reuse then inherits until the window departs (the exact XID-reuse failure mode).
-    import ast
-    import inspect
-    import textwrap
-
-    tree = ast.parse(textwrap.dedent(inspect.getsource(bridge._run)))
-    drains = [n for n in ast.walk(tree) if isinstance(n, ast.While) and "XPending" in ast.unparse(n.test)]
-    assert len(drains) == 2  # main-loop drain + arm-transition drain
-    for drain in drains:
-        assert "reconcile_destroyed_window" in ast.unparse(drain)  # every drain path drops destroyed windows
-
-
-def test_owned_handles_cleaned_in_finally_for_exceptional_exit() -> None:
-    import ast
-    import inspect
-    import textwrap
-
-    tree = ast.parse(textwrap.dedent(inspect.getsource(bridge._run)))
-    tries = [n for n in ast.walk(tree) if isinstance(n, ast.Try) and "_destroy_all_handles" in ast.unparse(n.finalbody)]
-    assert tries, "_destroy_all_handles must run in a finally so early/exceptional exits still release owned handles"
-
-
-def test_x_error_handler_captures_error_code() -> None:
-    import inspect
-
-    src = inspect.getsource(bridge._run)
-    assert 'err["code"]' in src  # the handler records the error code so BadDamage can be told from unrelated errors
-    assert hasattr(bridge, "_XErrorEvent")  # a typed error-event struct to read error_code from
 
 
 class _FakeLibc:

@@ -52,7 +52,11 @@ async def ensure_workflow_run(
     x_max_steps_override: int | None = None,
     trigger_type: WorkflowRunTriggerType | None = None,
     created_by: str | None = None,
+    workflow_run_id: str | None = None,
 ) -> WorkflowRun:
+    if block_run_request.desktop_machine_id is not None and workflow_run_id is None:
+        # Only a start that bound the run id to the machine first may carry a target; any other would run hosted.
+        raise SkyvernHTTPException("desktop_machine_id is not accepted here.", HTTPStatus.BAD_REQUEST)
     context = skyvern_context.ensure_context()
 
     # Fail fast before the block run is prepared/persisted: reject an explicit browser_type this runtime
@@ -95,6 +99,7 @@ async def ensure_workflow_run(
         trigger_type=trigger_type,
         block_scoped=True,
         created_by=created_by,
+        workflow_run_id=workflow_run_id,
     )
 
     return workflow_run

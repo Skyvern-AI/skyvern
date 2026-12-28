@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Awaitable, Callable, Self
+from typing import Any, Awaitable, Callable, ClassVar, Self
 
 import structlog
 from playwright.async_api import Frame, Page
@@ -16,6 +16,7 @@ from pydantic import BaseModel, PrivateAttr
 from skyvern.exceptions import UnknownElementTreeFormat
 from skyvern.forge.sdk.api.crypto import calculate_sha256
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.utils.strings import escape_page_attribute, escape_page_text
 from skyvern.webeye.document_navigation import DocumentNavigation
 
 if typing.TYPE_CHECKING:
@@ -56,11 +57,18 @@ def _replace_pua_with_marker(text: str | None) -> str:
     return _PUA_PATTERN.sub("[icon]", text)
 
 
-def build_attribute(key: str, value: Any) -> str:
+def _quote_value(value: str, escape: bool) -> str:
+    if escape:
+        return f'"{escape_page_attribute(value)}"'
+    quote = "'" if '"' in value and "'" not in value else '"'
+    return f"{quote}{value}{quote}"
+
+
+def build_attribute(key: str, value: Any, escape: bool) -> str:
     if isinstance(value, bool) or isinstance(value, int):
         return f'{key}="{str(value).lower()}"'
 
-    return f'{key}="{str(value)}"' if value else key
+    return f"{key}={_quote_value(str(value), escape)}" if value else key
 
 
 def json_to_html(element: dict, need_skyvern_attrs: bool = True) -> str:
@@ -98,29 +106,33 @@ def json_to_html(element: dict, need_skyvern_attrs: bool = True) -> str:
                 continue
             attributes[attr] = value
 
-    attributes_html = " ".join(build_attribute(key, value) for key, value in attributes.items())
+    # No element can be picked from a tree without ids. Its values stay as the page shows them, because a model can copy
+    # an entity into the data that it extracts.
+    escape = need_skyvern_attrs
+    page_text: Callable[[str], str] = escape_page_text if escape else str
+    attributes_html = " ".join(build_attribute(key, value, escape) for key, value in attributes.items())
 
     if element.get("isSelectable", False):
         tag = "select"
 
-    text = element.get("text", "")
+    text = page_text(str(element.get("text", "")))
     # build children HTML
     children_html = "".join(
         json_to_html(child, need_skyvern_attrs=need_skyvern_attrs) for child in element.get("children", [])
     )
     # build option HTML
     option_html = "".join(
-        f'<option index="{option.get("optionIndex")}">{option.get("text")}</option>'
+        f'<option index="{option.get("optionIndex")}">{page_text(str(option.get("text")))}</option>'
         if option.get("text")
-        else f'<option index="{option.get("optionIndex")}" value="{option.get("value")}">{option.get("text")}</option>'
+        else f'<option index="{option.get("optionIndex")}" value={_quote_value(str(option.get("value")), escape)}>{option.get("text")}</option>'
         for option in element.get("options", [])
     )
 
     if element.get("purgeable", False):
         return children_html + option_html
 
-    before_pseudo_text = _replace_pua_with_marker(element.get("beforePseudoText"))
-    after_pseudo_text = _replace_pua_with_marker(element.get("afterPseudoText"))
+    before_pseudo_text = page_text(_replace_pua_with_marker(element.get("beforePseudoText")))
+    after_pseudo_text = page_text(_replace_pua_with_marker(element.get("afterPseudoText")))
 
     # Check if the element is self-closing
     if (
@@ -244,8 +256,12 @@ class ScrapedPage(BaseModel, ElementTreeBuilder):
     _browser_state: "BrowserState" = PrivateAttr()
     _clean_up_func: CleanupElementTreeFunc = PrivateAttr()
     _scrape_exclude: ScrapeExcludeFunc | None = PrivateAttr(default=None)
+    _support_empty_page: bool = PrivateAttr(default=False)
     _document_loader_id: str | None = PrivateAttr(default=None)
     _origin: "_ScrapeOrigin | None" = PrivateAttr(default=None)
+    # False for a page that is only a screenshot (no DOM, URL or browser): text-keyed caches and page-reading
+    # checks cannot use it.
+    browser_backed: ClassVar[bool] = True
 
     def __init__(self, **data: Any) -> None:
         missing_attrs = [attr for attr in ["_browser_state", "_clean_up_func"] if attr not in data]
@@ -575,6 +591,7 @@ class ScrapedPage(BaseModel, ElementTreeBuilder):
             scrape_exclude=self._scrape_exclude,
             draw_boxes=draw_boxes,
             scroll=scroll,
+            support_empty_page=self._support_empty_page,
         )
         self.elements = refreshed_page.elements
         self.id_to_css_dict = refreshed_page.id_to_css_dict

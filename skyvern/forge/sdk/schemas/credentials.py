@@ -18,6 +18,7 @@ class CredentialVaultType(StrEnum):
     BITWARDEN = "bitwarden"
     AZURE_VAULT = "azure_vault"
     GCP = "gcp"
+    AWS_SECRETS_MANAGER = "aws_secrets_manager"
     CUSTOM = "custom"
     ONEPASSWORD = "onepassword"
     BITWARDEN_CONNECTED = "bitwarden_connected"
@@ -302,6 +303,11 @@ class CreateCredentialRequest(BaseModel):
         description="Keep the same IP across sign-ins that reuse this credential's saved profile.",
     )
     tested_url: str | None = Field(default=None, description="Login page URL used during the credential test")
+    folder_id: str | None = Field(
+        default=None,
+        description="Optional existing credential folder to file a new credential in. Create-only and PASSWORD "
+        "only; other credential types and updates return 400.",
+    )
 
     @field_validator("proxy_location", mode="before")
     @classmethod

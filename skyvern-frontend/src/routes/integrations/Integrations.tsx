@@ -9,6 +9,7 @@ import { GoogleOAuthCredential } from "@/api/types";
 import { MessageIcon } from "@/components/icons/MessageIcon";
 import { GoogleOAuthClientConfigForm } from "@/components/GoogleOAuthClientConfigForm";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Card,
   CardContent,
@@ -34,9 +35,13 @@ import {
   useGoogleOAuthCredentials,
   type GmailCapability,
 } from "@/hooks/useGoogleOAuthCredentials";
+import {
+  type IntegrationCatalogEntry,
+  useIntegrationCatalogQuery,
+} from "@/hooks/useIntegrationCatalogQuery";
 import { useTwilioCredentialQuery } from "@/hooks/useTwilioIntegration";
 import {
-  GOOGLE_DRIVE_REQUIRED_SCOPES,
+  GOOGLE_DRIVE_STEP_SCOPES,
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_SHEETS_BLOCK_REQUIRED_SCOPES,
   gmailScopeProfile,
@@ -52,7 +57,24 @@ import {
 } from "./googleOAuth";
 import { TwilioIntegrationPanel } from "./twilio/TwilioIntegrationPanel";
 
-const integrations = [
+type GoogleTile = {
+  id: string;
+  title: string;
+  description: string;
+  scopeProfile: string;
+  capabilityScopes: readonly string[];
+};
+
+type GoogleCatalogEntry = IntegrationCatalogEntry & {
+  name: string;
+  description: string;
+  oauthProvider?: string | null;
+  oauthScopeProfile?: string | null;
+  requiredScopes?: readonly string[] | null;
+  capabilityScopes?: readonly string[] | null;
+};
+
+const integrations: readonly GoogleTile[] = [
   {
     id: "google_sheets",
     title: "Google Sheets",
@@ -63,7 +85,8 @@ const integrations = [
   {
     id: "gmail",
     title: "Gmail",
-    description: "Read verification codes and send email from your agents.",
+    description:
+      "Read emails, including verification codes, and send emails from your agents.",
     scopeProfile: "gmail",
     capabilityScopes: GOOGLE_GMAIL_REQUIRED_SCOPES,
   },
@@ -72,13 +95,41 @@ const integrations = [
     title: "Google Drive",
     description: "Upload generated files to connected Drive accounts.",
     scopeProfile: "google_drive",
-    capabilityScopes: GOOGLE_DRIVE_REQUIRED_SCOPES,
+    capabilityScopes: GOOGLE_DRIVE_STEP_SCOPES,
   },
-] as const;
+];
+
+// Every other live entry on Skyvern's own Google sign-in gets a tile from the served catalog.
+function catalogGoogleTiles(
+  entries: readonly GoogleCatalogEntry[],
+): GoogleTile[] {
+  const builtIn = new Set(integrations.map((tile) => tile.id));
+  return entries.flatMap((entry) =>
+    entry.status === "live" &&
+    entry.oauthProvider === "google" &&
+    entry.oauthScopeProfile &&
+    !builtIn.has(entry.id)
+      ? [
+          {
+            id: entry.id,
+            title: entry.name,
+            description: entry.description,
+            scopeProfile: entry.oauthScopeProfile,
+            capabilityScopes:
+              entry.capabilityScopes ?? entry.requiredScopes ?? [],
+          },
+        ]
+      : [],
+  );
+}
 
 function Integrations() {
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  const [pendingSetAccount, setPendingSetAccount] = useState<{
+    credential: GoogleOAuthCredential;
+    capability?: GmailCapability;
+  } | null>(null);
   const [enabling, setEnabling] = useState<{
     credentialId: string;
     capability: GmailCapability;
@@ -108,13 +159,15 @@ function Integrations() {
   const hasTwilioCredentialError =
     isTwilioCredentialError || Boolean(twilioCredentialError);
 
-  const connect = async (integration: (typeof integrations)[number]) => {
+  const catalog = useIntegrationCatalogQuery<GoogleCatalogEntry>();
+  const tiles = [...integrations, ...catalogGoogleTiles(catalog.data ?? [])];
+
+  const connect = async (integration: GoogleTile) => {
     setConnectingId(integration.id);
     try {
       const response = await startAuthorize({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
-        credential_name: integration.title,
         scope_profile:
           (integration.id === "gmail" ? newGmailScopeProfile : null) ??
           integration.scopeProfile,
@@ -129,13 +182,21 @@ function Integrations() {
   // Re-authenticate an existing connection in place. Passing credential_id keeps
   // the connection's identity so workflows referencing it keep working — the
   // backend re-requests the scopes originally granted to this credential.
-  const reconnect = async (credential: GoogleOAuthCredential) => {
+  const reconnect = async (
+    credential: GoogleOAuthCredential,
+    setAccount = false,
+  ) => {
+    if (!setAccount && credential.account_recorded === false) {
+      setPendingSetAccount({ credential });
+      return;
+    }
     setReconnectingId(credential.id);
     try {
       const response = await startAuthorize({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
         credential_id: credential.id,
+        ...(setAccount ? { set_account: true } : {}),
       });
       window.location.assign(response.authorize_url);
     } finally {
@@ -148,7 +209,12 @@ function Integrations() {
   const enableCapability = async (
     credential: GoogleOAuthCredential,
     capability: GmailCapability,
+    setAccount = false,
   ) => {
+    if (!setAccount && credential.account_recorded === false) {
+      setPendingSetAccount({ credential, capability });
+      return;
+    }
     setEnabling({ credentialId: credential.id, capability });
     try {
       const response = await startAuthorize({
@@ -156,6 +222,7 @@ function Integrations() {
         app_origin: getGoogleOAuthAppOrigin(),
         credential_id: credential.id,
         scope_profile: capability === "send" ? "gmail_send" : "gmail",
+        ...(setAccount ? { set_account: true } : {}),
       });
       storeGoogleOAuthIntegrationIdForState(response.state, "gmail");
       window.location.assign(response.authorize_url);
@@ -165,12 +232,13 @@ function Integrations() {
   };
 
   return (
-    <div className="mx-auto flex max-w-5xl flex-col gap-6 p-6">
+    <div className="flex flex-col gap-6">
       <Card>
         <CardHeader className="border-b-2">
           <CardTitle className="text-lg">Google Integrations</CardTitle>
           <CardDescription>
-            Connect Google accounts for Sheets, Gmail, and Drive workflows.
+            Connect Google accounts for Sheets, Gmail, Drive, and Calendar
+            workflows.
           </CardDescription>
         </CardHeader>
         <CardContent className="p-6">
@@ -179,7 +247,7 @@ function Integrations() {
       </Card>
 
       <div className="grid gap-4 md:grid-cols-2">
-        {integrations.map((integration) => {
+        {tiles.map((integration) => {
           const isGmail = integration.id === "gmail";
           const matchingCredentials = credentials.filter((credential) => {
             if (isGmail) {
@@ -420,6 +488,27 @@ function Integrations() {
           )}
         </CardContent>
       </Card>
+      <ConfirmDialog
+        open={pendingSetAccount !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingSetAccount(null);
+        }}
+        title="Set Google account?"
+        description="This connection has no recorded Google account. Sign in with the account it should use. Workflows using this connection will use that account."
+        reversible
+        confirmLabel="Continue"
+        confirmVariant="default"
+        onConfirm={() => {
+          const pending = pendingSetAccount;
+          if (!pending) return;
+          setPendingSetAccount(null);
+          if (pending.capability) {
+            void enableCapability(pending.credential, pending.capability, true);
+          } else {
+            void reconnect(pending.credential, true);
+          }
+        }}
+      />
     </div>
   );
 }

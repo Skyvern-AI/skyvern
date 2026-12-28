@@ -1,3 +1,8 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneListMessage,
+  PhoneListSkeleton,
+} from "@/components/phone/PhoneList";
 import { useState, useMemo } from "react";
 import { MagnifyingGlassIcon, ReloadIcon } from "@radix-ui/react-icons";
 import {
@@ -27,15 +32,22 @@ function ViewAllCredentialFoldersDialog({
   selectedFolderId,
   onFolderSelect,
 }: ViewAllCredentialFoldersDialogProps) {
+  const isPhone = useIsBelowMd();
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebounce(search, 500);
   const isTyping = search !== debouncedSearch;
 
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isFetching } =
-    useInfiniteCredentialFoldersQuery({
-      search: debouncedSearch,
-      page_size: 20,
-    });
+  const {
+    data,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetching,
+    isError,
+  } = useInfiniteCredentialFoldersQuery({
+    search: debouncedSearch,
+    page_size: 20,
+  });
 
   const folders = useMemo(() => {
     return data?.pages.flatMap((page) => page) ?? [];
@@ -56,27 +68,29 @@ function ViewAllCredentialFoldersDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[90vh] max-w-4xl">
+      <DialogContent className="max-h-[90vh] max-w-4xl max-md:gap-3 max-md:px-4">
         <DialogHeader>
           <DialogTitle>All Folders</DialogTitle>
           <DialogDescription>
-            Browse and select from all folders. Scroll to load more.
+            {isPhone
+              ? "Select a folder to filter credentials."
+              : "Browse and select from all folders. Scroll to load more."}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="relative mb-4">
+        <div className="relative mb-4 max-md:mb-0">
           <MagnifyingGlassIcon className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <Input
             type="text"
             placeholder="Search folders..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="pl-10"
+            className="pl-10 max-md:h-11"
           />
         </div>
 
         <div
-          className="max-h-[500px] overflow-y-auto pr-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:border-2 [&::-webkit-scrollbar-thumb]:border-slate-100 [&::-webkit-scrollbar-thumb]:bg-slate-300 dark:[&::-webkit-scrollbar-thumb]:border-slate-800 dark:[&::-webkit-scrollbar-thumb]:bg-slate-600 [&::-webkit-scrollbar-track]:bg-slate-100 dark:[&::-webkit-scrollbar-track]:bg-slate-800 [&::-webkit-scrollbar]:w-2"
+          className="max-h-[500px] overflow-y-auto pr-2 max-md:pr-0 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:border-2 [&::-webkit-scrollbar-thumb]:border-slate-100 [&::-webkit-scrollbar-thumb]:bg-slate-300 dark:[&::-webkit-scrollbar-thumb]:border-slate-800 dark:[&::-webkit-scrollbar-thumb]:bg-slate-600 [&::-webkit-scrollbar-track]:bg-slate-100 dark:[&::-webkit-scrollbar-track]:bg-slate-800 [&::-webkit-scrollbar]:w-2"
           onScroll={(e) =>
             handleInfiniteScroll(
               e,
@@ -86,8 +100,16 @@ function ViewAllCredentialFoldersDialog({
             )
           }
         >
-          {(isFetching || isTyping) && folders.length === 0 ? (
-            <div className="grid grid-cols-3 gap-4">
+          {isPhone && folders.length === 0 ? (
+            isFetching || isTyping ? (
+              <PhoneListSkeleton rows={3} />
+            ) : (
+              <PhoneListMessage>
+                {isError ? "Couldn’t load folders." : "No folders found."}
+              </PhoneListMessage>
+            )
+          ) : (isFetching || isTyping) && folders.length === 0 ? (
+            <div className="grid grid-cols-1 gap-4 max-md:gap-2 md:grid-cols-3">
               {Array.from({ length: 12 }).map((_, index) => (
                 <div
                   key={`skeleton-${index}`}
@@ -109,7 +131,7 @@ function ViewAllCredentialFoldersDialog({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 gap-4 max-md:gap-2 md:grid-cols-3">
                 {folders.map((folder) => (
                   <CredentialFolderCard
                     key={folder.folder_id}

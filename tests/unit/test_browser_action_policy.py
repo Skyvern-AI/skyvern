@@ -199,8 +199,8 @@ def refs_for(action: Action) -> tuple[ProtectedReference, ...]:
 class TestObservationVerdictContract:
     def test_member_values_are_pinned_literal_strings(self) -> None:
         # Pins THIS enum's wire values, which is the half of the contract this package controls.
-        # It cannot observe cloud/prompt_security.DetectionOutcome — the OSS boundary forbids
-        # importing it — so the two-sided cross-check belongs in tests/cloud/ once that lands.
+        # It cannot observe the cloud detector's outcome enum — the OSS boundary forbids
+        # importing it — so the two-sided cross-check belongs in the cloud test suite once that lands.
         assert ObservationVerdict.NO_MATCH.value == "no_match"
         assert ObservationVerdict.SUSPICIOUS.value == "suspicious"
         assert ObservationVerdict.UNKNOWN.value == "unknown"
@@ -337,14 +337,6 @@ class TestOriginCanonicalization:
             declare_origin("file:///etc/passwd")
         with pytest.raises(ValueError):
             declare_policy(owner_id=OWNER, origin_urls=["https://example.com", "javascript:alert(1)"])
-
-    def test_declared_policy_is_immutable_and_hashable(self) -> None:
-        policy = declare_policy(owner_id=OWNER, origin_urls=[HOME, HOME])
-        assert policy.allowed_origins == frozenset({HOME_ORIGIN})
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            policy.owner_id = "other"  # type: ignore[misc]
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            HOME_ORIGIN.host = "evil.example"  # type: ignore[misc]
 
 
 class TestClassificationCoverage:

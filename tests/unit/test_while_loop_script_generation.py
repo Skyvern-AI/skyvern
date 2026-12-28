@@ -101,27 +101,6 @@ class TestWhileLoopCachedCodeDetection:
         assert _is_inline_only_loop_cached_code("def foo():\n    return 1\n") is False
 
 
-class TestWhileLoopTransformation:
-    def test_while_child_blocks_identified_by_parent_id(self) -> None:
-        while_block = MagicMock()
-        while_block.workflow_run_block_id = "wfrb_while_1"
-        while_block.parent_workflow_run_block_id = None
-        while_block.block_type = BlockType.WHILE_LOOP
-        while_block.label = "wloop"
-
-        child = MagicMock()
-        child.parent_workflow_run_block_id = "wfrb_while_1"
-        child.label = "inner_extraction"
-        child.block_type = "extraction"
-        child.task_id = "t1"
-
-        children = [
-            b for b in [while_block, child] if b.parent_workflow_run_block_id == while_block.workflow_run_block_id
-        ]
-        assert len(children) == 1
-        assert children[0].task_id == "t1"
-
-
 @pytest.mark.asyncio
 async def test_transform_whileloop_block_with_mocked_db() -> None:
     mock_workflow_run_resp = MagicMock()

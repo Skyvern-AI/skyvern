@@ -1,12 +1,20 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { useCopilotHeaderStore } from "@/store/useCopilotHeaderStore";
+import { PageSlotsProvider } from "@/store/PageSlots";
+import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
 import { useManualSignInStore } from "@/store/useManualSignInStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
@@ -30,10 +38,10 @@ vi.mock("./BrowserPaneHeader", () => ({
   BrowserPaneActions: () => null,
   BrowserPaneViewPills: () => null,
 }));
-vi.mock("./CopilotPaneHeader", () => ({
-  CopilotActiveDot: () => null,
-  CopilotPaneControls: () => null,
-  CopilotPaneStatus: () => null,
+vi.mock("./EmberPaneHeader", () => ({
+  EmberActiveDot: () => null,
+  EmberPaneControls: () => null,
+  EmberPaneStatus: () => null,
 }));
 vi.mock("./EditorPaneHeader", () => ({
   EditorPaneBlockSearch: () => null,
@@ -53,13 +61,23 @@ vi.mock("./panes", async (importOriginal) => {
   };
 });
 vi.mock("./BrowserTab", () => ({ BrowserTab: () => null }));
-vi.mock("./EditorTab", () => ({ EditorTab: () => null }));
+// The Editor reports whether the shell has Ember on screen, as the Doc's Ember note reads it.
+vi.mock("./EditorTab", async () => {
+  const { useStudioShellContext } = await import("./StudioShellContext");
+  return {
+    EditorTab: () => (
+      <span data-testid="copilot-on-screen">
+        {String(useStudioShellContext().isPaneOnScreen?.("ember"))}
+      </span>
+    ),
+  };
+});
 vi.mock("./RunTab", () => ({ RunTab: () => null }));
 vi.mock("./runview/RunPaneHeader", () => ({
-  RunPaneActions: () => null,
   RunPaneViewToggles: () => null,
 }));
 vi.mock("./StudioBrowserStream", () => ({ StudioBrowserStream: () => null }));
+vi.mock("./StudioRunNotice", () => ({ StudioRunNotice: () => null }));
 vi.mock("./StudioStageLauncher", () => ({ StudioStageLauncher: () => null }));
 // Stand-ins for controls that ask to see a pane that may already be open: the
 // top bar's Past Runs pick and the Run pane's "watch live".
@@ -82,12 +100,22 @@ vi.mock("./StudioTopBar", async () => {
   };
 });
 vi.mock("./StudioWorkflowPanels", () => ({ StudioWorkflowPanels: () => null }));
+vi.mock("./useBrowserPaneShowsComputer", () => ({
+  usePublishBrowserPaneShowsComputer: () => undefined,
+}));
 
 vi.mock("./useRunVisuals", () => ({
   useRunVisuals: () => ({
     recordingArchived: true,
     recordingUrls: [],
   }),
+}));
+const globalWorkflow = vi.hoisted(() => ({
+  value: false as boolean | undefined,
+}));
+vi.mock("../hooks/useIsGlobalWorkflow", () => ({
+  useIsGlobalWorkflow: () => globalWorkflow.value ?? false,
+  useGlobalWorkflowStatus: () => globalWorkflow.value,
 }));
 vi.mock("../workflowRun/WorkflowRunVerificationCodeForm", () => ({
   WorkflowRunVerificationCodeForm: ({
@@ -136,6 +164,78 @@ describe("StudioShell inspected run header", () => {
       within(header).queryByRole("button", { name: "Copy to clipboard" }),
     ).toBeNull();
   });
+});
+
+describe("StudioShell Triggers pane", () => {
+  afterEach(() => {
+    globalWorkflow.value = false;
+  });
+
+  test.each([
+    {
+      agent: "a live agent",
+      panes: "triggers",
+      deletedAt: null,
+      global: false,
+      mounted: true,
+    },
+    {
+      agent: "a live agent",
+      panes: "editor",
+      deletedAt: null,
+      global: false,
+      mounted: false,
+    },
+    {
+      agent: "a deleted agent",
+      panes: "triggers",
+      deletedAt: "2026-08-12T00:00:00Z",
+      global: false,
+      mounted: false,
+    },
+    {
+      agent: "a global agent",
+      panes: "triggers",
+      deletedAt: null,
+      global: true,
+      mounted: false,
+    },
+    {
+      agent: "an agent whose global status is loading",
+      panes: "triggers",
+      deletedAt: null,
+      global: undefined,
+      mounted: false,
+    },
+  ])(
+    "?panes=$panes on $agent mounts the trigger UI: $mounted",
+    ({ panes, deletedAt, global, mounted }) => {
+      globalWorkflow.value = global;
+      const props = {
+        workflow: {
+          workflow_permanent_id: "wpid_synthetic",
+          organization_id: "org_synthetic",
+          deleted_at: deletedAt,
+          workflow_definition: { blocks: [] },
+        },
+        initialTitle: "Synthetic workflow",
+      } as unknown as StudioWorkspaceProps;
+
+      render(
+        <MemoryRouter
+          initialEntries={[`/workflows/wpid_synthetic/studio?panes=${panes}`]}
+        >
+          <PageSlotsProvider
+            value={{ workflowTriggersPanel: () => <p>Trigger management</p> }}
+          >
+            <StudioShell {...props} />
+          </PageSlotsProvider>
+        </MemoryRouter>,
+      );
+
+      expect(screen.queryByText("Trigger management") !== null).toBe(mounted);
+    },
+  );
 });
 
 describe("StudioShell with a pane folded for the Doc", () => {
@@ -200,6 +300,53 @@ describe("StudioShell with a pane folded for the Doc", () => {
     expect(shown()).toEqual(["Browser"]);
   });
 
+  const emberOnScreen = () =>
+    screen.getAllByTestId("copilot-on-screen")[0]!.textContent;
+
+  test("Ember folded into a strip is not on screen", () => {
+    const open = renderDoc("editor,ember");
+    expect(emberOnScreen()).toBe("true");
+    open.unmount();
+    docFold.folded = ["ember"];
+    renderDoc("editor,ember");
+    expect(emberOnScreen()).toBe("false");
+  });
+
+  test("the Editor growing over the stage leaves Ember not on screen", () => {
+    // A measurable pane and an animation that has not finished: the row is still mounted under the Editor.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+    } as DOMRect);
+    Object.defineProperty(HTMLElement.prototype, "animate", {
+      configurable: true,
+      value: () => ({ cancel: () => {}, onfinish: null }),
+    });
+    try {
+      renderDoc("editor,ember");
+      expect(emberOnScreen()).toBe("true");
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: `Expand ${paneAccessibleName("editor")} pane`,
+        }),
+      );
+      expect(emberOnScreen()).toBe("false");
+    } finally {
+      vi.restoreAllMocks();
+      Reflect.deleteProperty(HTMLElement.prototype, "animate");
+    }
+  });
+
+  test("a folded Ember opened over the stage is on screen", () => {
+    docFold.folded = ["ember"];
+    renderDoc("editor,ember");
+    expect(emberOnScreen()).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: /^Show Ember pane/ }));
+    expect(emberOnScreen()).toBe("true");
+  });
+
   test("signing in yourself shows a folded Browser", () => {
     docFold.folded = ["browser"];
     renderDoc("editor,browser");
@@ -229,6 +376,24 @@ describe("StudioShell with a pane folded for the Doc", () => {
     } finally {
       useStudioBrowserStore.setState({ hasUnseenActivity: false });
     }
+  });
+
+  test("the Run pane drops its expand control but a folded Run keeps Restore", () => {
+    renderDoc("editor,overview");
+    const run = screen.getByRole("region", { name: "Run" });
+    expect(
+      within(run).queryByRole("button", { name: "Expand Run pane" }),
+    ).toBeNull();
+    cleanup();
+
+    docFold.folded = ["overview"];
+    renderDoc("editor,overview");
+    fireEvent.click(screen.getByRole("button", { name: /^Show Run pane/ }));
+    expect(
+      within(screen.getByRole("region", { name: "Run" })).getByRole("button", {
+        name: "Restore Run pane",
+      }),
+    ).toBeTruthy();
   });
 
   test("keyboard focus follows a folded pane as it opens and folds again", () => {
@@ -287,12 +452,12 @@ describe("StudioShell at phone width", () => {
 
   test("shows one pane at a time and the pane switch moves between them", () => {
     renderPhone();
-    expect(shown()).toEqual(["Copilot"]);
+    expect(shown()).toEqual(["Ember"]);
     expect(
       within(paneSwitch())
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual(["Copilot", "Editor", "Browser"]);
+    ).toEqual(["Ember", "Editor", "Browser"]);
 
     fireEvent.click(
       within(paneSwitch()).getByRole("button", { name: "Editor" }),
@@ -310,6 +475,17 @@ describe("StudioShell at phone width", () => {
     ).toBe("true");
   });
 
+  test("Ember behind the shown pane is not on screen", () => {
+    renderPhone();
+    const onScreen = () =>
+      screen.getAllByTestId("copilot-on-screen")[0]!.textContent;
+    expect(onScreen()).toBe("true");
+    fireEvent.click(
+      within(paneSwitch()).getByRole("button", { name: "Editor" }),
+    );
+    expect(onScreen()).toBe("false");
+  });
+
   test("picking another run while Run is already open shows Run", () => {
     renderPhone("/workflows/wpid_synthetic/studio?wr=wr_synthetic_a");
     fireEvent.click(
@@ -321,9 +497,9 @@ describe("StudioShell at phone width", () => {
     expect(shown()).toEqual(["Run"]);
   });
 
-  test("the pane switch flags Browser activity and a waiting Copilot on panes not shown", () => {
+  test("the pane switch flags Browser activity and a waiting Ember on panes not shown", () => {
     useStudioBrowserStore.setState({ hasUnseenActivity: true });
-    useCopilotHeaderStore.setState({ attention: "question" });
+    useEmberHeaderStore.setState({ attention: "question" });
     try {
       renderPhone();
       expect(
@@ -331,9 +507,9 @@ describe("StudioShell at phone width", () => {
           name: "Browser, new activity",
         }),
       ).toBeTruthy();
-      // Copilot is the shown pane, so it carries no dot yet.
+      // Ember is the shown pane, so it carries no dot yet.
       expect(
-        within(paneSwitch()).getByRole("button", { name: "Copilot" }),
+        within(paneSwitch()).getByRole("button", { name: "Ember" }),
       ).toBeTruthy();
 
       fireEvent.click(
@@ -341,18 +517,18 @@ describe("StudioShell at phone width", () => {
       );
       expect(
         within(paneSwitch()).getByRole("button", {
-          name: "Copilot, waiting for your answer",
+          name: "Ember, waiting for your answer",
         }),
       ).toBeTruthy();
     } finally {
       useStudioBrowserStore.setState({ hasUnseenActivity: false });
-      useCopilotHeaderStore.setState({ attention: null });
+      useEmberHeaderStore.setState({ attention: null });
     }
   });
 
   test("signing in yourself shows a Browser open behind another pane", () => {
-    renderPhone("/workflows/wpid_synthetic/studio?panes=copilot,browser");
-    expect(shown()).toEqual(["Copilot"]);
+    renderPhone("/workflows/wpid_synthetic/studio?panes=ember,browser");
+    expect(shown()).toEqual(["Ember"]);
     try {
       act(() => {
         useManualSignInStore.setState({ browserSessionId: "pbs_synthetic" });
@@ -416,7 +592,7 @@ describe("StudioPane header", () => {
   const dataTransfer = () => ({ setData: vi.fn(), effectAllowed: "" });
 
   const renderPane = ({
-    id = "copilot",
+    id = "ember",
     headerActions,
     expanded = false,
     expansionTransitioning = false,
@@ -486,18 +662,11 @@ describe("StudioPane header", () => {
     Reflect.deleteProperty(HTMLElement.prototype, "animate");
   });
 
-  test("gives each pane a clear two-pixel outline", () => {
-    const { pane } = renderPane();
-
-    expect(pane.className).toContain("border-2");
-    expect(pane.className).toContain("border-border");
-  });
-
   test("expands a pane to the full studio stage from its header", () => {
     const onToggleExpanded = vi.fn();
     const { pane } = renderPane({ onToggleExpanded });
     const expand = screen.getByRole("button", {
-      name: "Expand Copilot pane",
+      name: "Expand Ember pane",
     });
 
     expect(expand.getAttribute("aria-pressed")).toBe("false");
@@ -511,7 +680,7 @@ describe("StudioPane header", () => {
     const onToggleExpanded = vi.fn();
     const { pane } = renderPane({ expanded: true, onToggleExpanded });
     const restore = screen.getByRole("button", {
-      name: "Restore Copilot pane",
+      name: "Restore Ember pane",
     });
 
     expect(restore.getAttribute("aria-pressed")).toBe("true");
@@ -526,7 +695,7 @@ describe("StudioPane header", () => {
     const onToggleExpanded = vi.fn();
     renderPane({ expansionTransitioning: true, onToggleExpanded });
     const expand = screen.getByRole("button", {
-      name: "Expand Copilot pane",
+      name: "Expand Ember pane",
     });
 
     expect(expand.getAttribute("aria-disabled")).toBe("true");
@@ -618,7 +787,7 @@ describe("StudioPane header", () => {
 
     expect(dt.setData).toHaveBeenCalledWith(
       "application/x-skyvern-studio-pane",
-      "copilot",
+      "ember",
     );
     expect(reorder.onStart).not.toHaveBeenCalled();
 
@@ -641,7 +810,7 @@ describe("StudioPane header", () => {
     const { reorder, header } = renderPane();
 
     fireEvent.pointerDown(
-      screen.getByRole("button", { name: "Close Copilot pane" }),
+      screen.getByRole("button", { name: "Close Ember pane" }),
     );
     const notPrevented = fireEvent.dragStart(header, {
       dataTransfer: dataTransfer(),

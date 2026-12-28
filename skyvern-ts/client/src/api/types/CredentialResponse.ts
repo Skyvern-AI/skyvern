@@ -16,20 +16,35 @@ export interface CredentialResponse {
     name: string;
     /** Which vault stores this credential (e.g., 'skyvern', 'bitwarden', 'azure_vault', 'custom') */
     vault_type?: Skyvern.CredentialVaultType;
+    /** 1Password vault ID for linked credentials */
+    vault_id?: string;
+    /** 1Password item ID for linked credentials */
+    item_id?: string;
+    /** When the linked 1Password item was last found missing upstream */
+    upstream_missing_at?: string;
     /** Browser profile ID linked to this credential */
     browser_profile_id?: string;
+    /** Whether automatic saving and reuse of this credential's browser profile is disabled. */
+    auto_profile_disabled?: boolean;
+    /** Whether sign-ins reusing this credential's saved profile keep the same IP */
+    pin_saved_session_ip?: boolean;
     /** Login page URL used during the credential test */
     tested_url?: string;
+    /** More sites this login may sign in on, each covering its whole site */
+    extra_site_urls?: string[];
     /** User-provided context describing the login sequence (e.g., 'click SSO button first') */
     user_context?: string;
     /** Whether the user intends to save a browser session, regardless of test outcome */
     save_browser_session_intent?: boolean;
+    run_sequentially?: boolean;
     /** ID of the credential folder this credential belongs to, if any */
     folder_id?: string;
     /** Optional proxy location used for the credential's pinned proxy identity. */
     proxy_location?: CredentialResponse.ProxyLocation;
     /** Opaque Skyvern-managed proxy sticky-session id. */
     proxy_session_id?: string;
+    /** ID of the user who created the credential */
+    created_by?: string;
 }
 
 export namespace CredentialResponse {

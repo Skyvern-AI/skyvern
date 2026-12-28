@@ -8,5 +8,11 @@ export interface WorkflowDefinitionYaml {
     blocks: Skyvern.WorkflowDefinitionYamlBlocksItem[];
     finally_block_label?: string;
     error_code_mapping?: Record<string, string | undefined>;
+    /** Optional policy for retrying eligible terminal workflow runs */
+    retry_policy?: Skyvern.WorkflowRetryPolicy;
     workflow_system_prompt?: string;
+    /** Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand. */
+    completion_contract?: Record<string, unknown>;
+    /** Settings applied to every browser this workflow version creates. Omit to keep the previous version's settings; set to null to clear them. */
+    browser_settings?: Skyvern.BrowserSettings;
 }

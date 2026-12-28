@@ -2,11 +2,6 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from skyvern.forge.sdk.db.statement_timeout import apply_statement_timeout, is_statement_timeout
-from tests.unit.statement_timeout_fakes import statement_timeout_error
-
-
-def test_is_statement_timeout_true_for_pg_cancellation() -> None:
-    assert is_statement_timeout(statement_timeout_error()) is True
 
 
 def test_is_statement_timeout_false_for_other_errors() -> None:

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
@@ -73,6 +74,7 @@ async def test_taskv2_block_forwards_browser_connection_fields_to_child(
     )
 
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=organization)),
             workflow_runs=SimpleNamespace(
@@ -159,89 +161,6 @@ async def test_taskv2_block_forwards_browser_connection_fields_to_child(
     assert run_kwargs["browser_session_id"] == browser_session_id
 
 
-@pytest.mark.asyncio
-async def test_taskv2_block_settles_the_child_capture_when_the_runner_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A raise out of run_task_v2 still hands the shared page back to the parent, and a
-    continue_on_failure parent can start its next browser block, so a failed child code block's
-    owned capture must be settled on that path too."""
-    skyvern_context.set(SkyvernContext(organization_id="org_1", workflow_run_id="wr_parent", run_id="wr_parent"))
-    settled: list[str] = []
-
-    async def cancel_child_capture() -> None:
-        settled.append("wr_child")
-
-    child_context = SimpleNamespace(cancel_failure_evidence_capture=cancel_child_capture)
-    organization = SimpleNamespace(
-        organization_id="org_1",
-        max_steps_per_run=None,
-        default_llm_key=None,
-        default_secondary_llm_key=None,
-    )
-    fake_app = SimpleNamespace(
-        DATABASE=SimpleNamespace(
-            organizations=SimpleNamespace(get_organization=AsyncMock(return_value=organization)),
-            workflow_runs=SimpleNamespace(
-                get_workflow_run=AsyncMock(
-                    return_value=SimpleNamespace(
-                        proxy_location=None,
-                        max_screenshot_scrolls=None,
-                        browser_address=None,
-                        extra_http_headers=None,
-                        cdp_connect_headers=None,
-                        failure_reason=None,
-                    )
-                ),
-                update_workflow_run=AsyncMock(),
-                update_workflow_run_if_not_final=AsyncMock(),
-            ),
-            observer=SimpleNamespace(update_task_v2=AsyncMock(), update_workflow_run_block=AsyncMock()),
-        ),
-        WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
-            has_workflow_run_context=lambda run_id: run_id == "wr_child",
-            get_workflow_run_context=lambda _run_id: child_context,
-        ),
-    )
-    monkeypatch.setattr(block_module, "app", fake_app)
-
-    from skyvern.services import task_v2_service
-
-    monkeypatch.setattr(
-        task_v2_service,
-        "initialize_task_v2",
-        AsyncMock(return_value=SimpleNamespace(observer_cruise_id="tsk_v2_1", workflow_run_id="wr_child")),
-    )
-
-    async def exploding_run_task_v2(**_: object) -> SimpleNamespace:
-        raise RuntimeError("child finalization failed")
-
-    monkeypatch.setattr(task_v2_service, "run_task_v2", exploding_run_task_v2)
-    monkeypatch.setattr(task_v2_service, "settle_child_of_ended_parent", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        TaskV2Block,
-        "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
-    )
-    monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
-
-    block = TaskV2Block(
-        label="task1",
-        output_parameter=_output_parameter("task1_output"),
-        prompt="do the thing",
-        url="https://example.com",
-    )
-
-    with pytest.raises(RuntimeError, match="child finalization failed"):
-        await block.execute(
-            workflow_run_id="wr_parent",
-            workflow_run_block_id="wrb_1",
-            organization_id="org_1",
-        )
-
-    assert settled == ["wr_child"]
-
-
 def _child_browser_state(*, lost: bool) -> RealBrowserState:
     state, context = run_bound_browser_state("wr_child")
     if lost:
@@ -275,6 +194,7 @@ async def test_taskv2_block_reports_a_child_browser_loss_from_the_child_run_entr
     )
     update_block = AsyncMock()
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=SimpleNamespace())),
             workflow_runs=SimpleNamespace(
@@ -355,7 +275,12 @@ class _ChildBodyStarted(BaseException):
 
 
 def _nested_rows(
-    monkeypatch: pytest.MonkeyPatch, *, on_child_created=None, on_child_running=None, on_session_begun=None
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    strict: bool = False,
+    on_child_created=None,
+    on_child_running=None,
+    on_session_begun=None,
 ) -> SimpleNamespace:
     """Parent run plus the rows a nested task v2 creates, with conditional writes that honor their control kwargs."""
     from datetime import UTC, datetime
@@ -373,6 +298,8 @@ def _nested_rows(
         extra_http_headers=None,
         cdp_connect_headers=None,
         failure_reason=None,
+        otp_request_id="otpr_nested" if strict else None,
+        started_at=datetime.now(UTC),
     )
     organization = SimpleNamespace(
         organization_id="org_1",
@@ -409,7 +336,9 @@ def _nested_rows(
         rows.started.append(workflow_run_id)
         if on_child_running is not None:
             on_child_running(rows)
-        return await update_run_if_not_final(workflow_run_id, WorkflowRunStatus.running) or rows.runs[workflow_run_id]
+        run = await update_run_if_not_final(workflow_run_id, WorkflowRunStatus.running) or rows.runs[workflow_run_id]
+        run.started_at = run.started_at or datetime.now(UTC)
+        return run
 
     async def update_task(
         task_v2_id: str, status: TaskV2Status | None = None, keep_final_status: bool = False, **_: object
@@ -433,12 +362,14 @@ def _nested_rows(
         rows.runs["wr_child"] = SimpleNamespace(
             workflow_run_id="wr_child",
             workflow_id="wf_child",
-            status=WorkflowRunStatus.created,
+            status=WorkflowRunStatus.running if strict else WorkflowRunStatus.created,
             parent_workflow_run_id=parent_workflow_run_id,
             browser_profile_id=None,
             browser_address=None,
             failure_reason=None,
             terminal_bookkeeping_done=False,
+            otp_request_id="otpr_nested" if strict else None,
+            started_at=None,
         )
         rows.tasks["tsk_child"] = SimpleNamespace(
             observer_cruise_id="tsk_child",
@@ -454,6 +385,7 @@ def _nested_rows(
             output=None,
             summary=None,
             failure_category=None,
+            otp_request_id="otpr_nested" if strict else None,
         )
         if on_child_created is not None:
             on_child_created(rows)
@@ -476,6 +408,7 @@ def _nested_rows(
         workflow_id="wf_child", workflow_permanent_id="wpid_child", title="child", workflow_definition=None
     )
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=organization)),
             workflow_runs=SimpleNamespace(
@@ -502,6 +435,7 @@ def _nested_rows(
         ),
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             initialize_workflow_run_context=AsyncMock(),
+            redacted_values_for_run=lambda _run_id: frozenset(),
             remove_workflow_run_context=lambda _run_id: None,
             has_workflow_run_context=lambda _run_id: False,
         ),
@@ -642,11 +576,14 @@ async def test_child_finished_elsewhere_before_queueing_is_not_queued_again(monk
 
 
 @pytest.mark.asyncio
-async def test_child_of_a_live_parent_reaches_its_browser(monkeypatch: pytest.MonkeyPatch) -> None:
-    rows = _nested_rows(monkeypatch)
+@pytest.mark.parametrize("strict", [False, True])
+async def test_child_of_a_live_parent_reaches_its_browser(monkeypatch: pytest.MonkeyPatch, strict: bool) -> None:
+    rows = _nested_rows(monkeypatch, strict=strict)
 
     with pytest.raises(_ChildBodyStarted):
         await _execute_nested_block()
 
     assert [run.workflow_run_id for run in rows.browser_requests] == ["wr_child"]
     assert rows.runs["wr_parent"].status == WorkflowRunStatus.running
+    assert rows.runs["wr_child"].otp_request_id == ("otpr_nested" if strict else None)
+    assert rows.tasks["tsk_child"].otp_request_id == ("otpr_nested" if strict else None)

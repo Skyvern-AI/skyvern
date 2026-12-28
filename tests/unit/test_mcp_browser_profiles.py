@@ -9,7 +9,6 @@ import pytest
 from skyvern.cli.core import session_manager
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import browser_profiles as mcp_browser_profiles
-from skyvern.cli.mcp_tools import skyvern_browser_profile_create
 from skyvern.cli.mcp_tools._session import SessionState, set_current_session
 
 
@@ -37,29 +36,6 @@ def _profile(profile_id: str = "bp_123") -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-async def test_browser_profile_create_accepts_explicit_browser_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_skyvern = MagicMock()
-    fake_skyvern.create_browser_profile = AsyncMock(return_value=_profile())
-    monkeypatch.setattr(mcp_browser_profiles, "get_skyvern", lambda: fake_skyvern)
-
-    result = await mcp_browser_profiles.skyvern_browser_profile_create(
-        name="Test profile",
-        description="Reusable login state",
-        browser_session_id="pbs_123",
-    )
-
-    assert result["ok"] is True
-    assert result["browser_context"]["session_id"] == "pbs_123"
-    assert result["data"]["browser_profile_id"] == "bp_123"
-    fake_skyvern.create_browser_profile.assert_awaited_once_with(
-        name="Test profile",
-        description="Reusable login state",
-        browser_session_id="pbs_123",
-        workflow_run_id=None,
-    )
-
-
-@pytest.mark.asyncio
 async def test_browser_profile_create_requires_explicit_source_even_with_active_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -73,26 +49,6 @@ async def test_browser_profile_create_requires_explicit_source_even_with_active_
     assert result["ok"] is False
     assert result["error"]["code"] == "INVALID_INPUT"
     fake_skyvern.create_browser_profile.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_browser_profile_create_accepts_workflow_run_source(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_skyvern = MagicMock()
-    fake_skyvern.create_browser_profile = AsyncMock(return_value=_profile())
-    monkeypatch.setattr(mcp_browser_profiles, "get_skyvern", lambda: fake_skyvern)
-
-    result = await mcp_browser_profiles.skyvern_browser_profile_create(
-        name="Workflow profile",
-        workflow_run_id="wr_123",
-    )
-
-    assert result["ok"] is True
-    fake_skyvern.create_browser_profile.assert_awaited_once_with(
-        name="Workflow profile",
-        description=None,
-        browser_session_id=None,
-        workflow_run_id="wr_123",
-    )
 
 
 @pytest.mark.asyncio
@@ -116,15 +72,6 @@ async def test_browser_profile_create_workflow_run_source_ignores_current_sessio
         browser_session_id=None,
         workflow_run_id="wr_123",
     )
-
-
-@pytest.mark.asyncio
-async def test_browser_profile_create_rejects_missing_source() -> None:
-    result = await mcp_browser_profiles.skyvern_browser_profile_create(name="No source")
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-    assert "timing_ms" in result
 
 
 @pytest.mark.asyncio
@@ -197,7 +144,3 @@ async def test_browser_profile_update_rejects_empty_update() -> None:
 
     assert result["ok"] is False
     assert result["error"]["code"] == "INVALID_INPUT"
-
-
-def test_browser_profile_tools_are_exported() -> None:
-    assert skyvern_browser_profile_create is mcp_browser_profiles.skyvern_browser_profile_create

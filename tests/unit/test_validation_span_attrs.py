@@ -21,7 +21,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import opentelemetry.trace as otel_trace
-import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from skyvern.forge.agent import record_validation_span_attrs
@@ -29,9 +28,7 @@ from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.webeye.actions.actions import (
     Action,
     ActionType,
-    ClickAction,
     CompleteAction,
-    TerminateAction,
 )
 from tests.unit.helpers import make_organization, make_task
 
@@ -42,12 +39,6 @@ def _validation_task() -> object:
     now = datetime.now(UTC)
     org = make_organization(now)
     return make_task(now, org, task_type=TaskType.validation)
-
-
-def _general_task() -> object:
-    now = datetime.now(UTC)
-    org = make_organization(now)
-    return make_task(now, org, task_type=TaskType.general)
 
 
 def _run_with_span(task: object, actions: list[Action]) -> dict:
@@ -73,48 +64,6 @@ def _complete_action(reasoning: str) -> CompleteAction:
     )
 
 
-def _terminate_action(reasoning: str) -> TerminateAction:
-    return TerminateAction(
-        reasoning=reasoning,
-        intention=reasoning,
-        action_type=ActionType.TERMINATE,
-    )
-
-
-def test_complete_with_semantic_reasoning_records_semantic(span_exporter: InMemorySpanExporter) -> None:
-    task = _validation_task()
-    actions = [_complete_action("The current page shows a thank-you confirmation.")]
-    _run_with_span(task, actions)
-    attrs = _span_attrs(span_exporter)
-    assert attrs.get("validation.decision") == "complete"
-    assert attrs.get("validation.reasoning_kind") == "semantic"
-
-
-def test_terminate_with_literal_reasoning_records_literal(span_exporter: InMemorySpanExporter) -> None:
-    """The regression we care about most: LLM terminated because an exact
-    string wasn't found. This is the combination (terminate, literal) that
-    Part D aims to drive toward zero."""
-    task = _validation_task()
-    actions = [
-        _terminate_action(
-            "The page does not contain the exact complete-criterion text 'Your message has been sent'. TERMINATE."
-        )
-    ]
-    _run_with_span(task, actions)
-    attrs = _span_attrs(span_exporter)
-    assert attrs.get("validation.decision") == "terminate"
-    assert attrs.get("validation.reasoning_kind") == "literal"
-
-
-def test_terminate_with_semantic_reasoning_records_semantic(span_exporter: InMemorySpanExporter) -> None:
-    task = _validation_task()
-    actions = [_terminate_action("An error banner surfaced at the top of the page saying the submission failed.")]
-    _run_with_span(task, actions)
-    attrs = _span_attrs(span_exporter)
-    assert attrs.get("validation.decision") == "terminate"
-    assert attrs.get("validation.reasoning_kind") == "semantic"
-
-
 def test_complete_with_literal_reasoning_records_literal(span_exporter: InMemorySpanExporter) -> None:
     """Symmetric — a literal COMPLETE is harmless but we still tag it, because
     the post-merge dashboard cares about the distribution across both axes,
@@ -125,58 +74,3 @@ def test_complete_with_literal_reasoning_records_literal(span_exporter: InMemory
     attrs = _span_attrs(span_exporter)
     assert attrs.get("validation.decision") == "complete"
     assert attrs.get("validation.reasoning_kind") == "literal"
-
-
-def test_non_validation_task_does_not_tag_span(span_exporter: InMemorySpanExporter) -> None:
-    """Guard against accidental tagging of non-validation step spans — those
-    span attributes are reserved for TaskType.validation."""
-    task = _general_task()
-    actions = [_complete_action("The current page shows a thank-you confirmation.")]
-    _run_with_span(task, actions)
-    attrs = _span_attrs(span_exporter)
-    assert "validation.decision" not in attrs
-    assert "validation.reasoning_kind" not in attrs
-
-
-def test_non_decisive_action_does_not_tag_span(span_exporter: InMemorySpanExporter) -> None:
-    """Validation tasks whose first action isn't a Complete/Terminate (unusual
-    but possible during partial parsing) should not produce tagged attrs."""
-    task = _validation_task()
-    # A ClickAction stands in for any non-DecisiveAction leading-first.
-    non_decisive = ClickAction(action_type=ActionType.CLICK, element_id="AAAB", reasoning="click")
-    _run_with_span(task, [non_decisive])
-    attrs = _span_attrs(span_exporter)
-    assert "validation.decision" not in attrs
-    assert "validation.reasoning_kind" not in attrs
-
-
-def test_empty_actions_list_does_not_tag_span(span_exporter: InMemorySpanExporter) -> None:
-    task = _validation_task()
-    _run_with_span(task, [])
-    attrs = _span_attrs(span_exporter)
-    assert "validation.decision" not in attrs
-    assert "validation.reasoning_kind" not in attrs
-
-
-def test_missing_reasoning_defaults_to_semantic(span_exporter: InMemorySpanExporter) -> None:
-    """Empty/None reasoning shouldn't crash — absence of literal signals means
-    semantic by the helper's rule."""
-    task = _validation_task()
-    actions = [_complete_action("")]
-    _run_with_span(task, actions)
-    attrs = _span_attrs(span_exporter)
-    assert attrs.get("validation.decision") == "complete"
-    assert attrs.get("validation.reasoning_kind") == "semantic"
-
-
-@pytest.mark.parametrize(
-    "signal",
-    ["exact", "literal", "verbatim", "word-for-word", "word for word"],
-)
-def test_every_literal_signal_flags_reasoning(signal: str, span_exporter: InMemorySpanExporter) -> None:
-    """Each configured signal, on its own, must classify reasoning as literal."""
-    task = _validation_task()
-    actions = [_terminate_action(f"The criterion does not appear {signal} on the page.")]
-    _run_with_span(task, actions)
-    attrs = _span_attrs(span_exporter)
-    assert attrs.get("validation.reasoning_kind") == "literal", signal

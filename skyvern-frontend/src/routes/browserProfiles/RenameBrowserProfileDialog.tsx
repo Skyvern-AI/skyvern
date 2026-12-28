@@ -52,7 +52,10 @@ function RenameBrowserProfileDialog({ profile, open, onOpenChange }: Props) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent onCloseAutoFocus={(e) => e.preventDefault()}>
+      <DialogContent
+        className="max-md:[&_input]:h-11"
+        onCloseAutoFocus={(e) => e.preventDefault()}
+      >
         <DialogHeader>
           <DialogTitle>Rename browser profile</DialogTitle>
           <DialogDescription>
@@ -60,7 +63,7 @@ function RenameBrowserProfileDialog({ profile, open, onOpenChange }: Props) {
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit}>
-          <div className="grid gap-4 py-4">
+          <div className="grid gap-4 py-4 max-md:pt-0">
             <div className="grid gap-2">
               <Label htmlFor="browser-profile-name">Name</Label>
               <Input

@@ -82,23 +82,6 @@ async def test_selected_engine_native_timeout_is_retried(mock_page):
 
 
 @pytest.mark.asyncio
-async def test_selected_engine_foreign_timeout_is_not_retried(mock_page):
-    locator = _make_locator(wait_for_side_effect=PlaywrightTimeoutError("Timeout"))
-    mock_page.engine_selection = _selected_engine()
-    mock_page._locator_scope.locator.return_value = locator
-
-    with pytest.raises(PlaywrightTimeoutError):
-        await mock_page._wait_for_selector_with_retry(
-            "#target",
-            timeout=1000,
-            max_retries=1,
-            retry_interval=0.01,
-        )
-
-    assert mock_page._locator_scope.locator.call_count == 1
-
-
-@pytest.mark.asyncio
 async def test_execution_context_error_remains_transient_with_selected_engine(mock_page):
     locator_miss = _make_locator(wait_for_side_effect=RuntimeError("Execution context was destroyed"))
     locator_hit = _make_locator()

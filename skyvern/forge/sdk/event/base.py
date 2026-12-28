@@ -43,6 +43,10 @@ class CursorEventStrategy(ABC):
 class InputEventStrategy(ABC):
     """Strategy for dispatching keyboard input events to a page."""
 
+    def supports_full_secret_retry(self) -> bool:
+        """Whether this strategy can type a complete secret safely after the field is cleared."""
+        return False
+
     @abstractmethod
     async def type_text(
         self,

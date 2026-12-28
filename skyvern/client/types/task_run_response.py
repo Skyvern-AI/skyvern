@@ -10,6 +10,7 @@ from .run_status import RunStatus
 from .script_run_response import ScriptRunResponse
 from .task_run_request_output import TaskRunRequestOutput
 from .task_run_response_output import TaskRunResponseOutput
+from .task_run_response_run_type import TaskRunResponseRunType
 
 
 class TaskRunResponse(UniversalBaseModel):
@@ -111,6 +112,11 @@ class TaskRunResponse(UniversalBaseModel):
     step_count: typing.Optional[int] = pydantic.Field(default=None)
     """
     Total number of steps executed in this run
+    """
+
+    run_type: TaskRunResponseRunType = pydantic.Field()
+    """
+    Types of a task run - task_v1, task_v2, openai_cua, anthropic_cua, ui_tars
     """
 
     run_request: typing.Optional[TaskRunRequestOutput] = pydantic.Field(default=None)

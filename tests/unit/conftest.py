@@ -13,7 +13,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -28,7 +28,6 @@ import structlog
 from agents import FunctionTool
 from agents.tool_context import ToolContext
 from jinja2 import StrictUndefined
-from jinja2.sandbox import SandboxedEnvironment
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -46,22 +45,22 @@ from sqlalchemy.pool import StaticPool
 
 import skyvern._cli_bootstrap as cli_bootstrap
 from skyvern.config import settings
-from skyvern.forge import app
+from skyvern.forge import app, log_redaction
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api import files
 from skyvern.forge.sdk.artifact.models import Artifact
 from skyvern.forge.sdk.artifact.storage.base import BaseStorage
-from skyvern.forge.sdk.copilot.context import (
-    CopilotContext,
-    model_written_context_fields,
-    tool_recorded_context_fields,
-)
 from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.db.models import Base, CredentialModel, WorkflowModel
 from skyvern.forge.sdk.db.utils import _custom_json_serializer
+from skyvern.forge.sdk.ember.context import (
+    EmberContext,
+    model_written_context_fields,
+    tool_recorded_context_fields,
+)
 from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.bootstrap import register_aes_encryptor
 from skyvern.forge.sdk.executor.async_executor import AsyncExecutor
@@ -69,12 +68,13 @@ from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.schemas.credentials import BitwardenItemOverview, CredentialType, CredentialVaultType
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import BitwardenCredential, BitwardenOrganizationAuthToken, Organization
+from skyvern.forge.sdk.services import request_principal
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants, BitwardenLoginSecret, BitwardenService
 from skyvern.forge.sdk.services.credential import credential_creation_service
 from skyvern.forge.sdk.services.credential.connected_bitwarden_credential_vault_service import (
     ConnectedBitwardenCredentialVaultService,
 )
-from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
+from skyvern.forge.sdk.services.request_principal import AuthKind, BearerIdentityStatus, RequestPrincipal
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow import web_search, web_search_client
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
@@ -83,9 +83,12 @@ from skyvern.forge.sdk.workflow.models.block import BlockTypeVar, TaskBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.schemas.proxy_pinning import render_proxy_observability_value
 from skyvern.services import workflow_run_group_service as group_service
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.webeye.browser_engine import SKYCDP_ENGINE_NAME, BrowserEngineMetadata, BrowserEngineSelection
 from skyvern.webeye.utils import page as page_module
+from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
 from skyvern.webeye.utils.page import ScreenshotMode
 from tests.unit._fingerprint_expectations import FINGERPRINT_TEST_SECRET_KEY
 from tests.unit.chromium_probe import chromium_available, full_chromium_available
@@ -199,6 +202,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         secrets: dict[str, str] | None = None,
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
+        redacted_values: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
@@ -206,6 +210,8 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             secrets=dict(secrets or {}),
             runtime_otp_values=set(runtime_otp_values or set()),
             attempt_number=attempt_number,
+            redacted_values=redacted_values,
+            started_run_secrets=[],
         )
         return manager
 
@@ -270,6 +276,12 @@ def setup_forge_stub_app():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _isolate_proxy_observability_renderer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloud app bootstrap registers its renderer globally; unit tests start with the OSS renderer."""
+    monkeypatch.setattr(log_redaction, "_proxy_observability_renderer", render_proxy_observability_value)
+
+
 def cancel_leftover_tasks(loop: asyncio.AbstractEventLoop) -> None:
     # A task left suspended in a SQLAlchemy session on a closed loop is later finalized by a garbage collection
     # inside another test's session, which fails that test with GeneratorExit and stops all later collections.
@@ -325,15 +337,29 @@ def reset_collapse_xp_assignment_memo():
 
 
 @pytest.fixture(autouse=True)
-def reset_copilot_driver_ledgers() -> Iterator[None]:
+def reset_ember_driver_ledgers() -> Iterator[None]:
     # A holder count leaked by one test makes a later test's turn-exit release silently skip its evict.
     def _clear() -> None:
-        runtime = sys.modules.get("skyvern.forge.sdk.copilot.runtime")
+        runtime = sys.modules.get("skyvern.forge.sdk.ember.runtime")
         if runtime is not None:
             runtime._ATTACHED_TURNS_PER_SESSION.clear()
             runtime._DRIVER_RELEASES_IN_FLIGHT.clear()
             runtime._DRIVER_RELEASE_EPOCHS.clear()
             runtime._SCRUB_VALUES_CLEARED_ON_RELEASE.clear()
+
+    _clear()
+    yield
+    _clear()
+
+
+@pytest.fixture(autouse=True)
+def reset_ember_tool_window_summarized() -> Iterator[None]:
+    # A sync test that runs the model input filter sets this in the main thread's context, which every later test and
+    # its event loop inherit.
+    def _clear() -> None:
+        enforcement = sys.modules.get("skyvern.forge.sdk.ember.enforcement")
+        if enforcement is not None:
+            enforcement.TOOL_WINDOW_SUMMARIZED.set(False)
 
     _clear()
     yield
@@ -398,8 +424,8 @@ _AGENT_TEMPLATE_DEFAULTS = dict(
 
 
 def render_agent_prompt(**overrides: str) -> str:
-    """Render the workflow-copilot-agent template with test defaults; overrides replace named params."""
-    return prompt_engine.load_prompt("workflow-copilot-agent", **{**_AGENT_TEMPLATE_DEFAULTS, **overrides})
+    """Render the ember-agent template with test defaults; overrides replace named params."""
+    return prompt_engine.load_prompt("ember-agent", **{**_AGENT_TEMPLATE_DEFAULTS, **overrides})
 
 
 def use_templating_strictness(monkeypatch: pytest.MonkeyPatch, strictness: str) -> None:
@@ -407,7 +433,7 @@ def use_templating_strictness(monkeypatch: pytest.MonkeyPatch, strictness: str) 
     monkeypatch.setattr(settings, "WORKFLOW_TEMPLATING_STRICTNESS", strictness)
     if strictness != "strict":
         return
-    env = SandboxedEnvironment(undefined=StrictUndefined)
+    env = WorkflowSandboxedEnvironment(undefined=StrictUndefined)
     env.filters["json"] = block_module._json_type_filter
     globals_free_env = env.overlay()
     globals_free_env.globals = {}
@@ -422,10 +448,10 @@ def make_block_output_parameter(key: str = "block_output", workflow_id: str = "w
     )
 
 
-def make_copilot_context(
+def make_ember_context(
     workflow_yaml: str = "", *, organization_id: str = "o", workflow_permanent_id: str = "wp"
-) -> CopilotContext:
-    return CopilotContext(
+) -> EmberContext:
+    return EmberContext(
         organization_id=organization_id,
         workflow_id="w",
         workflow_permanent_id=workflow_permanent_id,
@@ -435,7 +461,7 @@ def make_copilot_context(
     )
 
 
-async def invoke_copilot_tool(tool: FunctionTool, ctx: CopilotContext, arguments: dict[str, Any]) -> dict[str, Any]:
+async def invoke_ember_tool(tool: FunctionTool, ctx: EmberContext, arguments: dict[str, Any]) -> dict[str, Any]:
     raw_arguments = json.dumps(arguments)
     tool_context = ToolContext(
         context=ctx, tool_name=tool.name, tool_call_id=f"call_{tool.name}", tool_arguments=raw_arguments
@@ -520,11 +546,14 @@ def gpt56_litellm_models() -> Iterator[None]:
 # DDL, and each test still gets its own isolated database.
 
 
+_REGISTERED_ENCRYPTION_SECRET_KEY = "registered-encryption-test-key"
+
+
 @pytest.fixture
 def registered_encryption() -> Iterator[None]:
-    """The real AES-CBC and AES-GCM encryptors, registered as a deployment with ENABLE_ENCRYPTION would."""
+    """The real AES-GCM encryptor and legacy AES-CBC reader, registered as a deployment with ENABLE_ENCRYPTION would."""
     with patch.dict(encryptor._methods, clear=True):
-        register_aes_encryptor(secret_key="registered-encryption-test-key")
+        register_aes_encryptor(secret_key=_REGISTERED_ENCRYPTION_SECRET_KEY)
         yield
 
 
@@ -658,6 +687,7 @@ def make_input_element_mock(*, element_id: str = "AADC", attrs: dict[str, object
     el.input_sequentially = AsyncMock()
     el.input_clear = AsyncMock()
     el.input_fill = AsyncMock()
+    el.commit_input_value = AsyncMock()
     el.is_content_editable = AsyncMock(return_value=False)
     el.refresh_locator_if_stale = AsyncMock()
     el.apply_secret_visual_mask = AsyncMock()
@@ -1119,10 +1149,13 @@ class ScopeRecordingAgentFunction(AgentFunction):
             self.events.append("confirm")
         return default_result if self._confirm is None else self._confirm
 
-    async def auto_solve_captchas(self, page: object) -> bool:
+    async def solver_extension_check(self, page: object) -> SolverExtensionCheck | None:
         if self._record_arms:
             self.events.append("solve")
-        return self._auto_solve
+        return SolverExtensionCheck(found=True, solved=True) if self._auto_solve else None
+
+    async def auto_solve_captchas(self, page: object) -> bool:
+        return await self.solver_extension_check(page) is not None
 
     async def solve_recaptcha_token(self, page: object, **kwargs: object) -> bool:
         if self._record_arms:
@@ -1286,9 +1319,6 @@ class FakeExecutor(AsyncExecutor):
     async def execute_task_v2(self, *_: object, **__: object) -> None:
         raise NotImplementedError
 
-    async def execute_script(self, *_: object, **__: object) -> None:
-        raise NotImplementedError
-
     async def execute_workflow(self, *, workflow_run_id: str, **_: object) -> None:
         self.executed.append(workflow_run_id)
         if self.before_queue is not None:
@@ -1316,8 +1346,10 @@ class GroupEnv:
     limiter: RecordingRateLimiter
 
 
-def run_group_definition(*blocks: BlockTypeVar) -> dict[str, Any]:
-    return WorkflowDefinition(parameters=[], blocks=list(blocks)).model_dump(mode="json")
+def run_group_definition(*blocks: BlockTypeVar, finally_block_label: str | None = None) -> dict[str, Any]:
+    return WorkflowDefinition(parameters=[], blocks=list(blocks), finally_block_label=finally_block_label).model_dump(
+        mode="json"
+    )
 
 
 def run_group_task_block() -> TaskBlock:
@@ -1372,6 +1404,12 @@ async def run_group_env(monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEng
     monkeypatch.setattr(app, "WORKFLOW_SERVICE", service)
     monkeypatch.setattr(app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", AsyncMock(return_value=False))
     monkeypatch.setattr(app.AGENT_FUNCTION, "is_block_scoped_workflow_run", AsyncMock(return_value=False))
+    monkeypatch.setattr(app.AGENT_FUNCTION, "workflow_run_group_limits", AgentFunction().workflow_run_group_limits)
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION, "get_organization_usage_quota", AgentFunction().get_organization_usage_quota
+    )
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_run_stop_rule", AgentFunction().ember_run_stop_rule)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_check_back_principal", AgentFunction().ember_check_back_principal)
     monkeypatch.setattr(AsyncExecutorFactory, "get_executor", lambda: executor)
     monkeypatch.setattr(group_service, "_spawn", spawned.append)
     monkeypatch.setattr(service, "_schedule_workflow_run_terminal_hooks", lambda **_: None)
@@ -1582,3 +1620,23 @@ def skycdp_engine_selection() -> BrowserEngineSelection:
 async def screenshot_stalls_until_its_own_timeout(*, timeout: float, **_kwargs: object) -> bytes:
     await asyncio.sleep(timeout / 1000)
     raise PlaywrightTimeoutError("waiting for fonts to load")
+
+
+@pytest.fixture
+def isolated_user_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the per-user config root (XDG_CONFIG_HOME) at a temp dir so CLI writes stay out of the real home."""
+    root = tmp_path / "user-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
+    monkeypatch.delenv("APPDATA", raising=False)
+    return root
+
+
+@contextmanager
+def as_requester(principal: RequestPrincipal) -> Iterator[None]:
+    token = request_principal._request_principal.set(
+        (("fixture", None, None, None), principal, BearerIdentityStatus.no_bearer)
+    )
+    try:
+        yield
+    finally:
+        request_principal._request_principal.reset(token)

@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from skyvern.forge.sdk.db.models import TOTPCodeModel
+from skyvern.forge.sdk.encrypt.totp_fields import decrypt_totp_field
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 
 
@@ -29,6 +31,16 @@ class TOTPCodeBase(BaseModel):
         default=None,
         description="The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.",
         examples=["wr_123456"],
+    )
+    otp_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        pattern=r"^otpr_[A-Za-z0-9_-]+$",
+        description=(
+            "Explicit request marker for strict run-bound delivery. Omit this field to retain legacy behavior."
+        ),
+        examples=["otpr_example"],
     )
     source: str | None = Field(
         default=None,
@@ -85,6 +97,10 @@ class TOTPCode(TOTPCodeCreate):
     created_at: datetime = Field(..., description="The timestamp when the TOTP code was created.")
     modified_at: datetime = Field(..., description="The timestamp when the TOTP code was modified.")
     otp_type: OTPType | None = Field(None, description="The type of the OTP code.")
+    claimed_by_task_id: str | None = None
+    claimed_by_workflow_run_id: str | None = None
+    claimed_at: datetime | None = None
+    rejected_at: datetime | None = None
 
 
 class RawTOTPCode(BaseModel):
@@ -97,9 +113,25 @@ class RawTOTPCode(BaseModel):
     task_id: str | None
     workflow_id: str | None
     workflow_run_id: str | None
+    otp_request_id: str | None = None
     source: str | None
     created_at: datetime
     expired_at: datetime | None
+
+
+async def totp_code_from_row(row: TOTPCodeModel) -> TOTPCode:
+    totp_code = TOTPCode.model_validate(row)
+    if row.fields_encrypted:
+        totp_code.code = await decrypt_totp_field(totp_code.code)
+        totp_code.content = await decrypt_totp_field(totp_code.content)
+    return totp_code
+
+
+async def raw_totp_code_from_row(row: TOTPCodeModel) -> RawTOTPCode:
+    raw_code = RawTOTPCode.model_validate(row)
+    if row.fields_encrypted:
+        raw_code.content = await decrypt_totp_field(raw_code.content)
+    return raw_code
 
 
 class RawTOTPCodeAccepted(TOTPCode):

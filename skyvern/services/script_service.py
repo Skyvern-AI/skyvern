@@ -15,15 +15,13 @@ from urllib.parse import quote
 
 import libcst as cst
 import structlog
-from fastapi import BackgroundTasks, HTTPException
-from jinja2.sandbox import SandboxedEnvironment
+from fastapi import HTTPException
 from opentelemetry import metrics
 
 from skyvern.config import settings
 from skyvern.constants import (
     BROWSER_DOWNLOADING_SUFFIX,
     GET_DOWNLOADED_FILES_TIMEOUT,
-    SAVE_DOWNLOADED_FILES_TIMEOUT,
 )
 from skyvern.core.script_generations.constants import SCRIPT_TASK_BLOCKS
 from skyvern.core.script_generations.generate_script import _build_block_fn, create_or_update_script_block
@@ -36,7 +34,6 @@ from skyvern.exceptions import (
     IllegitCompleteScriptTermination,
     InProcessScriptExecutionDenied,
     MissingBrowserState,
-    ScriptNotFound,
     ScriptTerminationException,
     StepTerminationError,
     TaskNotFound,
@@ -53,12 +50,15 @@ from skyvern.forge.sdk.api.files import (
     recover_download_extension,
     rename_file,
     resolve_run_download_id,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
@@ -72,13 +72,18 @@ from skyvern.forge.sdk.executor.run_liveness import (
     run_write_authority,
 )
 from skyvern.forge.sdk.experimentation.workflow_block_engine import run_honors_chosen_engine
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskOutput, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.block_notes import strip_inert_block_fields
-from skyvern.forge.sdk.workflow.code_block_safety import is_safe_script_code
-from skyvern.forge.sdk.workflow.context_manager import BlockMetadata, register_secret_derived_output
+from skyvern.forge.sdk.workflow.code_block_safety import is_safe_script_code, validate_stored_script_source
+from skyvern.forge.sdk.workflow.context_manager import (
+    BlockMetadata,
+    WorkflowRunContext,
+    register_secret_derived_output,
+)
 from skyvern.forge.sdk.workflow.exceptions import (
     RENDER_FAILURE_OUTPUT_KEY,
     FailedToFormatJinjaStyleParameter,
@@ -118,6 +123,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     get_all_blocks,
     render_failure_reason,
     render_failure_record,
+    task_block_failure_category,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
@@ -126,12 +132,19 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     OutputParameter,
     ParameterType,
 )
-from skyvern.forge.sdk.workflow.models.workflow import Workflow, is_adaptive_caching
-from skyvern.forge.sdk.workflow.page_derived_templates import loop_source_is_page_derived
+from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.forge.sdk.workflow.page_derived_templates import (
+    JINJA_NEWLINE_RE,
+    NO_RENDER_RECORD,
+    PageDerivedRender,
+    RootClass,
+    loop_source_is_page_derived,
+    render_page_derived,
+)
+from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, unsaved_downloads_failure_reason
 from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.scripts import (
-    CreateScriptResponse,
     FileEncoding,
     FileNode,
     Script,
@@ -141,9 +154,9 @@ from skyvern.schemas.scripts import (
 )
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, FileDownloadTarget, FileStorageType, FileType
-from skyvern.utils.css_selector import build_action_summaries_with_timing
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.script_file_paths import SCRIPT_FILE_PATH_ERROR, normalize_script_file_path
-from skyvern.utils.templating import reject_jinja_transformations_on_variable
+from skyvern.utils.templating import WorkflowSandboxedEnvironment, reject_jinja_transformations_on_variable
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, DecisiveAction, reasoning_is_turn_scoped
@@ -154,9 +167,28 @@ from skyvern.webeye.cdp_download_interceptor import (
     download_filename_from_suffix,
 )
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat
+from skyvern.webeye.typed_logins import begin_block
 
 LOG = structlog.get_logger()
-jinja_sandbox_env = SandboxedEnvironment()
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
+
+
+class ScriptRender(str):
+    """Text a cached script rendered in a workflow run, carrying the template and data that produced it."""
+
+    def __new__(cls, text: str, template: str, data: dict[str, Any]) -> "ScriptRender":
+        rendered = super().__new__(cls, text)
+        rendered.template = template
+        rendered.data = data
+        return rendered
+
+    template: str
+    data: dict[str, Any]
+
+    def __reduce__(self) -> tuple[type[str], tuple[str]]:
+        # A copy or a pickle is plain text: the record only travels with the render that made it.
+        return (str, (str(self),))
+
 
 IN_PROCESS_SCRIPT_EXECUTION_COUNTER = "skyvern.script.in_process_execution"
 
@@ -286,8 +318,24 @@ def _validate_script_files(
     return file_bytes_by_path
 
 
-def validate_uploaded_script_files(files: list[ScriptFileCreate]) -> dict[str, bytes]:
-    return _validate_script_files(files)
+# Written by ensure_static_script as the first line of a platform static pin's main.py.
+STATIC_MODULE_MARKER = "# __static_module__: "
+
+
+def validate_uploaded_script_files(
+    files: list[ScriptFileCreate],
+    *,
+    allow_static_module_marker: bool = False,
+) -> dict[str, bytes]:
+    file_bytes_by_path = _validate_script_files(files)
+    if not allow_static_module_marker:
+        for file_path, content_bytes in file_bytes_by_path.items():
+            if content_bytes.startswith(STATIC_MODULE_MARKER.encode("utf-8")):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"File {file_path!r} starts with a reserved platform header line",
+                )
+    return file_bytes_by_path
 
 
 async def build_file_tree(
@@ -333,7 +381,7 @@ async def build_file_tree(
                     artifact = await app.DATABASE.artifacts.get_artifact_by_id(script_file.artifact_id, organization_id)
                     if artifact:
                         # override the actual file in the storage
-                        asyncio.create_task(app.STORAGE.store_artifact(artifact, content_bytes))
+                        await app.ARTIFACT_MANAGER.overwrite_artifact_data(artifact, content_bytes)
                     else:
                         artifact_id = await app.ARTIFACT_MANAGER.create_script_file_artifact(
                             organization_id=organization_id,
@@ -441,56 +489,6 @@ async def build_file_tree(
     return file_tree
 
 
-async def create_script(
-    organization_id: str,
-    workflow_id: str | None = None,
-    run_id: str | None = None,
-    files: list[ScriptFileCreate] | None = None,
-) -> CreateScriptResponse:
-    LOG.info(
-        "Creating script",
-        organization_id=organization_id,
-        file_count=len(files) if files else 0,
-    )
-
-    try:
-        if run_id and not await app.DATABASE.tasks.get_run(run_id=run_id, organization_id=organization_id):
-            raise HTTPException(status_code=404, detail=f"Run_id {run_id} not found")
-
-        file_bytes_by_path = validate_uploaded_script_files(files or [])
-        script = await app.DATABASE.scripts.create_script(
-            organization_id=organization_id,
-            run_id=run_id,
-        )
-
-        file_tree: dict[str, FileNode] = {}
-        file_count = 0
-        if files:
-            file_tree = await build_file_tree(
-                files,
-                organization_id=organization_id,
-                script_id=script.script_id,
-                script_version=script.version,
-                script_revision_id=script.script_revision_id,
-                file_bytes_by_path=file_bytes_by_path,
-            )
-            file_count = len(files)
-
-        return CreateScriptResponse(
-            script_id=script.script_id,
-            version=script.version,
-            run_id=script.run_id,
-            file_count=file_count,
-            created_at=script.created_at,
-            file_tree=file_tree,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        LOG.error("Failed to create script", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to create script")
-
-
 async def load_scripts(
     script: Script,
     script_files: list[ScriptFile],
@@ -544,69 +542,7 @@ def _validate_stored_script_sources(main_script_path: str) -> None:
         raise InsecureCodeDetected("stored script files are unavailable")
     for script_path in main_path.parent.rglob("*"):
         if script_path.is_file() and script_path.suffix.lower() == ".py":
-            is_safe_script_code(script_path.read_text(encoding="utf-8"))
-
-
-async def execute_script(
-    script_id: str,
-    organization_id: str,
-    parameters: dict[str, Any] | None = None,
-    workflow_run_id: str | None = None,
-    browser_session_id: str | None = None,
-    background_tasks: BackgroundTasks | None = None,
-) -> None:
-    # step 1: get the script revision
-    script = await app.DATABASE.scripts.get_script(
-        script_id=script_id,
-        organization_id=organization_id,
-    )
-    if not script:
-        raise ScriptNotFound(script_id=script_id)
-
-    # step 2: get the script files
-    script_files = await app.DATABASE.scripts.get_script_files(
-        script_revision_id=script.script_revision_id, organization_id=organization_id
-    )
-
-    # step 3: copy the script files to the local directory
-    written_paths = await load_scripts(script, script_files)
-
-    # step 4: execute the script
-    if workflow_run_id and not parameters:
-        parameter_tuples = await app.DATABASE.workflow_runs.get_workflow_run_parameters(workflow_run_id=workflow_run_id)
-        parameters = {wf_param.key: run_param.value for wf_param, run_param in parameter_tuples}
-        LOG.info("Script run Parameters is using workflow run parameters", parameters=parameters)
-
-    script_path = os.path.join(settings.TEMP_PATH, script.script_id, script.script_revision_id, "main.py")
-    if script_path not in written_paths:
-        LOG.error("Script main.py not found", script_path=script_path, script_id=script_id)
-        raise Exception(f"Script main.py not found at {script_path}")
-
-    if background_tasks:
-        # Execute asynchronously in background
-        background_tasks.add_task(
-            run_script,
-            script_path,
-            parameters=parameters,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            browser_session_id=browser_session_id,
-            script_id=script_id,
-            script_revision_id=script.script_revision_id,
-        )
-    else:
-        # Execute synchronously
-        await run_script(
-            script_path,
-            parameters=parameters,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            browser_session_id=browser_session_id,
-            script_id=script_id,
-            script_revision_id=script.script_revision_id,
-        )
-
-    LOG.info("Script executed successfully", script_id=script_id)
+            validate_stored_script_source(script_path.read_text(encoding="utf-8"))
 
 
 async def _take_workflow_run_block_screenshot(
@@ -688,17 +624,13 @@ async def _create_workflow_block_run_and_task(
     context = skyvern_context.current()
     if not context or not context.workflow_run_id or not context.organization_id:
         return None, None, None
+    context.typing_block = None
     workflow_run_id = context.workflow_run_id
     organization_id = context.organization_id
 
     # if there's a parent_workflow_run_block_id and loop_metadata, update_block_metadata
     if context.parent_workflow_run_block_id and context.loop_metadata and label:
-        workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
-        workflow_run_context.update_block_metadata(label, context.loop_metadata)
-        if context.active_loop_label in workflow_run_context.page_derived_loop_labels:
-            workflow_run_context.page_derived_loop_labels.add(label)
-        else:
-            workflow_run_context.page_derived_loop_labels.discard(label)
+        _register_loop_metadata(context, workflow_run_id, label)
 
     current_value_str = None
     current_index_val = None
@@ -720,7 +652,7 @@ async def _create_workflow_block_run_and_task(
         # so `engine IS NULL` alone cannot distinguish them from an agent block whose engine was
         # never written. Stamping the initial (no-fallback-yet) state at creation makes
         # `script_run` the execution-mode marker; the fallback paths overwrite it with True.
-        # Mirrors the run-level `ai_fallback_triggered=False` initialization in `execute_script`.
+        # Mirrors the run-level `ai_fallback_triggered=False` initialization in `_mark_script_run_loaded`.
         ai_fallback_triggered=False,
     )
 
@@ -739,7 +671,8 @@ async def _create_workflow_block_run_and_task(
         if block_type in SCRIPT_TASK_BLOCKS:
             # Create task
             if prompt:
-                prompt = _render_template_with_label(prompt, label)
+                # The row keeps the goal that runs, so the fallback's record still matches it.
+                prompt, _ = _render_once_for_script(prompt, label)
             if url:
                 url = _render_template_with_label(url, label)
             # Include script parameters as navigation_payload so handlers
@@ -878,6 +811,12 @@ async def _create_workflow_block_run_and_task(
 
         context.step_id = step_id
         context.task_id = task_id
+        if task_id:
+            with contained_effect("typed login block"):
+                start_url = url
+                if not start_url and (script_run := script_run_context_manager.get_run_context()):
+                    start_url = script_run.page.url
+                begin_block(context, task_id, block_type, start_url, scripted=True)
         # Set for archive accumulator DB rows. Overwritten at the start of each block,
         # so no explicit clear is needed between sequential blocks.
         context.workflow_run_block_id = workflow_run_block_id
@@ -1134,6 +1073,9 @@ async def _update_workflow_block(
                 task_screenshot_artifact_ids=[a.artifact_id for a in task_screenshot_artifacts],
                 workflow_screenshot_artifact_ids=[a.artifact_id for a in workflow_screenshot_artifacts],
             )
+            task_output.failure_category = task_block_failure_category(
+                task_output.failure_category, updated_task.status, updated_task.failure_reason
+            )
             final_output = task_output.model_dump()
             step_for_billing: Step | None = None
             if step_id:
@@ -1257,9 +1199,32 @@ def _refuse_statement_after_browser_connection_loss() -> None:
         )
 
 
-async def _run_cached_function(cached_fn: Callable) -> Any:
+def _authored_login_block(workflow: Workflow, label: str) -> LoginBlock | None:
+    matches = [block for block in get_all_blocks(workflow.workflow_definition.blocks) if block.label == label]
+    if len(matches) == 1 and isinstance(matches[0], LoginBlock):
+        return matches[0]
+    return None
+
+
+async def _record_authored_login_credentials(label: str) -> None:
+    context = skyvern_context.current()
+    if not context or not context.workflow_run_id or not context.organization_id:
+        return
+    try:
+        workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+    except WorkflowRunContextNotInitialized:
+        return
+    if workflow_run_context.workflow is not None:
+        authored_login = _authored_login_block(workflow_run_context.workflow, label)
+        if authored_login is not None:
+            await authored_login.record_login_credentials(workflow_run_context, context.organization_id)
+
+
+async def _run_cached_function(cached_fn: Callable, *, login_label: str | None = None) -> Any:
     _refuse_statement_after_browser_connection_loss()
     run_context = script_run_context_manager.ensure_run_context()
+    if login_label is not None:
+        await _record_authored_login_credentials(login_label)
     return await cached_fn(page=run_context.page, context=run_context)
 
 
@@ -1308,7 +1273,7 @@ def _append_to_loop_output(
     context.loop_output_values[-1].append(
         {
             "loop_value": loop_value,
-            "output_parameter": output_parameter,
+            "output_parameter": output_parameter.model_dump(mode="json"),
             "output_value": output,
         }
     )
@@ -1416,12 +1381,22 @@ async def _prepare_cached_block_inputs(cache_key: str, prompt: str | None, step_
     if not run_context:
         return
 
+    # A caller's input or an upstream output is never model-filled; a value this merge wrote earlier is asked again.
+    provided = {
+        key
+        for key, value in run_context.parameters.items()
+        if value and run_context.model_filled_parameters.get(key) != value
+    }
+    # Clear an earlier iteration's answer first, so a blank or failed answer leaves the field empty instead of stale.
+    for field_name in {name for _, name in action_entries if name and name not in provided}:
+        if run_context.model_filled_parameters.pop(field_name, None) is not None:
+            run_context.parameters[field_name] = ""
+    parameters = {key: str(value) for key, value in run_context.parameters.items() if value}
     try:
-        parameters = {key: str(value) for key, value in run_context.parameters.items() if value}
         serialized_params = json.dumps(parameters)
         field_prompts = []
         for action, field_name in action_entries:
-            if not field_name:
+            if not field_name or field_name in provided:
                 continue
             # A v3 row's reasoning is the whole turn's text, shared across the round — not a
             # per-field prompt; using it would give N fields one prompt naming all N. Its intention is
@@ -1469,9 +1444,10 @@ async def _prepare_cached_block_inputs(cache_key: str, prompt: str | None, step_
         ai_mode = _determine_action_ai_mode(action, merged_value)
         overrides[idx] = ai_mode
 
-        if ai_mode == "fallback" and field_name and isinstance(merged_value, str):
+        if ai_mode == "fallback" and field_name and field_name not in provided and isinstance(merged_value, str):
             # Seed the run context parameters with merged values for cached execution.
             run_context.parameters[field_name] = merged_value
+            run_context.model_filled_parameters[field_name] = merged_value
 
     # if overrides:
     #     context.action_ai_overrides[cache_key] = overrides
@@ -1594,6 +1570,114 @@ def _script_block_engine(workflow: Workflow, label: str) -> RunEngine | None:
     return None
 
 
+def _render_once_for_script(prompt: str, cache_key: str | None) -> tuple[str, ScriptRender | None]:
+    """On a block that runs on Task V3 a prompt the script already rendered is used as it is, so the goal has had
+    exactly one render and that render's record travels with it. Every other prompt renders as it always has."""
+    if isinstance(prompt, ScriptRender) and _block_runs_on_task_v3(cache_key):
+        return prompt, prompt
+    rendered = _render_template_with_label(prompt, cache_key)
+    return rendered, rendered if isinstance(rendered, ScriptRender) else None
+
+
+def _block_runs_on_task_v3(cache_key: str | None) -> bool:
+    context = skyvern_context.current()
+    if not cache_key or not context or not context.workflow_run_id:
+        return False
+    try:
+        workflow = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id).workflow
+    except WorkflowRunContextNotInitialized:
+        return False
+    if workflow is None:
+        return False
+    # The fallback resolves its engine the same way; were they ever to disagree, the goal reads as unverified.
+    return _resolve_original_block_engine(cache_key, workflow, context.workflow_run_id) == RunEngine.skyvern_v3
+
+
+def _keep_script_render(
+    block: BaseTaskBlock, field: str, value: str | None, workflow: Workflow, workflow_run_id: str
+) -> BaseTaskBlock:
+    """A block the script builds itself runs a goal the script already rendered as it is, with that render's record;
+    a render whose template is not the workflow block's own goal has none, so it reads as unverified."""
+    if isinstance(value, ScriptRender):
+        render = _script_render_record(workflow, block.label, field, value, value, workflow_run_id)
+        block.record_prerendered_field(field, render or NO_RENDER_RECORD)
+    return block
+
+
+def _script_parameter_payload(block: BaseTaskBlock) -> str:
+    # The suffix the script generator appended to a block's goal for its parameters (generate_script.py).
+    return str({parameter.key: "{{" + parameter.key + "}}" for parameter in block.parameters})
+
+
+def _carry_script_render(
+    task_block: TaskBlock, workflow: Workflow, workflow_run_id: str, script_render: ScriptRender | None
+) -> None:
+    """The fallback's goal is the cached script's render; it keeps that render's record, when there is one."""
+    goal = task_block.navigation_goal
+    render = _script_render_record(workflow, task_block.label, "navigation_goal", goal, script_render, workflow_run_id)
+    if render is not None:
+        task_block.record_page_derived_render("navigation_goal", render)
+
+
+def _script_render_record(
+    workflow: Workflow,
+    label: str,
+    field: str,
+    goal: str | None,
+    script_render: ScriptRender | None,
+    workflow_run_id: str,
+) -> PageDerivedRender | None:
+    """The owner and page parts of ``goal``, taken from the render that produced it, when that render's template is the
+    workflow block's own goal; anything the generator appended stays data."""
+    block = next((b for b in get_all_blocks(workflow.workflow_definition.blocks) if b.label == label), None)
+    if not isinstance(block, BaseTaskBlock) or not goal:
+        return None
+    authored = block.navigation_goal if field == "navigation_goal" else block.data_extraction_goal
+    if not authored:
+        return None
+    if script_render is None:
+        if goal != authored:
+            return None
+        # The script passed the block's own text through unrendered: a goal with no template.
+        template, data = goal, {}
+    elif str(script_render) != goal:
+        return None
+    else:
+        template, data = script_render.template, script_render.data
+    payload = f"\n{_script_parameter_payload(block)}" if block.parameters else None
+    workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
+    try:
+        if template == authored:
+            return render_page_derived(template, goal, jinja_sandbox_env, data, workflow_run_context, block.label)
+        if payload is not None and template == authored + payload:
+            return _render_with_payload_as_data(template, goal, data, workflow_run_context, block)
+        return None
+    except Exception:
+        LOG.warning("Page-derived template capture failed", block_label=block.label, exc_info=True)
+        return PageDerivedRender(status="unmarked", reason="marked_render_error")
+
+
+def _render_with_payload_as_data(
+    template: str, goal: str, data: dict[str, Any], workflow_run_context: WorkflowRunContext, block: BaseTaskBlock
+) -> PageDerivedRender:
+    # The script's own template is classified whole, so its render is the one that produced the goal. The payload's
+    # parameters are marked as data only on the payload's own source line, which whitespace control cannot move, so
+    # the authored goal reads exactly as it does without the payload.
+    payload_roots: dict[str, RootClass] = dict.fromkeys(
+        (parameter.key for parameter in block.parameters), "script_parameter_payload"
+    )
+    payload_line = len(JINJA_NEWLINE_RE.findall(template[: len(template) - len(_script_parameter_payload(block))])) + 1
+    return render_page_derived(
+        template,
+        goal,
+        jinja_sandbox_env,
+        data,
+        workflow_run_context,
+        block.label,
+        appended_data=(payload_line, payload_roots),
+    )
+
+
 async def _fallback_to_ai_run(
     block_type: BlockType,
     cache_key: str,
@@ -1614,6 +1698,8 @@ async def _fallback_to_ai_run(
     include_action_history_in_verification: bool = False,
     error: Exception | None = None,
     workflow_run_block_id: str | None = None,
+    login_label: str | None = None,
+    script_render: ScriptRender | None = None,
 ) -> BlockStatus | None:
     context = skyvern_context.current()
     if not (
@@ -1745,79 +1831,6 @@ async def _fallback_to_ai_run(
                 )
             return BlockStatus.failed
 
-        # Record a fallback episode for adaptive caching (code_v2).
-        # This must happen BEFORE the AI step runs so we capture the page state
-        # at the moment of failure, not after the AI agent has modified the page.
-        # NOTE: This mirrors _record_fallback_episode() in workflow/service.py.
-        # The two implementations should be kept in sync if the episode schema changes.
-        fallback_episode_id: str | None = None
-        form_fields_snapshot: list | None = None
-        if workflow_permanent_id and is_adaptive_caching(workflow, workflow_run):
-            try:
-                # Capture page state at the moment of script failure
-                page_url = None
-                page_text_snapshot = None
-                working_page = None
-                try:
-                    # A diagnostic read: acquiring here would open a browser or take over one another run holds.
-                    browser_state = app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id=workflow_run_id)
-                    working_page = await browser_state.get_working_page() if browser_state else None
-                    if working_page:
-                        page_url = working_page.url
-                        page_text_snapshot = (await working_page.inner_text("body", timeout=5000))[:5000]
-                except Exception:
-                    LOG.debug("Failed to capture page state for fallback episode", exc_info=True)
-
-                # Extract structured form field metadata from the DOM
-                try:
-                    if working_page:
-                        form_fields_snapshot = await working_page.evaluate("""() => {
-                            const fields = [];
-                            for (const el of document.querySelectorAll('input, select, textarea')) {
-                                if (el.type === 'hidden') continue;
-                                const labelEl = el.closest('label')
-                                    || (el.id && document.querySelector('label[for="' + el.id + '"]'));
-                                const label = labelEl ? labelEl.textContent.trim().substring(0, 100) : '';
-                                const ariaLabel = el.getAttribute('aria-label') || '';
-                                const placeholder = el.getAttribute('placeholder') || '';
-                                if (!label && !ariaLabel && !placeholder && !el.name) continue;
-                                fields.push({
-                                    tag: el.tagName.toLowerCase(),
-                                    type: el.getAttribute('type') || el.tagName.toLowerCase(),
-                                    label: label,
-                                    name: el.getAttribute('name') || '',
-                                    required: el.required || el.getAttribute('aria-required') === 'true',
-                                    placeholder: placeholder,
-                                });
-                            }
-                            return fields.slice(0, 50);
-                        }""")
-                except Exception:
-                    LOG.debug("Failed to extract form field metadata for fallback episode", exc_info=True)
-
-                # _fallback_to_ai_run is only called for TaskBlock-style blocks (navigation,
-                # extraction, action, login, download), never for ConditionalBlock, so
-                # fallback_type is always "full_block" here.
-                episode = await app.DATABASE.scripts.create_fallback_episode(
-                    organization_id=organization_id,
-                    workflow_permanent_id=workflow_permanent_id,
-                    workflow_run_id=workflow_run_id,
-                    block_label=cache_key,
-                    fallback_type="full_block",
-                    script_revision_id=context.script_revision_id,
-                    classify_result=context.last_classify_result,
-                    error_message=str(error)[:2000] if error else None,
-                    page_url=page_url,
-                    page_text_snapshot=page_text_snapshot,
-                )
-                fallback_episode_id = episode.episode_id
-            except Exception:
-                LOG.warning(
-                    "Failed to record fallback episode in _fallback_to_ai_run",
-                    block_label=cache_key,
-                    exc_info=True,
-                )
-
         # 2. create a new step for ai run
         ai_step = await app.DATABASE.tasks.create_step(
             task_id=task_id,
@@ -1893,6 +1906,8 @@ async def _fallback_to_ai_run(
             complete_verification=complete_verification,
             include_action_history_in_verification=include_action_history_in_verification,
         )
+        if engine == RunEngine.skyvern_v3:
+            _carry_script_render(task_block, workflow, workflow_run_id, script_render)
         if workflow_run_block_id and engine == RunEngine.skyvern_v3:
             # The row was created for cached code with no engine; script generation and the reviewer
             # read this column to keep a v3 run's actions out of the workflow's script. Not swallowed:
@@ -1902,6 +1917,13 @@ async def _fallback_to_ai_run(
                 organization_id=organization_id,
                 engine=engine.value,
             )
+        if (
+            block_type == BlockType.LOGIN
+            and workflow_run_block_id
+            and login_label is not None
+            and get_browser_connection_loss(app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id)) is None
+        ):
+            await _record_authored_login_credentials(login_label)
         await app.agent.execute_step(
             organization=organization,
             task=task,
@@ -1976,62 +1998,6 @@ async def _fallback_to_ai_run(
             LOG.warning("Failed to regenerate script block after AI fallback", error=str(e), exc_info=True)
             # Don't fail the entire fallback process if script regeneration fails
 
-        # Update fallback episode with AI execution results
-        if fallback_episode_id:
-            try:
-                # AI runs on the existing task and may retry across steps
-                # (agent.execute_step recurses on next_step). Exclude the
-                # script's pre-fallback step only — retry-chain actions are
-                # counted. None = unknown (fetch error).
-                agent_action_count: int | None = None
-                action_summaries: list[dict] | None = None
-                try:
-                    all_actions = await app.DATABASE.tasks.get_task_actions(
-                        task_id=task_id,
-                        organization_id=organization_id,
-                    )
-                    ai_actions = [a for a in all_actions if a.step_id != script_step_id]
-                    # Decision rows are verdicts, not agent interactions -- exclude them so a
-                    # click-free run still reads as zero agent actions here.
-                    countable_actions = [
-                        a for a in ai_actions if a.action_type not in (ActionType.COMPLETE, ActionType.TERMINATE)
-                    ]
-                    agent_action_count = len(countable_actions)
-                    action_summaries = build_action_summaries_with_timing(ai_actions)
-                except Exception:
-                    LOG.debug("Could not fetch actions for fallback episode", exc_info=True)
-
-                # Mirrors workflow/service.py's success predicate so the two
-                # episode writers label the same outcome identically.
-                fallback_succeeded = task.status == TaskStatus.completed
-                if fallback_succeeded and agent_action_count == 0:
-                    fallback_succeeded = False
-
-                agent_actions_summary: dict[str, Any] = {
-                    "block_status": str(task.status),
-                }
-                if form_fields_snapshot:
-                    agent_actions_summary["form_fields"] = form_fields_snapshot
-                if action_summaries is not None:
-                    agent_actions_summary["actions"] = action_summaries
-                if not fallback_succeeded:
-                    if task.failure_reason:
-                        agent_actions_summary["failure_reason"] = str(task.failure_reason)[:2000]
-                    elif task.status == TaskStatus.completed and agent_action_count == 0:
-                        agent_actions_summary["failure_reason"] = VERIFIER_SWAP_FAILURE_REASON
-
-                await app.DATABASE.scripts.update_fallback_episode(
-                    episode_id=fallback_episode_id,
-                    organization_id=organization_id,
-                    agent_actions=agent_actions_summary,
-                    fallback_succeeded=fallback_succeeded,
-                )
-            except Exception:
-                LOG.warning(
-                    "Failed to update fallback episode with agent actions",
-                    episode_id=fallback_episode_id,
-                    exc_info=True,
-                )
         return fallback_status
     except Exception as e:
         LOG.warning("Failed to fallback to AI run", cache_key=cache_key, exc_info=True)
@@ -2487,7 +2453,7 @@ async def run_task(
             totp_verification_url=totp_url,
             totp_identifier=totp_identifier,
         )
-        prompt = _render_template_with_label(prompt, cache_key)
+        prompt, script_render = _render_once_for_script(prompt, cache_key)
         # set the prompt in the RunContext
         context = skyvern_context.ensure_context()
         context.prompt = prompt
@@ -2520,6 +2486,7 @@ async def run_task(
         except Exception as e:
             LOG.warning("Failed to run task block. Falling back to AI run.", exc_info=True)
             fallback_status = await _fallback_to_ai_run(
+                script_render=script_render,
                 block_type=BlockType.NAVIGATION,
                 cache_key=cache_key,
                 prompt=prompt,
@@ -2552,7 +2519,13 @@ async def run_task(
             engine=_script_block_engine(block_validation_output.workflow, block_validation_output.label),
             model=model,
         )
-        block_output = await task_block.execute_safe(
+        block_output = await _keep_script_render(
+            task_block,
+            "navigation_goal",
+            prompt,
+            block_validation_output.workflow,
+            block_validation_output.workflow_run_id,
+        ).execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,
             organization_id=block_validation_output.organization_id,
@@ -2588,6 +2561,9 @@ async def download(
     endpoint_url: str | None = None,
     azure_storage_account_name: str | None = None,
     azure_storage_account_key: str | None = None,
+    azure_tenant_id: str | None = None,
+    azure_client_id: str | None = None,
+    azure_client_secret: str | None = None,
     azure_blob_container_name: str | None = None,
     google_credential_id: str | None = None,
     google_drive_folder_id: str | None = None,
@@ -2620,6 +2596,12 @@ async def download(
         azure_storage_account_name = _render_template_with_label(azure_storage_account_name, cache_key)
     if azure_storage_account_key:
         azure_storage_account_key = _render_template_with_label(azure_storage_account_key, cache_key)
+    if azure_tenant_id:
+        azure_tenant_id = _render_template_with_label(azure_tenant_id, cache_key)
+    if azure_client_id:
+        azure_client_id = _render_template_with_label(azure_client_id, cache_key)
+    if azure_client_secret:
+        azure_client_secret = _render_template_with_label(azure_client_secret, cache_key)
     if azure_blob_container_name:
         azure_blob_container_name = _render_template_with_label(azure_blob_container_name, cache_key)
     if google_credential_id:
@@ -2657,6 +2639,9 @@ async def download(
         "endpoint_url": endpoint_url,
         "azure_storage_account_name": azure_storage_account_name,
         "azure_storage_account_key": azure_storage_account_key,
+        "azure_tenant_id": azure_tenant_id,
+        "azure_client_id": azure_client_id,
+        "azure_client_secret": azure_client_secret,
         "azure_blob_container_name": azure_blob_container_name,
         "google_credential_id": google_credential_id,
         "google_drive_folder_id": google_drive_folder_id,
@@ -2686,7 +2671,7 @@ async def download(
             model=model,
             created_by="script",
         )
-        navigation_prompt = _render_template_with_label(navigation_prompt, cache_key)
+        navigation_prompt, script_render = _render_once_for_script(navigation_prompt, cache_key)
         context = skyvern_context.ensure_context()
         context.download_suffix_applied_files.clear()
         if download_suffix:
@@ -2878,6 +2863,7 @@ async def download(
             _poll_start = _loop.time()
 
             while True:
+                await wait_for_pending_renames(local_download_dir)
                 _now = _loop.time()
                 _elapsed = _now - _poll_start
                 _local_files_now = current_attempt_local_files(local_download_dir)
@@ -3002,23 +2988,27 @@ async def download(
                         desired_name_fp=diagnostic_fingerprint(desired_name),
                         will_rename=local_basename != desired_name,
                     )
+                    unnamed_path = file_path
                     if local_basename != desired_name:
                         file_path = rename_file(file_path, desired_name)
+                    # rename_file returns the old path when it fails, so that file gets no receipt.
+                    if file_path != unnamed_path or local_basename == desired_name:
+                        await context.record_configured_download(str(file_path), download_run_id)
                     newly_downloaded_files.append(file_path)
 
             # Upload downloaded files from local filesystem to remote storage
             # so that get_downloaded_files() can find them for verification.
             save_ok = False
+            save_complete = True
             try:
-                async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+                async with download_save_timeout():
                     await app.STORAGE.save_downloaded_files(
                         organization_id=org_id,
                         run_id=run_id,
                     )
                 save_ok = True
             except DownloadSaveIncompleteError as exc:
-                # A partial save still verifies: the files that saved are readable, and if the new
-                # download is the one that was skipped, verification fails into the AI fallback.
+                # A partial save still verifies, because the files that saved are readable.
                 LOG.warning(
                     "Some downloaded files were skipped during cached-download save",
                     organization_id=org_id,
@@ -3026,6 +3016,7 @@ async def download(
                     skipped_file_count=len(exc.skipped_files),
                 )
                 save_ok = True
+                save_complete = False
             except asyncio.TimeoutError:
                 LOG.warning(
                     "Timeout saving downloaded files after cached download, skipping verification",
@@ -3039,6 +3030,16 @@ async def download(
                     organization_id=org_id,
                     workflow_run_id=run_id,
                 )
+
+            if not (save_ok and save_complete) and org_id and run_id:
+                unsaved = await save_landed_downloads(
+                    org_id,
+                    run_id,
+                    [Path(path) for path in newly_downloaded_files],
+                    replaced=[Path(path) for path in replaced_downloaded_files],
+                )
+                if unsaved:
+                    raise DownloadSaveIncompleteError(unsaved)
 
             # Verify a new file was actually downloaded.
             # Retry briefly — file may not be visible in storage immediately after the click.
@@ -3095,6 +3096,20 @@ async def download(
         except ScriptTerminationException as e:
             await _handle_script_termination(e, "download block", workflow_run_block_id, task_id, step_id, cache_key)
             raise
+        except DownloadSaveIncompleteError as e:
+            # An AI fallback would download the same file again and meet the same storage failure.
+            if workflow_run_block_id:
+                await _update_workflow_block(
+                    workflow_run_block_id,
+                    BlockStatus.failed,
+                    task_id=task_id,
+                    task_status=TaskStatus.failed,
+                    step_id=step_id,
+                    step_status=StepStatus.failed,
+                    label=cache_key,
+                    failure_reason=unsaved_downloads_failure_reason(e.skipped_files),
+                )
+            raise
         except Exception as e:
             if destination_delivery_started:
                 LOG.exception("Failed to deliver cached download to destination")
@@ -3122,6 +3137,7 @@ async def download(
                     continue
                 fallback_file_signatures_before[file_path] = (file_stat.st_mtime_ns, file_stat.st_size)
             fallback_status = await _fallback_to_ai_run(
+                script_render=script_render,
                 block_type=BlockType.FILE_DOWNLOAD,
                 cache_key=cache_key,
                 prompt=navigation_prompt,
@@ -3205,7 +3221,13 @@ async def download(
             download_suffix=download_suffix,
             **destination_block_kwargs,
         )
-        download_result = await file_download_block.execute_safe(
+        download_result = await _keep_script_render(
+            file_download_block,
+            "navigation_goal",
+            navigation_prompt,
+            block_validation_output.workflow,
+            block_validation_output.workflow_run_id,
+        ).execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,
             organization_id=block_validation_output.organization_id,
@@ -3213,6 +3235,8 @@ async def download(
         )
         if not download_result.success:
             _raise_if_browser_connection_lost(download_result)
+            if download_result.unsaved_files:
+                raise DownloadSaveIncompleteError(download_result.unsaved_files)
             # Halt the script on a failed download/delivery instead of ignoring the result, matching
             # the cached path; otherwise later generated statements would run after the failure.
             raise ScriptTerminationException(download_result.failure_reason or "File download block failed")
@@ -3246,7 +3270,7 @@ async def action(
             totp_verification_url=totp_url,
             totp_identifier=totp_identifier,
         )
-        prompt = _render_template_with_label(prompt, cache_key)
+        prompt, script_render = _render_once_for_script(prompt, cache_key)
         # set the prompt in the RunContext
         context = skyvern_context.ensure_context()
         context.prompt = prompt
@@ -3272,6 +3296,7 @@ async def action(
         except Exception as e:
             LOG.warning("Failed to run action block. Falling back to AI run.", exc_info=True)
             fallback_status = await _fallback_to_ai_run(
+                script_render=script_render,
                 block_type=BlockType.ACTION,
                 cache_key=cache_key,
                 prompt=prompt,
@@ -3304,7 +3329,13 @@ async def action(
             model=model,
             download_suffix=download_suffix,
         )
-        action_result = await action_block.execute_safe(
+        action_result = await _keep_script_render(
+            action_block,
+            "navigation_goal",
+            prompt,
+            block_validation_output.workflow,
+            block_validation_output.workflow_run_id,
+        ).execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,
             organization_id=block_validation_output.organization_id,
@@ -3327,11 +3358,12 @@ async def login(
     context: skyvern_context.SkyvernContext | None
     cache_key = cache_key or label
     cached_fn = script_run_context_manager.get_cached_fn(cache_key)
+    authored_label = label if label is not None else cache_key
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
         # Auto-create workflow block run and task if workflow_run_id is available
         # render template with label
-        prompt = _render_template_with_label(prompt, cache_key) if prompt else prompt
+        prompt, script_render = _render_once_for_script(prompt, cache_key) if prompt else (prompt, None)
         if totp_url:
             totp_url = _render_template_with_label(totp_url, cache_key)
         if totp_identifier:
@@ -3353,7 +3385,10 @@ async def login(
         context.cached_block_label = cache_key
         try:
             await _prepare_cached_block_inputs(cache_key, prompt)
-            await _run_cached_function(cached_fn)
+            await _run_cached_function(
+                cached_fn,
+                login_label=authored_label if workflow_run_block_id else None,
+            )
 
             # Update block status to completed if workflow block was created
             if workflow_run_block_id:
@@ -3371,6 +3406,7 @@ async def login(
         except Exception as e:
             LOG.exception("Failed to run login block")
             fallback_status = await _fallback_to_ai_run(
+                script_render=script_render,
                 block_type=BlockType.LOGIN,
                 cache_key=cache_key,
                 prompt=prompt,
@@ -3380,6 +3416,7 @@ async def login(
                 totp_url=totp_url,
                 error=e,
                 workflow_run_block_id=workflow_run_block_id,
+                login_label=authored_label,
                 error_code_mapping=error_code_mapping,
             )
             _raise_if_browser_connection_lost(fallback_status)
@@ -3401,7 +3438,15 @@ async def login(
             model=model,
         )
         login_block._built_by_script = True
-        login_result = await login_block.execute_safe(
+        if label is not None:
+            login_block._script_login_credential_source = _authored_login_block(block_validation_output.workflow, label)
+        login_result = await _keep_script_render(
+            login_block,
+            "navigation_goal",
+            prompt,
+            block_validation_output.workflow,
+            block_validation_output.workflow_run_id,
+        ).execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,
             organization_id=block_validation_output.organization_id,
@@ -3436,7 +3481,7 @@ async def extract(
             model=model,
             created_by="script",
         )
-        prompt = _render_template_with_label(prompt, cache_key)
+        prompt, _ = _render_once_for_script(prompt, cache_key)
         # set the prompt in the RunContext
         context = skyvern_context.ensure_context()
         context.prompt = prompt
@@ -3485,7 +3530,13 @@ async def extract(
             output_parameter=block_validation_output.output_parameter,
             model=model,
         )
-        block_result = await extraction_block.execute_safe(
+        block_result = await _keep_script_render(
+            extraction_block,
+            "data_extraction_goal",
+            prompt,
+            block_validation_output.workflow,
+            block_validation_output.workflow_run_id,
+        ).execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,
             organization_id=block_validation_output.organization_id,
@@ -3660,9 +3711,14 @@ async def ensure_in_process_script_execution_allowed(
     if decision.allowed:
         return
 
-    # A fail-open denial is the steady state on every tenant cached-script run (deny-all policy),
-    # so it stays at debug to keep out of indexed logs; fail-closed stays ERROR for the denial monitor.
-    log_denial = LOG.error if decision.fail_closed else LOG.debug
+    # The steady-state denial stays at debug to keep out of indexed logs; every other denial must reach the
+    # denial monitors, which only see INFO and above in production.
+    if decision.fail_closed:
+        log_denial = LOG.error
+    elif decision.steady_state:
+        log_denial = LOG.debug
+    else:
+        log_denial = LOG.warning
     log_denial(
         "script.in_process_execution_denied",
         seam=seam,
@@ -3695,8 +3751,11 @@ async def run_script(
     # register the script run
     context = skyvern_context.current()
     if not context:
+        organization = await app.DATABASE.organizations.get_organization(organization_id) if organization_id else None
         context = skyvern_context.SkyvernContext()
         skyvern_context.set(context)
+        if organization is not None:
+            hold_context_to_us_only(organization)
 
     context.browser_session_id = browser_session_id
     if organization_id:
@@ -3835,6 +3894,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     context = skyvern_context.current()
     run_secrets: dict[str, Any] | None = None
     excluded_secret_ids: set[str] | None = None
+    login_identifier_secret_ids: set[str] = set()
     if context:
         template_data.update(context.script_run_parameters)
         if context.workflow_run_id:
@@ -3845,6 +3905,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
                 return template_data[template]
             run_secrets = workflow_run_context.secrets
             excluded_secret_ids = workflow_run_context.agent_unmasked_platform_secret_ids()
+            login_identifier_secret_ids = workflow_run_context.login_identifier_secret_ids
         # Inject for_loop / while_loop metadata (current_value, current_index, current_item) so
         # that cached function bodies inside script loops can resolve {{ current_value }}
         # in page.goto() and other template-rendered calls. while_loop only sets current_index.
@@ -3855,8 +3916,16 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     rendered = jinja_template.render(template_data)
     if run_secrets is not None:
         register_secret_derived_output(
-            run_secrets, jinja_template, template, template_data, rendered, excluded_secret_ids=excluded_secret_ids
+            run_secrets,
+            jinja_template,
+            template,
+            template_data,
+            rendered,
+            excluded_secret_ids=excluded_secret_ids,
+            login_identifier_secret_ids=login_identifier_secret_ids,
         )
+    if context and context.workflow_run_id and rendered != template:
+        return ScriptRender(rendered, template, template_data)
     return rendered
 
 
@@ -3884,6 +3953,16 @@ class BlockValidationOutput:
     browser_session_id: str | None = None
 
 
+def _register_loop_metadata(context: skyvern_context.SkyvernContext, workflow_run_id: str, label: str) -> None:
+    workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
+    workflow_run_context.update_block_metadata(label, context.loop_metadata or {})
+    # The label's loop value is page text exactly when the active loop iterates over page text.
+    if context.active_loop_label in workflow_run_context.page_derived_loop_labels:
+        workflow_run_context.page_derived_loop_labels.add(label)
+    else:
+        workflow_run_context.page_derived_loop_labels.discard(label)
+
+
 async def _validate_and_get_output_parameter(
     label: str | None = None, parameter_keys: list[str] | None = None
 ) -> BlockValidationOutput:
@@ -3904,8 +3983,7 @@ async def _validate_and_get_output_parameter(
         raise Exception("Workflow not found")
     label = label or f"block_{uuid.uuid4()}"
     if context.loop_metadata:
-        workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
-        workflow_run_context.update_block_metadata(label, context.loop_metadata)
+        _register_loop_metadata(context, workflow_run_id, label)
     output_parameter = workflow.get_output_parameter(label)
     if not output_parameter:
         # NOT sure if this is legit hack to create output parameter like this
@@ -3943,11 +4021,15 @@ async def run_code(
     parameters: list[str] | None = None,
 ) -> dict[str, Any]:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
+    definition = _find_block_definition(
+        block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
+    )
     code_block = CodeBlock(
         code=code,
         label=block_validation_output.label,
         parameters=block_validation_output.input_parameters,
         output_parameter=block_validation_output.output_parameter,
+        totp_verification_url=definition.totp_verification_url if isinstance(definition, CodeBlock) else None,
     )
     block_result = await code_block.execute_safe(
         workflow_run_id=block_validation_output.workflow_run_id,
@@ -3975,6 +4057,9 @@ async def upload_file(
     endpoint_url: str | None = None,
     azure_storage_account_name: str | None = None,
     azure_storage_account_key: str | None = None,
+    azure_tenant_id: str | None = None,
+    azure_client_id: str | None = None,
+    azure_client_secret: str | None = None,
     azure_blob_container_name: str | None = None,
     google_credential_id: str | None = None,
     google_drive_folder_id: str | None = None,
@@ -4004,6 +4089,12 @@ async def upload_file(
         azure_storage_account_name = _render_template_with_label(azure_storage_account_name, label)
     if azure_storage_account_key:
         azure_storage_account_key = _render_template_with_label(azure_storage_account_key, label)
+    if azure_tenant_id:
+        azure_tenant_id = _render_template_with_label(azure_tenant_id, label)
+    if azure_client_id:
+        azure_client_id = _render_template_with_label(azure_client_id, label)
+    if azure_client_secret:
+        azure_client_secret = _render_template_with_label(azure_client_secret, label)
     if azure_blob_container_name:
         azure_blob_container_name = _render_template_with_label(azure_blob_container_name, label)
     if google_credential_id:
@@ -4028,6 +4119,11 @@ async def upload_file(
         prompt = _render_template_with_label(prompt, label)
     if path:
         path = _render_template_with_label(path, label)
+    # Read from the current definition, not the generated call: a cached script outlives edits to this switch.
+    definition = _find_block_definition(
+        block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
+    )
+    google_drive_save_as_sheet = isinstance(definition, FileUploadBlock) and definition.google_drive_save_as_sheet
     file_upload_block = FileUploadBlock(
         label=block_validation_output.label,
         output_parameter=block_validation_output.output_parameter,
@@ -4040,9 +4136,13 @@ async def upload_file(
         endpoint_url=endpoint_url,
         azure_storage_account_name=azure_storage_account_name,
         azure_storage_account_key=azure_storage_account_key,
+        azure_tenant_id=azure_tenant_id,
+        azure_client_id=azure_client_id,
+        azure_client_secret=azure_client_secret,
         azure_blob_container_name=azure_blob_container_name,
         google_credential_id=google_credential_id,
         google_drive_folder_id=google_drive_folder_id,
+        google_drive_save_as_sheet=google_drive_save_as_sheet,
         sftp_host=sftp_host,
         sftp_port=sftp_port,
         sftp_username=sftp_username,
@@ -4063,16 +4163,18 @@ async def upload_file(
     _raise_if_browser_connection_lost(upload_result)
 
 
-async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, credential_id: str | None) -> None:
+async def _send_email_via_connected_account(
+    block_validation_output: BlockValidationOutput, credential_id: str | None, transport: EmailTransport
+) -> None:
     # The message comes from the workflow definition, never from the generated call, so recipients, subject
     # and body stay out of the cached script and the logs that print it.
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if not isinstance(definition, SendEmailBlock) or definition.transport != EmailTransport.GMAIL:
-        raise Exception("No Gmail send_email block with this label exists in the workflow")
+    if not isinstance(definition, SendEmailBlock) or definition.transport != transport:
+        raise Exception("No matching connected-account send_email block exists in the workflow")
     if (credential_id or "") != (definition.credential_id or ""):
-        raise Exception("The cached script names a different Gmail connection than the workflow block")
+        raise Exception("The cached script names a different connection than the workflow block")
     context = block_validation_output.context
     loop_metadata = context.loop_metadata or {}
     current_value = loop_metadata.get("current_value")
@@ -4092,7 +4194,7 @@ async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, 
     )
     _raise_if_browser_connection_lost(result)
     if not result.success and not send_email_block.continue_on_failure:
-        raise Exception(result.failure_reason or "Gmail send failed")
+        raise Exception(result.failure_reason or "Connected-account send failed")
 
 
 async def send_email(
@@ -4112,15 +4214,20 @@ async def send_email(
     credential_id: str | None = None,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
-    if transport == EmailTransport.GMAIL:
-        await _send_email_via_gmail(block_validation_output, credential_id)
+    if transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
+        await _send_email_via_connected_account(block_validation_output, credential_id, transport)
         return
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if isinstance(definition, SendEmailBlock) and definition.transport == EmailTransport.GMAIL:
-        # A script cached before the block switched to Gmail must not send its old message over SMTP.
-        raise Exception("The cached script predates this block's Gmail transport")
+    if isinstance(definition, SendEmailBlock) and definition.transport in (
+        EmailTransport.GMAIL,
+        EmailTransport.OUTLOOK,
+    ):
+        # A stale script must not send a connected-account message over SMTP.
+        raise Exception("The cached script predates this block's connected email transport")
+    if isinstance(definition, SendEmailBlock) and definition.credential_source == "nango":
+        raise Exception(CONNECT_ACCOUNT_DIRECTLY)
     sender = _render_template_with_label(sender, label)
     recipients = recipients or []
     if isinstance(recipients, str):
@@ -4259,6 +4366,9 @@ async def http_request(
     label: str | None = None,
     parameters: list[str] | None = None,
     secret_response_paths: list[str] | None = None,
+    max_retries: int = 0,
+    retry_delay_seconds: int = 5,
+    retry_non_idempotent: bool = False,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
     method = _render_template_with_label(method, label)
@@ -4271,6 +4381,9 @@ async def http_request(
         timeout=timeout,
         follow_redirects=follow_redirects,
         secret_response_paths=secret_response_paths,
+        max_retries=max_retries,
+        retry_delay_seconds=retry_delay_seconds,
+        retry_non_idempotent=retry_non_idempotent,
         label=block_validation_output.label,
         output_parameter=block_validation_output.output_parameter,
         parameters=block_validation_output.input_parameters,

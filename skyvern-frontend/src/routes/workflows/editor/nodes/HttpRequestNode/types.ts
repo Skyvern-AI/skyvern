@@ -14,6 +14,9 @@ export type HttpRequestNodeData = NodeBaseData & {
   downloadFilename: string;
   saveResponseAsFile: boolean;
   secretResponsePaths: string[];
+  maxRetries: number;
+  retryDelaySeconds: number;
+  retryNonIdempotent: boolean;
 };
 
 export type HttpRequestNode = Node<HttpRequestNodeData, "http_request">;
@@ -35,6 +38,9 @@ export const httpRequestNodeDefaultData: HttpRequestNodeData = {
   downloadFilename: "",
   saveResponseAsFile: false,
   secretResponsePaths: [],
+  maxRetries: 0,
+  retryDelaySeconds: 5,
+  retryNonIdempotent: false,
 };
 
 export function isHttpRequestNode(node: Node): node is HttpRequestNode {

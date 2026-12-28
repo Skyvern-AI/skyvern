@@ -15,15 +15,13 @@ from pydantic import ValidationError
 from skyvern.exceptions import require_server_extra_modules
 
 require_server_extra_modules("skyvern.forge.api_app", ("fastapi", "starlette", "starlette_context"))
-from fastapi import FastAPI, Response, status
+from fastapi import Depends, FastAPI, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from sqlalchemy import inspect, text
-from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DataError, OperationalError
 from starlette.datastructures import MutableHeaders, QueryParams
 from starlette.requests import ClientDisconnect, HTTPConnection, Request
@@ -38,13 +36,13 @@ from skyvern.forge import app as forge_app
 from skyvern.forge.forge_app_initializer import start_forge_app
 from skyvern.forge.request_logging import RequestLoggingMiddleware, log_raw_request_exception
 from skyvern.forge.sdk.api.llm.custom_llm_registry import load_custom_llm_configs_from_database
-from skyvern.forge.sdk.copilot.tracing_setup import ensure_tracing_initialized
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.security import assert_signing_key_usable
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError, NotFoundError, is_connection_failure
-from skyvern.forge.sdk.db.models import Base
+from skyvern.forge.sdk.db.sqlite_schema import ensure_sqlite_schema
+from skyvern.forge.sdk.ember.run_group_check_backs import register_check_back_consumer, run_check_back_delivery_loop
+from skyvern.forge.sdk.ember.tracing_setup import ensure_tracing_initialized
 from skyvern.forge.sdk.executor.background_task_executor import BackgroundTaskExecutor
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.executor.run_liveness import start_run_lease_tasks, stop_run_lease_tasks
@@ -55,6 +53,7 @@ from skyvern.forge.sdk.routes.microsoft_oauth import microsoft_oauth_router
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router, legacy_v2_router
 from skyvern.forge.sdk.routes.sms_inbound import sms_inbound_router
 from skyvern.forge.sdk.routes.twilio_integration import twilio_integration_router
+from skyvern.forge.sdk.services import oauth_redirect_uri, org_auth_service
 from skyvern.forge.sdk.services.local_org_auth_token_service import (
     ensure_local_api_key,
     ensure_local_org,
@@ -70,7 +69,7 @@ from skyvern.services.cleanup_service import (
 )
 from skyvern.services.hosted_driver_sweep import start_hosted_driver_sweep, stop_hosted_driver_sweep
 from skyvern.services.orphaned_run_reaper import reap_orphaned_runs_once
-from skyvern.services.workflow_run_group_service import run_workflow_run_group_recovery_loop
+from skyvern.services.workflow_run_group_service import run_workflow_run_group_recovery_loop, stop_progress_consumers
 from skyvern.services.workflow_schedule_service import (
     start_workflow_schedule_scheduler,
     stop_workflow_schedule_scheduler,
@@ -219,7 +218,14 @@ def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
         **cors_middleware_kwargs(
             settings.ALLOWED_ORIGINS,
             settings.ALLOWED_ORIGIN_REGEX,
-            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More"],
+            expose_headers=[
+                "X-Next-Cursor",
+                "Retry-After",
+                "X-Has-More",
+                "X-Total-Count",
+                "X-Total-Count-Capped",
+                "X-Evidence-Omitted-Count",
+            ],
         ),
     )
 
@@ -263,9 +269,23 @@ class ExecutionDatePlugin(Plugin):
         return datetime.now()
 
 
+def _schema_refs(node: object) -> set[str]:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        own = {ref.rsplit("/", 1)[-1]} if isinstance(ref, str) and ref.startswith("#/components/schemas/") else set()
+        return own.union(*(_schema_refs(value) for value in node.values()))
+    if isinstance(node, list):
+        return set().union(*(_schema_refs(value) for value in node))
+    return set()
+
+
 def strip_internal_schema_properties(openapi_schema: dict) -> None:
-    """Drop component properties marked ``x-internal`` so they stay out of the public docs and the SDK."""
-    for schema in openapi_schema.get("components", {}).get("schemas", {}).values():
+    """Drop components and properties marked ``x-internal`` so they stay out of the public docs and the SDK."""
+    schemas = openapi_schema.get("components", {}).get("schemas", {})
+    referenced = _schema_refs(openapi_schema)
+    for name in [name for name, schema in schemas.items() if schema.get("x-internal")]:
+        del schemas[name]
+    for schema in schemas.values():
         properties = schema.get("properties")
         if not properties:
             continue
@@ -274,6 +294,14 @@ def strip_internal_schema_properties(openapi_schema: dict) -> None:
             del properties[name]
         if internal and "required" in schema:
             schema["required"] = [name for name in schema["required"] if name not in internal]
+    # A component only the dropped ones used would be a dangling public schema; one never referenced stays.
+    while True:
+        used = _schema_refs(openapi_schema)
+        orphans = [name for name in schemas if name in referenced and name not in used]
+        if not orphans:
+            return
+        for name in orphans:
+            del schemas[name]
 
 
 def custom_openapi(app: FastAPI) -> dict:
@@ -293,6 +321,10 @@ def custom_openapi(app: FastAPI) -> dict:
     strip_internal_schema_properties(openapi_schema)
     app.openapi_schema = openapi_schema
     return app.openapi_schema
+
+
+async def get_openapi_document(request: Request) -> JSONResponse:
+    return JSONResponse(request.app.openapi())
 
 
 def register_agent_route_aliases(fastapi_app: FastAPI) -> None:
@@ -360,39 +392,6 @@ def register_agent_route_aliases(fastapi_app: FastAPI) -> None:
         route.include_in_schema = False
 
 
-# Columns that migrations added to tables an older local SQLite database already has. create_all only
-# creates missing tables, so an upgraded install needs each of these added here.
-_SQLITE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
-    ("organizations", "slug", "VARCHAR"),
-    ("tasks", "attempt_number", "INTEGER"),
-    ("workflow_run_blocks", "attempt_number", "INTEGER"),
-    ("google_oauth_credentials", "google_subject", "VARCHAR"),
-    ("tasks", "task_queue", "VARCHAR"),
-)
-
-
-def upgrade_sqlite_schema(connection: Connection) -> None:
-    """Add the columns and indexes that create_all leaves out of an existing local SQLite database."""
-    inspector = inspect(connection)
-    tables = set(inspector.get_table_names())
-    for table, column, column_type in _SQLITE_ADDED_COLUMNS:
-        if table in tables and column not in {existing["name"] for existing in inspector.get_columns(table)}:
-            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}"))
-    if "organizations" in tables:
-        connection.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_organizations_slug ON organizations (slug) WHERE slug IS NOT NULL"
-            )
-        )
-
-
-async def ensure_sqlite_schema(db: AgentDB) -> None:
-    """Create missing tables and add missing columns to a local SQLite database."""
-    async with db.engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(upgrade_sqlite_schema)
-
-
 async def _bootstrap_sqlite() -> None:
     """Auto-bootstrap SQLite on first server start.
 
@@ -403,7 +402,7 @@ async def _bootstrap_sqlite() -> None:
     _ensure_sqlite_dir(settings.DATABASE_STRING)
 
     db = forge_app.DATABASE
-    await ensure_sqlite_schema(db)
+    await ensure_sqlite_schema(db.engine)
 
     # Preserve an existing API key if it's a real value (not the skeleton default).
     # settings.SKYVERN_API_KEY already incorporates env vars and .env via pydantic-settings.
@@ -452,6 +451,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
     """Lifespan context manager for FastAPI app startup and shutdown."""
 
     LOG.info("Server started")
+    oauth_redirect_uri.warn_removed_redirect_host_settings()
 
     # Initialize tracing eagerly so OTel spans (`@traced(...)`) ship from the
     # first request. Without this, the tracer provider is configured lazily on
@@ -516,6 +516,15 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
         if isinstance(AsyncExecutorFactory.get_executor(), BackgroundTaskExecutor)
         else None
     )
+    # Only this process can run an Ember turn, so the hook is set here; a recovery process without it claims nothing.
+    check_backs_on = settings.EMBER_RUN_GROUP_CHECK_BACKS_ENABLED
+    if check_backs_on:
+        register_check_back_consumer()
+    check_back_task = (
+        asyncio.create_task(run_check_back_delivery_loop(), name="run-group-check-back-delivery")
+        if check_backs_on and group_recovery_task is None
+        else None
+    )
     if (
         isinstance(AsyncExecutorFactory.get_executor(), BackgroundTaskExecutor)
         and settings.RUN_HEARTBEAT_TIMEOUT_MINUTES > 0
@@ -531,11 +540,11 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
             yield
     finally:
         retry_recovery_task.cancel()
-        if group_recovery_task is not None:
-            group_recovery_task.cancel()
-        await asyncio.gather(
-            retry_recovery_task, *([group_recovery_task] if group_recovery_task else []), return_exceptions=True
-        )
+        sweeps = [task for task in (group_recovery_task, check_back_task) if task is not None]
+        for task in sweeps:
+            task.cancel()
+        await asyncio.gather(retry_recovery_task, *sweeps, return_exceptions=True)
+        await stop_progress_consumers()
         await stop_run_lease_tasks()
         # The initial pass starts the periodic sweep even when cancelled; stop it so the loop can drain.
         await AsyncExecutorFactory.get_executor().stop_retry_recovery()
@@ -584,7 +593,12 @@ def create_api_app() -> FastAPI:
     forge_app_instance = start_forge_app(load_api_modules=True)
 
     assert_signing_key_usable()
-    fastapi_app = FastAPI(lifespan=lifespan)
+    fastapi_app = FastAPI(
+        lifespan=lifespan,
+        docs_url="/docs" if settings.API_DOCS_ENABLED else None,
+        redoc_url="/redoc" if settings.API_DOCS_ENABLED else None,
+        openapi_url="/openapi.json" if settings.API_DOCS_ENABLED else None,
+    )
 
     add_credentialed_cors_middleware(fastapi_app)
 
@@ -671,6 +685,14 @@ def create_api_app() -> FastAPI:
     register_agent_route_aliases(fastapi_app)
 
     fastapi_app.openapi = lambda: custom_openapi(fastapi_app)
+    if not settings.API_DOCS_ENABLED:
+        fastapi_app.add_api_route(
+            "/openapi.json",
+            get_openapi_document,
+            methods=["GET"],
+            include_in_schema=False,
+            dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY, Depends(org_auth_service.get_current_org)],
+        )
 
     fastapi_app.add_middleware(
         RawContextMiddleware,
@@ -706,8 +728,22 @@ def create_api_app() -> FastAPI:
         if path == "/api/v1/users/me/onboarding":
             # Both validation messages and unknown field names can contain reported contact details.
             return JSONResponse(status_code=422, content={"detail": "invalid_onboarding_data"})
-        sensitive_prefixes = ("/v1/credentials", "/api/v1/credentials", "/v1/browser_sessions/external")
-        if path != "/v1/agent_feedback" and not any(
+        sensitive_prefixes = (
+            "/v1/credentials",
+            "/api/v1/credentials",
+            "/v1/browser_sessions/external",
+            "/v1/triggers",
+            "/api/v1/triggers",
+        )
+        sensitive_paths = (
+            "/v1/agent_feedback",
+            "/v1/webhooks/headers",
+            "/v1/workflow/copilot/chat-post",
+            "/v1/ember/chat-post",
+            "/v1/workflow/copilot/credential-response",
+            "/v1/ember/credential-response",
+        )
+        if path not in sensitive_paths and not any(
             path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes
         ):
             return await request_validation_exception_handler(request, exc)

@@ -11,6 +11,7 @@ export interface BitwardenLoginCredentialParameter {
     url_parameter_key?: string;
     bitwarden_collection_id?: string;
     bitwarden_item_id?: string;
+    totp_identifier?: string;
     created_at: string;
     modified_at: string;
     deleted_at?: string;
