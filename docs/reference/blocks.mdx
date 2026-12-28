@@ -846,6 +846,8 @@ Additional fields in **Advanced Settings:**
 | **Positive Button Label** | text | Label for the approval action (default: "Approve") |
 | **Negative Button Label** | text | Label for the rejection action (default: "Reject") |
 
+With no recipient the block sends no email and the run still pauses until someone approves or rejects it on the run page, or the timeout ends. Studio requires **Recipients**, so this happens when a run comes from the API with an empty list, or when a reference such as `{{ reviewer_email }}` resolves to nothing. With a recipient, an email that fails to send still fails the block.
+
 The wait also ends before the timeout when the run itself stops. Canceling the run marks the block canceled, and closing the run's [browser session](/browsers) fails the block with "Browser session was closed while waiting for human interaction".
 
 <Frame>

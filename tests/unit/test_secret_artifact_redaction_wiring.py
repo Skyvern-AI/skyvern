@@ -64,6 +64,7 @@ def _fake_app(
             create_task_archive=AsyncMock(return_value="archive_1"),
         ),
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
+            note_browser_use=Mock(),
             secret_redaction_enabled_for_run=Mock(return_value=redaction_enabled),
             get_secret_values_for_run=Mock(side_effect=lambda run_id: {SECRET} if run_id == WORKFLOW_RUN_ID else set()),
             saved_credential_values_for_run=Mock(return_value=set()),
@@ -92,7 +93,6 @@ async def test_bundled_debug_artifacts_redact_har_and_console_log(monkeypatch: p
 
     await service._persist_debug_artifacts_bundled(browser_state, last_step, workflow, workflow_run)
 
-    fake_app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts.assert_not_called()
     fake_app.ARTIFACT_MANAGER.create_task_archive.assert_awaited_once()
     entries = fake_app.ARTIFACT_MANAGER.create_task_archive.await_args.kwargs["entries"]
     _, har_data = entries["har.har"]
@@ -237,6 +237,7 @@ def test_task_artifact_gate_floors_runtime_secret_for_har_and_console(
     fake_app = SimpleNamespace(
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             artifact_redaction_enabled=Mock(return_value=False),
+            redaction_inputs_for_run=Mock(return_value=SimpleNamespace(mask_secrets=False)),
             get_secret_values_for_run=_ungated_secret_lookup_only,
             saved_credential_values_for_run=Mock(return_value=set()),
             runtime_secret_values_for_artifacts=Mock(return_value={_SHORT_RUNTIME_CODE}),

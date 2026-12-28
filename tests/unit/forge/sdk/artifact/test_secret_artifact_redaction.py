@@ -1465,10 +1465,6 @@ async def test_create_artifact_never_stores_raw_data_when_secret_lookup_fails(
         # This pass is another object's finalizer, not the scan's work, so the artifact is stored scrubbed.
         assert gc_passes[0] > raw_secret_redaction.SCAN_BUDGET_BASE_SECONDS, gc_passes
         assert stored == f'INFO login Authorization: Bearer {_R} password="{_R}" user=someone\n'.encode()
-    elif artifact_type == ArtifactType.HAR and failure == "lookup":
-        # The HAR keeps its structure; the name-based scrub still removes the credential header value.
-        assert b"Bearer token" not in stored
-        assert json.loads(stored)["log"]["entries"][0]["request"]["headers"][0]["value"] == REDACTED_SECRET_PLACEHOLDER
     else:
         assert stored == REDACTION_FAILED_STUB
 
@@ -2022,6 +2018,9 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     await manager.wait_for_upload_aiotasks([step.task_id])
 
     stored = artifact_redaction_setup.stored[0][1]
+    if lookup_fails:
+        assert stored == REDACTION_FAILED_STUB
+        return
     entry = json.loads(stored)["log"]["entries"][0]
     if base64_body:
         stored += base64.b64decode(entry["response"]["content"]["text"])
@@ -2032,18 +2031,15 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     assert [cookie["name"] for cookie in entry["response"]["cookies"]] == ["sid"]
     assert {"name": "Content-Type", "value": "application/json"} in entry["response"]["headers"]
     assert {"name": "username", "value": "someone"} in entry["request"]["postData"]["params"]
-    # A run whose secret lookup succeeded also scrubs its credential values from bodies; an opted-out run
-    # does so under the all-runs switch, which is on by default.
-    assert (b"secret-value" in stored) is lookup_fails
+    assert b"secret-value" not in stored
     # A saved credential value goes whatever its length; a short user name goes only when the run opted in, and a size
     # or a time with the same digits, or a bare `null`, stays.
     fields = [param["value"] for param in entry["request"]["postData"]["params"] if param["name"] == "field"]
-    assert fields == [value if lookup_fails else "[REDACTED_SECRET]" for value in _SAVED_VALUE_FIELDS]
-    assert (b"bob_k" in stored) is (lookup_fails or not mask_secrets)
+    assert fields == [REDACTED_SECRET_PLACEHOLDER] * len(_SAVED_VALUE_FIELDS)
+    assert (b"bob_k" in stored) is not mask_secrets
     assert entry["timings"] == {"wait": 739, "receive": 0.618204, "ssl": None}
     assert {"name": "Access-Control-Max-Age", "value": "739"} in entry["response"]["headers"]
-    # The one-time code comes from the task, so only the opted-in lookup's failure loses it.
-    assert (b"482913" in stored) is (mask_secrets and lookup_fails)
+    assert b"482913" not in stored
 
 
 @pytest.mark.asyncio

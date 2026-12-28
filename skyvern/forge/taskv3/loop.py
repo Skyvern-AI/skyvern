@@ -4683,6 +4683,10 @@ def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacin
     return _ModelFacing(masked, transcript, len(masked) if delta_at is None else delta_at, record_lines)
 
 
+PASSIVE_OBSERVATION_DATA_KEY = "passive_observation"
+PASSIVE_OBSERVATION_UNKNOWN = "Current page state unknown: fresh observation unavailable."
+
+
 async def run_agent_tool_loop(
     *,
     llm_caller: Any,
@@ -4786,6 +4790,7 @@ async def run_agent_tool_loop(
     initial_messages: list[dict[str, Any]] | None = None,
     # An `observe` result taken before the first turn, ok or not; the model reads it as that tool's result.
     opening_read: ToolResult | None = None,
+    passive_reader: Callable[[float | None], Awaitable[ToolResult]] | None = None,
     # Hold a type whose target the browser shows is still refused by the layer that refused an earlier type, instead
     # of re-running the full typing path. Off dispatches every type as before.
     same_layer_type_hold: bool = False,
@@ -4832,13 +4837,13 @@ async def run_agent_tool_loop(
                 except Exception:
                     LOG.warning("taskv3 on_look_screenshots callback failed", tool=tool_name, exc_info=True)
 
-    if opening_read is not None:
+    def _admit_passive_read(read: ToolResult) -> None:
         # The model did not make this call, so it spends no turn or tool-call budget and starts no repeat or stall count.
         call_id = f"call_{secrets.token_hex(12)}"
         call = {"id": call_id, "type": "function", "function": {"name": "observe", "arguments": "{}"}}
         st.messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
-        masked, content, delta_at, _ = _model_facing(opening_read, skyvern_context.current())
-        if opening_read.status == "ok":
+        masked, content, delta_at, _ = _model_facing(read, skyvern_context.current())
+        if read.status == "ok":
             # Admitted like any observe, so the next one elides it and its refs.
             content = st.reads.admit(
                 len(st.messages),
@@ -4847,7 +4852,7 @@ async def run_agent_tool_loop(
                 page="",
                 handles=True,
                 content=content,
-                turn=0,
+                turn=st.turns,
                 delta_at=delta_at,
             )
         st.messages.append({"role": "tool", "tool_call_id": call_id, "name": "observe", "content": content})
@@ -4855,14 +4860,18 @@ async def run_agent_tool_loop(
             tool_trail.record(
                 TrailEntry(
                     tool="observe",
-                    status=opening_read.status,
+                    status=read.status,
                     content=masked,
                     perception=True,
                     page_changing=False,
-                    reported_url_key=(opening_read.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
+                    reported_url_key=(read.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
                 )
             )
-        _queue_screenshots("observe", opening_read)
+        _queue_screenshots("observe", read)
+
+    if opening_read is not None:
+        _admit_passive_read(opening_read)
+    passive_read_pending = False
 
     def _clear_action_state() -> None:
         st.action_counts.clear()
@@ -5486,6 +5495,19 @@ async def run_agent_tool_loop(
                 extracted_output=st.final_turn_staged_output,
             )
             break
+        if passive_read_pending:
+            # The batch has closed, any refresh has run and cancellation has been checked.
+            passive_read_pending = False
+            read_started_at = time.monotonic()
+            ctx = skyvern_context.current()
+            if passive_reader is None or (ctx is not None and ctx.refresh_working_page):
+                read = ToolResult.error(PASSIVE_OBSERVATION_UNKNOWN)
+            else:
+                read = await passive_reader(deadline_at)
+            _admit_passive_read(read)
+            if activity is not None and read.status == "ok":
+                activity.record_read(read_started_at)
+                activity.perceptions += 1
         # Once the grant fired no top-of-turn cap can trip again, so the checks only run pre-grant.
         top_of_turn_trip: str | None = None
         if not st.final_turn_granted:
@@ -6787,6 +6809,9 @@ async def run_agent_tool_loop(
                 )
             _queue_screenshots(tool_name, result)
             result_data = result.data or {}
+            if result_data.get(PASSIVE_OBSERVATION_DATA_KEY) and not st.final_turn_started:
+                passive_read_pending = True
+                st.pending_screenshots.clear()
             batch_entry_unconfirmed = batch_entry_unconfirmed or (result.status == "ok" and result.entry_unconfirmed)
             # The page-state stall detector (SKY-15265) re-baselines on these flags. Keeps the FIRST
             # qualifying signal this batch -- the reason field is diagnostic (telemetry), not the
@@ -7068,7 +7093,23 @@ async def run_agent_tool_loop(
                     or bool(result_data.get("page_transitioned") or result_data.get("page_state_changed"))
                 )
                 # A live refusal needs a new model choice, so stop_batch skips pending calls without claiming progress.
-                list_left_open = not call_moved_page and bool(result_data.get("stop_batch"))
+                # A spent grant has no next model call. Only a queued stop may bypass this
+                # failure's batch hold, never a completion that assumed the solve succeeded.
+                final_unsolved_finish = (
+                    st.final_turn_started
+                    and result_data.get(PASSIVE_OBSERVATION_DATA_KEY)
+                    and idx + 2 == len(tool_calls)
+                    and _is_finish(tool_calls[idx + 1][1])
+                    and isinstance(tool_calls[idx + 1][2], dict)
+                    and _non_completed(tool_calls[idx + 1][2].get("status")) is not None
+                    and not batch_had_failure
+                    and not batch_entry_unconfirmed
+                    and not refresh_pending
+                    and page_probe is not None
+                )
+                list_left_open = (
+                    not call_moved_page and not final_unsolved_finish and bool(result_data.get("stop_batch"))
+                )
                 poisoned = call_moved_page or list_left_open
                 probe_read = False
                 # Whether the page moved is independent of the tool's kind: a wait that timed out because
@@ -7130,6 +7171,8 @@ async def run_agent_tool_loop(
                         "re-queuing these",
                     )
                     break
+                if final_unsolved_finish and probe_read:
+                    continue
                 if spec is not None and (spec.billable or spec.recordable):
                     batch_had_failure = True
                     if call_selector is not None:

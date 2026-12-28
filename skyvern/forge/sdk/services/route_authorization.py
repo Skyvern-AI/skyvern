@@ -308,6 +308,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.ember.ember_disable_auto_accept": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_message_feedback": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_question_response": EMBER_MANAGE_ACTION,
+    "skyvern.forge.sdk.routes.ember.ember_run_evidence": "workflow_run.read",
     "skyvern.forge.sdk.routes.ember.ember_steer": "workflow.update",
     "skyvern.forge.sdk.routes.ember.ember_suggest_goal": EMBER_SUGGEST_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_workflow_copy": EMBER_MANAGE_ACTION,

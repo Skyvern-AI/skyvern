@@ -673,6 +673,9 @@ export interface EmberCredentialRequiredUpdate {
   } | null;
   // The site question asked about a picked login, so a reloaded card asks it again.
   site_question?: CredentialSiteQuestion | null;
+  // The card can enter one one-time code into the code field the live browser shows.
+  one_time_code_offer?: boolean;
+  one_time_code_origin?: string | null;
   timestamp: string;
 }
 
@@ -851,6 +854,11 @@ export interface EmberCredentialResponseResult {
     | "site_question"
     | "site_changed_not_connected"
     | "site_change_unknown"
+    | "code_submitted"
+    | "code_not_accepted"
+    | "code_expired"
+    | "code_unknown"
+    | "code_unavailable"
     | "email_setup";
   email_setup?: ManagedAddressSetup | null;
   site_question?: CredentialSiteQuestion | null;
@@ -879,7 +887,8 @@ export interface EmberCredentialPauseResolvedUpdate {
     | "skipped"
     | "not_admitted"
     | "signed_in"
-    | "user_message";
+    | "user_message"
+    | "code_submitted";
   credential_id: string | null;
   name: string | null;
   browser_profile_id?: string | null;

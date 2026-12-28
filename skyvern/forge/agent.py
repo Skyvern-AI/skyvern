@@ -6237,7 +6237,7 @@ class ForgeAgent:
         except CompletionGateTerminationError as e:
             run_secrets = _task_v3_run_secret_values(task)
             reason = redact_secrets_from_text(e.reason, run_secrets)
-            LOG.info("Completion gate terminated the task", task_id=task.task_id, reason=reason)
+            LOG.info("Completion gate terminated the task", task_id=task.task_id, failure_reason=reason)
             # The raise skipped the flush after handle_completed_step, which holds this step's verification artifacts.
             with contained_effect("completion gate termination archive flush", task_id=task.task_id):
                 await app.ARTIFACT_MANAGER.flush_step_archive(step.step_id)
@@ -6940,7 +6940,7 @@ class ForgeAgent:
         except Exception:
             LOG.exception(
                 "Failed to update status and failure reason in database. Task might going to be time_out",
-                reason=reason,
+                failure_reason=reason,
             )
             return True
 
@@ -10515,7 +10515,7 @@ class ForgeAgent:
                 decision=str(router_result.decision),
                 evidence_kind=str(router_result.evidence_kind) if router_result.evidence_kind else None,
                 confidence=router_result.confidence,
-                failure_reason=str(router_result.failure_reason) if router_result.failure_reason else None,
+                failure_code=str(router_result.failure_reason) if router_result.failure_reason else None,
                 without_page_information=without_page_information,
             )
 
@@ -11800,6 +11800,16 @@ class ForgeAgent:
             )
             return
 
+        if task.organization_id:
+            api_key = await app.DATABASE.organizations.resolve_webhook_signing_secret(task.organization_id, api_key)
+            if not api_key:
+                LOG.warning(
+                    "No API key available for task webhook signature. Not sending task response",
+                    task_id=task.task_id,
+                    organization_id=task.organization_id,
+                )
+                return
+
         # Strip whitespace from the webhook URL to handle user input with leading/trailing spaces
         task.webhook_callback_url = task.webhook_callback_url.strip()
 
@@ -12400,8 +12410,11 @@ class ForgeAgent:
             updates["errors"] = errors
         if failure_category is not None:
             updates["failure_category"] = failure_category
+        # Only the status comes from a fixed list. The other fields hold run content, so they are logged by shape.
         update_comparison = {
             key: {"old": getattr(task, key), "new": value}
+            if key == "status"
+            else {"old": llm_response_log_metadata(getattr(task, key)), "new": llm_response_log_metadata(value)}
             for key, value in updates.items()
             if getattr(task, key) != value
         }

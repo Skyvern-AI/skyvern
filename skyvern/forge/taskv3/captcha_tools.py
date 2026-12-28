@@ -37,7 +37,13 @@ from skyvern.forge import app
 from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.taskv3 import input_dispatch
-from skyvern.forge.taskv3.loop import REF_SELECTOR_RE, ToolResult, ToolSpec, current_tool_call_seq
+from skyvern.forge.taskv3.loop import (
+    PASSIVE_OBSERVATION_DATA_KEY,
+    REF_SELECTOR_RE,
+    ToolResult,
+    ToolSpec,
+    current_tool_call_seq,
+)
 from skyvern.forge.taskv3.run_arms import (
     CAPTCHA_NO_TARGET_FLAG,
     GPT6_MIGRATION_FLAG,
@@ -618,10 +624,15 @@ def build_captcha_tools(
             # Three literal returns rather than one with a computed class: the error-class census reads literals.
             if outcome.status is ChallengeStatus.UNSUPPORTED:
                 return ToolResult.error(unsolved, error_class="challenge_unsupported")
+            # Both unsolved branches need a fresh page read before the next model decision.
+            followup = {
+                PASSIVE_OBSERVATION_DATA_KEY: True,
+                "stop_batch": "queued before the fresh page observation",
+            }
             # A challenge frame was seen but no solver arm ran on it.
             if outcome.arm is None and outcome.page_state == "challenged":
-                return ToolResult.error(unsolved, error_class="challenge_not_attempted")
-            return ToolResult.error(unsolved, error_class="challenge_unsolved")
+                return ToolResult.error(unsolved, followup, error_class="challenge_not_attempted")
+            return ToolResult.error(unsolved, followup, error_class="challenge_unsolved")
         if outcome.status is ChallengeStatus.SOLVED:
             # A real solve is progress; clear the failure streak so a later genuine captcha isn't disabled.
             failed_attempts = 0

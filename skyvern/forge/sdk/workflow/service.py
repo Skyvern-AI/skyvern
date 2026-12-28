@@ -7778,6 +7778,7 @@ class WorkflowService:
         browser_session_id: str | None = None,
         browser_profile_id: str | None = None,
         proxy_location: ProxyLocationInput = None,
+        extra_http_headers: dict[str, str] | None = None,
         browser_type: str | None = None,
         workflow_run_id: str | None = None,
         attempt_number: int | None = None,
@@ -7814,9 +7815,16 @@ class WorkflowService:
             timeout_seconds = sum(timeouts) + 60 * 60
 
             mapped_browser_type = to_persistent_session_browser_type(browser_type)
-            browser_type_kwargs: dict[str, Any] = (
-                {"browser_type": mapped_browser_type} if mapped_browser_type is not None else {}
-            )
+            creation_options: dict[str, Any] = {}
+            if mapped_browser_type is not None:
+                creation_options["browser_type"] = mapped_browser_type
+            # A legacy provider identity cannot be passed on without hashing it again, so that session gets no pin.
+            if (
+                extra_http_headers
+                and not app.AGENT_FUNCTION.has_legacy_proxy_session_header(extra_http_headers)
+                and (pin := app.AGENT_FUNCTION.proxy_session_id_from_headers(extra_http_headers))
+            ):
+                creation_options["proxy_session_id"] = pin
             browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
                 **browser_dispatch,
                 organization_id=organization_id,
@@ -7826,7 +7834,7 @@ class WorkflowService:
                 proxy_location=proxy_location,
                 inherit_profile_proxy=inherit_profile_proxy,
                 session_kind=BrowserSessionKind.workflow_run,
-                **browser_type_kwargs,
+                **creation_options,
                 browser_settings=browser_settings,
                 created_for_workflow_run_id=created_for_workflow_run_id,
                 workflow_permanent_id=workflow.workflow_permanent_id,
@@ -8172,6 +8180,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         dispatch_claim_started_at: datetime | None = None,
         expected_browser_session_id: str | None = None,
+        expected_proxy_session_id: str | None = None,
     ) -> str | None:
         browser_dispatch: dict[str, Any] = (
             {}
@@ -8183,6 +8192,9 @@ class WorkflowService:
             )
         )
         session_id = browser_session.persistent_browser_session_id
+        pin_mismatch = (
+            expected_proxy_session_id is not None and browser_session.proxy_session_id != expected_proxy_session_id
+        )
         workflow_identity_matches = browser_session.bound_workflow_permanent_id == expected_workflow_permanent_id or (
             browser_session.runnable_type == SESSION_RETIREMENT_RUNNABLE_TYPE
             and browser_session.bound_workflow_permanent_id is None
@@ -8216,6 +8228,9 @@ class WorkflowService:
             )
             if not owner_proof.is_terminal:
                 raise BrowserSessionAlreadyOccupiedError(session_id, stale_owner_id)
+            if pin_mismatch:
+                # Keep the terminal owner's lease intact so retirement's owner CAS still matches this row.
+                return None
             released = False
             if owner_proof.can_release:
                 assert owner_proof.runnable_generation_id is not None
@@ -8258,6 +8273,8 @@ class WorkflowService:
                         "runnable_generation_id": None,
                     }
                 )
+        elif pin_mismatch:
+            return None
 
         if lifetime_floor_session_id == session_id and (browser_session.runnable_id is None or stale_owner_released):
             retirement = await self._reused_session_lifetime_shortfall(
@@ -8321,6 +8338,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         dispatch_claim_started_at: datetime | None = None,
         expected_browser_session_id: str | None = None,
+        expected_proxy_session_id: str | None = None,
     ) -> tuple[str | None, PersistentBrowserSession]:
         browser_dispatch: dict[str, Any] = (
             {}
@@ -8343,6 +8361,7 @@ class WorkflowService:
                         expected_bound_key=bound_key,
                         browser_session=candidate,
                         lifetime_floor_session_id=lifetime_floor_session_id,
+                        expected_proxy_session_id=expected_proxy_session_id,
                     ),
                     candidate,
                 )
@@ -8380,6 +8399,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         dispatch_claim_started_at: datetime | None = None,
         expected_browser_session_id: str | None = None,
+        expected_proxy_session_id: str | None = None,
     ) -> str | None:
         browser_dispatch: dict[str, Any] = (
             {}
@@ -8496,6 +8516,7 @@ class WorkflowService:
                     bound_key=bound_key,
                     browser_session=latest,
                     lifetime_floor_session_id=lifetime_floor_session_id,
+                    expected_proxy_session_id=expected_proxy_session_id,
                 )
                 latest_reason = (
                     reason if latest.persistent_browser_session_id == session_id else BrowserSessionCloseReason.aborted
@@ -8598,11 +8619,23 @@ class WorkflowService:
         bound_key = workflow_run.reuse_bound_key
         if bound_key is None or is_reuse_admission_off(bound_key):
             return None
+        if workflow_run.extra_http_headers and app.AGENT_FUNCTION.has_legacy_proxy_session_header(
+            workflow_run.extra_http_headers
+        ):
+            return None
         browser_session = await app.DATABASE.browser_sessions.get_live_bound_persistent_browser_session(
             organization_id=organization_id,
             workflow_permanent_id=workflow_permanent_id,
             bound_key=bound_key,
         )
+        run_pin = (
+            app.AGENT_FUNCTION.proxy_session_id_from_headers(workflow_run.extra_http_headers)
+            if workflow_run.extra_http_headers
+            else None
+        )
+        run_location = workflow_run.proxy_location or workflow.proxy_location
+        if run_pin and (run_location == ProxyLocation.NONE or not fixed_ip_fits_location(run_location)):
+            raise SkyvernException("The requested proxy location cannot honor the fixed IP.")
         if browser_session is not None:
             lifetime_floor_session_id = browser_session.persistent_browser_session_id
             close_reason = BrowserSessionCloseReason.aborted
@@ -8615,6 +8648,7 @@ class WorkflowService:
                     bound_key=bound_key,
                     browser_session=browser_session,
                     lifetime_floor_session_id=lifetime_floor_session_id,
+                    expected_proxy_session_id=run_pin,
                 )
             except ReusedSessionBelowLifetimeFloor as below_floor:
                 LOG.info("Retiring reusable browser session before claim", **below_floor.shortfall)
@@ -8640,6 +8674,7 @@ class WorkflowService:
                 browser_session=browser_session,
                 reason=close_reason,
                 lifetime_floor_session_id=lifetime_floor_session_id,
+                expected_proxy_session_id=run_pin,
             )
             if adopted_after_unbind_race is not None:
                 return adopted_after_unbind_race
@@ -8683,6 +8718,8 @@ class WorkflowService:
                     browser_profile_id=saved_profile_id,
                     queued_browser_profile_id=workflow_run.browser_profile_id,
                 )
+        if run_pin:
+            boot_proxy_kwargs = {"proxy_location": run_location, "proxy_session_id": run_pin}
         routing_task_url = None if block_scoped else self._static_browser_task_url(workflow.workflow_definition)
         last_unusable_session_id: str | None = None
         for _ in range(2):
@@ -8732,6 +8769,7 @@ class WorkflowService:
                 workflow_permanent_id=workflow_permanent_id,
                 bound_key=bound_key,
                 browser_session=browser_session,
+                expected_proxy_session_id=run_pin,
             )
             if adopted_session_id is not None:
                 return adopted_session_id
@@ -8743,6 +8781,7 @@ class WorkflowService:
                 workflow_permanent_id=workflow_permanent_id,
                 bound_key=bound_key,
                 browser_session=browser_session,
+                expected_proxy_session_id=run_pin,
             )
             if adopted_after_unbind_race is not None:
                 return adopted_after_unbind_race
@@ -9972,7 +10011,13 @@ class WorkflowService:
             raise
         except Exception as error:
             if isinstance(error, SkyvernHTTPException) and error.status_code in (402, 403):
-                LOG.info("Workflow run refused at admission", workflow_run_id=workflow_run_id, reason=str(error))
+                LOG.info(
+                    "Workflow run refused at admission",
+                    workflow_run_id=workflow_run_id,
+                    error_type=type(error).__name__,
+                    status_code=error.status_code,
+                    failure_reason=str(error),
+                )
             else:
                 LOG.exception("Workflow run admission failed", workflow_run_id=workflow_run_id)
             failed_run = await self._mark_workflow_run_as_failed_for_dispatch(
@@ -10336,6 +10381,7 @@ class WorkflowService:
         )
         using_managed_browser_profile = bool(run_browser_profile and run_browser_profile.is_managed)
         run_proxy_location = workflow_run.proxy_location
+        run_headers = getattr(workflow_run, "extra_http_headers", None)
         run_browser_type = read_browser_type(workflow_run)
         requested_session_browser_type = to_persistent_session_browser_type(run_browser_type)
         profile_session_browser_type = to_persistent_session_browser_type(
@@ -10359,7 +10405,7 @@ class WorkflowService:
                 and "url" in run_proxy_location
                 and "country" not in run_proxy_location
             )
-            and not workflow_run.extra_http_headers
+            and not run_headers
             and not any(isinstance(block, LoginBlock) for block in get_all_blocks(workflow.workflow_definition.blocks))
             and not await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run)
         )
@@ -10380,6 +10426,7 @@ class WorkflowService:
                         using_ordinary_browser_profile and run_proxy_location == ProxyLocation.NONE
                     ),
                     proxy_location=run_proxy_location,
+                    extra_http_headers=run_headers,
                     browser_type=run_browser_type
                     or (
                         run_browser_profile.source_browser_type
@@ -15973,6 +16020,11 @@ class WorkflowService:
         workflow_permanent_id = workflow.workflow_permanent_id
         workflow_id = workflow.workflow_id
         browser_session_id = workflow_run.browser_session_id
+        # Only the worker browser can consume a legacy provider identity without hashing it again.
+        if workflow_run.extra_http_headers and app.AGENT_FUNCTION.has_legacy_proxy_session_header(
+            workflow_run.extra_http_headers
+        ):
+            return workflow_run
         LOG.info(
             "Force-creating browser session for workflow run",
             workflow_permanent_id=workflow_permanent_id,
@@ -16015,7 +16067,12 @@ class WorkflowService:
                     browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
                         organization_id=organization_id,
                         workflow_run_id=workflow_run.workflow_run_id,
-                        proxy_location=workflow_request.proxy_location,
+                        proxy_location=effective_proxy_location,
+                        proxy_session_id=(
+                            app.AGENT_FUNCTION.proxy_session_id_from_headers(workflow_run.extra_http_headers)
+                            if workflow_run.extra_http_headers
+                            else None
+                        ),
                         timeout_minutes=60,  # 60 minutes default timeout for forced browser sessions
                         runnable_type=FORCED_WORKFLOW_SESSION_RUNNABLE_TYPE,
                         browser_profile_id=forced_browser_profile_id,
@@ -16034,9 +16091,18 @@ class WorkflowService:
             ):
                 raise
             except Exception as error:
-                if BROWSER_RETIREMENT_DENIED_NOTE in getattr(
-                    error, "__notes__", ()
-                ) or app.AGENT_FUNCTION.browser_session_creation_disallows_fallback(error):
+                if (
+                    BROWSER_RETIREMENT_DENIED_NOTE in getattr(error, "__notes__", ())
+                    or app.AGENT_FUNCTION.browser_session_creation_disallows_fallback(error)
+                    # The worker browser keeps a header pin but not the pin an ISP session is given at creation.
+                    or (
+                        should_generate_proxy_session_id(effective_proxy_location)
+                        and not (
+                            workflow_run.extra_http_headers
+                            and app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(workflow_run.extra_http_headers)
+                        )
+                    )
+                ):
                     raise
                 LOG.warning(
                     "Failed to force-create browser session for workflow run",
@@ -20463,11 +20529,9 @@ class WorkflowService:
         # Strip whitespace from the webhook URL to handle user input with leading/trailing spaces
         workflow_run.webhook_callback_url = workflow_run.webhook_callback_url.strip()
 
-        signing_api_key = api_key
-        if not signing_api_key:
-            org_api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(workflow_run.organization_id)
-            signing_api_key = org_api_key.token if org_api_key else None
-
+        signing_api_key = await app.DATABASE.organizations.resolve_webhook_signing_secret(
+            workflow_run.organization_id, api_key
+        )
         if not signing_api_key:
             LOG.warning(
                 "No API key available for workflow webhook signature. Not sending workflow response",
@@ -21140,21 +21204,37 @@ class WorkflowService:
     ) -> HarEvidence:
         """Store the browser console log, HAR, and trace of a finished run."""
         task_archive_entries: dict[str, tuple[ArtifactType, bytes]] = {}
+        try:
+            contexts = app.WORKFLOW_CONTEXT_MANAGER
+            # The lookups go by the run, and another run can have opened the browser for this one.
+            contexts.note_browser_use(browser_state, workflow_run.workflow_run_id)
+            redaction_enabled = contexts.secret_redaction_enabled_for_run(workflow_run.workflow_run_id)
+            secret_values = contexts.runtime_secret_values_for_artifacts(workflow_run.workflow_run_id)
+            if redaction_enabled:
+                secret_values = secret_values | contexts.get_secret_values_for_run(workflow_run.workflow_run_id)
+            # Opted-in runs always redact (even an empty full set); opted-out runs redact only when a
+            # runtime secret was actually registered, so the no-secrets case skips the redact call.
+            should_redact = redaction_enabled or bool(secret_values)
+            saved_values = (
+                contexts.saved_credential_values_for_run(
+                    workflow_run.workflow_run_id, whole_browser_except=secret_values
+                )
+                if should_redact and (redaction_enabled or settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS)
+                else set()
+            )
+        except Exception:
+            LOG.warning(
+                "Secret lookup failed; storing no browser diagnostics",
+                workflow_run_id=workflow_run.workflow_run_id,
+                exc_info=True,
+            )
+            return HarEvidence.unavailable(HarEvidenceAvailability.har_missing)
 
         browser_log = await app.BROWSER_MANAGER.get_browser_console_log(
             workflow_id=workflow.workflow_id,
             workflow_run_id=workflow_run.workflow_run_id,
             browser_state=browser_state,
         )
-        redaction_enabled = app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(workflow_run.workflow_run_id)
-        secret_values = (
-            app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(workflow_run.workflow_run_id)
-            if redaction_enabled
-            else app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-        )
-        # Opted-in runs always redact (even an empty full set); opted-out runs redact only when a
-        # runtime secret was actually registered, so the no-secrets case skips the redact call.
-        should_redact = redaction_enabled or bool(secret_values)
         if should_redact:
             browser_log = await asyncio.to_thread(redact_console_log_bytes, browser_log, secret_values)
         LOG.debug("Persisting browser log (bundled)", browser_log_size=len(browser_log))
@@ -21167,11 +21247,6 @@ class WorkflowService:
             browser_state=browser_state,
         )
         if should_redact:
-            saved_values = (
-                app.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run(workflow_run.workflow_run_id)
-                if redaction_enabled or settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS
-                else set()
-            )
             har_data = await asyncio.to_thread(redact_har_bytes, har_data, secret_values, saved_values=saved_values)
         if settings.SKYVERN_SUBMISSION_SIGNAL_SHADOW:
             submission_shadow.schedule_submission_signal_shadow(

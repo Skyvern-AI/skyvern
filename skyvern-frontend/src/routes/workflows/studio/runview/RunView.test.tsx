@@ -742,9 +742,11 @@ describe("RunView view toggles", () => {
     expect(overview.queryByTestId("milestone-card")).not.toBeNull();
   });
 
-  test("mounts the milestone slot throughout Overview but not the editor", () => {
+  test("mounts the milestone slot on every run tab, hidden off Overview, but not in the editor", () => {
     seedCompletedRun();
-    const MilestoneCard = vi.fn(() => <div data-testid="milestone-card" />);
+    const MilestoneCard = vi.fn(({ hidden }: { hidden?: boolean }) => (
+      <div data-testid="milestone-card" hidden={hidden} />
+    ));
     const pageSlots = { workflowRunMilestoneCard: MilestoneCard };
 
     const editor = renderRunView(
@@ -765,11 +767,11 @@ describe("RunView view toggles", () => {
       undefined,
       pageSlots,
     );
-    expect(overview.queryByTestId("milestone-card")).not.toBeNull();
-    for (const view of ["inputs", "outputs"] as const) {
+    expect(overview.getByTestId("milestone-card").hidden).toBe(false);
+    for (const view of ["inputs", "outputs", "results"] as const) {
       act(() => useRunPaneViewStore.getState().setView(view));
       overview.rerenderRunView();
-      expect(overview.queryByTestId("milestone-card")).not.toBeNull();
+      expect(overview.getByTestId("milestone-card").hidden).toBe(true);
     }
   });
 
@@ -2112,8 +2114,8 @@ describe("RunView live affordances", () => {
       scope
         .getAllByRole("tab")
         .map((tab) => tab.textContent)
-        .slice(0, 4),
-    ).toEqual(["Overview", "Inputs", "Outputs", "API & webhooks"]);
+        .slice(0, 5),
+    ).toEqual(["Overview", "Results", "Inputs", "Outputs", "API & webhooks"]);
     expect(
       scope.queryByRole("button", { name: "Watch live in the Browser pane" }),
     ).toBeNull();
@@ -2763,12 +2765,15 @@ describe("RunView human-interaction banner", () => {
 
   test("the banner stays up outside the Timeline view", () => {
     seedPausedOnHumanInteraction();
-    useRunPaneViewStore.getState().setView("inputs");
-    const { container } = renderRunView();
+    for (const view of ["inputs", "results"]) {
+      const { container, unmount } = renderRunView({}, `/?view=${view}`);
 
-    expect(
-      within(container).getByRole("region", { name: "Action needed" }),
-    ).toBeTruthy();
+      expect(useRunPaneViewStore.getState().view).toBe(view);
+      expect(
+        within(container).getByRole("region", { name: "Action needed" }),
+      ).toBeTruthy();
+      unmount();
+    }
   });
 
   test("a resolved human-interaction block shows no banner while the run is paused elsewhere", () => {

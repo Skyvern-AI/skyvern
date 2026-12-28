@@ -6,6 +6,7 @@ import { ReloadIcon } from "@radix-ui/react-icons";
 import { useEdges, useNodes, useNodesData } from "@xyflow/react";
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -130,6 +131,51 @@ function SummaryLine({ segments }: { segments: Array<SummarySegment> }) {
         </span>
       ))}
     </span>
+  );
+}
+
+function HeadersField({
+  label,
+  help,
+  addButtonText,
+  value,
+  onChange,
+}: {
+  label: string;
+  help: string;
+  addButtonText: string;
+  value: WorkflowStartNodeData["extraHttpHeaders"];
+  onChange: (value: string) => void;
+}) {
+  const labelId = useId();
+  return (
+    <div className="space-y-2" role="group" aria-labelledby={labelId}>
+      <div className="flex items-center gap-2">
+        <Label id={labelId}>{label}</Label>
+        <HelpTooltip content={help} />
+      </div>
+      <KeyValueInput
+        value={
+          value && typeof value === "object"
+            ? JSON.stringify(value)
+            : (value ?? null)
+        }
+        onChange={(val) => {
+          const v =
+            val === null
+              ? "{}"
+              : typeof val === "string"
+                ? val.trim()
+                : JSON.stringify(val);
+          const normalized = v === "" ? "{}" : v;
+          if (normalized === value) {
+            return;
+          }
+          onChange(normalized);
+        }}
+        addButtonText={addButtonText}
+      />
+    </div>
   );
 }
 
@@ -703,34 +749,20 @@ function WorkflowSettingsEditorBody({
               />
             </div>
           )}
-          <div className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Label>Extra HTTP Headers</Label>
-              <HelpTooltip content="Specify some self-defined HTTP requests headers" />
-            </div>
-            <KeyValueInput
-              value={
-                data.extraHttpHeaders &&
-                typeof data.extraHttpHeaders === "object"
-                  ? JSON.stringify(data.extraHttpHeaders)
-                  : (data.extraHttpHeaders ?? null)
-              }
-              onChange={(val) => {
-                const v =
-                  val === null
-                    ? "{}"
-                    : typeof val === "string"
-                      ? val.trim()
-                      : JSON.stringify(val);
-                const normalized = v === "" ? "{}" : v;
-                if (normalized === data.extraHttpHeaders) {
-                  return;
-                }
-                update({ extraHttpHeaders: normalized });
-              }}
-              addButtonText="Add Header"
-            />
-          </div>
+          <HeadersField
+            label="Extra HTTP Headers"
+            help="Specify some self-defined HTTP requests headers"
+            addButtonText="Add Header"
+            value={data.extraHttpHeaders}
+            onChange={(value) => update({ extraHttpHeaders: value })}
+          />
+          <HeadersField
+            label="CDP Connect Headers"
+            help="Headers attached only to the CDP WebSocket handshake when connecting to a remote browser (e.g. auth for the CDP endpoint). Not forwarded to target sites."
+            addButtonText="Add CDP Header"
+            value={data.cdpConnectHeaders}
+            onChange={(value) => update({ cdpConnectHeaders: value })}
+          />
           <div className="space-y-2">
             <div className="flex items-center gap-2">
               <Label>Max Screenshot Scrolls</Label>

@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import io
 import json
 import re
+import zipfile
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,7 +25,7 @@ import pytest
 import pytest_asyncio
 import yaml
 from fastapi import FastAPI, HTTPException
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from pydantic import BaseModel, SecretStr, ValidationError
 from sqlalchemy import update
 from sqlalchemy.engine import make_url
@@ -31,14 +33,27 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 from skyvern.config import settings
-from skyvern.exceptions import WorkflowPinnedByRunGroup
+from skyvern.exceptions import SkyvernHTTPException, WorkflowPinnedByRunGroup
 from skyvern.forge import app
+from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.api_app import handle_skyvern_http_exception
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
+from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.artifact.storage.local import LocalStorage
+from skyvern.forge.sdk.core.security import create_access_token
 from skyvern.forge.sdk.db.agent_db import AgentDB, _build_engine
 from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
 from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError, EmberProposalConflictError
-from skyvern.forge.sdk.db.models import EmberChatModel
+from skyvern.forge.sdk.db.models import (
+    ArtifactModel,
+    EmberChatModel,
+    OutputParameterModel,
+    WorkflowModel,
+    WorkflowRunBlockModel,
+    WorkflowRunModel,
+    WorkflowRunOutputParameterModel,
+)
 from skyvern.forge.sdk.db.repositories.workflow_parameters import (
     WorkflowParametersRepository,
     _completed_turn_id_for_idempotency_digest,
@@ -157,6 +172,7 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     ResponseKind,
     TurnOutcome,
 )
+from skyvern.forge.sdk.schemas.organizations import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.tasks import TaskOutput, TaskStatus
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
@@ -184,6 +200,7 @@ from tests.unit.ember_test_helpers import (
     receipt_message,
     stub_ember_agent_loop,
 )
+from tests.unit.shared_route_app import shared_route_app
 from tests.unit.test_ember_credential_pause import _FakeCache
 
 
@@ -2878,27 +2895,6 @@ def test_terminal_narrative_metadata_preserves_payload_and_adds_contract_fields(
     assert enriched["draft"] == payload["draft"]
     assert "cancelled" not in payload
     assert "proposalDisposition" not in payload
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["build", None])
-async def test_every_request_mode_uses_the_agent_runtime(
-    mode: str | None,
-    monkeypatch: pytest.MonkeyPatch,
-    anon_request: MagicMock,
-    organization: SimpleNamespace,
-) -> None:
-    sentinel = object()
-    agent_runtime = AsyncMock(return_value=sentinel)
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.routes.ember._new_ember_chat_post",
-        agent_runtime,
-    )
-
-    response = await ember_chat_post(anon_request, _make_chat_request(mode=mode), organization)
-
-    assert response is sentinel
-    agent_runtime.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -10849,3 +10845,202 @@ def test_every_chat_id_request_model_accepts_the_old_key_the_new_key_or_both() -
                     or {"ember_chat_id", "workflow_copilot_chat_id"} & set(map(str, e["loc"]))
                 ]
                 assert not chat_id_errors, (model.__name__, body, chat_id_errors)
+
+
+class _ArchivedFileStorage(LocalStorage):
+    async def check_archived_uris(self, uris: list[str]) -> dict[str, bool]:
+        return {uri: uri.endswith("archived.png") for uri in uris}
+
+
+class _RefusedTaskAgentFunction(AgentFunction):
+    async def accessible_workflow_folder_ids(self, principal: RequestPrincipal) -> set[str]:
+        return set()
+
+    async def enforce_folder_access(
+        self, principal: RequestPrincipal, action: str, resource: dict[str, str | None]
+    ) -> None:
+        if resource.get("task_id") == "tsk_refused":
+            raise HTTPException(status_code=403, detail="Not accessible")
+
+
+@pytest.mark.asyncio
+async def test_evidence_export_holds_the_whole_run_and_nothing_the_requester_cannot_read(
+    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    """Catches an export that leaks a refused file, another organization's run or a prompt, or silently drops data."""
+    database = AgentDB("sqlite+aiosqlite://", db_engine=sqlite_engine)
+    monkeypatch.setattr(app, "DATABASE", database)
+    monkeypatch.setattr(app, "WORKFLOW_SERVICE", WorkflowService())
+    monkeypatch.setattr(app, "STORAGE", _ArchivedFileStorage(str(tmp_path / "storage")))
+    monkeypatch.setattr(app, "ARTIFACT_MANAGER", ArtifactManager())
+    monkeypatch.setattr(app, "AGENT_FUNCTION", _RefusedTaskAgentFunction())
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temp"))
+    monkeypatch.setattr("skyvern.forge.sdk.services.ember_run_evidence.MAX_FILE_BYTES", 20)
+    keys = {org_id: create_access_token(org_id) for org_id in ("o_owner", "o_other")}
+    for org_id, key in keys.items():
+        await database.organizations.create_organization(org_id, organization_id=org_id)
+        await database.organizations.create_org_auth_token(org_id, OrganizationAuthTokenType.api, key)
+
+    start = datetime(2026, 12, 1, 12, 0)
+    large_text = "retained row; " * 40_000
+    # Over 1 MB, the run read sets the outputs aside and leaves a stand-in in their place.
+    large_output = {"text": large_text * 2}
+
+    def block(block_id: str, minute: int, parent: str | None = None, **values: object) -> WorkflowRunBlockModel:
+        return WorkflowRunBlockModel(
+            workflow_run_block_id=block_id,
+            workflow_run_id="wr_1",
+            organization_id="o_owner",
+            block_type="for_loop" if block_id == "wrb_loop" else "code",
+            label=block_id,
+            status="completed",
+            parent_workflow_run_block_id=parent,
+            continue_on_failure=False,
+            created_at=start + timedelta(minutes=minute),
+            **values,
+        )
+
+    def artifact(
+        artifact_id: str,
+        kind: ArtifactType,
+        name: str,
+        content: bytes | None,
+        created_at: datetime = start,
+        **owner: str,
+    ) -> ArtifactModel:
+        path = tmp_path / name
+        if content is not None:
+            path.write_bytes(content)
+        return ArtifactModel(
+            artifact_id=artifact_id,
+            artifact_type=kind,
+            uri=f"file://{path}",
+            organization_id="o_owner",
+            created_at=created_at,
+            **owner,
+        )
+
+    async with database.Session() as session:
+        session.add_all(
+            [
+                WorkflowModel(
+                    workflow_id="w_1",
+                    workflow_permanent_id="wpid_1",
+                    organization_id="o_owner",
+                    title="Tested agent",
+                    version=1,
+                    workflow_definition={"parameters": [], "blocks": []},
+                ),
+                WorkflowRunModel(
+                    workflow_run_id="wr_1",
+                    workflow_id="w_1",
+                    workflow_permanent_id="wpid_1",
+                    organization_id="o_owner",
+                    status="completed",
+                    ember_session_id="chat_1",
+                    started_at=start,
+                    finished_at=start + timedelta(minutes=9),
+                ),
+                OutputParameterModel(output_parameter_id="op_1", key="rows_output", workflow_id="w_1"),
+                WorkflowRunOutputParameterModel(
+                    workflow_run_id="wr_1", output_parameter_id="op_1", value=large_output, created_at=start
+                ),
+                block("wrb_first", 1, output={"text": large_text}),
+                block("wrb_loop", 2),
+                block("wrb_inner_1", 3, parent="wrb_loop"),
+                block(
+                    "wrb_inner_2",
+                    4,
+                    parent="wrb_loop",
+                    output={
+                        "downloaded_files": [
+                            {
+                                "artifact_id": "a_refused",
+                                "filename": "payroll.pdf",
+                                "url": "https://files.test/v1/artifacts/a_refused/content?sig=link-signature",
+                            }
+                        ],
+                        "note": "Saved as a_refused",
+                    },
+                ),
+                block("wrb_last", 5),
+                artifact("a_shot", ArtifactType.SCREENSHOT_ACTION, "shot.png", b"screen", workflow_run_id="wr_1"),
+                artifact("a_file", ArtifactType.DOWNLOAD, "report.csv", b"a,b", run_id="wr_1", checksum="c_1"),
+                artifact(
+                    "a_session_copy",
+                    ArtifactType.DOWNLOAD,
+                    "copy.csv",
+                    b"a,b",
+                    run_id="wr_1",
+                    browser_session_id="pbs_1",
+                    checksum="c_1",
+                ),
+                artifact("a_big", ArtifactType.DOWNLOAD, "big.csv", b"x" * 21, run_id="wr_1"),
+                artifact(
+                    "a_archived",
+                    ArtifactType.SCREENSHOT_ACTION,
+                    "archived.png",
+                    b"old",
+                    created_at=start - timedelta(days=365),
+                    workflow_run_id="wr_1",
+                ),
+                artifact("a_gone", ArtifactType.SCREENSHOT_FINAL, "gone.png", None, workflow_run_id="wr_1"),
+                artifact("a_prompt", ArtifactType.LLM_PROMPT, "prompt.txt", b"prompt-bytes", workflow_run_id="wr_1"),
+                artifact(
+                    "a_refused",
+                    ArtifactType.DOWNLOAD,
+                    "payroll.pdf",
+                    b"payroll-bytes",
+                    run_id="wr_1",
+                    task_id="tsk_refused",
+                ),
+            ]
+        )
+        await session.commit()
+
+    api = shared_route_app(monkeypatch)
+    api.add_exception_handler(SkyvernHTTPException, handle_skyvern_http_exception)
+    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+
+        async def get(path: str, org_id: str = "o_owner") -> Response:
+            return await client.get(path, headers={"x-api-key": keys[org_id], "x-user-agent": "skyvern-ui"})
+
+        exported = await get("/v1/ember/runs/wr_1/evidence")
+        singles = {
+            artifact_id: (await get(f"/v1/artifacts/{artifact_id}/content")).content
+            for artifact_id in ("a_shot", "a_file")
+        }
+        foreign_export = await get("/v1/ember/runs/wr_1/evidence", "o_other")
+        foreign_read = await get("/v1/workflows/runs/wr_1", "o_other")
+        anonymous = await client.get("/v1/ember/runs/wr_1/evidence")
+
+    assert (foreign_export.status_code, foreign_export.content) == (foreign_read.status_code, foreign_read.content)
+    assert foreign_export.status_code == 404
+    assert anonymous.status_code == 403
+
+    assert exported.status_code == 200, exported.text
+    assert exported.headers["content-disposition"] == 'attachment; filename="wr_1-evidence.zip"'
+    assert exported.headers["cache-control"] == "no-store"
+    with zipfile.ZipFile(io.BytesIO(exported.content)) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(entries["manifest.json"])
+    assert {item["artifact_id"]: entries[item["path"]] for item in manifest["included"]} == singles
+    assert singles == {"a_shot": b"screen", "a_file": b"a,b"}
+    assert {item["artifact_id"]: item["reason"] for item in manifest["omitted"]} == {
+        "a_big": "file_too_large",
+        "a_archived": "expired",
+        "a_gone": "unavailable",
+    }
+    assert exported.headers["x-evidence-omitted-count"] == "3"
+
+    run = json.loads(entries["run.json"])
+    assert (run["status"], run["ember_session_id"]) == ("completed", "chat_1")
+    assert run["outputs"]["rows_output"] == large_output
+    timeline = json.loads(entries["timeline.json"])
+    assert [row["block"]["workflow_run_block_id"] for row in timeline] == ["wrb_first", "wrb_loop", "wrb_last"]
+    assert [row["block"]["workflow_run_block_id"] for row in timeline[1]["children"]] == ["wrb_inner_1", "wrb_inner_2"]
+    assert timeline[0]["block"]["output"]["text"] == large_text
+
+    everything = b"".join(entries.values()).decode() + " ".join(entries) + str(exported.headers)
+    for hidden in ("a_refused", "payroll", "a_prompt", "prompt-bytes", "link-signature"):
+        assert hidden not in everything

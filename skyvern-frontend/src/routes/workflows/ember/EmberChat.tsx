@@ -319,6 +319,7 @@ import {
   type CredentialRequiredReason,
   type CredentialPauseHistorical,
   type CredentialStepPresentation,
+  type OneTimeCodeOffer,
   type ResolvedCredentialCopy,
   resolvedCredentialCopy,
   UPDATE_ASK_REASONS,
@@ -1364,13 +1365,14 @@ type CredentialResolution = CredentialPauseHistorical & {
 type LateSavedLogins = Record<string, { credentialId: string; name?: string }>;
 
 // The server records an update card's answer as the turn's own only for a sign-in the user did
-// themselves or a login chosen on an email-setup card.
+// themselves, a code they entered, or a login chosen on an email-setup card.
 const answersTurnAsk = (
   reason: string,
   outcome: CredentialPauseHistorical["outcome"],
 ) =>
   !UPDATE_ASK_REASONS.includes(reason) ||
   outcome === "signed_in" ||
+  outcome === "code_submitted" ||
   (reason === "credential_email_setup" && outcome === "connected");
 
 const takesLateSavedLogin = (outcome: CredentialPauseHistorical["outcome"]) =>
@@ -2331,6 +2333,10 @@ export function EmberChat({
       string,
       { busy: boolean; notFoundHost?: string; saveFailed?: boolean }
     >
+  >({});
+  // Status only, per card; the code itself is never kept here.
+  const [oneTimeCodes, setOneTimeCodes] = useState<
+    Record<string, Omit<OneTimeCodeOffer, "onSubmit">>
   >({});
   // Terminal asks whose auto-continue send failed: the optimistic "connected"
   // receipt is rolled back and the ask is forced actionable again (it is no
@@ -3341,12 +3347,19 @@ export function EmberChat({
   const respondToCredentialPause = useCallback(
     async (
       frame: EmberCredentialRequiredUpdate,
-      action: "connected" | "skip" | "signing_in" | "signed_in" | "generate",
+      action:
+        | "connected"
+        | "skip"
+        | "signing_in"
+        | "signed_in"
+        | "generate"
+        | "one_time_code",
       credentialId?: string,
       name?: string,
       siteAnswer?: CredentialSiteAnswer,
       question?: CredentialSiteQuestion,
       onPauseGone?: (status: number | undefined, toComposer: boolean) => void,
+      oneTimeCode?: string,
     ): Promise<EmberCredentialResponseResult | undefined> => {
       const generation = recoveryGeneration.current;
       const navEpoch = chatNavEpochRef.current;
@@ -3446,6 +3459,9 @@ export function EmberChat({
               credential_id: action === "connected" ? credentialId : undefined,
               ...(action === "connected" ? { asks_site: true } : {}),
               ...(siteAnswer ? { site_answer: siteAnswer } : {}),
+              ...(action === "one_time_code"
+                ? { one_time_code: oneTimeCode }
+                : {}),
             },
           );
           // A backend that predates sign-in answers 204 with no body.
@@ -3485,7 +3501,8 @@ export function EmberChat({
         if (
           action === "signing_in" ||
           result.result === "no_sign_in_found" ||
-          result.result === "save_failed"
+          result.result === "save_failed" ||
+          (action === "one_time_code" && result.result !== "code_submitted")
         ) {
           return result;
         }
@@ -3528,7 +3545,9 @@ export function EmberChat({
                 ? { outcome: "connected", credentialId, name, ...siteFacts }
                 : action === "signed_in"
                   ? { outcome: "signed_in" }
-                  : { outcome: "skipped" };
+                  : action === "one_time_code"
+                    ? { outcome: "code_submitted" }
+                    : { outcome: "skipped" };
         // The waiter's credential_pause_resolved frame can land first and carries the admitted verdict.
         setPauseCardResolutions((prev) =>
           prev[frame.resume_token]
@@ -3559,6 +3578,15 @@ export function EmberChat({
         if (endedPauseStatus !== undefined) {
           fallBackFromEndedPause(endedPauseStatus);
           return;
+        }
+        // Only these answers come before a code is used; after any other, or none, the card cannot say.
+        if (
+          action === "one_time_code" &&
+          ![403, 404, 410, 422, 503].includes(
+            (isAxiosError(error) && error.response?.status) || 0,
+          )
+        ) {
+          return { result: "code_unknown" };
         }
         // Generate is never retried: the save may have gone through, so read the card back instead.
         if (action === "generate") {
@@ -3684,6 +3712,40 @@ export function EmberChat({
               ? (result.host ?? undefined)
               : undefined,
           saveFailed: result?.result === "save_failed",
+        },
+      }));
+    },
+    [respondToCredentialPause],
+  );
+  const submitOneTimeCode = useCallback(
+    async (frame: EmberCredentialRequiredUpdate, code: string) => {
+      const token = frame.resume_token;
+      setOneTimeCodes((prev) => ({ ...prev, [token]: { busy: true } }));
+      const result = await respondToCredentialPause(
+        frame,
+        "one_time_code",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        code,
+      );
+      // No result means the code was not used, so the box stays for another try.
+      setOneTimeCodes((prev) => ({
+        ...prev,
+        [token]: {
+          busy: false,
+          failed:
+            !result || result.result === "code_submitted"
+              ? undefined
+              : result.result === "code_not_accepted"
+                ? "not_accepted"
+                : result.result === "code_expired"
+                  ? "expired"
+                  : result.result === "code_unavailable"
+                    ? "unavailable"
+                    : "unknown",
         },
       }));
     },
@@ -11748,6 +11810,16 @@ export function EmberChat({
               ),
               onStart: () => void startManualSignIn(frame),
               onDone: () => void finishManualSignIn(frame),
+            }
+          : undefined
+      }
+      oneTimeCode={
+        frame.sign_in_browser_session_id &&
+        frame.sign_in_browser_session_id === liveBrowserSessionId
+          ? {
+              busy: Boolean(oneTimeCodes[frame.resume_token]?.busy),
+              failed: oneTimeCodes[frame.resume_token]?.failed,
+              onSubmit: (code: string) => submitOneTimeCode(frame, code),
             }
           : undefined
       }

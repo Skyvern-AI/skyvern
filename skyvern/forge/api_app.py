@@ -218,7 +218,14 @@ def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
         **cors_middleware_kwargs(
             settings.ALLOWED_ORIGINS,
             settings.ALLOWED_ORIGIN_REGEX,
-            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More", "X-Total-Count", "X-Total-Count-Capped"],
+            expose_headers=[
+                "X-Next-Cursor",
+                "Retry-After",
+                "X-Has-More",
+                "X-Total-Count",
+                "X-Total-Count-Capped",
+                "X-Evidence-Omitted-Count",
+            ],
         ),
     )
 
@@ -721,12 +728,20 @@ def create_api_app() -> FastAPI:
         if path == "/api/v1/users/me/onboarding":
             # Both validation messages and unknown field names can contain reported contact details.
             return JSONResponse(status_code=422, content={"detail": "invalid_onboarding_data"})
-        sensitive_prefixes = ("/v1/credentials", "/api/v1/credentials", "/v1/browser_sessions/external")
+        sensitive_prefixes = (
+            "/v1/credentials",
+            "/api/v1/credentials",
+            "/v1/browser_sessions/external",
+            "/v1/triggers",
+            "/api/v1/triggers",
+        )
         sensitive_paths = (
             "/v1/agent_feedback",
             "/v1/webhooks/headers",
             "/v1/workflow/copilot/chat-post",
             "/v1/ember/chat-post",
+            "/v1/workflow/copilot/credential-response",
+            "/v1/ember/credential-response",
         )
         if path not in sensitive_paths and not any(
             path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes

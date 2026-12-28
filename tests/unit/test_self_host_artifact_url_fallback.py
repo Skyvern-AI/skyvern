@@ -22,6 +22,7 @@ from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.workflow import service as workflow_service_module
 from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.utils import run_data_scrub
 from tests.unit.forge.sdk.artifact.storage.test_helpers import create_fake_step
 
 _DUMMY_KEYRING_JSON = '{"current_kid":"k1","keys":{"k1":{"secret":"deadbeef"}}}'
@@ -205,7 +206,9 @@ class TestGetShareLinksBatchedFallback:
 
 class TestFlushStepArchiveUnbundled:
     @pytest.mark.asyncio
-    async def test_workflow_debug_artifact_is_individually_retrievable_without_keyring(self, tmp_path) -> None:
+    async def test_workflow_debug_artifact_is_individually_retrievable_without_keyring(
+        self, tmp_path, workflow_context_manager_factory
+    ) -> None:
         """Self-hosted cleanup artifacts must not point an individual row at a ZIP."""
         step = create_fake_step("step_self_hosted_cleanup")
         artifacts: list[Artifact] = []
@@ -242,21 +245,20 @@ class TestFlushStepArchiveUnbundled:
                 get_har_data=AsyncMock(return_value=b'{"log":{}}'),
                 get_browser_console_log=AsyncMock(return_value=b"console"),
             ),
-            WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
-                artifact_redaction_enabled=MagicMock(return_value=False),
-                secret_redaction_enabled_for_run=MagicMock(return_value=False),
-                runtime_secret_values_for_artifacts=MagicMock(return_value=set()),
+            WORKFLOW_CONTEXT_MANAGER=workflow_context_manager_factory(
+                workflow_run_id="wr_self_hosted", mask_secrets=False
             ),
         )
         task = SimpleNamespace(task_id=step.task_id, organization_id=step.organization_id)
         workflow = SimpleNamespace(workflow_id="wf_self_hosted")
         workflow_run = SimpleNamespace(workflow_run_id="wr_self_hosted")
-        browser_state = SimpleNamespace(browser_context=None, browser_artifacts=SimpleNamespace(traces_dir=None))
+        browser_state = MagicMock(browser_context=None, browser_artifacts=SimpleNamespace(traces_dir=None))
 
         with (
             patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
             patch.object(workflow_service_module, "app", app),
             patch.object(artifact_manager_module, "app", app),
+            patch.object(run_data_scrub, "app", app),
         ):
             await WorkflowService().persist_debug_artifacts(browser_state, task, workflow, workflow_run)
             await manager.wait_for_upload_aiotasks([step.task_id])

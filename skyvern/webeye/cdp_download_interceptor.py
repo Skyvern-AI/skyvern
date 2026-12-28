@@ -1986,7 +1986,7 @@ class CDPDownloadInterceptor:
         for task in tuple(self._browser_download_tasks):
             task.cancel()
         self._cancel_response_captures()
-        LOG.error("CDP download interceptor run scope invalidated")
+        LOG.warning("CDP download interceptor run scope invalidated")
 
     def _cancel_response_captures(self) -> None:
         capture = self._browser_response_capture

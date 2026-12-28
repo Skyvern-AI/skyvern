@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from os import PathLike, fspath
-from typing import Any
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 import structlog
+from playwright.async_api import Frame, Page
 
 from skyvern.config import settings
+from skyvern.forge.sdk.browser_action_policy import canonicalize_origin
 from skyvern.forge.sdk.credential_site_policy import (
     MAX_EXTRA_SITE_URLS,
     LoginSite,
@@ -54,8 +57,18 @@ def _arg(args: tuple[Any, ...], index: int) -> Any:
     return args[index] if len(args) > index else None
 
 
+class _ReleaseTarget(NamedTuple):
+    url: str | None
+    # Whether the receiving document itself was read; False when ``url`` is only the page it was looked for on.
+    observed: bool
+
+
 async def release_target_url(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
     """The URL of the document that would receive the value: the target element's owner frame."""
+    return (await _release_target(target, name, args, kwargs)).url
+
+
+async def _release_target(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _ReleaseTarget:
     locator = target
     if name.startswith("page."):
         selector = _string_value(kwargs.get("selector", _arg(args, 0)))
@@ -63,7 +76,7 @@ async def release_target_url(target: Any, name: str, args: tuple[Any, ...], kwar
             # A prompt-only fill (SkyvernPage picks the element itself) names no selector to
             # resolve. The document it will act on is this page, so judge that rather than refuse
             # a fill that may well be on the credential's own site.
-            return _string_value(target.url)
+            return _ReleaseTarget(_string_value(target.url), observed=False)
         locator = target.locator(selector).first
     # An ElementHandle is already resolved and has no element_handle() of its own.
     if not hasattr(locator, "element_handle"):
@@ -80,26 +93,20 @@ async def release_target_url(target: Any, name: str, args: tuple[Any, ...], kwar
             # The operation may still resolve this element its own way (SkyvernPage retries with
             # AI). Judge the page rather than failing a fill the caller could have recovered.
             owner = target if name.startswith("page.") else getattr(locator, "page", None)
-            return _string_value(getattr(owner, "url", None))
-    if handle is None:
-        return None
-    frame = await handle.owner_frame()
-    return frame.url if frame is not None else None
+            return _ReleaseTarget(_string_value(getattr(owner, "url", None)), observed=False)
+    frame = await handle.owner_frame() if handle is not None else None
+    return _ReleaseTarget(None, observed=False) if frame is None else _ReleaseTarget(frame.url, observed=True)
 
 
-async def _focused_frame_url(page: Any) -> str | None:
-    """The URL of the frame holding focus, so a keystroke into a cross-origin iframe is judged
-    against that document rather than against the top-level page that embeds it.
-
-    `document.hasFocus()` is also true for every ancestor of the focused document, so the deepest
-    match is the one that receives the keystrokes; an ancestor's activeElement is the <iframe>.
-    """
+async def _focused_frame_target(page: Page) -> _ReleaseTarget:
+    """The document a keystroke lands in, which can be a cross-origin iframe rather than the page. `hasFocus()` is
+    also true for every ancestor, so it is the deepest focused frame whose activeElement is not an iframe."""
     try:
         frames = list(page.frames)
     except Exception:
-        return page.url
-    focused: Any = None
-    unreadable: list[Any] = []
+        return _ReleaseTarget(page.url, observed=False)
+    focused: Frame | None = None
+    unreadable: list[Frame] = []
     for frame in frames:
         try:
             if await frame.evaluate(
@@ -111,14 +118,14 @@ async def _focused_frame_url(page: Any) -> str | None:
             unreadable.append(frame)
             continue
     if focused is not None:
-        return focused.url
+        return _ReleaseTarget(focused.url, observed=True)
     # Nothing claimed focus, which is ordinary when the window is not focused at all, so it cannot
     # refuse by itself. Only a frame we could not read can be hiding focus somewhere off-site; a
     # readable frame already answered, and third-party frames a login page merely embeds are not
     # grounds to refuse a keystroke on the page's own site.
     if any(not same_release_scope(frame.url, page.url) for frame in unreadable):
-        return None
-    return page.url
+        return _ReleaseTarget(None, observed=False)
+    return _ReleaseTarget(page.url, observed=False)
 
 
 def saved_site_urls(tested_url: str | None, extra_site_urls: Sequence[str] = ()) -> list[str]:
@@ -211,6 +218,14 @@ class CodeBlockCredentialReleaseError(Exception):
 
 
 @dataclass(frozen=True)
+class CredentialReleaseRefusal:
+    parameter_key: str
+    # None when the guard did not read the receiving document, or when its origin holds a secret.
+    origin: str | None
+    outcome: Literal["credential_off_site", "credential_without_site"]
+
+
+@dataclass(frozen=True)
 class ArmedSecret:
     secret_value: str
     allowed_url: str
@@ -235,6 +250,7 @@ class CredentialReleaseGuard:
         # Set only on a confined run's guard, by `hold_typed_literals`.
         self._typed_literals: set[str] | None = None
         self._code_sources: list[tuple[Callable[[], Iterable[str]], tuple[ArmedSecret, ...]]] = []
+        self._refusals: deque[tuple[CodeBlockCredentialReleaseError, CredentialReleaseRefusal]] = deque(maxlen=8)
 
     @property
     def workflow_run_id(self) -> str | None:
@@ -382,12 +398,34 @@ class CredentialReleaseGuard:
         candidates = self.matches(raw_value)
         if not candidates:
             return
-        entry = candidates[0]
         if name.startswith("keyboard."):
-            url = await _focused_frame_url(target)
+            receiver = await _focused_frame_target(target)
         else:
-            url = await release_target_url(target, name, args, kwargs)
-        self.check_release(entry, url, operation=name, alternatives=candidates[1:])
+            receiver = await _release_target(target, name, args, kwargs)
+        refused = self._refused_owner(candidates, receiver.url)
+        if refused is None:
+            return
+        error = self._refusal_error(refused, receiver.url, operation=name)
+        refusal = CredentialReleaseRefusal(
+            refused.parameter_key,
+            self._observed_origin(receiver),
+            "credential_off_site" if refused.allowed_scope else "credential_without_site",
+        )
+        self._refusals.append((error, refusal))
+        raise error
+
+    def refusal_for(self, exception: BaseException) -> CredentialReleaseRefusal | None:
+        """What `enforce` saw when it raised exactly ``exception``. Matched by identity, because authored code can
+        build an equal-looking exception."""
+        return next((refusal for error, refusal in self._refusals if error is exception), None)
+
+    def _observed_origin(self, receiver: _ReleaseTarget) -> str | None:
+        if not receiver.observed:
+            return None
+        origin = canonicalize_origin(receiver.url)
+        # Compared before parsing too: a secret holding `.` or `/` no longer matches once the URL is cut to its origin.
+        without_secrets = redact_secrets(receiver.url, [(entry.secret_value, "") for entry in self._armed])
+        return origin.canonical if origin is not None and canonicalize_origin(without_secrets) == origin else None
 
     def refused_release(self, value: object, target_url: str | None) -> ArmedSecret | None:
         """The armed secret inside *value* that *target_url* may not receive, if any.
@@ -440,9 +478,12 @@ class CredentialReleaseGuard:
         alternatives: list[ArmedSecret] | None = None,
     ) -> None:
         refused = self._refused_owner([entry, *(alternatives or [])], target_url)
-        if refused is None:
-            return
-        entry = refused
+        if refused is not None:
+            raise self._refusal_error(refused, target_url, operation=operation)
+
+    def _refusal_error(
+        self, entry: ArmedSecret, target_url: str | None, *, operation: str
+    ) -> CodeBlockCredentialReleaseError:
         # Never fall back to the stored URL itself: it can carry basic-auth credentials or a
         # token in its query, and this string reaches both the logs and the run record.
         allowed_scope = self._redact(entry.allowed_scope) or "no website Skyvern can check"
@@ -464,7 +505,7 @@ class CredentialReleaseGuard:
             if entry.allowed_scope
             else "Give the login a website with a Base domain, Host or Default URI match."
         )
-        raise CodeBlockCredentialReleaseError(
+        return CodeBlockCredentialReleaseError(
             f"Refused to type the saved credential `{entry.parameter_key}` here: the credential "
             f"belongs to {allowed_scope}, but this field is on {actual_scope}. {next_step}"
         )

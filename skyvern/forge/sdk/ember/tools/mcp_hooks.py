@@ -39,6 +39,7 @@ from skyvern.cli.mcp_tools.schedule import (
     skyvern_schedule_update,
 )
 from skyvern.config import settings
+from skyvern.constants import MAX_PDF_SECTIONED_TEXT_CHARS, MAX_PDF_SECTIONS, MAX_PDF_TEXT_CHARS
 from skyvern.forge import app
 from skyvern.forge.sdk.ember.agent_context import ScoutedDragDestination, ScoutedInteraction, ScoutedSelectorCandidate
 from skyvern.forge.sdk.ember.block_type_aliases import normalize_ember_block_type_alias
@@ -626,10 +627,21 @@ PUBLISH_FILE_HELPER_CONTRACT: dict[str, Any] = {
         "report": {
             "accepted_type": "dict",
             "shape": (
-                '{"title": str | None, "blocks": [{"heading": str} | {"paragraph": str} | '
-                '{"table": [[cell, ...], ...]} | {"image": bytes, "caption": str | None}]}'
+                '{"title": str | None, "blocks": [block, ...]} or '
+                '{"title": str | None, "sections": [{"blocks": [block, ...]}, ...]}, where block is '
+                '{"heading": str} | {"paragraph": str} | {"table": [[cell, ...], ...]} | '
+                '{"image": bytes, "caption": str | None}'
             ),
-            "renders": "PDF report; image bytes must be PNG or JPEG, such as await page.screenshot()",
+            "renders": (
+                "one PDF report, sections printed in list order; image bytes must be PNG or JPEG, such as "
+                "await page.screenshot()"
+            ),
+            "limits": (
+                f"blocks: {MAX_PDF_TEXT_CHARS:,} characters of text, title included. sections: at most "
+                f"{MAX_PDF_SECTIONS}, {MAX_PDF_TEXT_CHARS:,} characters of text each and "
+                f"{MAX_PDF_SECTIONED_TEXT_CHARS:,} together, title included. Table and image limits count the whole "
+                "report. Each table row must fit on one page."
+            ),
         },
         "folder": {
             "accepted_type": "dict[str, str | bytes]",

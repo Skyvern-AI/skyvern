@@ -208,6 +208,10 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/api/v2/otp-bound/tasks/",
                 "/api/v1/otp-bound/workflows/wpid_1/run",
                 "/v1/otp-bound/workflows/runs/wr_1/retry",
+                "/v1/agents/wpid_1/validate",
+                "/v1/desktop-machines/dm_1/workflow-runs",
+                "/v1/prompts/improve",
+                "/v1/scripts/s_1/review",
             )
         ),
         (
@@ -220,7 +224,26 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
             "POST",
             "/v1/workflows",
             '{"title":"t","parameters":{"name":"Jane Doe"}}',
+            {"title": REDACTED, "parameters": REDACTED},
+        ),
+        ("PUT", "/api/v1/workflows/wpid_1", '{"title":"sample"}', {"title": REDACTED}),
+        (
+            "POST",
+            "/v1/folders",
+            '{"title":"t","parameters":{"name":"Jane Doe"}}',
             {"title": "t", "parameters": {"name": "Jane Doe"}},
+        ),
+        (
+            "POST",
+            "/v1/folders",
+            '{"file_url":"https://h.invalid/p?sig=sample","file_url":"https://h.invalid/p"}',
+            {"file_url": "https://h.invalid/p"},
+        ),
+        (
+            "POST",
+            "/v1/folders",
+            '{"href":"/p?sig=sample","note":"//h.invalid/p?sig=sample"}',
+            {"href": "/p?[query:sig]", "note": "//h.invalid/p?[query:sig]"},
         ),
     ],
 )
@@ -658,6 +681,10 @@ class TestSanitizeResponseBody:
             "/api/v1/internal/gmail/native/inbox",
             "/api/v1/internal/gmail/native/organize",
             "/api/v1/internal/gmail/native/attachment",
+            "/api/v1/billing/portal",
+            "/api/v1/billing/trial/charge/cancel",
+            "/api/v1/checkout/setup/",
+            "/api/v1/desktop-machines/enrollment-codes",
         ],
     )
     def test_sensitive_endpoint_fully_redacted(self, path: str) -> None:
@@ -706,11 +733,14 @@ class TestSanitizeResponseBody:
         request = _make_request()
         body = (
             "download failed for https://api.skyvern.com/v1/artifacts/art_err/content"
-            "?expiry=1800000600&kid=k1&sig=plain-secret after 3 retries"
+            "?expiry=1800000600&kid=k1&sig=plain-secret after 3 retries; https://storage.invalid/c.pdf?sig=plain-secret"
         )
         result = _sanitize_response_body(request, body, "text/plain")
         assert "plain-secret" not in result
-        assert result == ("download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries")
+        assert result == (
+            "download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries; "
+            "https://storage.invalid/c.pdf?[query:sig]"
+        )
 
     def test_truncates_long_body(self) -> None:
         request = _make_request()
@@ -1538,7 +1568,10 @@ class TestMiddlewareLogVolume:
                 "file_url": (
                     "https://api.skyvern.com/v1/artifacts/art_request/content/"
                     "?expiry=1800000300&kid=k1&sig=request-secret"
-                )
+                ),
+                "source": "https://storage.invalid/a.pdf?X-Amz-Security-Token=1|request-secret&X-Amz-Signature=request-secret",
+                "search_url": "https://storage.invalid/find?name=Blue request-secret&sig=request-secret",
+                "note": '{"links": ["https://storage.invalid/b.pdf?se=2030&sig=request-secret"], "password": "request-secret"}',
             },
         )
 

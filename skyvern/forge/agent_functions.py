@@ -148,7 +148,7 @@ from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import SkyvernFrame, take_element_screenshot
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext
+    from playwright.async_api import BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
@@ -177,6 +177,7 @@ if TYPE_CHECKING:
         RecordingPage,
         VisibilityWaitObservation,
     )
+    from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseRefusal
     from skyvern.forge.sdk.workflow.models.tags import CallerType
     from skyvern.forge.sdk.workflow.models.workflow import (
         Workflow,
@@ -417,13 +418,15 @@ class EmberTriggerSummary:
     account_id: str | None = None
     # The source's settings as {"label", "value"} rows in plain words, for the user-facing trigger card.
     filters: list[dict[str, str]] = field(default_factory=list)
+    # How reading its source goes, for a source that is polled: status, since, needs_person, last_polled_at, next_poll_at.
+    poll: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
 class EmberTriggerSource:
     source_kind: str
     description: str
-    # Adapter-managed sources are set up outside Copilot; `set_up_in` names where.
+    # A source that keeps secrets is set up outside Copilot; `set_up_in` names where.
     creatable_in_ember: bool
     settings_schema: dict[str, JsonValue]
     example_event: dict[str, JsonValue]
@@ -505,6 +508,8 @@ class CodeBlockEngineFailure:
     # Both read by the worker, for the block row only.
     visibility_wait_observation: VisibilityWaitObservation | None = None
     fill_timeout_observation: FillTimeoutObservation | None = None
+    # Unmasked; credential_refusal_output masks it where it is persisted, on the block row only.
+    credential_refusal: CredentialReleaseRefusal | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None
@@ -2035,6 +2040,12 @@ class AgentFunction:
     def build_proxy_session_extra_http_headers(self, proxy_session_id: str | None) -> dict[str, str] | None:
         return None
 
+    def has_legacy_proxy_session_header(self, extra_http_headers: dict[str, str] | None) -> bool:
+        return False
+
+    def proxy_session_id_from_headers(self, extra_http_headers: dict[str, str] | None) -> str | None:
+        return None
+
     def has_proxy_session_extra_http_headers(self, extra_http_headers: dict[str, str] | None) -> bool:
         return False
 
@@ -2802,6 +2813,10 @@ class AgentFunction:
 
     def on_browser_context_abandoned(self, browser_context: BrowserContext) -> None:
         """Creation failed after this context was created, so no run ever acquired it. OSS no-op."""
+
+    def on_raw_har_read(self, path: str, driver: Playwright | None) -> None:
+        """Nothing reads the unmasked HAR file after this, but the driver that wrote it may still be running after a
+        cancelled close. Self-hosted installations keep the file."""
 
     async def on_run_har_captured(
         self,

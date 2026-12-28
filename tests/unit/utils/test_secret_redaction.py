@@ -1307,7 +1307,7 @@ def test_har_base64_content_keeps_representation_masking(monkeypatch, spelling: 
                 run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER, "artifact_redaction_enabled", lambda _: False
             )
             monkeypatch.setattr(
-                run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER, "runtime_secret_values_for_artifacts", lambda: set()
+                run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER, "runtime_secret_values_for_artifacts", lambda _: set()
             )
             data = run_data_scrub.scrub_run_bytes_sync(ArtifactType.HAR, data)
         else:

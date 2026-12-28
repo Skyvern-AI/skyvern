@@ -887,6 +887,9 @@ class WorkflowRunsRepository(BaseRepository):
                     run.failure_reason = scrub_run_text(failure_reason, workflow_run_id)
                 if failure_category is not None:
                     run.failure_category = scrub_failure_category(failure_category, workflow_run_id)
+                # First writer wins, as in the other terminal writes; the locked row was just re-read.
+                if run.failure_attribution is None:
+                    run.failure_attribution = derive_failure_attribution(failure_category)
                 changed = True
             elif repair_timeout and run.finished_at is None:
                 run.finished_at = now

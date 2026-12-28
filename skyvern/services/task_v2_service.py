@@ -2054,10 +2054,15 @@ async def _generate_loop_task(
         workflow_run_id=workflow_run_id,
         organization_id=task_v2.organization_id,
     )
-    LOG.info("Extraction block result", extraction_block_result=extraction_block_result)
+    LOG.info(
+        "Extraction block result",
+        status=extraction_block_result.status,
+        extraction_block_result=extraction_block_result,
+    )
     if extraction_block_result.success is False:
         LOG.error(
             "Failed to execute the extraction block for the loop task",
+            status=extraction_block_result.status,
             extraction_block_result=extraction_block_result,
         )
         raise Exception("extraction_block failed")
@@ -2074,6 +2079,7 @@ async def _generate_loop_task(
     except Exception:
         LOG.error(
             "Failed to validate the output parameter of the extraction block for the loop task",
+            status=extraction_block_result.status,
             extraction_block_result=extraction_block_result,
         )
         raise
@@ -2270,7 +2276,7 @@ async def _generate_extraction_task(
                 "Empty or invalid LLM response during extraction task generation, retrying",
                 attempt=attempt + 1,
                 max_attempts=max_retries,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             last_exc = e
     else:

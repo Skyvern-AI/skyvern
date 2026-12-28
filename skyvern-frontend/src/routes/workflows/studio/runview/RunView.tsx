@@ -49,6 +49,7 @@ import {
 import { useRefreshOnboardingOnRunCompletion } from "../../hooks/useRefreshOnboardingOnRunCompletion";
 import { useWorkflowRunTimelineQuery } from "../../hooks/useWorkflowRunTimelineQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
+import { RunEvidenceDownload } from "../../workflowRun/RunEvidenceDownload";
 import { WorkflowRunHumanInteraction } from "../../workflowRun/WorkflowRunHumanInteraction";
 import { WorkflowRunTimeline } from "../../workflowRun/WorkflowRunTimeline";
 import { WorkflowRunVerificationCodeForm } from "../../workflowRun/WorkflowRunVerificationCodeForm";
@@ -101,6 +102,7 @@ import { resolveCardSelection } from "./cardSelection";
 import { pruneOutputsBag } from "./pruneBlockOutput";
 import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
+import { RunResults } from "./RunResults";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
 import { RunHeaderFiles } from "./RunHeaderFiles";
 import { RunSummaryStrip } from "./RunSummaryStrip";
@@ -121,7 +123,8 @@ function isRunPaneView(value: string | null): value is RunPaneView {
     value === "timeline" ||
     value === "inputs" ||
     value === "outputs" ||
-    value === "api"
+    value === "api" ||
+    value === "results"
   );
 }
 
@@ -250,6 +253,8 @@ export function RunView({
   const view = useRunPaneViewStore((s) => s.view);
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
+  // The run whose ?view= has reached the store; until then the store can name another tab.
+  const [viewTakenFor, setViewTakenFor] = useState<string>();
   const selectionIsAutomatic =
     pinnedFrameId === null || pinnedFrameId === "stream" || pinnedAutomatically;
   const [watchedStatuses, setWatchedStatuses] = useState<WatchedRunStatuses>(
@@ -456,6 +461,7 @@ export function RunView({
     } else if (requestedView !== "recording") {
       resetPaneView();
     }
+    setViewTakenFor(workflowRunId);
   }, [requestedView, resetPaneView, setPaneView, workflowRunId]);
 
   // Mirror the pinned item to ?active= so selection survives reload. Skip the first
@@ -948,6 +954,48 @@ export function RunView({
 
   const hasOutputs = runHasOutputs(workflowRun) || downloadedFiles.length > 0;
 
+  const awaitingHumanInteraction = currentTimeline
+    ? findAwaitingHumanInteractionBlock(currentTimeline)
+    : null;
+  const runPrompts = workflowRun ? (
+    <>
+      <WorkflowRunVerificationCodeForm
+        workflowRunId={workflowRun.workflow_run_id}
+      />
+      {awaitingHumanInteraction ? (
+        <WorkflowRunHumanInteraction
+          workflowRunBlock={awaitingHumanInteraction}
+        />
+      ) : null}
+    </>
+  ) : null;
+  const milestoneCard =
+    WorkflowRunMilestoneCard &&
+    workflowRun &&
+    viewTakenFor === workflowRunId &&
+    runPaneOpen &&
+    !runIsPlaceholder &&
+    runIsLogicallyFinal(workflowRun) &&
+    workflowRun.status === Status.Completed ? (
+      <WorkflowRunMilestoneCard
+        workflowRunId={workflowRun.workflow_run_id}
+        rerun={embedded ? undefined : milestoneRerun}
+        hidden={view !== "timeline"}
+      />
+    ) : null;
+
+  if (view === "results") {
+    return (
+      <div className="flex h-full min-h-0 flex-col gap-2 p-2">
+        {runPrompts}
+        {milestoneCard}
+        <div className="min-h-0 flex-1">
+          <RunResults runInView={workflowRun} />
+        </div>
+      </div>
+    );
+  }
+
   if (!workflowRun) {
     return (
       <RunPlaceholder
@@ -1043,20 +1091,10 @@ export function RunView({
         prompt={null}
       />
     ) : null;
-  const awaitingHumanInteraction = currentTimeline
-    ? findAwaitingHumanInteractionBlock(currentTimeline)
-    : null;
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden p-2">
-      <WorkflowRunVerificationCodeForm
-        workflowRunId={workflowRun.workflow_run_id}
-      />
-      {awaitingHumanInteraction ? (
-        <WorkflowRunHumanInteraction
-          workflowRunBlock={awaitingHumanInteraction}
-        />
-      ) : null}
+    <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overflow-x-hidden p-2">
+      {runPrompts}
       {embedded ||
       !(
         workflowRun.retried_from_workflow_run_id ||
@@ -1081,19 +1119,10 @@ export function RunView({
           ) : null}
         </div>
       )}
-      {WorkflowRunMilestoneCard &&
-      runPaneOpen &&
-      !runIsPlaceholder &&
-      runIsLogicallyFinal(workflowRun) &&
-      workflowRun.status === Status.Completed ? (
-        <WorkflowRunMilestoneCard
-          workflowRunId={workflowRun.workflow_run_id}
-          rerun={embedded ? undefined : milestoneRerun}
-        />
-      ) : null}
+      {milestoneCard}
 
       {view === "timeline" ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-2">
+        <div className="flex flex-1 flex-col gap-2">
           <div className="flex shrink-0 flex-col gap-3 rounded-lg bg-slate-elevation3 p-3">
             <RunSummaryStrip
               workflowRun={workflowRun}
@@ -1109,6 +1138,16 @@ export function RunView({
               <RunHeaderFiles
                 files={downloadedFiles.filter((file) => !file.retryOnly)}
                 onOpenFile={openOutputFile}
+              />
+            ) : null}
+            {!embedded &&
+            !statusUnavailable &&
+            !runIsPlaceholder &&
+            finalized &&
+            (workflowRun.ember_session_id ?? workflowRun.copilot_session_id) ? (
+              <RunEvidenceDownload
+                key={workflowRun.workflow_run_id}
+                workflowRunId={workflowRun.workflow_run_id}
               />
             ) : null}
             {failed || runIsRetryWaiting(workflowRun) ? (
@@ -1130,7 +1169,8 @@ export function RunView({
               onJump={() => selectTimelineBlock(continuedFailures[0]!)}
             />
           ) : null}
-          <div className="min-h-0 flex-1 overflow-hidden">
+          {/* Never less than four rows: a pane that is too low for them scrolls. */}
+          <div className="shrink-0 grow basis-32 overflow-hidden">
             <WorkflowRunTimeline
               workflowRunId={workflowRunId}
               hideBorder

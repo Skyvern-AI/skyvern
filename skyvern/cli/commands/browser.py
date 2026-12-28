@@ -2045,8 +2045,8 @@ def serve(
         launch_chrome_with_cdp,
         terminate_browser,
     )
+    from skyvern.cli.core.ports import get_pids_on_port
     from skyvern.cli.core.unified_server import UnifiedServer, UnifiedServerConfig
-    from skyvern.cli.run_commands import get_pids_on_port
 
     tunnel_api_key_source = "--api-key or SKYVERN_BROWSER_SERVE_API_KEY" if api_key is not None else None
     if tunnel and api_key is None:
@@ -2398,6 +2398,7 @@ async def _maybe_start_ngrok_tunnel(
                     expand=False,
                 )
             )
+            console.print(f"[cyan]{cdp_url}[/cyan]", soft_wrap=True)
             console.print()
         else:
             console.print("  [yellow]ngrok started but tunnel URL not available yet.[/yellow]")

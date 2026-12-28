@@ -821,7 +821,12 @@ function StudioStage(props: StudioWorkspaceProps) {
   const postHog = usePostHog();
   const logging = useLogging();
   const embedded = searchParams.get("embed") === "true";
-  useStudioOnboardingTour(!embedded, props.workflow.workflow_permanent_id);
+  const globalWorkflow = useStudioGlobalWorkflow();
+  // The tour shows once per person, so it waits for an agent they can edit.
+  useStudioOnboardingTour(
+    !embedded && globalWorkflow === false,
+    props.workflow.workflow_permanent_id,
+  );
   const { panes, closePane, openPane, setPanesOrder } = useStudioPanes();
   // Embedded run views keep their own layout at any iframe width.
   const narrow = useStudioNarrow() && !embedded;
@@ -839,7 +844,6 @@ function StudioStage(props: StudioWorkspaceProps) {
   const runId = useStudioRunId();
   usePublishBrowserPaneShowsComputer(props.workflow, runId);
   const workflowDeleted = Boolean(props.workflow.deleted_at);
-  const globalWorkflow = useStudioGlobalWorkflow();
   const reportPaneCrash = (
     pane: string,
     error: unknown,

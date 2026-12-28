@@ -827,13 +827,19 @@ class EmberCredentialResponseRequest(BaseModel):
         ..., validation_alias=_CHAT_ID_ALIASES, description="chat ID from the matching credential_required frame"
     )
     resume_token: str = Field(..., description="One-time resume token from the matching credential_required frame")
-    action: Literal["connected", "skip", "signing_in", "signed_in", "check_email_setup"] = Field(
+    action: Literal["connected", "skip", "signing_in", "signed_in", "one_time_code", "check_email_setup"] = Field(
         ...,
         description=(
             "The user's response to the credential card: 'signing_in' when they start signing in themselves in "
-            "the live browser, 'signed_in' when they finish. 'check_email_setup' answers nothing: it reads the "
-            "email-code setup of the login an email-setup card names"
+            "the live browser, 'signed_in' when they finish, 'one_time_code' to enter a code into the live browser. "
+            "'check_email_setup' answers nothing: it reads the email-code setup of the login an email-setup card names"
         ),
+    )
+    one_time_code: SecretStr | None = Field(
+        None,
+        max_length=32,
+        repr=False,
+        description="The one-time code to enter into the card's code field; required when action is 'one_time_code'",
     )
     credential_id: str | None = Field(None, description="Saved credential ID; required when action is 'connected'")
     asks_site: bool = Field(False, description="Ask before connecting a login saved for another site than the card's")
@@ -938,13 +944,20 @@ class EmberCredentialResponseResult(BaseModel):
         "site_question",
         "site_changed_not_connected",
         "site_change_unknown",
+        "code_submitted",
+        "code_not_accepted",
+        "code_expired",
+        "code_unknown",
+        "code_unavailable",
         "email_setup",
     ] = Field(
         ...,
         description=(
             "'site_question' asks the user first; 'site_changed_not_connected' saved the site after the pause "
             "ended; 'site_change_unknown' could not confirm the save, and the paused turn reads the login back; "
-            "'email_setup' answers a check_email_setup read and leaves the card open"
+            "'email_setup' answers a check_email_setup read and leaves the card open. "
+            "'code_submitted' means the code field left the page after the code was entered; 'code_unknown' "
+            "could not confirm whether the code was used. Every code result but 'code_submitted' leaves the card open"
         ),
     )
     site_question: EmberCredentialSiteQuestion | None = None
@@ -1512,10 +1525,16 @@ class EmberCredentialRequiredUpdate(BaseModel):
     site_question: EmberCredentialSiteQuestion | None = Field(
         None, description="The site question asked about a picked login, so a reloaded card asks it again"
     )
+    one_time_code_offer: bool = Field(
+        False, description="The card can enter one one-time code into the code field the live browser shows"
+    )
+    one_time_code_origin: str | None = Field(None, description="The origin of the code field the card would fill")
     timestamp: datetime = Field(..., description="Server timestamp")
 
 
-CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in", "user_message"]
+CredentialPauseResolvedOutcome = Literal[
+    "connected", "skipped", "not_admitted", "signed_in", "user_message", "code_submitted"
+]
 
 
 class EmberCredentialPauseResolvedUpdate(BaseModel):

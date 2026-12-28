@@ -197,8 +197,8 @@ When a TOTP code would have fewer than 20 seconds left, Skyvern waits for the ne
 See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). In short: residential or ISP proxy, a saved browser profile, more steps, slower actions, or **Take control** to solve it yourself.
 </Accordion>
 
-<Accordion title="City or state proxy unavailable">
-Skyvern widens the target for you: when the proxy provider repeatedly reports that it has no exit for the requested city or state, that proxy request falls back to the country alone, so the browser starts from elsewhere in that country. The next proxy request, such as a retry or relaunch, tries your city or state first again.
+<Accordion title="City proxy unavailable">
+Skyvern widens the target for you: when the proxy provider repeatedly reports that it has no exit for the requested city, that proxy request falls back to the country alone, so the browser starts from elsewhere in that country. The next proxy request, such as a retry or relaunch, tries your city first again.
 
 **Fix:** if the run still fails to get a proxy, send only `country` in the `GeoTarget`, or retry later.
 </Accordion>

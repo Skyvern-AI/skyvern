@@ -1,12 +1,8 @@
 """Tests for the copilot orphan-workflow cancellation helpers.
 
 Covers:
-- ``_cancel_run_task_if_not_final`` cancels ``run_task`` and writes the
-  conditional cancel exactly once.
-- A SUCCESS path (run_task completes on its own) still calls the conditional
-  cancel, but because the row is terminal the real helper would be a no-op.
-- An SDK-realistic ``asyncio.wait_for`` timeout around the tool coroutine does
-  not leave ``run_task`` running in the background.
+- A run that has ended keeps its task until its cleanup and webhook are done; a
+  run that may still act is cancelled.
 - ``_trusted_post_drain_status`` accepts post-drain rows that landed in a
   non-ambiguous terminal state (``completed``/``failed``/``terminated``/
   ``timed_out``) and rejects ``canceled``. At post-drain read time a
@@ -20,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -52,6 +49,7 @@ from tests.unit.ember_test_helpers import (
     settle_cancelled_tools,
     stamping_browser_manager,
     stop_activity_renewer,
+    terminal_extraction_block,
 )
 
 
@@ -71,26 +69,6 @@ class _FakeService:
 
 
 @pytest.mark.asyncio
-async def test_cancel_helper_cancels_task_and_writes_conditional_cancel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.forge import app as forge_app
-
-    service = _FakeService()
-    monkeypatch.setattr(forge_app, "WORKFLOW_SERVICE", service)
-
-    async def long_running() -> None:
-        await asyncio.sleep(60)
-
-    run_task = asyncio.create_task(long_running())
-
-    await _cancel_run_task_if_not_final(run_task, workflow_run_id="wr_1")
-
-    assert run_task.cancelled() or run_task.done()
-    assert service.mark_calls == ["wr_1"]
-
-
-@pytest.mark.asyncio
 async def test_cancel_helper_does_not_raise_on_mark_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -101,6 +79,7 @@ async def test_cancel_helper_does_not_raise_on_mark_failure(
     service = _FakeService()
     service.raise_on_mark = RuntimeError("DB is down")
     monkeypatch.setattr(forge_app, "WORKFLOW_SERVICE", service)
+    monkeypatch.setattr(run_execution, "_safe_read_workflow_run", AsyncMock(return_value=None))
 
     async def long_running() -> None:
         await asyncio.sleep(60)
@@ -108,80 +87,8 @@ async def test_cancel_helper_does_not_raise_on_mark_failure(
     run_task = asyncio.create_task(long_running())
 
     # Must not raise despite the mark raising.
-    await _cancel_run_task_if_not_final(run_task, workflow_run_id="wr_2")
-
-
-@pytest.mark.asyncio
-async def test_cancel_helper_handles_already_completed_run_task(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When run_task has already finished (natural completion), the helper
-    should still issue the conditional cancel — it is a no-op at the DB layer
-    if the row is already terminal, so the result is harmless."""
-    from skyvern.forge import app as forge_app
-
-    service = _FakeService()
-    monkeypatch.setattr(forge_app, "WORKFLOW_SERVICE", service)
-
-    async def quick() -> None:
-        return
-
-    run_task = asyncio.create_task(quick())
-    await run_task
-
-    await _cancel_run_task_if_not_final(run_task, workflow_run_id="wr_3")
-    assert service.mark_calls == ["wr_3"]
-
-
-@pytest.mark.asyncio
-async def test_sdk_style_wait_for_timeout_does_not_leak_background_work(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exercises the production failure mode: the OpenAI Agents SDK wraps the
-    tool coroutine in ``asyncio.wait_for(..., timeout=N)`` and cancels it on
-    timeout. Our CancelledError branch must cancel ``run_task`` through the
-    helper so no orphan work is left behind."""
-    from skyvern.forge import app as forge_app
-
-    service = _FakeService()
-    monkeypatch.setattr(forge_app, "WORKFLOW_SERVICE", service)
-
-    run_task_ref: dict[str, asyncio.Task] = {}
-    workflow_work_completed = asyncio.Event()
-
-    async def tool_body() -> None:
-        async def workflow_body() -> None:
-            try:
-                await asyncio.sleep(60)
-            except asyncio.CancelledError:
-                workflow_work_completed.set()
-                raise
-
-        run_task = asyncio.create_task(workflow_body())
-        run_task_ref["run_task"] = run_task
-        try:
-            # Simulate the inner poll loop.
-            while True:
-                await asyncio.sleep(0.05)
-        except asyncio.CancelledError:
-            try:
-                await asyncio.shield(_cancel_run_task_if_not_final(run_task, workflow_run_id="wr_sdk"))
-            except asyncio.CancelledError:
-                # Detached fallback mirror of the production path.
-                fallback = asyncio.ensure_future(_cancel_run_task_if_not_final(run_task, workflow_run_id="wr_sdk"))
-                await asyncio.wait_for(asyncio.shield(fallback), timeout=5.0)
-            raise
-
-    tool_task = asyncio.ensure_future(tool_body())
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(tool_task, timeout=0.2)
-
-    # Workflow's CancelledError handler should have fired via our helper.
-    await asyncio.wait_for(workflow_work_completed.wait(), timeout=1.0)
-
-    assert "run_task" in run_task_ref
-    assert run_task_ref["run_task"].cancelled() or run_task_ref["run_task"].done()
-    assert service.mark_calls == ["wr_sdk"]
+    await _cancel_run_task_if_not_final(run_task, "wr_2", "org-1", None)
+    assert run_task.cancelled()
 
 
 # ---------------------------------------------------------------------------
@@ -246,12 +153,6 @@ def test_trusted_post_drain_rejects_non_final_statuses(status: str) -> None:
     assert _trusted_post_drain_status(run) is None
 
 
-def test_trusted_post_drain_handles_missing_row() -> None:
-    """A missing row (DB read returned None) is treated the same as a
-    non-final row: no trusted status, caller emits the timeout error."""
-    assert _trusted_post_drain_status(None) is None
-
-
 async def _build_test_under_backstop(
     ctx: EmberContext, fire_when: asyncio.Event, block_labels: tuple[str, ...] = ("extract_heading",), **run: Any
 ) -> None:
@@ -268,6 +169,183 @@ async def _build_test_under_backstop(
             await _run_blocks_and_collect_debug({"block_labels": list(block_labels), "parameters": {}}, ctx, **run)
         finally:
             trigger.cancel()
+
+
+class _InlineRun:
+    """An inline test run whose ``script`` moves the shared row, takes page actions, and sends its webhook last."""
+
+    def __init__(self, owned: OwnedRunRow, script: Callable[[_InlineRun], Awaitable[None]]) -> None:
+        self.owned = owned
+        self.row = owned.row
+        self.actions = 0
+        self.webhook_result: str | None = None
+        self.reached = asyncio.Event()
+        self.receiver_answers = asyncio.Event()
+        self.task: asyncio.Task[Any] | None = None
+
+        async def _execute(**_kwargs: object) -> None:
+            self.task = asyncio.current_task()
+            await script(self)
+
+        forge_app.WORKFLOW_SERVICE.execute_workflow = _execute
+
+    async def act(self, times: int) -> None:
+        for _ in range(times):
+            self.actions += 1
+            await asyncio.sleep(0.001)
+
+    async def clean_up_and_send_webhook(self) -> None:
+        self.reached.set()
+        await self.receiver_answers.wait()
+        self.webhook_result = "delivered"
+
+
+async def _inline_run(
+    monkeypatch: pytest.MonkeyPatch,
+    script: Callable[[_InlineRun], Awaitable[None]],
+    *,
+    any_outcome_block: bool = False,
+    poll_seconds: float = 0,
+) -> tuple[_InlineRun, asyncio.Task[Any]]:
+    harness = await install_run_blocks_harness(
+        monkeypatch, workflow_yaml=HANDBACK_WORKFLOW_YAML, polled_status="running"
+    )
+    monkeypatch.setattr(run_execution, "RUN_BLOCKS_POLL_INTERVAL_SECONDS", poll_seconds)
+    if any_outcome_block:
+        definition = harness["workflow"].workflow_definition
+        definition.finally_block_label = definition.blocks[-1].label
+    run = _InlineRun(OwnedRunRow(monkeypatch), script)
+    ctx = make_build_test_ctx(harness, monkeypatch)
+    tool = asyncio.create_task(
+        _run_blocks_and_collect_debug({"block_labels": ["extract_heading"], "parameters": {}}, ctx)
+    )
+    return run, tool
+
+
+async def _stop(monkeypatch: pytest.MonkeyPatch, tool: asyncio.Task[Any], *, twice: bool) -> None:
+    """Cancel the tool; ``twice`` lands the second cancel while the first one still reads the run's status."""
+    if not twice:
+        tool.cancel()
+        return
+    reading, release = asyncio.Event(), asyncio.Event()
+    read = run_execution._safe_read_workflow_run
+
+    async def _slow_read(*args: Any, **kwargs: Any) -> Any:
+        reading.set()
+        await release.wait()
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(run_execution, "_safe_read_workflow_run", _slow_read)
+    tool.cancel()
+    await reading.wait()
+    tool.cancel()
+    await _settled(tool)
+    release.set()
+    await settle_cancelled_tools()
+
+
+async def _settled(task: asyncio.Task[Any]) -> None:
+    await asyncio.wait_for(asyncio.wait((task,)), timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["poll", "stop", "stop_twice"])
+@pytest.mark.parametrize("status", ["completed", "failed", "timed_out"])
+async def test_a_run_that_ended_still_delivers_its_webhook(
+    monkeypatch: pytest.MonkeyPatch, status: str, ended_by: str
+) -> None:
+    """Bug: cancelling the run's task once its row is final, which drops the webhook and the rest of cleanup."""
+
+    async def _script(run: _InlineRun) -> None:
+        run.row.status = WorkflowRunStatus(status)
+        await run.clean_up_and_send_webhook()
+
+    # A long interval makes Stop land before any poll has seen the final row.
+    run, tool = await _inline_run(monkeypatch, _script, poll_seconds=0 if ended_by == "poll" else 60)
+    if ended_by != "poll":
+        await run.reached.wait()
+        await _stop(monkeypatch, tool, twice=ended_by == "stop_twice")
+    await _settled(tool)
+    assert run.webhook_result is None and not run.task.done()
+
+    run.receiver_answers.set()
+    await _settled(run.task)
+    assert run.webhook_result == "delivered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["stop_while_running", "stop_twice", "canceled_elsewhere", "stop_before_any_outcome_block"]
+)
+async def test_a_run_that_may_still_act_takes_no_action_after_it_is_stopped(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Bug: treating any final row as finished work, which leaves a stopped run driving the website."""
+
+    async def _script(run: _InlineRun) -> None:
+        run.row.status = WorkflowRunStatus.failed if case == "stop_before_any_outcome_block" else run.row.status
+        run.reached.set()
+        await run.act(10_000)
+
+    run, tool = await _inline_run(
+        monkeypatch,
+        _script,
+        any_outcome_block=case == "stop_before_any_outcome_block",
+        poll_seconds=0 if case == "canceled_elsewhere" else 60,
+    )
+    await run.reached.wait()
+    if case == "canceled_elsewhere":
+        run.row.status = WorkflowRunStatus.canceled
+    else:
+        await _stop(monkeypatch, tool, twice=case == "stop_twice")
+    await _settled(tool)
+    await _settled(run.task)
+    actions = run.actions
+    await asyncio.sleep(0.05)
+
+    assert run.task.cancelled() and run.actions == actions < 10_000
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_finishes_its_any_outcome_block_before_the_test_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: trusting the moment a failed run is final before its any-outcome block sets it running again."""
+
+    async def _script(run: _InlineRun) -> None:
+        run.row.status = WorkflowRunStatus.failed
+        for _ in range(4):
+            run.owned.polled.clear()
+            await run.owned.polled.wait()
+        run.row.status = WorkflowRunStatus.running
+        await run.act(20)
+        ended_rows = AsyncMock(return_value=[terminal_extraction_block("completed")])
+        forge_app.DATABASE.observer.get_workflow_run_blocks = ended_rows
+        run.row.status = WorkflowRunStatus.failed
+        await run.clean_up_and_send_webhook()
+
+    run, tool = await _inline_run(monkeypatch, _script, any_outcome_block=True)
+    await _settled(tool)
+    assert run.actions == 20
+    run.receiver_answers.set()
+    await _settled(run.task)
+    assert run.webhook_result == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_a_finished_runs_cleanup_that_never_ends_is_cancelled_at_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug: no cap on the kept task, so a hung cleanup holds its browser session for the life of the server."""
+    monkeypatch.setattr(run_execution, "_FINISHED_RUN_CLEANUP_CAP_SECONDS", 0.05)
+
+    async def _script(run: _InlineRun) -> None:
+        run.row.status = WorkflowRunStatus.completed
+        await run.clean_up_and_send_webhook()
+
+    run, tool = await _inline_run(monkeypatch, _script)
+    await _settled(tool)
+    assert not run.task.done()
+    await _settled(run.task)
+    assert run.task.cancelled() and run.webhook_result is None
 
 
 @pytest.mark.asyncio

@@ -36,6 +36,7 @@ from skyvern.forge.sdk.ember.agent_context import CredentialOriginRecovery, Orig
 from skyvern.forge.sdk.ember.blocker_signal import CREDENTIAL_ORIGIN_RECOVERY_PENDING_REASON_CODE
 from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy
 from skyvern.forge.sdk.ember.context import EmberContext
+from skyvern.forge.sdk.ember.credential_pause import OneTimeCodeChallenge
 from skyvern.forge.sdk.ember.mcp_adapter import SkyvernOverlayMCPServer
 from skyvern.forge.sdk.ember.request_policy import (
     CREDENTIAL_BINDING_FACTS,
@@ -421,6 +422,9 @@ class _FakeLocator:
     def first(self) -> _FakeLocator:
         return _FakeLocator(self._page, self._selector, narrowed=True)
 
+    async def evaluate(self, _expression: str) -> dict[str, Any] | None:
+        return self._page.element_facts
+
     async def input_value(self) -> str:
         if not self._narrowed and self._page.selector_match_count > 1:
             raise RuntimeError("strict mode violation: locator resolved to 2 elements")
@@ -445,6 +449,7 @@ class _FakePage:
         self.read_calls: list[str] = []
         self.values: dict[str, str] = {}
         self.selector_match_count = 1
+        self.element_facts: dict[str, Any] | None = None
         self.click_calls: list[tuple[Any, ...]] = []
         self.click_kwargs: list[dict[str, Any]] = []
         self._fill_error = fill_error
@@ -1440,13 +1445,47 @@ class TestPublicToolCall:
         assert provisioned == ([True] if target == "debug" else [])
 
     @pytest.mark.asyncio
-    async def test_missing_authenticator_points_to_the_update_ask_in_the_browser_the_call_named(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("match_count", "max_length", "field_url", "document_after", "binds"),
+        [
+            (1, -1, _FIXTURE_LOGIN_URL, "doc-1", True),
+            (2, -1, _FIXTURE_LOGIN_URL, "doc-1", False),
+            (1, 1, _FIXTURE_LOGIN_URL, "doc-1", False),
+            (1, -1, _FIXTURE_LOGIN_URL, "doc-2", False),
+            (1, -1, "https://elsewhere.example.com/otp", "doc-1", False),
+        ],
+        ids=["bound", "ambiguous", "split_box", "document_replaced", "off_grant"],
+    )
+    async def test_missing_authenticator_points_to_an_update_ask_that_binds_only_one_live_code_field(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        match_count: int,
+        max_length: int,
+        field_url: str,
+        document_after: str,
+        binds: bool,
     ) -> None:
+        """A card offers a code for a field that is ambiguous, split, off-grant or replaced while it is read."""
         real_resolve = credential_fill_module._resolve_credential_fill_value
         page = _FakePage()
+        page.element_facts = {"tag": "input", "max_length": max_length, "url": field_url}
         _wire_impl(monkeypatch, page)
         monkeypatch.setattr(credential_fill_module, "_resolve_credential_fill_value", real_resolve)
+        code_field = {"id": "totpCode", "tag": "input", "probed": "id,name,placeholder,tag,test_id,type"}
+
+        async def probe(
+            _ctx: AgentContext, selector: str, *, fingerprint: bool
+        ) -> tuple[dict[str, Any], dict[str, str]]:
+            count = match_count if selector == "#totpCode" else 1
+            return {"selector_match_count": count}, dict(code_field) if fingerprint else {}
+
+        documents = iter(["doc-1", document_after])
+
+        async def document_id(_page: object) -> str:
+            return next(documents)
+
+        monkeypatch.setattr(credential_fill_module, "_probe_target_facts", probe)
+        monkeypatch.setattr(credential_fill_module, "get_observe_document_id", document_id)
         wire_credential_vault(
             monkeypatch,
             PasswordCredential(username=_FAKE_USERNAME, password=_FAKE_PASSWORD, totp=None),
@@ -1459,7 +1498,18 @@ class TestPublicToolCall:
         tool = next(t for t in tools_module.NATIVE_TOOLS if t.name == "fill_credential_field")
         payload = await tool.on_invoke_tool(
             ctx,
-            json.dumps({"selector": "#totpCode", "credential_id": "cred_123", "field": "totp", "target": "last_run"}),
+            json.dumps(
+                {
+                    "selector": "#totpCode",
+                    "credential_id": "cred_123",
+                    "field": "totp",
+                    "submit_selector": "#verifyButton",
+                    "target": "last_run",
+                }
+            ),
+        )
+        challenge = await credential_fill_module._bind_one_time_code_challenge(
+            ctx.context, "cred_123", "#totpCode", "#verifyButton"
         )
 
         result = json.loads(payload)
@@ -1468,6 +1518,16 @@ class TestPublicToolCall:
             credential_fill_module.MISSING_AUTHENTICATOR,
             "last_run",
         )
+        bound = OneTimeCodeChallenge(
+            credential_id="cred_123",
+            browser_session_id="pbs_debug",
+            origin="https://authenticationtest.com",
+            document_id="doc-1",
+            selector="#totpCode",
+            fingerprint=code_field,
+            submit_selector="#verifyButton",
+        )
+        assert (challenge == bound) if binds else isinstance(challenge, str)
         assert result["data"] == {
             "credential_id": "cred_123",
             "credential_name": "authtest simple",
@@ -1481,7 +1541,9 @@ class TestPublicToolCall:
         ctx = make_ember_context()
         ctx.credential_totp_update_asked = already_asked
 
-        result = credential_fill_module._missing_authenticator_fill_error(ctx, "cred_123", "authtest simple")
+        result = credential_fill_module._missing_authenticator_fill_error(
+            ctx, "cred_123", "authtest simple", selector="#totpCode", submit_selector=""
+        )
 
         assert result["update_ask"] == ("already_asked" if already_asked else "available")
 

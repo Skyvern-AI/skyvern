@@ -29,6 +29,7 @@ from skyvern.forge.log_redaction import (
     is_url_log_key,
     redact_sensitive_fields,
     strip_artifact_url_query,
+    strip_url_queries_in_printed_object,
     strip_url_query,
 )
 from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
@@ -124,6 +125,11 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /oauth/(?:token|consent|callback|session)$"),
     # Key connection saves carry an app's API key, which a malformed body would log unmasked.
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
+    # These answers hold their own credential: the path of a hosted payment session, or a machine's enrollment code.
+    re.compile(
+        r"^POST /(?:api/)?v1/(?:billing/(?:portal|checkout|change-tier|credit-packs|trial/charge/cancel)|checkout/.+"
+        r"|desktop-machines/enrollment-codes)$"
+    ),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
@@ -131,6 +137,12 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     # Account deletion confirmations carry the emailed single-use token.
     re.compile(
         r"^POST /(?:api/)?v1/(?:organizations/[^/]+/account-deletion|internal/account-deletion/[^/]+)/[^/]+/confirm$"
+    ),
+    # A trigger's body can hold a password. These cover the addresses without a route, also those where triggers used to
+    # be set up, because a request that 404s still logs its body.
+    re.compile(
+        r"^(?:POST|PUT|PATCH) /(?:api/)?v1/"
+        r"(?:triggers(?:/[^/]+)?|(?:[a-z]+-)+(?:sources|connections|bindings)(?:/.*)?)$"
     ),
     # Signed trigger events contain arbitrary caller-provided payloads.
     SIGNED_TRIGGER_RECEIVER_ENDPOINT,
@@ -141,23 +153,31 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     # after their routes go, because a POST that 404s still logs its body.
     re.compile(r"^POST /v1/(?:workflow/copilot|ember)/.+$"),
 )
+# These take an agent's definition or a text for one, and the answer to a refused request quotes it. The folder route
+# answers with the whole agent, too.
+_DEFINITION_ENDPOINT_PATTERNS = (
+    re.compile(r"^POST /(?:api/)?v1/workflows(?:/[^/]+)?(?:/validate)?$"),
+    re.compile(r"^PUT /(?:api/)?v1/workflows/[^/]+(?:/folder)?$"),
+    re.compile(r"^POST /(?:api/)?v1/(?:(?:prompts|suggest)/[^/]+|generate/task|feedback|utilities/curl-to-http)$"),
+)
 # Run routes carry the run's inputs and outputs, so their bodies are logged fail-closed: only ids, status, error
 # detail, timing and run settings keep their values, URLs keep only query names, and every other value is blanked.
 _RUN_PAYLOAD_ENDPOINT_PATTERNS = (
+    *_DEFINITION_ENDPOINT_PATTERNS,
     re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?run/(?:tasks|agents|workflows)(?:/.*)?$"),
     re.compile(r"^POST /api/v[12]/(?:otp-bound/)?tasks$"),
     re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?workflows/[^/]+/run$"),
     re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?workflows/runs/[^/]+/(?:retry|continue)$"),
     re.compile(r"^POST /(?:api/)?v1/sdk/run_action$"),
-    re.compile(r"^POST /(?:api/)?v1/scripts/[^/]+/run$"),
+    re.compile(r"^POST /(?:api/)?v1/scripts/[^/]+/(?:run|blocks|review)$"),
     re.compile(r"^POST /(?:api/)?v1/workflow_run_groups$"),
+    re.compile(r"^POST /(?:api/)?v1/desktop-machines/[^/]+/workflow-runs$"),
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/workflows/[^/]+/schedules(?:/.*)?$"),
     re.compile(r"^POST /(?:api/)?v1/webhook/trigger/[^/]+$"),
-    # Webhook replays return the run's delivered payload, and output summaries take and return run output.
+    # Webhook replays return the run's delivered payload.
     re.compile(r"^POST /(?:api/)?v1/(?:runs|tasks)/[^/]+/retry_webhook$"),
     # The removed /internal/test-webhook stays listed: a POST that 404s still logs its body.
     re.compile(r"^POST /(?:api/)?v1/internal/(?:runs/[^/]+/)?test-webhook$"),
-    re.compile(r"^POST /(?:api/)?v1/prompts/summarize-output$"),
 )
 _RUN_PAYLOAD_KEPT_KEYS = frozenset(
     {
@@ -555,12 +575,23 @@ def _is_sensitive_endpoint(request: Request) -> bool:
     )
 
 
-def _is_run_payload_endpoint(request: Request) -> bool:
+def _matches_endpoint(request: Request, patterns: tuple[re.Pattern[str], ...]) -> bool:
     # register_agent_route_aliases serves every /workflows route under /agents with the same handler, so the
     # patterns are matched against the /workflows spelling of the path.
     path = "/".join("workflows" if segment == "agents" else segment for segment in request.url.path.split("/"))
     endpoint = f"{request.method.upper()} {path.rstrip('/')}"
-    return any(pattern.fullmatch(endpoint) for pattern in _RUN_PAYLOAD_ENDPOINT_PATTERNS)
+    return any(pattern.fullmatch(endpoint) for pattern in patterns)
+
+
+def _is_run_payload_endpoint(request: Request) -> bool:
+    return _matches_endpoint(request, _RUN_PAYLOAD_ENDPOINT_PATTERNS)
+
+
+def _detail_quotes_text(request: Request, status_code: int | None) -> bool:
+    """Whether the ``detail`` of an answer can quote the page, a typed value or the definition that was refused."""
+    if request.url.path.rstrip("/").endswith("/sdk/run_action"):
+        return True
+    return status_code in (None, 400, 422) and _matches_endpoint(request, _DEFINITION_ENDPOINT_PATTERNS)
 
 
 def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = None) -> typing.Any:
@@ -616,20 +647,52 @@ def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> s
     return text
 
 
-def _redact_loggable_body(text: str, *, run_payload: bool = False) -> str:
+def _strip_url_queries(value: typing.Any, key: object = None) -> typing.Any:
+    if isinstance(value, str):
+        if is_url_log_key(key):
+            value = strip_url_query(value)
+        if "=" not in value and "://" not in value:
+            return value
+        # The "<" of a masked token would end the URL and keep what follows it.
+        return strip_url_queries_in_printed_object(value.replace("=<redacted>", "=redacted"))
+    if isinstance(value, dict):
+        return {_strip_url_queries(name): _strip_url_queries(item, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_strip_url_queries(item, key) for item in value]
+    return value
+
+
+def _parse_json_body(text: str) -> tuple[typing.Any, bool]:
+    has_repeated_field = False
+
+    def keep_last(pairs: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
+        nonlocal has_repeated_field
+        fields = dict(pairs)
+        has_repeated_field = has_repeated_field or len(fields) < len(pairs)
+        return fields
+
+    return json.loads(text, object_pairs_hook=keep_last), has_repeated_field
+
+
+def _redact_loggable_body(text: str, *, run_payload: bool = False, keep_detail: bool = True) -> str:
     try:
-        parsed = json.loads(text)
+        parsed, has_repeated_field = _parse_json_body(text)
     except (ValueError, TypeError):
         # ValueError also covers integers past the interpreter's digit limit, not only malformed JSON.
-        return REDACTED if run_payload else strip_artifact_url_query(text)
+        return REDACTED if run_payload else _strip_url_queries(strip_artifact_url_query(text))
     except RecursionError:
         return REDACTED
     try:
         if run_payload:
+            if not keep_detail and isinstance(parsed, dict) and "detail" in parsed:
+                parsed["detail"] = REDACTED
             # Always re-serialize: json.loads keeps only the last of duplicate keys, so the raw text can hold more.
-            return json.dumps(redact_sensitive_fields(_blank_run_payload_fields(_RUN_PAYLOAD_ROOT, parsed)))
-        redacted = redact_sensitive_fields(parsed)
-        return json.dumps(redacted) if redacted != parsed else text
+            blanked = _blank_run_payload_fields(_RUN_PAYLOAD_ROOT, parsed)
+            return json.dumps(_strip_url_queries(redact_sensitive_fields(blanked)))
+        # Fields first: cutting a URL can break JSON inside a string, and then its fields would stay unmasked.
+        redacted = _strip_url_queries(redact_sensitive_fields(parsed))
+        # Only the last value of a repeated field was checked, so the raw text can hold more.
+        return json.dumps(redacted) if has_repeated_field or redacted != parsed else text
     except RecursionError:
         # A body nested past the interpreter's limit must not turn the logged request into a 500.
         return REDACTED
@@ -641,7 +704,9 @@ def _is_loggable_content_type(content_type: str | None) -> bool:
     return any(content_type.startswith(prefix) for prefix in _LOGGABLE_CONTENT_TYPES)
 
 
-def _sanitize_response_body(request: Request, body_str: str | None, content_type: str | None) -> str:
+def _sanitize_response_body(
+    request: Request, body_str: str | None, content_type: str | None, status_code: int | None = None
+) -> str:
     if _is_sensitive_endpoint(request):
         return REDACTED
     if body_str is None:
@@ -650,7 +715,11 @@ def _sanitize_response_body(request: Request, body_str: str | None, content_type
         return ""
     if not _is_loggable_content_type(content_type):
         return _BINARY_PLACEHOLDER
-    text = _redact_loggable_body(body_str, run_payload=_is_run_payload_endpoint(request))
+    text = _redact_loggable_body(
+        body_str,
+        run_payload=_is_run_payload_endpoint(request),
+        keep_detail=not _detail_quotes_text(request, status_code),
+    )
     if len(text) > _MAX_BODY_LENGTH:
         return text[:_MAX_BODY_LENGTH] + "...[truncated]"
     return text
@@ -879,7 +948,7 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
     raw_response_body = await _get_response_body_str(response)
     _log_request(
         response.status_code,
-        _sanitize_response_body(request, raw_response_body, resp_content_type),
+        _sanitize_response_body(request, raw_response_body, resp_content_type, response.status_code),
         method=http_method,
         path=url_path,
         client_ip=client_ip,

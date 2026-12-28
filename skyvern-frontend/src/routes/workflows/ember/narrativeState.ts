@@ -503,7 +503,8 @@ export interface TurnNarrativeState {
       | "declined"
       | "signed_in"
       | "not_admitted"
-      | "user_message";
+      | "user_message"
+      | "code_submitted";
     credentialId: string | null;
     name?: string;
     siteAnswer?: CredentialSiteAnswer;
@@ -678,7 +679,8 @@ export function parseCredentialPause(
     outcome !== "declined" &&
     outcome !== "signed_in" &&
     outcome !== "not_admitted" &&
-    outcome !== "user_message"
+    outcome !== "user_message" &&
+    outcome !== "code_submitted"
   ) {
     return null;
   }

@@ -87,7 +87,7 @@ async def build_run_preview(
     principal = principal or get_request_principal()
     with browser_session_artifact_read(principal):
         payload = await _build_webhook_payload(organization_id=organization_id, run_id=run_id, principal=principal)
-    api_key = await _get_api_key(organization_id=organization_id)
+    api_key = await _get_signing_secret(organization_id=organization_id)
     signed_data = generate_skyvern_webhook_signature(payload=payload.payload, api_key=api_key)
     custom_headers = {}
     if payload.default_webhook_url:
@@ -112,9 +112,7 @@ async def replay_run_webhook(
     """
     Send the webhook payload for a run to either the stored URL or a caller-provided override.
 
-    If `api_key` is provided, it will be used to sign the webhook payload instead of looking up the organization's
-    API key from the database. This is useful for endpoints that authenticate with an API key and want the replay
-    signature to match the caller-provided key.
+    `api_key`, the caller's key, signs the replay unless the organization chose a webhook signing key.
     """
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
         workflow_run_id=run_id,
@@ -138,7 +136,7 @@ async def replay_run_webhook(
     principal = principal or get_request_principal()
     with browser_session_artifact_read(principal):
         payload = await _build_webhook_payload(organization_id=organization_id, run_id=run_id, principal=principal)
-    signing_key = api_key if api_key else await _get_api_key(organization_id=organization_id)
+    signing_key = await _get_signing_secret(organization_id=organization_id, caller_key=api_key)
     signed_data = generate_skyvern_webhook_signature(payload=payload.payload, api_key=signing_key)
 
     url_to_use: str | None = target_url if target_url else payload.default_webhook_url
@@ -442,11 +440,11 @@ async def _build_workflow_payload(
     )
 
 
-async def _get_api_key(organization_id: str) -> str:
-    api_key_obj = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
-    if not api_key_obj or not api_key_obj.token:
+async def _get_signing_secret(organization_id: str, caller_key: str | None = None) -> str:
+    secret = await app.DATABASE.organizations.resolve_webhook_signing_secret(organization_id, caller_key)
+    if not secret:
         raise MissingApiKey()
-    return api_key_obj.token
+    return secret
 
 
 async def _deliver_webhook(

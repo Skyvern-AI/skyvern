@@ -140,6 +140,8 @@ class Settings(BaseSettings):
     VIDEO_FINAL_SYNC_TIMEOUT_SECONDS: float = 750.0
     HAR_PATH: str | None = "./har"
     BROWSER_HAR_RECORDING_ENABLED: bool = True
+    # Ids of the organizations whose runs are recorded while the switch above is off.
+    BROWSER_HAR_RECORDING_FOR: list[str] = []
     LOG_PATH: str = "./log"
     TEMP_PATH: str = "./temp"
     DOWNLOAD_PATH: str = f"{REPO_ROOT_DIR}/downloads"

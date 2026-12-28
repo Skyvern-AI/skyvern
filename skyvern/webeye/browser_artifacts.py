@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -57,6 +57,10 @@ class ActionDownloadObservation(Protocol):
     when no owner accepts it.
     """
 
+    @property
+    def promoted_paths(self) -> Sequence[Path]:
+        """The files this observation itself put in a destination, also when the poll that did so then raised."""
+
     async def poll_and_materialize(
         self,
         *,
@@ -65,7 +69,9 @@ class ActionDownloadObservation(Protocol):
         is_new_output: Callable[[str], bool] | None = None,
         after_event: int = 0,
         hold_mismatched: Callable[[HeldDownloadCopy], bool] | None = None,
-    ) -> None: ...
+        accepts: Callable[[str], bool] | None = None,
+    ) -> None:
+        """``accepts`` names the only stored files this caller will take; the rest stay with the provider."""
 
 
 class ActionDownloadSource(Protocol):
@@ -128,6 +134,8 @@ class RecordingPrefixSnapshot(BaseModel):
 class BrowserArtifacts(BaseModel):
     video_artifacts: list[VideoArtifact] = []
     har_path: str | None = None
+    # None means a run has taken the recording.
+    _network_recording: bytes | None = PrivateAttr(default=b"")
     traces_dir: str | None = None
     browser_session_dir: str | None = None
     _credential_profile_writer: Literal["chrome", "msedge", "stealth-chromium"] | None = PrivateAttr(default=None)

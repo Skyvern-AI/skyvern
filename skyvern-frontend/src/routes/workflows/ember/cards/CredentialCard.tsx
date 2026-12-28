@@ -12,6 +12,7 @@ import { useDebounce } from "use-debounce";
 import { getClient } from "@/api/AxiosClient";
 import { isPasswordCredential, type CredentialApiResponse } from "@/api/types";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Command,
   CommandEmpty,
@@ -95,6 +96,8 @@ export interface CredentialRequiredFrame {
   credential_binding?: CredentialBinding | null;
   registration?: CredentialRegistrationDetails | null;
   site_question?: CredentialSiteQuestion | null;
+  one_time_code_offer?: boolean;
+  one_time_code_origin?: string | null;
   timestamp?: string;
 }
 
@@ -106,7 +109,8 @@ export type CredentialPauseOutcome =
   | "timeout"
   | "signed_in"
   | "not_admitted"
-  | "user_message";
+  | "user_message"
+  | "code_submitted";
 
 export interface CredentialPauseHistorical {
   outcome: CredentialPauseOutcome;
@@ -182,6 +186,8 @@ export interface CredentialCardProps {
   step?: CredentialStepPresentation;
   // Offered only when the card's browser is the one on screen, so the user signs in where the agent looks.
   signIn?: ManualSignInOffer;
+  // Offered beside signIn on an update card whose frame bound a code field in that browser.
+  oneTimeCode?: OneTimeCodeOffer;
   // Registration cards only: saves a server-generated password under the frame's username and name.
   onGenerate?: () => void;
   offerCredentials?: boolean;
@@ -224,6 +230,27 @@ export interface ManualSignInOffer {
   onStart: () => void;
   onDone: () => void;
 }
+
+export interface OneTimeCodeOffer {
+  busy: boolean;
+  // Set after an entry that did not sign in; the card then offers signing in yourself only.
+  failed?: "not_accepted" | "expired" | "unavailable" | "unknown";
+  onSubmit: (code: string) => Promise<void>;
+}
+
+const ONE_TIME_CODE_FAILURE_LINE: Record<
+  NonNullable<OneTimeCodeOffer["failed"]>,
+  string
+> = {
+  not_accepted:
+    "The page was still asking for a code after yours was typed, so it was cleared. Check the browser, or sign in yourself.",
+  expired:
+    "The page changed before the code was entered, so it was not used. Sign in yourself instead.",
+  unavailable:
+    "Skyvern could not enter the code, so it was not used. Sign in yourself instead.",
+  unknown:
+    "Skyvern could not confirm whether the code was used. Check the browser, or sign in yourself.",
+};
 
 const URL_MATCHED_UPDATE_WHY_LINE =
   "Ember chose this saved login because its saved URL matches this page. Updating it changes it everywhere it is used.";
@@ -879,6 +906,7 @@ function CredentialUpdateAsk({
   tray,
   step,
   signIn,
+  oneTimeCode,
 }: {
   frame: CredentialRequiredFrame;
   credentialId: string;
@@ -887,6 +915,7 @@ function CredentialUpdateAsk({
   tray?: AttentionTrayPresentation;
   step?: CredentialStepPresentation;
   signIn?: ManualSignInOffer;
+  oneTimeCode?: OneTimeCodeOffer;
 }) {
   const { remainingMs, expired } = useCountdown(frame.expires_at ?? "", true);
   const [rootRef, insideLiveRegion] = useInsideLiveRegion();
@@ -903,13 +932,18 @@ function CredentialUpdateAsk({
     : null;
   const status = credential ? "" : (loadFailure ?? "Loading saved login…");
   const signingIn = Boolean(signIn && frame.signing_in);
+  const disabled = expired || Boolean(oneTimeCode?.busy);
+  const codeFailure =
+    signIn && oneTimeCode?.failed
+      ? ONE_TIME_CODE_FAILURE_LINE[oneTimeCode.failed]
+      : "";
   const updateButton = (
     <Button
       type="button"
       size="sm"
       variant={signingIn ? "outline" : "default"}
       className={compactButtonClass()}
-      disabled={expired || !credential || !onUpdateCredential}
+      disabled={disabled || !credential || !onUpdateCredential}
       onClick={() => credential && onUpdateCredential?.(credential)}
     >
       {rejected ? "Update credential" : "Add 2FA method"}
@@ -964,6 +998,25 @@ function CredentialUpdateAsk({
               />,
             ]
           : []),
+        ...(codeFailure
+          ? [
+              <span
+                key="one-time-code-failed"
+                className="text-[11px] leading-relaxed text-muted-foreground"
+              >
+                {codeFailure}
+              </span>,
+            ]
+          : signIn && oneTimeCode && frame.one_time_code_offer
+            ? [
+                <OneTimeCodeEntry
+                  key="one-time-code"
+                  offer={oneTimeCode}
+                  origin={frame.one_time_code_origin ?? site}
+                  disabled={expired}
+                />,
+              ]
+            : []),
       ]}
       actions={
         <>
@@ -986,11 +1039,11 @@ function CredentialUpdateAsk({
             </Button>
           ) : null}
           {signIn ? (
-            <SignInMyselfButton signIn={signIn} disabled={expired} />
+            <SignInMyselfButton signIn={signIn} disabled={disabled} />
           ) : null}
         </>
       }
-      dismiss={skipDismiss(onSkip, expired)}
+      dismiss={skipDismiss(onSkip, disabled)}
       announcer={
         // Mounted for the card's lifetime so only its text changes; inside an outer live region
         // the visible status is already announced.
@@ -998,7 +1051,7 @@ function CredentialUpdateAsk({
           className="sr-only"
           role={insideLiveRegion ? undefined : "status"}
         >
-          {insideLiveRegion ? "" : status}
+          {insideLiveRegion ? "" : status || codeFailure}
         </span>
       }
     />
@@ -1394,6 +1447,13 @@ export function resolvedCredentialCopy(
             title: "Closed: you sent a message",
             meta: skipped.meta,
           };
+    case "code_submitted":
+      return {
+        tone: "done",
+        title: "Code entered in the live browser",
+        detail:
+          "Ember checks the page to see whether you are signed in. The code was not saved, and the saved login was not changed.",
+      };
     case "signed_in":
       return {
         tone: "done",
@@ -1509,6 +1569,7 @@ export function CredentialCard(props: Readonly<CredentialCardProps>) {
         tray={props.tray}
         step={props.step}
         signIn={props.signIn}
+        oneTimeCode={props.oneTimeCode}
       />
     );
   }
@@ -2079,6 +2140,59 @@ function SignInScopeLine({
     <span className="text-[11px] leading-relaxed text-muted-foreground">
       {`Signing in yourself works for this test. Later runs usually won't stay signed in — ${remedy} so every run can sign in.`}
     </span>
+  );
+}
+
+// The code lives only in this component's state and goes straight to the request; it is cleared once sent.
+function OneTimeCodeEntry({
+  offer,
+  origin,
+  disabled,
+}: {
+  offer: OneTimeCodeOffer;
+  origin: string;
+  disabled: boolean;
+}) {
+  const [code, setCode] = useState("");
+  // Authenticator apps show codes as "123 456"; the server refuses a code with any whitespace.
+  const trimmed = code.replace(/\s/g, "");
+  const longEnough = trimmed.replace(/[^\p{L}\p{N}]/gu, "").length >= 4;
+  const submit = async () => {
+    const sent = trimmed;
+    setCode("");
+    await offer.onSubmit(sent);
+  };
+  return (
+    <form
+      className="ph-no-capture flex min-w-0 flex-wrap items-center gap-2"
+      data-private
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (longEnough) void submit();
+      }}
+    >
+      <Input
+        type="password"
+        autoComplete="one-time-code"
+        aria-label={`One-time code for ${origin}`}
+        placeholder="Have a code? Enter it here"
+        maxLength={32}
+        className="ph-no-capture h-7 w-48 text-xs"
+        data-private
+        value={code}
+        disabled={disabled || offer.busy}
+        onChange={(event) => setCode(event.target.value)}
+      />
+      <Button
+        type="submit"
+        size="sm"
+        variant="outline"
+        className={compactButtonClass()}
+        disabled={disabled || offer.busy || !longEnough}
+      >
+        {offer.busy ? "Entering code…" : "Enter code"}
+      </Button>
+    </form>
   );
 }
 
