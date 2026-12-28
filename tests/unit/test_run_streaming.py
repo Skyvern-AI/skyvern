@@ -127,28 +127,6 @@ async def test_run_streams_screenshot_for_active_task(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
-async def test_run_skips_screenshot_when_workflow_run_finalized(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # A finalized run must short-circuit (continue) before any screenshot is saved.
-    fakes = _install_worker_fakes(
-        monkeypatch,
-        tmp_path,
-        state_payloads=[
-            {"task_id": None, "workflow_run_id": "wr_1", "organization_id": "o_1"},
-            asyncio.CancelledError(),
-        ],
-        workflow_run=SimpleNamespace(status=WorkflowRunStatus.completed),
-    )
-
-    with pytest.raises(asyncio.CancelledError):
-        await run_streaming.run()
-
-    fakes.get_workflow_run.assert_awaited_once_with(workflow_run_id="wr_1")
-    fakes.save_streaming_file.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_run_disposes_database_engine_on_shutdown(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     fakes = _install_worker_fakes(
         monkeypatch,

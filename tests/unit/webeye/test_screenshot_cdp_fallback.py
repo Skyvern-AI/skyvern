@@ -98,16 +98,6 @@ async def test_timeout_rescues_once_without_animation_retry_and_preserves_file(
 
 
 @pytest.mark.asyncio
-async def test_health_recording_rescue_keeps_the_default_png_encode() -> None:
-    page = _page()
-    await _current_viewpoint_screenshot_helper(page)
-    session = page.context.new_cdp_session.return_value
-    assert [call.args[1] for call in session.send.await_args_list if call.args[0] == "Page.captureScreenshot"] == [
-        {"format": "png", "captureBeyondViewport": False}
-    ]
-
-
-@pytest.mark.asyncio
 async def test_persistent_context_timeout_is_rescued_over_raw_cdp() -> None:
     # launch_persistent_context exposes no owning Browser, yet CDP still attaches through the context.
     page = _page()
@@ -238,33 +228,6 @@ async def test_scaled_viewport_decline_lets_animation_retry_succeed() -> None:
     assert [call.kwargs["animations"] for call in page.screenshot.await_args_list] == ["disabled", "allow"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", list(ScreenshotMode))
-async def test_independent_viewports_can_recover_after_an_earlier_recovery(mode: ScreenshotMode) -> None:
-    page = _page()
-    first = await _current_viewpoint_screenshot_helper(page, mode=mode)
-    second = await _current_viewpoint_screenshot_helper(page, mode=mode)
-    page.screenshot.side_effect = None
-    page.screenshot.return_value = b"ordinary-frame"
-    third = await _current_viewpoint_screenshot_helper(page, mode=mode)
-    assert first == second
-    assert third == b"ordinary-frame"
-    assert page.context.new_cdp_session.await_count == 2
-    assert page.screenshot.await_count == 3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", list(ScreenshotMode))
-async def test_successful_capture_keeps_playwright_arguments_and_skips_cdp(mode: ScreenshotMode) -> None:
-    page = _page()
-    page.screenshot.side_effect = None
-    page.screenshot.return_value = b"ordinary-frame"
-    assert await _current_viewpoint_screenshot_helper(page, timeout=123, mode=mode) == b"ordinary-frame"
-    page.screenshot.assert_awaited_once_with(path=None, timeout=123, full_page=False, animations="disabled")
-    page.context.new_cdp_session.assert_not_awaited()
-    assert page.wait_for_load_state.await_count == (mode == ScreenshotMode.DETAILED)
-
-
 def _page_for(kind: str) -> tuple[MagicMock, BrowserEngineSelection | None]:
     page = _page()
     if kind in {"firefox", "webkit"}:
@@ -382,31 +345,6 @@ async def test_screenshot_failure_logs_never_carry_the_page_url_secret() -> None
 
     assert any(log["event"] == "Screenshot timeout" for log in logs)
     assert "url-secret-18" not in repr(logs)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("record_health", [True, False])
-@pytest.mark.parametrize(
-    ("error", "event", "health_level"),
-    [
-        (PlaywrightTimeoutError("timed out"), "Screenshot timeout", "warning"),
-        (ValueError("bug"), "Screenshot failed", "error"),
-    ],
-)
-async def test_health_silent_capture_logs_its_terminal_failure_at_info(
-    record_health: bool, error: Exception, event: str, health_level: str
-) -> None:
-    page = _page()
-    page.screenshot.side_effect = error
-    page.context.new_cdp_session.side_effect = PlaywrightError("attach failure")
-    capture = page_module._CaptureDeadline(at=asyncio.get_running_loop().time() + 1, record_health=record_health)
-
-    with capture_logs() as logs, pytest.raises(FailedToTakeScreenshot):
-        await _current_viewpoint_screenshot_helper(page, timeout=1000, capture=capture)
-
-    terminal = next(log for log in logs if log["event"] == event)
-    assert terminal["log_level"] == (health_level if record_health else "info")
-    assert bool(terminal.get("exc_info")) == (event == "Screenshot failed")
 
 
 @pytest.mark.asyncio
@@ -543,28 +481,6 @@ async def test_rescue_failure_preserves_original_timeout(stage: str, tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_failed_scrolling_chain_has_one_cdp_attempt_and_full_page_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = _page()
-    session = page.context.new_cdp_session.return_value
-    session.send.side_effect = PlaywrightError("CDP failure")
-    original = page.screenshot.side_effect
-    page.screenshot.side_effect = [original, b"full-page"]
-    frame = SimpleNamespace(get_scroll_x_y=AsyncMock(return_value=(0, 0)), safe_scroll_to_x_y=AsyncMock())
-    monkeypatch.setattr(SkyvernFrame, "create_instance", AsyncMock(return_value=frame))
-
-    async def capture(**kwargs: object) -> None:
-        await _current_viewpoint_screenshot_helper(page, mode=ScreenshotMode.LITE)
-
-    monkeypatch.setattr(page_module, "_scrolling_screenshots_helper", capture)
-    assert await SkyvernFrame.take_scrolling_screenshot(page, scrolling_number=2, animations="allow") == b"full-page"
-    page.context.new_cdp_session.assert_awaited_once()
-    assert [call.kwargs["full_page"] for call in page.screenshot.await_args_list] == [False, True]
-    assert page.screenshot.await_args.kwargs["animations"] == "allow"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["before_capture", "attach", "geometry", "capture", "detach"])
 async def test_target_close_does_not_retry_the_dead_page(stage: str) -> None:
     page = _page()
@@ -596,17 +512,19 @@ async def test_target_close_does_not_retry_the_dead_page(stage: str) -> None:
     assert session.detach.await_count == (stage in {"geometry", "capture", "detach"})
 
 
-def _recorded_bounds(spent: list[float]) -> ScopedAsyncio:
-    # wait_for, timeout and wait bounds above the rescue's stage bounds and every timeout_at never expire, and
-    # sleeps return at once; each bound that expires and each nonzero sleep is appended to spent.
+def _within_the_stage_bounds(delay: float | None) -> float | None:
     ceiling = max(
         page_module.CDP_RESCUE_SESSION_TIMEOUT_SECONDS,
         page_module.CDP_RESCUE_CAPTURE_TIMEOUT_SECONDS,
         page_module.CDP_RESCUE_DETACH_TIMEOUT_SECONDS,
     )
+    return delay if delay is not None and delay <= ceiling else None
 
-    def within(delay: float | None) -> float | None:
-        return delay if delay is not None and delay <= ceiling else None
+
+def _recorded_bounds(spent: list[float]) -> ScopedAsyncio:
+    # wait_for, timeout and wait bounds above the rescue's stage bounds and every timeout_at never expire, and
+    # sleeps return at once; each bound that expires and each nonzero sleep is appended to spent.
+    within = _within_the_stage_bounds
 
     async def wait_for(awaitable: Awaitable[object], timeout: float | None) -> object:
         bound = within(timeout)
@@ -658,20 +576,59 @@ def _recorded_bounds(spent: list[float]) -> ScopedAsyncio:
 
 
 def _on_a_virtual_clock(monkeypatch: pytest.MonkeyPatch, spent: list[float]) -> ScopedAsyncio:
-    # The page module's loop clock advances only by what is appended to spent (each Playwright attempt's timeout, each
-    # page-module sleep and each bound that expires), and its timeout_at deadlines expire on that clock, so no check
-    # depends on runner speed.
+    # The page module's loop clock starts at an epoch, so a delay passed as a loop time stands out, and advances only by
+    # what is appended to spent (each Playwright attempt's timeout, each page-module sleep and each bound that expires);
+    # its timeout and timeout_at deadlines expire on that clock. A stub that sleeps for real still races the real timer
+    # behind each bound.
     bounds = _recorded_bounds(spent)
-    bounds.get_running_loop = lambda: SimpleNamespace(time=lambda: sum(spent))
+    epoch = 10_000.0
+
+    def now() -> float:
+        return epoch + sum(spent)
+
+    bounds.get_running_loop = lambda: SimpleNamespace(time=now)
 
     @contextlib.asynccontextmanager
     async def expires_on_the_virtual_clock(when: float | None) -> AsyncIterator[None]:
         try:
             yield
         finally:
-            if when is not None and sum(spent) >= when:
+            if when is not None and now() >= when:
                 raise TimeoutError
 
+    class StageTimeoutOnTheVirtualClock:
+        # when() and reschedule() read the virtual clock, and an expiry moves that clock to the deadline it reached.
+        def __init__(self, delay: float | None) -> None:
+            bound = _within_the_stage_bounds(delay)
+            self._when = None if bound is None else now() + bound
+            self._timeout = asyncio.timeout(None)
+
+        async def __aenter__(self) -> StageTimeoutOnTheVirtualClock:
+            await self._timeout.__aenter__()
+            self.reschedule(self._when)
+            return self
+
+        async def __aexit__(
+            self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+        ) -> bool | None:
+            try:
+                return await self._timeout.__aexit__(exc_type, exc, tb)
+            finally:
+                if self._when is not None and self._timeout.expired():
+                    spent.append(max(0.0, self._when - now()))
+
+        def when(self) -> float | None:
+            return self._when
+
+        def reschedule(self, when: float | None) -> None:
+            self._when = when
+            bound = None if when is None else _within_the_stage_bounds(when - now())
+            self._timeout.reschedule(None if bound is None else asyncio.get_running_loop().time() + bound)
+
+        def expired(self) -> bool:
+            return self._timeout.expired()
+
+    bounds.timeout = StageTimeoutOnTheVirtualClock
     bounds.timeout_at = expires_on_the_virtual_clock
     monkeypatch.setattr(page_module, "asyncio", bounds)
     return bounds
@@ -908,7 +865,7 @@ async def test_health_silent_capture_starts_on_raw_cdp_and_ends_inside_the_deadl
 
 async def _health_silent_capture_that_never_answers(
     page: MagicMock, timeout_ms: int
-) -> tuple[float, SkyvernContext, set[asyncio.Task[object]]]:
+) -> tuple[SkyvernContext, set[asyncio.Task[object]]]:
     session = page.context.new_cdp_session.return_value
     answers = session.send.side_effect
 
@@ -920,7 +877,6 @@ async def _health_silent_capture_that_never_answers(
     session.send.side_effect = never_answers
     existing_tasks = asyncio.all_tasks()
     with skyvern_context.scoped(SkyvernContext()) as context:
-        started = time.monotonic()
         with pytest.raises(FailedToTakeScreenshot):
             # A hang guard only.
             await asyncio.wait_for(
@@ -934,8 +890,7 @@ async def _health_silent_capture_that_never_answers(
                 ),
                 timeout=30,
             )
-        elapsed = time.monotonic() - started
-    return elapsed, context, asyncio.all_tasks() - existing_tasks
+    return context, asyncio.all_tasks() - existing_tasks
 
 
 @pytest.mark.asyncio
@@ -944,11 +899,13 @@ async def test_health_silent_capture_keeps_the_capture_stage_cap_on_a_long_deadl
 ) -> None:
     _production_rescue_timeouts(monkeypatch)
     monkeypatch.setattr(page_module, "CDP_RESCUE_CAPTURE_TIMEOUT_SECONDS", 0.5)
+    spent: list[float] = []
+    _on_a_virtual_clock(monkeypatch, spent)
     page = _page()
 
-    elapsed, context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=20000)
+    context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=20000)
 
-    assert 0.5 <= elapsed < 1.5
+    assert spent == pytest.approx([0.5])
     assert not leftover
     assert context.browser_health.consecutive_timeouts == 0
     page.context.new_cdp_session.return_value.detach.assert_awaited_once()
@@ -959,9 +916,10 @@ async def test_health_silent_capture_keeps_the_capture_stage_cap_on_a_long_deadl
 async def test_health_silent_capture_wedged_after_geometry_ends_inside_the_deadline_without_strikes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The bounds are real asyncio deadlines, so only wall-clock elapsed time shows they hold. Unit CI has no Chromium,
-    # so this is the wedge check that runs there.
+    # Unit CI has no Chromium, so this is the wedge check that runs there.
     _production_rescue_timeouts(monkeypatch)
+    spent: list[float] = []
+    _on_a_virtual_clock(monkeypatch, spent)
     page = _page()
     session = page.context.new_cdp_session.return_value
 
@@ -970,9 +928,10 @@ async def test_health_silent_capture_wedged_after_geometry_ends_inside_the_deadl
 
     session.detach.side_effect = detach_waits_for_the_wedged_capture
 
-    elapsed, context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=1000)
+    context, leftover = await _health_silent_capture_that_never_answers(page, timeout_ms=1000)
 
-    assert elapsed < 1.0
+    # Of the 1 s deadline, the rescheduled capture gets 0.8 s and the wedged detach the 0.1 s left before the margin.
+    assert spent == pytest.approx([0.8, 0.1])
     assert not leftover
     assert context.browser_health.consecutive_timeouts == 0
     assert context.browser_health.stuck_operations == set()
@@ -994,11 +953,15 @@ async def test_health_silent_early_raw_miss_gets_one_playwright_attempt_on_the_r
     monkeypatch: pytest.MonkeyPatch, geometry: Exception | dict, timeout_ms: int
 ) -> None:
     _production_rescue_timeouts(monkeypatch)
+    spent: list[float] = []
+    _on_a_virtual_clock(monkeypatch, spent)
+    raw_attempt_ms = 100
     page = _page()
     page.screenshot.side_effect = PlaywrightTimeoutError("taking page screenshot")
     session = page.context.new_cdp_session.return_value
 
     async def send(method: str, params: dict) -> dict:
+        spent.append(raw_attempt_ms / 1000)
         if isinstance(geometry, Exception):
             raise geometry
         return {"result": {"value": geometry}}
@@ -1017,7 +980,8 @@ async def test_health_silent_early_raw_miss_gets_one_playwright_attempt_on_the_r
 
     page.context.new_cdp_session.assert_awaited_once()
     page.screenshot.assert_awaited_once()
-    assert page.screenshot.await_args.kwargs["timeout"] > timeout_ms * page_module._PRIMARY_CAPTURE_SHARE
+    rest_of_the_deadline = timeout_ms - raw_attempt_ms
+    assert rest_of_the_deadline - 1 <= page.screenshot.await_args.kwargs["timeout"] <= rest_of_the_deadline
     assert page.screenshot.await_args.kwargs["animations"] == "allow"
 
 

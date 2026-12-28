@@ -14,6 +14,8 @@ class OnePasswordCredentialParameter(UniversalBaseModel):
     workflow_id: str
     vault_id: str
     item_id: str
+    totp_field_name: typing.Optional[str] = None
+    totp_identifier: typing.Optional[str] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

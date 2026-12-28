@@ -19,6 +19,12 @@ class WorkflowCreateYamlRequest(UniversalBaseModel):
     totp_verification_url: typing.Optional[str] = None
     totp_identifier: typing.Optional[str] = None
     persist_browser_session: typing.Optional[bool] = None
+    reuse_browser_session: typing.Optional[bool] = None
+    mask_secrets: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Mask secret values across this workflow's runs. A new workflow defaults to true; on PUT updates, omission keeps the stored value. With this off, stored text artifacts (page HTML, element trees, LLM prompts and responses, logs and network logs) are still scrubbed of known secret values of 8 or more characters. With it on, shorter secret values are scrubbed too, secrets are hidden while they are typed (screenshots, recordings, live view), and they are redacted from LLM-bound text and failure reasons.
+    """
+
     pin_saved_session_ip: typing.Optional[bool] = None
     browser_profile_id: typing.Optional[str] = None
     browser_profile_key: typing.Optional[str] = None
@@ -31,6 +37,11 @@ class WorkflowCreateYamlRequest(UniversalBaseModel):
     cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     status: typing.Optional[WorkflowStatus] = None
     run_with: typing.Optional[str] = None
+    browser_type: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Browser engine for runs of this workflow, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). A workflow-run setting overrides this. Null means the system default.
+    """
+
     ai_fallback: typing.Optional[bool] = None
     cache_key: typing.Optional[str] = None
     adaptive_caching: typing.Optional[bool] = None

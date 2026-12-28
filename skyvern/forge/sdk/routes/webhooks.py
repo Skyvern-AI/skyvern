@@ -1,12 +1,7 @@
-import asyncio
-from time import perf_counter
-
-import httpx
 import structlog
 from fastapi import Depends, HTTPException, status
 
 from skyvern.exceptions import (
-    BlockedHost,
     MissingApiKey,
     MissingWebhookTarget,
     SkyvernHTTPException,
@@ -14,178 +9,96 @@ from skyvern.exceptions import (
     WebhookReplayError,
     WorkflowRunNotFound,
 )
-from skyvern.forge import app
-from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.agent_functions import record_request_audit_event
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.schemas.webhooks import (
     RunWebhookPreviewResponse,
     RunWebhookReplayRequest,
     RunWebhookReplayResponse,
-    TestWebhookRequest,
-    TestWebhookResponse,
+    UpdateWebhookHeadersRequest,
+    WebhookHeadersResponse,
+)
+from skyvern.services.webhook_headers import (
+    InvalidWebhookHeaders,
+    UnreadableWebhookHeaders,
+    set_organization_webhook_headers,
 )
 from skyvern.services.webhook_service import (
+    UNREADABLE_HEADERS_DETAIL,
     build_run_preview,
-    build_sample_task_payload,
-    build_sample_workflow_run_payload,
+    get_webhook_headers_for_api,
     replay_run_webhook,
 )
-from skyvern.utils.url_validators import pinned_ip_client, validate_fetch_url_with_resolved_ips
+from skyvern.utils.secret_headers import UnresolvedMaskedHeader, mask_header_values
 
 LOG = structlog.get_logger()
 
 
-@legacy_base_router.post(
-    "/internal/test-webhook",
-    tags=["Internal"],
-    description="Test a webhook endpoint by sending a sample payload",
-    summary="Test webhook endpoint",
-    include_in_schema=False,
+@base_router.get(
+    "/webhooks/headers",
+    tags=["Runs"],
+    summary="Get webhook headers",
+    description="List the origins and custom headers for run webhooks. Each saved value appears as ***.",
+    response_model=WebhookHeadersResponse,
+    responses={
+        200: {"description": "The organization's webhook origins and masked headers."},
+        409: {"description": UNREADABLE_HEADERS_DETAIL},
+    },
+    openapi_extra={"x-fern-sdk-method-name": "get_webhook_headers"},
 )
-@base_router.post(
-    "/internal/test-webhook",
-    tags=["Internal"],
-    description="Test a webhook endpoint by sending a sample payload",
-    summary="Test webhook endpoint",
-    include_in_schema=False,
+@base_router.get("/webhooks/headers/", include_in_schema=False)
+async def get_webhook_headers(
+    current_org: Organization = Depends(org_auth_service.get_current_org),  # noqa: B008
+) -> WebhookHeadersResponse:
+    config = await get_webhook_headers_for_api(current_org.organization_id)
+    return WebhookHeadersResponse(origins=config.origins, headers=mask_header_values(config.headers) or {})
+
+
+@base_router.put(
+    "/webhooks/headers",
+    tags=["Runs"],
+    summary="Update webhook headers",
+    description=(
+        "Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. "
+        "The stored configuration can use up to 1,800 bytes. API key access requires a full-access key."
+    ),
+    response_model=WebhookHeadersResponse,
+    responses={
+        200: {"description": "The updated origins and masked headers."},
+        403: {"description": "The caller cannot update organization settings."},
+        422: {"description": "Invalid webhook headers or origins."},
+    },
+    openapi_extra={"x-fern-sdk-method-name": "update_webhook_headers"},
 )
-async def test_webhook(
-    request: TestWebhookRequest,
-    current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> TestWebhookResponse:
-    """
-    Test a webhook endpoint by sending a sample signed payload.
-
-    This endpoint allows users to:
-    - Validate their webhook receiver can be reached
-    - Test HMAC signature verification
-    - See the exact headers and payload format Skyvern sends
-
-    The endpoint respects SSRF protection (BLOCKED_HOSTS, private IPs) and will return
-    a helpful error message if the URL is blocked.
-    """
-    start_time = perf_counter()
-
-    # Validate the URL (raises BlockedHost or SkyvernHTTPException for invalid URLs)
+@base_router.put("/webhooks/headers/", include_in_schema=False)
+async def update_webhook_headers(
+    request: UpdateWebhookHeadersRequest,
+    current_org: Organization = Depends(org_auth_service.get_current_org),  # noqa: B008
+    _request_authorization: None = Depends(require_request_actions(frozenset({"organization.settings.update"}))),
+) -> WebhookHeadersResponse:
     try:
-        validated_url, resolved_ips = await asyncio.to_thread(validate_fetch_url_with_resolved_ips, request.webhook_url)
-    except BlockedHost as exc:
-        return TestWebhookResponse(
-            status_code=None,
-            latency_ms=0,
-            response_body="",
-            headers_sent={},
-            error=(
-                f"{exc} It is either blocked by SSRF protection or could not be resolved. "
-                "Add the host to ALLOWED_HOSTS to test internal endpoints or use an external receiver "
-                "such as webhook.site or requestbin.com."
-            ),
+        config, changed = await set_organization_webhook_headers(
+            current_org.organization_id, request.origins, request.headers
         )
-    except SkyvernHTTPException as exc:
-        error_message = getattr(exc, "message", None) or "Invalid webhook URL. Use http(s) and a valid host."
-        return TestWebhookResponse(
-            status_code=None,
-            latency_ms=0,
-            response_body="",
-            headers_sent={},
-            error=error_message,
+    except UnreadableWebhookHeaders:
+        raise HTTPException(
+            status_code=422, detail="The saved webhook headers cannot be read. Send every header value again."
+        ) from None
+    except (InvalidWebhookHeaders, UnresolvedMaskedHeader) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if changed:
+        await record_request_audit_event(
+            current_org.organization_id,
+            "organization.settings.update",
+            "organization",
+            current_org.organization_id,
+            changed_fields=("webhook_headers",),
         )
-    except Exception as exc:  # pragma: no cover - defensive guard
-        LOG.exception("Error validating webhook URL", error=str(exc), webhook_url=request.webhook_url)
-        return TestWebhookResponse(
-            status_code=None,
-            latency_ms=0,
-            response_body="",
-            headers_sent={},
-            error="Unexpected error while validating the webhook URL.",
-        )
-
-    # Build the sample payload based on run type
-    try:
-        if request.run_type == "task":
-            payload = build_sample_task_payload(run_id=request.run_id)
-        else:  # workflow_run
-            payload = build_sample_workflow_run_payload(run_id=request.run_id)
-    except Exception as e:
-        LOG.exception("Error building sample payload", error=str(e), run_type=request.run_type)
-        return TestWebhookResponse(
-            status_code=None,
-            latency_ms=0,
-            response_body="",
-            headers_sent={},
-            error=f"Failed to build sample payload: {str(e)}",
-        )
-
-    # Get the organization's API key to sign the webhook
-    # For testing, we use a placeholder if no API key is available
-    api_key_obj = await app.DATABASE.organizations.get_valid_org_auth_token(
-        current_org.organization_id,
-        OrganizationAuthTokenType.api.value,
-    )
-    api_key = api_key_obj.token if api_key_obj else "test_api_key_placeholder"
-
-    signed_data = generate_skyvern_webhook_signature(payload=payload, api_key=api_key)
-
-    # Send the webhook request
-    status_code = None
-    response_body = ""
-    error = None
-
-    try:
-        async with pinned_ip_client(resolved_ips) as client:
-            response = await client.post(
-                validated_url,
-                content=signed_data.signed_payload,
-                headers=signed_data.headers,
-                timeout=httpx.Timeout(60.0),
-            )
-            status_code = response.status_code
-
-            # Capture first 2KB of response body
-            response_text = response.text
-            if len(response_text) > 2048:
-                response_body = response_text[:2048] + "\n... (truncated)"
-            else:
-                response_body = response_text
-
-    except httpx.TimeoutException:
-        error = "Request timed out after 60 seconds."
-        LOG.warning(
-            "Test webhook timeout",
-            organization_id=current_org.organization_id,
-            webhook_url=validated_url,
-        )
-    except httpx.NetworkError as exc:
-        error = f"Could not reach URL: {exc}"
-        LOG.warning(
-            "Test webhook network error",
-            organization_id=current_org.organization_id,
-            webhook_url=validated_url,
-            error=str(exc),
-        )
-    except Exception as exc:  # pragma: no cover - defensive guard
-        error = f"Unexpected error: {exc}"
-        LOG.error(
-            "Test webhook unexpected error",
-            organization_id=current_org.organization_id,
-            webhook_url=validated_url,
-            error=str(exc),
-            exc_info=True,
-        )
-
-    latency_ms = int((perf_counter() - start_time) * 1000)
-
-    return TestWebhookResponse(
-        status_code=status_code,
-        latency_ms=latency_ms,
-        response_body=response_body,
-        headers_sent=signed_data.headers,
-        error=error,
-    )
+    return WebhookHeadersResponse(origins=config.origins, headers=mask_header_values(config.headers) or {})
 
 
 @legacy_base_router.get(

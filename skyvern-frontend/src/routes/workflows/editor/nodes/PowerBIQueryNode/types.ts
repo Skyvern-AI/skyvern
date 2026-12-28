@@ -24,7 +24,7 @@ export const powerBIQueryNodeDefaultData: PowerBIQueryNodeData = {
   continueOnFailure: false,
   editable: true,
   model: null,
-  credentialSource: "nango",
+  credentialSource: "native",
   connectionId: "",
   datasetId: "",
   query: "",

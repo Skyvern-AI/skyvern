@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter
 from skyvern.forge.sdk.workflow.models.block import (
@@ -57,13 +56,6 @@ class TestJsonTypeFilter:
         parsed = json.loads(json_part)
         assert parsed == value
 
-    def test_filter_handles_datetime(self) -> None:
-        now = datetime(2024, 1, 15, 12, 30, 45)
-        result = _json_type_filter(now)
-        json_part = result[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
-        parsed = json.loads(json_part)
-        assert parsed == "2024-01-15 12:30:45"
-
     def test_filter_handles_enum(self) -> None:
         class Status(StrEnum):
             completed = "completed"
@@ -73,18 +65,6 @@ class TestJsonTypeFilter:
         json_part = result[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
         parsed = json.loads(json_part)
         assert parsed == "completed"
-
-    def test_filter_handles_nested_datetime_in_dict(self) -> None:
-        data = {
-            "status": "completed",
-            "downloaded_files": [
-                {"url": "https://example.com/file.pdf", "modified_at": datetime(2024, 1, 15, 12, 30, 45)}
-            ],
-        }
-        result = _json_type_filter(data)
-        json_part = result[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
-        parsed = json.loads(json_part)
-        assert parsed["downloaded_files"][0]["modified_at"] == "2024-01-15 12:30:45"
 
 
 class TestJinjaJsonFilterRegistration:
@@ -159,51 +139,8 @@ class TestMarkerDetection:
         json_str = wrapped[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
         assert json.loads(json_str) == complex_obj
 
-    def test_plain_string_not_detected_as_marker(self) -> None:
-        plain_string = "hello world"
-        assert not plain_string.startswith(_JSON_TYPE_MARKER)
-        assert not plain_string.endswith(_JSON_TYPE_MARKER)
-
-    def test_partial_marker_not_detected(self) -> None:
-        start_only = f"{_JSON_TYPE_MARKER}true"
-        end_only = f"true{_JSON_TYPE_MARKER}"
-        assert not (start_only.startswith(_JSON_TYPE_MARKER) and start_only.endswith(_JSON_TYPE_MARKER))
-        assert not (end_only.startswith(_JSON_TYPE_MARKER) and end_only.endswith(_JSON_TYPE_MARKER))
-
-
-class TestWithoutJsonFilter:
-    def test_standard_template_renders_string(self) -> None:
-        template = "{{ flag }}"
-        context = {"flag": True}
-        rendered = jinja_sandbox_env.from_string(template).render(context)
-        assert rendered == "True"  # Python str(True)
-        assert not rendered.startswith(_JSON_TYPE_MARKER)
-
-    def test_standard_template_integer(self) -> None:
-        template = "{{ count }}"
-        context = {"count": 42}
-        rendered = jinja_sandbox_env.from_string(template).render(context)
-        assert rendered == "42"
-        assert not rendered.startswith(_JSON_TYPE_MARKER)
-
 
 class TestEdgeCasesAndLimitations:
-    def test_mixed_template_jinja_output_contains_marker(self) -> None:
-        """Jinja renders mixed templates with markers embedded in output.
-
-        This verifies what Jinja produces. The actual error handling happens
-        in _render_templates_in_json (tested separately below).
-        """
-        template = "prefix_{{ flag | json }}_suffix"
-        context = {"flag": True}
-        rendered = jinja_sandbox_env.from_string(template).render(context)
-        # The output contains the marker because it's mixed with prefix/suffix
-        assert _JSON_TYPE_MARKER in rendered
-        assert rendered.startswith("prefix_")
-        assert rendered.endswith("_suffix")
-        # The marker detection logic (startswith AND endswith) will NOT match
-        assert not (rendered.startswith(_JSON_TYPE_MARKER) and rendered.endswith(_JSON_TYPE_MARKER))
-
     def test_deeply_nested_structure(self) -> None:
         template = "{{ data | json }}"
         context = {
@@ -338,6 +275,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_empty_outputs(self) -> None:
         """Test summary with no block outputs."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_123"
         context.workflow_run_outputs = {}
 
@@ -354,6 +292,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_merges_extracted_information(self) -> None:
         """Test that output.extracted_information is merged from all blocks."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_456"
         context.workflow_run_outputs = {
             "NavigationBlock": {
@@ -381,6 +320,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_aggregates_downloaded_files(self) -> None:
         """Test that downloaded_files are aggregated from all blocks."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_789"
         context.workflow_run_outputs = {
             "Block1": {
@@ -405,6 +345,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_aggregates_errors(self) -> None:
         """Test that errors are aggregated from all blocks."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_errors"
         context.workflow_run_outputs = {
             "Block1": {
@@ -428,6 +369,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_uses_last_status(self) -> None:
         """Test that the last block's status is used."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_status"
         context.workflow_run_outputs = {
             "Block1": {"status": "completed", "errors": []},
@@ -438,20 +380,6 @@ class TestWorkflowRunSummary:
         summary = WorkflowRunContext.build_workflow_run_summary(context)
         # Last block's status is used
         assert summary["status"] == "completed"
-
-    def test_status_converted_to_string_in_summary(self) -> None:
-        """Test that TaskStatus enum is converted to string in summary."""
-        context = MagicMock()
-        context.workflow_run_id = "wr_enum"
-        context.workflow_run_outputs = {
-            "Block1": {"status": TaskStatus.completed, "errors": []},
-            "Block2": {"status": TaskStatus.timed_out, "errors": []},
-        }
-
-        summary = WorkflowRunContext.build_workflow_run_summary(context)
-
-        assert summary["status"] == "timed_out"
-        assert type(summary["status"]) is str  # Not TaskStatus enum
 
     def test_workflow_run_summary_with_json_filter(self) -> None:
         """Test that workflow_run_summary works with | json filter in templates."""

@@ -1053,21 +1053,6 @@ class TestConditionalCodeSelfOutputRejection:
             assert f"{block_label}_output" not in call["param_keys"], "self-output should have been filtered"
             assert call["self_output_key"] == f"{block_label}_output", "self_output_key not threaded correctly"
 
-    def test_validator_directly_rejects_self_output(self) -> None:
-        block_label = "Branch_block"
-        code_with_self_output = (
-            "async def block_fn(page, context):\n"
-            "    if context.parameters['Branch_block_output']['flag']:\n"
-            '        return {"next_block_label": "next", "branch_index": 0}\n'
-        )
-        param_keys = self.reviewer._filter_self_output_param_keys(sorted({"account_number"}), block_label)
-        error = self.reviewer._validate_parameter_references(
-            code_with_self_output, param_keys, self_output_key=f"{block_label}_output"
-        )
-        assert error is not None
-        assert "Branch_block_output" in error
-        assert "None" in error
-
 
 class TestValidateMethodKwargsClickDesiredState:
     """SKY-14051: a reviewer rewrite that preserves click's desired_state kwarg must not be

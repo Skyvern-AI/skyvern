@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeAlias, TypeVar
 
 from skyvern.forge.sdk.browser_effect_approval import canonicalize_effect_target
 
 T = TypeVar("T")
+
+# Set around one tool call. A request checks each redirect hop against it and a file download its first URL too,
+# whatever the caller passes.
+CALL_REDIRECT_POLICY: ContextVar[Callable[[str], bool] | None] = ContextVar("call_redirect_policy", default=None)
+
+
+def with_call_redirect_policy(authorize_redirect: Callable[[str], bool] | None) -> Callable[[str], bool] | None:
+    scoped = CALL_REDIRECT_POLICY.get()
+    if scoped is None or authorize_redirect is None:
+        return scoped or authorize_redirect
+    return lambda next_url: scoped(next_url) and authorize_redirect(next_url)
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +33,34 @@ class RedirectHopAuthorization:
     method: str
     download_scope: str | None = None
     initial_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedHTTPHopResponse:
+    status_code: int
+    headers: dict[str, str]
+    body: bytes
+    set_cookies: tuple[str, ...] = ()
+
+    def header(self, name: str) -> str | None:
+        normalized = name.lower()
+        return next((value for key, value in self.headers.items() if key.lower() == normalized), None)
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedHTTPHopStream:
+    status_code: int
+    headers: dict[str, str]
+    body: AsyncIterator[bytes]
+    set_cookies: tuple[str, ...] = ()
+
+    def header(self, name: str) -> str | None:
+        normalized = name.lower()
+        return next((value for key, value in self.headers.items() if key.lower() == normalized), None)
+
+
+class GuardedHTTPResponseLimitExceeded(Exception):
+    pass
 
 
 RedirectHopDispatcher: TypeAlias = Callable[[tuple[str, ...]], Awaitable[T]]

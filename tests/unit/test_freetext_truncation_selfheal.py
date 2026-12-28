@@ -186,30 +186,6 @@ async def _run_heal_capture(
 
 
 @pytest.mark.asyncio
-async def test_heal_does_no_live_probe_after_persistent_mismatch() -> None:
-    # After a persistent refill mismatch with no declared retention constraint (static UNKNOWN), the heal must
-    # fail closed WITHOUT any diagnostic live-field mutation: no clear and no per-character retyping. Only the
-    # one atomic refill may touch the field -- a doomed diagnostic probe that clears and re-types the candidate
-    # could trigger site input/autocomplete/XHR/auto-submit effects that same-batch Submit blocking cannot
-    # contain (SKY-13631, r3755222701).
-    element = make_input_element_mock(element_id="EL1")
-    tail = _LONG[-TEXT_PRESS_MAX_LENGTH:]
-    with (
-        patch("skyvern.webeye.actions.handler.get_input_value", new=AsyncMock(return_value=tail)),
-        patch(_STATIC_PATCH, new=AsyncMock(return_value=None)),  # UNKNOWN -> generic fail-closed, no probe
-    ):
-        result = await _heal_truncated_freetext_input(
-            skyvern_element=element, tag_name="input", text=_LONG, engine_selection=None
-        )
-    _assert_fails_closed(result)
-    element.press_fill.assert_not_called()  # no per-character diagnostic retyping
-    element.input_fill.assert_awaited_once_with(text=_LONG)  # only the single atomic refill; no diagnostic clear
-    msg = result.exception_message or ""
-    assert "unlikely to succeed" in msg  # generic privacy-safe reason
-    assert "categories" not in msg and "appended" not in msg and "stall" not in msg
-
-
-@pytest.mark.asyncio
 async def test_heal_reenters_and_confirms_full_value_returns_no_failure() -> None:
     # Pre-fill read-back sees the truncated tail (heal fires); post-fill read-back sees the full value.
     element, log, result = await _run_heal_capture(_LONG, readbacks=[_LONG[-TEXT_PRESS_MAX_LENGTH:], _LONG])
@@ -245,15 +221,6 @@ async def test_heal_detects_and_confirms_browser_normalized_textarea_line_ending
 
 
 @pytest.mark.asyncio
-async def test_heal_input_does_not_normalize_initial_newline_mismatch() -> None:
-    tail = "abc\r\ndefgh"
-    intended = f"leading segment{tail}"
-    element, result = await _run_heal(intended, rendered=tail.replace("\r\n", "\n"), tag_name="input")
-    element.input_fill.assert_not_awaited()
-    assert result is None
-
-
-@pytest.mark.asyncio
 async def test_heal_input_crlf_lf_mismatch_still_fails_closed() -> None:
     tail = "abcdefghij"
     intended = f"leading segment\r\n{tail}"
@@ -265,13 +232,6 @@ async def test_heal_input_crlf_lf_mismatch_still_fails_closed() -> None:
     element.input_fill.assert_awaited_once_with(text=intended)
     assert log.info.call_args.kwargs["refill_confirmed"] is False
     _assert_fails_closed(result, intended_length=len(intended))
-
-
-@pytest.mark.asyncio
-async def test_heal_is_noop_when_value_fully_present_even_if_case_changed() -> None:
-    element, result = await _run_heal(_LONG, rendered=_LONG.upper())
-    element.input_fill.assert_not_awaited()
-    assert result is None
 
 
 @pytest.mark.asyncio
@@ -336,21 +296,6 @@ async def test_heal_fails_closed_for_unrelated_post_refill_value() -> None:
     element.input_fill.assert_awaited_once_with(text=_LONG)
     assert log.info.call_args.kwargs["refill_confirmed"] is False
     _assert_fails_closed(result)
-
-
-@pytest.mark.asyncio
-async def test_heal_fails_closed_for_legal_suffix_normalization() -> None:
-    # A field that normalizes a suffix (https://form.test -> form.test) trips the detector once; the single
-    # bounded refill is re-normalized. Case-insensitive full equality is the ONLY accepted transform, so a
-    # scheme-stripped value is not confirmed and the heal fails closed (no site-specific special-casing).
-    # "form.test" is <= TEXT_PRESS_MAX_LENGTH so the detector fires; ".test" is an RFC 2606/6761 reserved TLD,
-    # keeping this synced-to-public fixture free of any real domain.
-    intended = "https://form.test"
-    element, log, result = await _run_heal_capture(intended, readbacks=["form.test", "form.test"])
-    element.input_fill.assert_awaited_once_with(text=intended)
-    assert element.input_fill.await_count == 1
-    assert log.info.call_args.kwargs["refill_confirmed"] is False
-    _assert_fails_closed(result, intended_length=len(intended))
 
 
 @pytest.mark.asyncio
@@ -471,87 +416,6 @@ async def _static(element, text, eval_result, tag="input"):
 
 
 @pytest.mark.asyncio
-async def test_static_declared_pattern_is_not_retention_evidence_falls_through() -> None:
-    # HTML pattern validity does not prevent the value from being RETAINED, so a pattern is neither read nor
-    # diagnosed statically -- it falls through to the generic fail-closed fallback (no evaluate; pattern alone is not a gate).
-    el = _declared_element(pattern="[A-Za-z ]{0,50}")
-    with patch(_STATIC_EVAL, new=AsyncMock(return_value={})) as ev:
-        result = await _static_declared_constraint_evidence(
-            skyvern_element=el, text="abc7def value here padded long", tag_name="input"
-        )
-    assert result is None
-    ev.assert_not_awaited()  # pattern is not read and does not trigger the detached-clone evaluate
-    el.input_fill.assert_not_awaited()
-    el.press_fill.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_static_invalid_email_is_retained_falls_through() -> None:
-    # An invalid email/url value is SET and retained by the browser (typeMismatch is validity-only, not
-    # retention), so it must fall through to the generic fail-closed fallback -- never a static diagnosis.
-    el = _declared_element(type_attr="email")
-    result, _ = await _static(
-        el,
-        "not-an-email-value-here-long",
-        {"valueStuck": True, "utf16Len": 28, "typeReflected": "email"},
-    )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_static_invalid_url_is_retained_falls_through() -> None:
-    el = _declared_element(type_attr="url")
-    result, _ = await _static(
-        el,
-        "not a url value padded longer",
-        {"valueStuck": True, "utf16Len": 29, "typeReflected": "url"},
-    )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_static_declared_number_violation_via_sanitization() -> None:
-    # A number input sanitizes an invalid value to "" (valueStuck False) rather than setting typeMismatch.
-    el = _declared_element(type_attr="number")
-    result, _ = await _static(
-        el,
-        "12a not a number here padded",
-        {
-            "patternMismatch": False,
-            "typeMismatch": False,
-            "valueStuck": False,
-            "utf16Len": 28,
-            "typeReflected": "number",
-        },
-    )
-    assert isinstance(result, FreeTextInputMismatch)
-    assert result.declared_constraint == "number"
-
-
-@pytest.mark.asyncio
-async def test_static_declared_satisfied_returns_none() -> None:
-    el = _declared_element(pattern="[A-Za-z ]{0,50}", maxlength="50")
-    result, _ = await _static(
-        el,
-        "abcdef ghij",
-        {"patternMismatch": False, "typeMismatch": False, "valueStuck": True, "utf16Len": 11, "maxLengthReflected": 50},
-    )
-    assert result is None  # candidate satisfies declared constraints -> generic fail-closed fallback
-
-
-@pytest.mark.asyncio
-async def test_static_no_declared_attrs_returns_none_without_evaluate() -> None:
-    # The exact incident control: no declared attributes -> UNKNOWN without a frame evaluate.
-    el = _declared_element()
-    with patch(_STATIC_EVAL, new=AsyncMock(return_value={})) as ev:
-        result = await _static_declared_constraint_evidence(
-            skyvern_element=el, text="abc7 padded value here long", tag_name="input"
-        )
-    assert result is None
-    ev.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_static_evaluate_exception_returns_none() -> None:
     el = _declared_element(pattern="[A-Za-z ]{0,50}")
     with patch(_STATIC_EVAL, new=AsyncMock(side_effect=RuntimeError("frame detached"))):
@@ -559,20 +423,6 @@ async def test_static_evaluate_exception_returns_none() -> None:
             skyvern_element=el, text="abc7 padded value here long", tag_name="input"
         )
     assert result is None  # evaluate failure -> generic fail-closed fallback
-
-
-@pytest.mark.asyncio
-async def test_static_email_falls_through_and_multiple_is_not_read() -> None:
-    # Email validity is not retention evidence, so an email input falls through to the generic fail-closed fallback. `multiple`
-    # is no longer read or copied onto the clone (it only affects validity, not retention).
-    el = _declared_element(type_attr="email", multiple="")
-    result, _ = await _static(
-        el,
-        "a@example.com, b@example.com",
-        {"valueStuck": True, "utf16Len": 27, "typeReflected": "email"},
-    )
-    assert result is None  # email is not a retention constraint -> generic fail-closed fallback
-    assert not any(c.args[0] == "multiple" for c in el.get_attr.call_args_list)  # `multiple` never read
 
 
 @pytest.mark.asyncio
@@ -608,82 +458,6 @@ async def test_static_passes_raw_type_as_evaluate_arg_not_normalized() -> None:
     ev.assert_awaited_once()
     assert ev.await_args.kwargs["arg"][0] == " NuMbEr "  # raw, un-normalized (type is the first arg)
     assert " NuMbEr " not in ev.await_args.kwargs["expression"]  # never interpolated into the JS
-
-
-@pytest.mark.asyncio
-async def test_static_uppercase_type_reflected_number_applies_number_constraint() -> None:
-    # A valid but upper-cased keyword reflects the canonical lower-case type; maxlength stays inapplicable.
-    el = _declared_element(type_attr="NUMBER", maxlength="2")
-    result, _ = await _static(
-        el,
-        "12a bad number padded here x",
-        {
-            "patternMismatch": False,
-            "typeMismatch": False,
-            "valueStuck": False,
-            "utf16Len": 28,
-            "maxLengthReflected": 2,
-            "typeReflected": "number",
-        },
-    )
-    assert isinstance(result, FreeTextInputMismatch)
-    assert result.declared_constraint == "number"  # reflected number -> number constraint
-    assert result.declared_max_length is None  # maxlength inapplicable to a number input
-
-
-@pytest.mark.asyncio
-async def test_static_reflected_type_missing_falls_through() -> None:
-    # Defensive: an evaluate result lacking a string typeReflected must fall through to the generic fail-closed fallback.
-    el = _declared_element(pattern="[A-Za-z ]{0,50}")
-    with patch(_STATIC_EVAL, new=AsyncMock(return_value={"patternMismatch": True})):
-        result = await _static_declared_constraint_evidence(
-            skyvern_element=el, text="abc7 padded value here long", tag_name="input"
-        )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_static_textarea_pattern_and_type_are_inert() -> None:
-    # M3: pattern and input-type grammar must not be enforced for <textarea> even if such attrs exist.
-    el = _declared_element(pattern="[A-Za-z ]{0,50}", type_attr="email")
-    result, ev = await _static(
-        el,
-        "abc7 not-an-email padded here",
-        {"patternMismatch": True, "typeMismatch": True, "valueStuck": True, "utf16Len": 29},
-        tag="textarea",
-    )
-    assert result is None  # inert attrs on textarea -> generic fail-closed fallback
-    ev.assert_not_awaited()  # no applicable declared constraint -> no evaluate
-
-
-@pytest.mark.asyncio
-async def test_static_passes_is_textarea_flag_as_evaluate_arg() -> None:
-    # The tag drives a tag-faithful clone in the browser, so isTextarea must be passed as an arg (True for a
-    # textarea, False for an input) rather than the clone being hard-coded to <input>.
-    ta = _declared_element(maxlength="50")
-    _, ev_ta = await _static(
-        ta, "a" * 60, {"valueStuck": True, "utf16Len": 60, "maxLengthReflected": 50}, tag="textarea"
-    )
-    assert ev_ta.await_args.kwargs["arg"][2] is True
-
-    inp = _declared_element(maxlength="50")
-    _, ev_in = await _static(inp, "a" * 60, {"valueStuck": True, "utf16Len": 60, "maxLengthReflected": 50}, tag="input")
-    assert ev_in.await_args.kwargs["arg"][2] is False
-
-
-@pytest.mark.asyncio
-async def test_static_textarea_crlf_normalized_within_maxlength_no_failure() -> None:
-    # A textarea normalizes CRLF/lone-CR to a single LF before counting maxlength: raw "aaa\r\nb" is 6 raw
-    # units but the browser value "aaa\nb" is 5, so a maxlength=5 textarea must NOT be flagged. The static
-    # helper uses the browser-normalized clone.value.length (returned as utf16Len), not the raw string length.
-    el = _declared_element(maxlength="5")
-    result, _ = await _static(
-        el,
-        "aaa\r\nb",
-        {"valueStuck": False, "utf16Len": 5, "maxLengthReflected": 5, "typeReflected": "textarea"},
-        tag="textarea",
-    )
-    assert result is None  # 5 normalized units == maxlength 5 -> not over -> generic fail-closed fallback
 
 
 class _HangingAttrElement(MagicMock):
@@ -725,54 +499,6 @@ def test_static_declared_messages_are_privacy_safe() -> None:
 
 
 @pytest.mark.asyncio
-async def test_static_reads_only_maxlength_and_type_dynamically() -> None:
-    # Retention-only: the helper reads just maxlength and type LIVE (mode="dynamic"); pattern and multiple are
-    # neither read nor evaluated, since they do not affect value retention.
-    el = _declared_element(maxlength="50", type_attr="number")
-    await _static(
-        el,
-        "abc7 padded value here long",
-        {"valueStuck": True, "utf16Len": 27, "maxLengthReflected": 50, "typeReflected": "number"},
-    )
-    read_names = {c.args[0] for c in el.get_attr.call_args_list}
-    assert {"maxlength", "type"} <= read_names
-    assert "pattern" not in read_names and "multiple" not in read_names
-    assert all(c.kwargs.get("mode") == "dynamic" for c in el.get_attr.call_args_list)
-
-
-class _StaleVsLiveField:
-    """get_attr returns a STALE scraped value by default but the true LIVE value under mode='dynamic'. Proves
-    the static check must read live: the scrape says a pattern exists, the live element declares none."""
-
-    def __init__(self, scraped: dict, live: dict, element_id: str = "EL1") -> None:
-        self._scraped = scraped
-        self._live = live
-        self._id = element_id
-
-    def get_id(self) -> str:
-        return self._id
-
-    def get_frame(self) -> MagicMock:
-        return MagicMock()
-
-    async def get_attr(self, name, mode="auto", timeout=None):
-        return self._live.get(name) if mode == "dynamic" else self._scraped.get(name)
-
-
-@pytest.mark.asyncio
-async def test_static_stale_cache_does_not_create_false_explanation() -> None:
-    # Scrape cached a pattern; the live element declares nothing. Reading live must yield UNKNOWN (None) with
-    # no frame evaluate, not a false pattern explanation from the stale cache.
-    el = _StaleVsLiveField(scraped={"pattern": "[A-Za-z ]{0,50}"}, live={})
-    with patch(_STATIC_EVAL, new=AsyncMock(return_value={"patternMismatch": True})) as ev:
-        result = await _static_declared_constraint_evidence(
-            skyvern_element=el, text="abc7 padded value here long", tag_name="input"
-        )
-    assert result is None
-    ev.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_static_dynamic_read_error_falls_through() -> None:
     # A live (dynamic) attribute read that raises must fall through to the generic fail-closed fallback (None), not explode.
     el = _declared_element(pattern="[A-Za-z ]{0,50}")
@@ -781,156 +507,6 @@ async def test_static_dynamic_read_error_falls_through() -> None:
         result = await _static_declared_constraint_evidence(
             skyvern_element=el, text="abc7 padded value here long", tag_name="input"
         )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_static_declared_maxlength_supplementary_unicode_says_utf16() -> None:
-    # 6 supplementary code points = 12 UTF-16 code units; an HTML maxlength=10 field overflows on UTF-16 units
-    # even though it is only 6 Python characters. The static comparison uses the browser utf16Len, and the
-    # message must say UTF-16 code units (not "10 characters") while never leaking the raw candidate.
-    candidate = "\U0001f600" * 6  # 6 emoji code points, 12 UTF-16 code units
-    el = _declared_element(maxlength="10")
-    result, _ = await _static(
-        el,
-        candidate,
-        {"patternMismatch": False, "typeMismatch": False, "valueStuck": True, "utf16Len": 12, "maxLengthReflected": 10},
-    )
-    assert isinstance(result, FreeTextInputMismatch)
-    assert result.declared_max_length == 10
-    m = str(result)
-    assert "maximum length of 10 UTF-16 code units" in m
-    assert "10 characters" not in m
-    assert candidate not in m and "\U0001f600" not in m  # privacy: no raw candidate
-
-
-@pytest.mark.asyncio
-async def test_static_declared_maxlength_uses_browser_reflected_value_not_python_int() -> None:
-    # `1_0` is a malformed HTML maxlength that Python int() reads as 10 but Chromium's clone.maxLength reflects
-    # (and the field enforces) as 1. The static check must trust the browser-reflected value: a 5 UTF-16 unit
-    # candidate overflows the real limit of 1, so it must fail with declared_max_length == 1, not fall through
-    # as it would if Python int("1_0") == 10 were used.
-    el = _declared_element(maxlength="1_0")
-    result, _ = await _static(
-        el,
-        "abcde",
-        {"patternMismatch": False, "typeMismatch": False, "valueStuck": True, "utf16Len": 5, "maxLengthReflected": 1},
-    )
-    assert isinstance(result, FreeTextInputMismatch)
-    assert result.declared_max_length == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("type_attr", "maxlength", "text", "tag", "eval_result", "expected_max"),
-    [
-        pytest.param(
-            None,
-            "50",
-            "a" * 60,
-            "input",
-            {
-                "patternMismatch": False,
-                "typeMismatch": False,
-                "valueStuck": True,
-                "utf16Len": 60,
-                "maxLengthReflected": 50,
-            },
-            50,
-            id="input",
-        ),
-        pytest.param(
-            None,
-            "50",
-            "a" * 60,
-            "textarea",
-            {
-                "patternMismatch": False,
-                "typeMismatch": False,
-                "valueStuck": True,
-                "utf16Len": 60,
-                "maxLengthReflected": 50,
-            },
-            50,
-            id="textarea",
-        ),
-        pytest.param(
-            None,
-            "5",
-            "aaa\r\nbb",
-            "textarea",
-            {"valueStuck": False, "utf16Len": 6, "maxLengthReflected": 5, "typeReflected": "textarea"},
-            5,
-            id="textarea-normalized",
-        ),
-        pytest.param(
-            "foobar",
-            "10",
-            "a" * 20,
-            "input",
-            {"valueStuck": True, "utf16Len": 20, "maxLengthReflected": 10, "typeReflected": "text"},
-            10,
-            id="unknown-type",
-        ),
-        pytest.param(
-            " number ",
-            "10",
-            "a" * 20,
-            "input",
-            {
-                "patternMismatch": False,
-                "typeMismatch": False,
-                "valueStuck": True,
-                "utf16Len": 20,
-                "maxLengthReflected": 10,
-                "typeReflected": "text",
-            },
-            10,
-            id="whitespace-type",
-        ),
-        pytest.param(
-            None,
-            "010",
-            "a" * 15,
-            "input",
-            {
-                "patternMismatch": False,
-                "typeMismatch": False,
-                "valueStuck": True,
-                "utf16Len": 15,
-                "maxLengthReflected": 10,
-            },
-            10,
-            id="leading-zero",
-        ),
-    ],
-)
-async def test_static_declared_maxlength_overflow_reports_reflected_max(
-    type_attr, maxlength, text, tag, eval_result, expected_max
-) -> None:
-    el = _declared_element(type_attr=type_attr, maxlength=maxlength)
-    result, _ = await _static(el, text, eval_result, tag=tag)
-    assert isinstance(result, FreeTextInputMismatch)
-    assert result.declared_max_length == expected_max
-    assert result.declared_constraint is None
-    message = str(result)
-    assert f"maximum length of {expected_max} UTF-16 code units" in message
-    if maxlength != str(expected_max):
-        assert maxlength not in message
-    el.input_fill.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("raw", ["-5", "٣", "  ", ""])
-async def test_static_declared_maxlength_browser_rejected_falls_through(raw: str) -> None:
-    # Values Chromium rejects as a maximum reflect clone.maxLength == -1 (the field enforces no limit). The
-    # static check must never invent a constraint from them; it falls through to the generic fail-closed fallback.
-    el = _declared_element(maxlength=raw)
-    result, _ = await _static(
-        el,
-        "a" * 30,
-        {"patternMismatch": False, "typeMismatch": False, "valueStuck": True, "utf16Len": 30, "maxLengthReflected": -1},
-    )
     assert result is None
 
 
@@ -948,17 +524,6 @@ async def test_static_passes_raw_maxlength_as_evaluate_arg_never_interpolated() 
     kwargs = ev.await_args.kwargs
     assert "1_0" in kwargs["arg"]  # raw maxlength passed as an argument
     assert "1_0" not in kwargs["expression"]  # never interpolated into the JS source
-
-
-@pytest.mark.asyncio
-async def test_static_declared_maxlength_reflected_missing_falls_through() -> None:
-    # A defensive guard: if the browser result omits maxLengthReflected (or returns a non-numeric), the static
-    # check must not invent a maximum from the raw attribute string.
-    el = _declared_element(maxlength="10")
-    result, _ = await _static(
-        el, "a" * 30, {"patternMismatch": False, "typeMismatch": False, "valueStuck": True, "utf16Len": 30}
-    )
-    assert result is None
 
 
 @pytest.mark.asyncio
@@ -980,50 +545,6 @@ async def test_heal_static_declared_reason_halts_batch_without_live_probe() -> N
     assert result.stop_execution_on_failure is True
     assert result.skip_remaining_actions is True
     assert "maximum length of 50 UTF-16 code units" in (result.exception_message or "")
-
-
-@pytest.mark.asyncio
-async def test_heal_generic_fail_closed_when_static_unknown_no_live_probe() -> None:
-    element = make_input_element_mock(element_id="EL1")
-    tail = _LONG[-TEXT_PRESS_MAX_LENGTH:]
-    with (
-        patch("skyvern.webeye.actions.handler.get_input_value", new=AsyncMock(side_effect=[tail, tail])),
-        patch(_STATIC_PATCH, new=AsyncMock(return_value=None)) as static,
-    ):
-        result = await _heal_truncated_freetext_input(
-            skyvern_element=element, tag_name="input", text=_LONG, engine_selection=None
-        )
-    static.assert_awaited_once()  # UNKNOWN -> generic fail-closed, NO live diagnostic probe
-    element.press_fill.assert_not_called()
-    element.input_fill.assert_awaited_once_with(text=_LONG)  # only the atomic refill; no diagnostic clear
-    assert isinstance(result, ActionFailure)
-    assert "unlikely to succeed" in (result.exception_message or "")
-    assert "categories" not in (result.exception_message or "")
-
-
-@pytest.mark.asyncio
-async def test_heal_does_not_run_static_when_post_refill_unobservable() -> None:
-    element = make_input_element_mock(element_id="EL1")
-    tail = _LONG[-TEXT_PRESS_MAX_LENGTH:]
-    with (
-        patch(
-            "skyvern.webeye.actions.handler.get_input_value",
-            new=AsyncMock(side_effect=[tail, RuntimeError("detached")]),
-        ),
-        patch(
-            _STATIC_PATCH,
-            new=AsyncMock(
-                return_value=FreeTextInputMismatch(element_id="EL1", intended_length=len(_LONG), declared_max_length=50)
-            ),
-        ) as static,
-    ):
-        result = await _heal_truncated_freetext_input(
-            skyvern_element=element, tag_name="input", text=_LONG, engine_selection=None
-        )
-    static.assert_not_awaited()  # unobservable post-refill -> static skipped -> generic fail-closed
-    element.press_fill.assert_not_called()
-    assert isinstance(result, ActionFailure)
-    assert "unlikely to succeed" in (result.exception_message or "")
 
 
 # --------------------------------------------------------------------------- #

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import structlog
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, undefer
 
 from skyvern.forge.failure_classifier import DIAGNOSABLE_FAILURE_STATUSES, has_classifier_primary, with_diagnostic_entry
 from skyvern.forge.sdk.db._error_handling import db_operation
@@ -34,14 +34,16 @@ from skyvern.forge.sdk.db.utils import (
     downloaded_file_count_from_output,
     prefer_capped_columns,
     serialize_proxy_location,
+    truncate_oversized_jsonb_value,
 )
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status, Thought, ThoughtType
-from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
+from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
 from skyvern.forge.sdk.services.audit_events import record_run_cancel_audit
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.runs import ProxyLocationInput, RunEngine, ScriptRunResponse
 from skyvern.schemas.workflows import BlockStatus, BlockType
+from skyvern.utils.run_data_scrub import scrub_block_output, scrub_failure_category, scrub_run_json, scrub_run_text
 
 LOG = structlog.get_logger()
 
@@ -217,6 +219,29 @@ class ObserverRepository(BaseRepository):
                     amount=amount,
                 )
 
+    @db_operation("update_workflow_run_block_tool_calls")
+    async def update_workflow_run_block_tool_calls(
+        self,
+        workflow_run_block_id: str,
+        organization_id: str | None,
+        tool_calls: list[AgentStepToolCall],
+    ) -> None:
+        stored = [call.model_dump(mode="json", exclude_none=True) for call in tool_calls]
+        async with self.Session() as session:
+            await session.execute(
+                update(WorkflowRunBlockModel)
+                .where(WorkflowRunBlockModel.workflow_run_block_id == workflow_run_block_id)
+                .where(WorkflowRunBlockModel.organization_id == organization_id)
+                .values(
+                    tool_calls=truncate_oversized_jsonb_value(
+                        stored, context={"workflow_run_block_id": workflow_run_block_id}
+                    ),
+                    # A display-only column; moving modified_at would change the block's reported duration.
+                    modified_at=WorkflowRunBlockModel.modified_at,
+                )
+            )
+            await session.commit()
+
     @db_operation("create_task_v2")
     async def create_task_v2(
         self,
@@ -229,6 +254,7 @@ class ObserverRepository(BaseRepository):
         proxy_location: ProxyLocationInput = None,
         totp_identifier: str | None = None,
         totp_verification_url: str | None = None,
+        otp_request_id: str | None = None,
         webhook_callback_url: str | None = None,
         extracted_information_schema: dict | list | str | None = None,
         error_code_mapping: dict | None = None,
@@ -244,6 +270,24 @@ class ObserverRepository(BaseRepository):
         if isinstance(workflow_system_prompt, str):
             workflow_system_prompt = sanitize_postgres_text(workflow_system_prompt)
         async with self.Session() as session:
+            if workflow_run_id is not None:
+                owner = (
+                    await session.execute(
+                        select(WorkflowRunModel.organization_id, WorkflowRunModel.otp_request_id).where(
+                            WorkflowRunModel.workflow_run_id == workflow_run_id
+                        )
+                    )
+                ).one_or_none()
+                owner_organization_id = owner.organization_id if owner is not None else None
+                owner_marker = owner.otp_request_id if owner is not None else None
+                if owner_organization_id != organization_id and (
+                    owner_marker is not None or otp_request_id is not None
+                ):
+                    raise ValueError("Strict task-v2 organization does not match its workflow-run owner")
+                if owner_organization_id == organization_id and otp_request_id is None:
+                    otp_request_id = owner_marker
+                elif otp_request_id is not None and otp_request_id != owner_marker:
+                    raise ValueError("Task-v2 OTP request marker does not match its workflow-run owner")
             new_task_v2 = TaskV2Model(
                 workflow_run_id=workflow_run_id,
                 workflow_id=workflow_id,
@@ -253,6 +297,7 @@ class ObserverRepository(BaseRepository):
                 proxy_location=serialize_proxy_location(proxy_location),
                 totp_identifier=totp_identifier,
                 totp_verification_url=totp_verification_url,
+                otp_request_id=otp_request_id,
                 webhook_callback_url=webhook_callback_url,
                 extracted_information_schema=extracted_information_schema,
                 error_code_mapping=error_code_mapping,
@@ -300,13 +345,13 @@ class ObserverRepository(BaseRepository):
                 workflow_id=workflow_id,
                 workflow_permanent_id=workflow_permanent_id,
                 workflow_run_block_id=workflow_run_block_id,
-                user_input=user_input,
-                observation=observation,
-                thought=thought,
-                answer=answer,
+                user_input=scrub_run_text(user_input, workflow_run_id),
+                observation=scrub_run_text(observation, workflow_run_id),
+                thought=scrub_run_text(thought, workflow_run_id),
+                answer=scrub_run_text(answer, workflow_run_id),
                 observer_thought_scenario=thought_scenario,
                 observer_thought_type=thought_type,
-                output=output,
+                output=scrub_run_json(output, workflow_run_id),
                 input_token_count=input_token_count,
                 output_token_count=output_token_count,
                 reasoning_token_count=reasoning_token_count,
@@ -356,14 +401,15 @@ class ObserverRepository(BaseRepository):
                     thought_obj.workflow_id = workflow_id
                 if workflow_permanent_id:
                     thought_obj.workflow_permanent_id = workflow_permanent_id
+                run_id = thought_obj.workflow_run_id
                 if observation:
-                    thought_obj.observation = observation
+                    thought_obj.observation = scrub_run_text(observation, run_id)
                 if thought:
-                    thought_obj.thought = thought
+                    thought_obj.thought = scrub_run_text(thought, run_id)
                 if answer:
-                    thought_obj.answer = answer
+                    thought_obj.answer = scrub_run_text(answer, run_id)
                 if output:
-                    thought_obj.output = output
+                    thought_obj.output = scrub_run_json(output, run_id)
                 if input_token_count is not None:
                     thought_obj.input_token_count = input_token_count
                 if output_token_count is not None:
@@ -396,7 +442,7 @@ class ObserverRepository(BaseRepository):
         if status.is_final():
             values["finished_at"] = func.coalesce(TaskV2Model.finished_at, now)
         if failure_category is not None:
-            values["failure_category"] = failure_category
+            values["failure_category"] = scrub_failure_category(failure_category)
         async with self.Session() as session:
             result = await session.execute(
                 update(TaskV2Model)
@@ -467,7 +513,7 @@ class ObserverRepository(BaseRepository):
                 if webhook_failure_reason is not None:
                     task_v2.webhook_failure_reason = webhook_failure_reason
                 if failure_category is not None:
-                    task_v2.failure_category = failure_category
+                    task_v2.failure_category = scrub_failure_category(failure_category, task_v2.workflow_run_id)
                 await session.commit()
                 await session.refresh(task_v2)
                 return convert_to_task_v2(task_v2, debug_enabled=self.debug_enabled)
@@ -514,7 +560,9 @@ class ObserverRepository(BaseRepository):
                 or not has_classifier_primary(task_v2.failure_category)
             ):
                 return None
-            task_v2.failure_category = with_diagnostic_entry(task_v2.failure_category, entry)
+            task_v2.failure_category = scrub_failure_category(
+                with_diagnostic_entry(task_v2.failure_category, entry), task_v2.workflow_run_id
+            )
             await session.commit()
             await session.refresh(task_v2)
             return convert_to_task_v2(task_v2, debug_enabled=self.debug_enabled)
@@ -538,7 +586,7 @@ class ObserverRepository(BaseRepository):
         attempt_number: int | None = None,
     ) -> WorkflowRunBlock:
         output_write = capped_jsonb_write(
-            output,
+            scrub_block_output(output, workflow_run_id),
             context={"workflow_run_id": workflow_run_id, "label": label, "block_type": block_type},
         )
         async with self.Session() as session:
@@ -554,7 +602,7 @@ class ObserverRepository(BaseRepository):
                 capped_output=output_write.capped_value,
                 continue_on_failure=continue_on_failure,
                 engine=engine,
-                current_value=current_value,
+                current_value=scrub_run_text(current_value, workflow_run_id),
                 current_index=current_index,
                 attempt_number=attempt_number,
                 script_run=ScriptRunResponse(ai_fallback_triggered=ai_fallback_triggered).model_dump(mode="json")
@@ -632,10 +680,26 @@ class ObserverRepository(BaseRepository):
         # Read before truncation: the jsonb storage guard strips downloaded_files from
         # oversized payloads, which would zero out an otherwise-real count.
         derived_downloaded_file_count = downloaded_file_count_from_output(output)
-        output_write = capped_jsonb_write(
-            output,
-            context={"workflow_run_block_id": workflow_run_block_id},
-        )
+        # Scrubbed before the session opens: the write below holds the block and lease row locks.
+        output_write = None
+        if output or failure_reason or loop_values is not None or current_value is not None or prompt:
+            async with self.Session() as session:
+                run_id = (
+                    await session.scalars(
+                        select(WorkflowRunBlockModel.workflow_run_id)
+                        .filter_by(workflow_run_block_id=workflow_run_block_id)
+                        .filter_by(organization_id=organization_id)
+                    )
+                ).first()
+            if output:
+                output_write = capped_jsonb_write(
+                    scrub_block_output(output, run_id),
+                    context={"workflow_run_block_id": workflow_run_block_id},
+                )
+            failure_reason = scrub_run_text(failure_reason, run_id)
+            loop_values = scrub_run_json(loop_values, run_id)
+            current_value = scrub_run_text(current_value, run_id)
+            prompt = scrub_run_text(prompt, run_id)
         async with self.Session() as session:
             block_query = (
                 select(WorkflowRunBlockModel)
@@ -696,7 +760,7 @@ class ObserverRepository(BaseRepository):
             elif workflow_run_block:
                 if status:
                     workflow_run_block.status = status
-                if output:
+                if output_write is not None:
                     workflow_run_block.output = output_write.value
                     workflow_run_block.capped_output = output_write.capped_value
                 if task_id:
@@ -805,7 +869,7 @@ class ObserverRepository(BaseRepository):
         async with self.Session() as session:
             update_values: dict[str, Any] = {"status": new_status}
             if failure_reason is not None:
-                update_values["failure_reason"] = failure_reason
+                update_values["failure_reason"] = scrub_run_text(failure_reason, workflow_run_id)
 
             stmt = update(WorkflowRunBlockModel).where(WorkflowRunBlockModel.workflow_run_id == workflow_run_id)
             # No index leads with workflow_run_id; the run lookup index is (organization_id, workflow_run_id).
@@ -936,12 +1000,27 @@ class ObserverRepository(BaseRepository):
             )
             return {run_id for run_id in rows if run_id is not None}
 
+    @db_operation("get_completed_workflow_run_block_labels")
+    async def get_completed_workflow_run_block_labels(self, workflow_run_id: str, organization_id: str) -> set[str]:
+        async with self.Session() as session:
+            rows = await session.scalars(
+                select(WorkflowRunBlockModel.label)
+                .distinct()
+                .where(
+                    WorkflowRunBlockModel.workflow_run_id == workflow_run_id,
+                    WorkflowRunBlockModel.organization_id == organization_id,
+                    WorkflowRunBlockModel.status == BlockStatus.completed.value,
+                )
+            )
+            return {label for label in rows if label is not None}
+
     @db_operation("get_workflow_run_blocks")
     async def get_workflow_run_blocks(
         self,
         workflow_run_id: str,
         organization_id: str | None = None,
         prefer_capped: bool = False,
+        with_tool_calls: bool = False,
     ) -> list[WorkflowRunBlock]:
         async with self.Session() as session:
             if prefer_capped:
@@ -954,6 +1033,8 @@ class ObserverRepository(BaseRepository):
                 )
                 capped_block = aliased(WorkflowRunBlockModel, capped, adapt_on_names=True)
                 query = select(capped_block).order_by(capped_block.created_at.desc())
+                if with_tool_calls:
+                    query = query.options(undefer(capped_block.tool_calls))
             else:
                 query = (
                     select(WorkflowRunBlockModel)
@@ -961,6 +1042,8 @@ class ObserverRepository(BaseRepository):
                     .filter_by(organization_id=organization_id)
                     .order_by(WorkflowRunBlockModel.created_at.desc())
                 )
+                if with_tool_calls:
+                    query = query.options(undefer(WorkflowRunBlockModel.tool_calls))
             workflow_run_blocks = (await session.scalars(query)).all()
             if self._task_reader is None:
                 raise RuntimeError("task_reader dependency not set")

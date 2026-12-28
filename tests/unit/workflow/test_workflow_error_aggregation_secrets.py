@@ -3,6 +3,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import pytest
 import structlog
 from structlog.testing import capture_logs
 
@@ -225,7 +226,25 @@ def test_secret_scrub_preserves_order_dedupe_upgrade_and_100_cap() -> None:
     assert errors[99] == {"error_code": "last", "reasoning": f"legacy {MASK}", "confidence_float": 1.0}
 
 
-def test_block_rows_carry_their_block_and_masked_code_failure_facts() -> None:
+@pytest.mark.parametrize(
+    "visibility_wait",
+    [
+        {},
+        {
+            "visibility_wait_observation": {
+                "status": "observed",
+                "match_count": 0,
+                "selected_visible": None,
+                "examined_count": 0,
+                "visible_count": 0,
+            }
+        },
+    ],
+    ids=["row_stored_before_the_observation_existed", "row_with_the_observation"],
+)
+def test_block_rows_carry_their_block_and_masked_code_failure_facts(
+    visibility_wait: dict[str, dict[str, str | int | None]],
+) -> None:
     raw_message = f"No visible input for PIN {SHORT_SECRET}."
     output = {
         "errors": [{"error_code": "user_code_error", "reasoning": "ignored", "confidence_float": 1.0}],
@@ -235,6 +254,7 @@ def test_block_rows_carry_their_block_and_masked_code_failure_facts() -> None:
             "line": 4,
             "source_line": f'raise ValueError("No visible input for PIN {SHORT_SECRET}.")',
         },
+        **visibility_wait,
     }
     errors = _merge_workflow_run_errors(
         [],

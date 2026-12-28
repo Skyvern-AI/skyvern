@@ -10,6 +10,7 @@ import {
   createUiSessionNonceManager,
   issueUiSessionNonceCookie,
   resolveOidcRuntimeConfig,
+  resolveOrganizationApiKey,
   resolvePostHogRuntimeConfig,
 } from "./localServer.js";
 import { resolveAppVersion } from "./scripts/app-version.mjs";
@@ -31,11 +32,6 @@ type UiSessionDevPluginOptions = {
   requestTimeoutMs?: number;
 };
 
-function resolveOrganizationApiKey(env: UiSessionEnvironment): string | null {
-  const key = env.SKYVERN_API_KEY?.trim() || env.VITE_SKYVERN_API_KEY?.trim();
-  return key || null;
-}
-
 function resolveServerApiBaseUrl(env: UiSessionEnvironment): string {
   return (
     env.SKYVERN_API_BASE_URL?.trim() ||
@@ -53,6 +49,7 @@ export function createUiSessionDevPlugin({
   const apiBaseUrl = resolveServerApiBaseUrl(env);
   const organizationApiKey = resolveOrganizationApiKey(env);
   const nonceManager = createUiSessionNonceManager();
+  const oidcConfig = resolveOidcRuntimeConfig(env);
   const serveUiSession = createUiSessionHandler({
     apiBaseUrl,
     organizationApiKey,
@@ -60,10 +57,9 @@ export function createUiSessionDevPlugin({
     logger,
     requestTimeoutMs,
     nonceManager,
+    requireSignIn: Boolean(oidcConfig.issuer_url),
   });
-  const serveOidcRuntimeConfig = createRuntimeConfigHandler(
-    resolveOidcRuntimeConfig(env),
-  );
+  const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
   const servePostHogRuntimeConfig = createRuntimeConfigHandler(
     resolvePostHogRuntimeConfig(env),
   );
@@ -130,7 +126,6 @@ export default defineConfig(({ mode }) => {
       alias: {
         "@": path.resolve(__dirname, "./src"),
         "@cloud": path.resolve(__dirname, "./cloud"),
-        "@eval": path.resolve(__dirname, "./eval"),
       },
     },
 

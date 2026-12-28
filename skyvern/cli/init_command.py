@@ -527,6 +527,9 @@ def init_env(
             "(with your existing cookies, logins, and extensions)?"
         )
         console.print("  Run: [reverse green] skyvern browser serve --tunnel [/reverse green]")
+        console.print(
+            '  The tunnel output names the effective API key source. Send that key in the x-api-key header; for task runs, set cdp_connect_headers={"x-api-key": "<same key>"}.'
+        )
         console.print("  This starts Chrome on your machine and creates a tunnel so Skyvern Cloud can control it.")
         console.print("  Learn more: [link]https://www.skyvern.com/docs/optimization/browser-tunneling[/link]")
 

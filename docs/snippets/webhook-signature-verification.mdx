@@ -1,18 +1,28 @@
-Skyvern signs every webhook and TOTP request with your API key using HMAC-SHA256, so you can verify the request actually came from Skyvern before acting on it.
+Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your organization's API keys, so you can verify the request actually came from Skyvern before acting on it. Which key signs depends on where Skyvern runs.
+
+**On Skyvern Cloud**, the key that starts a run doesn't sign its webhooks:
+
+- If you chose a [webhook signing key](/cloud/account#choose-the-key-that-signs-webhooks), it signs every webhook and TOTP request.
+- If you haven't, your organization's default key signs them. The exception is a webhook you replay through the API, or one sent because you canceled a run through the API: it can be signed with the key that sent that request.
+
+**On a self-hosted server**, there is no signing key setting:
+
+- For an agent run (run ID `wr_...`), or a task on any engine except `skyvern-2.0` (run ID `tsk_...`), the API key you start the run with signs its webhooks.
+- For a task on the `skyvern-2.0` engine (run ID `tsk_v2_...`), your organization's newest API key signs its webhooks, even if you start the task with a different key.
+- Your organization's newest API key also signs TOTP requests, webhooks for runs that no API key started (such as an agent run that another agent run triggers), and webhooks for runs that the server resumes or fails after a restart.
+- A webhook you replay through the API, or one sent because you canceled a run through the API, can be signed with the key that sent that request.
 
 **Headers sent with every request:**
-- `x-skyvern-signature`: HMAC-SHA256 signature of the payload, hex-encoded
-- `x-skyvern-timestamp`: Unix timestamp when the request was sent
+- `x-skyvern-signature`: HMAC-SHA256 signature of the raw request body, hex-encoded
+- `x-skyvern-timestamp`: Unix time when Skyvern signed the request. It is not part of the signature, so don't rely on it to detect replayed requests. Within one delivery, Skyvern tries up to 3 times with the same value; a later redelivery or a replay is signed again, with a new timestamp.
 - `Content-Type: application/json`
 
-Copy the verifier for your language and reject the request whenever it returns false.
+Copy the verifier for your language and reject the request whenever it returns false. Each verifier reads one key from `SKYVERN_API_KEY`: set it to the key that signs your webhooks.
 
-<Warning>
-**If you copied a verifier from this page before August 2026, re-check it.** Earlier versions
-of these examples were permissive: the TypeScript example called `crypto.timingSafeEqual()`
-without using its return value, so any signature of the right length was accepted, and the
-TOTP examples compared signatures with `==`. Replace them with the verifiers below.
-</Warning>
+- **Skyvern Cloud:** use the key with the **Signs webhooks** badge in **Settings → API keys**. Also check any other key you cancel runs or replay webhooks with, unless you chose a signing key. While you [change the signing key](/cloud/account#choose-the-key-that-signs-webhooks), check both the old and the new key.
+- **Self-hosted:** if your organization has one API key, use it. If it has several, check your newest key and every key you start runs, cancel runs or replay webhooks with.
+
+When you check more than one key, accept the request if any check passes.
 
 <CodeGroup>
 ```python Python
@@ -52,6 +62,8 @@ async def handle_webhook(request: Request):
 ```typescript TypeScript
 import crypto from "crypto";
 import express from "express";
+
+const app = express();
 
 function verifySkyvernSignature(rawBody: Buffer, signature: unknown): boolean {
   if (typeof signature !== "string" || signature.length === 0) {
@@ -119,26 +131,22 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
     // Process the request...
     w.WriteHeader(http.StatusOK)
 }
+
+func main() {
+    http.HandleFunc("/webhook", webhookHandler)
+    http.ListenAndServe(":8080", nil)
+}
 ```
 </CodeGroup>
 
 <Warning>
-**Act on the comparison result, and reject a missing signature.** A constant-time
-comparison only protects you if you branch on what it returns. Two ways to get this
-wrong: calling `crypto.timingSafeEqual()` for its side effects and treating "it did not
-throw" as success — it only throws on a length mismatch, so every wrong-but-64-character
-signature passes — or computing a verdict and never checking it. A request that arrives
-with no `x-skyvern-signature` header at all must be rejected, not crash your handler.
+**Compare in constant time, act on the result, and reject a missing signature.** Use
+`hmac.compare_digest()` in Python, `crypto.timingSafeEqual()` in TypeScript or `hmac.Equal()`
+in Go, never `==` or `===`, which leak timing. Then branch on what the comparison returns.
+`crypto.timingSafeEqual()` throws only on a length mismatch, so treating "it did not throw"
+as success accepts every wrong 64-character signature. A request that arrives with no
+`x-skyvern-signature` header at all must be rejected, not crash your handler.
 </Warning>
-
-<Note>
-**Use constant-time comparison** to prevent timing attacks:
-- Python: `hmac.compare_digest()`
-- TypeScript: `crypto.timingSafeEqual()`
-- Go: `hmac.Equal()`
-
-Never use simple equality operators (`==` or `===`) for signature comparison as they are vulnerable to timing attacks.
-</Note>
 
 <Warning>
 **Always validate against the raw request body bytes.** Skyvern normalizes JSON before signing: it removes whitespace (using compact separators) and converts whole-number floats to integers (`3.0` becomes `3`). If you parse the JSON and re-serialize it, the byte representation will differ and signature validation will fail.

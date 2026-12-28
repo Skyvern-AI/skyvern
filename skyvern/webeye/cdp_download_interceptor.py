@@ -35,9 +35,10 @@ import stat
 import threading
 import time
 import uuid
+import weakref
 import zipfile
-from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from collections import OrderedDict, deque
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -70,6 +71,9 @@ from skyvern.forge.sdk.core.http_request_authorization import (
     is_unenrolled_redirect_hop_authorizer,
 )
 from skyvern.settings_manager import SettingsManager
+from skyvern.webeye.action_deadline import cancellable_driver_call
+from skyvern.webeye.browser_download_events import BROWSER_DOWNLOAD_WILL_BEGIN, set_browser_download_behavior
+from skyvern.webeye.browser_response_capture import BrowserResponseAdmission, BrowserResponseCapture
 from skyvern.webeye.utils.page import BlobTooLargeError, SkyvernFrame
 
 if TYPE_CHECKING:
@@ -83,6 +87,7 @@ RECOVERY_MARKER_HEADER = "x-skyvern-recovery-marker"
 CDP_DOWNLOAD_HTTP_SINK_KIND = "browser.download.http"
 
 _DETACHED_DISABLE_TASKS: set[asyncio.Task[None]] = set()
+_SETTLING_STREAM_SENDS: set[asyncio.Future[Any]] = set()
 
 
 def _own_detached_task(task: asyncio.Task[None], *, event: str, phase: str | None = None) -> None:
@@ -179,6 +184,7 @@ MAX_DOWNLOAD_FILES_PER_RUN = _DOWNLOAD_SETTINGS.BROWSER_DOWNLOAD_MAX_FILES_PER_R
 # Browser.downloadWillBegin is fire-and-forget. Bound its admitted queue and serialize processing so
 # a page cannot make the worker buffer many direct-download responses concurrently.
 MAX_PENDING_BROWSER_DOWNLOAD_TASKS = 64
+BLOB_DOWNLOAD_BEGIN_HISTORY = 256
 # ``Browser.downloadWillBegin`` carries the complete URL. A data URL can therefore retain hundreds
 # of MiB before its task reaches the serialized worker. Bound the aggregate queued event text as
 # well as task count; 4x the accepted payload cap admits one worst-case encoded payload while
@@ -190,6 +196,7 @@ MAX_PENDING_BROWSER_DOWNLOAD_EVENT_BYTES = 4 * MAX_FILE_SIZE_BYTES + 64 * 1024
 BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS = 0.25
 _ARTIFACT_SCOPE_GENERATION_EVENT_KEY = "_skyvernArtifactScopeGeneration"
 _REPLAY_CANDIDATE_EPOCH_EVENT_KEY = "_skyvernReplayCandidateEpoch"
+_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY = "_skyvernBrowserDownloadGeneration"
 # Each CDP session detach gets its own bounded cleanup task. This is deliberately shorter than
 # the interceptor's whole-disable budget so a stalled target cannot delay browser-monitor cleanup
 # or make a replacement bind race an unfinished teardown.
@@ -228,10 +235,12 @@ class _StreamOutcome:
     data: bytes | None
     save_path: Path | None
     total_bytes: int
+    duplicate: bool = False
 
 
 @dataclass
 class _ConfinedTemporaryFile:
+    directory: Path
     directory_fd: int
     name: str
     handle: IO[bytes]
@@ -259,6 +268,7 @@ class _ReplayCandidate:
     scope_generation: int
     observations: str
     admitted_epoch: int
+    admission: BrowserResponseAdmission | None = None
 
 
 class _DownloadScopeInvalidated(Exception):
@@ -271,6 +281,8 @@ class _DownloadAttempt:
     intent: Literal["requested", "unsolicited"]
     request_tokens: tuple[int, ...]
     failure_key: str | None = None
+    # The admitted Browser.downloadWillBegin event this attempt captures, when it came from one.
+    browser_event_generation: int | None = None
 
 
 # Resource types that should NEVER be treated as downloads.
@@ -825,6 +837,7 @@ def _payload_is_html_login_masquerade(
 # cannot be that type, so saving it under the claimed name yields an unopenable "successful" file.
 _PDF_HEADER_RE = re.compile(rb"%PDF-\d\.\d")
 _PDF_HEADER_SEARCH_BYTES = 1024
+_PDF_INDIRECT_OBJECT_RE = re.compile(rb"\b\d+\s+\d+\s+obj\b")
 _OLE_COMPOUND_FILE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # legacy Excel .xls and other OLE docs
 
 # Exactly one canonical format per download; the filename extension wins over Content-Type. Only
@@ -836,6 +849,13 @@ _CSV_CONTENT_TYPES = ("text/csv", "application/csv")
 REPLAY_CANDIDATE_MAX_BYTES = 64 * 1024
 # Process-wide, so a handle from a replaced browser context can never name a later context's candidate.
 _REPLAY_CANDIDATE_HANDLES = itertools.count(1)
+
+
+def next_download_candidate_handle() -> str:
+    """One handle namespace for every download candidate a finish can select, whatever holds its bytes."""
+    return f"c{next(_REPLAY_CANDIDATE_HANDLES)}"
+
+
 # Passed when a caller has no admission-time epoch: the epoch at entry stands in for it.
 _CANDIDATE_EPOCH_AT_ENTRY = -1
 
@@ -849,16 +869,18 @@ _DOWNLOAD_FORMAT_BY_CONTENT_TYPE = {
 
 
 def _looks_like_pdf(data: bytes) -> bool:
-    """True when a versioned PDF header starts within the first 1024 bytes.
-
-    PDF readers permit a short binary preamble before the header, but printable prose before it is
-    not a valid preamble and can otherwise make an error body that quotes the marker look like PDF.
-    """
+    """True when a versioned PDF header starts within the first 1024 bytes, as PDF readers accept. After a printable
+    preamble, the header must also start a line and an indirect object must follow within the sniffed bytes: no JSON
+    line starts with "%", and prose that quotes the marker has no object after it."""
     match = _PDF_HEADER_RE.search(data[: _PDF_HEADER_SEARCH_BYTES + 7])
+    if match is None or match.start() >= _PDF_HEADER_SEARCH_BYTES:
+        return False
+    preamble = data[: match.start()]
+    if all(byte <= 0x20 or byte >= 0x7F for byte in preamble):
+        return True
     return (
-        match is not None
-        and match.start() < _PDF_HEADER_SEARCH_BYTES
-        and all(byte <= 0x20 or byte >= 0x7F for byte in data[: match.start()])
+        preamble.endswith((b"\n", b"\r"))
+        and _PDF_INDIRECT_OBJECT_RE.search(data, match.end(), _PAYLOAD_SNIFF_BYTES) is not None
     )
 
 
@@ -1325,6 +1347,28 @@ class DownloadTally(NamedTuple):
     saved: int
     unsolicited_failures: dict[str, int]
     pending: bool
+    # Held candidates the model left unselected; each is also counted in unsolicited_failures.
+    discarded_candidates: int = 0
+    # Unlike pending, which is also true while any page response is being inspected, true only while a
+    # browser download or a download capture is open. A capture held for a model's verdict is not downloading.
+    downloading: bool = False
+
+
+def unsaved_downloads_since(before: DownloadTally | None, now: DownloadTally | None) -> dict[str, int]:
+    """Browser downloads not saved since `before`, by reason. A limit refusal keeps its own handling, and a held
+    candidate the model left unselected is a choice, not a failure."""
+    if now is None:
+        return {}
+    base = before if before is not None and before.generation == now.generation else None
+    seen = base.unsolicited_failures if base is not None else {}
+    unsaved = {
+        reason: total - seen.get(reason, 0)
+        for reason, total in now.unsolicited_failures.items()
+        if not reason.endswith("_limit")
+    }
+    discarded = now.discarded_candidates - (base.discarded_candidates if base is not None else 0)
+    unsaved["capture_failed"] = unsaved.get("capture_failed", 0) - discarded
+    return {reason: count for reason, count in unsaved.items() if count > 0}
 
 
 def download_limits() -> dict[str, int]:
@@ -1360,9 +1404,15 @@ class CDPDownloadInterceptor:
         *,
         network_egress_monitor: BrowserNetworkEgressMonitor,
         redirect_hop_authorizer: RedirectHopAuthorizer[GuardedFileFetchHopResult],
+        max_replay_body_bytes: int | None = None,
+        replay_attachments: bool = True,
     ) -> None:
         if network_egress_monitor is None or redirect_hop_authorizer is None:
             raise TypeError("browser download required collaborators must be enrolled")
+        # A relayed browser can't take a replay past its message bound; the file is already saved either way.
+        self._max_replay_body_bytes = max_replay_body_bytes
+        # A browser that denies downloads gains nothing from an attachment's bytes; inline documents still render.
+        self._replay_attachments = replay_attachments
         self._output_dir: Path | None = Path(output_dir) if output_dir else None
         self._download_directory_identities: dict[Path, tuple[int, int]] = {}
         self._proxy_username: str | None = proxy_username
@@ -1380,6 +1430,7 @@ class CDPDownloadInterceptor:
             else None
         )
         self._cdp_sessions: list[CDPSession] = []
+        self._download_urls_by_page: weakref.WeakKeyDictionary[Page, list[str]] = weakref.WeakKeyDictionary()
         self._active_request_interceptors: dict[CDPSession, tuple[Page, Callable[[Page], None]]] = {}
         self._recovery_request_ids: OrderedDict[tuple[CDPSession, str], str] = OrderedDict()
         self._enrolling_pages: list[Page] = []
@@ -1411,9 +1462,15 @@ class CDPDownloadInterceptor:
         self._browser_download_task_event_bytes: dict[asyncio.Task[None], int] = {}
         self._pending_browser_download_event_bytes = 0
         self._browser_download_generation = 0
+        # (admitted generation, object URL, suggested filename, artifact scope it was saved in or None).
+        self._blob_download_begins: deque[tuple[int, str, str, int | None]] = deque(maxlen=BLOB_DOWNLOAD_BEGIN_HISTORY)
+        # Admitted blob downloads whose bytes were already saved under the same name (exact-byte dedup).
+        self._deduplicated_blob_downloads: deque[int] = deque(maxlen=BLOB_DOWNLOAD_BEGIN_HISTORY)
         self._accepting_browser_downloads = False
         self._browser_download_listener: Any | None = None
         self._browser_session: CDPSession | None = None
+        self._browser_response_capture: BrowserResponseCapture | None = None
+        self._response_close_listener: Callable[..., None] | None = None
         self._browser_context: BrowserContext | None = None
         self._page_context: BrowserContext | None = None
         self._page_listener: Any | None = None
@@ -1432,6 +1489,7 @@ class CDPDownloadInterceptor:
     def _reset_download_accounting(self) -> None:
         self._download_accounting_generation = uuid.uuid4().hex
         self._unsolicited_download_failure_totals: dict[str, int] = {}
+        self._discarded_candidate_total = 0
         self._download_attempt_counter = 0
         self._download_request_counter = 0
         self._run_download_file_count = 0
@@ -1505,6 +1563,12 @@ class CDPDownloadInterceptor:
             saved=self._captured_download_count,
             unsolicited_failures=dict(self._unsolicited_download_failure_totals),
             pending=self.has_pending_download_activity(),
+            discarded_candidates=self._discarded_candidate_total,
+            downloading=bool(
+                self._browser_download_tasks
+                or self._active_download_attempts.keys()
+                - {candidate.attempt.number for candidate in self._replay_candidates.values()}
+            ),
         )
 
     def record_artifact_outcome(
@@ -1538,7 +1602,11 @@ class CDPDownloadInterceptor:
         return outcome, error
 
     def _new_download_attempt(
-        self, content_length: int | None = None, *, failure_key: str | None = None
+        self,
+        content_length: int | None = None,
+        *,
+        failure_key: str | None = None,
+        browser_event_generation: int | None = None,
     ) -> _DownloadAttempt | None:
         self._download_attempt_counter += 1
         request_tokens = tuple(self._active_requested_downloads)
@@ -1547,6 +1615,7 @@ class CDPDownloadInterceptor:
             intent="requested" if request_tokens else "unsolicited",
             request_tokens=request_tokens,
             failure_key=failure_key,
+            browser_event_generation=browser_event_generation,
         )
         if self._run_download_file_count >= MAX_DOWNLOAD_FILES_PER_RUN:
             self._record_download_failure(attempt, "file_count_limit", reserved=False)
@@ -1618,6 +1687,29 @@ class CDPDownloadInterceptor:
         if not resolved_active_failure and context is not None and context.task_id:
             context.resolve_download_failure(context.task_id, attempt.failure_key)
 
+    def resolve_requested_capture_failure(self, url: str, suggested_filename: str) -> bool:
+        """Settle one active requested capture failure for this download after another path saved its file.
+
+        Only ``capture_failed`` is settled: limit, queue and unkeyed failures stay, and a finished request is gone.
+        """
+        failure_key = _download_failure_key(suggested_filename, url)
+        if failure_key is None:
+            return False
+        for token, keyed_failures in self._active_requested_download_key_reasons.items():
+            reasons = keyed_failures.get(failure_key)
+            if not reasons or "capture_failed" not in reasons:
+                continue
+            reasons.remove("capture_failed")
+            if not reasons:
+                keyed_failures.pop(failure_key, None)
+            failures = self._active_requested_downloads.get(token)
+            if failures is not None:
+                failures.clear()
+                failures.update(self._active_requested_download_unkeyed_failures.get(token, set()))
+                failures.update(reason for reasons in keyed_failures.values() for reason in reasons)
+            return True
+        return False
+
     def _release_download_file_slot(self, attempt: _DownloadAttempt) -> bool:
         if self._active_download_attempts.get(attempt.number) is not attempt:
             return False
@@ -1628,7 +1720,7 @@ class CDPDownloadInterceptor:
     def _existing_file_is_identical(
         self,
         save_path: Path,
-        data: bytes | bytearray,
+        data: bytes | bytearray | IO[bytes],
         *,
         content_type: str | None = None,
         claimed_filename: str | None = None,
@@ -1639,6 +1731,7 @@ class CDPDownloadInterceptor:
         the read is bounded to ``len(data)`` so an oversized collision can't bypass the size limit —
         matching the confinement ``_publish_confined_temporary_file`` enforces.
         """
+        size = len(data) if isinstance(data, (bytes, bytearray)) else os.fstat(data.fileno()).st_size
         expected_identity = self._download_directory_identities.get(save_path.parent)
         if expected_identity is None:
             return False
@@ -1662,15 +1755,24 @@ class CDPDownloadInterceptor:
                 if (
                     not stat.S_ISREG(existing_stat.st_mode)
                     or existing_stat.st_nlink != 1
-                    or existing_stat.st_size != len(data)
+                    or existing_stat.st_size != size
                 ):
                     return False
-                if existing.read(len(data)) != bytes(data):
-                    return False
+                if isinstance(data, (bytes, bytearray)):
+                    if existing.read(size) != data:
+                        return False
+                else:
+                    data.seek(0)
+                    remaining = size
+                    while remaining:
+                        chunk = data.read(min(STREAM_IO_READ_CHUNK_SIZE, remaining))
+                        if not chunk or existing.read(len(chunk)) != chunk:
+                            return False
+                        remaining -= len(chunk)
                 if content_type is None and claimed_filename is None:
                     return True
                 validation_filename = save_path.name if claimed_filename is None else claimed_filename
-                if existing_stat.st_size >= STREAM_TO_DISK_THRESHOLD_BYTES:
+                if not isinstance(data, (bytes, bytearray)) or size >= STREAM_TO_DISK_THRESHOLD_BYTES:
                     return not _streamed_payload_contradicts_claimed_type(
                         existing, content_type or "", validation_filename
                     )
@@ -1686,6 +1788,27 @@ class CDPDownloadInterceptor:
         """Release the duplicate's file slot with no capture failure; its bytes stay charged to the run budget so identical replays still hit MAX_RUN_DOWNLOAD_BYTES."""
         if self._release_download_file_slot(attempt):
             self._resolve_download_failure(attempt)
+            generation = attempt.browser_event_generation
+            if generation is not None and any(admitted == generation for admitted, *_ in self._blob_download_begins):
+                self._deduplicated_blob_downloads.append(generation)
+
+    def _record_blob_download_saved(self, generation: int | None, artifact_scope_generation: int) -> None:
+        for index, (admitted, url, name, _) in enumerate(self._blob_download_begins):
+            if admitted == generation:
+                self._blob_download_begins[index] = (admitted, url, name, artifact_scope_generation)
+                return
+
+    def _settle_repeat_of_saved_blob(self, generation: object, artifact_scope_generation: int) -> None:
+        """Settle a repeat of a Blob this scope already saved under the same name; otherwise it stays eligible."""
+        current = next((begin for begin in self._blob_download_begins if begin[0] == generation), None)
+        if current is None:
+            return
+        admitted, url, name, _ = current
+        if any(
+            earlier < admitted and (earlier_url, earlier_name, saved_scope) == (url, name, artifact_scope_generation)
+            for earlier, earlier_url, earlier_name, saved_scope in self._blob_download_begins
+        ):
+            self._deduplicated_blob_downloads.append(admitted)
 
     def publish_download_bytes(
         self,
@@ -1734,7 +1857,9 @@ class CDPDownloadInterceptor:
         self._record_download_saved(attempt)
         return save_path
 
-    def _record_download_failure(self, attempt: _DownloadAttempt, reason: str, *, reserved: bool = True) -> None:
+    def _record_download_failure(
+        self, attempt: _DownloadAttempt, reason: str, *, reserved: bool = True, discarded_candidate: bool = False
+    ) -> None:
         if reserved and not self._release_download_file_slot(attempt):
             return
         if attempt.request_tokens:
@@ -1753,6 +1878,7 @@ class CDPDownloadInterceptor:
             self._unsolicited_download_failure_totals[reason] = (
                 self._unsolicited_download_failure_totals.get(reason, 0) + 1
             )
+            self._discarded_candidate_total += int(discarded_candidate)
         self._log_download_attempt(
             attempt,
             capture_outcome="failed",
@@ -1824,6 +1950,7 @@ class CDPDownloadInterceptor:
         redirect_hop_authorizer: RedirectHopAuthorizer[GuardedFileFetchHopResult],
     ) -> None:
         """Rotate a persistent interceptor's directory and redirect-hop authority as one scope."""
+        self._cancel_response_captures()
         # Held bytes belong to the run being replaced and never outlive it.
         self._discard_replay_candidates()
         new_output_dir = Path(download_dir)
@@ -1858,7 +1985,22 @@ class CDPDownloadInterceptor:
             self._accepting_browser_downloads = False
         for task in tuple(self._browser_download_tasks):
             task.cancel()
-        LOG.error("CDP download interceptor run scope invalidated")
+        self._cancel_response_captures()
+        LOG.warning("CDP download interceptor run scope invalidated")
+
+    def _cancel_response_captures(self) -> None:
+        capture = self._browser_response_capture
+        if capture is None:
+            return
+        capture.fence_pending_downloads()
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        for task, request_id in tuple(capture.handlers.items()):
+            # A task cancelled before its first instruction cannot release its paused response.
+            if task is not current and request_id in capture.started_requests:
+                task.cancel()
 
     def set_replay_candidate_mode(self, enabled: bool) -> bool:
         """Returns whether this call changed the mode. Ending a hold keeps what it held: a candidate is discarded only
@@ -1880,7 +2022,9 @@ class CDPDownloadInterceptor:
     def replay_candidates(self) -> dict[str, str]:
         """Held candidates' fact lines by handle; one whose run scope ended is discarded here."""
         for handle, candidate in list(self._replay_candidates.items()):
-            if not self._artifact_scope_is_active(candidate.scope_generation):
+            if not self._artifact_scope_is_active(candidate.scope_generation) or (
+                candidate.admission is not None and not candidate.admission.is_active()
+            ):
                 self._discard_replay_candidate(handle)
         return {
             handle: _replay_candidate_facts(
@@ -1900,16 +2044,20 @@ class CDPDownloadInterceptor:
             if outcome == "saved":
                 saved.append(handle)
             elif outcome == "discard":
-                self._discard_replay_candidate(handle)
+                self._discard_replay_candidate(handle, unselected=handle not in accepted)
         return saved
 
-    def _discard_replay_candidate(self, handle: str) -> None:
+    def _discard_replay_candidate(self, handle: str, *, unselected: bool = False) -> None:
         candidate = self._replay_candidates.pop(handle)
-        self._record_download_failure(candidate.attempt, "capture_failed")
+        self._record_download_failure(candidate.attempt, "capture_failed", discarded_candidate=unselected)
+        if candidate.admission is not None:
+            self._schedule_cdp_handler(candidate.admission.release())
 
     def _publish_replay_candidate(self, handle: str) -> Literal["saved", "failed", "discard"]:
         candidate = self._replay_candidates[handle]
-        if not self._artifact_scope_is_active(candidate.scope_generation):
+        if not self._artifact_scope_is_active(candidate.scope_generation) or (
+            candidate.admission is not None and not candidate.admission.is_active()
+        ):
             return "discard"
         save_path, filename = self._resolve_save_path(candidate.filename, candidate.content_type)
         if self._existing_file_is_identical(
@@ -1920,6 +2068,8 @@ class CDPDownloadInterceptor:
         ):
             del self._replay_candidates[handle]
             self._discard_duplicate_download(candidate.attempt)
+            if candidate.admission is not None:
+                self._schedule_cdp_handler(candidate.admission.release())
             return "saved"
         try:
             self._atomically_write_bytes(
@@ -1928,6 +2078,7 @@ class CDPDownloadInterceptor:
                 candidate.scope_generation,
                 candidate.content_type,
                 claimed_filename=filename if candidate.filename else "",
+                admission=candidate.admission,
             )
         except _DownloadScopeInvalidated:
             return "discard"
@@ -1949,10 +2100,20 @@ class CDPDownloadInterceptor:
             method="guarded_http",
         )
         self._record_download_saved(candidate.attempt)
+        if candidate.admission is not None:
+            self._schedule_cdp_handler(candidate.admission.release())
         return "saved"
 
     def _artifact_scope_is_active(self, generation: int) -> bool:
         return self._artifact_scope_valid and generation == self._artifact_scope_generation
+
+    @property
+    def artifact_scope_generation(self) -> int:
+        """The run scope downloads are bound to now; a rebind or invalidation moves it on."""
+        return self._artifact_scope_generation
+
+    def artifact_scope_is_active(self, generation: int) -> bool:
+        return self._artifact_scope_is_active(generation)
 
     def _register_recovery_marker(self, marker: str) -> bool:
         if marker in self._active_recovery_markers:
@@ -2001,9 +2162,12 @@ class CDPDownloadInterceptor:
             return self._download_scope
 
     def is_monitoring_browser_downloads(self) -> bool:
-        """True while the monitor owns the context's setDownloadBehavior binding ({deny, eventsEnabled:True},
+        """True while the monitor owns the context's setDownloadBehavior binding (no downloadPath, eventsEnabled,
         saving over HTTP), so re-sending allow/downloadPath would disable it on remote CDP."""
         return self._browser_session is not None
+
+    def download_urls_for_page(self, page: Page) -> list[str]:
+        return list(self._download_urls_by_page.get(page, ()))
 
     def has_pending_download_activity(self) -> bool:
         """True while a browser-download or CDP Fetch handler is scheduled or in flight. A file this
@@ -2146,7 +2310,13 @@ class CDPDownloadInterceptor:
             self._network_egress_monitor.invalidate()
             LOG.error("Failed to unregister active request interceptor", error_type=type(error).__name__)
 
-    async def enable_browser_download_monitor(self, browser: Browser, browser_context: BrowserContext) -> None:
+    async def enable_browser_download_monitor(
+        self,
+        browser: Browser,
+        browser_context: BrowserContext,
+        *,
+        native_download_behavior: Literal["deny", "default"] = "deny",
+    ) -> None:
         """Monitor browser-initiated downloads and save them directly via HTTP.
 
         Many sites trigger downloads via mechanisms that bypass CDP Fetch
@@ -2169,11 +2339,9 @@ class CDPDownloadInterceptor:
                 # critical for remote CDP browsers: downloadPath is interpreted on the browser's
                 # filesystem, not the client's, so a local tempdir path would be invalid.
                 # Browser.downloadWillBegin events still fire with eventsEnabled=True, giving us
-                # the URL to download directly.
-                await browser_session.send(
-                    "Browser.setDownloadBehavior",
-                    {"behavior": "deny", "eventsEnabled": True},
-                )
+                # the URL to download directly. A provider that keeps its own copy of native saves
+                # asks for "default" instead, which also sends no downloadPath.
+                await set_browser_download_behavior(browser_session, native_download_behavior)
             except BaseException:
                 try:
                     await browser_session.detach()
@@ -2184,16 +2352,155 @@ class CDPDownloadInterceptor:
             def download_listener(event: dict[str, Any]) -> None:
                 self._schedule_browser_download_handler(event)
 
-            browser_session.on("Browser.downloadWillBegin", download_listener)
+            browser_session.on(BROWSER_DOWNLOAD_WILL_BEGIN, download_listener)
             self._browser_session = browser_session
             self._browser_context = browser_context
             self._browser_download_listener = download_listener
             self._accepting_browser_downloads = True
             LOG.info("Browser download monitor enabled")
 
+    async def enable_browser_response_capture(
+        self,
+        browser: Browser,
+        browser_context: BrowserContext,
+        *,
+        resource_types: Sequence[str] | None = None,
+    ) -> None:
+        """Pause responses browser-wide to save downloads. ``resource_types`` narrows the pause to those CDP resource
+        types (for example navigations only) where each pause is a slow round trip."""
+        if self._browser_response_capture is not None or self._page_context is not browser_context:
+            raise RuntimeError("Browser response capture requires an exclusively bound context")
+        session = await browser.new_browser_cdp_session()
+        capture = BrowserResponseCapture(browser, browser_context, session, self._artifact_scope_lock)
+        try:
+            await capture.enroll()
+            self._browser_response_capture = capture
+
+            def closed(*_: object) -> None:
+                capture.close()
+                self.invalidate_download_scope()
+
+            self._response_close_listener = closed
+            browser_context.on("close", closed)
+            browser.on("disconnected", closed)
+
+            def paused(event: dict[str, Any]) -> None:
+                headers = _parse_headers(event.get("responseHeaders", []))
+                status = event.get("responseStatusCode")
+                if isinstance(status, int) and self._captures_browser_response(
+                    headers, status, event.get("resourceType", "")
+                ):
+                    with self._artifact_scope_lock:
+                        capture.pending_downloads[event["requestId"]] = capture.download_key(event)
+                task = self._schedule_cdp_handler(
+                    self._handle_browser_response(event, capture, self._artifact_scope_generation)
+                )
+                if task is not None and event["requestId"] in capture.pending_downloads:
+                    capture.handlers[task] = event["requestId"]
+                    task.add_done_callback(lambda done: capture.handlers.pop(done, None))
+
+            session.on("Fetch.requestPaused", paused)
+            patterns: list[dict[str, str]] = (
+                [{"requestStage": "Response"}]
+                if resource_types is None
+                else [{"requestStage": "Response", "resourceType": t} for t in resource_types]
+            )
+            await session.send("Fetch.enable", {"patterns": patterns, "handleAuthRequests": False})
+            LOG.info("Browser response capture enabled")
+        except BaseException:
+            capture.close()
+            self.invalidate_download_scope()
+            if self._response_close_listener is not None:
+                browser_context.remove_listener("close", self._response_close_listener)
+                browser.remove_listener("disconnected", self._response_close_listener)
+                self._response_close_listener = None
+            await session.detach()
+            raise
+
+    async def _handle_browser_response(
+        self, event: dict[str, Any], capture: BrowserResponseCapture, generation: int
+    ) -> None:
+        admission: BrowserResponseAdmission | None = None
+        request_id = event["requestId"]
+        capture.started_requests.add(request_id)
+        key = capture.download_key(event)
+        try:
+            headers = _parse_headers(event.get("responseHeaders", []))
+            status = event.get("responseStatusCode")
+            if isinstance(status, int) and self._captures_browser_response(
+                headers, status, event.get("resourceType", "")
+            ):
+                admission = await capture.admit(
+                    event.get("frameId"), lambda: self._browser_response_scope_is_active(capture, generation)
+                )
+                if admission is not None and admission.is_active():
+                    with self._artifact_scope_lock:
+                        capture.blocked_downloads.discard(key)
+                    await self._handle_download(
+                        capture.session,
+                        request_id,
+                        event.get("request", {}).get("url", ""),
+                        headers,
+                        status,
+                        event.get("responseHeaders", []),
+                        generation,
+                        admission,
+                    )
+                    if not admission.is_active():
+                        capture.fence_download(key)
+                    return
+                capture.fence_download(key)
+            await self._continue_response(capture.session, request_id)
+        except asyncio.CancelledError:
+            capture.fence_download(key)
+            if admission is not None and admission.stream_taken:
+                await self._fail_request(capture.session, request_id, error_reason="Aborted")
+            else:
+                try:
+                    # The cancelled handler needs a fresh task to issue and own its cleanup call.
+                    await asyncio.wait_for(
+                        asyncio.create_task(
+                            cancellable_driver_call(lambda: self._continue_response(capture.session, request_id))
+                        ),
+                        timeout=CDP_SESSION_DETACH_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    LOG.warning("Browser response continuation timed out during cancellation")
+            raise
+        except Exception:
+            capture.fence_download(key)
+            if admission is not None and admission.stream_taken:
+                await self._fail_request(capture.session, request_id)
+            else:
+                await self._continue_response(capture.session, request_id)
+        finally:
+            with self._artifact_scope_lock:
+                capture.pending_downloads.pop(request_id, None)
+            capture.started_requests.discard(request_id)
+            if admission is not None:
+                await admission.release()
+
+    def _browser_response_scope_is_active(self, capture: BrowserResponseCapture, generation: int) -> bool:
+        return (
+            self._browser_response_capture is capture
+            and self._page_context is capture.context
+            and getattr(capture.context, "_skyvern_cdp_download_interceptor", None) is self
+            and self._artifact_scope_is_active(generation)
+        )
+
     @property
     def browser_download_event_count(self) -> int:
         return self._browser_download_generation
+
+    def blob_downloads_since(self, generation: int) -> tuple[tuple[str, str], ...] | None:
+        """(object URL, suggested filename) of blob downloads admitted after ``generation``; None once evicted."""
+        begins = self._blob_download_begins
+        if len(begins) == begins.maxlen and begins[0][0] > generation + 1:
+            return None
+        deduplicated = set(self._deduplicated_blob_downloads)
+        return tuple(
+            (url, name) for admitted, url, name, _ in begins if admitted > generation and admitted not in deduplicated
+        )
 
     async def bind_to_context(
         self,
@@ -2329,11 +2636,15 @@ class CDPDownloadInterceptor:
             raise
 
     @staticmethod
-    async def _detach_sessions(sessions: tuple[CDPSession, ...], *, phase: str) -> asyncio.CancelledError | None:
+    async def _detach_sessions(
+        sessions: tuple[CDPSession, ...], *, phase: str, join: bool = False
+    ) -> asyncio.CancelledError | None:
         """Detach every session without letting one stalled target block later teardown."""
         tasks = tuple(asyncio.create_task(session.detach()) for session in sessions)
         if not tasks:
             return None
+        if join:
+            return await CDPDownloadInterceptor._join_session_detaches(tasks)
         try:
             done, pending = await asyncio.wait(tasks, timeout=CDP_SESSION_DETACH_TIMEOUT_SECONDS)
         except asyncio.CancelledError as caught_cancellation:
@@ -2372,17 +2683,77 @@ class CDPDownloadInterceptor:
                 task.exception()  # Detach failures are best-effort, but must be retrieved.
         return detach_cancellation
 
+    @staticmethod
+    async def _join_session_detaches(tasks: tuple[asyncio.Task[None], ...]) -> asyncio.CancelledError | None:
+        cancellation: asyncio.CancelledError | None = None
+        timed_out = False
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=CDP_SESSION_DETACH_TIMEOUT_SECONDS)
+            timed_out = bool(pending)
+        except asyncio.CancelledError as caught:
+            cancellation = caught
+            pending = {task for task in tasks if not task.done()}
+        for task in pending:
+            task.cancel()
+        while pending:
+            try:
+                _, pending = await asyncio.wait(pending)
+            except asyncio.CancelledError as caught:
+                cancellation = cancellation or caught
+        failure: BaseException | None = None
+        for task in tasks:
+            if task.cancelled():
+                if not timed_out:
+                    cancellation = cancellation or asyncio.CancelledError()
+            else:
+                error = task.exception()
+                failure = failure or error
+        if timed_out:
+            raise TimeoutError("Browser interceptor detach did not acknowledge")
+        if cancellation is not None:
+            return cancellation
+        if failure is not None:
+            raise failure
+        return None
+
     async def _handle_browser_download(self, event: dict[str, Any]) -> None:
         artifact_scope_generation = event.get(_ARTIFACT_SCOPE_GENERATION_EVENT_KEY)
         if not isinstance(artifact_scope_generation, int):
             artifact_scope_generation = self._artifact_scope_generation
         async with self._browser_download_processing_lock:
-            await self._handle_browser_download_serialized(event, artifact_scope_generation)
+            capture = self._browser_response_capture
+            admission = None
+            try:
+                if capture is not None:
+                    if capture.blocks_recovery(event):
+                        return
+                    admission = await capture.admit(
+                        event.get("frameId"),
+                        lambda: self._browser_response_scope_is_active(capture, artifact_scope_generation)
+                        and not capture.blocks_recovery(event),
+                    )
+                    if admission is None or not admission.is_active() or capture.blocks_recovery(event):
+                        return
+                if admission is None:
+                    await self._handle_browser_download_serialized(event, artifact_scope_generation)
+                else:
+                    await self._handle_browser_download_serialized(event, artifact_scope_generation, admission)
+            finally:
+                if admission is not None and not any(
+                    candidate.admission is admission for candidate in self._replay_candidates.values()
+                ):
+                    await admission.release()
+
+    @staticmethod
+    def _check_response_admission(admission: BrowserResponseAdmission | None) -> None:
+        if admission is not None and not admission.is_active():
+            raise _DownloadScopeInvalidated
 
     async def _handle_browser_download_serialized(
         self,
         event: dict[str, Any],
         artifact_scope_generation: int,
+        admission: BrowserResponseAdmission | None = None,
     ) -> None:
         """Handle Browser.downloadWillBegin — save the file from its URL."""
         # Stamped at admission, like the scope generation, so a block that ends while this waits keeps ownership.
@@ -2392,6 +2763,7 @@ class CDPDownloadInterceptor:
         is_data_url = False
         attempt: _DownloadAttempt | None = None
         try:
+            self._check_response_admission(admission)
             url = event.get("url", "")
             suggested_filename = event.get("suggestedFilename", "")
             LOG.info(
@@ -2407,14 +2779,21 @@ class CDPDownloadInterceptor:
             is_data_url = url.lower().startswith("data:")
             if not is_data_url and url in self._downloaded_urls:
                 LOG.debug("URL already captured via Fetch, skipping direct download")
+                self._settle_repeat_of_saved_blob(
+                    event.get(_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY), artifact_scope_generation
+                )
                 return
 
-            attempt = self._new_download_attempt(failure_key=_download_failure_key(suggested_filename, url))
+            event_generation = event.get(_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY)
+            attempt = self._new_download_attempt(
+                failure_key=_download_failure_key(suggested_filename, url),
+                browser_event_generation=event_generation if isinstance(event_generation, int) else None,
+            )
             if attempt is None:
                 return
             self._browser_download_attempt = attempt
             if is_data_url:
-                await self._download_data_url(url, suggested_filename, artifact_scope_generation)
+                await self._download_data_url(url, suggested_filename, artifact_scope_generation, admission)
                 return
 
             if url.startswith("blob:"):
@@ -2422,10 +2801,14 @@ class CDPDownloadInterceptor:
                 # page builds the file client-side (e.g. Blob + createObjectURL), the CDP Fetch
                 # path never sees a network response, so read the bytes back from a same-origin
                 # page instead of dropping the download.
-                await self._download_blob_url(url, suggested_filename, artifact_scope_generation)
+                await self._download_blob_url(url, suggested_filename, artifact_scope_generation, admission)
             elif url.startswith("http"):
                 await self._download_url_directly(
-                    url, suggested_filename, artifact_scope_generation, candidate_epoch=candidate_epoch
+                    url,
+                    suggested_filename,
+                    artifact_scope_generation,
+                    candidate_epoch=candidate_epoch,
+                    admission=admission,
                 )
             else:
                 LOG.warning("Download URL scheme not supported, skipping", scheme=urlparse(url).scheme)
@@ -2459,6 +2842,7 @@ class CDPDownloadInterceptor:
         url: str,
         suggested_filename: str,
         artifact_scope_generation: int | None = None,
+        admission: BrowserResponseAdmission | None = None,
     ) -> bool:
         attempt = self._browser_download_attempt
         if attempt is None:
@@ -2471,11 +2855,13 @@ class CDPDownloadInterceptor:
             return False
 
         try:
+            self._check_response_admission(admission)
             comma_index = _bounded_data_url_comma(url)
             decoded, cancelled = await self._run_data_worker(self._decode_data_url, url, comma_index)
             download_identity, content_type, data = decoded
             if cancelled:
                 raise asyncio.CancelledError
+            self._check_response_admission(admission)
             if download_identity in self._downloaded_urls:
                 LOG.debug("Data URL already captured, skipping", identity=download_identity)
                 self._release_download_file_slot(attempt)
@@ -2493,6 +2879,7 @@ class CDPDownloadInterceptor:
                 content_type,
                 None,
                 filename if suggested_filename else "",
+                admission,
             )
             # A rebind may have cleared the dedupe set and repointed _output_dir while this write
             # was off-loop. The file published into save_path's dir; only record its identity if
@@ -2500,7 +2887,7 @@ class CDPDownloadInterceptor:
             # new run's dir (SKY-12769).
             if save_path.parent == self._output_dir:
                 self._downloaded_urls.add(download_identity)
-        except (ValueError, binascii.Error, OSError) as exc:
+        except (ValueError, binascii.Error, OSError, _DownloadScopeInvalidated) as exc:
             LOG.warning("Malformed data URL download, skipping", reason=str(exc))
             reason = "file_size_limit" if "size limit" in str(exc) else "capture_failed"
             self._record_download_failure(attempt, reason)
@@ -2583,20 +2970,24 @@ class CDPDownloadInterceptor:
             os.close(directory_fd)
             raise
         return _ConfinedTemporaryFile(
+            directory=save_path.parent,
             directory_fd=directory_fd,
             name=temporary_name,
             handle=handle,
         )
 
-    @staticmethod
     def _publish_confined_temporary_file(
+        self,
         temporary_file: _ConfinedTemporaryFile,
         filename: str,
         content_type: str = "",
         status_code: int | None = None,
         claimed_filename: str | None = None,
         streamed: bool = False,
-    ) -> None:
+        artifact_scope_generation: int | None = None,
+        admission: BrowserResponseAdmission | None = None,
+        deduplicate: bool = False,
+    ) -> bool:
         temporary_file.handle.flush()
         source_stat = os.fstat(temporary_file.handle.fileno())
         if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_nlink != 1:
@@ -2615,13 +3006,42 @@ class CDPDownloadInterceptor:
                 payload, content_type, validation_filename, allow_typed_extensionless_html=True
             ):
                 raise ValueError("download payload contradicts its claimed type")
-        os.link(
-            temporary_file.name,
-            filename,
-            src_dir_fd=temporary_file.directory_fd,
-            dst_dir_fd=temporary_file.directory_fd,
-            follow_symlinks=False,
-        )
+        # Validation stays outside the lock shared by scope, context, target and frame revocation.
+        try:
+            with self._artifact_scope_lock:
+                if artifact_scope_generation is not None and not self._artifact_scope_is_active(
+                    artifact_scope_generation
+                ):
+                    raise _DownloadScopeInvalidated
+                self._check_response_admission(admission)
+                os.link(
+                    temporary_file.name,
+                    filename,
+                    src_dir_fd=temporary_file.directory_fd,
+                    dst_dir_fd=temporary_file.directory_fd,
+                    follow_symlinks=False,
+                )
+        except FileExistsError:
+            with self._artifact_scope_lock:
+                if artifact_scope_generation is not None and not self._artifact_scope_is_active(
+                    artifact_scope_generation
+                ):
+                    raise _DownloadScopeInvalidated
+                self._check_response_admission(admission)
+            if not deduplicate or not self._existing_file_is_identical(
+                temporary_file.directory / filename,
+                temporary_file.handle,
+                content_type=content_type,
+                claimed_filename=validation_filename,
+            ):
+                raise
+            with self._artifact_scope_lock:
+                if artifact_scope_generation is not None and not self._artifact_scope_is_active(
+                    artifact_scope_generation
+                ):
+                    raise _DownloadScopeInvalidated
+                self._check_response_admission(admission)
+            return False
 
         try:
             # The pre-link nlink check is not atomic with os.link, so re-read the source inode:
@@ -2647,6 +3067,7 @@ class CDPDownloadInterceptor:
             # writer the right to claim `filename` mid-publication.
             os.unlink(filename, dir_fd=temporary_file.directory_fd)
             raise
+        return True
 
     @staticmethod
     def _cleanup_confined_temporary_file(temporary_file: _ConfinedTemporaryFile) -> None:
@@ -2666,22 +3087,28 @@ class CDPDownloadInterceptor:
         content_type: str = "",
         status_code: int | None = None,
         claimed_filename: str | None = None,
-    ) -> None:
+        admission: BrowserResponseAdmission | None = None,
+        deduplicate: bool = False,
+    ) -> bool:
+        with self._artifact_scope_lock:
+            if artifact_scope_generation is not None and not self._artifact_scope_is_active(artifact_scope_generation):
+                raise _DownloadScopeInvalidated
+            self._check_response_admission(admission)
         temporary_file = self._open_confined_temporary_file(save_path)
         try:
             temporary_file.handle.write(data)
             streamed = len(data) >= STREAM_TO_DISK_THRESHOLD_BYTES
-            if artifact_scope_generation is None:
-                self._publish_confined_temporary_file(
-                    temporary_file, save_path.name, content_type, status_code, claimed_filename, streamed
-                )
-            else:
-                with self._artifact_scope_lock:
-                    if not self._artifact_scope_is_active(artifact_scope_generation):
-                        raise _DownloadScopeInvalidated
-                    self._publish_confined_temporary_file(
-                        temporary_file, save_path.name, content_type, status_code, claimed_filename, streamed
-                    )
+            return self._publish_confined_temporary_file(
+                temporary_file,
+                save_path.name,
+                content_type,
+                status_code,
+                claimed_filename,
+                streamed,
+                artifact_scope_generation,
+                admission,
+                deduplicate,
+            )
         finally:
             self._cleanup_confined_temporary_file(temporary_file)
 
@@ -2695,17 +3122,19 @@ class CDPDownloadInterceptor:
         candidate_epoch: int | None,
         observed_type: str | None,
         status: int | None,
+        admission: BrowserResponseAdmission | None = None,
     ) -> bool:
         """Whether claimed-CSV bytes were held for the model instead of saved. Only a request a block's hold admitted
         is a candidate: the epoch starts with no hold and moves on every change, so an odd epoch is a hold. One that
         lands after its hold ended is held unowned, saying so; one admitted outside any hold saves as before."""
         if candidate_epoch is None or len(data) > REPLAY_CANDIDATE_MAX_BYTES or not candidate_epoch % 2:
             return False
+        self._check_response_admission(admission)
         if not self._artifact_scope_is_active(scope_generation):
             LOG.info("CDP download replay candidate outlived its run scope; discarded", size=len(data))
             self._record_download_failure(attempt, "capture_failed")
             return True
-        handle = f"c{next(_REPLAY_CANDIDATE_HANDLES)}"
+        handle = next_download_candidate_handle()
         self._replay_candidates[handle] = _ReplayCandidate(
             attempt=attempt,
             data=data,
@@ -2714,6 +3143,7 @@ class CDPDownloadInterceptor:
             scope_generation=scope_generation,
             observations=_replay_candidate_observations(data, observed_type, status),
             admitted_epoch=candidate_epoch,
+            admission=admission,
         )
         LOG.info("CDP download held as a replay candidate", handle=handle, size=len(data))
         return True
@@ -2725,6 +3155,7 @@ class CDPDownloadInterceptor:
         artifact_scope_generation: int | None = None,
         *,
         candidate_epoch: int | None = _CANDIDATE_EPOCH_AT_ENTRY,
+        admission: BrowserResponseAdmission | None = None,
     ) -> None:
         """Download through the validated, pinned, per-hop-authorized shared fetch seam.
 
@@ -2764,9 +3195,14 @@ class CDPDownloadInterceptor:
 
         t0 = time.monotonic()
         try:
+            self._check_response_admission(admission)
             validated_filename = _validated_download_basename(suggested_filename)
             cookie_header = await self._cookie_header_for_url(url)
+            self._check_response_admission(admission)
             headers = {"Cookie": cookie_header} if cookie_header else None
+            lifetime_kwargs: dict[str, Any] = (
+                {"check_active": lambda: self._check_response_admission(admission)} if admission is not None else {}
+            )
             response = await file_api.fetch_file_bytes(  # type: ignore[attr-defined]
                 url,
                 max_size_mb=direct_fetch_limit_mb,
@@ -2776,6 +3212,7 @@ class CDPDownloadInterceptor:
                 download_scope=self._download_scope,
                 approved_initial_url=url,
                 normalize_query_backslashes=True,
+                **lifetime_kwargs,
             )
         except Exception as exc:
             # The download URL is credential-bearing and can reappear inside an exception message
@@ -2799,6 +3236,7 @@ class CDPDownloadInterceptor:
             self._record_download_failure(attempt, reason)
             return
 
+        self._check_response_admission(admission)
         data = response.body
         content_type = response.content_type
         response_filename = response.filename
@@ -2826,13 +3264,24 @@ class CDPDownloadInterceptor:
             # guard if recovery is unavailable or also contradicts the claimed type.
             if artifact_scope_generation is None:
                 artifact_scope_generation = self._artifact_scope_generation
-            recovered = await self._fetch_download_bytes_in_page(
-                url,
-                content_type,
-                normalized_filename,
-                recovery_allowance_bytes=remaining_run_bytes,
-                allow_legacy_xls_html_table=allow_legacy_xls_html_table,
-            )
+            if admission is None:
+                recovered = await self._fetch_download_bytes_in_page(
+                    url,
+                    content_type,
+                    normalized_filename,
+                    recovery_allowance_bytes=remaining_run_bytes,
+                    allow_legacy_xls_html_table=allow_legacy_xls_html_table,
+                )
+            else:
+                recovered = await self._fetch_download_bytes_in_page(
+                    url,
+                    content_type,
+                    normalized_filename,
+                    recovery_allowance_bytes=remaining_run_bytes,
+                    allow_legacy_xls_html_table=allow_legacy_xls_html_table,
+                    admission=admission,
+                )
+            self._check_response_admission(admission)
             if not self._artifact_scope_is_active(artifact_scope_generation):
                 return
             if (
@@ -2851,7 +3300,15 @@ class CDPDownloadInterceptor:
                 if not self._reserve_download_bytes(attempt, len(recovered)):
                     return
                 if _claims_csv(content_type, normalized_filename) and self._held_as_candidate(
-                    attempt, recovered, suggested_filename, "", artifact_scope_generation, candidate_epoch, None, None
+                    attempt,
+                    recovered,
+                    suggested_filename,
+                    "",
+                    artifact_scope_generation,
+                    candidate_epoch,
+                    None,
+                    None,
+                    admission,
                 ):
                     return
                 save_path, filename = self._resolve_save_path(response_filename, content_type)
@@ -2876,6 +3333,7 @@ class CDPDownloadInterceptor:
                     artifact_scope_generation,
                     content_type,
                     claimed_filename=filename if response_filename else "",
+                    admission=admission,
                 )
                 LOG.info(
                     "CDP download saved (in-page same-origin fetch)",
@@ -2912,6 +3370,7 @@ class CDPDownloadInterceptor:
             candidate_epoch,
             content_type,
             response_status,
+            admission,
         ):
             return
 
@@ -2940,6 +3399,7 @@ class CDPDownloadInterceptor:
             content_type,
             response_status,
             filename if response_filename else "",
+            admission,
         )
 
         elapsed_ms = (time.monotonic() - t0) * 1000
@@ -2982,6 +3442,7 @@ class CDPDownloadInterceptor:
         filename: str = "",
         recovery_allowance_bytes: int | None = None,
         allow_legacy_xls_html_table: bool = True,
+        admission: BrowserResponseAdmission | None = None,
     ) -> bytes | None:
         """Read bytes through a same-origin HTTPS browser-context fetch, failing closed.
 
@@ -3001,8 +3462,12 @@ class CDPDownloadInterceptor:
         if max_size_bytes < 1:
             return None
         call_owned_recovery_markers: set[str] = set()
+        lifetime_kwargs: dict[str, Any] = (
+            {"check_active": lambda: self._check_response_admission(admission)} if admission is not None else {}
+        )
         try:
             for page in list(self._browser_context.pages):
+                self._check_response_admission(admission)
                 active_session = next(
                     (
                         session
@@ -3025,12 +3490,15 @@ class CDPDownloadInterceptor:
                         timeout_ms=DOWNLOAD_RECOVERY_TIMEOUT_MS,
                         headers={RECOVERY_MARKER_HEADER: recovery_marker} if recovery_marker is not None else None,
                         redirect="error",
+                        **lifetime_kwargs,
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception:
+                    self._check_response_admission(admission)
                     LOG.debug("same-origin download recovery failed for browser page", exc_info=True)
                     continue
+                self._check_response_admission(admission)
                 if data is None:
                     continue
                 claimed_format = _claimed_download_format(content_type, filename)
@@ -3056,6 +3524,7 @@ class CDPDownloadInterceptor:
         url: str,
         suggested_filename: str,
         artifact_scope_generation: int | None = None,
+        admission: BrowserResponseAdmission | None = None,
     ) -> None:
         """Save a blob: URL download by reading its bytes back from a same-origin page.
 
@@ -3082,14 +3551,24 @@ class CDPDownloadInterceptor:
         # shared reader must not emit ERROR logs for pages that don't own the blob's origin.
         data: bytes | None = None
         content_type = ""
+        lifetime_kwargs: dict[str, Any] = (
+            {"check_active": lambda: self._check_response_admission(admission)} if admission is not None else {}
+        )
         for page in list(self._browser_context.pages):
+            self._check_response_admission(admission)
             try:
                 blob_result = await SkyvernFrame.read_blob_url_bytes_and_content_type(
-                    page=page, blob_url=url, max_size_bytes=MAX_FILE_SIZE_BYTES, probe=True, raise_too_large=True
+                    page=page,
+                    blob_url=url,
+                    max_size_bytes=MAX_FILE_SIZE_BYTES,
+                    probe=True,
+                    raise_too_large=True,
+                    **lifetime_kwargs,
                 )
             except BlobTooLargeError:
                 self._record_download_failure(attempt, "file_size_limit")
                 return
+            self._check_response_admission(admission)
             if blob_result is not None:
                 data, content_type = blob_result
                 break
@@ -3142,8 +3621,10 @@ class CDPDownloadInterceptor:
             artifact_scope_generation,
             content_type,
             claimed_filename=filename if suggested_filename else "",
+            admission=admission,
         )
         self._downloaded_urls.add(url)
+        self._record_blob_download_saved(attempt.browser_event_generation, artifact_scope_generation)
         LOG.info(
             "CDP download saved (blob)",
             filename_fp=diagnostic_fingerprint(filename),
@@ -3153,8 +3634,15 @@ class CDPDownloadInterceptor:
         )
         self._record_download_saved(attempt)
 
-    async def disable(self) -> None:
+    async def disable(self, *, join_detaches: bool = False) -> None:
         """Disable Fetch interception on all CDP sessions and clean up browser monitor."""
+        capture = self._browser_response_capture
+        if capture is not None:
+            capture.close()
+            if self._response_close_listener is not None:
+                capture.context.remove_listener("close", self._response_close_listener)
+                capture.browser.remove_listener("disconnected", self._response_close_listener)
+            self._cancel_response_captures()
         self.set_replay_candidate_mode(False)
         self._discard_replay_candidates()
         self._accepting_pages = False
@@ -3180,6 +3668,18 @@ class CDPDownloadInterceptor:
             self._browser_download_listener = None
 
         detach_cancellation: asyncio.CancelledError | None = None
+        # A joined detach failure is raised only after every phase below has torn down, so a retry finds no
+        # half-detached interceptor.
+        join_failure: Exception | None = None
+
+        async def detach(sessions: tuple[CDPSession, ...], phase: str) -> asyncio.CancelledError | None:
+            nonlocal join_failure
+            try:
+                return await self._detach_sessions(sessions, phase=phase, join=join_detaches)
+            except Exception as error:
+                join_failure = join_failure or error
+                return None
+
         try:
             await self._drain_tasks(self._page_enable_tasks)
         except asyncio.CancelledError as cancellation:
@@ -3190,9 +3690,7 @@ class CDPDownloadInterceptor:
             detach_cancellation = detach_cancellation or cancellation
 
         if browser_session is not None:
-            browser_detach_cancellation = await self._detach_sessions(
-                (browser_session,), phase="browser CDP session detach"
-            )
+            browser_detach_cancellation = await detach((browser_session,), "browser CDP session detach")
             if detach_cancellation is None:
                 detach_cancellation = browser_detach_cancellation
         self._browser_session = None
@@ -3202,6 +3700,16 @@ class CDPDownloadInterceptor:
         try:
             await self._drain_tasks(self._cdp_handler_tasks)
         finally:
+            if capture is not None:
+                try:
+                    await asyncio.wait_for(capture.session.send("Fetch.disable"), CDP_SESSION_DETACH_TIMEOUT_SECONDS)
+                except Exception:
+                    pass
+                capture_cancellation = await detach((capture.session,), "browser response session detach")
+                if join_detaches and detach_cancellation is None:
+                    detach_cancellation = capture_cancellation
+                self._browser_response_capture = None
+                self._response_close_listener = None
             # Admission is closed, so this sweep also frees what the drains above landed, even when they were cancelled.
             self._discard_replay_candidates()
             self._recovery_request_ids.clear()
@@ -3221,7 +3729,7 @@ class CDPDownloadInterceptor:
                         continue
                     self._network_egress_monitor.invalidate()
                     LOG.warning("Failed to disable CDP Fetch interception", error_type=type(error).__name__)
-            page_detach_cancellation = await self._detach_sessions(sessions, phase="page CDP session detach")
+            page_detach_cancellation = await detach(sessions, "page CDP session detach")
             if detach_cancellation is None:
                 detach_cancellation = page_detach_cancellation
             self._cdp_sessions.clear()
@@ -3238,6 +3746,8 @@ class CDPDownloadInterceptor:
         )
         if detach_cancellation is not None:
             raise detach_cancellation
+        if join_failure is not None:
+            raise join_failure
 
     @asynccontextmanager
     async def settle_browser_downloads(self, *, keep_producers: bool = False) -> AsyncIterator[None]:
@@ -3315,9 +3825,20 @@ class CDPDownloadInterceptor:
             self._reject_download_attempt("queue_limit")
             return
         self._browser_download_generation += 1
+        if isinstance(event_url, str) and event_url.startswith("blob:"):
+            suggested_filename = event.get("suggestedFilename")
+            self._blob_download_begins.append(
+                (
+                    self._browser_download_generation,
+                    event_url,
+                    suggested_filename if isinstance(suggested_filename, str) else "",
+                    None,
+                )
+            )
         admitted_event = dict(event)
         admitted_event[_ARTIFACT_SCOPE_GENERATION_EVENT_KEY] = self._artifact_scope_generation
         admitted_event[_REPLAY_CANDIDATE_EPOCH_EVENT_KEY] = self._current_candidate_epoch()
+        admitted_event[_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY] = self._browser_download_generation
         task = asyncio.create_task(self._handle_browser_download(admitted_event))
         self._browser_download_tasks.add(task)
         self._browser_download_task_event_bytes[task] = event_bytes
@@ -3332,14 +3853,15 @@ class CDPDownloadInterceptor:
         """Handle Fetch.authRequired — schedule async handler with the originating session."""
         self._schedule_cdp_handler(self._handle_auth_required(event, cdp_session))
 
-    def _schedule_cdp_handler(self, handler: Coroutine[Any, Any, None]) -> None:
+    def _schedule_cdp_handler(self, handler: Coroutine[Any, Any, None]) -> asyncio.Task[None] | None:
         if not self._accepting_cdp_handlers:
             handler.close()
-            return
+            return None
         self._cdp_handler_generation += 1
         task = asyncio.create_task(handler)
         self._cdp_handler_tasks.add(task)
         task.add_done_callback(self._cdp_handler_done)
+        return task
 
     async def _handle_auth_required(self, event: dict[str, Any], cdp_session: CDPSession) -> None:
         """Handle proxy 407 auth challenges via CDP Fetch.continueWithAuth.
@@ -3545,6 +4067,15 @@ class CDPDownloadInterceptor:
                     await self._fail_request(cdp_session, request_id, error_reason="BlockedByClient")
                 else:
                     await self._continue_response(cdp_session, request_id)
+            elif is_download_response(response_headers, response_status, resource_type) and self._passes_inline(
+                response_headers
+            ):
+                LOG.info(
+                    "CDP inline response passed through uncaptured: the relay can't replay it",
+                    resource_type=resource_type,
+                    content_length=response_headers.get("content-length"),
+                )
+                await self._continue_response(cdp_session, request_id)
             elif is_download_response(response_headers, response_status, resource_type):
                 LOG.info(
                     "CDP download response detected",
@@ -3605,6 +4136,7 @@ class CDPDownloadInterceptor:
         response_status: int,
         raw_response_headers: list[dict[str, str]],
         artifact_scope_generation: int | None = None,
+        admission: BrowserResponseAdmission | None = None,
     ) -> None:
         """Capture a download to disk and complete the browser side.
 
@@ -3620,6 +4152,9 @@ class CDPDownloadInterceptor:
 
         # Mark before any cap fast-fail so Browser.downloadWillBegin cannot race to re-fetch the same body.
         self._downloaded_urls.add(url)
+        registration = self._active_request_interceptors.get(cdp_session)
+        if registration is not None:
+            self._download_urls_by_page.setdefault(registration[0], []).append(url)
         content_length = _parse_content_length(headers)
         raw_filename = extract_filename(headers, url)
         attempt = self._new_download_attempt(content_length, failure_key=_download_failure_key(raw_filename, url))
@@ -3672,70 +4207,71 @@ class CDPDownloadInterceptor:
         # runs inside a _cdp_handler_task, which settle drains to quiescence — so a queued/scheduled capture
         # is waited on before artifact collection even before it owns a .crdownload. The lock releases on
         # every exit (success, error, abort, cancellation).
-        async with self._download_extraction_lock:
-            try:
-                try:
-                    outcome = await self._stream_response_body(
-                        cdp_session,
-                        request_id,
-                        save_path,
-                        content_type=content_type,
-                        status_code=response_status,
-                        claimed_filename=claimed_filename,
-                        start_on_disk=start_on_disk,
-                        artifact_scope_generation=artifact_scope_generation,
-                        max_size_bytes=stream_max_bytes,
-                    )
-                except _StreamAborted as e:
-                    LOG.error(
-                        "CDP download exceeds stream cap, aborting",
-                        filename=filename,
-                        total_bytes=e.total_bytes,
-                        cap=e.max_size_bytes,
-                    )
-                    self._record_download_failure(attempt, stream_limit_reason)
-                    await self._fail_request(cdp_session, request_id, filename=filename, url=url)
+        try:
+            async with self._download_extraction_lock:
+                if not self._artifact_scope_is_active(artifact_scope_generation) or (
+                    admission is not None and not admission.is_active()
+                ):
+                    await self._continue_response(cdp_session, request_id)
                     return
-                except _StreamStartError as e:
-                    # The body was never taken. We do NOT fall back to getResponseBody: it returns the whole
-                    # decoded body in one shot, so a lying/understated Content-Length could materialize an
-                    # unbounded payload and OOM the process — the exact failure this streaming path removes.
-                    # Fail the request instead so nothing is ever materialized.
-                    cause = e.__cause__ or e
+                try:
+                    try:
+                        outcome = await self._stream_response_body(
+                            cdp_session,
+                            request_id,
+                            save_path,
+                            content_type=content_type,
+                            status_code=response_status,
+                            claimed_filename=claimed_filename,
+                            start_on_disk=start_on_disk,
+                            artifact_scope_generation=artifact_scope_generation,
+                            max_size_bytes=stream_max_bytes,
+                            admission=admission,
+                        )
+                    except _StreamAborted as e:
+                        LOG.error(
+                            "CDP download exceeds stream cap, aborting",
+                            filename=filename,
+                            total_bytes=e.total_bytes,
+                            cap=e.max_size_bytes,
+                        )
+                        self._record_download_failure(attempt, stream_limit_reason)
+                        await self._fail_request(cdp_session, request_id, filename=filename, url=url)
+                        return
+                    except _StreamStartError as e:
+                        # The body was never taken. We do NOT fall back to getResponseBody: it returns the whole
+                        # decoded body in one shot, so a lying/understated Content-Length could materialize an
+                        # unbounded payload and OOM the process — the exact failure this streaming path removes.
+                        # Fail the request instead so nothing is ever materialized.
+                        cause = e.__cause__ or e
+                        LOG.error(
+                            "takeResponseBodyAsStream failed, failing request (no whole-body fallback)",
+                            filename=filename,
+                            error_type=type(cause).__name__,
+                            error_detail=_redacted_cdp_error_detail(cause),
+                            status_code=response_status,
+                        )
+                        self._record_download_failure(attempt, "capture_failed")
+                        await self._fail_request(cdp_session, request_id, filename=filename, url=url)
+                        return
+                except Exception as e:
+                    # The stream was taken and then failed mid-body (body consumed → continueResponse invalid).
                     LOG.error(
-                        "takeResponseBodyAsStream failed, failing request (no whole-body fallback)",
+                        "Failed to extract CDP download",
                         filename=filename,
-                        error_type=type(cause).__name__,
-                        error_detail=_redacted_cdp_error_detail(cause),
-                        status_code=response_status,
+                        content_type=content_type,
+                        content_length=content_length,
+                        error_type=type(e).__name__,
                     )
                     self._record_download_failure(attempt, "capture_failed")
                     await self._fail_request(cdp_session, request_id, filename=filename, url=url)
                     return
-            except asyncio.CancelledError:
-                # _stream_response_body's finally already removed any temp file. Never perform I/O during
-                # cancellation; the following Fetch.disable tears the paused request down.
-                self._record_download_failure(attempt, "capture_failed")
-                raise
-            except Exception as e:
-                # The stream was taken and then failed mid-body (body consumed → continueResponse invalid).
-                LOG.error(
-                    "Failed to extract CDP download",
-                    filename=filename,
-                    content_type=content_type,
-                    content_length=content_length,
-                    error_type=type(e).__name__,
-                )
-                self._record_download_failure(attempt, "capture_failed")
-                await self._fail_request(cdp_session, request_id, filename=filename, url=url)
-                return
 
-            if not self._reserve_download_bytes(attempt, outcome.total_bytes):
-                if outcome.save_path is not None:
-                    outcome.save_path.unlink(missing_ok=True)
-                await self._fail_request(cdp_session, request_id, filename=filename, url=url)
-                return
-            try:
+                if not self._reserve_download_bytes(attempt, outcome.total_bytes):
+                    if outcome.save_path is not None and not outcome.duplicate:
+                        outcome.save_path.unlink(missing_ok=True)
+                    await self._fail_request(cdp_session, request_id, filename=filename, url=url)
+                    return
                 await self._finalize_download(
                     cdp_session,
                     request_id,
@@ -3751,10 +4287,11 @@ class CDPDownloadInterceptor:
                     t0,
                     artifact_scope_generation,
                     attempt,
+                    admission,
                 )
-            except asyncio.CancelledError:
-                self._record_download_failure(attempt, "capture_failed")
-                raise
+        finally:
+            # Reservation precedes the lock; settle queued revocation and cancellation too.
+            self._record_download_failure(attempt, "capture_failed")
 
     async def _fulfill_with_body(
         self,
@@ -3780,6 +4317,34 @@ class CDPDownloadInterceptor:
             ),
             timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
         )
+
+    def _captures_browser_response(self, headers: dict[str, str], status: int, resource_type: str) -> bool:
+        if not is_download_response(headers, status, resource_type):
+            return False
+        return not self._passes_inline(headers)
+
+    def _passes_inline(self, headers: dict[str, str]) -> bool:
+        """An inline PDF that may decode past the replay bound goes to the browser untouched so Chrome still renders it;
+        every other download type is captured, since Chrome would only try (and be denied) to download it."""
+        if self._replay_attachments or self._max_replay_body_bytes is None:
+            return False
+        if headers.get("content-disposition", "").strip().lower().startswith("attachment"):
+            return False
+        if _normalized_content_type(headers.get("content-type", "")) != "application/pdf":
+            return False
+        if headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+            return True
+        length = _parse_content_length(headers)
+        return length is None or length > self._max_replay_body_bytes
+
+    def _should_replay_body(self, body: bytes, raw_response_headers: list[dict[str, str]]) -> bool:
+        if self._max_replay_body_bytes is not None and len(body) > self._max_replay_body_bytes:
+            return False
+        if not self._replay_attachments:
+            disposition = _parse_headers(raw_response_headers).get("content-disposition", "")
+            if disposition.strip().lower().startswith("attachment"):
+                return False
+        return True
 
     async def _fulfill_without_body(
         self,
@@ -3858,15 +4423,17 @@ class CDPDownloadInterceptor:
         t0: float,
         artifact_scope_generation: int,
         attempt: _DownloadAttempt,
+        admission: BrowserResponseAdmission | None = None,
     ) -> None:
         """Persist a buffered body (if any) and complete the browser side: empty fulfill for large
         downloads, full replay for small ones."""
+        duplicate = outcome.duplicate
         if outcome.mode == "buffered":
             data = outcome.data or b""
             try:
                 # Off-loop the write so a large buffered body never blocks the event loop,
                 # matching the data-URL path (_download_data_url).
-                _, cancelled = await self._run_data_worker(
+                published, cancelled = await self._run_data_worker(
                     self._atomically_write_bytes,
                     save_path,
                     data,
@@ -3874,6 +4441,8 @@ class CDPDownloadInterceptor:
                     content_type,
                     status_code,
                     claimed_filename,
+                    admission,
+                    True,
                 )
             except _DownloadScopeInvalidated:
                 LOG.warning("CDP download scope changed before buffered publication; failing request")
@@ -3885,9 +4454,10 @@ class CDPDownloadInterceptor:
                 self._record_download_failure(attempt, "capture_failed")
                 await self._fail_request(cdp_session, request_id, filename=filename, url=url)
                 return
+            duplicate = published is False
             elapsed_ms = (time.monotonic() - t0) * 1000
             LOG.info(
-                "CDP download saved",
+                "CDP download deduplicated" if duplicate else "CDP download saved",
                 filename=filename,
                 size=len(data),
                 duration_ms=round(elapsed_ms, 1),
@@ -3899,7 +4469,7 @@ class CDPDownloadInterceptor:
         else:
             elapsed_ms = (time.monotonic() - t0) * 1000
             LOG.info(
-                "CDP download saved",
+                "CDP download deduplicated" if duplicate else "CDP download saved",
                 filename=filename,
                 size=outcome.total_bytes,
                 duration_ms=round(elapsed_ms, 1),
@@ -3909,12 +4479,15 @@ class CDPDownloadInterceptor:
             )
             body = None
 
-        self._record_download_saved(attempt)
+        if duplicate:
+            self._discard_duplicate_download(attempt)
+        else:
+            self._record_download_saved(attempt)
         if outcome.mode == "buffered" and cancelled:
             raise asyncio.CancelledError
 
         try:
-            if body is None:
+            if body is None or not self._should_replay_body(body, raw_response_headers):
                 await self._fulfill_without_body(cdp_session, request_id, response_status, raw_response_headers)
             else:
                 await self._fulfill_with_body(cdp_session, request_id, response_status, raw_response_headers, body)
@@ -3952,6 +4525,7 @@ class CDPDownloadInterceptor:
         start_on_disk: bool,
         artifact_scope_generation: int,
         max_size_bytes: int | None = None,
+        admission: BrowserResponseAdmission | None = None,
     ) -> _StreamOutcome:
         """Read the response body via Fetch.takeResponseBodyAsStream + IO.read into either memory
         (small) or a temp file (large), enforcing the threshold and hard cap.
@@ -3961,15 +4535,84 @@ class CDPDownloadInterceptor:
         taken (body untouched) and _StreamAborted if the cap is exceeded (temp cleaned up)."""
         if max_size_bytes is None:
             max_size_bytes = MAX_STREAMED_FILE_SIZE_BYTES
+        if not self._artifact_scope_is_active(artifact_scope_generation) or (
+            admission is not None and not admission.is_active()
+        ):
+            raise _DownloadScopeInvalidated
+
+        async def send_settled(method: str, params: dict[str, Any]) -> dict[str, Any]:
+            # A disconnect cancels a pending stream command just as it rejects the reply, and Playwright leaves a reply
+            # unretrieved when the cancel lands right after it, so the send runs in a task nothing cancels and a cancel
+            # only ends this wait. Shield stops observing that task once cancelled, so the callback retrieves it.
+            sending = asyncio.ensure_future(cdp_session.send(method, params))
+            _SETTLING_STREAM_SENDS.add(sending)
+            sending.add_done_callback(_SETTLING_STREAM_SENDS.discard)
+            sending.add_done_callback(lambda done: done.cancelled() or done.exception())
+            return await asyncio.shield(sending)
+
+        async def send_stream_command(method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if not self._artifact_scope_is_active(artifact_scope_generation):
+                raise _DownloadScopeInvalidated
+            if admission is not None and method == "Fetch.takeResponseBodyAsStream":
+                if not await admission.refresh():
+                    raise _DownloadScopeInvalidated
+                admission.stream_taken = True
+            self._check_response_admission(admission)
+            return await send_settled(method, params)
+
         try:
             result = await asyncio.wait_for(
-                cdp_session.send("Fetch.takeResponseBodyAsStream", {"requestId": request_id}),
+                cancellable_driver_call(
+                    lambda: send_stream_command("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
+                ),
                 timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
             )
             stream_handle = result["stream"]
-            stream_closed = False
         except Exception as e:
             raise _StreamStartError() from e
+
+        close_task: asyncio.Task[None] | None = None
+
+        async def issue_close() -> None:
+            owner = asyncio.current_task()
+
+            def disconnected(*_: object) -> None:
+                if owner is not None:
+                    owner.cancel()
+
+            if admission is not None:
+                admission.owner.browser.on("disconnected", disconnected)
+                admission.owner.context.on("close", disconnected)
+            try:
+                if admission is not None and not admission.owner.browser.is_connected():
+                    return
+                await asyncio.wait_for(
+                    cancellable_driver_call(lambda: send_settled("IO.close", {"handle": stream_handle})),
+                    timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                pass
+            finally:
+                if admission is not None:
+                    admission.owner.browser.remove_listener("disconnected", disconnected)
+                    admission.owner.context.remove_listener("close", disconnected)
+
+        async def close_stream() -> None:
+            nonlocal close_task
+            if close_task is None:
+                if admission is not None and not admission.owner.browser.is_connected():
+                    return
+                close_task = asyncio.create_task(issue_close())
+            cancelled = False
+            # Cancellation must not abandon a protocol reply that disconnect may already have completed.
+            while not close_task.done():
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            close_task.result()
+            if cancelled:
+                raise asyncio.CancelledError
 
         buffer: list[bytes] | None = None if start_on_disk else []
         temp_file: _ConfinedTemporaryFile | None = None
@@ -3980,16 +4623,25 @@ class CDPDownloadInterceptor:
                 temp_file = self._open_stream_temp_file(save_path)
 
             while True:
+                if not self._artifact_scope_is_active(artifact_scope_generation) or (
+                    admission is not None and not admission.is_active()
+                ):
+                    raise _DownloadScopeInvalidated
                 # Bound each read so a stalled IO.read can't hold the extraction lock (and hang teardown's
                 # drain) indefinitely; on timeout the stream is aborted and the temp cleaned up in finally.
                 read_result = await asyncio.wait_for(
-                    cdp_session.send(
-                        "IO.read",
-                        {"handle": stream_handle, "size": STREAM_IO_READ_CHUNK_SIZE},
+                    cancellable_driver_call(
+                        lambda: send_stream_command(
+                            "IO.read", {"handle": stream_handle, "size": STREAM_IO_READ_CHUNK_SIZE}
+                        )
                     ),
                     timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
                 )
                 data = read_result.get("data", "")
+                if not self._artifact_scope_is_active(artifact_scope_generation) or (
+                    admission is not None and not admission.is_active()
+                ):
+                    raise _DownloadScopeInvalidated
                 is_base64 = read_result.get("base64Encoded", False)
                 eof = read_result.get("eof", False)
 
@@ -4023,23 +4675,23 @@ class CDPDownloadInterceptor:
 
             # Close the remote stream before publishing the final path. This leaves no await between
             # publication and returning the outcome, so cancellation cannot leave a saved file uncounted.
-            stream_closed = True
-            try:
-                await asyncio.wait_for(
-                    cdp_session.send("IO.close", {"handle": stream_handle}),
-                    timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
-                )
-            except Exception:
-                pass
+            await close_stream()
 
             if temp_file is not None:
-                with self._artifact_scope_lock:
-                    if not self._artifact_scope_is_active(artifact_scope_generation):
-                        raise _DownloadScopeInvalidated
-                    self._publish_confined_temporary_file(
-                        temp_file, save_path.name, content_type, status_code, claimed_filename, streamed=True
-                    )
-                return _StreamOutcome(mode="streamed", data=None, save_path=save_path, total_bytes=total)
+                published = self._publish_confined_temporary_file(
+                    temp_file,
+                    save_path.name,
+                    content_type,
+                    status_code,
+                    claimed_filename,
+                    streamed=True,
+                    artifact_scope_generation=artifact_scope_generation,
+                    admission=admission,
+                    deduplicate=True,
+                )
+                return _StreamOutcome(
+                    mode="streamed", data=None, save_path=save_path, total_bytes=total, duplicate=not published
+                )
             return _StreamOutcome(mode="buffered", data=b"".join(buffer or []), save_path=None, total_bytes=total)
         finally:
             # Sync cleanup first (uninterruptible): close the temp handle and remove any unfinalized temp
@@ -4050,16 +4702,7 @@ class CDPDownloadInterceptor:
                     self._cleanup_confined_temporary_file(temp_file)
                 except Exception:
                     pass
-            try:
-                # Bound the close too: if the session/target is dead (the same condition that stalls a
-                # read), an unbounded IO.close would hold the extraction lock and hang teardown's drain.
-                if not stream_closed:
-                    await asyncio.wait_for(
-                        cdp_session.send("IO.close", {"handle": stream_handle}),
-                        timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
-                    )
-            except Exception:
-                pass
+            await close_stream()
 
 
 @asynccontextmanager
@@ -4146,6 +4789,17 @@ def finish_requested_download_for_context(
     return error
 
 
+DOWNLOAD_CAPTURE_UNAVAILABLE_REASON = "Downloads could not be captured in this browser, so no file was saved."
+
+
+def mark_download_capture_unavailable(browser_context: BrowserContext) -> None:
+    browser_context._skyvern_download_capture_unavailable = True  # type: ignore[attr-defined]
+
+
+def download_capture_unavailable(browser_context: BrowserContext | None) -> bool:
+    return getattr(browser_context, "_skyvern_download_capture_unavailable", False) is True
+
+
 def consume_unsolicited_download_error_for_context(browser_context: BrowserContext | None) -> dict[str, Any] | None:
     interceptor = (
         getattr(browser_context, "_skyvern_cdp_download_interceptor", None) if browser_context is not None else None
@@ -4153,11 +4807,23 @@ def consume_unsolicited_download_error_for_context(browser_context: BrowserConte
     return interceptor.consume_unsolicited_download_error() if isinstance(interceptor, CDPDownloadInterceptor) else None
 
 
+def download_urls_for_page(browser_context: BrowserContext | None, page: Page) -> list[str] | None:
+    """URLs of the downloads the interceptor has started saving from responses to this page, oldest first; one is
+    listed before its response is fulfilled, so a slow attachment shows while its navigation is still waiting."""
+    interceptor = _interceptor_for_context(browser_context)
+    return interceptor.download_urls_for_page(page) if interceptor is not None else None
+
+
 def _interceptor_for_context(browser_context: BrowserContext | None) -> CDPDownloadInterceptor | None:
     interceptor = (
         getattr(browser_context, "_skyvern_cdp_download_interceptor", None) if browser_context is not None else None
     )
     return interceptor if isinstance(interceptor, CDPDownloadInterceptor) else None
+
+
+def browser_download_monitor_for_context(browser_context: BrowserContext | None) -> CDPDownloadInterceptor | None:
+    interceptor = _interceptor_for_context(browser_context)
+    return interceptor if interceptor is not None and interceptor.is_monitoring_browser_downloads() else None
 
 
 def set_replay_candidate_mode_for_context(browser_context: BrowserContext | None, enabled: bool) -> bool:

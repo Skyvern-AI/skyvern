@@ -1,3 +1,5 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import { PhoneFolderChip } from "@/components/phone/PhoneFolderChip";
 import { PencilSolidIcon } from "@/components/icons/PencilSolidIcon";
 import { FolderIcon } from "@/components/icons/FolderIcon";
 import { cn } from "@/util/utils";
@@ -25,6 +27,33 @@ function CredentialFolderCard({
 }: CredentialFolderCardProps) {
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
 
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const isPhone = useIsBelowMd();
+
+  if (isPhone) {
+    return (
+      <>
+        <PhoneFolderChip
+          title={folder.title}
+          count={folder.credential_count}
+          selected={isSelected}
+          onClick={onClick}
+          onEdit={() => setIsEditDialogOpen(true)}
+          onDelete={() => setDeleteOpen(true)}
+        />
+        <EditCredentialFolderDialog
+          open={isEditDialogOpen}
+          onOpenChange={setIsEditDialogOpen}
+          folder={folder}
+        />
+        <DeleteCredentialFolderButton
+          folderId={folder.folder_id}
+          folderTitle={folder.title}
+          dialog={{ open: deleteOpen, onOpenChange: setDeleteOpen }}
+        />
+      </>
+    );
+  }
   return (
     <>
       <div

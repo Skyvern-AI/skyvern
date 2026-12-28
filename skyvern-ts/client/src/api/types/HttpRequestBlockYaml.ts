@@ -19,5 +19,8 @@ export interface HttpRequestBlockYaml {
     download_filename?: string;
     save_response_as_file?: boolean;
     secret_response_paths?: string[];
+    max_retries?: number;
+    retry_delay_seconds?: number;
+    retry_non_idempotent?: boolean;
     parameter_keys?: string[];
 }

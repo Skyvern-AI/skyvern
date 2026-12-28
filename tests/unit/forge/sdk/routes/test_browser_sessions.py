@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from fastapi.responses import ORJSONResponse
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
@@ -40,6 +39,7 @@ from skyvern.schemas.runs import (
     WorkflowRunRequest,
     WorkflowRunResponse,
 )
+from skyvern.utils.json_response import CompactJSONResponse
 from skyvern.webeye.default_persistent_sessions_manager import DefaultPersistentSessionsManager
 from skyvern.webeye.persistent_sessions_manager import (
     BrowserSessionCreditAdmissionRefusal,
@@ -74,7 +74,7 @@ async def _extend(app_mock: MagicMock, additional_minutes: int) -> Any:
         )
 
 
-async def _close(app_mock: MagicMock) -> ORJSONResponse:
+async def _close(app_mock: MagicMock) -> CompactJSONResponse:
     with patch.object(browser_sessions_mod, "app", app_mock):
         return await browser_sessions_mod.close_browser_session(
             "pbs_1",
@@ -160,6 +160,26 @@ async def test_an_unconfirmed_extension_is_accepted_not_failed() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("armed", [False, True])
+async def test_profile_capture_cannot_change_on_a_session_whose_infrastructure_fixed_it(armed: bool) -> None:
+    # A vendor browser not started for capture is gone at teardown, so a late arm would lose the profile.
+    session = SimpleNamespace(status="running", generate_browser_profile=armed)
+    app_mock = MagicMock()
+    app_mock.PERSISTENT_SESSIONS_MANAGER.get_session = AsyncMock(return_value=session)
+    app_mock.AGENT_FUNCTION.browser_session_profile_capture_fixed = MagicMock(return_value=True)
+
+    with patch.object(browser_sessions_mod, "app", app_mock), pytest.raises(HTTPException) as exc_info:
+        await browser_sessions_mod.update_browser_session(
+            browser_sessions_mod.UpdateBrowserSessionRequest(generate_browser_profile=not armed),
+            "pbs_1",
+            current_org=SimpleNamespace(organization_id="org_1"),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "Create a new session with generate_browser_profile" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
 async def test_close_browser_session_returns_404_without_org_owned_session() -> None:
     app_mock = MagicMock()
     app_mock.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(return_value=None)
@@ -182,7 +202,7 @@ async def test_close_browser_session_returns_404_without_org_owned_session() -> 
 
 
 @pytest.mark.asyncio
-async def test_close_browser_session_skips_close_for_a_completed_session() -> None:
+async def test_close_browser_session_routes_a_completed_session_through_the_ack_barrier() -> None:
     app_mock = MagicMock()
     app_mock.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(
         return_value=SimpleNamespace(status="completed", completed_at=datetime(2026, 1, 1))
@@ -193,7 +213,9 @@ async def test_close_browser_session_skips_close_for_a_completed_session() -> No
 
     assert response.status_code == 200
     assert json.loads(response.body) == {"message": "Browser session closed"}
-    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_not_awaited()
+    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with(
+        "org_1", "pbs_1", wait_for_close_ack=True
+    )
 
 
 @pytest.mark.asyncio
@@ -209,7 +231,9 @@ async def test_close_browser_session_closes_any_session_without_completed_at(sta
 
     assert response.status_code == 200
     assert json.loads(response.body) == {"message": "Browser session closed"}
-    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with("org_1", "pbs_1")
+    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with(
+        "org_1", "pbs_1", wait_for_close_ack=True
+    )
 
 
 @pytest.mark.asyncio
@@ -226,11 +250,42 @@ async def test_close_browser_session_propagates_close_failure_for_a_live_session
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("needs_live_view", [True, False])
+@pytest.mark.parametrize("opt_in", [True, False])
 async def test_create_browser_session_forwards_whether_the_session_will_be_watched(
     needs_live_view: bool,
+    opt_in: bool,
 ) -> None:
     """Dropped here, the session is still created and still connects — it only fails later, when
     someone opens the live view. Defaulting it False is what keeps unattended automation routable."""
+    app_mock = MagicMock()
+    app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
+    forwarded: dict[str, Any] = {}
+
+    async def create_session(**kwargs: Any) -> MagicMock:
+        forwarded.update(kwargs)
+        return MagicMock()
+
+    app_mock.PERSISTENT_SESSIONS_MANAGER.create_session = create_session
+
+    with (
+        patch.object(browser_sessions_mod, "app", app_mock),
+        patch.object(browser_sessions_mod.BrowserSessionResponse, "from_browser_session", AsyncMock()),
+        patch.object(browser_sessions_mod, "_redact_browser_session_addresses", AsyncMock()),
+    ):
+        await browser_sessions_mod.create_browser_session(
+            browser_sessions_mod.CreateBrowserSessionRequest(
+                needs_live_view=needs_live_view, enable_external_downloads=opt_in
+            ),
+            current_org=SimpleNamespace(organization_id="org_1"),
+        )
+
+    assert forwarded["needs_live_view"] is needs_live_view
+    assert forwarded.get("enable_external_downloads") is (True if opt_in else None)
+
+
+@pytest.mark.asyncio
+async def test_create_browser_session_forwards_the_target_site_and_bot_protection() -> None:
+    """Dropped here, the session is still created normally, just never on the infrastructure its target needs."""
     app_mock = MagicMock()
     app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
     app_mock.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(return_value=MagicMock())
@@ -241,11 +296,13 @@ async def test_create_browser_session_forwards_whether_the_session_will_be_watch
         patch.object(browser_sessions_mod, "_redact_browser_session_addresses", AsyncMock()),
     ):
         await browser_sessions_mod.create_browser_session(
-            browser_sessions_mod.CreateBrowserSessionRequest(needs_live_view=needs_live_view),
+            browser_sessions_mod.CreateBrowserSessionRequest(url="https://example.com/form", bot_protection="hcaptcha"),
             current_org=SimpleNamespace(organization_id="org_1"),
         )
 
-    assert app_mock.PERSISTENT_SESSIONS_MANAGER.create_session.await_args.kwargs["needs_live_view"] is needs_live_view
+    forwarded = app_mock.PERSISTENT_SESSIONS_MANAGER.create_session.await_args.kwargs
+    assert forwarded["url"] == "https://example.com/form"
+    assert forwarded["bot_protection"] == "hcaptcha"
 
 
 @pytest.mark.asyncio
@@ -364,7 +421,6 @@ async def test_get_browser_session_enables_strict_download_lookup() -> None:
         browser_session,
         app_mock.STORAGE,
         fail_download_lookup=True,
-        include_stream_transport=True,
         concurrent_listings=True,
     )
 
@@ -413,6 +469,11 @@ async def test_browser_session_read_responses_only_reveal_connect_token_to_autho
             browser_sessions_mod.BrowserSessionResponse,
             "from_browser_session",
             AsyncMock(return_value=response),
+        ),
+        patch.object(
+            browser_sessions_mod.BrowserSessionResponse,
+            "from_browser_sessions",
+            AsyncMock(return_value=[response]),
         ),
     ):
         if endpoint == "read":
@@ -812,7 +873,7 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
     session_id = "pbs_test_mutation_token_redaction"
     organization_id = "org_test_mutation_token_redaction"
     address = f"wss://router.test/{session_id}?token=secret&region=eu"
-    session = SimpleNamespace(status="running", browser_vendor=None)
+    session = SimpleNamespace(status="running", browser_vendor=None, generate_browser_profile=False)
     response = BrowserSessionResponse(
         browser_session_id=session_id,
         organization_id=organization_id,
@@ -822,6 +883,7 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
         vnc_streaming_supported=True,
     )
     app_mock = MagicMock()
+    app_mock.AGENT_FUNCTION.browser_session_profile_capture_fixed = MagicMock(return_value=False)
     app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
     app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(
         return_value={session_id} if connect_authorized else set()
@@ -832,6 +894,9 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
         return_value=BrowserSessionExtension(session=session, granted_minutes=30)
     )
     app_mock.DATABASE.browser_sessions.update_persistent_browser_session = AsyncMock(return_value=session)
+    app_mock.DATABASE.browser_sessions.set_open_persistent_browser_session_profile_generation = AsyncMock(
+        return_value=session
+    )
     principal = SimpleNamespace(organization_id=organization_id, api_key_access_mode="member")
 
     with (
@@ -866,19 +931,21 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
             )
 
     returned_address = (
-        json.loads(result.body)["browser_address"] if isinstance(result, ORJSONResponse) else result.browser_address
+        json.loads(result.body)["browser_address"]
+        if isinstance(result, CompactJSONResponse)
+        else result.browser_address
     )
     expected_address = address if connect_authorized else None
     assert returned_address == expected_address
     returned_vnc_support = (
         json.loads(result.body)["vnc_streaming_supported"]
-        if isinstance(result, ORJSONResponse)
+        if isinstance(result, CompactJSONResponse)
         else result.vnc_streaming_supported
     )
     assert returned_vnc_support is connect_authorized
     returned_redacted = (
         json.loads(result.body)["browser_address_redacted"]
-        if isinstance(result, ORJSONResponse)
+        if isinstance(result, CompactJSONResponse)
         else result.browser_address_redacted
     )
     assert returned_redacted is not connect_authorized
@@ -890,10 +957,10 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
 @pytest.mark.parametrize("endpoint", ["history", "active"])
 @pytest.mark.asyncio
 async def test_fan_out_listings_keep_each_sessions_storage_listings_sequential(endpoint: str) -> None:
-    """These endpoints already gather across sessions, so overlapping a session's two listings would
-    only raise the request's peak pool checkouts from N to 2N."""
+    """Overlapping the two listings per session would double the number of concurrent storage listings."""
     sessions = [MagicMock(browser_profile_id=None, persistent_browser_session_id=f"pbs_{index}") for index in range(2)]
     app_mock = MagicMock()
+    app_mock.AGENT_FUNCTION.browser_session_ids_with_live_view = AsyncMock(return_value=set())
     app_mock.AGENT_FUNCTION.enforce_browser_session_credential_use = AsyncMock()
     app_mock.AGENT_FUNCTION.redact_inaccessible_browser_session_artifacts = AsyncMock(return_value=False)
     app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(return_value=set())
@@ -909,6 +976,7 @@ async def test_fan_out_listings_keep_each_sessions_storage_listings_sequential(e
 
     with (
         patch.object(browser_sessions_mod, "app", app_mock),
+        patch("skyvern.webeye.schemas.app", app_mock),
         patch.object(browser_sessions_mod.BrowserSessionResponse, "from_browser_session", from_browser_session),
     ):
         if endpoint == "history":
@@ -958,6 +1026,46 @@ async def test_create_and_history_hide_api_origin_but_preserve_real_user_id(
     assert created.model_dump()["created_by"] == expected_response_created_by
     assert listed.model_dump()["created_by"] == expected_response_created_by
     assert stored.created_by == expected_stored_created_by
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["not-started", "reason-recorded", "requested", "ended"])
+async def test_a_session_whose_close_has_begun_keeps_the_profile_flag_its_teardown_may_have_read(
+    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine, close: str
+) -> None:
+    # The create route records an analytics event; nothing in this test may leave the process.
+    monkeypatch.setattr(settings, "SKYVERN_TELEMETRY", False)
+    db = AgentDB("sqlite+aiosqlite:///:memory:", db_engine=sqlite_engine)
+    org = await db.organizations.create_organization(organization_name="Closing Org")
+    monkeypatch.setattr(forge_app.DATABASE, "browser_sessions", db.browser_sessions)
+    monkeypatch.setattr(forge_app, "PERSISTENT_SESSIONS_MANAGER", DefaultPersistentSessionsManager(database=db))
+    monkeypatch.setattr(forge_app, "AGENT_FUNCTION", AgentFunction())
+    monkeypatch.setattr(forge_app, "STORAGE", None)
+    created = await browser_sessions_mod.create_browser_session(
+        browser_sessions_mod.CreateBrowserSessionRequest(), current_org=org, user_id=None
+    )
+    session_id, organization_id = created.browser_session_id, org.organization_id
+    before = (
+        await db.browser_sessions.get_persistent_browser_session(session_id, organization_id)
+    ).generate_browser_profile
+    # Teardown reads the flag once its close starts: the reason is written before the signal, the request after it.
+    if close == "reason-recorded":
+        await db.browser_sessions.record_persistent_browser_session_close_reason(session_id, organization_id, "user")
+    elif close == "requested":
+        await db.browser_sessions.mark_persistent_browser_session_close_requested(session_id, organization_id)
+    elif close == "ended":
+        await db.browser_sessions.close_persistent_browser_session(session_id, organization_id)
+
+    request = browser_sessions_mod.UpdateBrowserSessionRequest(generate_browser_profile=not before)
+    if close == "not-started":
+        response = await browser_sessions_mod.update_browser_session(request, session_id, current_org=org)
+        assert response.generate_browser_profile is (not before)
+    else:
+        with pytest.raises(HTTPException) as refused:
+            await browser_sessions_mod.update_browser_session(request, session_id, current_org=org)
+        assert refused.value.status_code == 409
+        stored = await db.browser_sessions.get_persistent_browser_session(session_id, organization_id)
+        assert stored.generate_browser_profile is before
 
 
 @pytest_asyncio.fixture

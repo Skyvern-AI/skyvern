@@ -67,13 +67,17 @@ function CreateBrowserProfileButton({
         {label}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent onCloseAutoFocus={(event) => event.preventDefault()}>
+        <DialogContent
+          className="max-md:[&_input]:h-11"
+          onCloseAutoFocus={(event) => event.preventDefault()}
+        >
           <DialogHeader>
             <DialogTitle>Create Browser Profile</DialogTitle>
           </DialogHeader>
           <div className="space-y-3 py-2">
             <div className="flex items-center gap-3">
               <Checkbox
+                className="max-md:relative max-md:after:absolute max-md:after:-inset-3"
                 id="create-browser-profile-pin-residential-isp-proxy"
                 checked={pinResidentialIspProxy}
                 onCheckedChange={(checked) =>
@@ -84,13 +88,16 @@ function CreateBrowserProfileButton({
                 <div className="flex items-center gap-2">
                   <Label
                     htmlFor="create-browser-profile-pin-residential-isp-proxy"
-                    className="cursor-pointer text-sm font-medium"
+                    className="cursor-pointer text-sm font-medium max-md:flex max-md:min-h-10 max-md:items-center"
                   >
                     Use a consistent IP address
                   </Label>
-                  <HelpTooltip content="Starts the capture browser on a stable residential IP so the saved login is less likely to be challenged later." />
+                  <HelpTooltip
+                    className="max-md:hidden"
+                    content="Starts the capture browser on a stable residential IP so the saved login is less likely to be challenged later."
+                  />
                 </div>
-                <p className="text-xs leading-5 text-muted-foreground">
+                <p className="text-xs leading-5 text-muted-foreground max-md:text-[13px]">
                   Skyvern will create a residential IP identity for this
                   profile.
                 </p>

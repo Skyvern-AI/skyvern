@@ -1,3 +1,5 @@
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { noAuthoringMachine, usePageSlots } from "@/store/PageSlots";
 import {
   SaveRefusedError,
   SaveStaleError,
@@ -40,6 +42,8 @@ import { StatusBadge } from "@/components/StatusBadge";
 import { toast } from "@/components/ui/use-toast";
 import { useLogging } from "@/hooks/useLogging";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useOnChange } from "@/hooks/useOnChange";
 import { useAutoplayStore } from "@/store/useAutoplayStore";
@@ -48,7 +52,6 @@ import { useNodeLabelChangeHandler } from "@/routes/workflows/hooks/useLabelChan
 import { useDuplicateNodeCallback } from "@/routes/workflows/hooks/useDuplicateNodeCallback";
 import { useRequestDeleteNodeCallback } from "@/routes/workflows/hooks/useRequestDeleteNodeCallback";
 import { useTransmuteNodeCallback } from "@/routes/workflows/hooks/useTransmuteNodeCallback";
-import { useToggleScriptForNodeCallback } from "@/routes/workflows/hooks/useToggleScriptForNodeCallback";
 import { useBrowserSessionRateLimit } from "@/routes/workflows/hooks/useBrowserSessionRateLimit";
 import { useCredentialsQuery } from "@/routes/workflows/hooks/useCredentialsQuery";
 import { useDebugSessionQuery } from "@/routes/workflows/hooks/useDebugSessionQuery";
@@ -65,7 +68,6 @@ import {
 } from "@/routes/workflows/debugger/debugSessionProfileCompatibility";
 import {
   debuggableWorkflowBlockTypes,
-  scriptableWorkflowBlockTypes,
   type WorkflowBlockType,
   type WorkflowApiResponse,
   type WorkflowParameter,
@@ -78,12 +80,10 @@ import { useDebuggerLastRunValuesStore } from "@/store/DebuggerLastRunValuesStor
 import { useBlockOutputStore } from "@/store/BlockOutputStore";
 import { useDebugStore } from "@/store/useDebugStore";
 import { useMissingStartUrlStore } from "@/store/MissingStartUrlStore";
+import { useRequiredAttemptStore } from "../useRequiredAttemptStore";
 import { useReviewAnnotation } from "../../review/reviewAnnotation";
 import { ReviewBlockChanges, ReviewStatusChip } from "../../review/ReviewParts";
-import {
-  RUN_APPEND_PANES,
-  withPanesOpen,
-} from "@/routes/workflows/studio/panes";
+import { runAppendPanes, withPanesOpen } from "@/routes/workflows/studio/panes";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import { useStudioPanes } from "@/routes/workflows/studio/useStudioPanes";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
@@ -146,15 +146,7 @@ import {
 } from "../../collapse/useNodeCollapseStore";
 import { useWorkflowEditorMode } from "../../hooks/useWorkflowEditorMode";
 import { useWorkflowScopeReadOnly } from "../../WorkflowScopeContext";
-import { useDocRunOwnsTopBar } from "../../doc/useDocRunOwnsTopBar";
-
-class ValidationFailureError extends Error {
-  readonly isValidationFailure = true;
-  constructor() {
-    super("workflow validation failed");
-    this.name = "ValidationFailureError";
-  }
-}
+import { ValidationFailureError } from "./ValidationFailureError";
 
 function formatLabelList(labels: string[]): string {
   if (labels.length <= 1) return labels[0] ?? "";
@@ -189,6 +181,7 @@ interface Props {
   // Mounted by the Doc for a step the canvas does not render: runs and registers
   // the play handle, and renders only the run dialogs.
   headless?: boolean;
+  integrationLogo?: string;
   // Driven by useSortable in the parent HOC; defaults to false so this
   // file ships a static affordance with no behavioural change at call sites.
   isDragging?: boolean;
@@ -218,7 +211,8 @@ const getPayload = (opts: {
   blockLabels: string[];
   blockOutputs: Record<string, unknown>;
   browserSessionId: string | null;
-  debugSessionId: string;
+  desktopMachineId: string | null;
+  debugSessionId: string | null;
   codeGen: boolean | null;
   parameters: Record<string, unknown>;
   totpIdentifier: string | null;
@@ -248,7 +242,7 @@ const getPayload = (opts: {
     });
   }
 
-  if (!opts.browserSessionId) {
+  if (!opts.browserSessionId && !opts.desktopMachineId) {
     toast({
       variant: "warning",
       title: "Error",
@@ -261,7 +255,11 @@ const getPayload = (opts: {
   const payload: Payload = {
     block_labels: opts.blockLabels,
     block_outputs: opts.blockOutputs,
-    browser_session_id: opts.browserSessionId,
+    // A run on a desktop machine uses that machine's own browser.
+    browser_session_id: opts.desktopMachineId ? null : opts.browserSessionId,
+    ...(opts.desktopMachineId
+      ? { desktop_machine_id: opts.desktopMachineId }
+      : {}),
     debug_session_id: opts.debugSessionId,
     code_gen: opts.codeGen,
     extra_http_headers: extraHttpHeaders,
@@ -284,6 +282,7 @@ function NodeHeader({
   editable,
   extraActions,
   headless = false,
+  integrationLogo,
   isDragging = false,
   nodeId,
   totpIdentifier,
@@ -315,16 +314,23 @@ function NodeHeader({
   const duplicateNodeCallback = useDuplicateNodeCallback();
   const requestDeleteNodeCallback = useRequestDeleteNodeCallback();
   const transmuteNodeCallback = useTransmuteNodeCallback();
-  const toggleScriptForNodeCallback = useToggleScriptForNodeCallback();
   const credentialGetter = useCredentialGetter();
   const navigate = useNavigate();
   const studioEnabled = useWorkflowStudioEnabled();
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const queryClient = useQueryClient();
   const location = useLocation();
   const { resolveLivePanes, preserveNextEntry } = useStudioPanes();
-  const docShowing = useDocRunOwnsTopBar();
-  const isDebuggable = debuggableWorkflowBlockTypes.has(type);
-  const isScriptable = scriptableWorkflowBlockTypes.has(type);
+  const { useAuthoringMachine = noAuthoringMachine } = usePageSlots();
+  const authoringMachine = useAuthoringMachine(
+    workflowPermanentId,
+    type === "computer_use",
+  );
+  const browserDebuggable = debuggableWorkflowBlockTypes.has(type);
+  // A computer_use block runs on a desktop machine, never in the debug browser.
+  const runMachine = type === "computer_use" ? authoringMachine : null;
+  const runMachineId = runMachine?.id ?? null;
   const {
     data: workflowRun,
     isError: statusUnavailable,
@@ -345,11 +351,17 @@ function NodeHeader({
     workflowPermanentId,
     isRateLimited,
   });
+  // A debug session hosted by a machine holds that machine, so a computer_use block runs inside the session.
+  const sessionHoldsMachine =
+    type === "computer_use" && Boolean(debugSession?.desktop_machine_id);
+  const isDebuggable =
+    browserDebuggable || runMachineId !== null || sessionHoldsMachine;
   const { data: workflow } = useWorkflowQuery({
     workflowPermanentId,
   });
   const saveWorkflow = useWorkflowSave();
   const reactFlow = useReactFlow<AppNode>();
+  const activeOrgId = useActiveOrgId();
 
   const thisBlockIsPlaying =
     workflowRunIsRunningOrQueued &&
@@ -437,6 +449,8 @@ function NodeHeader({
       // Runs the blocks before this one to bring the browser to it for a demonstration.
       demonstration?: DemonstrateFromBlockTarget;
     }) => {
+      if (integrationUpdatesEnabled)
+        useRequiredAttemptStore.getState().attempt();
       closeWorkflowPanel();
       let demonstration = opts?.demonstration;
       let runLabels = [blockLabel];
@@ -473,7 +487,12 @@ function NodeHeader({
       // formats errors as `${label}: ${message}` - if that ever drifts,
       // errors for this block would silently slip past this gate.
       const blockErrors = runLabels.flatMap((runLabel) =>
-        blockRunErrors(reactFlow.getNodes(), runLabel),
+        blockRunErrors(
+          reactFlow.getNodes(),
+          runLabel,
+          activeOrgId,
+          integrationUpdatesEnabled,
+        ),
       );
       if (
         isMissingRequiredStartUrl(
@@ -525,7 +544,10 @@ function NodeHeader({
         return;
       }
 
-      if (!debugSession) {
+      const machineId =
+        demonstration || sessionHoldsMachine ? null : runMachineId;
+      // A machine run uses the machine's own browser, so it does not wait on the hosted debug session.
+      if (!debugSession && !machineId) {
         // TODO: kind of redundant; investigate if this is necessary; either
         // the logging sink should output to the console, or it should just
         // gather native console.error output.
@@ -616,8 +638,9 @@ function NodeHeader({
         blockLabels: runLabels,
         blockOutputs:
           blockOutputsStore.getOutputsWithOverrides(workflowPermanentId),
-        browserSessionId: debugSession.browser_session_id,
-        debugSessionId: debugSession.debug_session_id,
+        browserSessionId: debugSession?.browser_session_id ?? null,
+        desktopMachineId: machineId,
+        debugSessionId: debugSession?.debug_session_id ?? null,
         codeGen: opts?.codeGen ?? false,
         parameters: mergedParameters,
         totpIdentifier,
@@ -630,8 +653,8 @@ function NodeHeader({
         log.error("Run block: could not construct run payload", {
           workflowPermanentId,
           blockLabel,
-          debugSessionId: debugSession.debug_session_id,
-          browserSessionId: debugSession.browser_session_id,
+          debugSessionId: debugSession?.debug_session_id,
+          browserSessionId: debugSession?.browser_session_id,
         });
         toast({
           variant: "destructive",
@@ -644,8 +667,8 @@ function NodeHeader({
       log.info("Run block: sending run payload", {
         workflowPermanentId,
         blockLabel,
-        debugSessionId: debugSession.debug_session_id,
-        browserSessionId: debugSession.browser_session_id,
+        debugSessionId: debugSession?.debug_session_id,
+        browserSessionId: debugSession?.browser_session_id,
       });
 
       const response = await client.post<Payload, { data: { run_id: string } }>(
@@ -715,7 +738,7 @@ function NodeHeader({
         runId: response.data.run_id,
       });
 
-      if (!docShowing && !demonstrating) {
+      if (!demonstrating) {
         toast({
           variant: "success",
           title: "Agent block run started",
@@ -727,10 +750,7 @@ function NodeHeader({
         // One navigation carries the pane state (open panes never move or
         // close; the run surfaces append); other query params intentionally
         // reset for the fresh run.
-        // The Doc shows the step's progress on its own line; adding panes would squeeze it.
-        const panes = docShowing
-          ? resolveLivePanes()
-          : withPanesOpen(resolveLivePanes(), RUN_APPEND_PANES);
+        const panes = withPanesOpen(resolveLivePanes(), runAppendPanes());
         // A run of several blocks has no single block to mark, so it names none.
         const search = new URLSearchParams(
           demonstrating
@@ -1078,7 +1098,7 @@ function NodeHeader({
     workflowPermanentId &&
     !headless &&
     !isReadOnlyScope &&
-    isDebuggable &&
+    browserDebuggable &&
     !isContainedNode,
   );
   // Read at click time so the target follows the current graph, unsaved edits included.
@@ -1113,7 +1133,7 @@ function NodeHeader({
   const playInert =
     workflowRunIsRunningOrQueued ||
     !workflowPermanentId ||
-    debugSession === undefined ||
+    (debugSession === undefined && runMachineId === null) ||
     Boolean(saveBlockedReason);
 
   const playHandlers = useRef({ play: handleOnPlay, stop: handleOnCancel });
@@ -1186,7 +1206,7 @@ function NodeHeader({
     playInert || demonstrationPending || runBlock.isPending
       ? "Wait for the current run to finish"
       : !startDemonstration
-        ? "Copilot can't start a demonstration right now"
+        ? "Ember can't start a demonstration right now"
         : null;
   const canRunDemonstrationPrefix = Boolean(
     demonstrationTarget &&
@@ -1203,6 +1223,7 @@ function NodeHeader({
         open={showParamsDialog}
         onOpenChange={setShowParamsDialog}
         blockLabel={blockLabel}
+        inDoc={headless}
         parameters={parametersToPrompt}
         initialValues={currentParamValues}
         onSubmit={(values) => {
@@ -1253,12 +1274,12 @@ function NodeHeader({
                       demonstrationTarget.prefixLabels.length === 1
                         ? "it finishes"
                         : "they finish"
-                    }, the browser is yours: show how to do ${blockLabel}, then press Done. Copilot rewrites this block from what you show.`
+                    }, the browser is yours: show how to do ${blockLabel}, then press Done. Ember rewrites this block from what you show.`
                   : `${
                       demonstrationTarget.runUnavailableReason
                         ? `${demonstrationTarget.runUnavailableReason} Get the browser to ${blockLabel} yourself, then`
                         : "In the browser,"
-                    } show how to do ${blockLabel} and press Done. Copilot rewrites this block from what you show.`}
+                    } show how to do ${blockLabel} and press Done. Ember rewrites this block from what you show.`}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -1274,6 +1295,7 @@ function NodeHeader({
                   setDemonstrationTarget(null);
                   startDemonstration?.({
                     insertion: demonstrationTarget.insertion,
+                    keepBrowser: true,
                   });
                 }}
               >
@@ -1355,7 +1377,11 @@ function NodeHeader({
           <div className="flex h-[2.75rem] w-[2.75rem] shrink-0 items-center justify-center rounded border border-border dark:border-slate-600">
             {/* Without shrink-0, a long label or subtitle in the sibling
             column steals width from this box before its own min-content. */}
-            <WorkflowBlockIcon workflowBlockType={type} className="size-6" />
+            <WorkflowBlockIcon
+              workflowBlockType={type}
+              className="size-6"
+              integrationLogo={integrationLogo}
+            />
           </div>
           <div className="flex min-w-0 flex-col gap-1">
             <EditableNodeTitle
@@ -1363,7 +1389,7 @@ function NodeHeader({
               editable={editable}
               onChange={(value) => {
                 // The label handler queues edits while the graph is locked.
-                useWorkflowTitleStore.getState().recordCopilotGraphEdit();
+                useWorkflowTitleStore.getState().recordEmberGraphEdit();
                 setLabel(value);
               }}
               titleClassName={cn("text-base", {
@@ -1454,7 +1480,11 @@ function NodeHeader({
             isDebuggable && (
               <TooltipProvider delayDuration={300}>
                 <ControlTooltip
-                  content="Run this block"
+                  content={
+                    runMachine && !sessionHoldsMachine
+                      ? `Run this block on ${runMachine.name}`
+                      : "Run this block"
+                  }
                   reason={
                     saveBlockedReason
                       ? `Save is paused: ${saveBlockedReason}`
@@ -1536,7 +1566,6 @@ function NodeHeader({
                   isDuplicable={
                     !isReadOnlyScope && Boolean(duplicateNodeCallback)
                   }
-                  isScriptable={isScriptable}
                   isCanvasLocked={isCanvasLocked}
                   onDuplicate={
                     isReadOnlyScope || !duplicateNodeCallback
@@ -1548,9 +1577,6 @@ function NodeHeader({
                   onDelete={() => {
                     requestDeleteNodeCallback(nodeId, blockLabel);
                   }}
-                  onShowScript={() =>
-                    toggleScriptForNodeCallback({ id: nodeId, show: true })
-                  }
                 />
               </div>
             </div>

@@ -14,4 +14,6 @@ export interface PasswordCredentialResponse {
     totp_type?: Skyvern.TotpType;
     /** Identifier (email or phone number) used to fetch TOTP codes */
     totp_identifier?: string;
+    /** Whether the stored password credential includes a non-empty TOTP seed. Legacy rows with an unknown value report false until the credential is updated. */
+    has_totp?: boolean;
 }

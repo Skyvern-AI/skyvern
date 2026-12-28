@@ -1,5 +1,5 @@
 import { formatMs, toDate } from "@/util/utils";
-import { formatDuration, toDuration } from "@/routes/workflows/utils";
+import { formatSeconds } from "@/util/timeFormat";
 
 import { workflowBlockTitle } from "../../editor/nodes/types";
 import type {
@@ -55,7 +55,7 @@ export function getRunDurationLabel(
   if (!begin || !end) return null;
   const seconds = Math.round((end.getTime() - begin.getTime()) / 1000);
   if (seconds < 0) return null;
-  return formatDuration(toDuration(seconds));
+  return formatSeconds(seconds);
 }
 
 export function getRunAgoLabel(
@@ -72,12 +72,6 @@ export function getRunAbsoluteTime(
 ): string | null {
   const dt = run.created_at ? toDate(run.created_at, null) : null;
   return dt ? dt.toLocaleString() : null;
-}
-
-export function getRunModeLabel(run: DebugSessionRun): string {
-  if (run.run_with === "code") return "Code";
-  if (run.run_with === "agent") return "Agent";
-  return "Unknown";
 }
 
 export function getRunStatusLabel(status: string): string {

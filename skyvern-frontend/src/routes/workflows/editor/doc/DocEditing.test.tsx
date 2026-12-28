@@ -8,9 +8,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { useContext } from "react";
+import { useContext, useState } from "react";
 
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { toast } from "@/components/ui/use-toast";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { AxiosError } from "axios";
 
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
@@ -21,16 +22,18 @@ import {
 } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 
-import { DocEditBar, DocStepPicker } from "./DocEditing";
+import { DocEditableLine, DocEditBar, DocStepPicker } from "./DocEditing";
 import { useDocSaveFailureStore } from "./docSaveState";
 import { caretOnEdge } from "./docCaret";
 import { DocStepHeader } from "./DocStep";
 import { WorkflowDocActionsContext } from "./WorkflowDocActionsContext";
 import { createDocEditApi, TOP_SCOPE } from "./docEditApi";
+import { clearDocAnnouncement, docAnnouncement } from "./docAnnounce";
 import type { DocGraph } from "./docGraphEdits";
 import { getElements } from "../workflowEditorUtils";
 import { isWorkflowBlockNode } from "../nodes";
-import { block, settings } from "./docTestBlocks";
+import { block, code, forLoop, settings } from "./docTestBlocks";
+import { docStepProblems } from "./docProblems";
 
 const save = vi.hoisted(() => vi.fn(async () => undefined));
 const catalogState = vi.hoisted(() => ({
@@ -38,17 +41,13 @@ const catalogState = vi.hoisted(() => ({
     | Array<{ id: string; status: "live" | "comingSoon" }>
     | undefined,
 }));
+vi.mock("@/components/ui/use-toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/ui/use-toast")>()),
+  toast: vi.fn(),
+}));
 vi.mock("../hooks/useSaveWorkflow", () => ({ useSaveWorkflow: () => save }));
-vi.mock("./useDocRun", () => ({
-  useDocRun: () => ({
-    runId: undefined,
-    run: undefined,
-    blocksByLabel: new Map(),
-    loopsByLabel: new Map(),
-    live: false,
-    blockRun: false,
-    unknownLabels: new Set(),
-  }),
+vi.mock("./useDocLatestRunCompleted", () => ({
+  useDocLatestRunCompleted: () => false,
 }));
 vi.mock("@/hooks/useIntegrationCatalogQuery", () => ({
   useIntegrationCatalogQuery: () => ({ data: catalogState.data }),
@@ -58,17 +57,21 @@ afterEach(() => {
   cleanup();
   save.mockClear();
   catalogState.data = undefined;
-  useCopilotActionStore.setState({ pendingGoalChanges: [] });
+  useEmberActionStore.setState({ pendingGoalChanges: [] });
   useWorkflowHistoryAccessStore.getState().reset();
   useWorkflowSnapshotStore.getState().clearSnapshot();
-  useWorkflowHasChangesStore.setState({ hasChanges: false });
+  useWorkflowHasChangesStore.setState({
+    hasChanges: false,
+    baseVersions: {},
+    getSaveData: () => null,
+  });
   useWorkflowYamlEditorStore.setState({ editorOwner: null, pendingSaves: {} });
   useDocSaveFailureStore.setState({ failures: {} });
 });
 
 describe("Doc edit bar row", () => {
-  test("an idle bar reserves its phone row only when it floats", () => {
-    const { container, rerender } = render(<DocEditBar floating />);
+  test("an idle bar keeps its phone row only when the doc reserves it", () => {
+    const { container, rerender } = render(<DocEditBar reserve />);
     expect(container.querySelector('[aria-hidden="true"]')).toBeTruthy();
     rerender(<DocEditBar />);
     expect(container.querySelector('[aria-hidden="true"]')).toBe(null);
@@ -78,7 +81,7 @@ describe("Doc edit bar row", () => {
 describe("Doc Save", () => {
   test("asks about a new Goal that isn't applied before saving", () => {
     useWorkflowHasChangesStore.setState({ hasChanges: true });
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       pendingGoalChanges: [
         { label: "read_total", goal: "Read the total", previousGoal: "Old" },
       ],
@@ -100,18 +103,76 @@ describe("Doc Save", () => {
     expect(save).toHaveBeenCalledTimes(1);
   });
 
-  test("Cmd+S saves the Doc and keeps the browser's own save out", () => {
-    useWorkflowHasChangesStore.setState({ hasChanges: true });
-    render(<DocEditBar />);
+  test.each([
+    { name: "existing changes", hasChanges: true, expectedSave: true },
+    {
+      name: "changes after another saver",
+      hasChanges: true,
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+    },
+    {
+      name: "no owner marker",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "stale base",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 2,
+    },
+    { name: "already saved", viewerHasSaved: true, baseVersion: 1 },
+    { name: "null hint", viewerHasSaved: null, baseVersion: 1 },
+    { name: "missing hint", baseVersion: 1 },
+  ])(
+    "Cmd+S with $name",
+    ({
+      hasChanges = false,
+      viewerHasSaved,
+      savedByAnotherPerson,
+      baseVersion,
+      expectedSave = false,
+    }) => {
+      let saved = false;
+      save.mockImplementationOnce(async () => {
+        saved = true;
+      });
+      useWorkflowHasChangesStore.setState({
+        hasChanges,
+        baseVersions: baseVersion === undefined ? {} : { wpid_1: baseVersion },
+        getSaveData: () =>
+          ({
+            workflow: {
+              workflow_permanent_id: "wpid_1",
+              version: 1,
+              viewer_has_saved: viewerHasSaved,
+              saved_by_another_person: savedByAnotherPerson,
+            },
+          }) as never,
+      });
+      render(<DocEditBar />);
 
-    const proceeded = fireEvent.keyDown(document.body, {
-      key: "s",
-      metaKey: true,
-    });
+      const proceeded = fireEvent.keyDown(document.body, {
+        key: "s",
+        metaKey: true,
+      });
 
-    expect(proceeded).toBe(false);
-    expect(save).toHaveBeenCalledTimes(1);
-  });
+      expect(proceeded).toBe(false);
+      expect(saved).toBe(expectedSave);
+      save.mockReset();
+    },
+  );
 
   test("a failed save says why, keeps the edit and offers Try again", async () => {
     useWorkflowYamlEditorStore.setState({
@@ -217,7 +278,7 @@ describe("Doc Save", () => {
       contentDirty: false,
     });
     useWorkflowHistoryAccessStore.setState({ canRedo: true });
-    render(<DocEditBar floating />);
+    render(<DocEditBar />);
 
     await waitFor(() => expect(screen.getByText("Saved")).toBeTruthy());
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
@@ -298,6 +359,101 @@ describe("Add a step search", () => {
     );
     expect(tag.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByPlaceholderText("Turn into…")).toBeNull();
+    expect(docAnnouncement()).toBe("Turned into Wait");
+  });
+
+  describe("grip menu announcements", () => {
+    function setup() {
+      clearDocAnnouncement();
+      const graph = getElements(
+        [
+          block("text_prompt", "first", null, { prompt: "A", parameters: [] }),
+          block("text_prompt", "second", null, { prompt: "B", parameters: [] }),
+        ],
+        settings(),
+        true,
+      ) as DocGraph;
+      const node = graph.nodes.filter(isWorkflowBlockNode)[1]!;
+      const edit = createDocEditApi({
+        ...graph,
+        edits: {
+          apply: () => {},
+          update: () => {},
+          addStep: () => null,
+          duplicate: () => {},
+        },
+        finallyId: null,
+        workflowId: "wpid_test",
+        selectBranch: () => {},
+        selectedBranch: () => undefined,
+        inputKeys: [],
+        credentialKeys: new Set(),
+      });
+      function Header() {
+        const actions = useContext(WorkflowDocActionsContext);
+        return (
+          <WorkflowDocActionsContext.Provider
+            value={{
+              ...actions,
+              editable: true,
+              edit,
+              outputUsers: () => [],
+              destinations: () => [
+                {
+                  label: "Top of the doc",
+                  scope: TOP_SCOPE,
+                  index: 0,
+                  insideOf: null,
+                },
+              ],
+            }}
+          >
+            <DocStepHeader
+              node={node}
+              editable
+              showRunControl={false}
+              place={{ scope: TOP_SCOPE, index: 1, count: 2, isFinally: false }}
+            />
+          </WorkflowDocActionsContext.Provider>
+        );
+      }
+      render(<Header />);
+      fireEvent.click(
+        screen.getByRole("button", { name: /step second, actions/ }),
+      );
+    }
+
+    test("Move up says so", async () => {
+      setup();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Move up" }));
+      expect(docAnnouncement()).toBe("Moved up");
+    });
+
+    test("Move to… names the place", async () => {
+      setup();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Move to…" }));
+      fireEvent.click(await screen.findByText("Top of the doc"));
+      await waitFor(() =>
+        expect(docAnnouncement()).toBe("Moved to Top of the doc"),
+      );
+    });
+
+    test("Duplicate and Delete name the step", async () => {
+      setup();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate" }));
+      await waitFor(() => expect(docAnnouncement()).toBe("Duplicated second"));
+      fireEvent.click(
+        screen.getByRole("button", { name: /step second, actions/ }),
+      );
+      fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+      // Delete keeps its toast, which announces itself; the announcer stays silent so it is not read twice.
+      await waitFor(() =>
+        expect(toast).toHaveBeenCalledWith(
+          expect.objectContaining({ title: "Deleted second" }),
+        ),
+      );
+      expect(docAnnouncement()).not.toMatch(/Deleted/);
+    });
   });
 
   test("Power BI is offered only when the served catalog marks it live", () => {
@@ -311,14 +467,107 @@ describe("Add a step search", () => {
     expect(screen.getByRole("option", { name: /Power BI Query/ })).toBeTruthy();
   });
 
-  test("an exact step name comes first, above steps that only mention it", () => {
-    render(<DocStepPicker onPick={() => {}} />);
-    fireEvent.change(screen.getByPlaceholderText("Add a step…"), {
-      target: { value: "Wait" },
-    });
+  test.each([false, true])(
+    "an exact step name comes first, above steps that only mention it (Demonstrate offered: %s)",
+    (withDemonstrate) => {
+      render(
+        <DocStepPicker
+          onPick={() => {}}
+          onDemonstrate={withDemonstrate ? () => {} : undefined}
+        />,
+      );
+      fireEvent.change(screen.getByPlaceholderText("Add a step…"), {
+        target: { value: "Wait" },
+      });
+      const options = screen.getAllByRole("option");
+      expect(options[0]!.textContent).toMatch(/^Wait/);
+      expect(options[0]!.getAttribute("aria-selected")).toBe("true");
+    },
+  );
+
+  function enterPick(query: string, withDemonstrate: boolean) {
+    let picked = "nothing";
+    render(
+      <DocStepPicker
+        onPick={(type) => {
+          picked = type;
+        }}
+        onDemonstrate={
+          withDemonstrate
+            ? () => {
+                picked = "demonstrate";
+              }
+            : undefined
+        }
+      />,
+    );
+    const input = screen.getByPlaceholderText("Add a step…");
+    fireEvent.change(input, { target: { value: query } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    cleanup();
+    return picked;
+  }
+
+  test.each([
+    "co",
+    "te",
+    "task",
+    "ac",
+    "em",
+    "re",
+    "wait",
+    "if",
+    "for",
+    "email",
+    "browser",
+    "loop",
+    "text",
+  ])(
+    "Enter after %j picks the same step whether Demonstrate is offered or not",
+    (query) => {
+      const without = enterPick(query, false);
+      expect(without).not.toBe("nothing");
+      expect(enterPick(query, true)).toBe(without);
+    },
+  );
+
+  test.each(["co", "re"])(
+    "a %j query leaves Demonstrate task out of the list",
+    (query) => {
+      render(<DocStepPicker onPick={() => {}} onDemonstrate={() => {}} />);
+      fireEvent.change(screen.getByPlaceholderText("Add a step…"), {
+        target: { value: query },
+      });
+      expect(
+        screen.queryByRole("option", { name: /Demonstrate task/ }),
+      ).toBeNull();
+    },
+  );
+
+  test("Demonstrate task is the first item while nothing is typed", () => {
+    render(<DocStepPicker onPick={() => {}} onDemonstrate={() => {}} />);
     const options = screen.getAllByRole("option");
-    expect(options[0]!.textContent).toMatch(/^Wait/);
+    expect(options[0]!.textContent).toMatch(/^Demonstrate task/);
     expect(options[0]!.getAttribute("aria-selected")).toBe("true");
+  });
+
+  test.each(["demonstrate", "demo"])(
+    "Enter after %j starts a demonstration",
+    (query) => {
+      expect(enterPick(query, true)).toBe("demonstrate");
+    },
+  );
+
+  test("a query that matches a step and Demonstrate lists Demonstrate after the step", () => {
+    render(<DocStepPicker onPick={() => {}} onDemonstrate={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText("Add a step…"), {
+      target: { value: "task" },
+    });
+    const names = screen.getAllByRole("option").map((o) => o.textContent);
+    const demonstrate = names.findIndex((n) =>
+      n?.startsWith("Demonstrate task"),
+    );
+    expect(demonstrate).toBeGreaterThan(0);
   });
 
   test("the words the Doc shows put Conditional and Loop first, even when another group mentions them", () => {
@@ -364,5 +613,232 @@ describe("caretOnEdge", () => {
       [proto.getClientRects, proto.getBoundingClientRect] = saved;
       el.remove();
     }
+  });
+});
+
+describe("@ in a loop's list", () => {
+  beforeEach(() => {
+    globalThis.ResizeObserver ??= class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    Element.prototype.scrollIntoView ??= () => {};
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(document, "execCommand");
+  });
+
+  test("Enter on the array field fills the slot with its list, not a new input, and the loop can run", () => {
+    let current = getElements(
+      [
+        block("extraction", "extraction_1", "books", {
+          data_extraction_goal: "List the titles",
+          data_schema: {
+            type: "object",
+            properties: { titles: { type: "array" } },
+          },
+        }),
+        forLoop("books", null, [code("inner", null)], {
+          loop_over: null,
+          loop_variable_reference: null,
+        }),
+      ],
+      settings(),
+      true,
+    ) as DocGraph;
+    const edit = createDocEditApi({
+      ...current,
+      edits: {
+        apply: (next) => {
+          current = next;
+        },
+        update: (change) => {
+          current = { ...current, nodes: change(current.nodes) };
+        },
+        addStep: () => null,
+        duplicate: () => {},
+      },
+      finallyId: null,
+      workflowId: "wpid_test",
+      selectBranch: () => {},
+      selectedBranch: () => undefined,
+      inputKeys: [],
+      credentialKeys: new Set(),
+    });
+    const loopId = current.nodes.find((n) => n.type === "loop")!.id;
+    const created: string[] = [];
+    function Line() {
+      const actions = useContext(WorkflowDocActionsContext);
+      return (
+        <WorkflowDocActionsContext.Provider
+          value={{
+            ...actions,
+            createInput: (key) => {
+              created.push(key);
+              return true;
+            },
+          }}
+        >
+          <DocEditableLine
+            value=""
+            editable
+            autoFocus
+            label="books description"
+            references={() => edit.references(loopId, false)}
+            onChange={(v) => edit.setText(loopId, "description", v)}
+          />
+        </WorkflowDocActionsContext.Provider>
+      );
+    }
+    render(<Line />);
+    const line = screen.getByRole("textbox", { name: "books description" });
+    // jsdom has neither execCommand nor innerText: type the text the way the browser would.
+    Object.assign(document, {
+      execCommand: (_command: string, _ui: boolean, text: string) => {
+        Object.defineProperty(line, "innerText", {
+          value: text,
+          configurable: true,
+        });
+        fireEvent.input(line);
+        return true;
+      },
+    });
+    fireEvent.keyDown(line, { key: "@" });
+    expect(
+      screen.getByRole("option", {
+        name: "titlesList in extraction_1_output",
+      }),
+    ).toBeTruthy();
+    const search = screen.getByPlaceholderText("Insert a reference…");
+    fireEvent.change(search, { target: { value: "titles" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+
+    expect(screen.queryByRole("option")).toBeNull();
+    expect(created).toEqual([]);
+    const loop = current.nodes.find((n) => n.id === loopId)!;
+    expect(loop.data).toMatchObject({
+      loopVariableReference:
+        "{{ extraction_1_output.extracted_information.titles }}",
+    });
+    expect(docStepProblems(current.nodes).has(loopId)).toBe(false);
+  });
+});
+
+describe("a step's long text while it is edited", () => {
+  // The view and the read-only span measure by their text; the editing span measures `editingLines` lines.
+  let viewLines = 5;
+  let editingLines = 5;
+  beforeEach(() => {
+    Object.defineProperty(HTMLSpanElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLSpanElement) {
+        return (
+          (this.getAttribute("contenteditable") ? editingLines : viewLines) *
+          24.8
+        );
+      },
+    });
+  });
+  afterEach(() => {
+    // @ts-expect-error removing the jsdom layout stub restores the prototype's own getter
+    delete HTMLSpanElement.prototype.scrollHeight;
+  });
+  function Line({
+    autoFocus = false,
+    editable = true,
+    stayFolded = false,
+  }: {
+    autoFocus?: boolean;
+    editable?: boolean;
+    stayFolded?: boolean;
+  }) {
+    const [open, setOpen] = useState(false);
+    const [value, setValue] = useState("");
+    return (
+      <DocEditableLine
+        value={value}
+        editable={editable}
+        autoFocus={autoFocus}
+        multiline
+        label="new_step navigationGoal"
+        collapse={{
+          open,
+          setOpen: stayFolded ? () => {} : setOpen,
+          name: "new_step",
+        }}
+        onChange={setValue}
+      />
+    );
+  }
+  const line = () =>
+    screen.getByRole("textbox", { name: "new_step navigationGoal" });
+
+  test("a line that starts in editing opens its text, so typing past three lines never folds it, editing or after", () => {
+    viewLines = editingLines = 5;
+    render(<Line autoFocus />);
+    expect(line().getAttribute("contenteditable")).toBe("plaintext-only");
+    expect(line().style.overflow).toBe("");
+    fireEvent.blur(line());
+    expect(line().getAttribute("contenteditable")).toBeNull();
+    expect(line().style.overflow).toBe("");
+    expect(
+      screen
+        .getByRole("button", { name: /^Show less/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+
+  test("the editing line is never clamped, even while its text is folded", () => {
+    viewLines = editingLines = 5;
+    render(<Line stayFolded />);
+    expect(line().style.overflow).toBe("hidden");
+    fireEvent.focus(line());
+    expect(line().getAttribute("contenteditable")).toBe("plaintext-only");
+    expect(line().style.overflow).toBe("");
+    expect(screen.getByRole("button", { name: /^Show more/ })).toBeTruthy();
+  });
+
+  test("only the view decides the control: a view that fits shows none while editing, one that overflows keeps it", () => {
+    viewLines = 2;
+    editingLines = 4;
+    render(<Line />);
+    fireEvent.focus(line());
+    expect(line().getAttribute("contenteditable")).toBe("plaintext-only");
+    expect(screen.queryByRole("button", { name: /^Show/ })).toBeNull();
+    fireEvent.blur(line());
+    expect(screen.queryByRole("button", { name: /^Show/ })).toBeNull();
+    cleanup();
+
+    viewLines = 5;
+    editingLines = 2;
+    render(<Line />);
+    fireEvent.focus(line());
+    expect(screen.getByRole("button", { name: /^Show less/ })).toBeTruthy();
+  });
+
+  test("Show less keeps focus while the Doc locks and unlocks", () => {
+    viewLines = editingLines = 5;
+    function Lockable() {
+      const [editable, setEditable] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setEditable(!editable)}>
+            lock
+          </button>
+          <Line editable={editable} />
+        </>
+      );
+    }
+    render(<Lockable />);
+    fireEvent.focus(line());
+    fireEvent.blur(line());
+    const control = screen.getByRole("button", { name: /^Show less/ });
+    act(() => control.focus());
+    fireEvent.click(screen.getByRole("button", { name: "lock" }));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(document.activeElement).toBe(control);
+    fireEvent.click(screen.getByRole("button", { name: "lock" }));
+    expect(document.activeElement).toBe(control);
   });
 });

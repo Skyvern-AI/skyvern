@@ -1,5 +1,4 @@
 import { flushSync } from "react-dom";
-import { QueryClient } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -82,37 +81,32 @@ afterEach(() => {
 });
 
 describe("useWorkspaceMountInitialization", () => {
-  test("keeps the global sidebar expanded when the workflow builder opens", () => {
-    const queryClient = new QueryClient();
-    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
-    const workflowChangesStore = { setHasChanges: vi.fn() };
+  test("clears the dirty flag on remount while an Ember turn still holds the editor lock", () => {
     const closeWorkflowPanel = vi.fn();
     useSidebarStore.setState({ collapsed: false });
+    useWorkflowHasChangesStore.setState({ hasChanges: true });
+    useWorkflowYamlEditorStore.setState({
+      emberAcceptance: Symbol("parked ember turn"),
+      lockKind: "ember",
+    });
 
     renderHook(() =>
       useWorkspaceMountInitialization({
-        cacheKey: "default",
         closeWorkflowPanel,
-        queryClient,
-        workflowChangesStore,
+        workflowChangesStore: useWorkflowHasChangesStore.getState(),
         workflowPermanentId: "wpid_abc",
       }),
     );
 
     expect(useSidebarStore.getState().collapsed).toBe(false);
-    expect(workflowChangesStore.setHasChanges).toHaveBeenCalledWith(false);
-    expect(invalidateQueries).toHaveBeenCalledWith({
-      queryKey: ["cache-key-values", "wpid_abc", "default"],
-    });
+    expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
     expect(closeWorkflowPanel).toHaveBeenCalledOnce();
   });
 });
 
 function MountedWorkspace({ children }: { children: ReactNode }) {
   useWorkspaceMountInitialization({
-    cacheKey: "default",
     closeWorkflowPanel: () => {},
-    queryClient: new QueryClient(),
     workflowChangesStore: useWorkflowHasChangesStore.getState(),
     workflowPermanentId: "workflow-a",
   });
@@ -368,12 +362,15 @@ test.each(["label", "field"])(
 test.each(["title", "field", "label"])(
   "a replay for workflow A does not mark workflow B dirty during mount (%s)",
   (kind) => {
-    const workflowBChanges = { setHasChanges: vi.fn() };
+    let workflowBDirty: boolean | null = null;
+    const workflowBChanges = {
+      setHasChanges: (value: boolean) => {
+        workflowBDirty = value;
+      },
+    };
     function WorkflowB() {
       useWorkspaceMountInitialization({
-        cacheKey: "default",
         closeWorkflowPanel: () => {},
-        queryClient: new QueryClient(),
         workflowChangesStore: workflowBChanges,
         workflowPermanentId: "workflow-b",
       });
@@ -409,7 +406,7 @@ test.each(["title", "field", "label"])(
       },
     );
     render(<WorkflowB />);
-    expect(workflowBChanges.setHasChanges).toHaveBeenLastCalledWith(false);
+    expect(workflowBDirty).toBe(false);
     if (kind === "field")
       expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe(
         "Buffered",

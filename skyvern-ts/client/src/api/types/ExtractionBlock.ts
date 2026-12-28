@@ -17,7 +17,9 @@ export interface ExtractionBlock {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    engine_pinned?: boolean;
     complete_criterion?: string;
+    complete_criterion_is_untrusted?: boolean;
     terminate_criterion?: string;
     navigation_goal?: string;
     data_extraction_goal: string;
@@ -34,6 +36,10 @@ export interface ExtractionBlock {
     include_action_history_in_verification?: boolean;
     download_timeout?: number;
     include_extracted_text?: boolean;
+    export_enabled?: boolean;
+    export_data_schema?: Record<string, unknown>;
+    export_file_name?: string;
+    export_records?: string;
 }
 
 export namespace ExtractionBlock {

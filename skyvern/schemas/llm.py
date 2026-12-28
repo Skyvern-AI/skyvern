@@ -44,6 +44,7 @@ class LiteLLMParams(TypedDict, total=False):
     model_info: dict[str, Any] | None
     vertex_credentials: str | None
     vertex_location: str | None
+    inference_geo: str | None
     thinking: dict[str, Any] | None
     thinking_level: str | None
     service_tier: str | None
@@ -70,6 +71,8 @@ class LLMConfigBase:
     required_env_vars: list[str]
     supports_vision: bool
     add_assistant_prefix: bool
+    # Every deployment of this route, including fallbacks, processes requests in the US.
+    us_only: bool = field(default=False, kw_only=True)
 
     def get_missing_env_vars(self) -> list[str]:
         settings = _settings()
@@ -135,6 +138,7 @@ class LLMRouterConfig(LLMConfigBase):
     redis_host: str | None = None
     redis_port: int | None = None
     redis_password: str | None = None
+    redis_ssl: bool = False
     redis_max_connections: int | None = None
     fallback_model_group: str | list[str] | None = None
     routing_strategy: Literal[

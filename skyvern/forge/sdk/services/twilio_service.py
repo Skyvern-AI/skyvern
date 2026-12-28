@@ -250,5 +250,27 @@ def build_client_from_credential(credential: TwilioCredential) -> TwilioClient:
     )
 
 
-def build_inbound_sms_url(base_url: str, sms_config_id: str, webhook_secret: str) -> str:
-    return f"{base_url.rstrip('/')}/v1/sms/inbound/{sms_config_id}?token={webhook_secret}"
+def build_inbound_sms_url(base_url: str, sms_config_id: str) -> str:
+    return f"{base_url.rstrip('/')}/v1/sms/inbound/{sms_config_id}"
+
+
+def build_inbound_sms_urls(base_url: str, sms_config_id: str, webhook_secret: str) -> tuple[str, str]:
+    """The URL registered today, then the token-bearing one numbers enabled before it still carry."""
+    inbound_url = build_inbound_sms_url(base_url, sms_config_id)
+    return inbound_url, f"{inbound_url}?token={webhook_secret}"
+
+
+def validate_inbound_sms_signature(
+    auth_token: str,
+    base_url: str,
+    sms_config_id: str,
+    webhook_secret: str,
+    params: Mapping[str, str],
+    signature: str,
+) -> bool:
+    # Twilio signs the URL registered on the number, so a number still holding the legacy token-bearing SmsUrl signs
+    # that URL until it is re-registered. Self-hosted installs cannot run the cloud-only re-registration script.
+    return any(
+        validate_twilio_signature(auth_token, url, params, signature)
+        for url in build_inbound_sms_urls(base_url, sms_config_id, webhook_secret)
+    )

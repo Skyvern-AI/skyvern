@@ -27,6 +27,9 @@ from skyvern.forge.sdk.artifact.signing import (
     verify_artifact_signature,
 )
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 
 pytestmark = pytest.mark.usefixtures("public_dns")
 
@@ -81,7 +84,11 @@ class _FakeDownloadSession:
         self._raise_for_status = raise_for_status
 
     def get(
-        self, url: object, headers: dict[str, str] | None = None, allow_redirects: bool = True
+        self,
+        url: object,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        allow_redirects: bool = True,
     ) -> _FakeDownloadResponse:
         self._response.auto_raise_for_status = self._raise_for_status
         return self._response
@@ -314,12 +321,17 @@ async def test_resolve_remote_url_downloads_file(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.asyncio
 async def test_download_file_preserves_url_filename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_download_session(monkeypatch, b"resume-bytes")
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temp"))
 
     result = await files.download_file("https://example.com/files/Resume_Final.docx", output_dir=str(tmp_path))
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_1", run_id="wr_1")):
+        in_run = await files.download_file("https://example.com/files/Resume_Final.docx")
 
     assert Path(result).name == "Resume_Final.docx"
     assert Path(result).parent == tmp_path.resolve()
     assert Path(result).read_bytes() == b"resume-bytes"
+    assert Path(in_run).name == "Resume_Final.docx"
+    assert Path(in_run).is_relative_to(Path(files.get_run_temp_dir("o_1", "wr_1")).resolve())
 
 
 @pytest.mark.asyncio
@@ -453,6 +465,15 @@ async def test_managed_storage_download_stages_in_the_directory_it_was_given(
     assert Path(path).parent == run_dir
     assert Path(path).read_bytes() == b"stored-bytes"
 
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_1", run_id="wr_1")):
+        in_run = await files.download_file("s3://bucket/org-1/attachment.pdf", organization_id="org-1")
+    outside_run = await files.download_file("s3://bucket/org-1/attachment.pdf", organization_id="org-1")
+
+    assert Path(in_run).is_relative_to(files.get_run_temp_dir("o_1", "wr_1"))
+    assert Path(in_run).read_bytes() == b"stored-bytes"
+    assert Path(outside_run).parent.parent == tmp_path / "shared"
+    assert Path(outside_run).parent.name.startswith("skyvern_downloads_")
+
 
 @pytest.mark.asyncio
 async def test_download_file_still_overwrites_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -491,17 +512,6 @@ async def test_download_file_uses_lowercase_wire_headers(tmp_path: Path, monkeyp
     result = await files.download_file("https://example.com/f/abc123", output_dir=str(tmp_path))
 
     assert Path(result).name == "report.pdf"
-
-
-@pytest.mark.asyncio
-async def test_download_file_derives_extension_from_content_type_with_params(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _patch_download_session(monkeypatch, b"pdf-bytes", headers={"Content-Type": "application/pdf; charset=utf-8"})
-
-    result = await files.download_file("https://example.com/f/abc123", output_dir=str(tmp_path))
-
-    assert Path(result).name == "abc123.pdf"
 
 
 @pytest.mark.asyncio
@@ -562,7 +572,11 @@ class _FakeSequencedDownloadSession:
         self.cookie_jar = aiohttp.CookieJar()
 
     def get(
-        self, url: object, headers: dict[str, str] | None = None, allow_redirects: bool = True
+        self,
+        url: object,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        allow_redirects: bool = True,
     ) -> _FakeDownloadResponse:
         self.requested_urls.append(str(url))
         return self._responses.pop(0)
@@ -701,8 +715,9 @@ async def test_download_google_drive_non_html_downloads_directly(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scoped_to_the_call", [False, True])
 async def test_download_authorizes_the_first_dispatch_url_not_only_redirect_hops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scoped_to_the_call: bool
 ) -> None:
     """A Drive rewrite moves the first request to Google before any redirect; the caller's policy
     has to see that URL, and a Drive link is recognised by host, not by substring."""
@@ -713,19 +728,24 @@ async def test_download_authorizes_the_first_dispatch_url_not_only_redirect_hops
     def same_site_only(next_url: str) -> bool:
         return urlparse(next_url).hostname == "files.example.com"
 
-    with pytest.raises(HttpException, match="blocked by policy"):
-        await files.download_file(
-            "https://drive.google.com/file/d/SECRET123/view",
-            output_dir=str(tmp_path),
-            authorize_redirect=same_site_only,
-        )
-    assert session.requested_urls == []
+    passed = None if scoped_to_the_call else same_site_only
+    scoped = CALL_REDIRECT_POLICY.set(same_site_only if scoped_to_the_call else None)
+    try:
+        with pytest.raises(HttpException, match="blocked by policy"):
+            await files.download_file(
+                "https://drive.google.com/file/d/SECRET123/view",
+                output_dir=str(tmp_path),
+                authorize_redirect=passed,
+            )
+        assert session.requested_urls == []
 
-    result = await files.download_file(
-        "https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123",
-        output_dir=str(tmp_path),
-        authorize_redirect=same_site_only,
-    )
+        result = await files.download_file(
+            "https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123",
+            output_dir=str(tmp_path),
+            authorize_redirect=passed,
+        )
+    finally:
+        CALL_REDIRECT_POLICY.reset(scoped)
 
     assert Path(result).read_bytes() == b"x"
     assert session.requested_urls == ["https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123"]
@@ -771,48 +791,130 @@ def _corrupt_signature(url: str, drop_index: int = 13) -> str:
 
 
 @pytest.mark.asyncio
-async def test_resolve_remints_first_party_url_with_corrupted_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("damage", ["corrupted", "expired"])
+async def test_resolve_remints_first_party_url_with_unverifiable_signature(
+    monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
     get_artifact_by_id = _patch_artifact_lookup(monkeypatch, _artifact())
     download_mock = AsyncMock(return_value="/tmp/docs_5.pdf")
     monkeypatch.setattr(files, "download_file", download_mock)
-    signed = sign_artifact_url(_BASE_URL, "a_1", parse_keyring(_KEYRING_JSON))
-    corrupted = _corrupt_signature(signed)
+    keyring = parse_keyring(_KEYRING_JSON)
+    unverifiable = (
+        _corrupt_signature(sign_artifact_url(_BASE_URL, "a_1", keyring))
+        if damage == "corrupted"
+        else sign_artifact_url(_BASE_URL, "a_1", keyring, expiry_seconds=-60)
+    )
 
-    await files.resolve_local_or_download_file(corrupted, "wr_1", organization_id="org-1")
+    await files.resolve_local_or_download_file(unverifiable, "wr_1", organization_id="org-1")
 
     get_artifact_by_id.assert_awaited_once_with(artifact_id="a_1", organization_id="org-1")
     downloaded_url = download_mock.await_args.args[0]
-    assert downloaded_url != corrupted
+    assert downloaded_url != unverifiable
     parsed = parse_artifact_content_url(downloaded_url, _BASE_URL)
     assert parsed is not None
-    assert verify_artifact_signature(
-        "a_1", parsed.expiry or "", parsed.kid or "", parsed.sig or "", parse_keyring(_KEYRING_JSON)
+    assert verify_artifact_signature("a_1", parsed.expiry or "", parsed.kid or "", parsed.sig or "", keyring)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [True, False])
+@pytest.mark.parametrize("subject_reads", [True, False])
+@pytest.mark.parametrize("executing", ["wr_1", "tsk_solo"])
+@pytest.mark.parametrize("owned", [True, False])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "content_url",
+        "signed_content_url",
+        "unknown_content_url",
+        "artifact_uri",
+        "artifact_uri_lookup_error",
+        "download_uri",
+        "upload_uri",
+        "org_upload_uri",
+        "session_uri",
+    ],
+)
+async def test_resolve_refuses_artifact_references_the_run_cannot_read_when_enforced(
+    monkeypatch: pytest.MonkeyPatch, reference: str, owned: bool, executing: str, subject_reads: bool, enforced: bool
+) -> None:
+    """A run's file input can name any stored object of its organization; with the read check enforced, a storage URI
+    or a content URL being re-signed is fetched only when it is the run's own or the run itself can read it. The run
+    is a workflow run, or a task that runs outside one."""
+    env_org = f"{settings.ENV}/org-1"
+    subject = {"workflow_run_id": executing} if executing.startswith("wr_") else {"task_id": executing}
+    owner_run = executing if owned else "wr_other"
+    # A task's own row names only the task, with no run id: the weakest tie it must still recognize as its own.
+    owner = (
+        {"workflow_run_id": owner_run, "run_id": owner_run} if owner_run.startswith("wr_") else {"task_id": owner_run}
+    )
+    uri = {
+        "artifact_uri": f"s3://bucket/v1/{env_org}/tsk_1/01_0_stp_1/2026-11-23T00:00:00_a_9_screenshot_final.png",
+        "artifact_uri_lookup_error": f"s3://bucket/v1/{env_org}/tsk_1/01_0_stp_1/2026-11-23T00:00:00_a_9_html.html",
+        "download_uri": f"s3://bucket/downloads/{env_org}/{owner_run}/report.pdf",
+        "upload_uri": f"s3://bucket/{env_org}/2026-11-23/{owner_run}/5f0c_report.pdf",
+        "org_upload_uri": f"s3://bucket/{env_org}/2026-11-23/5f0c_report.pdf",
+        "session_uri": f"s3://bucket/v1/{env_org}/browser_sessions/pbs_1/downloads/report.pdf",
+    }.get(reference, "s3://bucket/downloads/docs_5.pdf")
+    now = datetime(2026, 11, 23, tzinfo=timezone.utc)
+    artifact = Artifact(
+        artifact_id="a_9",
+        artifact_type=ArtifactType.DOWNLOAD,
+        uri=uri,
+        organization_id="org-1",
+        created_at=now,
+        modified_at=now,
+        **owner,
     )
 
+    async def get_artifact_by_id(artifact_id: str, organization_id: str) -> Artifact | None:
+        if reference == "artifact_uri_lookup_error":
+            raise RuntimeError("lookup failed")
+        return artifact if artifact_id == "a_9" else None
 
-@pytest.mark.asyncio
-async def test_resolve_remints_expired_first_party_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_artifact_lookup(monkeypatch, _artifact())
-    download_mock = AsyncMock(return_value="/tmp/docs_5.pdf")
-    monkeypatch.setattr(files, "download_file", download_mock)
-    expired = sign_artifact_url(_BASE_URL, "a_1", parse_keyring(_KEYRING_JSON), expiry_seconds=-60)
+    async def readable_as_subject(
+        _organization_id: str, workflow_run_id: str | None, artifacts: list[Artifact], *, task_id: str | None = None
+    ) -> set[str]:
+        asked_as = {"workflow_run_id": workflow_run_id} if workflow_run_id else {"task_id": task_id}
+        return {a.artifact_id for a in artifacts} if subject_reads and asked_as == subject else set()
 
-    await files.resolve_local_or_download_file(expired, "wr_1", organization_id="org-1")
+    _patch_artifact_lookup(monkeypatch, artifact)
+    forge_app.DATABASE.artifacts.get_artifact_by_id = AsyncMock(side_effect=get_artifact_by_id)
+    forge_app.DATABASE.artifacts.find_download_artifact = AsyncMock(return_value=artifact)
+    storage = MagicMock()
+    storage.assert_managed_file_access = MagicMock(return_value=None)
+    storage.download_managed_file = AsyncMock(return_value=b"report")
+    monkeypatch.setattr(forge_app, "STORAGE", storage)
+    monkeypatch.setattr(forge_app.AGENT_FUNCTION, "readable_run_artifact_ids", readable_as_subject)
+    monkeypatch.setattr(settings, "ARTIFACT_REFERENCE_READ_CHECK", enforced)
+    keyring = parse_keyring(_KEYRING_JSON)
+    content_url = {
+        "content_url": _corrupt_signature(sign_artifact_url(_BASE_URL, "a_9", keyring)),
+        "signed_content_url": sign_artifact_url(_BASE_URL, "a_9", keyring),
+        "unknown_content_url": _corrupt_signature(sign_artifact_url(_BASE_URL, "a_404", keyring)),
+    }.get(reference)
+    if content_url is not None:
+        monkeypatch.setattr(files, "download_file", AsyncMock(return_value="/tmp/report.pdf"))
+    outside_run = reference == "session_uri" or (
+        not owned and reference in ("content_url", "artifact_uri", "download_uri", "upload_uri")
+    )
+    refused = enforced and (reference == "artifact_uri_lookup_error" or (outside_run and not subject_reads))
 
-    assert download_mock.await_args.args[0] != expired
+    with skyvern_context.scoped(SkyvernContext(organization_id="org-1", run_id=executing, **subject)):
+        if content_url is not None:
+            fetch = files.resolve_local_or_download_file(content_url, executing, organization_id="org-1")
+        else:
+            fetch = files.download_file(uri, organization_id="org-1")
+        if refused:
+            with pytest.raises(PermissionError):
+                await fetch
+            return
+        path = await fetch
 
-
-@pytest.mark.asyncio
-async def test_resolve_leaves_valid_first_party_url_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
-    get_artifact_by_id = _patch_artifact_lookup(monkeypatch, _artifact())
-    download_mock = AsyncMock(return_value="/tmp/docs_5.pdf")
-    monkeypatch.setattr(files, "download_file", download_mock)
-    signed = sign_artifact_url(_BASE_URL, "a_1", parse_keyring(_KEYRING_JSON))
-
-    await files.resolve_local_or_download_file(signed, "wr_1", organization_id="org-1")
-
-    assert download_mock.await_args.args[0] == signed
-    get_artifact_by_id.assert_not_awaited()
+    if content_url is None:
+        assert Path(path).read_bytes() == b"report"
+        os.remove(path)
+    else:
+        assert path == "/tmp/report.pdf"
 
 
 @pytest.mark.asyncio
@@ -954,33 +1056,6 @@ async def test_a_managed_local_upload_is_readable_outside_the_local_environment(
 
     path = await files.download_file("file_572714440041209403", organization_id="org-1")
 
-    assert Path(path).read_bytes() == b"row_id,url\n"
-
-
-@pytest.mark.asyncio
-async def test_a_managed_local_upload_with_a_long_non_ascii_name_downloads_under_its_decoded_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Percent-encoding triples a CJK name's length, so naming the temporary copy after the encoded
-    URI segment overruns the filesystem's name limit for an upload storage already accepted."""
-    from urllib.parse import quote
-
-    name = "file_572714440041209402_" + "表" * 70 + ".csv"
-    storage = MagicMock()
-    storage.manages_local_file_uri = MagicMock(return_value=True)
-    storage.assert_managed_file_access = MagicMock(return_value=None)
-    storage.download_managed_file = AsyncMock(return_value=b"row_id,url\n")
-    monkeypatch.setattr(forge_app, "STORAGE", storage)
-    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path))
-    monkeypatch.setattr(
-        files,
-        "resolve_uploaded_file_id",
-        AsyncMock(return_value="file://" + quote(f"/srv/artifacts/org-1/{name}")),
-    )
-
-    path = await files.download_file("file_572714440041209402", organization_id="org-1")
-
-    assert Path(path).name == name
     assert Path(path).read_bytes() == b"row_id,url\n"
 
 

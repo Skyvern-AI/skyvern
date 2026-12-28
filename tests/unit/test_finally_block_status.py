@@ -30,6 +30,7 @@ def _block_result(
         failure_reason=failure_reason,
         output_parameter_value=None,
         sign_in_form_visible=False,
+        failure_category=None,
     )
 
 

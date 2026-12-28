@@ -23,7 +23,7 @@ describe("getBrowserSessionTabOptions", () => {
     ).not.toContain("stream");
   });
 
-  it("keeps the live-view tab when a VNC session is available", () => {
+  it("keeps the live-view tab when a live view is available", () => {
     expect(getBrowserSessionTabOptions(true).map(({ to }) => to)).toContain(
       "stream",
     );

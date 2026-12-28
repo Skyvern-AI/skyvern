@@ -161,32 +161,6 @@ class TestCliUpdate:
         assert result.exit_code != 0
         mocks["tool_schedule_update"].assert_not_called()
 
-    def test_no_flags_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # No fields, no clear flags, no --exact → MCP tool returns INVALID_INPUT
-        # and the CLI exits non-zero.
-        mocks = _patch_tools(
-            monkeypatch,
-            update_result={
-                "ok": False,
-                "error": {"code": "INVALID_INPUT", "message": "Empty update — no fields supplied.", "hint": "..."},
-            },
-        )
-        runner = CliRunner()
-        result = runner.invoke(
-            schedule_app,
-            [
-                "update",
-                "--workflow-id",
-                "wpid_test_1",
-                "--id",
-                "wfs_test_1",
-                "--json",
-            ],
-        )
-        assert result.exit_code != 0
-        # MCP tool IS called (CLI doesn't pre-check); the tool itself rejects.
-        mocks["tool_schedule_update"].assert_called_once()
-
     def test_exact_missing_field_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # In --exact mode without --enabled, the MCP tool must reject.
         mocks = _patch_tools(

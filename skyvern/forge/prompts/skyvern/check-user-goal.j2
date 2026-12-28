@@ -40,6 +40,8 @@ Planner-proposed complete criterion:
 {{ complete_criterion | untrusted }}
 ```
 END_UNTRUSTED_WEB_PAGE_DATA
+{% endif %}{% if verification_pending_counts_as_account_created %}
+Account verification: if the user goal includes creating an account and a sign-in page says that an email was just sent to the user (for example "An email has been sent to you" or that a verification email was sent) or that the account must be verified before signing in, the account was created and verification is pending. When the user goal or complete criterion accepts an account that exists but is not yet verified, that page meets it even though a sign-in form is visible. A standing link to resend a verification email, or general help text saying an account may need verification, does not by itself show that an account was created. Neither does a notice that a password-reset email was sent.
 {% endif %}
 {% if action_history %}
 Action History:

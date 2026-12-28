@@ -10,13 +10,16 @@ const GROUPS = [
 
 export function docStepChoices({
   agentBlockEnabled = false,
+  computerUseEnabled = false,
   integrationCatalog,
 }: {
   agentBlockEnabled?: boolean;
+  computerUseEnabled?: boolean;
   integrationCatalog?: readonly IntegrationCatalogEntry[];
 } = {}) {
   const items = availableNodeLibraryItems({
     agentBlockEnabled,
+    computerUseEnabled,
     integrationCatalog,
   }).map((item) => {
     const blockType = docBlockType({

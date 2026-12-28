@@ -26,6 +26,7 @@ from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.trace import traced
 from skyvern.services.otp_service import (
+    describe_sources_checked,
     describe_webhook_contract_failure,
     has_credential_totp_candidate,
     poll_otp_value,
@@ -486,6 +487,8 @@ async def parse_cua_actions(
     step: Step,
     response: OpenAIResponse,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
+    *,
+    page_url: str | None = None,
 ) -> list[Action]:
     computer_calls = [item for item in response.output if item.type == "computer_call"]
     reasonings = [item for item in response.output if item.type == "reasoning"]
@@ -636,7 +639,7 @@ async def parse_cua_actions(
         reasoning = reasonings[0].summary[0].text if reasonings and reasonings[0].summary else None
         assistant_message = assistant_messages[0].content[0].text if assistant_messages else None
         actions = await generate_cua_fallback_actions(
-            task, step, assistant_message, reasoning, allowed_credential_parameter_keys
+            task, step, assistant_message, reasoning, allowed_credential_parameter_keys, page_url=page_url
         )
     return actions
 
@@ -648,6 +651,8 @@ async def parse_anthropic_actions(
     browser_window_dimension: Resolution,
     screenshot_resize_target_dimension: Resolution,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
+    *,
+    page_url: str | None = None,
 ) -> list[Action]:
     tool_calls = [block for block in assistant_content if block["type"] == "tool_use" and block["name"] == "computer"]
     reasonings = [block for block in assistant_content if block["type"] == "thinking"]
@@ -745,6 +750,7 @@ async def parse_anthropic_actions(
                         y=y,
                         button=button,
                         repeat=repeat,
+                        held_keys=tool_call_input.get("text") or None,
                         reasoning=reasoning,
                         intention=reasoning,
                         response=response,
@@ -837,7 +843,7 @@ async def parse_anthropic_actions(
                 coordinate = tool_call_input.get("coordinate")
                 if coordinate:
                     x, y = validate_and_get_coordinates(
-                        coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                        coordinate, screenshot_resize_target_dimension, browser_window_dimension
                     )
                 scroll_direction = tool_call_input.get("scroll_direction")
                 scroll_amount = tool_call_input.get("scroll_amount")
@@ -887,7 +893,7 @@ async def parse_anthropic_actions(
                 x, y = None, None
                 if coordinate:
                     x, y = validate_and_get_coordinates(
-                        coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                        coordinate, screenshot_resize_target_dimension, browser_window_dimension
                     )
                 direction = "down" if action == "left_mouse_down" else "up"
                 response = f"Left mouse {direction} at: ({x}, {y})"
@@ -930,10 +936,10 @@ async def parse_anthropic_actions(
                     idx += 1
                     continue
                 x, y = validate_and_get_coordinates(
-                    coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                    coordinate, screenshot_resize_target_dimension, browser_window_dimension
                 )
                 start_x, start_y = validate_and_get_coordinates(
-                    start_coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                    start_coordinate, screenshot_resize_target_dimension, browser_window_dimension
                 )
                 response = f"Drag from ({start_x}, {start_y}) to ({x}, {y})"
                 reasoning = reasoning or response
@@ -993,7 +999,7 @@ async def parse_anthropic_actions(
         assistant_messages = [block for block in assistant_content if block["type"] == "text"]
         assistant_message = assistant_messages[0]["text"] if assistant_messages else None
         actions = await generate_cua_fallback_actions(
-            task, step, assistant_message, reasoning, allowed_credential_parameter_keys
+            task, step, assistant_message, reasoning, allowed_credential_parameter_keys, page_url=page_url
         )
     return actions
 
@@ -1019,6 +1025,8 @@ async def generate_cua_fallback_actions(
     assistant_message: str | None,
     reasoning: str | None,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
+    *,
+    page_url: str | None = None,
 ) -> list[Action]:
     fallback_action_prompt = prompt_engine.load_prompt(
         "cua-fallback-action",
@@ -1085,6 +1093,7 @@ async def generate_cua_fallback_actions(
                     organization_id=task.organization_id,
                     task_id=task.task_id,
                     workflow_run_id=task.workflow_run_id,
+                    otp_request_id=task.otp_request_id,
                     totp_verification_url=task.totp_verification_url,
                     totp_identifier=task.totp_identifier,
                     expected_otp_type=OTPType.MAGIC_LINK,
@@ -1101,7 +1110,10 @@ async def generate_cua_fallback_actions(
                     is_magic_link=True,
                 )
             except NoTOTPVerificationCodeFound as e:
-                reasoning_suffix = f"No magic link found.{describe_webhook_contract_failure(e.webhook_diagnostics)}"
+                reasoning_suffix = (
+                    f"No magic link found.{describe_webhook_contract_failure(e.webhook_diagnostics)}"
+                    f"{describe_sources_checked(e.sources_checked)}"
+                )
                 reasoning = f"{reasoning}. {reasoning_suffix}" if reasoning else reasoning_suffix
                 action = TerminateAction(
                     reasoning=reasoning,
@@ -1143,10 +1155,15 @@ async def generate_cua_fallback_actions(
                 task,
                 expected_otp_type=OTPType.TOTP,
                 allowed_credential_parameter_keys=allowed_credential_parameter_keys,
+                page_url=page_url,
+                otp_caller="cua",
             )
         except NoTOTPVerificationCodeFound as e:
             otp_value = None
-            reasoning_suffix = f"No verification code found.{describe_webhook_contract_failure(e.webhook_diagnostics)}"
+            reasoning_suffix = (
+                f"No verification code found.{describe_webhook_contract_failure(e.webhook_diagnostics)}"
+                f"{describe_sources_checked(e.sources_checked)}"
+            )
             reasoning = f"{reasoning}. {reasoning_suffix}" if reasoning else reasoning_suffix
         except FailedToGetTOTPVerificationCode as e:
             otp_value = None
@@ -1156,7 +1173,7 @@ async def generate_cua_fallback_actions(
         # OTP value obtained - use it as verification code
         if otp_value and otp_value.get_otp_type() == OTPType.TOTP:
             verification_code = otp_value.value
-            reasoning = reasoning or f"Received verification code: {verification_code}"
+            reasoning = reasoning or "Received a verification code"
             action = VerificationCodeAction(
                 verification_code=verification_code,
                 reasoning=reasoning,

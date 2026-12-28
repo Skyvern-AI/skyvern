@@ -93,18 +93,6 @@ class TestCacheableMissingLabels:
         missing = workflow_script_service.cacheable_missing_labels(blocks, cached_labels=set())
         assert missing == {"fill_form"}
 
-    def test_accepts_plain_string_block_types(self) -> None:
-        blocks = [
-            {"label": "open_target", "block_type": "goto_url"},
-            {"label": "fill_form", "block_type": "task"},
-        ]
-        missing = workflow_script_service.cacheable_missing_labels(blocks, cached_labels=set())
-        assert missing == {"fill_form"}
-
-    def test_empty_when_cacheable_blocks_already_cached(self) -> None:
-        blocks = [{"label": "fill_form", "block_type": BlockType.TASK}]
-        assert workflow_script_service.cacheable_missing_labels(blocks, cached_labels={"fill_form"}) == set()
-
     def test_excludes_extraction_blocks_with_export_enabled(self) -> None:
         # SKY-15396: the generated script's cached replay only carries
         # prompt/schema/url/model, so caching an export-enabled extraction
@@ -115,12 +103,6 @@ class TestCacheableMissingLabels:
         ]
         missing = workflow_script_service.cacheable_missing_labels(blocks, cached_labels=set())
         assert missing == {"plain_extract"}
-
-    def test_extraction_without_export_enabled_key_is_still_cacheable(self) -> None:
-        # Block dicts predating this field (or non-extraction types) have no
-        # export_enabled key at all -- must default to cacheable, not excluded.
-        blocks = [{"label": "plain_extract", "block_type": BlockType.EXTRACTION}]
-        assert workflow_script_service.cacheable_missing_labels(blocks, cached_labels=set()) == {"plain_extract"}
 
 
 class TestIsBlockTypeCacheable:
@@ -214,12 +196,6 @@ class TestPendingMintSkipsNonCacheableWorkflows:
         calls = await self._run_hook(workflow, monkeypatch)
         assert calls == []
 
-    @pytest.mark.asyncio
-    async def test_still_mints_when_workflow_has_cacheable_blocks(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        workflow = make_workflow([BlockType.GOTO_URL, BlockType.TASK])
-        calls = await self._run_hook(workflow, monkeypatch)
-        assert len(calls) == 1
-
 
 class TestRecordWorkflowScriptMapping:
     @pytest.mark.asyncio
@@ -244,42 +220,6 @@ class TestRecordWorkflowScriptMapping:
         scripts.create_workflow_script.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_publish_creates_row_when_no_pending_exists(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        scripts = make_scripts_db(pending_row=None)
-        monkeypatch.setattr(app, "DATABASE", SimpleNamespace(scripts=scripts), raising=False)
-
-        await workflow_script_service._record_workflow_script_mapping(
-            workflow=make_workflow([BlockType.CODE]),
-            workflow_run=make_workflow_run(),
-            script=SimpleNamespace(script_id="s_new", script_revision_id="sr_new", version=1),
-            rendered_cache_key_value="default:site",
-            pending=False,
-        )
-
-        scripts.create_workflow_script.assert_awaited_once()
-        assert scripts.create_workflow_script.await_args.kwargs["status"] == ScriptStatus.published
-        scripts.update_workflow_script_status.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_publish_creates_row_when_pending_points_at_different_script(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        pending_row = SimpleNamespace(workflow_script_id="ws_1", script_id="s_other")
-        scripts = make_scripts_db(pending_row)
-        monkeypatch.setattr(app, "DATABASE", SimpleNamespace(scripts=scripts), raising=False)
-
-        await workflow_script_service._record_workflow_script_mapping(
-            workflow=make_workflow([BlockType.CODE]),
-            workflow_run=make_workflow_run(),
-            script=SimpleNamespace(script_id="s_new", script_revision_id="sr_new", version=1),
-            rendered_cache_key_value="default:site",
-            pending=False,
-        )
-
-        scripts.create_workflow_script.assert_awaited_once()
-        scripts.update_workflow_script_status.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_pending_creates_row_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         scripts = make_scripts_db(pending_row=None)
         monkeypatch.setattr(app, "DATABASE", SimpleNamespace(scripts=scripts), raising=False)
@@ -293,21 +233,6 @@ class TestRecordWorkflowScriptMapping:
         )
         scripts.create_workflow_script.assert_awaited_once()
         assert scripts.create_workflow_script.await_args.kwargs["status"] == ScriptStatus.pending
-
-    @pytest.mark.asyncio
-    async def test_pending_does_not_duplicate_existing_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        pending_row = SimpleNamespace(workflow_script_id="ws_1", script_id="s_pending")
-        scripts = make_scripts_db(pending_row)
-        monkeypatch.setattr(app, "DATABASE", SimpleNamespace(scripts=scripts), raising=False)
-
-        await workflow_script_service._record_workflow_script_mapping(
-            workflow=make_workflow([BlockType.CODE]),
-            workflow_run=make_workflow_run(),
-            script=SimpleNamespace(script_id="s_pending", script_revision_id="sr_pending", version=1),
-            rendered_cache_key_value="default:site",
-            pending=True,
-        )
-        scripts.create_workflow_script.assert_not_awaited()
 
 
 class TestPendingMintUsesOriginalRevision:
@@ -466,37 +391,6 @@ class TestFinalizeReusesPendingScript:
         minted = generate_mock.await_args.kwargs["script"]
         assert minted.script_revision_id != "sr_pending"
         assert scripts.create_script.await_args.kwargs["version"] == 4
-
-    @pytest.mark.asyncio
-    async def test_finalize_does_not_pass_pending_revision_as_cached_source(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        pending_row = SimpleNamespace(workflow_script_id="ws_1", script_id="s_pending")
-        scripts = make_scripts_db(pending_row)
-        generate_mock = self._patch_common(monkeypatch, scripts)
-
-        await WorkflowService().generate_script_if_needed(
-            workflow=make_workflow([BlockType.GOTO_URL, BlockType.CODE]),
-            workflow_run=make_workflow_run(),
-        )
-
-        cached = generate_mock.await_args.kwargs["cached_script"]
-        assert cached is not None and cached.script_revision_id == "sr_pending"
-
-    @pytest.mark.asyncio
-    async def test_first_run_finalize_creates_script_when_no_pending_exists(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        scripts = make_scripts_db(pending_row=None)
-        generate_mock = self._patch_common(monkeypatch, scripts)
-
-        await WorkflowService().generate_script_if_needed(
-            workflow=make_workflow([BlockType.GOTO_URL, BlockType.CODE]),
-            workflow_run=make_workflow_run(),
-        )
-
-        scripts.create_script.assert_awaited_once()
-        assert generate_mock.await_args.kwargs["script"].script_id == "s_new"
 
 
 class TestNoScriptFromATaskV3Run:

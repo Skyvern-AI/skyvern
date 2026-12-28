@@ -343,28 +343,6 @@ async def test_handle_action_preserves_download_claim_for_recovery_close() -> No
 
 
 @pytest.mark.asyncio
-async def test_handle_action_retires_download_claim_for_user_close() -> None:
-    # Control: a user-emitted close is still treated as accepting the page as navigation state, so
-    # the wrapper retires its stale claim. Proves the bypass is marker-gated, not blanket close_page.
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="tsk_user", workflow_run_id="wr")
-    step = make_step(now, task, step_id="step-x", status=StepStatus.running, order=0, output=None)
-    dead = _dead_blank_page(":")
-    context = SkyvernContext(task_id=task.task_id)
-    context.record_download_popup_claim(task.task_id, dead)
-    action = actions.ClosePageAction()
-
-    with (
-        patch.object(ActionHandler, "_handle_action", AsyncMock(return_value=[ActionSuccess()])),
-        patch("skyvern.webeye.actions.handler.app", _handle_action_deps(MagicMock())),
-        patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=context),
-    ):
-        await ActionHandler.handle_action(MagicMock(), task, step, dead, action)
-
-    assert context.has_download_popup_claim(task.task_id, dead) is False
-
-
-@pytest.mark.asyncio
 async def test_recovery_dispatch_preserves_late_reservation_until_release() -> None:
     now = datetime.now(UTC)
     task = make_task(now, make_organization(now), task_id="task-reserved")

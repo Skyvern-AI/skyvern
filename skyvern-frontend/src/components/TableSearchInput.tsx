@@ -30,7 +30,7 @@ function TableSearchInput({
 
   return (
     <div className={cn("relative", className)}>
-      <div className="pointer-events-none absolute left-0 top-0 flex h-9 w-9 items-center justify-center">
+      <div className="pointer-events-none absolute left-0 top-0 flex h-9 w-9 items-center justify-center max-md:h-11">
         <MagnifyingGlassIcon className="size-5 text-slate-400" />
       </div>
       <Input
@@ -40,7 +40,7 @@ function TableSearchInput({
         title={title}
         disabled={disabled}
         maxLength={maxLength}
-        className={cn("pl-9", inputClassName)}
+        className={cn("pl-9 max-md:h-11", inputClassName)}
       />
     </div>
   );

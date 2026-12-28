@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pyee import EventEmitter
 
+from skyvern.browser_extension import runtime as extension_runtime
+from skyvern.browser_extension.cdp_adapter import ExtensionCdpAdapter
+from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.cli.core import browser_ops
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_manager import RequestFailure, RequestFailureLog, SessionState
@@ -17,16 +21,19 @@ from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
 from skyvern.core.script_generations.skyvern_page import SkyvernPage
 from skyvern.exceptions import StaleFrameSelectionError
-from skyvern.forge.sdk.copilot.mcp_adapter import ReportedPageCrash
+from skyvern.forge.sdk.ember.mcp_adapter import ReportedPageCrash
 from skyvern.webeye import action_deadline
 from skyvern.webeye.browser_state import PageCrashRecord
 
 if TYPE_CHECKING:
-    from skyvern.forge.sdk.copilot.runtime import AgentContext
+    from skyvern.forge.sdk.ember.runtime import AgentContext
 
 HANGING_PAGE_URL = "https://fixture.test/metrics"
 HANGING_BOUND_MS = 200
 HANGING_HEADROOM_MS = 50
+VALID_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAE0lEQVR4nGP8z4APMOGVZRip0gBBLAETee26JgAAAABJRU5ErkJggg=="
+)
 
 
 class StaleScopePage:
@@ -61,6 +68,19 @@ def make_session_state(**overrides: Any) -> SessionState:
     for key, value in overrides.items():
         setattr(state, key, value)
     return state
+
+
+def make_cdp_page() -> MagicMock:
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.context._skyvern_http_interception = None
+    session = MagicMock()
+    session.send = AsyncMock(return_value={})
+    session.detach = AsyncMock()
+    page.context.new_cdp_session = AsyncMock(return_value=session)
+    page.route = AsyncMock()
+    page.unroute = AsyncMock()
+    return page
 
 
 def make_request_failure(
@@ -100,8 +120,12 @@ def page_crash_entry(*, url: str = "https://app.test/form", reopened: bool = Tru
     )
 
 
+async def failing_post_hook(*_args: object) -> dict[str, Any]:
+    raise RuntimeError("display preparation failed")
+
+
 def crash_free_browser_state(**attrs: Any) -> SimpleNamespace:
-    return SimpleNamespace(page_crash_records=(), **attrs)
+    return SimpleNamespace(**{"page_crash_records": (), "browser_context": None, **attrs})
 
 
 def seed_page_crash(
@@ -281,6 +305,88 @@ def patch_hanging_driver(
         monkeypatch.setattr(mcp_browser, name, driver_call)
     monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", action_timeout_ms)
     monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", headroom_ms)
+
+
+class EventTabPage(EventEmitter):
+    def __init__(self, tab_id: int) -> None:
+        super().__init__()
+        self.url = f"https://fixture.test/{tab_id}"
+        self._closed = False
+        self.on("close", self._on_close)
+        self.direct_closes: list[str] = []
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def _on_close(self, _page: EventTabPage) -> None:
+        self._closed = True
+
+    def emit_close(self) -> None:
+        self.emit("close", self)
+
+    async def close(self) -> None:
+        self.direct_closes.append(self.url)
+        self.emit_close()
+
+    async def title(self) -> str:
+        assert not self._closed
+        return self.url
+
+    async def bring_to_front(self) -> None:
+        assert not self._closed
+
+
+class RecordingTabRelay:
+    def __init__(self) -> None:
+        self.connected = True
+        self.scoped_tabs = [{"tabId": 17}, {"tabId": 42}]
+        self.requests: list[tuple[str, dict]] = []
+        self.sent = asyncio.Event()
+        self.response: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        self.response_received = asyncio.Event()
+        self.on_event: Callable[[str, dict], Awaitable[None]]
+        self.on_disconnect: Callable[[], Awaitable[None]]
+
+    async def start(self) -> None:
+        await self.hello("0.2.10")
+
+    async def hello(self, version: str | None) -> None:
+        params: dict[str, Any] = {"scopedTabs": self.scoped_tabs}
+        if version is not None:
+            params["extensionVersion"] = version
+        await self.on_event("extension.hello", params)
+
+    async def request(self, op: str, args: dict, **kwargs: Any) -> dict:
+        self.requests.append((op, args))
+        self.sent.set()
+        try:
+            return await self.response
+        finally:
+            self.response_received.set()
+
+    async def emit_detach(self, tab_id: int) -> None:
+        params = {"tabId": tab_id, "reason": "detached"}
+        await self.on_event("debugger.detached", params)
+        self.scoped_tabs = [tab for tab in self.scoped_tabs if tab["tabId"] != tab_id]
+        await self.on_event("scope.tabRemoved", params)
+
+    async def install(self, monkeypatch: pytest.MonkeyPatch, *, broker: bool) -> BrowserExtensionRuntime:
+        def broker_factory(port: int, on_event: Any, on_disconnect: Any) -> RecordingTabRelay:
+            self.on_event, self.on_disconnect = on_event, on_disconnect
+            return self
+
+        def legacy_factory(
+            token: str, port: int, on_event: Any, on_disconnect: Any, **kwargs: Any
+        ) -> RecordingTabRelay:
+            return broker_factory(port, on_event, on_disconnect)
+
+        monkeypatch.setattr(BrowserExtensionRuntime, "_instance", None)
+        monkeypatch.setattr(extension_runtime, "broker_mode_enabled", lambda: broker)
+        monkeypatch.setattr(extension_runtime, "BrokerClient", broker_factory)
+        monkeypatch.setattr(extension_runtime, "_relay_factory", legacy_factory)
+        monkeypatch.setattr(extension_runtime, "load_or_create_pairing_token", lambda: "fixture")
+        monkeypatch.setattr(ExtensionCdpAdapter, "start", AsyncMock())
+        return await BrowserExtensionRuntime.get_or_start(port=21001)
 
 
 def make_tab_page(

@@ -52,6 +52,10 @@ class BaseCache(ABC):
     #: cache like LocalCache would silently hang, not error.
     is_shared: bool = False
 
+    @property
+    def data_cache_enabled(self) -> bool:
+        return True
+
     @abstractmethod
     async def set(self, key: str, value: Any, ex: Union[int, timedelta, None] = CACHE_EXPIRE_TIME) -> None:
         pass

@@ -33,7 +33,9 @@ class ExtractionBlock(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: str
@@ -50,6 +52,10 @@ class ExtractionBlock(UniversalBaseModel):
     include_action_history_in_verification: typing.Optional[bool] = None
     download_timeout: typing.Optional[float] = None
     include_extracted_text: typing.Optional[bool] = None
+    export_enabled: typing.Optional[bool] = None
+    export_data_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    export_file_name: typing.Optional[str] = None
+    export_records: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

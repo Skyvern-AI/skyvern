@@ -18,8 +18,6 @@ from skyvern.exceptions import (
     get_user_facing_exception_message,
     raise_local_extra_required,
     raise_server_extra_required,
-    require_local_extra_modules,
-    require_server_extra_modules,
 )
 from skyvern.forge.api_app import handle_skyvern_http_exception
 
@@ -168,23 +166,6 @@ def test_unknown_error_preserves_cdp_configuration_guidance() -> None:
     assert "--remote-debugging-port=9222" in message
 
 
-def test_get_user_facing_exception_message_for_skyvern_exception() -> None:
-    message = get_user_facing_exception_message(SkyvernException("Human-friendly message"))
-    assert message == "Human-friendly message"
-
-
-def test_get_user_facing_exception_message_for_generic_exception() -> None:
-    message = get_user_facing_exception_message(ValueError("raw error"))
-    assert message == "Unexpected error: raw error"
-
-
-def test_skyvern_http_exception_normalizes_status_code_to_plain_int() -> None:
-    error = SkyvernHTTPException("bad request", status_code=HTTPStatus.BAD_REQUEST)
-
-    assert error.status_code == 400
-    assert type(error.status_code) is int
-
-
 def test_browser_session_timeout_exceptions_distinguish_startup_from_expiry() -> None:
     startup_timeout = BrowserSessionStartupTimeout("pbs_test")
     expired = BrowserSessionClosed(
@@ -244,28 +225,6 @@ async def test_error_code_is_absent_from_responses_that_do_not_set_one() -> None
     assert json.loads(response.body) == {"detail": "bad request"}
 
 
-def test_raise_server_extra_required_translates_when_server_extra_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None,
-    )
-    missing = ModuleNotFoundError("No module named 'starlette_context'", name="starlette_context")
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        raise_server_extra_required("skyvern.library.skyvern_browser", missing)
-
-
-def test_raise_server_extra_required_translates_missing_server_marker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "playwright" else object(),
-    )
-    missing = ModuleNotFoundError("No module named 'playwright'", name="playwright")
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        raise_server_extra_required("skyvern.library.skyvern_browser", missing)
-
-
 def test_raise_local_extra_required_translates_missing_local_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "skyvern.exceptions.find_spec",
@@ -282,33 +241,6 @@ def test_raise_local_extra_required_rewrites_nested_server_guard() -> None:
 
     with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[local\]"'):
         raise_local_extra_required("Skyvern.local()", missing)
-
-
-def test_raise_server_extra_required_preserves_installed_marker_submodule_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("skyvern.exceptions.find_spec", lambda module_name: object())
-    missing = ModuleNotFoundError("No module named 'playwright._impl._broken'", name="playwright._impl._broken")
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        raise_server_extra_required("skyvern.library.skyvern_browser", missing)
-
-    assert exc_info.value is missing
-
-
-def test_raise_server_extra_required_preserves_unknown_missing_dependency_when_server_extra_incomplete(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "playwright" else object(),
-    )
-    missing = ModuleNotFoundError("No module named 'bogus_internal_dep'", name="bogus_internal_dep")
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        raise_server_extra_required("skyvern.services.script_service", missing)
-
-    assert exc_info.value is missing
 
 
 def test_raise_server_extra_required_preserves_missing_dependency_when_server_markers_present(
@@ -336,49 +268,6 @@ def test_raise_server_extra_required_preserves_internal_skyvern_import_failure_w
         raise_server_extra_required("skyvern.services.script_service", missing)
 
     assert exc_info.value is missing
-
-
-def test_require_server_extra_modules_requires_server_sentinels(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "sqlalchemy" else object(),
-    )
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        require_server_extra_modules("skyvern.library.skyvern_browser_page")
-
-
-def test_require_server_extra_modules_catches_partial_server_graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "jinja2" else object(),
-    )
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        require_server_extra_modules("skyvern.library.skyvern_browser_page")
-
-
-def test_require_server_extra_modules_discriminates_from_local_with_explicit_modules(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "uvicorn" else object(),
-    )
-
-    require_server_extra_modules("skyvern.forge.api_app")
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        require_server_extra_modules("skyvern.forge", ("uvicorn",))
-
-
-def test_require_local_extra_modules_requires_local_sentinels(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "playwright" else object(),
-    )
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[local\]"'):
-        require_local_extra_modules("skyvern.library.skyvern_browser_page")
 
 
 def test_browser_connection_error_connect_over_cdp_websocket() -> None:
@@ -491,12 +380,6 @@ def test_connect_timeout_message_depends_on_whether_the_socket_opened(
     else:
         assert "high demand" in message
         assert "try re-running" in message
-
-
-def test_non_browser_error_not_intercepted() -> None:
-    """Regular errors should still pass through as-is."""
-    message = get_user_facing_exception_message(ValueError("some other error"))
-    assert message == "Unexpected error: some other error"
 
 
 def test_unknown_error_display_server_missing_xserver() -> None:

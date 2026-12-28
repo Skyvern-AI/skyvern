@@ -7,8 +7,10 @@ from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPage
 from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
+    BrowserSessionNotFound,
     MissingBrowserStatePage,
     MissingElement,
+    MissingElementDict,
     ScrapingFailed,
     ScreenshotPageHasNoDrawnArea,
     ScreenshotTargetClosed,
@@ -18,14 +20,19 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import uploaded_file_id_for_local_uri, validate_download_url
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunTriggerType
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.sdk_actions import (
+    ClickAction,
+    InputTextAction,
     RunSdkActionRequest,
     RunSdkActionResponse,
+    SelectOptionAction,
+    UploadFileAction,
 )
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.services import org_auth_service
@@ -109,13 +116,11 @@ async def _run_sdk_action(
     browser_address = action_request.browser_address
     action = action_request.action
 
-    # The touch is intentionally unscoped, so validate this client-supplied id before any task is
-    # persisted; a failed lookup cannot leave a non-terminal task behind.
-    renewable_session_id = browser_session_id
-    if renewable_session_id and not await app.DATABASE.browser_sessions.get_persistent_browser_session(
-        renewable_session_id, organization_id
+    # Check session ownership before storing a task so a failed lookup leaves no unfinished task.
+    if browser_session_id and not await app.DATABASE.browser_sessions.get_persistent_browser_session(
+        browser_session_id, organization_id
     ):
-        renewable_session_id = None
+        raise BrowserSessionNotFound(browser_session_id)
 
     # Use existing workflow_run_id if provided, otherwise create a new one
     created_workflow_run = not action_request.workflow_run_id
@@ -201,11 +206,11 @@ async def _run_sdk_action(
     # refcount and leave a permanent liveness ghost that vetoes a real run's terminal browser
     # close.
     try:
-        if renewable_session_id is not None:
+        if browser_session_id:
             try:
                 # The synthetic run owns no session lease. Await its first stamp before context setup or
                 # browser work; the initial write is also part of the task's handled failure span.
-                await app.BROWSER_MANAGER.begin_session_activity_renewal(renewable_session_id)
+                await app.BROWSER_MANAGER.begin_session_activity_renewal(browser_session_id)
             except Exception as e:
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
@@ -254,11 +259,13 @@ async def _run_sdk_action(
                 max_screenshot_scrolls=task.max_screenshot_scrolls,
                 max_scrape_screenshots=task.max_scrape_screenshots,
                 workflow_id=workflow.workflow_id,
+                workflow_permanent_id=workflow.workflow_permanent_id,
                 workflow_run_id=workflow_run.workflow_run_id,
                 workflow_run_is_synthetic=created_workflow_run,
                 is_sdk_inline_action=True,
             )
         )
+        hold_context_to_us_only(organization)
         result: Any | None = None
         try:
             scraped_page = await ScriptSkyvernPage.create_scraped_page(browser_session_id=browser_session_id)
@@ -365,7 +372,7 @@ async def _run_sdk_action(
             LOG.warning(
                 "SDK action failed",
                 action_type=action.type,
-                error=e.reason,
+                failure_reason=e.reason,
             )
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=e.reason)
         except ScreenshotTargetClosed as e:
@@ -421,7 +428,7 @@ async def _run_sdk_action(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="The browser had no page left to act on before the action could complete.",
             )
-        except MissingElement as e:
+        except (MissingElement, MissingElementDict) as e:
             await app.DATABASE.tasks.update_task(
                 task_id=task.task_id,
                 organization_id=organization_id,
@@ -433,10 +440,20 @@ async def _run_sdk_action(
                 action_type=action.type,
                 browser_session_id=browser_session_id,
                 error=str(e),
+                error_type=type(e).__name__,
+                selector_supplied=(
+                    isinstance(action, (ClickAction, InputTextAction, SelectOptionAction, UploadFileAction))
+                    and bool(action.selector)
+                ),
             )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="The element the action targeted was not found on the page. An earlier action may have removed it.",
+                detail=(
+                    "The chosen element is not in the page's current snapshot. "
+                    "Retry the action or describe the target more specifically."
+                    if isinstance(e, MissingElementDict)
+                    else "The element the action targeted was not found on the page. An earlier action may have removed it."
+                ),
             )
         except ActionDeadlineExceeded as e:
             await app.DATABASE.tasks.update_task(
@@ -499,8 +516,8 @@ async def _run_sdk_action(
             result=result,
         )
     finally:
-        if renewable_session_id is not None:
-            app.BROWSER_MANAGER.end_session_activity_renewal(renewable_session_id)
+        if browser_session_id:
+            app.BROWSER_MANAGER.end_session_activity_renewal(browser_session_id)
         # Remove the run-context only once the last concurrent run_action for this run finishes.
         # A client-provided workflow_run_id is shared across sibling calls, so an unconditional
         # removal would yank the context out from under an in-flight sibling; never removing it

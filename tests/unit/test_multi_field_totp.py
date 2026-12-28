@@ -49,7 +49,7 @@ from skyvern.forge.sdk.workflow import service as workflow_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.schemas.run_enums import RunEngine
-from skyvern.services import otp_service
+from skyvern.services import otp_service, otp_site_check
 from skyvern.services.otp_email import EmailOTPCandidate
 from skyvern.services.otp_service import OTPType, OTPValue
 from skyvern.utils import stall_watch
@@ -161,7 +161,7 @@ def _box_page(
         "children": inputs,
     }
     tree = [parent]
-    return SimpleNamespace(elements=_flatten(tree), element_tree=tree, id_to_frame_dict={})
+    return SimpleNamespace(elements=_flatten(tree), element_tree=tree, id_to_frame_dict={}, url="same")
 
 
 @pytest.mark.parametrize("expected_digits", [4, 6, 8])
@@ -912,15 +912,15 @@ async def test_multi_field_totp_browser_privacy_after_fill(monkeypatch: pytest.M
                     native_html = await get_html.handler({"selector": selector})
                     native_parsed = BeautifulSoup(native_html.content, "html.parser")
                     assert native_parsed.select_one("#secret-0")["value"] == "******"
-                from skyvern.forge.sdk.copilot.composition_browser_expressions import (
+                from skyvern.forge.sdk.ember.composition_browser_expressions import (
                     COMPOSITION_STRIPPED_HTML_EXPRESSION,
                 )
-                from skyvern.forge.sdk.copilot.tools.locator_inspection import inspect_locator_matches
+                from skyvern.forge.sdk.ember.tools.locator_inspection import inspect_locator_matches
 
-                copilot_html = BeautifulSoup(
+                ember_html = BeautifulSoup(
                     await live_page.evaluate(COMPOSITION_STRIPPED_HTML_EXPRESSION), "html.parser"
                 )
-                assert copilot_html.select_one("#secret-0")["value"] == "******"
+                assert ember_html.select_one("#secret-0")["value"] == "******"
                 inspected = await inspect_locator_matches(live_page, ["#secret-0"])
                 assert (
                     BeautifulSoup(inspected["selectors"][0]["matches"][0]["outer_html"], "html.parser").input[
@@ -6550,7 +6550,9 @@ async def test_verified_burst_observation_controls_retry_dispatch(
     page = SimpleNamespace(url=task.url, keyboard=SimpleNamespace(type=AsyncMock(side_effect=stream)))
     widget = SimpleNamespace(evaluate=AsyncMock(side_effect=fingerprint))
     control = SimpleNamespace(count=AsyncMock(return_value=1), click=AsyncMock(side_effect=explicit_submit))
-    monkeypatch.setattr(handler, "asyncio", ScopedAsyncio(sleep=sleep))
+    # This disables every `asyncio.timeout` in `handler`, because a wall-clock budget only expires when the runner
+    # stalls and then the submission goes unobserved. The observation's 0.6 s budget is still checked on the fake clock.
+    monkeypatch.setattr(handler, "asyncio", ScopedAsyncio(sleep=sleep, timeout=lambda _delay: asyncio.timeout(None)))
     monkeypatch.setattr(multi_field_totp_module, "asyncio", ScopedAsyncio(sleep=sleep))
     for module in (handler, agent_module, multi_field_totp_module):
         monkeypatch.setattr(module, "get_main_document_loader_id", AsyncMock(return_value="loader"))
@@ -6891,7 +6893,7 @@ class _OtpSite:
         )
         monkeypatch.setattr(
             otp_service.app.DATABASE.organizations,
-            "get_valid_org_auth_token",
+            "get_webhook_signing_api_key",
             AsyncMock(return_value=SimpleNamespace(token="token")),
         )
         monkeypatch.setattr(agent_module.app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=None))
@@ -7540,7 +7542,8 @@ async def test_external_otp_browser_press_on_a_control_remounted_earlier_in_the_
         browser, live_page = await _launch_otp_page(playwright, autoSubmit=resend, clear=resend, remountOnRemember=True)
         try:
             site = _OtpSite(monkeypatch, live_page, task, [_CODE])
-            with skyvern_context.scoped(site.context):
+            monkeypatch.setattr(otp_site_check.app.DATABASE.tasks, "get_task", AsyncMock(return_value=task))
+            with skyvern_context.scoped(site.context), structlog.testing.capture_logs() as logs:
                 await site.step(steps[0], entry=False)
                 if resend:
                     await live_page.wait_for_function("() => window.__submits === 1")
@@ -7564,6 +7567,10 @@ async def test_external_otp_browser_press_on_a_control_remounted_earlier_in_the_
                     assert use.used_code_hashes == {
                         hashlib.sha256(code.encode()).hexdigest() for code in (_CODE, _NEW_CODE)
                     }
+                    await asyncio.gather(*otp_site_check._pending)
+                    evidence = {log["otp_caller"]: log["run_page_evidence"] for log in logs if "otp_caller" in log}
+                    # The page is served from a .test host, which has no registrable domain.
+                    assert evidence == {"agent_step": "no_domain", "agent_resend": "no_domain"}
                 assert site.next_step is not None and site.final_status is None
         finally:
             await browser.close()

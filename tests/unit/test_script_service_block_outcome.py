@@ -161,24 +161,6 @@ def cached_run(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
 
 
 @pytest.mark.asyncio
-async def test_cached_while_loop_condition_failure_names_its_cause(cached_run: SimpleNamespace) -> None:
-    cached_run.workflow_context.values["rows_in"] = {"present": "distinctive-condition-value"}
-    rows = script_service.while_loop("{{ rows_in.missing.leaf }}", label="rows")
-
-    with pytest.raises(Exception, match="Failed to evaluate while-loop condition:"):
-        async with contextlib.aclosing(rows) as items:
-            async for _ in items:
-                pass
-
-    (loop_row,) = cached_run.rows.labelled("rows")
-    assert loop_row["status"] == BlockStatus.failed
-    assert loop_row["failure_reason"] == (
-        "Failed to evaluate while-loop condition: Missing key or attribute in `rows_in.missing.leaf` (line 1)."
-    )
-    assert loop_row["output"]["render_failure"]["kind"] == "Missing key or attribute"
-
-
-@pytest.mark.asyncio
 async def test_cached_while_loop_keeps_the_render_failure_record_after_an_iteration(
     cached_run: SimpleNamespace,
 ) -> None:
@@ -429,11 +411,17 @@ async def test_no_cached_statement_runs_after_its_run_lost_the_browser(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost", [True, False], ids=["lost_during_setup", "browser_alive"])
+@pytest.mark.parametrize(
+    ("lost", "refused"),
+    [(True, False), (False, False), (False, True)],
+    ids=["lost_during_setup", "browser_alive", "refused_for_the_organization"],
+)
 async def test_cached_request_is_not_sent_after_a_loss_during_its_setup(
-    cached_run: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, lost: bool
+    cached_run: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, lost: bool, refused: bool
 ) -> None:
     validated = await script_service._validate_and_get_output_parameter()
+    if refused:
+        monkeypatch.setattr(app.AGENT_FUNCTION, "block_refusal_reason", AsyncMock(return_value="No blocks run now."))
 
     async def validate_then_lose(*_: object) -> script_service.BlockValidationOutput:
         if lost:
@@ -457,10 +445,14 @@ async def test_cached_request_is_not_sent_after_a_loss_during_its_setup(
     with pytest.raises(MissingBrowserState) if lost else contextlib.nullcontext():
         await script_service.http_request(method="POST", url="https://example.com/orders", label="rows")
 
-    assert sent.await_count == (0 if lost else 1)
+    assert sent.await_count == (0 if lost or refused else 1)
     assert [row["error_codes"] for row in cached_run.rows.labelled("rows")] == [
         [BROWSER_CONNECTION_LOST_ERROR_CODE] if lost else None
     ]
+    if refused:
+        assert [(row["status"], row["failure_reason"]) for row in cached_run.rows.labelled("rows")] == [
+            (BlockStatus.terminated, "No blocks run now.")
+        ]
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import inspect
 import json
 import secrets
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -41,6 +42,7 @@ from skyvern.utils.image_resizer import Resolution
 from skyvern.utils.token_counter import approx_count_tokens
 from skyvern.utils.url_validators import strip_query_params
 from skyvern.webeye.action_deadline import bounded_lookup_call
+from skyvern.webeye.browser_errors import is_context_lost_message
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState
 from skyvern.webeye.document_navigation import DocumentNavigation
 from skyvern.webeye.scraper.scraped_page import (
@@ -224,7 +226,11 @@ JS_FUNCTION_DEFS = load_js_script()
 
 def clean_element_before_hashing(element: dict) -> dict:
     def clean_nested(element: dict) -> dict:
-        element_cleaned = {key: value for key, value in element.items() if key not in {"id", "rect", "frame_index"}}
+        element_cleaned = {
+            key: value
+            for key, value in element.items()
+            if key not in {"id", "rect", "frame_index", "isContentEditable"}
+        }
         if "attributes" in element:
             attributes_cleaned = {key: value for key, value in element["attributes"].items() if key != SKYVERN_ID_ATTR}
             element_cleaned["attributes"] = attributes_cleaned
@@ -273,6 +279,128 @@ def _deepcopy_element_tree(element_tree: list[dict]) -> list[dict]:
         return copy.deepcopy(value, memo)
 
     return copy_value(element_tree)
+
+
+# These input types carry page-authored label or constant text in `value`, not user input.
+_INPUT_TYPES_WITH_PAGE_VALUE = frozenset({"button", "submit", "reset", "checkbox", "radio", "image"})
+_TEXT_ENTRY_INPUT_TYPES = frozenset({"text", "email", "search", "tel", "url", "password", "number"})
+# A host wrapping one of these keeps a page constant (a radio or checkbox choice, a hidden id), not a typed value.
+_INPUT_TYPES_WITHOUT_USER_VALUE = _INPUT_TYPES_WITH_PAGE_VALUE | {"hidden"}
+_USER_VALUE_HOST_TYPES = _TEXT_ENTRY_INPUT_TYPES | {
+    "date",
+    "datetime-local",
+    "time",
+    "month",
+    "week",
+    "range",
+    "file",
+    "color",
+}
+# Roles whose value the user sets; widgets with these roles mirror it in the aria value attributes.
+_VALUE_ENTRY_ROLES = frozenset({"textbox", "combobox", "searchbox", "spinbutton", "slider"})
+# Of those, the roles whose text is the typed value; a combobox or slider shows an option label or a thumb instead.
+_TEXT_ENTRY_ROLES = frozenset({"textbox", "searchbox", "spinbutton"})
+# Attributes that mirror a control's current value (the OTP serializer in domUtils treats the same set).
+_VALUE_MIRROR_ATTRIBUTES = ("aria-valuenow", "aria-valuetext", "data-value", "defaultvalue")
+
+
+def _has_text_entry_field(element: dict) -> bool:
+    """Whether the element's own subtree, up to the next custom element, holds a text input or textarea."""
+    seen: set[int] = set()
+    pending: list[Any] = list(element.get("children") or [])
+    while pending:
+        child = pending.pop()
+        if not isinstance(child, dict) or id(child) in seen:
+            continue
+        seen.add(id(child))
+        tag = str(child.get("tagName", "")).lower()
+        attributes = child.get("attributes")
+        input_type = str(attributes.get("type") or "text").lower() if isinstance(attributes, dict) else "text"
+        if tag == "textarea" or (tag == "input" and input_type not in _INPUT_TYPES_WITHOUT_USER_VALUE):
+            return True
+        children = child.get("children")
+        if "-" not in tag and isinstance(children, list):
+            pending.extend(children)
+    return False
+
+
+def _holds_input_value(element: dict, attributes: dict, editable: bool) -> bool:
+    tag = str(element.get("tagName", "")).lower()
+    if tag == "textarea":
+        return True
+    if tag == "input":
+        return str(attributes.get("type") or "text").lower() not in _INPUT_TYPES_WITH_PAGE_VALUE
+    if editable or str(attributes.get("role", "")).lower() in _VALUE_ENTRY_ROLES:
+        return True
+    # A custom element text field can reflect its typed value into `value`; the scraper nests its open shadow root's
+    # field under it. Other `value`s on custom tags are constants.
+    return "-" in tag and (
+        str(attributes.get("type", "")).lower() in _USER_VALUE_HOST_TYPES or _has_text_entry_field(element)
+    )
+
+
+def _input_value_marker(value: Any) -> Any:
+    # An empty value stays empty, and password or OTP values are already masked as "*" * len by domUtils.
+    if isinstance(value, str) and value and value.strip("*"):
+        return f"[REDACTED_INPUT len={len(value)}]"
+    return value
+
+
+def _walk_with_editability(element_tree: list[dict]) -> Iterator[tuple[dict, bool]]:
+    """Yield each element once with whether the browser lets the user edit its text."""
+    seen: set[int] = set()
+    pending: list[tuple[Any, bool]] = [(element, False) for element in reversed(element_tree)]
+    while pending:
+        element, parent_editable = pending.pop()
+        if not isinstance(element, dict) or id(element) in seen:
+            continue
+        seen.add(id(element))
+        attributes = element.get("attributes")
+        own = attributes.get("contenteditable") if isinstance(attributes, dict) else None
+        if element.get("isContentEditable") is True:
+            editable = True
+        elif own is not None:
+            editable = str(own).lower() != "false"
+        else:
+            editable = parent_editable
+        yield element, editable
+        children = element.get("children")
+        if isinstance(children, list):
+            pending.extend((child, editable) for child in reversed(children))
+
+
+def _redact_input_values(element_tree: list[dict]) -> list[dict]:
+    redacted = _deepcopy_element_tree(element_tree)
+    for element, editable in _walk_with_editability(redacted):
+        tag = str(element.get("tagName", "")).lower()
+        attributes = element.get("attributes")
+        if isinstance(attributes, dict):
+            if _holds_input_value(element, attributes, editable):
+                value = attributes.get("value")
+                for key in ("value", *_VALUE_MIRROR_ATTRIBUTES):
+                    if key in attributes:
+                        attributes[key] = _input_value_marker(attributes[key])
+                # The browser's validation message can quote a typed value; the `invalid` flag stays.
+                if isinstance(value, str) and value:
+                    attributes.pop("validationMessage", None)
+            # A custom element can forward an inner field's validation message without exposing its value.
+            if "-" in tag:
+                attributes.pop("validationMessage", None)
+            # An editor turns typed URLs into links.
+            if editable and tag == "a" and "href" in attributes:
+                attributes["href"] = _input_value_marker(attributes["href"])
+        # A textarea's body text is its default value, which UI frameworks keep in sync with the typed value.
+        role = str(attributes.get("role", "")).lower() if isinstance(attributes, dict) else ""
+        if (tag == "textarea" or editable or role in _TEXT_ENTRY_ROLES) and "text" in element:
+            element["text"] = _input_value_marker(element["text"])
+    return redacted
+
+
+def redact_input_values_in_element_trees(element_tree: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Return a redacted deep copy of the tree and its trimmed form, with typed values replaced by a length marker."""
+    redacted = _redact_input_values(element_tree)
+    # Trimming the redacted tree, as the scraper trims the live one, leaves no trimmed element unmasked.
+    return redacted, trim_element_tree(_deepcopy_element_tree(redacted))
 
 
 def hash_element(element: dict) -> str:
@@ -623,15 +751,10 @@ async def _prepare_scrape_frame(
 
 
 async def _wait_for_scrape_ready(skyvern_frame: SkyvernFrame) -> None:
-    if _should_use_page_ready_wait():
-        await skyvern_frame.wait_for_page_ready(
-            network_idle_timeout_ms=settings.PAGE_READY_NETWORK_IDLE_TIMEOUT_MS,
-            loading_indicator_timeout_ms=settings.PAGE_READY_LOADING_INDICATOR_TIMEOUT_MS,
-            dom_stable_ms=settings.PAGE_READY_DOM_STABLE_MS,
-            dom_stability_timeout_ms=settings.PAGE_READY_DOM_STABILITY_TIMEOUT_MS,
-        )
-    else:
-        await skyvern_frame.safe_wait_for_animation_end(caller="scraper.scrape_ready")
+    await skyvern_frame.wait_for_agent_readiness(
+        enhanced=_should_use_page_ready_wait(),
+        animation_caller="scraper.scrape_ready",
+    )
 
 
 def _record_scrape_span_attrs(
@@ -909,12 +1032,16 @@ async def scrape_web_unsafe(
         html = await skyvern_frame.get_content()
         if page.viewport_size:
             window_dimension = Resolution(width=page.viewport_size["width"], height=page.viewport_size["height"])
-    except Exception:
-        LOG.error(
-            "Failed out to get HTML content",
-            url=url,
-            exc_info=True,
-        )
+    except Exception as exc:
+        if is_context_lost_message(str(exc)):
+            # A navigation replacing the document mid-read is expected; the scrape continues with empty HTML.
+            LOG.warning("Failed out to get HTML content", url=url, exc_info=True)
+        else:
+            LOG.error(
+                "Failed out to get HTML content",
+                url=url,
+                exc_info=True,
+            )
 
     _record_scrape_span_attrs(
         elements=elements,
@@ -1453,6 +1580,9 @@ def trim_element(element: dict) -> dict:
 
         if "frame_index" in queue_ele:
             del queue_ele["frame_index"]
+
+        if "isContentEditable" in queue_ele:
+            del queue_ele["isContentEditable"]
 
         if "id" in queue_ele and not _should_keep_unique_id(queue_ele):
             del queue_ele["id"]

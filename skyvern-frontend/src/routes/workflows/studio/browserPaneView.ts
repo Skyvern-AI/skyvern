@@ -5,6 +5,24 @@ import type { RunVisuals } from "./useRunVisuals";
 
 export type BrowserPaneView = "live" | "recording" | "screenshots";
 
+export type LiveSurface = "debug" | "run" | "selected" | "starting";
+
+const BROWSER_STARTING = {
+  title: "Starting the browser",
+  detail: "Getting your run's browser ready…",
+  pending: true,
+};
+
+const COMPUTER_STARTING = {
+  title: "Connecting to the computer",
+  detail: "The run starts in a moment…",
+  pending: true,
+};
+
+export function runStarting(computer: boolean) {
+  return computer ? COMPUTER_STARTING : BROWSER_STARTING;
+}
+
 type ResolveBrowserPaneViewArgs = {
   intent: BrowserPaneViewIntent;
   // A browser recording is in progress — the user is driving the live debug
@@ -17,10 +35,10 @@ type ResolveBrowserPaneViewArgs = {
   // A block-scoped run (?bl=) shares the live debug session; the live browser
   // stays the surface even after it finalizes (the block-iterate loop).
   blockRunInDebugSession: boolean;
-  // The Copilot introduced the run focus and still owns its automatic view.
+  // The Ember introduced the run focus and still owns its automatic view.
   systemFocused: boolean;
-  // The browser Copilot's latest call named is one the studio can stream now.
-  copilotBrowserFocused: boolean;
+  // The browser Ember's latest call named is one the studio can stream now.
+  emberBrowserFocused: boolean;
   // The inspected run executed in the live debug session, so that browser is
   // still the run's evidence once it finishes.
   runInDebugSession: boolean;
@@ -38,19 +56,24 @@ type ResolveLiveSurfaceArgs = {
   // A browser recording pins the live surface to the debug browser (the
   // recorder drives it), even if an inspected run streams elsewhere.
   recording: boolean;
-  // Which live browser Copilot's latest call named, when the studio can stream it.
-  copilotBrowserSurface: "debug" | "run" | null;
+  // Which live browser Ember's latest call named, when the studio can stream it.
+  emberBrowserSurface: "debug" | "run" | null;
   running: boolean;
   runInDebugSession: boolean;
   hasRunId: boolean;
+  // The chat switched to a running browser that is still open.
+  runningBrowserSelected: boolean;
 };
 
 // A queued run is waiting for its turn, not starting a browser, and a run that
 // already names a browser is past that step.
-export function runStartupPlaceholder(run: {
-  status: Status;
-  browser_session_id?: string | null;
-}): { title: string; detail: string; pending: boolean } {
+export function runStartupPlaceholder(
+  run: {
+    status: Status;
+    browser_session_id?: string | null;
+  },
+  computer = false,
+): { title: string; detail: string; pending: boolean } {
   if (run.status === Status.Queued) {
     return {
       title: "Run queued",
@@ -58,18 +81,14 @@ export function runStartupPlaceholder(run: {
       pending: true,
     };
   }
-  if (run.browser_session_id) {
+  if (run.browser_session_id && !computer) {
     return {
       title: "Browser ready",
       detail: "The run starts in a moment…",
       pending: false,
     };
   }
-  return {
-    title: "Starting the browser",
-    detail: "Getting your run's browser ready…",
-    pending: true,
-  };
+  return runStarting(computer);
 }
 
 // A pill is offered only once there is something behind it, running or not:
@@ -88,19 +107,22 @@ export function resolveReplayAvailability(
 }
 
 /**
- * What the Live view shows: the shared debug-session singleton, or the
- * inspected run's own per-run stream (running outside the debug session).
+ * What the Live view shows: the shared debug-session singleton, the inspected
+ * run's own per-run stream (running outside the debug session), or the running
+ * browser the chat switched to in place of the debug browser.
  */
 export function resolveLiveSurface({
   recording,
-  copilotBrowserSurface,
+  emberBrowserSurface,
   running,
   runInDebugSession,
   hasRunId,
-}: ResolveLiveSurfaceArgs): "debug" | "run" {
+  runningBrowserSelected,
+}: ResolveLiveSurfaceArgs): "debug" | "run" | "selected" {
   if (recording) return "debug";
-  if (copilotBrowserSurface) return copilotBrowserSurface;
-  return running && !runInDebugSession && hasRunId ? "run" : "debug";
+  if (emberBrowserSurface) return emberBrowserSurface;
+  if (running && !runInDebugSession && hasRunId) return "run";
+  return runningBrowserSelected ? "selected" : "debug";
 }
 
 /**
@@ -118,7 +140,7 @@ export function resolveBrowserPaneView({
   inspectingRun,
   blockRunInDebugSession,
   systemFocused,
-  copilotBrowserFocused,
+  emberBrowserFocused,
   runInDebugSession,
   running,
   hasRecording,
@@ -149,7 +171,7 @@ export function resolveBrowserPaneView({
   if (scrubbing && screenshotsAvailable) {
     return "screenshots";
   }
-  if (copilotBrowserFocused) {
+  if (emberBrowserFocused) {
     return "live";
   }
   // System focus keeps Live only while the run is still on that browser; a

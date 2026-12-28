@@ -2,4 +2,16 @@
 
 import typing
 
-CredentialVaultType = typing.Union[typing.Literal["skyvern", "bitwarden", "azure_vault", "gcp", "custom"], typing.Any]
+CredentialVaultType = typing.Union[
+    typing.Literal[
+        "skyvern",
+        "bitwarden",
+        "azure_vault",
+        "gcp",
+        "aws_secrets_manager",
+        "custom",
+        "onepassword",
+        "bitwarden_connected",
+    ],
+    typing.Any,
+]

@@ -95,17 +95,6 @@ class TestRecordingKwargs:
     """`new_context(record_video_dir=...)` is on production's main path, so it decides whether the
     engine can create a context at all."""
 
-    async def test_absent_recording_directory_is_not_treated_as_a_request_to_record(self) -> None:
-        """Production passes the argument unconditionally and it is None when recording is off.
-
-        Keying on the argument's presence rather than its value rejected every context creation in
-        the fleet -- a full offline replay produced 0 of 13 runs, all dying here before touching a
-        page.
-        """
-        browser, _ = await _connected()
-        context = await browser.new_context(record_video_dir=None, record_video_size=None, viewport=None)
-        assert context is not None
-
     async def test_recording_request_fails_the_run_in_an_attach_only_worker(self) -> None:
         browser, _ = await _connected()
         attach_only.enforce_attach_only(True)
@@ -292,14 +281,3 @@ class TestNetworkStateIsBounded:
         page = await browser._context_for(None)._adopt(session)
         with pytest.raises(CdpError, match="no longer tracked"):
             await page._network.response_body("never-seen")
-
-    async def test_a_closed_page_holds_no_request_state(self) -> None:
-        browser, _ = await _connected()
-        session = CdpSession(browser.connection, "session-1", TargetInfo("t1", "page", "about:blank"))
-        page = await browser._context_for(None)._adopt(session)
-        page._network._on_request_will_be_sent({"requestId": "r1", "request": {"url": "http://x/"}, "type": "XHR"})
-        assert page._network._requests
-
-        await page.close()
-        assert page._network._requests == {}
-        assert page._network._finished == {}

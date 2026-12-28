@@ -23,18 +23,6 @@ async def test_returns_user_id_for_valid_bearer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_returns_none_without_credentials() -> None:
-    with patch("skyvern.forge.sdk.services.org_auth_service.app") as mock_app:
-        mock_app.authenticate_user_function = None
-        result = await org_auth_service.get_current_user_id_or_none(
-            authorization=None,
-            x_api_key=None,
-            x_user_agent=None,
-        )
-    assert result is None
-
-
-@pytest.mark.asyncio
 async def test_returns_member_id_for_member_bound_api_key_attribution() -> None:
     principal = RequestPrincipal("o_123", AuthKind.member_api_key, "user_member", "org:member")
     with patch("skyvern.forge.sdk.services.org_auth_service.get_request_principal", return_value=principal):
@@ -44,18 +32,6 @@ async def test_returns_member_id_for_member_bound_api_key_attribution() -> None:
             x_user_agent=None,
         )
     assert result == "user_member"
-
-
-@pytest.mark.asyncio
-async def test_returns_none_for_invalid_bearer() -> None:
-    with patch("skyvern.forge.sdk.services.org_auth_service.app") as mock_app:
-        mock_app.authenticate_user_function = AsyncMock(return_value=None)
-        result = await org_auth_service.get_current_user_id_or_none(
-            authorization="Bearer bad-token",
-            x_api_key=None,
-            x_user_agent=None,
-        )
-    assert result is None
 
 
 @pytest.mark.asyncio

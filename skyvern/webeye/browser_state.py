@@ -10,7 +10,14 @@ from playwright.async_api import BrowserContext, Page, Playwright
 
 from skyvern.config import settings
 from skyvern.constants import NAVIGATION_MAX_RETRY_TIME
-from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE, BrowserStateDiagnostic, MissingBrowserState
+from skyvern.exceptions import (
+    BROWSER_CONNECTION_LOST_ERROR_CODE,
+    BlockedNavigationDestination,
+    BrowserStateDiagnostic,
+    FailedToNavigateToUrl,
+    MissingBrowserState,
+    NavigationStartedDownload,
+)
 from skyvern.schemas.runs import ProxyLocationInput
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.browser_factory import BrowserCleanupFunc
@@ -20,6 +27,7 @@ from skyvern.webeye.scraper.scraped_page import CleanupElementTreeFunc, ScrapedP
 
 if TYPE_CHECKING:
     from skyvern.webeye.browser_engine import BrowserEngineSelection
+    from skyvern.webeye.navigation import StartUrlSiteError
 
 # URLs a tab reports when it holds no document — including ":" , which Chrome reports for a tab
 # whose only navigation turned into a download.
@@ -46,16 +54,14 @@ class BrowserState(Protocol):
     browser_context_route_policy_url: str | None
     browser_artifacts: BrowserArtifacts
     browser_cleanup: BrowserCleanupFunc
+    profile_read_only: bool
     pw: Playwright
     # The per-run pinned engine (or None for states built outside the per-run engine seam), so
     # recovery code can classify driver-native errors against THIS run's selected engine.
     engine_selection: BrowserEngineSelection | None
-    # HTTP status of the most recent navigate_to_url (None until one runs, or when it produced no
-    # response). The Task V3 loop reads it to classify a dead/removed starting URL.
-    last_navigation_status: int | None
-    # The URL that status came back on, recorded from the same response: the verdict naming a dead page
-    # must name the page the status belongs to, not wherever the page went afterwards.
-    last_navigation_url: str | None
+    # The most recent navigate_to_url's HTTP error response and whether its document is still showing.
+    # Task V3 setup reports it on its starting page to the model.
+    last_navigation_error: StartUrlSiteError | None
     # The proxy this browser was actually built with. A consumer reading a flattened failure
     # sentence cannot tell which hop it went through; this carries that fact from where it is known.
     built_with_proxy_location: ProxyLocationInput
@@ -140,7 +146,7 @@ class BrowserState(Protocol):
         url: str,
         retry_times: int = NAVIGATION_MAX_RETRY_TIME,
         wait_until: Literal["load", "domcontentloaded", "commit"] = "load",
-    ) -> None: ...
+    ) -> int | None: ...
 
     def begin_navigation(self) -> None: ...
 
@@ -174,7 +180,12 @@ class BrowserState(Protocol):
 
     async def new_page(self) -> Page: ...
 
-    async def reload_page(self, degradation: bool = False, page: Page | None = None) -> None: ...
+    async def reload_page(
+        self,
+        degradation: bool = False,
+        page: Page | None = None,
+        still_wanted: Callable[[Page], Awaitable[bool]] | None = None,
+    ) -> bool: ...
 
     async def wait_for_main_frame_navigation(self, page: Page, deadline: float) -> None:
         """Wait, until at most the monotonic ``deadline``, for ``page``'s in-flight main-frame navigation to settle."""
@@ -196,9 +207,16 @@ class BrowserState(Protocol):
         """Disable local CDP interception and stop only this process's Playwright driver."""
         ...
 
-    async def take_fullpage_screenshot(self, file_path: str | None = None) -> bytes: ...
+    async def take_fullpage_screenshot(
+        self,
+        file_path: str | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
+    ) -> bytes: ...
 
-    async def take_post_action_screenshot(self, scrolling_number: int, file_path: str | None = None) -> bytes: ...
+    async def take_post_action_screenshot(
+        self, scrolling_number: int, file_path: str | None = None, page: Page | None = None
+    ) -> bytes: ...
 
     async def scrape_website(
         self,
@@ -238,6 +256,17 @@ def get_browser_connection_loss(browser_state: BrowserState | None) -> BrowserSt
     getter = getattr(browser_state, "get_browser_connection_loss", None)
     loss = getter() if callable(getter) else None
     return loss if isinstance(loss, BrowserStateDiagnostic) else None
+
+
+async def failed_start_reaches_model(error: FailedToNavigateToUrl, browser_state: BrowserState) -> bool:
+    """Whether Task V3 is told its start URL did not load, instead of the run failing at setup."""
+    return (
+        not isinstance(error, BlockedNavigationDestination)
+        # A start URL that began a download did load, as a file; repeating it could spend a single-use link.
+        and not isinstance(error, NavigationStartedDownload)
+        and get_browser_connection_loss(browser_state) is None
+        and await browser_state.get_working_page() is not None
+    )
 
 
 BROWSER_CONNECTION_LOST_USER_MESSAGE = (

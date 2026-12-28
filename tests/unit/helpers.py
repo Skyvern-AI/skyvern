@@ -8,11 +8,14 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cached_property
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Sequence
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from playwright.async_api import Error as PlaywrightError
+from litellm.caching.dual_cache import DualCache  # type: ignore[import-not-found]
+from litellm.router_utils.cooldown_cache import CooldownCache  # type: ignore[import-not-found]
 from pytest import MonkeyPatch  # type: ignore[import-not-found]
 
 from skyvern.exceptions import MissingBrowserStatePage, get_user_facing_exception_message
@@ -23,6 +26,7 @@ from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.models import LLMRouterConfig, LLMRouterModelConfig
+from skyvern.forge.sdk.artifact import manager as artifact_manager_module
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import (
     StoredObjectChangedError,
@@ -30,9 +34,13 @@ from skyvern.forge.sdk.artifact.storage.base import (
     StreamingArtifactStorage,
 )
 from skyvern.forge.sdk.artifact.storage.unique_pdfs import unique_pdf_file_infos
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.repositories.workflow_runs import WorkflowRunBlockErrorRow
 from skyvern.forge.sdk.executor.run_liveness import RunWriteAuthority
+from skyvern.forge.sdk.integrations import connected_accounts
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -52,7 +60,9 @@ from skyvern.webeye.actions.actions import (
     InputTextAction,
     VerificationCodeAction,
 )
-from skyvern.webeye.actions.responses import ActionFailure, ActionResult, ActionSuccess
+from skyvern.webeye.actions.responses import ActionResult, ActionSuccess
+from skyvern.webeye.navigation import StartUrlSiteError
+from skyvern.webeye.string_util import remove_whitespace
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
@@ -138,6 +148,12 @@ def fallback_receipts(logs: Sequence[dict[str, Any]]) -> list[tuple[str, str, st
         for log in logs
         if log["event"] in counted and "fallback_outcome" in log
     ]
+
+
+class RouterWithCooldownCache:
+    @cached_property
+    def cooldown_cache(self) -> CooldownCache:
+        return CooldownCache(cache=DualCache(), default_cooldown_time=60)
 
 
 @dataclass
@@ -475,6 +491,26 @@ class InMemoryTaskStepRepo:
     async def get_task(self, task_id: str, organization_id: str | None = None) -> Task | None:
         return self.task if self.task is not None and self.task.task_id == task_id else None
 
+    async def set_final_failure_diagnostic(
+        self,
+        task_id: str,
+        organization_id: str,
+        finished_at: datetime,
+        *,
+        system_errors: list[dict[str, Any]],
+        compose_failure_reason: Callable[[str | None], str],
+    ) -> Task | None:
+        task = await self.get_task(task_id, organization_id)
+        eligible = {TaskStatus.failed, TaskStatus.terminated}
+        if task is None or task.finished_at != finished_at or task.status not in eligible:
+            return None
+        present = {(row["error_type"], row["error_code"]) for row in task.errors or []}
+        missing = [row for row in system_errors if (row["error_type"], row["error_code"]) not in present]
+        if missing:
+            task.errors = [*(task.errors or []), *missing]
+            task.failure_reason = compose_failure_reason(task.failure_reason)
+        return task
+
     async def update_task(self, task_id: str, organization_id: str | None = None, **updates: Any) -> Task:
         updated, _ = await self.update_task_and_claim_finish(task_id, organization_id=organization_id, **updates)
         return updated
@@ -574,6 +610,7 @@ class InMemoryTaskStepRepo:
             "create_task",
             "create_step",
             "get_task",
+            "set_final_failure_diagnostic",
             "update_task",
             "update_task_and_claim_finish",
             "update_task_and_claim_finish_for_cancel",
@@ -590,7 +627,16 @@ class InMemoryTaskStepRepo:
 
 
 def make_browser_state() -> tuple[MagicMock, MagicMock, MagicMock]:
-    return MagicMock(), MagicMock(), MagicMock()
+    browser_state = MagicMock()
+    browser_state.last_navigation_error = None
+    return browser_state, MagicMock(), MagicMock()
+
+
+def start_error_response(status: int | None) -> StartUrlSiteError | None:
+    """What navigate_to_url records for a start URL's HTTP error response whose document is still showing."""
+    if status is None or status < 400:
+        return None
+    return StartUrlSiteError(status, AsyncMock(return_value=True), lambda: True)
 
 
 def make_action_row(**overrides: Any) -> SimpleNamespace:
@@ -640,7 +686,7 @@ _IDENTITY_FIELDS = (
 
 
 def _fetched_code_action(**overrides: Any) -> VerificationCodeAction:
-    # Shaped as parse_actions writes it, with the code in reasoning and intention.
+    # Stored rows can still quote the code in reasoning and intention, so the scrubber must handle them.
     reasoning = f"Received verification code: {ONE_TIME_CODE}"
     return VerificationCodeAction(
         verification_code=ONE_TIME_CODE,
@@ -770,6 +816,11 @@ _CLICK_ERROR = 'Locator.click: Timeout 5000ms exceeded.\nCall log:\nwaiting for 
 _TYPE_ERROR = f'elementHandle.type: Target closed\nCall log:\n  -   elementHandle.type("{ONE_TIME_CODE}")\n'
 
 
+def _stored_failure(message: str) -> ActionResult:
+    # A row stored before ActionFailure dropped the driver's call log still holds it, typed value and all.
+    return ActionResult(success=False, exception_type="Error", exception_message=remove_whitespace(message))
+
+
 def _step(step_id: str, order: int, output: dict[str, Any]) -> Step:
     created_at = datetime(2026, 9, 18, 12, 0, 0)
     return Step.model_validate(
@@ -804,11 +855,11 @@ def make_one_time_code_steps() -> list[Step]:
                 finished_at=entered_at,
                 status=ActionStatus.failed,
             ),
-            [ActionFailure(PlaywrightError(_FILL_ERROR))],
+            [_stored_failure(_FILL_ERROR)],
         ),
         (
             ClickAction(action_id="act_submit", element_id="submit", step_id="stp_test", action_order=2),
-            [ActionFailure(PlaywrightError(_CLICK_ERROR))],
+            [_stored_failure(_CLICK_ERROR)],
         ),
         (
             CompleteAction(
@@ -831,7 +882,7 @@ def make_one_time_code_steps() -> list[Step]:
                 reasoning=CLICK_REASONING,
                 intention=CLICK_REASONING,
             ),
-            [ActionFailure(PlaywrightError(_CLICK_ERROR))],
+            [_stored_failure(_CLICK_ERROR)],
         ),
     ]
     # Only the saved rows of these inputs carry a marker, so the step copy holds the plain code.
@@ -845,7 +896,7 @@ def make_one_time_code_steps() -> list[Step]:
                 step_id="stp_test",
                 action_order=order,
             ),
-            [ActionFailure(PlaywrightError(_FILL_ERROR))],
+            [_stored_failure(_FILL_ERROR)],
         )
         for action_id, order in (("act_otp_saved_only", 6), ("act_otp_untyped", 7))
     ]
@@ -855,8 +906,8 @@ def make_one_time_code_steps() -> list[Step]:
     legacy = AgentStepOutput(
         actions_and_results=[],
         action_results=[
-            ActionFailure(PlaywrightError(_FILL_ERROR)),
-            ActionFailure(PlaywrightError(_TYPE_ERROR)),
+            _stored_failure(_FILL_ERROR),
+            _stored_failure(_TYPE_ERROR),
             ActionSuccess(data={"failure_rate": "4.2%"}),
         ],
     )
@@ -1074,3 +1125,39 @@ def merge_block_error_reasons(
     """The merged errors rows without the per-block facts, for tests that pin codes and reasoning."""
     errors = _merge_workflow_run_errors(task_errors, [WorkflowRunBlockErrorRow(*row) for row in rows], **kwargs)
     return [{key: value for key, value in error.items() if key not in BLOCK_ERROR_FACT_KEYS} for error in errors]
+
+
+async def register_download(
+    db: AgentDB, path: Path, context: SkyvernContext, organization_id: str | None = None, prefix: str = ""
+) -> Artifact:
+    """``path`` registered by the real manager as a download of ``context``'s run, read back from ``db``."""
+    organization_id, run_id = organization_id or context.organization_id, context.run_id
+    assert organization_id and run_id
+    skyvern_context.set(context)
+    try:
+        with patch.object(artifact_manager_module, "app", SimpleNamespace(DATABASE=db)):
+            artifact_id = await artifact_manager_module.ArtifactManager().create_download_artifact(
+                organization_id=organization_id,
+                run_id=run_id,
+                uri=f"s3://uploads/{organization_id}/{run_id}/{prefix}{path.name}",
+                filename=path.name,
+                checksum=hashlib.sha256(path.read_bytes()).hexdigest(),
+                file_size=path.stat().st_size,
+                source_path=str(path),
+            )
+    finally:
+        skyvern_context.reset()
+    artifact = await db.artifacts.get_artifact_by_id(artifact_id, organization_id)
+    assert artifact is not None
+    return artifact
+
+
+@contextmanager
+def connected_accounts_are(*accounts: connected_accounts.OrgConnection, agent_app: Any = None) -> Iterator[None]:
+    """The org's connected accounts are `accounts`, with backend hooks served from `agent_app` when a test patches a
+    module's `app`."""
+    with (
+        patch.object(connected_accounts, "org_connections", AsyncMock(return_value=list(accounts))),
+        patch.object(connected_accounts, "app", agent_app or app),
+    ):
+        yield

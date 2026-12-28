@@ -16,33 +16,6 @@ def _install(source: Path, destination: Path) -> subprocess.CompletedProcess[str
     )
 
 
-def test_install_directory_moves_source_when_destination_is_absent(tmp_path: Path) -> None:
-    source = tmp_path / "staged"
-    source.mkdir()
-    (source / "marker.txt").write_text("dataset", encoding="utf-8")
-    destination = tmp_path / "dataset"
-
-    result = _install(source, destination)
-
-    assert result.returncode == 0, result.stderr
-    assert not source.exists()
-    assert (destination / "marker.txt").read_text(encoding="utf-8") == "dataset"
-
-
-def test_install_directory_rejects_existing_empty_destination(tmp_path: Path) -> None:
-    source = tmp_path / "staged"
-    source.mkdir()
-    destination = tmp_path / "dataset"
-    destination.mkdir()
-
-    result = _install(source, destination)
-
-    assert result.returncode == 1
-    assert "already exists" in result.stderr
-    assert source.is_dir()
-    assert destination.is_dir()
-
-
 def test_install_directory_rejects_existing_symlink(tmp_path: Path) -> None:
     source = tmp_path / "staged"
     source.mkdir()

@@ -10,4 +10,6 @@ export interface GeoTarget {
     subdivision?: string;
     /** City name in English from GeoNames (e.g., 'New York', 'Los Angeles', 'London') */
     city?: string;
+    /** Whether this geo target is marked as an ISP proxy location. */
+    isISP?: boolean;
 }

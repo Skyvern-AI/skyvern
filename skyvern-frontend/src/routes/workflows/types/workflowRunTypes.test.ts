@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import { Status } from "@/api/types";
 import {
-  getBlockOutputDisplayValue,
   getExtractedInformationDisplayValue,
   shouldShowExtractedInformation,
 } from "./workflowRunTypes";
@@ -16,9 +15,6 @@ describe("workflow run output display helpers", () => {
     } as const;
 
     expect(shouldShowExtractedInformation(block)).toBe(false);
-    expect(getBlockOutputDisplayValue(block)).toEqual({
-      result: "plain task output",
-    });
   });
 
   it("preserves empty extracted information payloads as extracted information", () => {

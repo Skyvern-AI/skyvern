@@ -1,6 +1,5 @@
 import { KeyValueInput } from "@/components/KeyValueInput";
 import { ProxySelector } from "@/components/ProxySelector";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -69,12 +68,6 @@ const FIELDS: Record<SettingKey, FieldDef> = {
     description: "The output data schema, in JSON format.",
     tab: "output",
     chip: () => "Data schema",
-  },
-  generateScript: {
-    label: "Generate Script",
-    description: "Generate a script for this task run when it succeeds.",
-    tab: "output",
-    chip: () => "Generate script",
   },
   publishWorkflow: {
     label: "Publish Agent",
@@ -164,26 +157,10 @@ function SettingControl({
       );
     case "webhookCallbackUrl":
       return (
-        <div className="flex gap-2">
-          <Input
-            value={settings.webhookCallbackUrl ?? ""}
-            onChange={(event) => set("webhookCallbackUrl", event.target.value)}
-          />
-          <TestWebhookDialog
-            runType="task"
-            runId={null}
-            initialWebhookUrl={settings.webhookCallbackUrl ?? undefined}
-            trigger={
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={!settings.webhookCallbackUrl}
-              >
-                Test
-              </Button>
-            }
-          />
-        </div>
+        <Input
+          value={settings.webhookCallbackUrl ?? ""}
+          onChange={(event) => set("webhookCallbackUrl", event.target.value)}
+        />
       );
     case "dataSchema":
       return (
@@ -196,7 +173,6 @@ function SettingControl({
           fontSize={12}
         />
       );
-    case "generateScript":
     case "publishWorkflow":
       return (
         <Switch
@@ -241,10 +217,7 @@ function SettingField(props: SettingsChangeProps & { settingKey: SettingKey }) {
       <div className="text-xs text-muted-foreground">{description}</div>
     </div>
   );
-  if (
-    props.settingKey === "generateScript" ||
-    props.settingKey === "publishWorkflow"
-  ) {
+  if (props.settingKey === "publishWorkflow") {
     return (
       <div className="flex items-start justify-between gap-4">
         {heading}

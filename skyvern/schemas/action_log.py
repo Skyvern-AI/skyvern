@@ -9,10 +9,12 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
+from skyvern.utils.typed_value_policy import typed_text_looks_secret
+
 # Deliberate private import: the action log must scrub URLs exactly like synthesis does,
 # without forking the scrubber or modifying the copilot module.
-from skyvern.forge.sdk.copilot.code_block_synthesis import _scrub_url_for_code_literal
-from skyvern.forge.sdk.copilot.typed_value_policy import typed_text_looks_secret
+from skyvern.utils.url_validators import scrub_url_for_code_literal
+from skyvern.webeye.actions.key_names import TYPED_CHARACTER, key_writes_character
 
 ACTION_LOG_SCHEMA_VERSION: Literal[1] = 1
 ACTION_LOG_ALLOWED_TOOLS: frozenset[str] = frozenset(
@@ -163,7 +165,7 @@ class ActionLogPage(BaseModel):
 def _scrub_action_log_url(source_url: str) -> str:
     """Apply the replay scrubber, then remove secret-shaped URL components for durable storage."""
 
-    scrubbed = _scrub_url_for_code_literal(source_url)
+    scrubbed = scrub_url_for_code_literal(source_url)
     scheme, separator, _ = scrubbed.partition(":")
     if separator and typed_text_looks_secret(scheme):
         return _REDACTED
@@ -222,11 +224,17 @@ def _scrub_action_log_string(value: str) -> str:
     return _REDACTED if typed_text_looks_secret(value) else value
 
 
+def _scrub_action_log_value(tool: str, value: str) -> str:
+    if tool == "skyvern_press_key" and key_writes_character(value):
+        return TYPED_CHARACTER
+    return _scrub_action_log_string(value)
+
+
 def sanitize_action_log_event(event: ActionLogEvent) -> ActionLogEvent:
     return event.model_copy(
         update={
             "selector": _scrub_action_log_selector(event.selector) if event.selector is not None else None,
-            "value": _scrub_action_log_string(event.value) if event.value is not None else None,
+            "value": _scrub_action_log_value(event.tool, event.value) if event.value is not None else None,
             "source_url": _scrub_action_log_url(event.source_url) if event.source_url is not None else None,
             "artifact_ref": _scrub_action_log_string(event.artifact_ref) if event.artifact_ref is not None else None,
         }
@@ -263,7 +271,7 @@ def project_action_event(
     if source_url is None:
         filtered_source_url = None
     elif replay_compatible:
-        filtered_source_url = _scrub_url_for_code_literal(source_url)
+        filtered_source_url = scrub_url_for_code_literal(source_url)
     else:
         filtered_source_url = _scrub_action_log_url(source_url)
 

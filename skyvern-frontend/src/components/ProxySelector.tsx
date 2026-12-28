@@ -9,6 +9,7 @@ type Props = {
   value: ProxyLocation;
   onChange: (value: ProxyLocation) => void;
   className?: string;
+  popoverClassName?: string;
   allowGranularSearch?: boolean;
   modalPopover?: boolean;
 };
@@ -17,6 +18,7 @@ function ProxySelector({
   value,
   onChange,
   className,
+  popoverClassName,
   allowGranularSearch = true,
   modalPopover = false,
 }: Props) {
@@ -26,6 +28,7 @@ function ProxySelector({
   return (
     <GeoTargetSelector
       className={className}
+      popoverClassName={popoverClassName}
       value={geoTargetValue}
       allowGranularSearch={allowGranularSearch}
       modalPopover={modalPopover}

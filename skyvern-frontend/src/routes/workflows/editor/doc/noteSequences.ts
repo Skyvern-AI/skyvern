@@ -1,5 +1,6 @@
 import type { Edge } from "@xyflow/react";
 
+import { resolveConditionalMergeEdges } from "../../conditionalMergeEdges";
 import type { AppNode } from "../nodes";
 import { getWorkflowBlocks } from "../workflowEditorUtils";
 
@@ -71,34 +72,19 @@ function sequences(blocks: Array<unknown>, finallyLabel: string | null) {
         nextByLabel.set(block.label, inOrder[index + 1]?.label ?? null);
     });
 
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const block of inOrder) {
-      if (block.block_type !== "conditional") continue;
-      const successor = nextByLabel.get(block.label);
-      if (!successor) continue;
-      for (const head of branchHeads(block)) {
-        const visited = new Set<string>();
-        let current = head;
-        while (
-          current &&
-          current !== successor &&
-          runByLabel.has(current) &&
-          !visited.has(current)
-        ) {
-          visited.add(current);
-          const next = nextByLabel.get(current) ?? null;
-          if (next === null) {
-            nextByLabel.set(current, successor);
-            changed = true;
-            break;
-          }
-          current = next;
-        }
-      }
-    }
-  }
+  const conditionals = inOrder.filter(
+    (block) => block.block_type === "conditional",
+  );
+  resolveConditionalMergeEdges(
+    conditionals.map((block) => block.label),
+    {
+      labels: new Set(runByLabel.keys()),
+      branches: new Map(
+        conditionals.map((block) => [block.label, branchHeads(block)]),
+      ),
+    },
+    nextByLabel,
+  );
 
   const placed = new Set<string>();
   const result: NoteBlock[][] = [];

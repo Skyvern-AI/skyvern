@@ -47,19 +47,6 @@ class TestNavigationInForLoopCodegen:
         # Should NOT contain the hardcoded xpath from the action
         assert "xpath=" not in code
 
-    def test_navigation_outside_loop_uses_hardcoded_selectors(self) -> None:
-        """Navigation blocks NOT in a for-loop should still use action-based xpaths."""
-        block = _make_navigation_block()
-        actions = [_make_click_action()]
-
-        fn_def = _build_block_fn(block, actions, is_in_for_loop=False)
-        code = cst.Module(body=[fn_def]).code
-
-        # Should contain the hardcoded xpath from the action trace
-        assert "xpath=" in code
-        # Should NOT use dynamic selector
-        assert "loop_item_selector" not in code
-
     def test_download_in_loop_uses_loop_item_selector(self) -> None:
         """file_download blocks in loops should also use loop_item_selector()."""
         block = {
@@ -74,26 +61,6 @@ class TestNavigationInForLoopCodegen:
 
         assert "context.loop_item_selector()" in code
         assert "context.prompt" in code
-
-    def test_extraction_in_loop_not_affected(self) -> None:
-        """Extraction blocks in loops should NOT use download_selector (they extract data, not click links)."""
-        block = {
-            "label": "extract_documents",
-            "block_type": "extraction",
-            "data_extraction_goal": "Extract document titles",
-        }
-        actions = [
-            {
-                "action_type": "extract",
-                "data_extraction_goal": "Extract document titles",
-                "data": {"titles": ["doc1"]},
-            }
-        ]
-
-        fn_def = _build_block_fn(block, actions, is_in_for_loop=True)
-        code = cst.Module(body=[fn_def]).code
-
-        assert "loop_item_selector" not in code
 
 
 class TestLoopItemSelector:

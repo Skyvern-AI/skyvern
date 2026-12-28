@@ -134,6 +134,14 @@ def _is_high_entropy_blob(decoded: str) -> bool:
     )
 
 
+def url_spans_in_text(text: str) -> list[tuple[int, int]]:
+    """Where each URL that ``urls_in_text`` finds sits in ``text``, as (start, end) offsets."""
+    return [
+        (match.start(), match.start() + len(match.group(0).rstrip(_TRAILING_PUNCTUATION)))
+        for match in _URL_IN_TEXT_RE.finditer(text)
+    ]
+
+
 def urls_in_text(text: str) -> list[str]:
     """Every http(s) URL literal in free ``text``, with sentence punctuation split off the end the way
     ``OpaqueUrlRefs.mint_in_text`` splits it — one scan, so a reader that has to decide whether a URL

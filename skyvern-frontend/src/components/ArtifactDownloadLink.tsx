@@ -10,7 +10,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 
 type HrefProps = Omit<React.ComponentPropsWithoutRef<"a">, "href"> & {
   href: string;
-  refreshHref?: () => Promise<string>;
+  refreshHref?: () => Promise<string | null>;
 };
 
 type ArtifactIdProps = Pick<
@@ -70,8 +70,13 @@ function ArtifactHrefLink({
       ? refreshHref
       : () => freshArtifactUrl(credentialGetter, href);
     void resolveHref()
-      .catch(() => freshArtifactUrl(credentialGetter, href))
+      // Only legacy links retain their original href after a refresh rejection.
+      .catch(() => (artifactId ? null : href))
       .then((url) => {
+        if (url === null) {
+          newTab?.close();
+          return;
+        }
         if (newTab) {
           newTab.location.href = url;
         } else {

@@ -14,17 +14,19 @@ from typing import TYPE_CHECKING, Annotated, Any
 import structlog
 from pydantic import BaseModel, Field
 
+from skyvern.browser_extension.errors import ExtensionRequestError
 from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.cli.core.browser_ops import do_navigate, do_screenshot
 from skyvern.cli.core.guards import GuardError, validate_wait_until
 from skyvern.cli.core.js_dispatch import under_action_deadline
-from skyvern.cli.core.session_manager import SessionState, reconcile_extension_selection
+from skyvern.cli.core.localhost import is_localhost_url
+from skyvern.cli.core.session_manager import BrowserPageSelectionLostError, SessionState, reconcile_extension_selection
+from skyvern.config import settings
 from skyvern.exceptions import ActionDeadlineExceeded, BlockedHost, SkyvernHTTPException
 from skyvern.utils.url_validators import validate_fetch_url
 
 from ._common import ErrorCode, Timer, make_error, make_result, save_artifact
 from ._element_state import DEFAULT_ACTION_TIMEOUT_MS, action_deadline_error
-from ._localhost import is_localhost_url
 from ._session import (
     BrowserNotAvailableError,
     clear_session_ref_map,
@@ -135,7 +137,8 @@ async def skyvern_tab_list(
 
     Returns an array of tabs, each with tab_id (session-scoped identifier for switching),
     index (position), url, title, and is_active flag. Extension sessions also include
-    debugger_attached, the locally known debugger attachment state.
+    debugger_attached, the locally known debugger attachment state, and browser_tab_id, Chrome's
+    own tab number (null if unknown). Pass tab_id, not browser_tab_id, to other tools.
     """
     try:
         browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
@@ -182,6 +185,7 @@ async def skyvern_tab_list(
             tab["debugger_attached"] = (
                 await extension_runtime.page_debugger_attached(p) if extension_runtime is not None else False
             )
+            tab["browser_tab_id"] = extension_runtime.browser_tab_id(p) if extension_runtime is not None else None
         tabs.append(tab)
 
     return make_result(
@@ -318,12 +322,16 @@ async def skyvern_tab_new(
                     timing_ms=timer.timing_ms,
                     error=action_deadline_error(e, details=details, suffix=hint),
                 )
+            code = ErrorCode.ACTION_FAILED
+            if isinstance(e, GuardError):
+                code = ErrorCode.INVALID_INPUT
+                hint = f"{e.hint}. {hint}"
             return make_result(
                 "skyvern_tab_new",
                 ok=False,
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
-                error=make_error(ErrorCode.ACTION_FAILED, str(e), hint, details=details, exc=e),
+                error=make_error(code, str(e), hint, details=details, exc=e),
             )
 
     pages = browser._browser_context.pages
@@ -339,6 +347,9 @@ async def skyvern_tab_new(
             title=navigate_result.title,
             is_active=True,
         ).model_dump()
+    if ctx.mode == "extension":
+        runtime = BrowserExtensionRuntime.instance()
+        tab["browser_tab_id"] = runtime.browser_tab_id(new_page) if runtime is not None else None
 
     warnings = []
     if navigate_result is not None and navigate_result.load_state != "domcontentloaded":
@@ -431,6 +442,19 @@ async def skyvern_open_tabs(
     opened = []
     last_ok = None
 
+    async def navigate(new_page: Page, url: str) -> None:
+        if settings.ENABLE_URL_VALIDATION:
+            await do_navigate(
+                new_page,
+                url,
+                timeout=per_tab_timeout_ms,
+                wait_until=wait_until,
+                can_access_localhost=ctx.can_access_localhost is True,
+                is_localhost_destination=is_localhost_url(url),
+            )
+        else:
+            await new_page.goto(url, wait_until=wait_until, timeout=per_tab_timeout_ms)
+
     for url in urls:
         if _must_reject_localhost_url(ctx, url):
             opened.append(
@@ -450,9 +474,9 @@ async def skyvern_open_tabs(
             if ctx.mode == "extension" and (runtime := BrowserExtensionRuntime.instance()) is not None:
                 async with under_action_deadline(budget_ms=per_tab_timeout_ms):
                     await runtime.page_target_id(new_page)
-                    await new_page.goto(url, wait_until=wait_until, timeout=per_tab_timeout_ms)
+                    await navigate(new_page, url)
             else:
-                await new_page.goto(url, wait_until=wait_until, timeout=per_tab_timeout_ms)
+                await navigate(new_page, url)
             pages = browser._browser_context.pages
             index = pages.index(new_page) if new_page in pages else len(pages) - 1
             tab = await _tab_info_with_title(new_page, index=index, is_active=False)
@@ -603,6 +627,15 @@ async def skyvern_tab_close(
     cdp_url: Annotated[str | None, Field(description="CDP WebSocket URL")] = None,
     tab_id: Annotated[str | None, Field(description="Tab ID to close. Closes active tab if omitted.")] = None,
     index: Annotated[int | None, Field(description="Tab index (0-based) to close.")] = None,
+    hand_back: Annotated[
+        bool,
+        Field(
+            description=(
+                "Extension mode only. Give the tab back to the user instead of closing it: "
+                "the tab stays open in Chrome and leaves this session's control."
+            )
+        ),
+    ] = False,
 ) -> dict[str, Any]:
     """Close a browser tab. Closes the active tab if no tab_id or index is given.
 
@@ -611,7 +644,30 @@ async def skyvern_tab_close(
     """
     has_explicit_target = tab_id is not None or index is not None
     page = None
-    if not has_explicit_target:
+    handback_runtime = None
+    if hand_back:
+        state = get_current_session()
+        browser, ctx = state.browser, state.context
+        handback_runtime = BrowserExtensionRuntime.instance()
+        if (
+            session_id
+            or cdp_url
+            or ctx is None
+            or ctx.mode != "extension"
+            or browser is None
+            or handback_runtime is None
+        ):
+            return make_result(
+                "skyvern_tab_close",
+                ok=False,
+                error=make_error(
+                    ErrorCode.ACTION_FAILED,
+                    "hand_back works only in extension mode, where the tab is in the user's own Chrome. "
+                    "This call did not close it.",
+                    "",
+                ),
+            )
+    elif not has_explicit_target:
         try:
             page, ctx = await get_page(session_id=session_id, cdp_url=cdp_url)
         except BrowserNotAvailableError as exc:
@@ -646,7 +702,7 @@ async def skyvern_tab_close(
                 (tab_id is not None and tab_id == str(id(state._active_page)))
                 or (index is not None and 0 <= index < len(raw_pages) and raw_pages[index] is state._active_page)
             )
-            if selected_target:
+            if selected_target and not hand_back:
                 try:
                     await get_page(session_id=session_id, cdp_url=cdp_url)
                 except BrowserNotAvailableError as exc:
@@ -661,10 +717,26 @@ async def skyvern_tab_close(
                     "Use skyvern_tab_list to see available tabs",
                 ),
             )
+    elif hand_back:
+        if not any(not tab.is_closed() for tab in raw_pages):
+            return make_result(
+                "skyvern_tab_close",
+                ok=False,
+                browser_context=ctx,
+                error=make_error(ErrorCode.ACTION_FAILED, "There is no tab to hand back.", ""),
+            )
+        target = _effective_active_page(state, raw_pages)
+        selected = state._active_page if state._active_page is not None else state._implicit_page
+        if target is None or state.selection_lost or (selected is not None and target is not selected):
+            return make_result(
+                "skyvern_tab_close",
+                ok=False,
+                error=no_browser_error(BrowserPageSelectionLostError("The active page is closed or detached")),
+            )
     elif page is not None:
         target = page.page  # Close the active tab
 
-    if has_explicit_target and target is state._active_page:
+    if not hand_back and has_explicit_target and target is state._active_page:
         try:
             page, ctx = await get_page(session_id=session_id, cdp_url=cdp_url)
         except BrowserNotAvailableError as exc:
@@ -676,10 +748,11 @@ async def skyvern_tab_close(
     closed_tab_id = str(target_id)
     effective_active_page = _effective_active_page(state, raw_pages)
     closing_active = target is effective_active_page or (page is not None and target is page.page)
+    selection_generation = state._selection_generation
 
     def forget_target(*, release_hooks: bool) -> None:
-        # Clear active page — get_working_page() will lazily pick the last remaining page
-        if closing_active or (state._active_page is not None and state._active_page is target):
+        selected_now = state._active_page if state._active_page is not None else state._implicit_page
+        if selected_now is target or (closing_active and state._selection_generation == selection_generation):
             state._active_page = None
             state._implicit_page = None
             state._selection_generation += 1
@@ -694,9 +767,72 @@ async def skyvern_tab_close(
             state._hooked_page_ids.discard(target_id)
             state._hooked_handlers_map.pop(target_id, None)
 
+    if handback_runtime is not None:
+        try:
+            async with under_action_deadline(budget_ms=DEFAULT_ACTION_TIMEOUT_MS):
+                outcome = await handback_runtime.hand_back_page_tab(target)
+        except Exception as exc:  # noqa: BLE001 - A failed bridge call cannot confirm the hand-back.
+            LOG.warning(
+                "browser_extension_handback_failed",
+                error_type=type(exc).__name__,
+                error_code=exc.code if isinstance(exc, ExtensionRequestError) else None,
+            )
+            if isinstance(exc, ExtensionRequestError) and exc.code in ("TAB_NOT_SCOPED", "TAB_NOT_FOUND"):
+                message = "The tab is no longer under this session's control. This call did not close it."
+            elif target.is_closed():
+                message = "This session lost control of the tab, but the extension did not confirm the hand-back."
+            else:
+                message = (
+                    "The hand-back is not confirmed. The tab may still be under this session's control; "
+                    "call skyvern_tab_list to check. This call did not close it."
+                )
+        else:
+            if outcome == "upgrade_required":
+                message = (
+                    "The Skyvern Agent extension is older than 0.2.10 or its version is unknown. "
+                    "Reload the current extension, then try again. This call did not close it."
+                )
+            elif outcome == "close_requested":
+                message = "This session already asked to close this tab, so it cannot be handed back."
+            else:
+                return make_result(
+                    "skyvern_tab_close",
+                    browser_context=ctx,
+                    data={
+                        "handed_back_tab_id": closed_tab_id,
+                        "browser_tab_id": outcome,
+                        "remaining_tabs": len(browser._browser_context.pages),
+                    },
+                )
+        finally:
+            if target.is_closed():
+                forget_target(release_hooks=True)
+        return make_result(
+            "skyvern_tab_close", ok=False, browser_context=ctx, error=make_error(ErrorCode.ACTION_FAILED, message, "")
+        )
+
     try:
         async with under_action_deadline(budget_ms=DEFAULT_ACTION_TIMEOUT_MS):
-            await target.close()
+            if ctx.mode == "extension":
+                runtime = BrowserExtensionRuntime.instance()
+                if runtime is None:
+                    raise RuntimeError("The browser-extension runtime is not available")
+                result = await runtime.close_page_tab(target)
+                if result.get("kept") is True:
+                    forget_target(release_hooks=True)
+                    return make_result(
+                        "skyvern_tab_close",
+                        ok=False,
+                        browser_context=ctx,
+                        error=make_error(
+                            ErrorCode.ACTION_FAILED,
+                            f"Tab {closed_tab_id} was not closed: the page asked to keep unsaved changes. "
+                            "It stays open and is back with the user.",
+                            "",
+                        ),
+                    )
+            else:
+                await target.close()
     except ActionDeadlineExceeded as e:
         # The close may land after the deadline, so the selection is dropped either way: the next
         # action re-selects a live tab instead of a page that closed after this reply.

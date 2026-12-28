@@ -40,7 +40,6 @@ const startNodeData: WorkflowStartNodeData = {
   errorCodeMapping: null,
   retryPolicy: null,
   label: "__start_block__",
-  showCode: false,
 };
 
 let nodeData = startNodeData;
@@ -111,10 +110,6 @@ vi.mock("@/components/KeyValueInput", () => ({
   KeyValueInput: () => <div data-testid="key-value-input" />,
 }));
 
-vi.mock("@/components/TestWebhookDialog", () => ({
-  TestWebhookDialog: () => <div data-testid="test-webhook-dialog" />,
-}));
-
 vi.mock("@/components/HelpTooltip", () => ({
   HelpTooltip: ({ content }: { content: string }) => <span>{content}</span>,
 }));
@@ -166,9 +161,15 @@ vi.mock("@/components/ui/select", () => ({
 }));
 
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
+import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { WorkflowSettingsEditor } from "./WorkflowSettingsEditor";
 
-function renderSettings(overrides: Partial<WorkflowStartNodeData> = {}) {
+const GROUP_IDS = ["model", "runs", "safety", "browser", "webhook"];
+
+function renderSettings(
+  overrides: Partial<WorkflowStartNodeData> = {},
+  options: { open?: boolean } = {},
+) {
   nodeData = {
     ...startNodeData,
     ...overrides,
@@ -176,11 +177,24 @@ function renderSettings(overrides: Partial<WorkflowStartNodeData> = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <WorkflowSettingsEditor blockId="start" />
     </QueryClientProvider>,
   );
+  if (options.open !== false) openAllGroups();
+  return view;
+}
+
+function openAllGroups() {
+  for (const id of GROUP_IDS) {
+    const trigger = screen
+      .getByTestId(`settings-group-${id}`)
+      .querySelector("button");
+    if (trigger?.getAttribute("aria-expanded") === "false") {
+      fireEvent.click(trigger);
+    }
+  }
 }
 
 beforeEach(() => {
@@ -262,9 +276,9 @@ describe("WorkflowSettingsEditor browser session reuse", () => {
     });
 
     const label = screen.getByText("Reuse browser session");
-    const toggle = label.parentElement?.parentElement?.querySelector(
-      'button[role="switch"]',
-    );
+    const toggle = label
+      .closest(".items-start")
+      ?.querySelector('button[role="switch"]');
     expect(toggle).not.toBeNull();
     fireEvent.click(toggle!);
 
@@ -281,9 +295,9 @@ describe("WorkflowSettingsEditor browser session reuse", () => {
     });
 
     const label = screen.getByText("Reuse browser session");
-    const toggle = label.parentElement?.parentElement?.querySelector(
-      'button[role="switch"]',
-    );
+    const toggle = label
+      .closest(".items-start")
+      ?.querySelector('button[role="switch"]');
     expect(toggle).not.toBeNull();
     fireEvent.click(toggle!);
 
@@ -313,7 +327,7 @@ describe("WorkflowSettingsEditor mask secrets setting", () => {
     const label = screen.getByText("Mask Secrets");
     expect(
       screen.getByText(
-        "Mask secret values in this workflow's runs. Secrets are hidden while they are typed (screenshots, recordings, live browser view) and redacted from stored artifacts, network logs, and LLM prompts. Turning this on can make debugging harder because secret values are hidden.",
+        "Mask secret values in this workflow's runs. Even with this off, stored page HTML, LLM prompts and responses, logs and network logs are scrubbed of known secret values that are 8 or more characters long. Turning it on also scrubs shorter secret values, hides secrets while they are typed (screenshots, recordings, live browser view), and redacts them from text sent to the LLM and from failure reasons. Turning this on can make debugging harder because secret values are hidden.",
       ),
     ).toBeDefined();
 
@@ -328,9 +342,9 @@ describe("WorkflowSettingsEditor mask secrets setting", () => {
 });
 
 describe("WorkflowSettingsEditor code block AI fallback", () => {
-  test("has no per-workflow switch on a copilot-authored workflow in Studio", () => {
+  test("has no per-workflow switch on an Ember-authored workflow in Studio", () => {
     vi.mocked(useWorkflowQuery).mockReturnValue({
-      data: { title: "Copilot workflow", copilot_authored: true },
+      data: { title: "Ember workflow", copilot_authored: true },
     } as unknown as ReturnType<typeof useWorkflowQuery>);
     renderSettings();
 
@@ -467,4 +481,51 @@ test("changing a retry status preserves the custom error-code draft", () => {
   expect((screen.getByLabelText("Error codes") as HTMLInputElement).value).toBe(
     "E_DRAFT",
   );
+});
+
+describe("WorkflowSettingsEditor groups", () => {
+  test("five groups start folded and summarise defaults", () => {
+    renderSettings({ runWith: "code" }, { open: false });
+
+    const groups = GROUP_IDS.map((id) =>
+      screen.getByTestId(`settings-group-${id}`),
+    );
+    expect(
+      groups.map((g) =>
+        g.querySelector("button")?.getAttribute("aria-expanded"),
+      ),
+    ).toEqual(GROUP_IDS.map(() => "false"));
+    expect(screen.getByText("No webhook")).toBeDefined();
+  });
+
+  test("a workflow stored in code mode shows no run-with, AI fallback or code key setting", () => {
+    renderSettings({ runWith: "code" });
+    expect(screen.queryByTestId("settings-group-runwith")).toBeNull();
+    expect(screen.queryByText("Run With")).toBeNull();
+    expect(screen.queryByText("AI Fallback (cached scripts)")).toBeNull();
+    expect(screen.queryByText("Code Key (optional)")).toBeNull();
+  });
+});
+
+describe("WorkflowSettingsEditor locked editor", () => {
+  afterEach(() => {
+    useWorkflowYamlEditorStore.setState({ commitInProgress: false });
+  });
+
+  test("group triggers still open while the controls inside are disabled", () => {
+    useWorkflowYamlEditorStore.setState({ commitInProgress: true });
+    renderSettings({}, { open: false });
+
+    const trigger = screen
+      .getByTestId("settings-group-webhook")
+      .querySelector("button") as HTMLButtonElement;
+    expect(trigger.disabled).toBe(false);
+    fireEvent.click(trigger);
+
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const fieldset = screen
+      .getByTestId("settings-group-webhook")
+      .querySelector("fieldset") as HTMLFieldSetElement;
+    expect(fieldset.disabled).toBe(true);
+  });
 });

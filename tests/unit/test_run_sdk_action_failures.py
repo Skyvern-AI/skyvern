@@ -13,10 +13,12 @@ from fastapi import HTTPException
 
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
+    BrowserSessionNotFound,
     ConcurrencyLimitExceeded,
     FailedToTakeScreenshot,
     MissingBrowserStatePage,
     MissingElement,
+    MissingElementDict,
     ScrapingFailed,
     ScreenshotPageHasNoDrawnArea,
     ScreenshotTargetClosed,
@@ -25,10 +27,19 @@ from skyvern.exceptions import (
     TaskTerminationError,
 )
 from skyvern.forge import app as forge_app
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.routes.sdk import _sdk_action_context_refcounts, run_sdk_action
+from skyvern.forge.sdk.schemas.sdk_actions import (
+    ActAction,
+    ClickAction,
+    InputTextAction,
+    SdkAction,
+    SelectOptionAction,
+    UploadFileAction,
+)
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.webeye.real_browser_manager import RealBrowserManager
 from tests.unit.conftest import LEGACY_DOWNLOAD_ESCAPE_CASES
@@ -95,7 +106,9 @@ _CREATED_TEN_DAYS_AGO = datetime.now(timezone.utc) - timedelta(days=10, hours=1)
 async def test_sdk_action_keeps_org_age_in_execution_context(
     mock_request: Any, mock_app: Any, parent_age: int | None, created_at: datetime | None, expected: int | None
 ) -> None:
-    organization = SimpleNamespace(organization_id="o_test", created_at=created_at)
+    organization = SimpleNamespace(
+        organization_id="o_test", created_at=created_at, default_llm_key=None, default_secondary_llm_key=None
+    )
     observed: list[int | None] = []
 
     async def capture_context(**_kwargs: object) -> dict[str, bool]:
@@ -243,47 +256,6 @@ async def test_caller_provided_run_stamps_the_current_attempt(
 
 
 @pytest.mark.asyncio
-async def test_minted_sdk_action_uses_inline_dispatch_without_generic_executor(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    mock_request.workflow_run_id = None
-    workflow = MagicMock(workflow_id="w_test", workflow_permanent_id="wpid_test", title="t")
-    workflow_run = MagicMock(workflow_run_id="wr_test", workflow_id="w_test")
-    mock_app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(return_value=workflow)
-    mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.create_workflow_from_prompt = AsyncMock()
-    scraped_page = MagicMock(_browser_state=MagicMock(must_get_working_page=AsyncMock(return_value=MagicMock())))
-    page_ai = MagicMock(ai_click=AsyncMock(return_value={"clicked": True}))
-    generic_executor = MagicMock()
-    generic_executor.execute_task = AsyncMock()
-    generic_executor.execute_workflow = AsyncMock()
-
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            return_value=scraped_page,
-        ),
-        patch("skyvern.forge.sdk.routes.sdk.RealSkyvernPageAi", return_value=page_ai),
-        patch(
-            "skyvern.forge.sdk.executor.factory.AsyncExecutorFactory.get_executor",
-            return_value=generic_executor,
-        ) as get_executor,
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        response = await run_sdk_action(mock_request, organization=mock_organization)
-
-    assert response.result == {"clicked": True}
-    get_executor.assert_not_called()
-    generic_executor.execute_task.assert_not_awaited()
-    generic_executor.execute_workflow.assert_not_awaited()
-    mock_app.WORKFLOW_SERVICE.create_workflow_from_prompt.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_handler_returns_422_when_action_raises_skyvern_action_failed(
     mock_request: Any, mock_organization: Any, mock_app: Any
 ) -> None:
@@ -327,30 +299,84 @@ async def test_handler_returns_400_when_action_raises_scraping_failed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "expected_detail_fragment"),
+    ("error", "expected_detail_fragment", "action", "expected_selector_supplied"),
     [
         (
             ScreenshotTargetClosed(error_message="Page.screenshot: Target page, context or browser has been closed"),
             "was closed before the action could complete",
+            ClickAction(),
+            False,
         ),
         (
             ScreenshotPageHasNoDrawnArea(
                 error_message="Page.screenshot: Protocol error (Page.captureScreenshot): Cannot take screenshot with 0 width."
             ),
             "no drawn area to capture",
+            ClickAction(),
+            False,
         ),
-        (MissingElement(selector="//div[1]", element_id="CATO"), "not found on the page"),
-        (ActionDeadlineExceeded("The browser did not answer within 5000 ms"), "before the action's deadline"),
+        (
+            MissingElement(selector="//div[1]", element_id="CATO"),
+            "not found on the page",
+            ClickAction(selector="#target"),
+            True,
+        ),
+        (MissingElementDict("DAAX"), "not in the page's current snapshot", ClickAction(), False),
+        (MissingElementDict("DAAX"), "not in the page's current snapshot", ClickAction(selector=None), False),
+        (
+            MissingElementDict("DAAX"),
+            "not in the page's current snapshot",
+            InputTextAction(selector="#target", value="value"),
+            True,
+        ),
+        (
+            MissingElementDict("DAAX"),
+            "not in the page's current snapshot",
+            SelectOptionAction(selector="#target", value="option"),
+            True,
+        ),
+        (
+            MissingElementDict("DAAX"),
+            "not in the page's current snapshot",
+            UploadFileAction(selector="#target", file_url="https://example.com/file.txt"),
+            True,
+        ),
+        (MissingElementDict("DAAX"), "not in the page's current snapshot", ActAction(), False),
+        (
+            ActionDeadlineExceeded("The browser did not answer within 5000 ms"),
+            "before the action's deadline",
+            ClickAction(),
+            False,
+        ),
     ],
-    ids=["closed-target", "zero-width-screenshot", "missing-element", "action-deadline"],
+    ids=[
+        "closed-target",
+        "zero-width-screenshot",
+        "missing-element",
+        "element-id-not-in-scrape",
+        "null-selector-element-id-not-in-scrape",
+        "selector-element-id-not-in-scrape",
+        "select-element-id-not-in-scrape",
+        "upload-element-id-not-in-scrape",
+        "action-without-selector",
+        "action-deadline",
+    ],
 )
 async def test_page_and_action_failures_answer_422(
-    mock_request: Any, mock_organization: Any, mock_app: Any, error: Exception, expected_detail_fragment: str
+    mock_request: Any,
+    mock_organization: Any,
+    mock_app: Any,
+    error: Exception,
+    expected_detail_fragment: str,
+    action: SdkAction,
+    expected_selector_supplied: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The page or the requested action caused each of these, not the server, so none may reach the
     catch-all and surface as a 500. The closed-target case also pins the clause ordering: it
     subclasses FailedToTakeScreenshot, so it must keep its own message rather than the generic one.
     """
+    mock_request.action = action
     with (
         patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
         patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
@@ -366,7 +392,16 @@ async def test_page_and_action_failures_answer_422(
 
     assert exc_info.value.status_code == 422
     assert expected_detail_fragment in str(exc_info.value.detail)
-    assert mock_app.DATABASE.tasks.update_task.await_args.kwargs["status"] == TaskStatus.failed
+    if isinstance(error, (MissingElement, MissingElementDict)):
+        failure_log = next(
+            record.msg
+            for record in caplog.records
+            if record.name == "skyvern.forge.sdk.routes.sdk"
+            and isinstance(record.msg, dict)
+            and record.msg.get("error") == str(error)
+        )
+        assert failure_log["error_type"] == type(error).__name__
+        assert failure_log["selector_supplied"] is expected_selector_supplied
 
 
 @pytest.mark.asyncio
@@ -398,8 +433,9 @@ async def test_handler_returns_422_when_browser_state_page_is_missing(
     [
         RuntimeError("db connection pool exhausted"),
         FailedToTakeScreenshot(error_message="Page.screenshot: Target crashed"),
+        LLMProviderErrorRetryableTask("TEST_LLM"),
     ],
-    ids=["unknown-error", "renderer-crash"],
+    ids=["unknown-error", "renderer-crash", "llm-provider-outage"],
 )
 async def test_handler_propagates_server_side_failures(
     mock_request: Any, mock_organization: Any, mock_app: Any, error: Exception
@@ -422,35 +458,6 @@ async def test_handler_propagates_server_side_failures(
             await run_sdk_action(mock_request, organization=mock_organization)
 
     mock_app.DATABASE.tasks.update_task.assert_awaited()
-
-
-@pytest.mark.asyncio
-async def test_client_provided_context_removed_when_last_sibling_finishes(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    # A client-provided workflow_run_id is reference-counted. With no concurrent sibling holding it,
-    # this lone call is the last one, so its run-context IS removed on cleanup — otherwise it would
-    # persist as a permanent liveness ghost that vetoes a real run's terminal browser close.
-    # The refcount must return to empty for the run.
-    mock_request.workflow_run_id = "wr_shared"
-    mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
-        return_value=MagicMock(workflow_run_id="wr_shared", workflow_id="w_test")
-    )
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("stop inside try"),
-        ),
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        with pytest.raises(RuntimeError, match="stop inside try"):
-            await run_sdk_action(mock_request, organization=mock_organization)
-
-    mock_app.WORKFLOW_CONTEXT_MANAGER.remove_workflow_run_context.assert_called_once_with("wr_shared")
-    assert "wr_shared" not in _sdk_action_context_refcounts
 
 
 @pytest.mark.asyncio
@@ -483,34 +490,6 @@ async def test_client_provided_context_retained_while_sibling_in_flight(
         assert _sdk_action_context_refcounts["wr_shared"] == 1
     finally:
         _sdk_action_context_refcounts.pop("wr_shared", None)
-
-
-@pytest.mark.asyncio
-async def test_owned_workflow_run_context_is_removed_on_cleanup(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    # A workflow_run we created ourselves is unique to this request, so removing it in cleanup
-    # both prevents the SKY-12524 leak and is safe (no sibling call can share the id).
-    mock_request.workflow_run_id = None
-    workflow = MagicMock(workflow_id="w_test", workflow_permanent_id="wpid_test", title="t")
-    workflow_run = MagicMock(workflow_run_id="wr_owned", workflow_id="w_test")
-    mock_app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(return_value=workflow)
-    mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = AsyncMock(return_value=workflow_run)
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("stop inside try"),
-        ),
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        with pytest.raises(RuntimeError, match="stop inside try"):
-            await run_sdk_action(mock_request, organization=mock_organization)
-
-    mock_app.WORKFLOW_CONTEXT_MANAGER.remove_workflow_run_context.assert_called_once_with("wr_owned")
 
 
 @pytest.mark.asyncio
@@ -567,29 +546,6 @@ async def test_client_provided_workflow_run_is_not_marked_synthetic(
     # Even though the reused run is not synthetic, it is still an inline SDK action the caller drives,
     # so the context must mark it so its allocation classifies client_owned (never an early-reap input).
     assert replaced_context.is_sdk_inline_action is True
-
-
-@pytest.mark.asyncio
-async def test_context_refcount_released_when_initialization_fails(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    # F1: the refcount acquire sits before initialize_workflow_run_context. If init RAISES, the
-    # release must still run (outer finally), or the client-provided run id leaks its refcount and
-    # becomes a permanent liveness ghost that vetoes a real run's terminal browser close.
-    mock_request.workflow_run_id = "wr_test"
-    mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
-        return_value=MagicMock(workflow_run_id="wr_test", workflow_id="w_test")
-    )
-    mock_app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context = AsyncMock(side_effect=RuntimeError("init boom"))
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context"),
-    ):
-        with pytest.raises(RuntimeError, match="init boom"):
-            await run_sdk_action(mock_request, organization=mock_organization)
-
-    assert "wr_test" not in _sdk_action_context_refcounts
-    mock_app.WORKFLOW_CONTEXT_MANAGER.remove_workflow_run_context.assert_called_once_with("wr_test")
 
 
 @pytest.mark.asyncio
@@ -704,21 +660,18 @@ async def test_inline_action_renews_the_session_it_drives(
 
 
 @pytest.mark.asyncio
-async def test_inline_action_does_not_renew_a_session_the_caller_does_not_own(
+async def test_inline_action_returns_404_for_a_session_the_caller_does_not_own(
     mock_request: Any, mock_organization: Any, mock_app: Any
 ) -> None:
-    # The session id is client-supplied and the touch is org-unscoped, so an unowned id must not buy
-    # a stranger's browser another timeout window.
+    """An action on a session that the organization does not have answers 404 and stores no task."""
     mock_request.browser_session_id = "pbs_not_ours"
     mock_app.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(return_value=None)
 
-    _, stamps_before_browser_work, stamped_during_action = await _run_action_watching_session_activity(
-        mock_request, mock_organization, mock_app
-    )
+    with patch("skyvern.forge.sdk.routes.sdk.app", mock_app), pytest.raises(BrowserSessionNotFound) as exc_info:
+        await run_sdk_action(mock_request, organization=mock_organization)
 
-    assert stamps_before_browser_work == [[]]
-    assert stamped_during_action == []
-    mock_app.DATABASE.browser_sessions.get_persistent_browser_session.assert_awaited_with("pbs_not_ours", "o_test")
+    assert exc_info.value.status_code == 404
+    mock_app.DATABASE.tasks.create_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio

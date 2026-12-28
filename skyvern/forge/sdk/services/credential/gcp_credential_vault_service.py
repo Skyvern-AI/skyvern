@@ -3,10 +3,11 @@ import uuid
 from typing import Annotated, Any, ClassVar, Literal, Union
 
 import structlog
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, TypeAdapter
 
 from skyvern.config import settings
-from skyvern.exceptions import CredentialItemNotFoundError
+from skyvern.exceptions import CredentialFolderNotFound, CredentialItemNotFoundError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.gcp import AsyncGcpSecretManagerClient
 from skyvern.forge.sdk.schemas.credentials import (
@@ -80,16 +81,24 @@ class GcpCredentialVaultService(CredentialVaultService):
             credential=data.credential,
         )
 
-        credential = await self._create_db_credential(
-            organization_id=organization_id,
-            data=data,
-            item_id=item_id,
-            vault_type=CredentialVaultType.GCP,
-            created_by=created_by,
-            is_passkey_setup_pending=is_passkey_setup_pending,
-        )
-
-        return credential
+        try:
+            return await self._create_db_credential(
+                organization_id=organization_id,
+                data=data,
+                item_id=item_id,
+                vault_type=CredentialVaultType.GCP,
+                created_by=created_by,
+                is_passkey_setup_pending=is_passkey_setup_pending,
+            )
+        except (CredentialFolderNotFound, HTTPException):
+            # Both are raised before the INSERT commits, so no row can point at the item.
+            await self._reclaim_orphaned_vault_item(
+                delete=lambda: self._client.delete_secret(secret_id=item_id, project_id=self._project_id),
+                organization_id=organization_id,
+                item_id=item_id,
+                vault_type=CredentialVaultType.GCP,
+            )
+            raise
 
     async def update_credential(self, credential: Credential, data: CreateCredentialRequest) -> Credential:
         credential_data = data.credential

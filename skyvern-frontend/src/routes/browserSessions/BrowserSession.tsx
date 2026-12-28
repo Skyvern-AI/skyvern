@@ -1,5 +1,5 @@
 import { Cross2Icon, ReloadIcon } from "@radix-ui/react-icons";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   NavLink,
   Outlet,
@@ -8,6 +8,7 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
 
 import { cn } from "@/util/utils";
 
@@ -24,7 +25,6 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { BrowserStream } from "@/components/BrowserStream";
 import { BrowserIcon } from "@/components/icons/BrowserIcon";
 import { Toaster } from "@/components/ui/toaster";
 import {
@@ -38,17 +38,12 @@ import { useCloseBrowserSessionMutation } from "@/routes/browserSessions/hooks/u
 import { SaveSessionAsBrowserProfileDialog } from "@/routes/browserProfiles/SaveSessionAsBrowserProfileDialog";
 import { useBackgroundBrowserProfileCreate } from "@/routes/browserProfiles/hooks/useBackgroundBrowserProfileCreate";
 import { useBrowserProfileCreateStore } from "@/store/useBrowserProfileCreateStore";
-import { CopyText } from "@/routes/workflows/editor/Workspace";
+import { CopyButton } from "@/components/CopyButton";
 import { type BrowserSession as BrowserSessionType } from "@/routes/workflows/types/browserSessionTypes";
 import {
-  resolveStreamTransport,
-  useBrowserStreamingMode,
-} from "@/hooks/useRuntimeConfig";
-import {
   EXTERNAL_BROWSER_DIAGNOSTIC,
-  StreamModeBadge,
   StreamStatusPanel,
-  type StreamMode,
+  type StreamDiagnostic,
 } from "@/routes/streaming/StreamDiagnostics";
 
 import { getBrowserSessionRefetchIntervalMs } from "./browserSessionQueryUtils";
@@ -78,6 +73,12 @@ const BROWSER_SESSION_STATUS_BADGE_VARIANT: Record<
   created: "secondary",
 };
 
+const BROWSER_STARTING_DIAGNOSTIC: StreamDiagnostic = {
+  title: "Starting the browser",
+  detail: "The live view opens once the session's browser is ready.",
+  pending: true,
+};
+
 function BrowserTabStrip({
   options,
 }: {
@@ -100,8 +101,8 @@ function BrowserTabStrip({
               isActive
                 ? // Same surface as the toolbar directly beneath, so the active tab
                   // reads as fused to the window rather than sitting on top of it.
-                  "bg-slate-800 text-foreground"
-                : "text-slate-400 hover:bg-slate-800/50 hover:text-foreground",
+                  "bg-slate-800 text-white dark:text-foreground"
+                : "text-slate-400 hover:bg-slate-800/50 hover:text-white dark:hover:text-foreground",
             )
           }
         >
@@ -118,13 +119,7 @@ function BrowserSession() {
   const activeTab = getBrowserSessionTabFromPathname(location.pathname);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isSaveProfileDialogOpen, setIsSaveProfileDialogOpen] = useState(false);
-  const [vncFailed, setVncFailed] = useState(false);
   const [previewWidth, setPreviewWidth] = useState<number | null>(null);
-  const { browserStreamingMode } = useBrowserStreamingMode();
-
-  useEffect(() => {
-    setVncFailed(false);
-  }, [browserSessionId]);
 
   const credentialGetter = useCredentialGetter();
   const { startBackgroundCreate } = useBackgroundBrowserProfileCreate();
@@ -154,27 +149,12 @@ function BrowserSession() {
   // hold tables and want the whole pane.
   const windowWidth =
     activeTab === "stream" && canViewLive ? previewWidth : null;
-  // A registered external browser has no stream; without this the global mode would mount one the server refuses.
   const { showControls, isSavingProfile, showCloseSession } =
     getSessionControlsState({
       browserSessionId,
       status: browserSession?.status,
       savingProfileSessionId: activeProfileCreate?.browserSessionId,
     });
-  const isCdpMode =
-    canConnect &&
-    !isExternal &&
-    resolveStreamTransport(
-      browserStreamingMode,
-      browserSession?.stream_transport,
-    ) === "cdp";
-  const streamMode: StreamMode = isCdpMode
-    ? "cdp"
-    : browserSession?.vnc_streaming_supported && !isExternal
-      ? vncFailed
-        ? "fallback"
-        : "vnc"
-      : "unavailable";
 
   const closeBrowserSessionMutation = useCloseBrowserSessionMutation({
     browserSessionId,
@@ -195,7 +175,10 @@ function BrowserSession() {
     );
   }
 
-  if (query.isError || !browserSession) {
+  // Any other failed poll keeps the live view: a server restart fails one too.
+  const sessionGone =
+    isAxiosError(query.error) && query.error.response?.status === 404;
+  if (!browserSession || sessionGone) {
     return (
       <div className="h-screen w-full gap-4 p-6">
         <div className="flex h-full w-full items-center justify-center">
@@ -222,9 +205,6 @@ function BrowserSession() {
         <div className="flex w-full flex-shrink-0 flex-row items-center justify-between p-4">
           <div className="flex w-full flex-row items-center justify-start gap-2">
             <div className="text-xl">Browser Session</div>
-            {activeTab === "stream" && canViewLive && (
-              <StreamModeBadge mode={streamMode} />
-            )}
             {browserSession && (
               <div className="ml-auto flex flex-col items-end justify-end overflow-hidden">
                 <div className="flex items-center justify-end gap-2">
@@ -240,9 +220,10 @@ function BrowserSession() {
                   <div className="max-w-[20rem] truncate font-mono text-xs opacity-75">
                     {browserSession.browser_session_id}
                   </div>
-                  <CopyText
+                  <CopyButton
                     className="opacity-75 hover:opacity-100"
-                    text={browserSession.browser_session_id}
+                    value={browserSession.browser_session_id}
+                    ariaLabel="Copy session ID"
                   />
                 </div>
                 {browserSession.browser_address && (
@@ -250,9 +231,10 @@ function BrowserSession() {
                     <div className="max-w-[20rem] truncate font-mono text-xs opacity-75">
                       {browserSession.browser_address}
                     </div>
-                    <CopyText
+                    <CopyButton
                       className="opacity-75 hover:opacity-100"
-                      text={browserSession.browser_address}
+                      value={browserSession.browser_address}
+                      ariaLabel="Copy browser address"
                     />
                   </div>
                 )}
@@ -383,25 +365,18 @@ function BrowserSession() {
             {canViewLive && isExternal && (
               <StreamStatusPanel diagnostic={EXTERNAL_BROWSER_DIAGNOSTIC} />
             )}
-            {canConnect && (isCdpMode || vncFailed) && browserSessionId && (
+            {canConnect && !isExternal && browserSessionId && (
               <BrowserSessionStream
                 browserSessionId={browserSessionId}
                 interactive={true}
                 showControlButtons={true}
                 enableUrlInput={true}
-                forceCdp={vncFailed}
                 onFrameWidthChange={setPreviewWidth}
+                showConsole={true}
               />
             )}
-            {canViewLive && streamMode === "vnc" && (
-              <BrowserStream
-                browserSessionId={browserSessionId}
-                browserSession={browserSession}
-                interactive={false}
-                showControlButtons={true}
-                isVisible={activeTab === "stream"}
-                onClose={() => setVncFailed(true)}
-              />
+            {canViewLive && !canConnect && !isExternal && (
+              <StreamStatusPanel diagnostic={BROWSER_STARTING_DIAGNOSTIC} />
             )}
           </div>
           <div

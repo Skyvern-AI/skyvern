@@ -4,6 +4,7 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .email_body_format import EmailBodyFormat
 
 
 class HumanInteractionBlockYaml(UniversalBaseModel):
@@ -29,6 +30,7 @@ class HumanInteractionBlockYaml(UniversalBaseModel):
     recipients: typing.List[str]
     subject: typing.Optional[str] = None
     body: typing.Optional[str] = None
+    body_format: typing.Optional[EmailBodyFormat] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

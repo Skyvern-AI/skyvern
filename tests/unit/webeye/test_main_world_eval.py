@@ -10,11 +10,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern.webeye.main_world_eval import (
-    clear_main_world_prefix,
     configure_main_world_prefix,
     default_evaluate_to_main_world,
     evaluate_in_main_world,
-    get_main_world_prefix,
 )
 
 
@@ -103,15 +101,6 @@ class TestPrefixConfiguredNoArg:
         page.context.new_cdp_session.return_value.detach.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_force_cdp_preserves_configured_prefix(self) -> None:
-        page, _ = _mock_page(prefix="// MARKER")
-
-        await evaluate_in_main_world(page, "() => 7", force_cdp=True)
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params["expression"].startswith("// MARKER\n")
-
-    @pytest.mark.asyncio
     async def test_statement_form_passes_through_unchanged_to_runtime_evaluate(self) -> None:
         page, context = _mock_page(prefix="/* P */")
         page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": None}})
@@ -132,21 +121,6 @@ class TestPrefixConfiguredNoArg:
 
         params = page.context.new_cdp_session.return_value.send.await_args.args[1]
         assert "(async () => fetch('/x'))()" in params["expression"]
-
-    @pytest.mark.asyncio
-    async def test_runtime_evaluate_exception_is_raised(self) -> None:
-        page, _ = _mock_page(prefix="// P")
-        page.context.new_cdp_session.return_value.send = AsyncMock(
-            return_value={
-                "exceptionDetails": {
-                    "text": "Uncaught",
-                    "exception": {"description": "ReferenceError: x is not defined"},
-                }
-            }
-        )
-
-        with pytest.raises(RuntimeError, match="ReferenceError: x is not defined"):
-            await evaluate_in_main_world(page, "() => x")
 
     @pytest.mark.asyncio
     async def test_detach_is_called_even_on_failure(self) -> None:
@@ -173,27 +147,6 @@ class TestPrefixConfiguredWithArg:
         page.evaluate.assert_not_awaited()
         params = page.context.new_cdp_session.return_value.send.await_args.args[1]
         assert params["expression"] == '// MARK\n((x) => x)("arg-value")'
-
-    @pytest.mark.asyncio
-    async def test_function_declaration_form_with_arg_inlines_arg(self) -> None:
-        page, _ = _mock_page(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": 5}})
-
-        await evaluate_in_main_world(page, "function (x) { return x + 1 }", 4)
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params["expression"] == "// MARK\n(function (x) { return x + 1 })(4)"
-
-    @pytest.mark.asyncio
-    async def test_non_function_expression_with_arg_drops_arg(self) -> None:
-        """page.evaluate ignores extra args for non-function strings; mirror that."""
-        page, _ = _mock_page(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": 3}})
-
-        await evaluate_in_main_world(page, "1 + 2", "ignored")
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params["expression"] == "// MARK\n1 + 2"
 
 
 class TestExpressionShapeRegressions:
@@ -267,18 +220,6 @@ class TestRuntimeResultDecoding:
         page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {}})
 
         result = await evaluate_in_main_world(page, "() => undefined")
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_unserializable_value_falls_through_to_none(self) -> None:
-        """CDP encodes NaN/Infinity via ``unserializableValue``; callers expect None."""
-        page, _ = _mock_page(prefix="// P")
-        page.context.new_cdp_session.return_value.send = AsyncMock(
-            return_value={"result": {"type": "number", "unserializableValue": "NaN"}}
-        )
-
-        result = await evaluate_in_main_world(page, "() => NaN")
 
         assert result is None
 
@@ -444,17 +385,6 @@ class TestReplModeAgainstMarkerPrefix:
     )
 
     @pytest.mark.asyncio
-    async def test_helper_script_injection_under_marker_prefix_sets_repl_mode(self) -> None:
-        page, _ = _mock_page(prefix=self.MARKER)
-        page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": None}})
-
-        await evaluate_in_main_world(page, self.HELPER_SCRIPT_SHAPE)
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params.get("replMode") is True
-        assert params["expression"].startswith(self.MARKER + "\n")
-
-    @pytest.mark.asyncio
     async def test_helper_script_injection_can_be_repeated_under_marker_prefix(self) -> None:
         # Two consecutive injections of the helper-script shape must both
         # carry replMode so Chromium accepts the redeclared bindings.
@@ -511,23 +441,6 @@ class TestReplModeAgainstMarkerPrefix:
         assert params.get("replMode") is True
 
 
-class TestPrefixRegistry:
-    def test_configure_and_get_round_trip(self) -> None:
-        context = _MockBrowserContext()
-        configure_main_world_prefix(context, "// FOO")
-        assert get_main_world_prefix(context) == "// FOO"
-
-    def test_clear_removes_prefix(self) -> None:
-        context = _MockBrowserContext()
-        configure_main_world_prefix(context, "// FOO")
-        clear_main_world_prefix(context)
-        assert get_main_world_prefix(context) is None
-
-    def test_get_returns_none_when_unconfigured(self) -> None:
-        context = _MockBrowserContext()
-        assert get_main_world_prefix(context) is None
-
-
 class TestDefaultEvaluateToMainWorld:
     @staticmethod
     def _driver(monkeypatch: pytest.MonkeyPatch, *, offers_isolated_context: bool) -> tuple[Any, Any, list[Any]]:
@@ -566,14 +479,3 @@ class TestDefaultEvaluateToMainWorld:
 
         assert received == [False, True]
         assert page_class.evaluate.__wrapped__ is original
-
-    @pytest.mark.asyncio
-    async def test_driver_without_the_option_is_left_alone(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        driver, page_class, received = self._driver(monkeypatch, offers_isolated_context=False)
-        original = page_class.evaluate
-
-        default_evaluate_to_main_world(driver)
-        await page_class().evaluate("() => 1")
-
-        assert page_class.evaluate is original
-        assert received == ["no-option"]

@@ -27,6 +27,7 @@ function PrintPageBlockFormBody({
   node: PrintPageNode;
 }) {
   const {
+    captureFormat,
     format,
     printBackground,
     includeTimestamp,
@@ -37,6 +38,7 @@ function PrintPageBlockFormBody({
 
   const value = useMemo(
     () => ({
+      captureFormat,
       format,
       printBackground,
       includeTimestamp,
@@ -45,6 +47,7 @@ function PrintPageBlockFormBody({
       parameterKeys,
     }),
     [
+      captureFormat,
       format,
       printBackground,
       includeTimestamp,
