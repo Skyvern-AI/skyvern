@@ -103,6 +103,7 @@ class WorkflowRunRequestOutput(UniversalBaseModel):
     """
     When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
     """
+    max_scrape_screenshots: typing.Optional[int] = None
 
     max_screenshot_scrolls: typing.Optional[int] = pydantic.Field(default=None)
     """

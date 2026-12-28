@@ -369,6 +369,7 @@ class Skyvern(AsyncSkyvern):
         browser_profile_id: str | None = None,
         start_fresh_browser: bool = False,
         file_ids: list[str] | None = None,
+        max_scrape_screenshots: int | None = None,
     ) -> TaskRunResponse:
         task_run = await super().run_task(
             prompt=prompt,
@@ -391,6 +392,7 @@ class Skyvern(AsyncSkyvern):
             publish_workflow=publish_workflow,
             include_action_history_in_verification=include_action_history_in_verification,
             max_screenshot_scrolls=max_screenshot_scrolls,
+            max_scrape_screenshots=max_scrape_screenshots,
             browser_address=browser_address,
             file_ids=file_ids,
             request_options=request_options,
@@ -434,6 +436,7 @@ class Skyvern(AsyncSkyvern):
         start_fresh_browser: bool = False,
         browser_type: str | None = None,
         file_ids: list[str] | None = None,
+        max_scrape_screenshots: int | None = None,
     ) -> WorkflowRunResponse:
         workflow_run = await super().run_workflow(
             agent_id=workflow_id,
@@ -451,6 +454,7 @@ class Skyvern(AsyncSkyvern):
             browser_profile_id=browser_profile_id,
             start_fresh_browser=start_fresh_browser,
             max_screenshot_scrolls=max_screenshot_scrolls,
+            max_scrape_screenshots=max_scrape_screenshots,
             max_elapsed_time_minutes=max_elapsed_time_minutes,
             extra_http_headers=extra_http_headers,
             browser_address=browser_address,

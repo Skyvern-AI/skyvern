@@ -36,6 +36,8 @@ def _patch_paths(monkeypatch, tmp_path: Path) -> tuple[Path, Path, Path]:
     monkeypatch.setattr(settings, "TEMP_PATH", str(temp_dir))
     monkeypatch.setattr(settings, "LOG_PATH", str(log_dir))
     monkeypatch.setattr(settings, "DOWNLOAD_PATH", str(download_dir))
+    monkeypatch.setattr(settings, "VIDEO_PATH", str(tmp_path / "video"))
+    monkeypatch.setattr(settings, "HAR_PATH", str(tmp_path / "har"))
     return temp_dir, log_dir, download_dir
 
 
@@ -257,8 +259,11 @@ def test_sweep_disabled_when_gate_nonpositive(tmp_path, monkeypatch):
 
 
 def test_sweep_tolerates_missing_base_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "nope_temp"))
     monkeypatch.setattr(settings, "LOG_PATH", str(tmp_path / "nope_log"))
     monkeypatch.setattr(settings, "DOWNLOAD_PATH", str(tmp_path / "nope_dl"))
+    monkeypatch.setattr(settings, "VIDEO_PATH", str(tmp_path / "nope_video"))
+    monkeypatch.setattr(settings, "HAR_PATH", str(tmp_path / "nope_har"))
 
     assert sweep_stale_temp_artifacts(max_age_hours=48) == 0
 
