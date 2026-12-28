@@ -129,7 +129,12 @@ const SimplePagination = ({
   onPageChange,
   className,
 }: SimplePaginationProps) => (
-  <Pagination className={className}>
+  <Pagination
+    className={cn(
+      "max-md:[&_button]:h-11 max-md:[&_button]:min-w-11",
+      className,
+    )}
+  >
     <PaginationContent>
       <PaginationItem>
         <PaginationPrevious

@@ -2,7 +2,7 @@ import { stableStringify } from "@/util/stableStringify";
 import { WorkflowBlock } from "../types/workflowTypes";
 
 // Backend-generated fields that diverge across workflow versions even when the
-// user-visible block content is unchanged. Copilot's rehydrated proposal
+// user-visible block content is unchanged. Ember's rehydrated proposal
 // regenerates IDs and timestamps for every parameter, and convert_workflow_definition
 // rebuilds BranchCondition with a fresh UUID `id`, so leaving any of these in
 // the equality input would flip every block to "modified". The bare `id` here
@@ -64,6 +64,7 @@ const BLOCK_TYPE_DEFAULTS: Record<string, Record<string, unknown>> = {
     include_action_history_in_verification: true,
   },
   task_v2: { max_iterations: 50 },
+  computer_use: { engine: "anthropic-cua", max_retries: 0 },
   for_loop: { complete_if_empty: false },
 };
 

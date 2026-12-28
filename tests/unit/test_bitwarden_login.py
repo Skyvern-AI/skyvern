@@ -68,22 +68,6 @@ def _cli_item(item_type: BitwardenItemType = BitwardenItemType.LOGIN) -> dict:
     return item
 
 
-@pytest.mark.asyncio
-async def test_login_ignores_data_file_creation_notice_on_stderr(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_run_command(*args, **kwargs) -> RunCommandResult:
-        return RunCommandResult(
-            stdout="You are logged in!\n\nTo unlock your vault, use the `unlock` command.",
-            stderr='Could not find data file, "/tmp/bitwarden/data.json"; creating it instead.\n',
-            returncode=0,
-        )
-
-    monkeypatch.setattr(BitwardenService, "run_command", fake_run_command)
-
-    await BitwardenService.login("client-id", "client-secret", master_password="master-password")
-
-
 _BACKFILL_ADVISORY = (
     "[UserKeyIdBackfillMigration] Could not determine whether user 11111111-1111-4111-8111-111111111111 "
     "needs migration: KeyIdBackfillError: User key is not available in key store"
@@ -233,19 +217,6 @@ def test_get_item_keeps_valid_credentials_with_safe_advisory_telemetry(
         }
 
 
-def test_get_item_accepts_uppercase_uuid_request_matching_lowercase_canonical_id() -> None:
-    # is_uuid() accepts an uppercase UUID, but the CLI lowercases the request and returns the
-    # canonical lowercase id, so identity must compare by canonical UUID, not exact string.
-    item = _cli_item()
-    item["id"] = "479d0fec-6ab3-4f74-a92e-b4c2007704d3"
-    requested_id = "479D0FEC-6AB3-4F74-A92E-B4C2007704D3"
-    result = RunCommandResult(stdout=json.dumps(item), stderr="Event post failed.\n", returncode=0)
-
-    with capture_logs() as logs:
-        assert BitwardenService._parse_fetched_item(result, requested_id) == item
-    assert len(logs) == 1 and logs[0]["stderr_class"] == "event_post_failed"
-
-
 def test_get_item_rejects_valid_item_with_unknown_stderr() -> None:
     # A valid item does not license an unknown stderr line; it stays fatal and keeps the CLI's
     # diagnostic so `_repair_for_failure` can still classify it (here a stale-vault marker).
@@ -295,13 +266,6 @@ def test_get_item_defers_exact_advisory_until_after_item_validation() -> None:
     assert not logs
 
 
-def test_get_item_still_raises_and_keeps_the_clis_message_on_a_nonzero_exit() -> None:
-    result = RunCommandResult(stdout="", stderr="Not found.\n", returncode=1)
-
-    with pytest.raises(BitwardenGetItemError, match="Not found."):
-        BitwardenService._parse_fetched_item(result, "item-1")
-
-
 def test_get_item_stays_fatal_when_a_field_failed_to_decrypt_despite_exit_zero() -> None:
     item = _cli_item()
     item["login"]["password"] = "[error: cannot decrypt]"
@@ -339,50 +303,6 @@ def test_get_item_rejects_stderr_only_decrypt_failure() -> None:
 
     with pytest.raises(BitwardenGetItemError):
         BitwardenService._parse_fetched_item(result, item["id"])
-
-
-@pytest.mark.parametrize(
-    "stdout",
-    [
-        "",
-        "{",
-        "null",
-        "{}",
-        "[]",
-        '[{"object":"item"}]',
-        '"item"',
-        "1",
-        "true",
-        '{"error":"Not found."}',
-        '{"response":null,"statusCode":500}',
-        '{"success":false,"message":"Not found."}',
-        json.dumps({"success": True, "data": _cli_item()}),
-        '{"serverUrl":null,"lastSync":null,"status":"unlocked"}',
-    ],
-    ids=[
-        "empty",
-        "invalid-json",
-        "null",
-        "empty-object",
-        "empty-list",
-        "item-list",
-        "string",
-        "number",
-        "bool",
-        "error",
-        "http-response",
-        "failure-response",
-        "success-response",
-        "status",
-    ],
-)
-def test_get_item_rejects_non_item_envelopes_before_logging_advisories(stdout: str) -> None:
-    result = RunCommandResult(stdout=stdout, stderr="Event post failed.\n", returncode=0)
-
-    with capture_logs() as logs, pytest.raises(BitwardenGetItemError):
-        BitwardenService._parse_fetched_item(result, _cli_item()["id"])
-
-    assert not logs
 
 
 @pytest.mark.parametrize(

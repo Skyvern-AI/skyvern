@@ -11,11 +11,11 @@ from jinja2 import TemplateSyntaxError, nodes
 from jinja2.sandbox import SandboxedEnvironment
 from pydantic import BaseModel, ValidationError
 
-from skyvern.forge.sdk.copilot.workflow_yaml import workflow_to_copilot_yaml
+from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.models._jinja import mask_jinja_in_python_comments
 from skyvern.forge.sdk.workflow.models.block import BlockSubclasses
 from skyvern.forge.sdk.workflow.models.parameter import RESERVED_PARAMETER_KEYS, is_sensitive_workflow_parameter
-from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.forge.sdk.workflow.models.workflow import CodeBlockWarning, Workflow
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest
 
 
@@ -209,6 +209,30 @@ def _result(problems: list[WorkflowProblem]) -> WorkflowValidationResult:
     return WorkflowValidationResult(
         valid=not any(problem.severity == "error" for problem in problems),
         problems=problems,
+    )
+
+
+def with_code_block_warnings(
+    result: WorkflowValidationResult, warnings: Sequence[CodeBlockWarning]
+) -> WorkflowValidationResult:
+    """Adds the warnings as non-blocking problems. They are bounded by their producer and sit outside the problem
+    cap, so a draft with many errors still reports them."""
+    return WorkflowValidationResult(
+        valid=result.valid,
+        problems=[
+            *result.problems,
+            *(
+                WorkflowProblem(
+                    block_label=warning.block_label,
+                    path=warning.path,
+                    field="code",
+                    code=warning.code,
+                    severity="warning",
+                    message=warning.message,
+                )
+                for warning in warnings
+            ),
+        ],
     )
 
 
@@ -617,13 +641,16 @@ def validate_workflow_definition(raw: dict[str, Any]) -> WorkflowValidationResul
                     if key in parameter_keys or (key.endswith("_output") and key in scope):
                         continue
                     suffix = f"[{reference_index}]" if field == "parameter_keys" else ""
+                    later_output = key.endswith("_output") and key.removesuffix("_output") in labels - {label}
                     problems.append(
                         WorkflowProblem(
                             block_label=label,
                             path=f"{block_path}.{field}{suffix}",
                             field=field,
-                            code="unknown_reference",
-                            message=f"Unknown parameter: {key}.",
+                            code="forward_reference" if later_output else "unknown_reference",
+                            message=f"{key} is produced by a later step."
+                            if later_output
+                            else f"Unknown parameter: {key}.",
                         )
                     )
             required_goal_fields = _REQUIRED_GOAL_FIELDS.get(block_type, ()) if isinstance(block_type, str) else ()
@@ -719,5 +746,5 @@ def validate_workflow_definition(raw: dict[str, Any]) -> WorkflowValidationResul
 def validate_stored_workflow(workflow: Workflow) -> WorkflowValidationResult:
     """Validate a stored workflow in the same YAML shape the editor and Copilot author."""
     ensure_workflow_validation_limits(workflow)
-    authored = yaml.safe_load(workflow_to_copilot_yaml(workflow))
+    authored = yaml.safe_load(workflow_to_authoring_yaml(workflow))
     return validate_workflow_definition(authored if isinstance(authored, dict) else {})

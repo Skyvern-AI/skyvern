@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import time
 from functools import wraps
 from typing import Any, Callable, Type, TypeVar, cast
@@ -58,7 +59,7 @@ def retry(
             return func(*args, **kwargs)
 
         # Return async wrapper if function is async, otherwise sync wrapper
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
             return cast(F, async_wrapper)
         return cast(F, sync_wrapper)
 

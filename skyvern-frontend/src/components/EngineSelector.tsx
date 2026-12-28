@@ -1,6 +1,10 @@
 import type { ReactNode } from "react";
 
 import { RunEngine } from "@/api/types";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
+import { HelpTooltip } from "./HelpTooltip";
+import { Label } from "./ui/label";
 import {
   Select,
   SelectContent,
@@ -120,4 +124,42 @@ function RunEngineSelector({
   );
 }
 
-export { RunEngineSelector };
+type BlockEngineRowProps = Props & { tooltip?: string };
+
+const LEGACY_ENGINES: ReadonlyArray<RunEngine> = [
+  RunEngine.SkyvernV1,
+  RunEngine.SkyvernV2,
+];
+
+// With legacy engines disabled, 1.0 and 2.0 are not offered; a block that already holds one still shows it, since
+// the selector lists the current value, so it can move off but not back.
+function BlockEngineRow({
+  tooltip,
+  availableEngines,
+  ...props
+}: BlockEngineRowProps) {
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
+  return (
+    <div className="flex items-center justify-between">
+      <div className="flex gap-2">
+        <Label className="text-xs font-normal text-tertiary-foreground">
+          Engine
+        </Label>
+        {tooltip && <HelpTooltip content={tooltip} />}
+      </div>
+      <RunEngineSelector
+        {...props}
+        availableEngines={
+          legacyEnginesDisabled
+            ? (availableEngines ?? defaultEngines).filter(
+                (engine) => !LEGACY_ENGINES.includes(engine),
+              )
+            : availableEngines
+        }
+      />
+    </div>
+  );
+}
+
+export { BlockEngineRow, RunEngineSelector };

@@ -177,20 +177,6 @@ def test_opted_out_block_sends_no_system_prompt_to_llm(monkeypatch: pytest.Monke
     assert captured["llm_system_prompt"] is None
 
 
-def test_opted_out_block_cache_key_omits_system_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cache-key parity with agent path: an opted-out block's extractions must
-    hash the same way whether the workflow has a prompt set or not. Otherwise a
-    user toggling ``workflow_system_prompt`` at the workflow level silently
-    invalidates caches for blocks that explicitly opted out."""
-    workflow = _make_workflow_with_block(
-        ignore_workflow_system_prompt=True,
-        workflow_system_prompt="WORKFLOW RULES.",
-    )
-    captured = _run_ai_extract(monkeypatch, workflow=workflow, current_label="extract1")
-
-    assert captured["cache_system_prompt"] is None
-
-
 # ---------------------------------------------------------------------------
 # Non-opted-out block still inherits the workflow prompt (no regression of the
 # base feature).

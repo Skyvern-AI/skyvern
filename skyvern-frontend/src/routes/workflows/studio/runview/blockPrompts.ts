@@ -41,7 +41,6 @@ function getBlockFields(block: WorkflowBlock): BlockPromptField[] {
   return fields;
 }
 
-// Conditional-branch and while-loop natural-language criteria are intentionally excluded.
 export function collectBlockPrompts(blocks: WorkflowBlock[]): BlockPrompt[] {
   const out: BlockPrompt[] = [];
   visitWorkflowBlocks(blocks, (block) => {

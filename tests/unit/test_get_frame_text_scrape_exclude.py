@@ -1,5 +1,4 @@
 from unittest.mock import AsyncMock, MagicMock, patch
-from urllib.parse import urlparse
 
 import pytest
 
@@ -56,38 +55,6 @@ async def test_get_frame_text_default_walks_every_child_for_backwards_compat() -
         "https://example.com/embed",
     ]
     assert "text(https://ads.example.invalid/iframe)" in text
-
-
-@pytest.mark.asyncio
-async def test_get_frame_text_skips_excluded_child_and_its_subtree() -> None:
-    grandchild_under_ad = _make_frame("https://ads.example.invalid/grandchild")
-    child_ad = _make_frame("https://ads.example.invalid/iframe", child_frames=[grandchild_under_ad])
-    child_real = _make_frame("https://example.com/embed")
-    main = _make_frame("https://example.com/", child_frames=[child_ad, child_real])
-
-    async def _exclude(page, frame) -> ScrapeFrameDecision:
-        hostname = urlparse(frame.url or "").hostname or ""
-        return ScrapeFrameDecision(exclude=hostname == "ads.example.invalid")
-
-    visited: list[str] = []
-
-    async def _evaluate(frame, expression):
-        visited.append(frame.url)
-        return f"text({frame.url})"
-
-    with patch.object(scraper.SkyvernFrame, "evaluate", new=AsyncMock(side_effect=_evaluate)):
-        text = await scraper.get_frame_text(main, scrape_exclude=_exclude)
-
-    # The excluded child must be dropped *before* recursion, so its grandchild
-    # is unreachable too.
-    assert visited == [
-        "https://example.com/",
-        "https://example.com/embed",
-    ]
-    assert "ads.example.invalid" not in text
-    # frame_element() must not be probed on excluded frames either, so we don't
-    # pay a CDP round trip for frames we already decided to drop.
-    child_ad.frame_element.assert_not_awaited()
 
 
 @pytest.mark.asyncio

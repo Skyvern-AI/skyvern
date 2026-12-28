@@ -6,36 +6,16 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
-import { toast } from "@/components/ui/use-toast";
-import { copyText } from "@/util/copyText";
-import {
-  generateApiCommands,
-  describeCopiedCommand,
-  type ApiCommandOptions,
-} from "@/util/apiCommands";
+import { copyApiCommand } from "@/components/copyApiCommand";
+import { type ApiCommandOptions } from "@/util/apiCommands";
 
 interface Props {
   getOptions: () => ApiCommandOptions;
 }
 
 function CopyApiCommandMenuItems({ getOptions }: Props) {
-  async function copyCommand(kind: "cURL" | "PowerShell") {
-    const { curl, powershell } = generateApiCommands(getOptions());
-    const copied = await copyText(kind === "cURL" ? curl : powershell);
-    toast(
-      copied
-        ? {
-            variant: "success",
-            title: "Copied to Clipboard",
-            description: describeCopiedCommand(kind),
-          }
-        : {
-            variant: "destructive",
-            title: "Copy failed",
-            description: `Could not copy the ${kind} command. Check your browser's clipboard permissions.`,
-          },
-    );
-  }
+  const copyCommand = (kind: "cURL" | "PowerShell") =>
+    copyApiCommand(kind, getOptions);
 
   return (
     <>

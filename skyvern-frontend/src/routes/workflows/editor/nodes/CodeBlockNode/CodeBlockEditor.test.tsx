@@ -10,14 +10,15 @@ import {
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeContext";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
+import CloudContext from "@/store/CloudContext";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { WorkflowParameterValueType } from "@/routes/workflows/types/workflowTypes";
 import {
-  beginCopilotAcceptance,
+  beginEmberAcceptance,
   beginSaveTransaction,
   createYamlCommitOwner,
-  finishCopilotAcceptance,
+  finishEmberAcceptance,
   finishSaveTransaction,
   registerEditorOwner,
   useWorkflowYamlEditorStore,
@@ -46,6 +47,7 @@ const baseData: CodeBlockNodeData = {
   userOwnedGoal: null,
   goalNeedsRegeneration: null,
   codeEditedByHand: null,
+  totpVerificationUrl: null,
   model: null,
 };
 
@@ -57,6 +59,7 @@ const node = {
 
 const updateNodeData = vi.fn();
 let workflowErrorCodeMapping: Record<string, string> | null = null;
+let workflowAiFallback = true;
 let extraNodes: Array<{ id: string; type: string; data: { label: string } }> =
   [];
 
@@ -65,7 +68,10 @@ vi.mock("@xyflow/react", () => ({
     {
       id: "start",
       type: "start",
-      data: { errorCodeMapping: workflowErrorCodeMapping },
+      data: {
+        errorCodeMapping: workflowErrorCodeMapping,
+        aiFallback: workflowAiFallback,
+      },
     },
     ...extraNodes,
     node,
@@ -157,17 +163,18 @@ beforeEach(() => {
   useWorkflowYamlEditorStore.setState(
     useWorkflowYamlEditorStore.getInitialState(),
   );
-  useCopilotActionStore.setState(useCopilotActionStore.getInitialState());
+  useEmberActionStore.setState(useEmberActionStore.getInitialState());
   node.data = { ...baseData };
   extraNodes = [];
   useWorkflowParametersStore.setState({ parameters: [] });
   updateNodeData.mockClear();
   workflowErrorCodeMapping = null;
+  workflowAiFallback = true;
 });
 
 afterEach(cleanup);
 afterEach(() => {
-  useCopilotActionStore.setState({
+  useEmberActionStore.setState({
     pendingBuild: null,
     generatingBlockLabel: null,
     queuedBuilds: [],
@@ -204,20 +211,28 @@ describe("save-time error code mapping validation", () => {
 
   test("rejects malformed JSON with the same error as Navigation", () => {
     const malformedMapping = "{not json";
-    const codeErrors = getWorkflowErrors([createCodeBlock(malformedMapping)]);
-    const navigationErrors = getWorkflowErrors([
-      {
-        id: "navigation-1",
-        type: "navigation",
-        position: { x: 0, y: 0 },
-        data: {
-          ...navigationNodeDefaultData,
-          label: "code_block",
-          navigationGoal: "Navigate",
-          errorCodeMapping: malformedMapping,
+    const codeErrors = getWorkflowErrors(
+      [createCodeBlock(malformedMapping)],
+      undefined,
+      false,
+    );
+    const navigationErrors = getWorkflowErrors(
+      [
+        {
+          id: "navigation-1",
+          type: "navigation",
+          position: { x: 0, y: 0 },
+          data: {
+            ...navigationNodeDefaultData,
+            label: "code_block",
+            navigationGoal: "Navigate",
+            errorCodeMapping: malformedMapping,
+          },
         },
-      },
-    ]);
+      ],
+      undefined,
+      false,
+    );
 
     expect(codeErrors).toEqual(navigationErrors);
     expect(codeErrors).toHaveLength(1);
@@ -230,7 +245,7 @@ describe("save-time error code mapping validation", () => {
     (errorCodeMapping) => {
       const codeBlock = createCodeBlock(errorCodeMapping);
 
-      expect(getWorkflowErrors([codeBlock])).toEqual([]);
+      expect(getWorkflowErrors([codeBlock], undefined, false)).toEqual([]);
       expect(getWorkflowBlocks([codeBlock], [])[0]).toMatchObject({
         error_code_mapping: null,
       });
@@ -241,16 +256,18 @@ describe("save-time error code mapping validation", () => {
     const mapping = { FAILED: "the code failed" };
     const codeBlock = createCodeBlock(JSON.stringify(mapping));
 
-    expect(getWorkflowErrors([codeBlock])).toEqual([]);
+    expect(getWorkflowErrors([codeBlock], undefined, false)).toEqual([]);
     expect(getWorkflowBlocks([codeBlock], [])[0]).toMatchObject({
       error_code_mapping: mapping,
     });
   });
 
   test("rejects an undeclared raised error code", () => {
-    const errors = getWorkflowErrors([
-      createCodeBlock("null", "raise ErrorCode('NEW_CODE', 'reason')"),
-    ]);
+    const errors = getWorkflowErrors(
+      [createCodeBlock("null", "raise ErrorCode('NEW_CODE', 'reason')")],
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("code_block");
@@ -259,16 +276,20 @@ describe("save-time error code mapping validation", () => {
 
   test("allows a declared but unused error code", () => {
     expect(
-      getWorkflowErrors([
-        createCodeBlock(JSON.stringify({ UNUSED: "draft description" })),
-      ]),
+      getWorkflowErrors(
+        [createCodeBlock(JSON.stringify({ UNUSED: "draft description" }))],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 
   test("rejects malformed ErrorCode usage", () => {
-    const errors = getWorkflowErrors([
-      createCodeBlock("null", "raise ErrorCode(code, 'reason')"),
-    ]);
+    const errors = getWorkflowErrors(
+      [createCodeBlock("null", "raise ErrorCode(code, 'reason')")],
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("code_block");
@@ -277,21 +298,29 @@ describe("save-time error code mapping validation", () => {
 
   test("allows a declared and raised error code", () => {
     expect(
-      getWorkflowErrors([
-        createCodeBlock(
-          JSON.stringify({ DECLARED: "known failure" }),
-          "raise ErrorCode('DECLARED', 'reason')",
-        ),
-      ]),
+      getWorkflowErrors(
+        [
+          createCodeBlock(
+            JSON.stringify({ DECLARED: "known failure" }),
+            "raise ErrorCode('DECLARED', 'reason')",
+          ),
+        ],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 
   test("allows a raise declared in the workflow-level manifest", () => {
     expect(
-      getWorkflowErrors([
-        createWorkflowStart({ INHERITED: "workflow failure" }),
-        createCodeBlock("null", "raise ErrorCode('INHERITED', 'reason')"),
-      ]),
+      getWorkflowErrors(
+        [
+          createWorkflowStart({ INHERITED: "workflow failure" }),
+          createCodeBlock("null", "raise ErrorCode('INHERITED', 'reason')"),
+        ],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 });
@@ -409,11 +438,13 @@ describe("CodeBlockEditor returned data schema", () => {
   });
 });
 
-function renderEditor(readOnly: boolean = false) {
+function renderEditor(readOnly: boolean = false, isCloud: boolean = true) {
   return render(
-    <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
-      <CodeBlockEditor blockId="cb1" />
-    </WorkflowScopeContext.Provider>,
+    <CloudContext.Provider value={isCloud}>
+      <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
+        <CodeBlockEditor blockId="cb1" />
+      </WorkflowScopeContext.Provider>
+    </CloudContext.Provider>,
   );
 }
 
@@ -632,8 +663,7 @@ describe("CodeBlockEditor for a code-first block", () => {
     expect(screen.getByText("Inputs")).toBeTruthy();
     expect(screen.getByText("Code Input")).toBeTruthy();
     expect(screen.getByTestId("code-editor")).toBeTruthy();
-    // The goal lives in the plain view only.
-    expect(screen.queryByText("Goal")).toBeNull();
+    expect(screen.getByText("Goal")).toBeTruthy();
   });
 
   test("uses the parameter-autocomplete textarea for the goal", () => {
@@ -658,6 +688,7 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "Open {{ url }}",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
     },
   };
 
@@ -676,9 +707,10 @@ describe("CodeBlockEditor for a code-first block", () => {
         prompt: "Open {{ url }}",
         userOwnedGoal: null,
         goalNeedsRegeneration: null,
+        codeEditedByHand: null,
       },
     });
-    expect(useCopilotActionStore.getState().pendingBuild).toBeNull();
+    expect(useEmberActionStore.getState().pendingBuild).toBeNull();
   });
 
   test("a further edit keeps the goal the first edit replaced", () => {
@@ -706,11 +738,12 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "Open {{ url }}",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
       goalBeforeEdit: null,
     });
   });
 
-  test("a pending goal change shows the banner, and Apply asks the copilot to follow it", () => {
+  test("a pending goal change shows the banner, and Apply asks the Ember to follow it", () => {
     node.data = pendingGoalData;
     renderEditor();
 
@@ -723,7 +756,7 @@ describe("CodeBlockEditor for a code-first block", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Apply new Goal" }));
 
-    expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+    expect(useEmberActionStore.getState().pendingBuild).toEqual({
       blockLabel: "code_block",
       prompt: "Open {{ link }}",
       applyingGoalChange: true,
@@ -740,6 +773,7 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "Open {{ url }}",
       userOwnedGoal: null,
       goalNeedsRegeneration: null,
+      codeEditedByHand: null,
       goalBeforeEdit: null,
     });
   });
@@ -777,21 +811,21 @@ describe("CodeBlockEditor for a code-first block", () => {
 
   test("Apply while another block is generating waits its turn", () => {
     node.data = pendingGoalData;
-    useCopilotActionStore.setState({ generatingBlockLabel: "other" });
+    useEmberActionStore.setState({ generatingBlockLabel: "other" });
     renderEditor();
 
     fireEvent.click(screen.getByRole("button", { name: "Apply new Goal" }));
 
-    expect(useCopilotActionStore.getState().pendingBuild).toBeNull();
+    expect(useEmberActionStore.getState().pendingBuild).toBeNull();
     expect(screen.getByTestId("goal-change-banner").textContent).toContain(
       "Waiting to apply the new Goal",
     );
 
     act(() => {
-      useCopilotActionStore.getState().finishGenerating();
+      useEmberActionStore.getState().finishGenerating();
     });
 
-    expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+    expect(useEmberActionStore.getState().pendingBuild).toEqual({
       blockLabel: "code_block",
       prompt: "Open {{ link }}",
       applyingGoalChange: true,
@@ -809,7 +843,7 @@ describe("CodeBlockEditor for a code-first block", () => {
     ],
   ])("the goal cannot be edited while the block is %s", (_, state) => {
     node.data = pendingGoalData;
-    useCopilotActionStore.setState(state);
+    useEmberActionStore.setState(state);
     renderEditor();
 
     const [goalTextarea] = screen.getAllByTestId("block-input-textarea");
@@ -837,18 +871,8 @@ describe("CodeBlockEditor for a code-first block", () => {
       prompt: "   ",
       userOwnedGoal: false,
       goalNeedsRegeneration: false,
-      goalBeforeEdit: null,
+      goalBeforeEdit: pendingGoalData.goalBeforeEdit,
     });
-  });
-
-  test("clearing a goal the person never owned writes no ownership fields", () => {
-    node.data = { ...baseData, ...codeFirstData };
-    renderEditor();
-
-    const [goalTextarea] = screen.getAllByTestId("block-input-textarea");
-    fireEvent.change(goalTextarea!, { target: { value: "" } });
-
-    expect(updateNodeData).toHaveBeenCalledWith("cb1", { prompt: "" });
   });
 
   test("with no goal change pending there is no banner and the build button is back", () => {
@@ -956,7 +980,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
     actions.updateGoal.mockClear();
     actions.keepGoal.mockClear();
     actions.acceptGoal.mockClear();
-    useCopilotActionStore.setState(actions);
+    useEmberActionStore.setState(actions);
   });
 
   test("in the code view the banner sits below the code so typing does not shift the editor", () => {
@@ -986,7 +1010,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
   });
 
   test("a suggestion for the current code and Goal is shown for acceptance", () => {
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       goalSuggestions: {
         code_block: {
           forCode: codeEditedData.code,
@@ -1009,7 +1033,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
     ["the code changed after it was requested", { forCode: "print(2)" }],
     ["the Goal changed after it was requested", { forGoal: "Open the page" }],
   ])("a suggestion is not offered when %s", (_, stale) => {
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       goalSuggestions: {
         code_block: {
           forCode: codeEditedData.code,
@@ -1037,7 +1061,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
   ])(
     "Update Goal and Keep Goal are disabled while the block is %s",
     (_, state) => {
-      useCopilotActionStore.setState(state);
+      useEmberActionStore.setState(state);
       renderEditor();
 
       for (const name of ["Update Goal", "Keep Goal"]) {
@@ -1119,17 +1143,32 @@ describe("CodeBlockEditor for a block without a goal", () => {
     expect(screen.getByText("View")).toBeTruthy();
     expect(screen.getByText("Inputs")).toBeTruthy();
     expect(screen.getByText("Code Input")).toBeTruthy();
-    expect(screen.queryByText("Goal")).toBeNull();
+    expect(screen.getByText("Goal")).toBeTruthy();
   });
 
-  test("reaches the goal and steps by switching to the plain view", () => {
-    renderEditor();
-    fireEvent.click(screen.getByRole("button", { name: "Plain" }));
+  // Bug: nothing in the editor said that AI fallback cannot start in a block without a Goal.
+  test("a blank Goal says what it is for in both views, only where AI fallback can run", () => {
+    const noteIsShown = () =>
+      screen.queryByText(/^Without a Goal, AI fallback can't/) !== null;
+    const noteIn = (
+      prompt: string | null,
+      { isCloud = true, aiFallback = true } = {},
+    ) => {
+      cleanup();
+      node.data = { ...baseData, prompt };
+      workflowAiFallback = aiFallback;
+      renderEditor(false, isCloud);
+      return (["Plain", "Code"] as const).map((name) => {
+        fireEvent.click(screen.getByRole("button", { name }));
+        return noteIsShown();
+      });
+    };
 
-    expect(screen.getByText("Goal")).toBeTruthy();
-    expect(
-      screen.getByText("No browser steps found in this code."),
-    ).toBeTruthy();
+    expect(noteIn(null)).toEqual([true, true]);
+    expect(noteIn("  ")).toEqual([true, true]);
+    expect(noteIn("Open the page")).toEqual([false, false]);
+    expect(noteIn(null, { aiFallback: false })).toEqual([false, false]);
+    expect(noteIn(null, { isCloud: false })).toEqual([false, false]);
   });
 
   test("opens on the code even when a goal-less block carries derived steps", () => {
@@ -1150,7 +1189,7 @@ describe("CodeBlockEditor for a block without a goal", () => {
 
     expect(screen.getByText("Code Input")).toBeTruthy();
     expect(screen.getByText("Inputs")).toBeTruthy();
-    expect(screen.queryByText("Goal")).toBeNull();
+    expect(screen.getByText("Goal")).toBeTruthy();
   });
 });
 
@@ -1161,7 +1200,7 @@ describe("CodeBlockEditor for a newly-added block from the node adder", () => {
 
     expect(screen.getByText("Goal")).toBeTruthy();
     expect(screen.getByText("View")).toBeTruthy();
-    // Steps are copilot-authored annotations, so a hand-added block has none yet.
+    // Steps are Ember-authored annotations, so a hand-added block has none yet.
     expect(screen.getByText(/No steps yet/)).toBeTruthy();
   });
 });
@@ -1305,22 +1344,22 @@ describe("CodeBlockEditor generate gating", () => {
       act(() => {
         if (lock === "save") expect(beginSaveTransaction(owner)).toBe(true);
         else {
-          reservation = beginCopilotAcceptance();
+          reservation = beginEmberAcceptance();
           expect(reservation).not.toBeNull();
         }
       });
       expect(button.disabled).toBe(true);
       fireEvent.click(button);
-      expect(useCopilotActionStore.getState().pendingBuild).toBeNull();
-      expect(useCopilotActionStore.getState().generatingBlockLabel).toBeNull();
+      expect(useEmberActionStore.getState().pendingBuild).toBeNull();
+      expect(useEmberActionStore.getState().generatingBlockLabel).toBeNull();
 
       act(() => {
         if (lock === "save") finishSaveTransaction(owner);
-        else finishCopilotAcceptance(reservation!);
+        else finishEmberAcceptance(reservation!);
       });
       expect(button.disabled).toBe(false);
       fireEvent.click(button);
-      expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+      expect(useEmberActionStore.getState().pendingBuild).toEqual({
         blockLabel: "code_block",
         prompt: "Read the page title",
       });

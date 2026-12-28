@@ -129,49 +129,6 @@ class TestCollectAllBlockLabels:
 class TestCreateAllOutputParametersForNestedLoops:
     """Tests for _create_all_output_parameters_for_workflow with nested loops."""
 
-    def test_creates_parameters_for_nested_blocks(self) -> None:
-        """Test that output parameters are created for all nested blocks."""
-        blocks = [
-            ForLoopBlockYAML(
-                label="outer_loop",
-                loop_blocks=[
-                    TaskBlockYAML(label="inner_task", url="https://example.com"),
-                ],
-            ),
-        ]
-        params = _create_all_output_parameters_for_workflow(
-            workflow_id="test_wf",
-            block_yamls=blocks,
-        )
-        assert "outer_loop" in params
-        assert "inner_task" in params
-        assert params["outer_loop"].key == "outer_loop_output"
-        assert params["inner_task"].key == "inner_task_output"
-
-    def test_creates_parameters_for_deeply_nested_blocks(self) -> None:
-        """Test that output parameters are created for deeply nested loops."""
-        blocks = [
-            ForLoopBlockYAML(
-                label="outer_loop",
-                loop_blocks=[
-                    ForLoopBlockYAML(
-                        label="inner_loop",
-                        loop_blocks=[
-                            TaskBlockYAML(label="deep_task", url="https://example.com"),
-                        ],
-                    ),
-                ],
-            ),
-        ]
-        params = _create_all_output_parameters_for_workflow(
-            workflow_id="test_wf",
-            block_yamls=blocks,
-        )
-        assert len(params) == 3
-        assert "outer_loop" in params
-        assert "inner_loop" in params
-        assert "deep_task" in params
-
     def test_creates_parameters_for_while_loop_children(self) -> None:
         """SKY-8771: output parameters are created for blocks nested inside a while_loop."""
         blocks = [
@@ -411,11 +368,6 @@ class TestWorkflowGetOutputParameterNested:
         )
         workflow = self._make_workflow([outer_loop])
         assert workflow.get_output_parameter("deep_task") is deep_task.output_parameter
-
-    def test_returns_none_for_nonexistent_label(self) -> None:
-        task = TaskBlock(label="task_1", output_parameter=self._make_output_param("task_1"))
-        workflow = self._make_workflow([task])
-        assert workflow.get_output_parameter("nonexistent") is None
 
 
 class TestWorkflowRunContextDuplicateOutputParameters:

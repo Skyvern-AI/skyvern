@@ -12,7 +12,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.pool import QueuePool
 
-from skyvern.forge.sdk.db._error_handling import db_operation, register_passthrough_exception
+from skyvern.forge.sdk.db._error_handling import (
+    db_operation,
+    register_passthrough_exception,
+    unique_violation_constraint,
+)
 from skyvern.forge.sdk.db._sentinels import _UNSET
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
@@ -64,15 +68,8 @@ register_passthrough_exception(SMSConfigHasActivePhoneNumbers)
 
 
 def _is_phone_number_unique_violation(error: IntegrityError) -> bool:
-    original: BaseException | None = error.orig
-    seen: set[int] = set()
-    while original is not None and id(original) not in seen:
-        seen.add(id(original))
-        diagnostic = getattr(original, "diag", None)
-        constraint_name = getattr(original, "constraint_name", None) or getattr(diagnostic, "constraint_name", None)
-        if constraint_name is not None:
-            return constraint_name == _PHONE_NUMBER_UNIQUE_INDEX
-        original = original.__cause__
+    if unique_violation_constraint(error) == _PHONE_NUMBER_UNIQUE_INDEX:
+        return True
     return str(error.orig) == _PHONE_NUMBER_SQLITE_UNIQUE_ERROR
 
 
@@ -262,6 +259,38 @@ class SMSRepository(BaseRepository):
                 return SMSConfig.model_validate(winner), winner_secret
             await session.refresh(row)
             return SMSConfig.model_validate(row), webhook_secret
+
+    @db_operation("rotate_manual_sms_config_secret")
+    async def rotate_manual_sms_config_secret(
+        self,
+        sms_config_id: str,
+        organization_id: str,
+        webhook_secret: str,
+        modified_before: datetime | None = None,
+    ) -> SMSConfig | None:
+        """Rotate a manual config's webhook token. Provider-signed modes are excluded in SQL: their secret is
+        still part of the inbound URL their numbers sign, so rotating one would reject its inbound messages."""
+        encrypted_webhook_secret = await encryptor.encrypt(webhook_secret, DEFAULT_ENCRYPT_METHOD)
+        async with self.Session() as session:
+            statement = select(OrganizationSMSConfigModel).where(
+                OrganizationSMSConfigModel.sms_config_id == sms_config_id,
+                OrganizationSMSConfigModel.organization_id == organization_id,
+                OrganizationSMSConfigModel.mode == "manual",
+                OrganizationSMSConfigModel.deleted_at.is_(None),
+            )
+            if modified_before is not None:
+                # A manual config row changes only when it is created, rotated or deleted, so a later modified_at
+                # is a token minted after the cutoff. Checked under the row lock, an owner's rotation cannot slip in.
+                statement = statement.where(OrganizationSMSConfigModel.modified_at < to_naive_utc(modified_before))
+            row = await session.scalar(statement.with_for_update())
+            if row is None:
+                return None
+            row.encrypted_webhook_secret = encrypted_webhook_secret
+            row.webhook_secret_encrypted_method = DEFAULT_ENCRYPT_METHOD.value
+            row.modified_at = naive_utc_now()
+            await session.commit()
+            await session.refresh(row)
+            return SMSConfig.model_validate(row)
 
     @db_operation("get_sms_config_with_secret")
     async def get_sms_config_with_secret(

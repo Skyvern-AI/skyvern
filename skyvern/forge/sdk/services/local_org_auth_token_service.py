@@ -14,7 +14,6 @@ from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.models import TokenPayload
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.services.org_auth_token_service import API_KEY_LIFETIME
 from skyvern.utils.env_paths import resolve_backend_env_path, resolve_frontend_env_path
 
 LOG = structlog.get_logger()
@@ -145,7 +144,7 @@ async def regenerate_local_api_key() -> tuple[str, str, str, str | None]:
         token_type=OrganizationAuthTokenType.api,
     )
 
-    api_key = security.create_access_token(org_id, expires_delta=API_KEY_LIFETIME)
+    api_key = security.create_access_token(org_id, expires_delta=security.API_KEY_LIFETIME)
     await app.DATABASE.organizations.create_org_auth_token(
         organization_id=org_id,
         token=api_key,

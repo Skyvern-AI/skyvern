@@ -65,7 +65,6 @@ def update_or_add_env_var(
             "GEMINI_API_KEY": "",
             "LLM_KEY": "",
             "SECONDARY_LLM_KEY": "",
-            "WORKFLOW_COPILOT_LITE_LLM_KEY": "",
             "BROWSER_STREAMING_MODE": "cdp",
             "BROWSER_TYPE": "chromium-headful",
             "MAX_SCRAPING_RETRIES": "0",
@@ -74,7 +73,6 @@ def update_or_add_env_var(
             "MAX_STEPS_PER_RUN": "50",
             "LOG_LEVEL": "INFO",
             "LITELLM_LOG": "CRITICAL",
-            "DATABASE_STRING": DEFAULT_POSTGRES_DATABASE_STRING,
             "PORT": "8000",
             "ANALYTICS_ID": "anonymous",
             "ENABLE_LOG_ARTIFACTS": "false",
@@ -87,33 +85,42 @@ def update_or_add_env_var(
     os.environ[key] = value
 
 
-def _configure_copilot_safety_model(
+def _configure_ember_safety_model(
     model_options: list[str],
     chosen_model: str,
     *,
     env_path: Path | str | None = None,
 ) -> None:
-    """Prompt for an explicit safety model while preserving an existing selection."""
-    console.print("\n[bold blue]--- Workflow Copilot Safety Model ---[/bold blue]")
+    """Offer an optional safety override while preserving saved and legacy selections."""
+    console.print("\n[bold blue]--- Ember Safety Model (optional) ---[/bold blue]")
     console.print(
-        "Copilot requires an explicitly configured model to screen messages for secrets. "
-        "You can select the same model as your main model."
+        "Use 'inherit' to keep Ember's main-model fallback. "
+        f"You can also explicitly select your primary model ({chosen_model})."
     )
     if env_path is None:
         backend_env_path = resolve_backend_env_path(for_write=True)
     else:
         backend_env_path = Path(env_path).expanduser()
-    safety_model_default = (
-        dotenv_values(backend_env_path).get("WORKFLOW_COPILOT_LITE_LLM_KEY")
-        or os.environ.get("WORKFLOW_COPILOT_LITE_LLM_KEY")
-        or chosen_model
+    existing_model = next(
+        (
+            values[model_key]
+            for values in (dotenv_values(backend_env_path), os.environ)
+            for model_key in ("EMBER_LITE_LLM_KEY", "WORKFLOW_COPILOT_LITE_LLM_KEY")
+            if model_key in values
+        ),
+        None,
     )
+    safety_model_default = existing_model or "inherit"
     safety_model = Prompt.ask(
-        "Choose a Copilot safety model by model key",
-        choices=list(dict.fromkeys([*model_options, safety_model_default])),
+        "Choose an Ember safety model by model key, or inherit",
+        choices=list(dict.fromkeys(["inherit", *model_options, safety_model_default])),
         default=safety_model_default,
     )
-    update_or_add_env_var("WORKFLOW_COPILOT_LITE_LLM_KEY", safety_model, env_path=backend_env_path)
+    update_or_add_env_var(
+        "EMBER_LITE_LLM_KEY",
+        "" if safety_model == "inherit" else safety_model,
+        env_path=backend_env_path,
+    )
 
 
 def setup_llm_providers(env_path: Path | str | None = None) -> None:
@@ -177,11 +184,16 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
             enabled_providers.append("anthropic")
             model_options.extend(
                 [
-                    "ANTHROPIC_CLAUDE5_OPUS",
                     "ANTHROPIC_CLAUDE5.5_OPUS",
                     "ANTHROPIC_CLAUDE5.5_SONNET",
+                    "ANTHROPIC_CLAUDE5_5_HAIKU",
+                    "ANTHROPIC_CLAUDE5_6_OPUS",
+                    "ANTHROPIC_CLAUDE5_6_SONNET",
+                    "ANTHROPIC_CLAUDE5_2_FABLE",
+                    "ANTHROPIC_CLAUDE5_OPUS",
                     "ANTHROPIC_CLAUDE5.1_FABLE",
                     "ANTHROPIC_CLAUDE5_FABLE",
+                    "ANTHROPIC_CLAUDE4.8_OPUS",
                     "ANTHROPIC_CLAUDE4.7_OPUS",
                     "ANTHROPIC_CLAUDE4.6_OPUS",
                     "ANTHROPIC_CLAUDE4.6_SONNET",
@@ -228,6 +240,9 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
                 [
                     "GEMINI_3.1_PRO",
                     "GEMINI_3.6_FLASH",
+                    "GEMINI_4_HYDROGEN",
+                    "GEMINI_4_NEON",
+                    "GEMINI_4_CARBON",
                     "GEMINI_3.5_FLASH",
                     "GEMINI_3.0_FLASH",
                     "GEMINI_3.5_FLASH_LITE",
@@ -290,7 +305,7 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
         chosen_model = model_options[int(chosen_model_idx) - 1]
         console.print(f"🎉 [bold green]Chosen LLM Model: {chosen_model}[/bold green]")
         set_env_var("LLM_KEY", chosen_model)
-        _configure_copilot_safety_model(model_options, chosen_model, env_path=env_path)
+        _configure_ember_safety_model(model_options, chosen_model, env_path=env_path)
         capture_setup_event(
             "llm-complete",
             success=True,

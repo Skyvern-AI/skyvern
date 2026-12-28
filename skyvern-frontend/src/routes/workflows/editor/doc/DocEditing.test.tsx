@@ -8,10 +8,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { useContext } from "react";
+import { useContext, useState } from "react";
 
 import { toast } from "@/components/ui/use-toast";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { AxiosError } from "axios";
 
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
@@ -46,17 +46,8 @@ vi.mock("@/components/ui/use-toast", async (importOriginal) => ({
   toast: vi.fn(),
 }));
 vi.mock("../hooks/useSaveWorkflow", () => ({ useSaveWorkflow: () => save }));
-vi.mock("./useDocRun", () => ({
-  useDocRun: () => ({
-    rowsLoaded: true,
-    runId: undefined,
-    run: undefined,
-    blocksByLabel: new Map(),
-    loopsByLabel: new Map(),
-    live: false,
-    blockRun: false,
-    unknownLabels: new Set(),
-  }),
+vi.mock("./useDocLatestRunCompleted", () => ({
+  useDocLatestRunCompleted: () => false,
 }));
 vi.mock("@/hooks/useIntegrationCatalogQuery", () => ({
   useIntegrationCatalogQuery: () => ({ data: catalogState.data }),
@@ -66,17 +57,21 @@ afterEach(() => {
   cleanup();
   save.mockClear();
   catalogState.data = undefined;
-  useCopilotActionStore.setState({ pendingGoalChanges: [] });
+  useEmberActionStore.setState({ pendingGoalChanges: [] });
   useWorkflowHistoryAccessStore.getState().reset();
   useWorkflowSnapshotStore.getState().clearSnapshot();
-  useWorkflowHasChangesStore.setState({ hasChanges: false });
+  useWorkflowHasChangesStore.setState({
+    hasChanges: false,
+    baseVersions: {},
+    getSaveData: () => null,
+  });
   useWorkflowYamlEditorStore.setState({ editorOwner: null, pendingSaves: {} });
   useDocSaveFailureStore.setState({ failures: {} });
 });
 
 describe("Doc edit bar row", () => {
-  test("an idle bar reserves its phone row only when it floats", () => {
-    const { container, rerender } = render(<DocEditBar floating />);
+  test("an idle bar keeps its phone row only when the doc reserves it", () => {
+    const { container, rerender } = render(<DocEditBar reserve />);
     expect(container.querySelector('[aria-hidden="true"]')).toBeTruthy();
     rerender(<DocEditBar />);
     expect(container.querySelector('[aria-hidden="true"]')).toBe(null);
@@ -86,7 +81,7 @@ describe("Doc edit bar row", () => {
 describe("Doc Save", () => {
   test("asks about a new Goal that isn't applied before saving", () => {
     useWorkflowHasChangesStore.setState({ hasChanges: true });
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       pendingGoalChanges: [
         { label: "read_total", goal: "Read the total", previousGoal: "Old" },
       ],
@@ -108,18 +103,76 @@ describe("Doc Save", () => {
     expect(save).toHaveBeenCalledTimes(1);
   });
 
-  test("Cmd+S saves the Doc and keeps the browser's own save out", () => {
-    useWorkflowHasChangesStore.setState({ hasChanges: true });
-    render(<DocEditBar />);
+  test.each([
+    { name: "existing changes", hasChanges: true, expectedSave: true },
+    {
+      name: "changes after another saver",
+      hasChanges: true,
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+    },
+    {
+      name: "no owner marker",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "stale base",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 2,
+    },
+    { name: "already saved", viewerHasSaved: true, baseVersion: 1 },
+    { name: "null hint", viewerHasSaved: null, baseVersion: 1 },
+    { name: "missing hint", baseVersion: 1 },
+  ])(
+    "Cmd+S with $name",
+    ({
+      hasChanges = false,
+      viewerHasSaved,
+      savedByAnotherPerson,
+      baseVersion,
+      expectedSave = false,
+    }) => {
+      let saved = false;
+      save.mockImplementationOnce(async () => {
+        saved = true;
+      });
+      useWorkflowHasChangesStore.setState({
+        hasChanges,
+        baseVersions: baseVersion === undefined ? {} : { wpid_1: baseVersion },
+        getSaveData: () =>
+          ({
+            workflow: {
+              workflow_permanent_id: "wpid_1",
+              version: 1,
+              viewer_has_saved: viewerHasSaved,
+              saved_by_another_person: savedByAnotherPerson,
+            },
+          }) as never,
+      });
+      render(<DocEditBar />);
 
-    const proceeded = fireEvent.keyDown(document.body, {
-      key: "s",
-      metaKey: true,
-    });
+      const proceeded = fireEvent.keyDown(document.body, {
+        key: "s",
+        metaKey: true,
+      });
 
-    expect(proceeded).toBe(false);
-    expect(save).toHaveBeenCalledTimes(1);
-  });
+      expect(proceeded).toBe(false);
+      expect(saved).toBe(expectedSave);
+      save.mockReset();
+    },
+  );
 
   test("a failed save says why, keeps the edit and offers Try again", async () => {
     useWorkflowYamlEditorStore.setState({
@@ -225,7 +278,7 @@ describe("Doc Save", () => {
       contentDirty: false,
     });
     useWorkflowHistoryAccessStore.setState({ canRedo: true });
-    render(<DocEditBar floating />);
+    render(<DocEditBar />);
 
     await waitFor(() => expect(screen.getByText("Saved")).toBeTruthy());
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
@@ -669,5 +722,123 @@ describe("@ in a loop's list", () => {
         "{{ extraction_1_output.extracted_information.titles }}",
     });
     expect(docStepProblems(current.nodes).has(loopId)).toBe(false);
+  });
+});
+
+describe("a step's long text while it is edited", () => {
+  // The view and the read-only span measure by their text; the editing span measures `editingLines` lines.
+  let viewLines = 5;
+  let editingLines = 5;
+  beforeEach(() => {
+    Object.defineProperty(HTMLSpanElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLSpanElement) {
+        return (
+          (this.getAttribute("contenteditable") ? editingLines : viewLines) *
+          24.8
+        );
+      },
+    });
+  });
+  afterEach(() => {
+    // @ts-expect-error removing the jsdom layout stub restores the prototype's own getter
+    delete HTMLSpanElement.prototype.scrollHeight;
+  });
+  function Line({
+    autoFocus = false,
+    editable = true,
+    stayFolded = false,
+  }: {
+    autoFocus?: boolean;
+    editable?: boolean;
+    stayFolded?: boolean;
+  }) {
+    const [open, setOpen] = useState(false);
+    const [value, setValue] = useState("");
+    return (
+      <DocEditableLine
+        value={value}
+        editable={editable}
+        autoFocus={autoFocus}
+        multiline
+        label="new_step navigationGoal"
+        collapse={{
+          open,
+          setOpen: stayFolded ? () => {} : setOpen,
+          name: "new_step",
+        }}
+        onChange={setValue}
+      />
+    );
+  }
+  const line = () =>
+    screen.getByRole("textbox", { name: "new_step navigationGoal" });
+
+  test("a line that starts in editing opens its text, so typing past three lines never folds it, editing or after", () => {
+    viewLines = editingLines = 5;
+    render(<Line autoFocus />);
+    expect(line().getAttribute("contenteditable")).toBe("plaintext-only");
+    expect(line().style.overflow).toBe("");
+    fireEvent.blur(line());
+    expect(line().getAttribute("contenteditable")).toBeNull();
+    expect(line().style.overflow).toBe("");
+    expect(
+      screen
+        .getByRole("button", { name: /^Show less/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+
+  test("the editing line is never clamped, even while its text is folded", () => {
+    viewLines = editingLines = 5;
+    render(<Line stayFolded />);
+    expect(line().style.overflow).toBe("hidden");
+    fireEvent.focus(line());
+    expect(line().getAttribute("contenteditable")).toBe("plaintext-only");
+    expect(line().style.overflow).toBe("");
+    expect(screen.getByRole("button", { name: /^Show more/ })).toBeTruthy();
+  });
+
+  test("only the view decides the control: a view that fits shows none while editing, one that overflows keeps it", () => {
+    viewLines = 2;
+    editingLines = 4;
+    render(<Line />);
+    fireEvent.focus(line());
+    expect(line().getAttribute("contenteditable")).toBe("plaintext-only");
+    expect(screen.queryByRole("button", { name: /^Show/ })).toBeNull();
+    fireEvent.blur(line());
+    expect(screen.queryByRole("button", { name: /^Show/ })).toBeNull();
+    cleanup();
+
+    viewLines = 5;
+    editingLines = 2;
+    render(<Line />);
+    fireEvent.focus(line());
+    expect(screen.getByRole("button", { name: /^Show less/ })).toBeTruthy();
+  });
+
+  test("Show less keeps focus while the Doc locks and unlocks", () => {
+    viewLines = editingLines = 5;
+    function Lockable() {
+      const [editable, setEditable] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setEditable(!editable)}>
+            lock
+          </button>
+          <Line editable={editable} />
+        </>
+      );
+    }
+    render(<Lockable />);
+    fireEvent.focus(line());
+    fireEvent.blur(line());
+    const control = screen.getByRole("button", { name: /^Show less/ });
+    act(() => control.focus());
+    fireEvent.click(screen.getByRole("button", { name: "lock" }));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(document.activeElement).toBe(control);
+    fireEvent.click(screen.getByRole("button", { name: "lock" }));
+    expect(document.activeElement).toBe(control);
   });
 });

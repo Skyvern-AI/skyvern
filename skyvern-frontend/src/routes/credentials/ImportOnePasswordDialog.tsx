@@ -198,7 +198,7 @@ function ImportOnePasswordDialog({ trigger }: Props) {
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent className="ph-no-capture max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent className="ph-no-capture max-h-[85vh] overflow-y-auto max-md:px-4 max-md:[overflow-wrap:anywhere] sm:max-w-2xl max-md:[&_.text-xs]:text-[13px] max-md:[&_[role=checkbox]]:relative max-md:[&_[role=checkbox]]:after:absolute max-md:[&_[role=checkbox]]:after:-inset-3">
         <DialogHeader>
           <DialogTitle>Import from 1Password</DialogTitle>
           <DialogDescription>
@@ -210,7 +210,7 @@ function ImportOnePasswordDialog({ trigger }: Props) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-sm font-medium">Target folder</p>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs text-muted-foreground max-md:hidden">
               {targetFolder?.title ?? "No folder"}
             </p>
           </div>
@@ -218,8 +218,14 @@ function ImportOnePasswordDialog({ trigger }: Props) {
             currentFolderId={targetFolder?.folder_id ?? null}
             onFolderSelect={setTargetFolder}
             trigger={
-              <Button variant="outline" size="sm">
-                {targetFolder?.title ?? "No folder"}
+              <Button
+                variant="outline"
+                size="sm"
+                className="max-md:h-11 max-md:w-full max-md:text-sm"
+              >
+                <span className="max-md:truncate md:contents">
+                  {targetFolder?.title ?? "No folder"}
+                </span>
               </Button>
             }
           />
@@ -334,7 +340,7 @@ function ImportOnePasswordDialog({ trigger }: Props) {
                             }
                           />
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate text-sm font-medium">
+                            <span className="block truncate text-sm font-medium max-md:whitespace-normal">
                               {item.title}
                             </span>
                             <span className="text-xs text-muted-foreground">
@@ -389,7 +395,7 @@ function ImportOnePasswordDialog({ trigger }: Props) {
           </section>
         )}
 
-        <DialogFooter className="flex-row items-center justify-between sm:justify-between">
+        <DialogFooter className="flex-row items-center justify-between max-md:flex-col sm:justify-between max-md:[&>button]:w-full">
           <span className="text-xs text-muted-foreground">
             {selectedItems.length} selected
             {selectedItems.length === ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT &&

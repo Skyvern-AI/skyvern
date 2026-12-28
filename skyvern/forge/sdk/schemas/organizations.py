@@ -53,6 +53,9 @@ class OrganizationAuthTokenBase(BaseModel):
     organization_id: str
     token_type: OrganizationAuthTokenType
     valid: bool
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    key_lookup_digest: str | None = Field(default=None, exclude=True)
     created_at: datetime
     modified_at: datetime
 
@@ -72,6 +75,9 @@ class OrganizationAuthTokenMetadata(OrganizationAuthTokenBase):
             organization_id=token.organization_id,
             token_type=token.token_type,
             valid=token.valid,
+            expires_at=token.expires_at,
+            last_used_at=token.last_used_at,
+            key_lookup_digest=token.key_lookup_digest,
             created_at=token.created_at,
             modified_at=token.modified_at,
         )

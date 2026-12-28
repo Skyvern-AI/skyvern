@@ -8,7 +8,7 @@ or the console log.
 Downloads are browser-level in CDP: ``Browser.downloadWillBegin`` and ``Browser.downloadProgress``
 arrive with no session id, so they are subscribed once on the connection and routed to a page by the
 frame id they carry. Chrome names the artifact by GUID rather than by filename, which is why the
-suggested name is carried separately and why the existing listener re-adds the extension.
+suggested name is carried separately and why the existing listener renames the file.
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from skyvern.webeye.skycdp.errors import CdpError
+from skyvern.webeye.skycdp.facade.elements import SET_INPUT_FILE_PAYLOADS_JS, InputFiles, encode_file_payloads
+from skyvern.webeye.skycdp.facade.evaluation import evaluate
 
 if TYPE_CHECKING:
     from skyvern.webeye.skycdp.connection import CdpConnection, CdpSession
@@ -114,9 +116,15 @@ class FileChooser:
         """
         return self._multiple
 
-    async def set_files(self, files: str | list[str], *, timeout: float | None = None) -> None:
+    async def set_files(self, files: InputFiles, *, timeout: float | None = None) -> None:
         # Playwright's signature has `timeout` and production passes it; one CDP call has nothing to time out.
-        paths = [files] if isinstance(files, str) else list(files)
+        items = list(files) if isinstance(files, (list, tuple)) else [files]
+        encoded = encode_file_payloads(items)
+        if encoded is not None:
+            resolved = await self._session.send("DOM.resolveNode", {"backendNodeId": self._backend_node_id})
+            await evaluate(self._session, SET_INPUT_FILE_PAYLOADS_JS, encoded, object_id=resolved["object"]["objectId"])
+            return
+        paths = [str(item) for item in items]
         missing = [path for path in paths if not Path(path).is_file()]
         if missing:
             raise CdpError(f"cannot upload files that do not exist: {missing}")

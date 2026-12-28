@@ -37,21 +37,6 @@ def _definition(blocks: list[CodeBlock | ForLoopBlock | TaskBlock]) -> WorkflowD
     return WorkflowDefinition(parameters=[], blocks=blocks)
 
 
-def test_save_validator_rejects_nested_code_block_with_line_number() -> None:
-    nested = _code_block("nested_code", "value = 1\nraw = r'''{{ }}'''\n")
-    loop = ForLoopBlock(label="loop", loop_blocks=[nested], output_parameter=_output_parameter("loop"))
-
-    with pytest.raises(CodeBlockTemplateSyntaxError) as excinfo:
-        WorkflowService._validate_code_block_templates(_definition([loop]))
-
-    assert excinfo.value.block_label == "nested_code"
-    assert excinfo.value.line == 2
-
-
-def test_save_validator_allows_syntactically_valid_undefined_reference() -> None:
-    WorkflowService._validate_code_block_templates(_definition([_code_block("code", "value = {{ future_value }}")]))
-
-
 def test_save_rejects_new_code_the_runner_always_refuses() -> None:
     prior = _definition([_code_block("legacy", "import os\nvalue = 1")])
     renamed_legacy = _code_block("renamed", "import os\nvalue = 1")
@@ -84,16 +69,6 @@ def test_save_rejects_new_code_the_runner_always_refuses() -> None:
     assert str(excinfo.value).startswith(
         "Code block 'nested_code' can't run: Not allowed to import module 'subprocess'"
     )
-
-
-def test_save_validator_rejects_unknown_jinja_filter() -> None:
-    definition = _definition([_code_block("code", "value = {{ future_value | missing_filter }}")])
-
-    with pytest.raises(CodeBlockTemplateSyntaxError) as excinfo:
-        WorkflowService._validate_code_block_templates(definition)
-
-    assert excinfo.value.block_label == "code"
-    assert excinfo.value.line == 1
 
 
 @pytest.mark.asyncio

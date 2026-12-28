@@ -1,10 +1,19 @@
 import abc
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from fastapi import BackgroundTasks, Request
 
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun
+
+
+@dataclass(frozen=True)
+class CredentialProfileCreation:
+    credential_id: str
+    expected_browser_profile_id: str | None
+    expected_credential_modified_at: datetime | None = None
 
 
 class AsyncExecutor(abc.ABC):
@@ -67,19 +76,6 @@ class AsyncExecutor(abc.ABC):
         max_steps_override: int | str | None,
         browser_session_id: str | None,
         max_iterations_override: int | str | None = None,
-        **kwargs: dict,
-    ) -> None:
-        pass
-
-    @abc.abstractmethod
-    async def execute_script(
-        self,
-        request: Request | None,
-        script_id: str,
-        organization_id: str,
-        parameters: dict[str, Any] | None = None,
-        workflow_run_id: str | None = None,
-        background_tasks: BackgroundTasks | None = None,
         **kwargs: dict,
     ) -> None:
         pass

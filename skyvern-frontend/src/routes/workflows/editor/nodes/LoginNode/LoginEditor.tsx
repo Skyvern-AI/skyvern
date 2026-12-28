@@ -21,7 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { ModelSelector } from "@/components/ModelSelector";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
@@ -37,7 +37,6 @@ import { useIsFirstBlockInWorkflow } from "../../hooks/useIsFirstNodeInWorkflow"
 import { type AppNode } from "..";
 import { parameterIsSkyvernCredential } from "../../types";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
-import { DisableCache } from "../DisableCache";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { LoginBlockCredentialSelector } from "./LoginBlockCredentialSelector";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
@@ -372,19 +371,12 @@ function LoginEditorBody({
                 />
               </div>
               <Separator />
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                </div>
-                <RunEngineSelector
-                  value={data.engine}
-                  onChange={(value) => update({ engine: value })}
-                  className="nopan w-52 text-xs"
-                  availableEngines={availableEngines}
-                />
-              </div>
+              <BlockEngineRow
+                value={data.engine}
+                onChange={(value) => update({ engine: value })}
+                className="nopan w-52 text-xs"
+                availableEngines={availableEngines}
+              />
               <div className="flex items-center justify-between">
                 <div className="flex gap-2">
                   <Label className="text-xs font-normal text-tertiary-foreground">
@@ -464,13 +456,6 @@ function LoginEditorBody({
                 }
                 onIncludeActionHistoryInVerificationChange={(checked) =>
                   update({ includeActionHistoryInVerification: checked })
-                }
-              />
-              <DisableCache
-                disableCache={data.disableCache}
-                editable={editable}
-                onDisableCacheChange={(disableCache) =>
-                  update({ disableCache })
                 }
               />
               <IgnoreWorkflowSystemPrompt

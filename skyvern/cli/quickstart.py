@@ -597,8 +597,6 @@ def _handle_postgres_container_conflict() -> None:
 
 def _configure_local_browser_streaming_defaults() -> None:
     """Enable local browser streaming for self-hosted quickstart paths."""
-    from dotenv import set_key
-
     from skyvern.cli.llm_setup import update_or_add_env_var
 
     update_or_add_env_var("BROWSER_STREAMING_MODE", "cdp")
@@ -611,9 +609,6 @@ def _configure_local_browser_streaming_defaults() -> None:
         frontend_env.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(frontend_example, frontend_env)
         console.print("✅ [green]Created skyvern-frontend/.env from .env.example[/green]")
-
-    if frontend_env.exists():
-        set_key(str(frontend_env), "VITE_BROWSER_STREAMING_MODE", "cdp", quote_mode="never")
 
 
 _LOCALHOST_DB_RE = re.compile(r"^\s*(?:export\s+)?DATABASE_STRING\s*=.*@localhost[/:\"]", re.IGNORECASE)

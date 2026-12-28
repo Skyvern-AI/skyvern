@@ -85,7 +85,7 @@ def test_block_explicit_llm_key_wins_over_org_default(monkeypatch: pytest.Monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
-    ["gemini-3.0-flash", "gemini-3-pro-preview"],
+    ["gemini-3.0-flash", "gemini-3-pro-preview", "azure/gpt-6.2-sol", "azure/gpt-6.1-terra"],
 )
 async def test_text_prompt_block_uses_selected_model(monkeypatch, model_name):
     # Reset SettingsManager to base settings so cloud overrides from earlier tests don't leak

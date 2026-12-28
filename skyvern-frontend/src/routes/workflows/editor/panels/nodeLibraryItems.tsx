@@ -145,7 +145,7 @@ export const nodeLibraryItems: Array<{
       />
     ),
     title: "Send Email Block",
-    description: "Send email notifications",
+    description: "Send from Skyvern or a Gmail account",
   },
   {
     nodeType: "loop",
@@ -221,7 +221,7 @@ export const nodeLibraryItems: Array<{
       />
     ),
     title: "Cloud Storage Block",
-    description: "Upload files to storage",
+    description: "Save files to Drive, S3, Azure or SFTP",
   },
   {
     nodeType: "fileDownload",
@@ -255,6 +255,17 @@ export const nodeLibraryItems: Array<{
     ),
     title: "Terminate Block",
     description: "End the run as terminated with a reason",
+  },
+  {
+    nodeType: "computerUse",
+    icon: (
+      <WorkflowBlockIcon
+        workflowBlockType={WorkflowBlockTypes.ComputerUse}
+        className="size-6"
+      />
+    ),
+    title: "Computer Use",
+    description: "Control a desktop machine's apps",
   },
   {
     nodeType: "agentStep",
@@ -298,7 +309,7 @@ export const nodeLibraryItems: Array<{
       />
     ),
     title: "Print Page Block",
-    description: "Print current page to PDF",
+    description: "Save the current page as a PDF or a screenshot (PNG)",
   },
   {
     nodeType: "pdfFill",
@@ -382,15 +393,18 @@ export const nodeLibraryItems: Array<{
 
 export function availableNodeLibraryItems({
   agentBlockEnabled = false,
+  computerUseEnabled = false,
   integrationCatalog,
 }: {
   agentBlockEnabled?: boolean;
+  computerUseEnabled?: boolean;
   integrationCatalog?: readonly IntegrationCatalogEntry[];
 } = {}) {
   return nodeLibraryItems.filter(
     (item) =>
       (enableCodeBlock || item.nodeType !== "codeBlock") &&
       (agentBlockEnabled || item.nodeType !== "agentStep") &&
+      (computerUseEnabled || item.nodeType !== "computerUse") &&
       (item.nodeType !== "powerBIQuery" ||
         integrationCatalog?.some(
           (entry) => entry.id === "powerbi" && entry.status === "live",

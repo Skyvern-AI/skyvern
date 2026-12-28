@@ -1,8 +1,12 @@
 import type { Node } from "@xyflow/react";
-import { debuggableWorkflowBlockTypes } from "@/routes/workflows/types/workflowTypes";
+import {
+  debuggableWorkflowBlockTypes,
+  type PrintPageCaptureFormat,
+} from "@/routes/workflows/types/workflowTypes";
 import { NodeBaseData } from "../types";
 
 export type PrintPageNodeData = NodeBaseData & {
+  captureFormat: PrintPageCaptureFormat;
   includeTimestamp: boolean;
   customFilename: string;
   format: string;
@@ -19,6 +23,7 @@ export const printPageNodeDefaultData: PrintPageNodeData = {
   continueOnFailure: false,
   editable: true,
   model: null,
+  captureFormat: "pdf",
   includeTimestamp: true,
   customFilename: "",
   format: "A4",

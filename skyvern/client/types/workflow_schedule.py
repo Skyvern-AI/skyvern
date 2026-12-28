@@ -24,6 +24,16 @@ class WorkflowSchedule(UniversalBaseModel):
     temporal_schedule_id: typing.Optional[str] = None
     name: typing.Optional[str] = None
     description: typing.Optional[str] = None
+    pause_on_credits_exhausted: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there.
+    """
+
+    created_by: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Who the schedule runs as; null for schedules created before owners were recorded.
+    """
+
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

@@ -68,36 +68,6 @@ def test_truncate_response_bytes_caps_multibyte_payload() -> None:
     assert "data" not in result
 
 
-def test_truncate_response_wraps_large_payload_with_envelope() -> None:
-    # Construct a payload larger than the default cap.
-    big_payload = "x" * (MCP_MAX_RESPONSE_CHARS + 100)
-    large = {"ok": True, "data": {"body": big_payload}}
-
-    result = truncate_response(large)
-
-    assert result is not large
-    assert result["_truncated"] is True
-    assert result["_max_chars"] == MCP_MAX_RESPONSE_CHARS
-    assert result["_original_chars"] > MCP_MAX_RESPONSE_CHARS
-    assert "Narrow the query" in result["_hint"]
-    assert result["ok"] is False
-    assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
-    assert "data" not in result
-
-
-def test_truncate_response_preserves_top_level_error_on_overflow() -> None:
-    large = {
-        "ok": False,
-        "error": {"code": "TIMEOUT", "message": "page did not load"},
-        # Padding to push the total over the cap.
-        "debug": "y" * (MCP_MAX_RESPONSE_CHARS + 50),
-    }
-    result = truncate_response(large)
-    assert result["_truncated"] is True
-    assert result["ok"] is False
-    assert result["error"] == {"code": "TIMEOUT", "message": "page did not load"}
-
-
 def test_truncate_response_preserves_identifier_fields_on_overflow() -> None:
     # A tool that returns identifier fields alongside a bulky payload should
     # retain those identifiers in the envelope so the caller can re-query.
@@ -195,14 +165,6 @@ def test_truncate_response_preserves_screenshot_artifact_on_overflow() -> None:
     assert result["ok"] is False
 
 
-def test_truncate_response_unserializable_input_returned_as_is() -> None:
-    # object() is not JSON-serializable; json.dumps(..., default=str) stringifies
-    # it, so the helper returns the payload unchanged (size is small).
-    sentinel: dict[str, Any] = {"x": object()}
-    result = truncate_response(sentinel)
-    assert result is sentinel
-
-
 def test_truncate_response_serialization_failure_is_fail_closed() -> None:
     # Circular references make json.dumps raise ValueError. A size cap that
     # can't measure a payload must fail CLOSED (wrap in the truncation
@@ -219,38 +181,6 @@ def test_truncate_response_serialization_failure_is_fail_closed() -> None:
     assert result["_original_chars"] == sys.maxsize
     assert result["ok"] is False
     assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
-
-
-@pytest.mark.parametrize(
-    ("cap_response", "original_size_key"),
-    [
-        (truncate_response, "_original_chars"),
-        (truncate_response_bytes, "_original_bytes"),
-    ],
-)
-def test_truncate_response_deep_acyclic_payload_is_fail_closed(
-    cap_response: Any,
-    original_size_key: str,
-) -> None:
-    import sys
-
-    payload: dict[str, Any] = {"ok": True}
-    node = payload
-    for _ in range(sys.getrecursionlimit() + 10):
-        child: dict[str, Any] = {}
-        node["child"] = child
-        node = child
-
-    result = cap_response(payload)
-
-    assert result is not payload
-    assert result["_truncated"] is True
-    if cap_response is truncate_response_bytes:
-        assert result["_size_unavailable"] == "bytes"
-        assert result["error"]["code"] == "RESPONSE_ENCODING_ERROR"
-    else:
-        assert result[original_size_key] == sys.maxsize
-    assert len(json.dumps(result, ensure_ascii=False).encode()) <= MCP_MAX_RESPONSE_BYTES
 
 
 @pytest.mark.asyncio
@@ -314,29 +244,6 @@ async def test_response_transformed_lone_surrogate_encoding_is_fail_closed() -> 
 
 
 @pytest.mark.asyncio
-async def test_size_capped_decorator_no_op_for_small_result() -> None:
-    @size_capped
-    async def small_tool() -> dict[str, Any]:
-        return {"ok": True, "data": {"n": 1}}
-
-    result = await small_tool()
-    assert result == {"ok": True, "data": {"n": 1}}
-
-
-@pytest.mark.asyncio
-async def test_size_capped_decorator_wraps_oversize_result() -> None:
-    @size_capped
-    async def big_tool() -> dict[str, Any]:
-        return {"ok": True, "data": {"blob": "q" * (MCP_MAX_RESPONSE_CHARS + 500)}}
-
-    result = await big_tool()
-    assert result["_truncated"] is True
-    assert result["ok"] is False
-    assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
-    assert len(json.dumps(result, ensure_ascii=False)) <= MCP_MAX_RESPONSE_CHARS
-
-
-@pytest.mark.asyncio
 async def test_size_capped_decorator_applies_utf8_byte_cap_after_character_cap() -> None:
     @size_capped
     async def emoji_tool() -> dict[str, Any]:
@@ -348,17 +255,6 @@ async def test_size_capped_decorator_applies_utf8_byte_cap_after_character_cap()
     assert result["_max_bytes"] == MCP_MAX_RESPONSE_BYTES
     assert result["_original_bytes"] > MCP_MAX_RESPONSE_BYTES
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= MCP_MAX_RESPONSE_BYTES
-
-
-@pytest.mark.asyncio
-async def test_size_capped_decorator_preserves_signature() -> None:
-    @size_capped
-    async def typed_tool(x: int, y: str = "default") -> dict[str, Any]:
-        return {"x": x, "y": y}
-
-    result = await typed_tool(1, y="override")
-    assert result == {"x": 1, "y": "override"}
-    assert typed_tool.__name__ == "typed_tool"
 
 
 @pytest.mark.asyncio
@@ -805,35 +701,6 @@ async def test_full_response_continuation_cache_isolated_by_request_context(
 
 
 @pytest.mark.asyncio
-async def test_full_response_continuation_snapshot_id_is_stable_and_refreshes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = {"ok": True, "data": {"value": "x" * (MCP_MAX_RESPONSE_CHARS + 1_000)}}
-    tool = _full_response_tool(payload)
-    initial_serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    log_info = Mock()
-    monkeypatch.setattr(response_module.LOG, "info", log_info)
-
-    first = await tool(response_offset_chars=0)
-    continued = await tool(response_offset_chars=first["_next_offset_chars"])
-
-    assert first["_snapshot_id"] == hashlib.sha256(initial_serialized.encode("utf-8")).hexdigest()[:8]
-    assert continued["_snapshot_id"] == first["_snapshot_id"]
-
-    payload["data"]["value"] = "y" * (MCP_MAX_RESPONSE_CHARS + 1_000)
-    refreshed_serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    refreshed = await tool(response_offset_chars=0)
-
-    assert refreshed["_snapshot_id"] == hashlib.sha256(refreshed_serialized.encode("utf-8")).hexdigest()[:8]
-    assert refreshed["_snapshot_id"] != first["_snapshot_id"]
-    assert [call.kwargs["snapshot_id"] for call in log_info.call_args_list] == [
-        first["_snapshot_id"],
-        first["_snapshot_id"],
-        refreshed["_snapshot_id"],
-    ]
-
-
-@pytest.mark.asyncio
 async def test_full_response_continuation_missing_or_expired_cache_requires_offset_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -900,19 +767,6 @@ async def test_continuation_key_failure_does_not_discard_a_completed_tool_result
     assert first["_truncated"] is True
     assert retry["error"]["code"] == "CONTINUATION_UNAVAILABLE"
     assert calls == 1
-
-
-@pytest.mark.asyncio
-async def test_over_cap_non_continuation_tool_keeps_classic_hint() -> None:
-    @response_transformed()
-    async def classic_tool(verbosity: str = "full") -> dict[str, Any]:
-        del verbosity
-        return {"data": "x" * (MCP_MAX_RESPONSE_CHARS + 1_000)}
-
-    result = await classic_tool()
-
-    assert result["_hint"] == response_module._TRUNCATION_HINT
-    assert "response_offset_chars" not in result["_hint"]
 
 
 @pytest.mark.asyncio

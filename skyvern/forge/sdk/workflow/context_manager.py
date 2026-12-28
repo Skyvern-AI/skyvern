@@ -1,12 +1,16 @@
 import asyncio
 import copy
 import difflib
+import functools
 import json
 import os
 import re
 import string
+import threading
+import weakref
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,9 +18,9 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self, overload
 
 import structlog
+from cachetools import TTLCache
 from jinja2 import Template, TemplateError
 from jinja2 import meta as jinja2_meta
-from jinja2.sandbox import SandboxedEnvironment
 from onepassword import ItemFieldType
 
 from skyvern.config import settings
@@ -42,12 +46,13 @@ from skyvern.forge import app
 from skyvern.forge.failure_classifier import without_output_only_labels
 from skyvern.forge.sdk.api.aws import AsyncAWSClient
 from skyvern.forge.sdk.api.azure import AsyncAzureVaultClient
+from skyvern.forge.sdk.api.files import _sibling_filename, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.credential_site_policy import LoginSite
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunStatus
 from skyvern.forge.sdk.schemas.credentials import CredentialVaultType, PasswordCredential
+from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.services.bitwarden import (
     BitwardenConstants,
     BitwardenItemSecret,
@@ -85,6 +90,7 @@ from skyvern.forge.sdk.workflow.exceptions import (
 )
 from skyvern.forge.sdk.workflow.models._jinja import _JSON_TYPE_MARKER
 from skyvern.forge.sdk.workflow.models.parameter import (
+    BITWARDEN_AWS_KEY_DEFAULTS,
     PARAMETER_TYPE,
     PLATFORM_SMTP_AWS_KEYS,
     AWSSecretParameter,
@@ -100,26 +106,46 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
+    is_secret_input_parameter,
 )
 from skyvern.forge.sdk.workflow.page_derived_templates import RootClass, classify_roots
+from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_envelope
 from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.phone_validation import looks_like_phone_identifier, normalize_identifier
+from skyvern.utils.redacted_input_values import (
+    MAX_REDACTED_VALUES_PER_RUN,
+    longest_redacted_values,
+    redacted_value_leaves,
+)
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
     collect_redactable_secret_values,
+    collect_secret_values_at_any_length,
     is_redactable_secret_value,
 )
 from skyvern.utils.strings import canonical_uuid_or_original, generate_random_string, normalize_dns_name
-from skyvern.utils.templating import get_jinja_template_variable_roots, get_missing_variables
+from skyvern.utils.templating import (
+    WorkflowSandboxedEnvironment,
+    get_jinja_template_variable_roots,
+    get_missing_variables,
+)
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import SendEmailBlock
     from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRunParameter
+    from skyvern.webeye.browser_artifacts import DownloadBinding
+    from skyvern.webeye.browser_state import BrowserState
 
 LOG = structlog.get_logger()
+
+
+def file_url_of(value: object) -> str | None:
+    url = value.get("s3uri") if isinstance(value, dict) else value
+    return (url.strip() or None) if isinstance(url, str) else None
 
 
 def _is_platform_smtp_aws_key(aws_key: str, expected_key: str | None = None) -> bool:
@@ -210,7 +236,7 @@ def _platform_email_parameter_usage(
                 return "denied"
         excluded_fields = {"loop_blocks"}
         if isinstance(block, SendEmailBlock):
-            if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+            if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                 excluded_fields.update(PLATFORM_SMTP_AWS_KEYS)
             else:
                 for field, smtp_parameter in _platform_smtp_bindings(block, definition.parameters).items():
@@ -259,7 +285,7 @@ class BlockOutcome:
     failure_reason: str | None
 
 
-jinja_sandbox_env = SandboxedEnvironment()
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 RANDOM_SECRET_ID_PREFIX = "placeholder_"
 
@@ -282,6 +308,15 @@ NON_SECRET_CREDENTIAL_FIELDS = frozenset({"card_brand"})
 # Secrets shorter than this mask only on exact whole-string match: substring-replacing a short
 # value (a CVV, a 2-digit expiry) corrupts unrelated scalars such as timestamp milliseconds.
 SECRET_SUBSTRING_MIN_LENGTH = 5
+
+# `placeholder_<random>_<field>` is a field of a saved credential. The fields left out only describe the login or card,
+# and a short value of one is ordinary text elsewhere in a stored file.
+_SAVED_SECRET_ID_RE = re.compile(
+    rf"{RANDOM_SECRET_ID_PREFIX}[^_]+_"
+    r"(?!(?:username|type|totp_identifier|secret_label|card_exp.*|card_holder_name|billing_.*)(?:_\d+)?\Z).+"
+)
+# A CVV is three digits.
+_MIN_SAVED_CREDENTIAL_VALUE_LENGTH = 3
 
 # Credential fields whose plaintext must never be legible in a stored screenshot or recording, so
 # they are visually masked regardless of the workflow's Mask Secrets opt-in. Expiry, cardholder
@@ -311,6 +346,13 @@ def resolve_credential_parameter_binding(
     if not credential_id:
         raise InvalidCredentialId(credential_id)
     return credential_id
+
+
+def is_azure_login_left_empty(
+    parameter: AzureVaultCredentialParameter, resolve: Callable[[str | None], object]
+) -> bool:
+    """Whether the run names none of the login's secrets, so it starts without that login."""
+    return not any(resolve(key) for key in (parameter.username_key, parameter.password_key, parameter.totp_secret_key))
 
 
 _BROAD_DERIVED_SPAN_CHARS = 1024
@@ -361,16 +403,34 @@ def _diff_spans(rendered: str, alternate: str, window: int) -> tuple[tuple[int, 
     )
 
 
-def _swap_secret(value: Any, secret: str, canary: str) -> Any:
+def _swap_secret(value: Any, secret: str, canary: str, ancestors: frozenset[int] = frozenset()) -> Any:
     if isinstance(value, str):
         return value.replace(secret, canary)
-    if isinstance(value, Mapping):
-        return {_swap_secret(key, secret, canary): _swap_secret(item, secret, canary) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_swap_secret(item, secret, canary) for item in value]
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in ancestors:
+            # Raise instead of recursing to the interpreter's limit, where any finalizer a garbage collection runs
+            # overflows too. The caller fails closed on this error.
+            raise ValueError("Template data contains a reference cycle")
+        ancestors = ancestors | {id(value)}
+        if isinstance(value, Mapping):
+            return {
+                _swap_secret(key, secret, canary, ancestors): _swap_secret(item, secret, canary, ancestors)
+                for key, item in value.items()
+            }
+        return [_swap_secret(item, secret, canary, ancestors) for item in value]
     if isinstance(value, (int, float)) and not isinstance(value, bool) and str(value) == secret:
         return canary
     return value
+
+
+def _held_only_by_login_identifiers(
+    secrets: dict[str, Any], value: str, login_identifier_secret_ids: Collection[str]
+) -> bool:
+    if not login_identifier_secret_ids:
+        return False
+    login = {key: secret for key, secret in secrets.items() if key in login_identifier_secret_ids}
+    other = {key: secret for key, secret in secrets.items() if key not in login_identifier_secret_ids}
+    return value in collect_redactable_secret_values(login) and value not in collect_redactable_secret_values(other)
 
 
 def register_secret_derived_output(
@@ -381,6 +441,7 @@ def register_secret_derived_output(
     rendered: str,
     *,
     excluded_secret_ids: set[str] | None = None,
+    login_identifier_secret_ids: Collection[str] = (),
 ) -> None:
     """Register the span of `rendered` that changes when each secret is swapped for a canary, so redactors
     fed from the `secrets` registry also match a secret a Jinja filter transformed (`{{ token|reverse }}`)."""
@@ -456,18 +517,27 @@ def register_secret_derived_output(
         if not coverings:
             continue
         start, end = min(span[0] for span in coverings), max(span[1] for span in coverings)
-        if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
-            # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
-            LOG.warning(
-                "Registering a broad secret-derived template span",
-                span_length=end - start,
-                canary_render_failed=canary_render_failed,
-                canary_error=canary_error,
-            )
         # Each changed segment protects the pieces a consumer may split out (a decoded `| json` list). The covering
         # span is registered too when failing closed or a segment is too short to register (`token|list|join('-')`).
         protected = [_register_derived_span(secrets, rendered, *segment) for segment in set(segments)]
-        if canary_render_failed or not segments or not all(protected):
+        # A slice of a login username can be too short to register, and its covering span would hide the unrelated
+        # text between slices. For a value only login usernames hold, the changed segments are registered without it.
+        if (
+            canary_render_failed
+            or not segments
+            or (
+                not all(protected)
+                and not _held_only_by_login_identifiers(source_secrets, secret, login_identifier_secret_ids)
+            )
+        ):
+            if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
+                # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
+                LOG.warning(
+                    "Registering a broad secret-derived template span",
+                    span_length=end - start,
+                    canary_render_failed=canary_render_failed,
+                    canary_error=canary_error,
+                )
             _register_derived_span(secrets, rendered, start, end)
 
 
@@ -546,6 +616,47 @@ def _register_secret_value(secrets: dict[str, Any], value: str) -> bool:
     return True
 
 
+def _secret_values_to_mask(secrets: Mapping[str, Any], excluded_secret_ids: set[str] | None = None) -> set[str]:
+    return {
+        value
+        for key, value in secrets.items()
+        if (excluded_secret_ids is None or key not in excluded_secret_ids) and isinstance(value, str) and value
+    }
+
+
+def _maskable_substrings(secret_values: set[str]) -> list[str]:
+    # Longest first: a registered slice of a secret masked before it would leave the rest behind.
+    return [
+        secret for secret in sorted(secret_values, key=len, reverse=True) if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH
+    ]
+
+
+def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: list[str]) -> Any:
+    if isinstance(data, str):
+        if data in secret_values:
+            return mask
+        for secret in substrings:
+            data = data.replace(secret, mask)
+        return data
+    # Keys are masked as well as values: authored code is free to build {code: True}, and a
+    # key carrying a secret is as readable in stored output as a value carrying one. Two keys
+    # that both mask to the same string collapse into one entry, which is preferred to leaking.
+    if isinstance(data, dict):
+        return {
+            _mask_values(key, mask, secret_values, substrings): _mask_values(value, mask, secret_values, substrings)
+            for key, value in data.items()
+        }
+    if isinstance(data, list):
+        return [_mask_values(item, mask, secret_values, substrings) for item in data]
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        # A numeric secret decoded from `| json` arrives as a number; the redactor's floor keeps counts and years.
+        text = str(data)
+        digits = text.lstrip("-").replace(".", "")
+        if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
+            return mask
+    return data
+
+
 def _json_leaves(rendered: str) -> list[str] | None:
     if not (rendered.startswith(_JSON_TYPE_MARKER) and rendered.endswith(_JSON_TYPE_MARKER)):
         return None
@@ -573,8 +684,28 @@ def _json_leaves(rendered: str) -> list[str] | None:
 _LOOP_TEMPLATE_KEYS = frozenset({"current_index", "current_item", "current_value"})
 
 
+def secret_input_placeholders(context: "WorkflowRunContext") -> frozenset[str]:
+    return context.inherited_secret_input_placeholders | frozenset(
+        placeholder
+        for key, parameter in context.parameters.items()
+        if is_secret_input_parameter(parameter)
+        and isinstance(placeholder := context.values.get(key), str)
+        and placeholder in context.secrets
+    )
+
+
+def _saved_credential_values(secrets: Mapping[str, Any], codes: Iterable[str]) -> set[str]:
+    saved = {secret_id: value for secret_id, value in secrets.items() if _SAVED_SECRET_ID_RE.fullmatch(secret_id)}
+    values = collect_secret_values_at_any_length(saved, codes)
+    # A login page drops the space or line break that was pasted with a value.
+    return {text for value in values if len(text := value.strip()) >= _MIN_SAVED_CREDENTIAL_VALUE_LENGTH}
+
+
 class WorkflowRunContext:
     attempt_number: int = 1
+    # The run's own outcome, set before the any-outcome block runs; the summary reports it over block statuses.
+    run_status: WorkflowRunStatus | None = None
+    run_failure_reason: str | None = None
 
     @classmethod
     async def init(
@@ -606,6 +737,7 @@ class WorkflowRunContext:
         parent_workflow_run_id: str | None = None,
         requested_by: str | None = None,
         powerbi_hop_tokens: Mapping[str, str] | None = None,
+        powerbi_hop_refusals: Mapping[str, str] | None = None,
     ) -> Self:
         denied_parameters = [
             parameter
@@ -644,6 +776,7 @@ class WorkflowRunContext:
             parent_workflow_run_id=parent_workflow_run_id,
             requested_by=requested_by,
             powerbi_hop_tokens=powerbi_hop_tokens,
+            powerbi_hop_refusals=powerbi_hop_refusals,
         )
 
         if context := skyvern_context.current():
@@ -651,6 +784,7 @@ class WorkflowRunContext:
 
         workflow_run_context.organization_id = organization.organization_id
 
+        redacted_values: set[str] = set()
         for parameter, run_parameter in workflow_parameter_tuples:
             # The read path returns SCRUBBED_VALUE unconverted for display; execution must still reject it by type.
             if run_parameter.value == SCRUBBED_VALUE:
@@ -668,6 +802,27 @@ class WorkflowRunContext:
 
             workflow_run_context.parameters[parameter.key] = parameter
             workflow_run_context.values[parameter.key] = run_parameter.value
+            if (
+                parameter.sensitivity == WorkflowParameterSensitivity.SECRET
+                and isinstance(run_parameter.value, str)
+                and run_parameter.value not in ("", SCRUBBED_VALUE)
+            ):
+                workflow_run_context.values[parameter.key] = workflow_run_context.register_secret_value(
+                    run_parameter.value
+                )
+            # A secret input is also scrubbed as a redacted one: that scrub has no length floor and ignores Mask Secrets.
+            if parameter.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET):
+                redacted_values.update(redacted_value_leaves(run_parameter.value))
+
+        redacted_values.discard(SCRUBBED_VALUE)
+        if len(redacted_values) > MAX_REDACTED_VALUES_PER_RUN:
+            LOG.warning(
+                "Run has more redacted input values than the scrub matches; keeping the longest",
+                workflow_run_id=workflow_run_id,
+                value_count=len(redacted_values),
+                kept=MAX_REDACTED_VALUES_PER_RUN,
+            )
+        workflow_run_context.redacted_values = longest_redacted_values(redacted_values)
 
         # An at-will credential (credential_id type, no default) that was not provided has
         # no run-parameter row (the value column is NOT NULL), so backfill it as explicit
@@ -705,6 +860,13 @@ class WorkflowRunContext:
                     await workflow_run_context.register_onepassword_credential_parameter_value(
                         secret_parameter, organization
                     )
+            elif isinstance(secret_parameter, AzureVaultCredentialParameter) and is_azure_login_left_empty(
+                secret_parameter, workflow_run_context._resolve_parameter_value
+            ):
+                await workflow_run_context._enforce_scoped_credential_use(organization.organization_id)
+                # Null, as a blank saved login is. No vault is read, so no credential fetch is logged.
+                workflow_run_context.parameters[secret_parameter.key] = secret_parameter
+                workflow_run_context.values[secret_parameter.key] = None
             elif isinstance(secret_parameter, AzureVaultCredentialParameter):
                 async with record_credential_fetch(secret_parameter, CredentialVaultType.AZURE_VAULT):
                     await workflow_run_context.register_azure_vault_credential_parameter_value(
@@ -753,14 +915,18 @@ class WorkflowRunContext:
         parent_workflow_run_id: str | None = None,
         requested_by: str | None = None,
         powerbi_hop_tokens: Mapping[str, str] | None = None,
+        powerbi_hop_refusals: Mapping[str, str] | None = None,
     ) -> None:
         self.workflow_title = workflow_title
         self.workflow_id = workflow_id
         self.workflow_permanent_id = workflow_permanent_id
         self.workflow_run_id = workflow_run_id
         self.parent_workflow_run_id = parent_workflow_run_id
+        # Keep the observed browser binding until the run finishes, even if its cached wrapper retires.
+        self.browser_session_download_binding: tuple[str, str, DownloadBinding] | None = None
         self.requested_by = requested_by
         self._powerbi_hop_tokens = dict(powerbi_hop_tokens or {})
+        self._powerbi_hop_refusals = dict(powerbi_hop_refusals or {})
         self.attempt_number = attempt_number
         self.workflow = workflow
         self.mask_secrets: bool = mask_secrets
@@ -792,6 +958,10 @@ class WorkflowRunContext:
         self.parameters: dict[str, PARAMETER_TYPE] = {}
         self.values: dict[str, Any] = {}
         self.secrets: dict[str, Any] = {}
+        # Values of inputs marked redacted. Kept apart from secrets, which are also hidden from the model.
+        self.redacted_values: frozenset[str] = frozenset()
+        # Placeholders for the parent run's secret inputs, in a Task V2 block's inner run, which has no inputs.
+        self.inherited_secret_input_placeholders: frozenset[str] = frozenset()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self._bitwarden_email: str | None = None
         self._bitwarden_resolved_collection_id: str | None = None
@@ -799,6 +969,11 @@ class WorkflowRunContext:
         self.carried_block_labels: set[str] = set()
         # In memory only, so a retried or resumed attempt starts empty.
         self.succeeded_code_block_labels: set[str] = set()
+        # Agent steps one of whose calls read private data. In memory only, so a resumed attempt starts empty.
+        self.private_read_agent_steps: set[str] = set()
+        # The run's parameters, each saved block's fields and what it reads, worked out by an agent step that needs
+        # them and again when the parameters change.
+        self.agent_step_block_reads: tuple[frozenset[str], dict[str, dict[str, Any]], dict[str, set[str]]] | None = None
         # Blocks whose loop iterates page-derived values: their current_value/current_item came from a page.
         self.page_derived_loop_labels: set[str] = set()
         # ContextParameter keys a page-derived loop wrote. Never cleared: the value outlives the loop.
@@ -816,6 +991,7 @@ class WorkflowRunContext:
         # than re-derived from the id, so the visual mask does not depend on parsing the id back.
         self.card_secret_ids: set[str] = set()
         self.resolved_credential_parameter_ids: dict[str, str] = {}
+        self.registered_credential_parameter_ids: dict[str, str] = {}
         self._credential_authorization_started = False
         self.authorized_credential_ids: set[str] = set()
         self.authorized_vault_item_ids: set[tuple[str, str | None, str]] = set()
@@ -826,6 +1002,8 @@ class WorkflowRunContext:
         self.bitwarden_login_sites: dict[str, list[LoginSite]] = {}
         self.materialized_file_paths: dict[str, tuple[str, str]] = {}
         self.runtime_otp_values: set[str] = set()
+        # The live `secrets` and `runtime_otp_values` of every run started from this one; they outlive its context.
+        self.started_run_secrets: list[tuple[dict[str, Any], set[str]]] = []
         self._failure_evidence_capture: _FailureEvidenceCapture | None = None
 
     @property
@@ -1027,6 +1205,14 @@ class WorkflowRunContext:
     def get_gmail_hop_token(self, block_label: str) -> str | None:
         return self.get_powerbi_hop_token(block_label)
 
+    def get_powerbi_hop_refusal(self, block_label: str) -> str | None:
+        """Return why the run was issued no capability for this block; the block owns the known reason codes."""
+        refusal = self._powerbi_hop_refusals.get(block_label)
+        return refusal if isinstance(refusal, str) else None
+
+    def get_gmail_hop_refusal(self, block_label: str) -> str | None:
+        return self.get_powerbi_hop_refusal(block_label)
+
     def get_value(self, key: str) -> Any:
         """
         Get the value of a parameter. If the parameter is an AWS secret, the value will be the random secret id, not
@@ -1082,6 +1268,40 @@ class WorkflowRunContext:
 
     def get_block_outcome(self, label: str) -> BlockOutcome | None:
         return self.block_outcomes.get(label)
+
+    def file_url_parameter_keys(self) -> list[str]:
+        return [
+            key
+            for key, parameter in self.parameters.items()
+            if isinstance(parameter, WorkflowParameter)
+            and parameter.workflow_parameter_type == WorkflowParameterType.FILE_URL
+        ]
+
+    async def run_files(self, reserved: Iterable[str] = ()) -> dict[str, FileInfo]:
+        """This run's files by name: FILE_URL parameters by key, then registered downloads by filename. A download
+        named like a parameter, a block output or a ``reserved`` name is left out, since those names resolve first."""
+        files: dict[str, FileInfo] = {}
+        for key in self.file_url_parameter_keys():
+            if url := file_url_of(self.values.get(key)):
+                files[key] = FileInfo(url=url, filename=key)
+        if not self.organization_id:
+            return files
+        taken = set(self.parameters) | set(self.workflow_run_outputs) | set(reserved)
+        run_download_id = resolve_run_download_id(skyvern_context.current(), fallback_run_id=self.workflow_run_id)
+        downloads = await app.STORAGE.get_current_attempt_downloaded_files(self.organization_id, run_download_id)
+        oldest_first = sorted(downloads, key=lambda file: file.modified_at.timestamp() if file.modified_at else 0.0)
+        for download in oldest_first:
+            if not download.filename:
+                continue
+            if download.filename in taken:
+                LOG.info("Download left out of the run's files: its name is in use", run_file=download.filename)
+                continue
+            name, attempt = download.filename, 0
+            while name in files:
+                attempt += 1
+                name = _sibling_filename(download.filename, attempt)
+            files[name] = download
+        return files
 
     def record_block_workflow_system_prompt(self, label: str, value: str | None) -> None:
         """Record the effective ``workflow_system_prompt`` a block resolved to.
@@ -1166,6 +1386,7 @@ class WorkflowRunContext:
                 template_data,
                 rendered,
                 excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+                login_identifier_secret_ids=self.login_identifier_secret_ids,
             )
             return rendered.strip() or raw
         except Exception:
@@ -1287,6 +1508,7 @@ class WorkflowRunContext:
             template_data,
             rendered,
             excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+            login_identifier_secret_ids=self.login_identifier_secret_ids,
         )
         return rendered
 
@@ -1394,7 +1616,7 @@ class WorkflowRunContext:
 
             if (
                 not isinstance(block, SendEmailBlock)
-                or block.transport == EmailTransport.GMAIL
+                or block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
                 or block.has_custom_smtp()
                 or not isinstance(value, str)
                 or self._platform_smtp_secret_ids.get(value) != parameter.aws_key
@@ -1420,17 +1642,18 @@ class WorkflowRunContext:
             reverse=True,
         )
         tokens: list[str] = []
-        scan = text
-        while scan:
-            matched = False
-            for key in known_keys:
-                if scan.startswith(key):
-                    tokens.append(key)
-                    scan = scan[len(key) :]
-                    matched = True
-                    break
-            if not matched:
-                scan = scan[1:]
+        if not known_keys:
+            return tokens
+        # Every key starts with the prefix, so only its occurrences can match. Index instead of slicing: the
+        # text can be megabytes, and re-slicing the remainder per character is quadratic.
+        position = text.find(RANDOM_SECRET_ID_PREFIX)
+        while position >= 0:
+            key = next((key for key in known_keys if text.startswith(key, position)), None)
+            if key is None:
+                position = text.find(RANDOM_SECRET_ID_PREFIX, position + 1)
+            else:
+                tokens.append(key)
+                position = text.find(RANDOM_SECRET_ID_PREFIX, position + len(key))
         return tokens
 
     def _resolve_embedded_placeholders(self, text: str) -> str | None:
@@ -1527,47 +1750,20 @@ class WorkflowRunContext:
         Values shorter than SECRET_SUBSTRING_MIN_LENGTH mask only when they are the entire
         string; a short secret embedded inside a longer scalar is knowingly left unmasked.
         """
-        if not self.secrets:
-            return data
-
-        # Collect all non-empty string secret values
-        secret_values = {
-            value
-            for key, value in self.secrets.items()
-            if (excluded_secret_ids is None or key not in excluded_secret_ids) and isinstance(value, str) and value
-        }
-
+        secret_values = _secret_values_to_mask(self.secrets, excluded_secret_ids)
         if not secret_values:
             return data
+        return _mask_values(data, mask, secret_values, _maskable_substrings(secret_values))
 
-        if isinstance(data, str):
-            if data in secret_values:
-                return mask
-            result = data
-            # Longest first: a registered slice of a secret masked before it would leave the rest behind.
-            for secret in sorted(secret_values, key=len, reverse=True):
-                if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH:
-                    result = result.replace(secret, mask)
-            return result
-        elif isinstance(data, (dict, list)):
-
-            def mask_item(value: Any) -> Any:
-                if excluded_secret_ids is None:
-                    return self.mask_secrets_in_data(value, mask)
-                return self.mask_secrets_in_data(value, mask, excluded_secret_ids=excluded_secret_ids)
-
-            # Keys are masked as well as values: authored code is free to build {code: True}, and a
-            # key carrying a secret is as readable in stored output as a value carrying one. Two keys
-            # that both mask to the same string collapse into one entry, which is preferred to leaking.
-            if isinstance(data, dict):
-                return {mask_item(key): mask_item(value) for key, value in data.items()}
-            return [mask_item(item) for item in data]
-        elif isinstance(data, (int, float)) and not isinstance(data, bool):
-            # A numeric secret decoded from `| json` arrives as a number; the redactor's floor keeps counts and years.
-            text = str(data)
-            digits = text.lstrip("-").replace(".", "")
-            if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
-                return mask
+    async def mask_secrets_in_data_off_loop(self, data: Any) -> Any:
+        """`mask_secrets_in_data` in a worker thread, for data that only the caller holds."""
+        while secret_values := _secret_values_to_mask(self.secrets):
+            masked = await asyncio.to_thread(
+                _mask_values, data, "*****", secret_values, _maskable_substrings(secret_values)
+            )
+            # Another block of the run can register a secret in the meantime.
+            if _secret_values_to_mask(self.secrets) == secret_values:
+                return masked
         return data
 
     def build_workflow_run_summary(self) -> dict[str, Any]:
@@ -1579,11 +1775,11 @@ class WorkflowRunContext:
 
         Returns a dict with:
             - workflow_run_id: The workflow run ID
-            - status: Status from the last block
+            - status: The run's own status when set, else the last block's
             - output.extracted_information: Merged extracted_information from all blocks
             - downloaded_files: Aggregated list from all blocks
             - errors: Aggregated list from all blocks
-            - failure_reason: First non-null failure reason found
+            - failure_reason: The run's own failure reason when its status is set, else the first non-null one found
         """
         last_status: str | None = None
         merged_extracted_information: dict[str, Any] = {}
@@ -1600,8 +1796,7 @@ class WorkflowRunContext:
                 last_status = str(block_status)
 
             extracted_info = block_output.get("extracted_information")
-            if extracted_info is not None and isinstance(extracted_info, dict):
-                # Merge extracted_information from all blocks together
+            if isinstance(extracted_info, dict) and not is_non_completed_envelope(block_output):
                 merged_extracted_information.update(extracted_info)
 
             downloaded_files = block_output.get("downloaded_files")
@@ -1616,6 +1811,10 @@ class WorkflowRunContext:
                 failure_reason = block_output.get("failure_reason")
                 if failure_reason:
                     aggregated_failure_reason = failure_reason
+
+        if self.run_status is not None:
+            last_status = str(self.run_status)
+            aggregated_failure_reason = self.run_failure_reason
 
         return {
             "workflow_run_id": self.workflow_run_id,
@@ -1697,6 +1896,22 @@ class WorkflowRunContext:
                 break
         self.secrets[secret_id] = secret_value
         return secret_id
+
+    def snapshot_for_render(self) -> Self:
+        """A context a worker thread can render against while the run goes on: it owns every registry a render
+        iterates or writes to. Values are copied one level deep, enough for the credential fields."""
+        snapshot = copy.copy(self)
+        snapshot.secrets = self.secrets.copy()
+        snapshot.parameters = self.parameters.copy()
+        snapshot.values = {
+            key: value.copy() if isinstance(value, dict) else value for key, value in self.values.items()
+        }
+        snapshot._platform_smtp_secret_ids = self._platform_smtp_secret_ids.copy()
+        return snapshot
+
+    def register_derived_secret_values(self, values: Iterable[str]) -> None:
+        for value in values:
+            _register_secret_value(self.secrets, value)
 
     def register_runtime_otp_value(self, value: str) -> None:
         if not value:
@@ -1885,6 +2100,8 @@ class WorkflowRunContext:
             )
             self.values[parameter.key]["totp"] = totp_secret_id
 
+        self.registered_credential_parameter_ids[parameter.key] = credential_id
+
     def get_credential_totp_identifier(self, parameter_key: str) -> str | None:
         return self.credential_totp_identifiers.get(parameter_key)
 
@@ -1989,11 +2206,15 @@ class WorkflowRunContext:
         definition = workflow.workflow_definition if workflow is not None else None
         blocks = []
         if definition is not None and workflow is not None:
-            workflow_metadata = (
-                workflow.model_dump(mode="json", exclude={"workflow_definition"})
-                if hasattr(workflow, "model_dump")
-                else {key: value for key, value in vars(workflow).items() if key != "workflow_definition"}
-            )
+            if hasattr(workflow, "model_dump"):
+                workflow_metadata = workflow.model_dump(mode="json", exclude={"workflow_definition"})
+                # The serializer masks header values, which can reference the secret.
+                workflow_metadata["extra_http_headers"] = workflow.extra_http_headers
+                workflow_metadata["cdp_connect_headers"] = workflow.cdp_connect_headers
+            else:
+                workflow_metadata = {
+                    key: value for key, value in vars(workflow).items() if key != "workflow_definition"
+                }
             if references(workflow_metadata):
                 return False
             if references(definition.model_dump(mode="json", exclude={"blocks", "parameters"})):
@@ -2013,7 +2234,7 @@ class WorkflowRunContext:
         for block in blocks:
             data = block.model_dump(mode="json", exclude={"loop_blocks"})
             if isinstance(block, SendEmailBlock):
-                if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+                if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                     for field in PLATFORM_SMTP_AWS_KEYS:
                         data.pop(field, None)
                 else:
@@ -2070,16 +2291,34 @@ class WorkflowRunContext:
             await self._enforce_context_credential_use(
                 self.organization_id, deny_platform_smtp=aws_key in PLATFORM_SMTP_AWS_KEYS.values()
             )
-        # If the parameter is an AWS secret, fetch the secret value and store it in the secrets dict
-        # The value of the parameter will be the random secret id with format `secret_<uuid>`.
-        # We'll replace the random secret id with the actual secret value when we need to use it.
-        secret_value = await self._aws_client.get_secret(aws_key)
+        secret_value = await self._resolve_aws_workflow_secret(aws_key, PLATFORM_SMTP_AWS_KEYS.values())
         if secret_value is not None:
             random_secret_id = self.register_secret_value(secret_value)
             if is_platform_smtp:
                 self._platform_smtp_secret_ids[random_secret_id] = aws_key
             self.values[parameter.key] = random_secret_id
             self.parameters[parameter.key] = parameter
+
+    async def _resolve_aws_workflow_secret(self, aws_key: str, platform_names: Iterable[str]) -> str | None:
+        platform_name = next((name for name in platform_names if name == aws_key), None)
+        directory = settings.PLATFORM_WORKFLOW_SECRETS_DIR
+        if directory is not None and platform_name is not None:
+            try:
+                value = (await asyncio.to_thread((directory / platform_name).read_bytes)).decode("utf-8")
+            except FileNotFoundError:
+                value = ""
+            except (OSError, UnicodeError):
+                raise InvalidWorkflowDefinition("Unable to read an injected platform workflow credential.") from None
+            if value:
+                return value
+        if settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
+            raise InvalidWorkflowDefinition("The worker requires an injected value for this workflow secret.")
+        if platform_name is not None and platform_name in PLATFORM_SMTP_AWS_KEYS.values():
+            injected_value = app.AGENT_FUNCTION.get_injected_platform_smtp_secret(platform_name)
+            if injected_value:
+                return injected_value
+        secret_name = settings.platform_secret_name(platform_name) if platform_name is not None else aws_key
+        return await self._aws_client.get_secret(secret_name)
 
     async def register_azure_secret_parameter_value(
         self,
@@ -2266,14 +2505,31 @@ class WorkflowRunContext:
                     )
             if any(not value and _is_platform_smtp_aws_key(aws_keys[index]) for index, value in enumerate(configured)):
                 raise InvalidWorkflowDefinition("Platform-managed secrets are restricted to platform email delivery.")
-            client_id = configured[0] or await self._aws_client.get_secret(aws_keys[0])
-            client_secret = configured[1] or await self._aws_client.get_secret(aws_keys[1])
-            master_password = configured[2] or await self._aws_client.get_secret(aws_keys[2])
-        except Exception as e:
-            LOG.error(f"Failed to get Bitwarden login credentials from AWS secrets. Error: {e}")
-            raise e
+            client_id, client_secret, master_password = [
+                value or await self._resolve_aws_workflow_secret(key, BITWARDEN_AWS_KEY_DEFAULTS.values())
+                for key, value in zip(aws_keys, configured, strict=True)
+            ]
+        except Exception as exc:
+            LOG.error("Failed to get global Bitwarden credentials", error_type=type(exc).__name__)
+            raise
 
         return client_id, client_secret, master_password, None
+
+    async def _get_optional_global_bitwarden_credentials(
+        self,
+        organization: Organization,
+        parameter: BitwardenLoginCredentialParameter
+        | BitwardenSensitiveInformationParameter
+        | BitwardenCreditCardDataParameter,
+    ) -> BitwardenCredentials | None:
+        try:
+            return await self._get_global_bitwarden_credentials(parameter)
+        except Exception:
+            LOG.info(
+                "Global Bitwarden fallback credentials are unavailable",
+                organization_id=organization.organization_id,
+            )
+            return None
 
     async def _get_bitwarden_credential_candidates(
         self,
@@ -2281,6 +2537,8 @@ class WorkflowRunContext:
         parameter: BitwardenLoginCredentialParameter
         | BitwardenSensitiveInformationParameter
         | BitwardenCreditCardDataParameter,
+        *,
+        defer_org_email_fallback: bool = False,
     ) -> list[BitwardenCredentials]:
         org_bw_token = await app.DATABASE.organizations.get_valid_org_auth_token(
             organization_id=organization.organization_id,
@@ -2299,15 +2557,10 @@ class WorkflowRunContext:
             )
         ]
 
-        try:
-            global_credentials = await self._get_global_bitwarden_credentials(parameter)
-        except Exception:
-            LOG.info(
-                "Global Bitwarden fallback credentials are unavailable",
-                organization_id=organization.organization_id,
-            )
-            global_credentials = None
+        if defer_org_email_fallback and org_bw_token.credential.email:
+            return candidates
 
+        global_credentials = await self._get_optional_global_bitwarden_credentials(organization, parameter)
         if global_credentials and global_credentials not in candidates:
             candidates.append(global_credentials)
 
@@ -2358,7 +2611,11 @@ class WorkflowRunContext:
         item_id: str | None = None,
         collection_id: str | None = None,
     ) -> tuple[Any, BitwardenCredentials]:
-        candidates = await self._get_bitwarden_credential_candidates(organization, parameter)
+        default_key = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_id_aws_secret_key"]
+        defer_org_email_fallback = settings.platform_secret_name(default_key) != default_key
+        candidates = await self._get_bitwarden_credential_candidates(
+            organization, parameter, defer_org_email_fallback=defer_org_email_fallback
+        )
         last_error: BitwardenBaseError | None = None
 
         for index, credentials in enumerate(candidates):
@@ -2381,14 +2638,30 @@ class WorkflowRunContext:
                     self._raise_platform_bitwarden_error(error)
                 last_error = error
                 has_fallback = index + 1 < len(candidates)
-                reason = self._bitwarden_global_retry_reason(error) if email and has_fallback else None
-                if reason:
-                    LOG.warning(
-                        "Org-level Bitwarden email auth failed, retrying with global Bitwarden credentials",
-                        reason=reason,
-                    )
-                    continue
-                raise
+                fallback_deferred = defer_org_email_fallback and index == 0 and not has_fallback
+                reason = (
+                    self._bitwarden_global_retry_reason(error)
+                    if email and (has_fallback or fallback_deferred)
+                    else None
+                )
+                if not reason:
+                    raise
+
+            # Leave the org error handler before the AWS client's exception logging.
+            if fallback_deferred:
+                global_credentials = await self._get_optional_global_bitwarden_credentials(organization, parameter)
+                if not global_credentials or global_credentials in candidates:
+                    break
+                try:
+                    self._validate_bitwarden_credentials(*global_credentials)
+                except ValueError:
+                    break
+                candidates.append(global_credentials)
+
+            LOG.warning(
+                "Org-level Bitwarden email auth failed, retrying with global Bitwarden credentials",
+                reason=reason,
+            )
 
         if last_error is not None:
             raise last_error
@@ -2441,6 +2714,7 @@ class WorkflowRunContext:
                 collection_id=collection_id,
                 item_id=item_id,
                 email=email,
+                include_passkeys=bool(item_id) and email is not None,
             )
 
         try:
@@ -2468,6 +2742,14 @@ class WorkflowRunContext:
                     organization.organization_id, vault_item_ids=vault_item_ids, unresolved_vault_item=not item_id
                 )
             if secret_credentials:
+                if isinstance(secret_credentials, BitwardenLoginSecret) and secret_credentials.passkeys and item_id:
+                    await app.AGENT_FUNCTION.register_bitwarden_passkeys(
+                        workflow_run_id=self.workflow_run_id,
+                        organization_id=organization.organization_id,
+                        source_id=item_id,
+                        vault_passkeys=secret_credentials.passkeys,
+                        login_sites=secret_credentials.login_sites,
+                    )
                 self._bitwarden_email = email
                 self._bitwarden_resolved_collection_id = collection_id
                 self.secrets[BitwardenConstants.BW_ORGANIZATION_ID] = organization.bw_organization_id
@@ -2514,7 +2796,7 @@ class WorkflowRunContext:
 
         except BitwardenBaseError as e:
             self._append_lookup_context_to_exception(e, lookup_context)
-            LOG.error(f"Failed to get secret from Bitwarden. Error: {e}")
+            LOG.warning(f"Failed to get secret from Bitwarden. Error: {e}")
             raise e
 
     async def register_azure_vault_credential_parameter_value(
@@ -2675,7 +2957,7 @@ class WorkflowRunContext:
 
         except BitwardenBaseError as e:
             self._append_lookup_context_to_exception(e, lookup_context)
-            LOG.error(f"Failed to get sensitive information from Bitwarden. Error: {e}")
+            LOG.warning(f"Failed to get sensitive information from Bitwarden. Error: {e}")
             raise e
 
     async def register_bitwarden_credit_card_data_parameter_value(
@@ -2793,7 +3075,7 @@ class WorkflowRunContext:
 
         except BitwardenBaseError as e:
             self._append_lookup_context_to_exception(e, lookup_context)
-            LOG.error(f"Failed to get credit card data from Bitwarden. Error: {e}")
+            LOG.warning(f"Failed to get credit card data from Bitwarden. Error: {e}")
             raise e
 
     async def register_parameter_value(
@@ -2923,13 +3205,7 @@ class WorkflowRunContext:
                     self.parameters[parameter.key] = parameter
                     self.values[parameter.key] = parameter.value
                     continue
-                # If task isn't completed, we should skip setting the value
-                if (
-                    isinstance(value, dict)
-                    and "extracted_information" in value
-                    and "status" in value
-                    and value["status"] != TaskStatus.completed
-                ):
+                if is_non_completed_envelope(value):
                     continue
                 if isinstance(value, dict) and "errors" in value and value["errors"]:
                     # Is this the correct way to handle errors from task blocks?
@@ -3145,6 +3421,61 @@ class WorkflowRunContext:
         return []
 
 
+@dataclass(frozen=True)
+class RetiredRedactionInputs:
+    """What the secret scrub reads from a run's context, kept briefly after the context is removed."""
+
+    mask_secrets: bool
+    secrets: dict[str, Any]
+    runtime_otp_values: frozenset[str]
+    redacted_values: frozenset[str]
+    started_run_secrets: tuple[tuple[dict[str, Any], set[str]], ...]
+
+
+# Work the run started can still write artifacts after its context is removed (a background model call is
+# capped at 20 s); this keeps their scrub for well past that.
+_RETIRED_REDACTION_INPUTS_TTL_SECONDS = 120
+
+
+class _RetiredRedactionStore:
+    def __init__(self) -> None:
+        self.inputs: TTLCache[str, RetiredRedactionInputs] = TTLCache(
+            maxsize=10_000, ttl=_RETIRED_REDACTION_INPUTS_TTL_SECONDS
+        )
+        # The log scrubber reads this from worker threads, and TTLCache is not thread-safe.
+        self.lock = threading.Lock()
+
+
+@dataclass(frozen=True, repr=False)
+class _BrowserRun:
+    """One run that used a browser, for the scrub of a file that all its runs wrote into."""
+
+    run_id: str
+    secrets: dict[str, Any]
+    runtime_otp_values: AbstractSet[str]
+    redacted_values: frozenset[str]
+
+    def secret_values(self) -> set[str]:
+        saved = _saved_credential_values(self.secrets, self.runtime_otp_values)
+        # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
+        # last digit touches the value.
+        loaded = collect_secret_values_at_any_length(self.secrets, self.runtime_otp_values)
+        return saved | {
+            value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
+        }
+
+
+class _BrowserUse:
+    """The runs and tasks that used a browser. Its files can hold the values of all of them."""
+
+    def __init__(self) -> None:
+        self.runs: list[_BrowserRun] = []
+        # The tasks' own sets, not copies: a task registers its codes and sign-in links after it got the browser.
+        self.task_codes: list[set[str]] = []
+        # Runs that got the browser without a context here, so their values are unknown.
+        self.unknown_run_ids: set[str] = set()
+
+
 class WorkflowContextManager:
     aws_client: AsyncAWSClient
     workflow_run_contexts: dict[str, WorkflowRunContext]
@@ -3156,6 +3487,19 @@ class WorkflowContextManager:
     def __init__(self) -> None:
         self.aws_client = AsyncAWSClient()
         self.workflow_run_contexts = {}
+        # Built here so threads never race to create it; the property builds it for a manager made without __init__.
+        _ = self._retired_redaction
+
+    @functools.cached_property
+    def _retired_redaction(self) -> _RetiredRedactionStore:
+        return _RetiredRedactionStore()
+
+    @functools.cached_property
+    def _browser_uses(self) -> weakref.WeakKeyDictionary["BrowserState", _BrowserUse]:
+        return weakref.WeakKeyDictionary()
+
+    def _browser_uses_of_run(self, workflow_run_id: str | None) -> list[_BrowserUse]:
+        return [use for use in self._browser_uses.values() if any(run.run_id == workflow_run_id for run in use.runs)]
 
     def _validate_workflow_run_context(self, workflow_run_id: str) -> None:
         if workflow_run_id not in self.workflow_run_contexts:
@@ -3191,20 +3535,42 @@ class WorkflowContextManager:
         requested_by: str | None = None,
     ) -> WorkflowRunContext:
         powerbi_hop_tokens: Mapping[str, str] = {}
+        powerbi_hop_refusals: Mapping[str, str] = {}
         if workflow is not None:
             from skyvern.forge.sdk.workflow.models.block import get_all_blocks
+            from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
+            from skyvern.forge.sdk.workflow.models.integration_action_block import runnable_blocks
 
             powerbi_block_labels = [
                 block.label
-                for block in get_all_blocks(workflow.workflow_definition.blocks)
+                for block in runnable_blocks(get_all_blocks(workflow.workflow_definition.blocks))
                 if block.block_type == BlockType.POWERBI_QUERY
-                or (block.block_type == BlockType.EMAIL_INBOX and block.credential_source == "nango")
+                or (
+                    isinstance(block, EmailInboxBlock)
+                    and block.email_client == "gmail"
+                    and block.organize_action is not None
+                )
             ]
             if powerbi_block_labels:
+                # A run nothing issued capabilities for at its start — scheduled, event, or a Trigger block's child —
+                # has to ask for them before this read, because only the API process may mint one.
+                await app.AGENT_FUNCTION.request_gmail_hop_tokens(
+                    organization_id=organization.organization_id,
+                    workflow_run_id=workflow_run_id,
+                    workflow=workflow,
+                )
                 powerbi_hop_tokens = await app.AGENT_FUNCTION.get_powerbi_query_hop_tokens(
                     organization_id=organization.organization_id,
                     workflow_run_id=workflow_run_id,
                     block_labels=powerbi_block_labels,
+                )
+            # Only a block with no capability needs a reason, so a run that got one pays nothing for this.
+            refused_labels = [label for label in powerbi_block_labels if label not in powerbi_hop_tokens]
+            if refused_labels:
+                powerbi_hop_refusals = await app.AGENT_FUNCTION.get_powerbi_query_hop_refusals(
+                    organization_id=organization.organization_id,
+                    workflow_run_id=workflow_run_id,
+                    block_labels=refused_labels,
                 )
         workflow_run_context = await WorkflowRunContext.init(
             self.aws_client,
@@ -3225,8 +3591,14 @@ class WorkflowContextManager:
             parent_workflow_run_id=parent_workflow_run_id,
             requested_by=requested_by,
             powerbi_hop_tokens=powerbi_hop_tokens,
+            powerbi_hop_refusals=powerbi_hop_refusals,
         )
         self.workflow_run_contexts[workflow_run_id] = workflow_run_context
+        # A started run can use its parent's browser, and that browser's network log is stored with the parent.
+        ancestor_id = parent_workflow_run_id
+        while ancestor_id and (ancestor := self.workflow_run_contexts.get(ancestor_id)) is not None:
+            ancestor.started_run_secrets.append((workflow_run_context.secrets, workflow_run_context.runtime_otp_values))
+            ancestor_id = ancestor.parent_workflow_run_id
         return workflow_run_context
 
     def get_workflow_run_context(self, workflow_run_id: str) -> WorkflowRunContext:
@@ -3238,6 +3610,10 @@ class WorkflowContextManager:
         return context.attempt_number if context is not None else 1
 
     def remove_workflow_run_context(self, workflow_run_id: str) -> None:
+        # The copy is published before the live entry goes, so a concurrent scrub always finds one of them.
+        context = self.workflow_run_contexts.get(workflow_run_id)
+        if context is not None:
+            self._retire_redaction_inputs(workflow_run_id, context)
         self.workflow_run_contexts.pop(workflow_run_id, None)
 
     def remove_workflow_run_context_if_current(
@@ -3245,8 +3621,36 @@ class WorkflowContextManager:
     ) -> bool:
         if self.workflow_run_contexts.get(workflow_run_id) is not workflow_run_context:
             return False
+        self._retire_redaction_inputs(workflow_run_id, workflow_run_context)
         del self.workflow_run_contexts[workflow_run_id]
         return True
+
+    def _retire_redaction_inputs(self, workflow_run_id: str, context: WorkflowRunContext) -> None:
+        inputs = RetiredRedactionInputs(
+            mask_secrets=context.mask_secrets,
+            secrets=dict(context.secrets),
+            runtime_otp_values=frozenset(context.runtime_otp_values),
+            redacted_values=context.redacted_values,
+            started_run_secrets=tuple(context.started_run_secrets),
+        )
+        store = self._retired_redaction
+        with store.lock:
+            store.inputs[workflow_run_id] = inputs
+
+    def redaction_inputs_for_run(
+        self, workflow_run_id: str | None
+    ) -> WorkflowRunContext | RetiredRedactionInputs | None:
+        """The live context, or what a recently removed one held for the secret scrub."""
+        if workflow_run_id is None:
+            return None
+        context = self.workflow_run_contexts.get(workflow_run_id)
+        if context is not None:
+            return context
+        store = self._retired_redaction
+        with store.lock:
+            # Purged on read as well, or an idle worker would keep its last run's secrets past the TTL.
+            store.inputs.expire()
+            return store.inputs.get(workflow_run_id)
 
     def has_workflow_run_context(self, workflow_run_id: str) -> bool:
         """Whether a run is live in THIS process. Initialized before any browser is acquired and
@@ -3256,9 +3660,7 @@ class WorkflowContextManager:
         return workflow_run_id in self.workflow_run_contexts
 
     def mask_secrets_enabled_for_run(self, workflow_run_id: str | None) -> bool:
-        if workflow_run_id is None:
-            return False
-        context = self.workflow_run_contexts.get(workflow_run_id)
+        context = self.redaction_inputs_for_run(workflow_run_id)
         return context is not None and context.mask_secrets
 
     def secret_redaction_enabled_for_run(self, workflow_run_id: str | None) -> bool:
@@ -3271,10 +3673,9 @@ class WorkflowContextManager:
         return settings.ENABLE_SECRET_ARTIFACT_REDACTION and self.mask_secrets_enabled_for_run(workflow_run_id)
 
     def artifact_redaction_enabled(self, workflow_run_id: str | None) -> bool:
-        """Whether persisted artifacts and browser diagnostics should be redacted.
+        """Whether a run gets the full secret scrub: LLM-bound text, failure text and stored artifacts.
 
-        Bare tasks have no workflow Mask Secrets setting, so only the global kill switch applies.
-        Workflow runs retain their per-run opt-in.
+        Bare tasks follow the global switch alone; workflow runs follow Mask Secrets.
         """
         if workflow_run_id is None:
             return settings.ENABLE_SECRET_ARTIFACT_REDACTION
@@ -3300,12 +3701,12 @@ class WorkflowContextManager:
             if current_context and not exclude_runtime_otp
             else set()
         )
-        if workflow_run_id is None or workflow_run_id not in self.workflow_run_contexts:
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        if context is None:
             return task_secret_values
 
-        context = self.workflow_run_contexts[workflow_run_id]
         totp_values = _context_totp_values(current_context)
-        runtime_otp_values: set[str] = getattr(context, "runtime_otp_values", set())
+        runtime_otp_values = set(context.runtime_otp_values)
         secret_values = collect_redactable_secret_values(
             context.secrets, otp_values=[*totp_values, *runtime_otp_values]
         )
@@ -3313,6 +3714,84 @@ class WorkflowContextManager:
             secret_values -= runtime_otp_values
             secret_values -= set(totp_values)
         return secret_values | task_secret_values
+
+    def saved_credential_values_for_run(
+        self, workflow_run_id: str | None, *, whole_browser_except: set[str] | None = None
+    ) -> set[str]:
+        """The saved credential values and one-time codes that the run and the runs it started loaded, whatever their
+        length or Mask Secrets: only for a scrub that checks where a value stands, as a short one is also a part of
+        unrelated words. For a HAR, `whole_browser_except` adds the saved values, and other secret values of 8 or more
+        characters, of every run and attempt that used the browser, except those in it, which the scrub replaces
+        everywhere, also inside a number."""
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets] if context else []
+        values: set[str] = set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
+        if whole_browser_except is not None:
+            for use in self._browser_uses_of_run(workflow_run_id):
+                for run in use.runs:
+                    values |= run.secret_values() - whole_browser_except
+        return values
+
+    def note_browser_use(self, browser_state: "BrowserState", workflow_run_id: str | None) -> None:
+        if not workflow_run_id:
+            return
+        use = self._browser_uses.setdefault(browser_state, _BrowserUse())
+        current = skyvern_context.current()
+        if current and all(codes is not current.runtime_secret_values for codes in use.task_codes):
+            use.task_codes.append(current.runtime_secret_values)
+        inputs = self.redaction_inputs_for_run(workflow_run_id)
+        if inputs is None:
+            # A run that only another run names here has not used the browser itself.
+            if current and current.workflow_run_id == workflow_run_id:
+                use.unknown_run_ids.add(workflow_run_id)
+        elif all(run.secrets is not inputs.secrets for run in use.runs):
+            use.runs.append(
+                _BrowserRun(workflow_run_id, inputs.secrets, inputs.runtime_otp_values, inputs.redacted_values)
+            )
+
+    def shared_browser_secret_values(self, browser_state: "BrowserState", workflow_run_id: str | None) -> set[str]:
+        """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when only
+        this run used it and has no input marked redacted: then its own scrub covers its values."""
+        if not settings.ENABLE_SECRET_ARTIFACT_REDACTION or not (
+            settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS or self.artifact_redaction_enabled(workflow_run_id)
+        ):
+            return set()
+        runs = self._browser_uses.get(browser_state, _BrowserUse()).runs
+        if all(run.run_id == workflow_run_id for run in runs) and not self.redacted_values_for_run(workflow_run_id):
+            return set()
+        # The run's own scrub comes later. A shorter value replaced inside its sign-in link, or inside a password of a
+        # run that it started, would hide the rest from it.
+        values = (
+            self.get_secret_values_for_run(workflow_run_id)
+            | self.runtime_secret_values_for_artifacts(workflow_run_id)
+            | self.saved_credential_values_for_run(workflow_run_id)
+        )
+        for run in runs:
+            values |= run.secret_values()
+        return values
+
+    def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
+        """Values of the run's inputs marked redacted, for the stored-text, log and on-screen covers only."""
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        return context.redacted_values if context is not None else frozenset()
+
+    def redacted_values_for_browser(
+        self, browser_state: "BrowserState", workflow_run_id: str | None
+    ) -> set[frozenset[str]]:
+        """Values of the inputs marked redacted or secret, one set for each run that used the browser, for a file that
+        they all wrote into. Raises for a run that is not known here: its values would stay in the file."""
+        if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+            return set()
+        use = self._browser_uses.get(browser_state, _BrowserUse())
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        known_run_ids = {run.run_id for run in use.runs}
+        if context is not None and workflow_run_id:
+            known_run_ids.add(workflow_run_id)
+        for run_id in {workflow_run_id, *use.unknown_run_ids}:
+            if run_id and run_id not in known_run_ids:
+                raise WorkflowRunContextNotInitialized(workflow_run_id=run_id)
+        own = context.redacted_values if context is not None else frozenset()
+        return {own, *(run.redacted_values for run in use.runs)}
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()
@@ -3325,17 +3804,19 @@ class WorkflowContextManager:
             codes |= self.workflow_run_contexts[workflow_run_id].runtime_otp_values
         return codes
 
-    def runtime_secret_values_for_artifacts(self) -> set[str]:
-        """Runtime-resolved secrets (e.g. a v3-resolved verification code) redact under the global
-        switch alone, regardless of a run's per-workflow mask-secrets opt-in. Covers only
-        engine-minted runtime values — customer-configured credential values stay governed by the
-        per-run opt-in, matching the step engine."""
+    def runtime_secret_values_for_artifacts(self, workflow_run_id: str | None = None) -> set[str]:
+        """Engine-minted runtime secrets, such as a v3-resolved verification code, redact under the global switch
+        alone; customer-configured credential values stay governed by the run's mask-secrets opt-in. With
+        `workflow_run_id`, for a file that a browser writes, also those of every task that used one of the run's
+        browsers."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return set()
         current_context = skyvern_context.current()
-        if current_context is None:
-            return set()
-        return collect_redactable_secret_values({}, otp_values=list(current_context.runtime_secret_values))
+        codes = set(current_context.runtime_secret_values) if current_context is not None else set()
+        if workflow_run_id is not None:
+            for use in self._browser_uses_of_run(workflow_run_id):
+                codes.update(*use.task_codes)
+        return collect_redactable_secret_values({}, otp_values=codes)
 
     def registered_placeholder_ids_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
         """The run's resolvable placeholder ids, so redaction can exempt them by exact value.
@@ -3344,11 +3825,12 @@ class WorkflowContextManager:
         anything shaped like an id survives — including a secret rendered right after the literal
         prefix (SKY-17864).
         """
-        if workflow_run_id is None or workflow_run_id not in self.workflow_run_contexts:
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        if context is None:
             return frozenset()
         return frozenset(
             secret_id
-            for secret_id in self.workflow_run_contexts[workflow_run_id].secrets
+            for secret_id in context.secrets
             if isinstance(secret_id, str) and secret_id.startswith(RANDOM_SECRET_ID_PREFIX)
         )
 
@@ -3365,6 +3847,13 @@ class WorkflowContextManager:
         return context is not None and any(
             token in context.card_secret_ids for token in context.find_embedded_placeholder_tokens(text)
         )
+
+    def is_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:
+        """Whether text names a secret held by this run, alone or among other placeholders."""
+        if workflow_run_id is None or not isinstance(text, str) or not text:
+            return False
+        context = self.workflow_run_contexts.get(workflow_run_id)
+        return context is not None and (text in context.secrets or bool(context.find_embedded_placeholder_tokens(text)))
 
     def secret_values_for_drop_check(self, workflow_run_id: str | None) -> set[str]:
         """Every configured secret value, with no numeric floor and no masking opt-in, for a check that only

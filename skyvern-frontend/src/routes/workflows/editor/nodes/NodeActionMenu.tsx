@@ -20,13 +20,10 @@ type Props = {
   duplicateDisabledReason?: string | null;
   isDeletable?: boolean;
   isDuplicable?: boolean;
-  isScriptable?: boolean;
   isCanvasLocked?: boolean;
-  showScriptText?: string;
   onDelete?: () => void;
   onDemonstrate?: () => void;
   onDuplicate?: () => void;
-  onShowScript?: () => void;
 };
 
 function NodeActionMenu({
@@ -34,13 +31,10 @@ function NodeActionMenu({
   duplicateDisabledReason = null,
   isDeletable = true,
   isDuplicable = true,
-  isScriptable = false,
   isCanvasLocked = false,
-  showScriptText,
   onDelete,
   onDemonstrate,
   onDuplicate,
-  onShowScript,
 }: Props) {
   const deleteGated = isCanvasLocked;
   const deleteGateReason = isCanvasLocked
@@ -51,7 +45,7 @@ function NodeActionMenu({
     ? "Unlock canvas to duplicate blocks"
     : duplicateDisabledReason;
 
-  if (!isDeletable && !isDuplicable && !isScriptable) {
+  if (!isDeletable && !isDuplicable) {
     return null;
   }
 
@@ -73,6 +67,7 @@ function NodeActionMenu({
 
   const deleteItem = isDeletable ? (
     <DropdownMenuItem
+      className="text-destructive-text focus:text-destructive-text"
       disabled={deleteGated}
       onSelect={(event) => {
         if (deleteGated) {
@@ -119,18 +114,6 @@ function NodeActionMenu({
         ) : (
           duplicateItem
         )}
-        {deleteItem && deleteGated && deleteGateReason ? (
-          <TooltipProvider delayDuration={200}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="block">{deleteItem}</span>
-              </TooltipTrigger>
-              <TooltipContent side="left">{deleteGateReason}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-        ) : (
-          deleteItem
-        )}
         {onDemonstrate &&
           (demonstrateDisabledReason ? (
             <TooltipProvider delayDuration={200}>
@@ -155,14 +138,20 @@ function NodeActionMenu({
               Demonstrate this block
             </DropdownMenuItem>
           ))}
-        {isScriptable && onShowScript && (
-          <DropdownMenuItem
-            onSelect={() => {
-              onShowScript();
-            }}
-          >
-            {showScriptText ?? "Show Code"}
-          </DropdownMenuItem>
+        {deleteItem && (duplicateItem || onDemonstrate) && (
+          <DropdownMenuSeparator />
+        )}
+        {deleteItem && deleteGated && deleteGateReason ? (
+          <TooltipProvider delayDuration={200}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="block">{deleteItem}</span>
+              </TooltipTrigger>
+              <TooltipContent side="left">{deleteGateReason}</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        ) : (
+          deleteItem
         )}
       </DropdownMenuContent>
     </DropdownMenu>

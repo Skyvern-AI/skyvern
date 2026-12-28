@@ -1,4 +1,5 @@
 import pickle
+from collections.abc import ItemsView, Iterator, ValuesView
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -164,6 +165,35 @@ def test_long_secret_still_masks_as_substring() -> None:
 
     masked = context.mask_secrets_in_data({"log": "charged card 4111111111111111 ok"})
     assert masked == {"log": "charged card ***** ok"}
+
+
+def test_masking_cost_in_secret_reads_does_not_grow_with_the_data() -> None:
+    """Collecting the secrets again for every nested value blocked the worker's event loop for seconds on a large body."""
+
+    class CountingSecrets(dict[str, str]):
+        reads = 0
+
+        def __iter__(self) -> Iterator[str]:
+            self.reads += 1
+            return super().__iter__()
+
+        def items(self) -> ItemsView[str, str]:
+            self.reads += 1
+            return super().items()
+
+        def values(self) -> ValuesView[str]:
+            self.reads += 1
+            return super().values()
+
+    def reads_to_mask(rows: int) -> int:
+        context = _context()
+        secrets = CountingSecrets(token="secret-value")
+        context.secrets = secrets
+        masked = context.mask_secrets_in_data([{"id": index, "note": "x secret-value"} for index in range(rows)])
+        assert masked == [{"id": index, "note": "x *****"} for index in range(rows)]
+        return secrets.reads
+
+    assert reads_to_mask(rows=100) == reads_to_mask(rows=1)
 
 
 def test_mask_secrets_in_data_masks_even_when_workflow_opted_out() -> None:

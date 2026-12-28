@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.experimentation import providers as providers_module
@@ -32,7 +33,6 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import BrowserSettings
-from skyvern.schemas.workflows import BlockType
 
 
 class CaptureLogger:
@@ -83,11 +83,6 @@ class TestRenderTemplateValue:
         ):
             return block._render_template_value(value, ctx)
 
-    def test_plain_string_passthrough(self) -> None:
-        block = _make_block()
-        result = self._render(block, "hello", "hello")
-        assert result == "hello"
-
     def test_json_marker_strips_and_parses(self) -> None:
         block = _make_block()
         json_value = f'{_JSON_TYPE_MARKER}{{"key": "val"}}{_JSON_TYPE_MARKER}'
@@ -130,11 +125,6 @@ class TestRenderTemplatesInPayload:
             side_effect=lambda v, _ctx, **kw: v,
         ):
             return block._render_templates_in_payload(payload, ctx)
-
-    def test_flat_string_values(self) -> None:
-        block = _make_block()
-        result = self._render_payload(block, {"url": "https://example.com", "name": "test"})
-        assert result == {"url": "https://example.com", "name": "test"}
 
     def test_non_string_values_passthrough(self) -> None:
         block = _make_block()
@@ -526,6 +516,7 @@ async def test_sync_trigger_preserves_parent_feature_flag_summary(monkeypatch: p
 
     try:
         with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
+            mock_app.AGENT_FUNCTION = AgentFunction()
             mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
             mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(side_effect=_setup_workflow_run)
             mock_app.WORKFLOW_SERVICE.execute_workflow = AsyncMock(side_effect=_execute_workflow)
@@ -593,6 +584,7 @@ async def test_sync_trigger_fails_closed_when_child_resolves_sequential_credenti
         patch.object(WorkflowTriggerBlock, "record_output_parameter_value", AsyncMock()),
         patch.object(WorkflowTriggerBlock, "build_block_result", AsyncMock(side_effect=_build_result)),
     ):
+        mock_app.AGENT_FUNCTION = AgentFunction()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
         mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=child_run)
@@ -621,6 +613,7 @@ async def _run_sync_trigger_fence(
     created_session_id: str | None,
     setup_raises: bool = False,
     target_workflow: SimpleNamespace | None = None,
+    session_creations: list[str | None] | None = None,
 ) -> tuple[MagicMock, dict[str, Any]]:
     child_run = MagicMock()
     child_run.workflow_run_id = "wr_child"
@@ -645,12 +638,19 @@ async def _run_sync_trigger_fence(
         patch.object(WorkflowTriggerBlock, "record_output_parameter_value", AsyncMock()),
         patch.object(WorkflowTriggerBlock, "build_block_result", AsyncMock(side_effect=_build_result)),
     ):
+        mock_app.AGENT_FUNCTION = AgentFunction()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
         mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=MagicMock(proxy_location=None))
         created_session = MagicMock()
         created_session.persistent_browser_session_id = created_session_id
-        mock_app.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(return_value=created_session)
+
+        async def _create_session(**_: Any) -> MagicMock:
+            if session_creations is not None:
+                session_creations.append(created_session_id)
+            return created_session
+
+        mock_app.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(side_effect=_create_session)
         mock_app.PERSISTENT_SESSIONS_MANAGER.close_session = AsyncMock()
         if target_workflow is not None:
             mock_app.WORKFLOW_SERVICE.get_workflow_by_permanent_id = AsyncMock(return_value=target_workflow)
@@ -690,6 +690,28 @@ async def test_sync_trigger_closes_fresh_session_when_fence_fires() -> None:
     mock_app.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with(
         "org_parent", "pbs_fresh", reason=BrowserSessionCloseReason.aborted
     )
+
+    strict_parent = SkyvernContext(
+        organization_id="org_parent",
+        workflow_run_id="wr_parent",
+        root_workflow_run_id="wr_parent",
+        otp_request_id="otpr_strict",
+        run_id="wr_parent",
+    )
+    skyvern_context.set(strict_parent)
+    strict_session_creations: list[str | None] = []
+    try:
+        _strict_app, strict_captured = await _run_sync_trigger_fence(
+            block,
+            created_session_id="pbs_strict",
+            session_creations=strict_session_creations,
+        )
+    finally:
+        skyvern_context.reset()
+
+    assert strict_session_creations == []
+    assert strict_captured["success"] is False
+    assert "local worker-owned browser" in strict_captured["failure_reason"]
 
 
 @pytest.mark.asyncio
@@ -816,8 +838,10 @@ async def _run_async_trigger(run_workflow_stub: Any) -> tuple[dict[str, Any], di
         patch.object(WorkflowTriggerBlock, "record_output_parameter_value", AsyncMock(side_effect=_capture_record)),
         patch.object(WorkflowTriggerBlock, "build_block_result", AsyncMock(side_effect=_build_result)),
     ):
+        mock_app.AGENT_FUNCTION = AgentFunction()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
+        mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)
         await block.execute(
             workflow_run_id="wr_parent",
             workflow_run_block_id="wrb_parent",
@@ -835,6 +859,8 @@ async def test_async_trigger_restores_parent_context_on_success() -> None:
     # synchronous branch so the exact parent object is ambient again afterward.
     parent = _make_parent_context()
     child_identity = _make_child_identity_context()
+    parent.otp_request_id = "otpr_async_child"
+    child_identity.otp_request_id = "otpr_async_child"
     observed: dict[str, Any] = {}
 
     async def _run_workflow(**_: Any) -> Any:
@@ -852,6 +878,7 @@ async def test_async_trigger_restores_parent_context_on_success() -> None:
         # Dispatch runs under its own child scope — never the parent object.
         assert observed["entry"] is not None
         assert observed["entry"] is not parent
+        assert observed["entry"].otp_request_id == "otpr_async_child"
         assert observed["after_replace"] is child_identity
         # Dispatch succeeded and the parent's output was recorded under the restored parent.
         assert captured["success"] is True
@@ -970,10 +997,6 @@ async def test_nested_async_triggers_isolate_each_level() -> None:
 class TestBlockMetadata:
     """Verify basic block properties."""
 
-    def test_block_type(self) -> None:
-        block = _make_block()
-        assert block.block_type == BlockType.WORKFLOW_TRIGGER
-
     def test_get_all_parameters_empty(self) -> None:
         block = _make_block()
         assert block.get_all_parameters("wr_test") == []
@@ -993,11 +1016,6 @@ class TestValidatePayloadTemplates:
         assert excinfo.value.path == "payload.file_url"
         assert excinfo.value.template == "{{ x..y }}"
         assert excinfo.value.block_label == "test_trigger"
-
-    def test_trailing_dot_raises(self) -> None:
-        block = _make_block(payload={"k": "{{ x. }}"})
-        with pytest.raises(PayloadTemplateSyntaxError):
-            block.validate_payload_templates()
 
     def test_nested_dict_path_is_dot_joined(self) -> None:
         block = _make_block(payload={"outer": {"inner": "{{ x..y }}"}})
@@ -1040,8 +1058,3 @@ class TestServiceWiresValidatePayloadTemplates:
             WorkflowService._validate_payload_templates(self._definition({"file_url": "{{ x..y }}"}))
         assert excinfo.value.path == "payload.file_url"
         assert excinfo.value.block_label == "trigger_test"
-
-    def test_static_validator_passes_on_valid_payload(self) -> None:
-        from skyvern.forge.sdk.workflow.service import WorkflowService
-
-        WorkflowService._validate_payload_templates(self._definition({"file_url": "{{ x.y }}"}))

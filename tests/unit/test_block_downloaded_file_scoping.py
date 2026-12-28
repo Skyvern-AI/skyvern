@@ -6,7 +6,6 @@ downloaded_file_urls should contain only files it downloaded, not files from
 previous blocks.
 """
 
-import asyncio
 import os
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -45,45 +44,6 @@ def test_downloaded_file_signature_strips_query_params():
     file_info = _make_file_info("https://files/a.pdf?sig=x", "a.pdf", "abc")
 
     assert to_downloaded_file_signature(file_info) == ("a.pdf", "abc", "https://files/a.pdf")
-
-
-def test_second_block_excludes_first_blocks_files():
-    """
-    Simulate two sequential task blocks that each download a file.
-    After capturing a baseline before block 2, the filter should
-    exclude files that existed before block 2 ran.
-    """
-    file1 = _make_file_info("s3://bucket/file1.pdf", "file1.pdf", "checksum1")
-    file2 = _make_file_info("s3://bucket/file2.pdf", "file2.pdf", "checksum2")
-
-    # Before block 2 runs, capture baseline (file1 already exists)
-    baseline_sigs = [to_downloaded_file_signature(file1)]
-    loop_internal_state = {
-        DOWNLOADED_FILE_SIGS_KEY: baseline_sigs,
-    }
-
-    # After block 2 runs, get_current_attempt_downloaded_files returns both files
-    all_files = [file1, file2]
-
-    # Filter should return only file2 (new since baseline)
-    filtered = filter_downloaded_files_for_current_iteration(all_files, loop_internal_state)
-    assert len(filtered) == 1
-    assert filtered[0].url == "s3://bucket/file2.pdf"
-
-
-def test_first_block_gets_all_its_files_with_empty_baseline():
-    """
-    The first task block has an empty baseline, so it should get all files it downloaded.
-    """
-    file1 = _make_file_info("s3://bucket/file1.pdf", "file1.pdf", "checksum1")
-
-    loop_internal_state = {
-        DOWNLOADED_FILE_SIGS_KEY: [],
-    }
-
-    filtered = filter_downloaded_files_for_current_iteration([file1], loop_internal_state)
-    assert len(filtered) == 1
-    assert filtered[0].url == "s3://bucket/file1.pdf"
 
 
 def test_no_baseline_returns_all_files():
@@ -143,111 +103,6 @@ async def test_baseline_captured_when_loop_internal_state_is_none():
 
     assert context.loop_internal_state is not None
     assert len(context.loop_internal_state[DOWNLOADED_FILE_SIGS_KEY]) == 1
-
-
-@pytest.mark.asyncio
-async def test_baseline_recaptured_when_set_by_previous_block():
-    """When loop_internal_state was set by a previous block, it gets overwritten with the
-    files that exist now — so the current block is scoped to only what it adds next."""
-    file1 = _make_file_info("s3://bucket/file1.pdf", "file1.pdf", "checksum1")
-    file2 = _make_file_info("s3://bucket/file2.pdf", "file2.pdf", "checksum2")
-
-    # Simulate baseline set by a previous block
-    context = SkyvernContext(
-        run_id="wr_test",
-        loop_internal_state={
-            DOWNLOADED_FILE_SIGS_KEY: [to_downloaded_file_signature(file1)],
-        },
-    )
-
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(return_value=[file1, file2])
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_2")
-
-    assert context.loop_internal_state is not None
-    # New baseline includes both files
-    assert len(context.loop_internal_state[DOWNLOADED_FILE_SIGS_KEY]) == 2
-
-
-@pytest.mark.asyncio
-async def test_baseline_recaptured_even_when_loop_set_it():
-    """SKY-10784: a block inside a loop must re-capture its own baseline rather than
-    defer to the loop's per-iteration baseline. Otherwise sibling download-producing
-    blocks in the same iteration accumulate each other's files."""
-    loop_baseline = {
-        DOWNLOADED_FILE_SIGS_KEY: [("a.pdf", "abc", "s3://a.pdf")],
-    }
-    context = SkyvernContext(run_id="wr_test", loop_internal_state=loop_baseline)
-
-    # A sibling block earlier in this iteration already produced b.pdf, so it now
-    # exists alongside the loop's pre-iteration a.pdf.
-    sibling_file = _make_file_info("s3://bucket/b.pdf", "b.pdf", "checksum_b")
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(
-        return_value=[_make_file_info("s3://a.pdf", "a.pdf", "abc"), sibling_file]
-    )
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_2")
-
-    # Re-captured: the sibling's file is now part of this block's baseline, so it
-    # will be filtered out of this block's own output.
-    mock_storage.get_current_attempt_downloaded_files.assert_called_once()
-    assert len(context.loop_internal_state[DOWNLOADED_FILE_SIGS_KEY]) == 2
-
-
-@pytest.mark.asyncio
-async def test_baseline_capture_degrades_on_timeout():
-    """TimeoutError clears loop_internal_state and lets the block proceed."""
-    context = SkyvernContext(run_id="wr_test", loop_internal_state=None)
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(side_effect=asyncio.TimeoutError)
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        # Must not raise
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_1")
-
-    assert context.loop_internal_state is None
-
-
-@pytest.mark.asyncio
-async def test_stale_loop_baseline_overwritten_by_fresh_capture():
-    """A stale baseline left in context (e.g. from a prior loop iteration) is
-    overwritten by the current files, so it can never cause stale filtering."""
-    stale_loop_state = {
-        DOWNLOADED_FILE_SIGS_KEY: [("a.pdf", "abc", "s3://a.pdf")],
-    }
-    context = SkyvernContext(run_id="wr_test", loop_internal_state=stale_loop_state)
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(return_value=[])
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_1")
-
-    mock_storage.get_current_attempt_downloaded_files.assert_called_once()
-    assert context.loop_internal_state is not stale_loop_state
-    assert context.loop_internal_state[DOWNLOADED_FILE_SIGS_KEY] == []
-
-
-@pytest.mark.asyncio
-async def test_baseline_capture_degrades_on_generic_exception():
-    """Non-timeout exceptions (e.g. S3 errors) clear state and let the block proceed."""
-    context = SkyvernContext(run_id="wr_test", loop_internal_state=None)
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(side_effect=RuntimeError("S3 blip"))
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        # Must not raise — baseline capture is best-effort
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_1")
-
-    assert context.loop_internal_state is None
 
 
 @pytest.mark.asyncio

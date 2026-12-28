@@ -31,6 +31,23 @@ export type RunOutcome = "idle" | "running" | "failed" | "success";
 // hide the value instead of rendering a bare dash must compare against this.
 export const ELAPSED_NEVER_STARTED = "—";
 
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  const rounded = (v: number) =>
+    v < 10 ? Math.round(v * 10) / 10 : Math.round(v);
+  while (rounded(value) >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const shown = rounded(value);
+  return `${shown < 10 ? shown.toFixed(1) : shown} ${units[unit]}`;
+}
+
 // Run timestamps are naive ISO (no Z), so normalize to UTC before diffing — else
 // a live run's (now - start) is skewed by the local timezone offset.
 export function formatElapsed(
@@ -439,4 +456,29 @@ export function buildActionIndex(
   };
   walk(timeline ?? []);
   return index;
+}
+
+// Text for display and copy; null when the value is empty.
+// Empty: nullish, blank text, [] and {}. 0, false and "0" are real values.
+export function isEmptyRunValue(value: unknown): boolean {
+  if (value === null || value === undefined) {
+    return true;
+  }
+  if (typeof value === "string") {
+    return value.trim() === "";
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  if (typeof value === "object") {
+    return Object.keys(value).length === 0;
+  }
+  return false;
+}
+
+export function runValueText(value: unknown): string | null {
+  if (isEmptyRunValue(value)) {
+    return null;
+  }
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
 }

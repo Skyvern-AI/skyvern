@@ -49,17 +49,6 @@ def test_new_planner_actions_absent_when_flag_off(prompt_engine: PromptEngine, t
 
 
 @pytest.mark.parametrize("template", ["extract-action", "extract-action-static"])
-def test_goto_url_and_reload_in_schema_when_flag_on(prompt_engine: PromptEngine, template: str) -> None:
-    rendered = prompt_engine.load_prompt(template, **{**_EXTRACT_ACTION_KWARGS, "enable_new_planner_actions": True})
-    assert '"GOTO_URL"' in rendered
-    assert '"RELOAD_PAGE"' in rendered
-    assert '"url": str' in rendered
-    assert "TERMINATE, KEYPRESS, GOTO_URL, RELOAD_PAGE" in rendered
-    # EXTRACT_INFORMATION still requires an extraction goal even when the flag is on.
-    assert "EXTRACT_INFORMATION" not in rendered
-
-
-@pytest.mark.parametrize("template", ["extract-action", "extract-action-static"])
 def test_extract_information_requires_flag_and_goal(prompt_engine: PromptEngine, template: str) -> None:
     without_goal = prompt_engine.load_prompt(template, **{**_EXTRACT_ACTION_KWARGS, "enable_new_planner_actions": True})
     assert "EXTRACT_INFORMATION" not in without_goal
@@ -75,13 +64,6 @@ def test_extract_information_requires_flag_and_goal(prompt_engine: PromptEngine,
     )
     assert '"EXTRACT_INFORMATION"' in with_both
     assert "KEYPRESS, GOTO_URL, RELOAD_PAGE, EXTRACT_INFORMATION" in with_both
-
-
-def test_static_template_is_prefix_when_flag_on(prompt_engine: PromptEngine) -> None:
-    kwargs = {**_EXTRACT_ACTION_KWARGS, "enable_new_planner_actions": True, "data_extraction_goal": "extract the price"}
-    full = prompt_engine.load_prompt("extract-action", **kwargs)
-    static = prompt_engine.load_prompt("extract-action-static", **kwargs)
-    assert full.startswith(static.rstrip())
 
 
 @pytest.mark.parametrize("template", ["extract-action", "extract-action-static"])

@@ -6,14 +6,17 @@ import copy
 import hashlib
 import os
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Callable, Literal, TypedDict
+from functools import partial
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Protocol, TypedDict, TypeVar
+from uuid import uuid4
 
 import httpx
 import structlog
+from azure.core.exceptions import ClientAuthenticationError
 from cachetools import TTLCache
 from google.oauth2.credentials import Credentials
 from playwright.async_api import Frame, Page
@@ -27,32 +30,47 @@ from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     AzureConfigurationError,
     DisabledBlockExecutionError,
+    ScheduledDesktopTargetUnavailable,
+    SkyvernHTTPException,
     StepUnableToExecuteError,
     TaskAlreadyTimeout,
     UploadFileMaxSizeExceeded,
 )
 from skyvern.forge import app
 from skyvern.forge.async_operations import AsyncOperation
+from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.prompts import prompt_engine
+from skyvern.forge.sdk.agents.skills import AvailableSkill, SkillWriteReason
 from skyvern.forge.sdk.api.aws import AsyncAWSClient
 from skyvern.forge.sdk.api.azure import AzureClientFactory
+from skyvern.forge.sdk.api.email import PlatformEmailSender
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
-from skyvern.forge.sdk.cache.base import CACHE_EXPIRE_TIME
-from skyvern.forge.sdk.copilot.browser_ablation import CopilotBrowserCodeMode
-from skyvern.forge.sdk.copilot.browser_code_contract import (
+from skyvern.forge.sdk.artifact.models import Artifact
+from skyvern.forge.sdk.cache.base import CACHE_EXPIRE_TIME, AsyncLock, BaseCache, NoopLock
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
+from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse, GuardedHTTPHopStream
+from skyvern.forge.sdk.credential_site_policy import LoginSite
+from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.sdk.db.repositories.google_oauth import GoogleCredentialAccess
+from skyvern.forge.sdk.db.repositories.microsoft_oauth import MicrosoftCredentialAccess
+from skyvern.forge.sdk.ember.browser_ablation import EmberBrowserCodeMode
+from skyvern.forge.sdk.ember.browser_code_contract import (
     BrowserCodeSession,
     BrowserCodeSessionUnavailableError,
 )
-from skyvern.forge.sdk.copilot.code_block_preflight import CodeBlockScanFinding
-from skyvern.forge.sdk.copilot.config import (
-    CopilotConfig,
+from skyvern.forge.sdk.ember.code_block_preflight import CodeBlockScanFinding
+from skyvern.forge.sdk.ember.config import (
+    EmberConfig,
+    EmberTestMachine,
     authoring_capability_for_request,
 )
-from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.experimentation.billing_tier import BillingTier
+from skyvern.forge.sdk.integrations.catalog import integration_is_live
+from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
@@ -63,11 +81,18 @@ from skyvern.forge.sdk.schemas.credentials import (
     NonEmptyCreditCardCredential,
     NonEmptyPasswordCredential,
     SecretCredential,
+    VaultPasskey,
 )
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.feedback import AgentFeedback, FeedbackEvent
 from skyvern.forge.sdk.schemas.files import FileInfo
+from skyvern.forge.sdk.schemas.google_credential_authorization import (
+    GoogleCredentialAccessDecision,
+    GoogleCredentialAuthorization,
+    GoogleCredentialAuthorizationContext,
+)
 from skyvern.forge.sdk.schemas.har_evidence import HarEvidence, HarEvidenceAvailability
-from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.schemas.organizations import AzureClientSecretCredential, Organization, OrganizationAuthToken
 from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskStatus
 from skyvern.forge.sdk.services import (
     google_drive_service,
@@ -80,6 +105,7 @@ from skyvern.forge.sdk.services.audit_events import AuditEvent
 from skyvern.forge.sdk.services.credentials import AuthenticatorTotpParseResult
 from skyvern.forge.sdk.services.request_principal import (
     APIKeyAuthProfile,
+    AuthKind,
     BearerIdentityResolution,
     BearerIdentityStatus,
     RequestPrincipal,
@@ -87,14 +113,24 @@ from skyvern.forge.sdk.services.request_principal import (
     human_user_id,
     scoped_api_key_id_from_actor,
 )
+from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
-from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
+from skyvern.schemas.emails import EmailOrganizeAction
 from skyvern.schemas.run_enums import RunEngine, RunType
+from skyvern.schemas.workflow_run_groups import DEFAULT_RUN_GROUP_LIMITS, RunGroupLimits
 from skyvern.schemas.workflows import BlockResult, CodeBlockFailureKind, FileStorageType, FileUploadDestination
-from skyvern.services.otp_email import EmailOTPSearchError, EmailOTPVerificationContext, build_email_otp_sources
+from skyvern.services.email.gmail_client import GmailAPIError
+from skyvern.services.otp_email import (
+    EmailOTPSearchError,
+    EmailOTPSource,
+    EmailOTPVerificationContext,
+    build_email_otp_sources,
+)
 from skyvern.services.webhook_delivery import WebhookDeliveryAttempts, bound_webhook_request
 from skyvern.services.workflow_run_group_service import schedule_advance_after_terminal
+from skyvern.settings_manager import SettingsManager
 from skyvern.utils.email_validation import normalize_identifier_if_email
 from skyvern.utils.url_validators import pinned_ip_client
 from skyvern.webeye.actions.actions import Action
@@ -106,18 +142,26 @@ from skyvern.webeye.scraper.scraped_page import (
     ScrapedPage,
     json_to_html,
 )
-from skyvern.webeye.utils.challenge_signature import ChallengeVendor
+from skyvern.webeye.utils.challenge_signature import ChallengeVendor, SolverExtensionCheck
 from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import SkyvernFrame, take_element_screenshot
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext
+    from playwright.async_api import BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
-    from skyvern.forge.sdk.db.models import FolderModel
-    from skyvern.forge.sdk.integrations.catalog import AccountsById, IntegrationEntry
+    from skyvern.forge.sdk.db.models import FolderModel, WorkflowRunModel
+    from skyvern.forge.sdk.integrations.action_runners import ActionRunner
+    from skyvern.forge.sdk.integrations.catalog import (
+        AccountsById,
+        IntegrationEntry,
+        IntegrationTrigger,
+        IntegrationUnavailableReason,
+    )
+    from skyvern.forge.sdk.schemas.ember import EmberTurnControl
+    from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
     from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
     from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -126,19 +170,44 @@ if TYPE_CHECKING:
     )
     from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
-    from skyvern.forge.sdk.workflow.models.code_block_recorder import DocumentFailureReceipt, RecordingPage
+    from skyvern.forge.sdk.workflow.models.code_block_recorder import (
+        DocumentFailureReceipt,
+        FillTimeoutObservation,
+        NavigationObservation,
+        RecordingPage,
+        VisibilityWaitObservation,
+    )
+    from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseRefusal
     from skyvern.forge.sdk.workflow.models.tags import CallerType
-    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
+    from skyvern.forge.sdk.workflow.models.workflow import (
+        Workflow,
+        WorkflowDefinition,
+        WorkflowRun,
+        WorkflowRunStartedBy,
+        WorkflowRunStatus,
+    )
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
+    from skyvern.forge.taskv3.goal_composition import GoalSources
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
+    from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
+    from skyvern.schemas.runs import WorkflowRunRequest
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
     from skyvern.webeye.browser_state import BrowserState
+    from skyvern.webeye.computer_surface import ComputerSurface
 
 LOG = structlog.get_logger()
+_T = TypeVar("_T")
+OUTBOUND_RESPONSE_LIMIT_BYTES = 25 * 1024 * 1024
+
+
+def _bounded_response_headers(headers: dict[str, str]) -> dict[str, str]:
+    request_headers = {name: value for name, value in headers.items() if name.lower() != "accept-encoding"}
+    request_headers["Accept-Encoding"] = "gzip, deflate"
+    return request_headers
 
 
 async def record_request_audit_event(
@@ -165,6 +234,18 @@ async def record_request_audit_event(
     )
 
 
+async def record_request_audit_event_strict(
+    organization_id: str,
+    action: str,
+    resource_type: str,
+    resource_id: str | None,
+) -> None:
+    await app.AGENT_FUNCTION.record_audit_event_strict(
+        get_request_principal(),
+        AuditEvent(organization_id, action, resource_type, resource_id),
+    )
+
+
 EMAIL_OTP_CREDENTIAL_REFRESH_INTERVAL_SECONDS = 30
 EMAIL_OTP_MAX_RESULTS = 5
 EMAIL_OTP_SEARCH_INTERVAL_SECONDS = 30
@@ -188,6 +269,14 @@ def running_in_packaged_deployment() -> bool:
     if any(os.environ.get(marker) for marker in _PACKAGED_DEPLOYMENT_ENV_MARKERS):
         return True
     return any(os.path.exists(path) for path in _PACKAGED_DEPLOYMENT_MARKER_FILES)
+
+
+def developer_checkout_opted_into_inline_ember_code() -> bool:
+    # ENV alone cannot carry this: self-hosted Docker and Kubernetes are documented with
+    # ENV=local, so a packaged deployment would look identical to a laptop.
+    if settings.is_cloud_environment() or running_in_packaged_deployment():
+        return False
+    return settings.EMBER_ALLOW_INLINE_CODE_EXECUTION
 
 
 USELESS_SHAPE_ATTRIBUTE = [SKYVERN_ID_ATTR, "id", "aria-describedby"]
@@ -234,6 +323,14 @@ _SVG_CONVERSION_LOCKS: TTLCache[str, asyncio.Lock] = TTLCache(
 )
 
 
+@dataclass(frozen=True)
+class RunDesktop:
+    """The desktop machine a run works on, and how long a run queued for that machine waits before it fails."""
+
+    machine_id: str
+    queue_wait_minutes: int
+
+
 @dataclass
 class TOTPVerificationResponse:
     """Normalized response shape for the TOTP verification seam.
@@ -257,9 +354,12 @@ class ScriptExecutionPolicyDecision:
     # (ADR-0012 mint-time validation); a rollout verdict sets this False so the run reaches the
     # agent instead. Defaults closed so a new denial reason has to opt into degrading.
     fail_closed: bool = True
+    # A fail-open denial the policy issues on every run logs at debug; any other logs at warning so the
+    # fail-open denial monitor sees it at production LOG_LEVEL=INFO.
+    steady_state: bool = False
 
 
-class CopilotCandidateNetworkHop(TypedDict):
+class EmberCandidateNetworkHop(TypedDict):
     url: str
     resource_type: str
     resolved_public_ips: list[str]
@@ -268,7 +368,7 @@ class CopilotCandidateNetworkHop(TypedDict):
 
 
 @dataclass(frozen=True)
-class CopilotOrganizationUsage:
+class EmberOrganizationUsage:
     """A null field is one the deployment or account does not record; ``credits_note`` says why
     when nothing is recorded at all."""
 
@@ -284,17 +384,54 @@ class CopilotOrganizationUsage:
     billing_page_path: str | None = None
 
 
-COPILOT_TRIGGERS_UNAVAILABLE = "Triggers are not available in this deployment."
+RunBrowserCategory = Literal["skyvern_run", "outside_provider"]
 
 
 @dataclass(frozen=True)
-class CopilotTriggerSummary:
+class RunBrowserRecord:
+    family: str
+    # None when this build cannot place the recorded family in either category.
+    category: RunBrowserCategory | None
+
+
+EMBER_TRIGGERS_UNAVAILABLE = "Triggers are not available in this deployment."
+
+# Each workflow input key maps to a JSON Pointer into the event, or to {"value": <JSON>} for a fixed value.
+TriggerMapping = dict[str, str | dict[str, JsonValue]]
+
+
+@dataclass(frozen=True)
+class EmberTriggerSummary:
     event_trigger_id: str
     workflow_permanent_id: str
     source_kind: str
-    mapping: dict[str, str]
+    mapping: TriggerMapping
+    settings: dict[str, JsonValue]
     enabled: bool
     created_at: str
+    note: str | None = None
+    # Whether anyone has seen its signing secret; None for sources that never hand one out.
+    secret_shown: bool | None = None
+    # Whether its source starts runs by itself once on (a poller), so switching it on is the only step left.
+    fires_on_its_own: bool = False
+    # The connected account the source reads through, when it has one, so the card can name it.
+    account_id: str | None = None
+    # The source's settings as {"label", "value"} rows in plain words, for the user-facing trigger card.
+    filters: list[dict[str, str]] = field(default_factory=list)
+    # How reading its source goes, for a source that is polled: status, since, needs_person, last_polled_at, next_poll_at.
+    poll: dict[str, JsonValue] | None = None
+
+
+@dataclass(frozen=True)
+class EmberTriggerSource:
+    source_kind: str
+    description: str
+    # A source that keeps secrets is set up outside Copilot; `set_up_in` names where.
+    creatable_in_ember: bool
+    settings_schema: dict[str, JsonValue]
+    example_event: dict[str, JsonValue]
+    fires_on_its_own: bool
+    set_up_in: str | None = None
 
 
 TriggerMappingReasonCode = Literal[
@@ -308,11 +445,28 @@ TriggerMappingReasonCode = Literal[
 
 
 @dataclass(frozen=True)
-class CopilotTriggerResult:
+class EmberTriggerResult:
     error: str | None = None
-    triggers: list[CopilotTriggerSummary] = field(default_factory=list)
+    triggers: list[EmberTriggerSummary] = field(default_factory=list)
     resolved_parameters: dict[str, JsonValue] | None = None
     reason_code: TriggerMappingReasonCode | None = None
+    after_create: str | None = None
+
+
+EMBER_SKILLS_UNAVAILABLE = "Nothing was changed: skills cannot be saved in this deployment."
+# Asked once every check has passed and right before the write, with the live version the write replaces or removes
+# (None for a new skill) and whether the save keeps source run ids; False writes nothing.
+SkillWriteConfirm = Callable[[int | None, bool], Awaitable[bool]]
+
+
+@dataclass(frozen=True)
+class EmberSkillWriteResult:
+    error: str | None = None
+    reason: SkillWriteReason | None = None
+    version: int | None = None
+    # The version that was live before this save; None when the skill was new or deleted.
+    previous_version: int | None = None
+    skill_md: str | None = None
 
 
 @dataclass(frozen=True)
@@ -350,6 +504,12 @@ class CodeBlockEngineFailure:
     sign_in_form_visible: bool | None = None
     # Unredacted; associated_navigation_output masks it where it is persisted.
     document_failure: DocumentFailureReceipt | None = None
+    navigation_observation: NavigationObservation | None = None
+    # Both read by the worker, for the block row only.
+    visibility_wait_observation: VisibilityWaitObservation | None = None
+    fill_timeout_observation: FillTimeoutObservation | None = None
+    # Unmasked; credential_refusal_output masks it where it is persisted, on the block row only.
+    credential_refusal: CredentialReleaseRefusal | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None
@@ -360,6 +520,7 @@ class CodeBlockEngineFailure:
     # Decided by the executor from the runner's typed code, so it survives when redaction empties the reason.
     failure_kind: CodeBlockFailureKind | None = None
     code_failure: CodeFailure | None = None
+    page_operation_budget: PageOperationBudget | None = None
 
 
 DownloadClaimOutcome = Literal["returned_proven", "returned_unproven", "raised"]
@@ -382,6 +543,15 @@ class CodeBlockEngineResult:
     block_result: BlockResult | None
     failure: CodeBlockEngineFailure | None
     download_operation_receipt: CodeBlockDownloadOperationReceipt | None = None
+
+
+# Opens a cold secure CodeBlock run's page for the URL its code first navigates to; a failure is the block's result.
+CodeBlockPageOpener = Callable[
+    [str | None],
+    Awaitable[
+        "tuple[RecordingPage, DownloadBinding | None, DownloadEvidenceProbe | None, BlockDownloadLog] | BlockResult"
+    ],
+]
 
 
 def _remove_rect(element: dict) -> None:
@@ -1012,6 +1182,12 @@ async def _convert_css_shape_to_string(
 
 
 @dataclass(frozen=True)
+class ProxyProviderRefusal:
+    status: int
+    reason: str
+
+
+@dataclass(frozen=True)
 class RecordingVideoSizeResolution:
     """Outcome of resolving the recording resolution for a run.
 
@@ -1026,6 +1202,18 @@ class RecordingVideoSizeResolution:
     raw_output_bound: dict[str, int] | None
 
 
+TASK_V3_OBSERVE_SCREENSHOT_WIDTH_MIN = 256
+TASK_V3_OBSERVE_SCREENSHOT_WIDTH_MAX = 1024
+
+
+def observe_screenshot_width(value: int, *, source: str) -> int:
+    if TASK_V3_OBSERVE_SCREENSHOT_WIDTH_MIN <= value <= TASK_V3_OBSERVE_SCREENSHOT_WIDTH_MAX:
+        return value
+    if value != 0:
+        LOG.warning("taskv3 observe screenshot width invalid; off", width=value, source=source)
+    return 0
+
+
 OnePasswordTelemetryEvent = Literal[
     "onepassword.token_saved",
     "onepassword.token_cleared",
@@ -1034,11 +1222,38 @@ OnePasswordTelemetryEvent = Literal[
 OnePasswordTelemetryErrorClass = Literal["invalid_token", "rate_limited", "timeout", "upstream", "internal"]
 
 
+class EmberCancelSignals(Protocol):
+    async def get(self, key: str) -> str | None: ...
+
+    async def set(self, key: str, value: str, *, ex: timedelta) -> None: ...
+
+
 class AgentFunction:
-    async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
+    async def workflow_run_started_by(self, organization_id: str, workflow_run_id: str) -> WorkflowRunStartedBy | None:
+        return None
+
+    def strict_otp_execution_available(self) -> bool:
         return False
 
+    def report_plaintext_totp_write(self) -> None:
+        return None
+
+    async def google_gmail_organize_available(self) -> bool:
+        return False
+
+    async def get_email_judge_llm_key(
+        self, *, organization_id: str, workflow_permanent_id: str, credential_id: str | None, checked_label: str | None
+    ) -> str | None:
+        return None
+
+    async def get_run_browser_records(self, organization_id: str, run_ids: list[str]) -> dict[str, RunBrowserRecord]:
+        return {}
+
     async def prepare_gmail_hop_tokens(self, *, workflow_run: WorkflowRun, workflow: Workflow) -> None:
+        return None
+
+    async def request_gmail_hop_tokens(self, *, organization_id: str, workflow_run_id: str, workflow: Workflow) -> None:
+        """Ask whichever process may mint to issue this run's capabilities; a run can start where it cannot mint."""
         return None
 
     async def execute_gmail_inbox_for_run(
@@ -1055,17 +1270,63 @@ class AgentFunction:
         newer_than_days: int | None,
         max_results: int,
         include_body: bool,
+        include_attachments: bool = False,
+        unread_only: bool = False,
+        skip_label: str | None = None,
+        received_since_run_start: bool = False,
+        received_after: str | None = None,
+        skip_known_senders: bool = False,
+        has_skip_senders: bool = False,
+        checked_label: str | None = None,
+        exclude_message_ids: list[str] | None = None,
     ) -> list[dict[str, object]]:
-        from skyvern.services.email import GmailAPIError
-
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
-    async def nango_powerbi_catalog_available(self, organization_id: str) -> bool:
-        return False
+    async def download_gmail_attachment_for_run(
+        self,
+        *,
+        organization_id: str,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        connection_id: str,
+        hop_token: str | None,
+        message_id: str,
+        attachment_id: str,
+        download_grant: str,
+        max_bytes: int,
+        destination: BinaryIO,
+    ) -> int:
+        """Stream one attachment of a connected account into destination and return the bytes written."""
+        raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
-    async def powerbi_plan_allows(self, organization_id: str) -> bool | None:
-        """None when the plan could not be read."""
-        return True
+    async def organize_gmail_for_run(
+        self,
+        *,
+        organization_id: str,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        connection_id: str,
+        hop_token: str | None,
+        action: EmailOrganizeAction,
+        label: str | None,
+        folder: str,
+        message_ids: list[str],
+        grants: list[str],
+        checked_only: bool = False,
+    ) -> None:
+        """Apply the block's saved organize action to emails its own connected-account listing returned.
+
+        With ``checked_only`` the emails get the block's checked label and no other change.
+        """
+        raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
+
+    async def hidden_integration_ids(self, organization_id: str) -> frozenset[str]:
+        """Catalog entries this organization must not see at all, not even as coming soon."""
+        return frozenset()
+
+    async def integration_unavailable_reasons(self, organization_id: str) -> dict[str, IntegrationUnavailableReason]:
+        """Entries the Integrations page shows disabled with a reason, even when they are otherwise hidden."""
+        return {}
 
     async def prepare_powerbi_query_hop_tokens(self, *, workflow_run: WorkflowRun, workflow: Workflow) -> None:
         return None
@@ -1075,11 +1336,23 @@ class AgentFunction:
     ) -> dict[str, str]:
         return {}
 
+    async def get_powerbi_query_hop_refusals(
+        self, *, organization_id: str, workflow_run_id: str, block_labels: list[str]
+    ) -> dict[str, str]:
+        """Per-block ``PowerBIHopRefusal`` values recorded when a run was issued no capability."""
+        return {}
+
     async def ensure_email_forwarding_available(
         self, organization_id: str | None = None, *, fresh: bool = True
     ) -> bool:
         """Cloud may hide OSS email-forwarding routes until its ingress is configured."""
         return True
+
+    async def managed_address_setup(
+        self, principal: RequestPrincipal | None, credential: Credential, has_seed: bool
+    ) -> ManagedAddressSetup:
+        """Read whether ``credential`` has its own Skyvern-minted address; open source mints none."""
+        return ManagedAddressSetup(status="unavailable", reason="not_offered")
 
     async def ensure_email_forwarding_management_available(self, organization_id: str) -> bool:
         """Whether the organization may use the shared email-forwarding management routes."""
@@ -1091,8 +1364,34 @@ class AgentFunction:
     def resolve_download_failure(self, failure_key: str) -> None:
         return None
 
+    def classify_failure(
+        self,
+        failure_reason: str | None,
+        exception: Exception | None = None,
+        fallback_to_unknown: bool = False,
+        exception_name: str | None = None,
+        unsolved_captcha_exception: str | None = None,
+        *,
+        status: str | None = None,
+        block_type: str | None = None,
+    ) -> list[dict] | None:
+        """Failure categories for one failure (a task's, a block's, or a tool error), most likely first.
+
+        ``status`` and ``block_type`` describe where the failure happened; the default implementation is the rule
+        classifier and does not use them."""
+        return classify_from_failure_reason(
+            failure_reason,
+            exception=exception,
+            fallback_to_unknown=fallback_to_unknown,
+            exception_name=exception_name,
+            unsolved_captcha_exception=unsolved_captcha_exception,
+        )
+
     def should_log_request_bodies(self, organization_id: str) -> bool:
         return True
+
+    def platform_email_sender(self, requested_sender: str) -> PlatformEmailSender:
+        return PlatformEmailSender(address=requested_sender, record_copy=True)
 
     async def accessible_workflow_folder_ids(self, principal: RequestPrincipal | None) -> set[str] | None:
         """Return visible folder IDs for Cloud request lists; OSS keeps organization-wide visibility."""
@@ -1126,6 +1425,12 @@ class AgentFunction:
         """Return credentials visible for an action; OSS has no credential-folder ACLs."""
         return credential_ids
 
+    async def credential_ids_bound_to_workflow_references(
+        self, organization_id: str, references: set[tuple[str, str]]
+    ) -> dict[tuple[str, str], set[str] | None]:
+        """Return the credentials each workflow, run or task reference uses (None when unresolved); OSS binds none."""
+        return {reference: set() for reference in references}
+
     async def accessible_browser_session_ids(
         self, principal: RequestPrincipal | None, organization_id: str, browser_session_ids: set[str]
     ) -> set[str]:
@@ -1147,6 +1452,27 @@ class AgentFunction:
     ) -> bool:
         return True
 
+    async def readable_run_artifact_ids(
+        self,
+        organization_id: str,
+        workflow_run_id: str | None,
+        artifacts: Sequence[Artifact],
+        *,
+        task_id: str | None = None,
+    ) -> set[str]:
+        """Ids of the artifacts the run's own subject may read; OSS has no folder or session ACLs.
+
+        ``task_id`` names a task that runs outside a workflow run, when there is no ``workflow_run_id``.
+        """
+        return {artifact.artifact_id for artifact in artifacts}
+
+    def forget_authorization_decisions(self) -> None:
+        """Drop cached permission decisions in the current context. OSS caches none."""
+
+    async def role_allows(self, principal: RequestPrincipal | None, action: str) -> bool:
+        """Whether an enforced role grant allows ``action``; deployments without roles allow everything."""
+        return True
+
     async def can_access_sessionless_artifacts(
         self,
         principal: RequestPrincipal | None,
@@ -1157,7 +1483,12 @@ class AgentFunction:
         return True
 
     async def browser_session_ids_authorized_for_connect(
-        self, principal: RequestPrincipal | None, organization_id: str, browser_session_ids: set[str]
+        self,
+        principal: RequestPrincipal | None,
+        organization_id: str,
+        browser_session_ids: set[str],
+        *,
+        propagate_lookup_errors: bool = False,
     ) -> set[str]:
         """Return sessions whose client address may include a connect token; OSS has no RBAC enforcement."""
         return browser_session_ids
@@ -1208,6 +1539,25 @@ class AgentFunction:
         """Cloud raises 403 when a folder denies the action on any of the runs, checked in one pass; OSS allows."""
         return None
 
+    async def browser_profile_source_rules_apply(
+        self, principal: RequestPrincipal | None, organization_id: str
+    ) -> bool:
+        """Whether any rule could hide a saved profile's source from this caller; OSS has no folder ACLs."""
+        return False
+
+    async def hidden_browser_profile_ids(
+        self, principal: RequestPrincipal | None, organization_id: str, browser_profile_ids: set[str]
+    ) -> set[str]:
+        """Profiles whose source session or run the caller cannot access; OSS has no folder ACLs."""
+        return set()
+
+    async def workflow_run_can_use_browser_profile(
+        self, organization_id: str, workflow_run_id: str | None, browser_profile_id: str
+    ) -> bool:
+        """Cloud checks the run's principal (the requester before a run exists) against the folder of the profile's
+        workflow; OSS has no folder ACLs."""
+        return True
+
     async def enforce_credential_folder_access_for_ids(
         self,
         principal: RequestPrincipal | None,
@@ -1245,6 +1595,7 @@ class AgentFunction:
         principal: RequestPrincipal | None = None,
         workflow_run_id: str | None = None,
         requested_by: str | None = None,
+        propagate_lookup_errors: bool = False,
     ) -> None:
         """Cloud checks folder use before releasing a credential secret; OSS has no credential-folder ACLs."""
 
@@ -1266,6 +1617,10 @@ class AgentFunction:
 
     def bitwarden_refetch_email(self, selected_email: str | None) -> str | None:
         """Keep the legacy self-hosted refetch behavior."""
+        return None
+
+    def get_injected_platform_smtp_secret(self, aws_key: str) -> str | None:
+        """Return an already injected platform SMTP value when the deployment supports it."""
         return None
 
     async def enforce_platform_aws_secret_ownership(
@@ -1304,6 +1659,19 @@ class AgentFunction:
     ) -> None:
         """Cloud checks a standalone task's TOTP identifier against linked credentials."""
 
+    async def enforce_request_credential_use(
+        self, principal: RequestPrincipal | None, organization_id: str, credential_id: str
+    ) -> None:
+        """Cloud checks the caller's role and the credential's folder before a request binds the credential."""
+
+    def is_sign_in_provider_host(self, host: str) -> bool:
+        """Whether ``host`` serves a known identity provider's sign-in page. Cloud holds the list."""
+        return False
+
+    def confine_task_credentials_to_saved_sites(self, task: Task) -> bool:
+        """Whether a block task may type its credentials only on their saved websites."""
+        return False
+
     async def enforce_task_credential_use(self, task: Task, browser_session_id: str | None) -> None:
         """Cloud revalidates a standalone task's recorded requester before browser access."""
 
@@ -1319,6 +1687,9 @@ class AgentFunction:
         as_viewer: bool = False,
     ) -> None:
         """Cloud checks credentials attached to run browser state; OSS has no credential-folder ACLs."""
+
+    async def enforce_run_stream_view(self, principal: RequestPrincipal | None, workflow_run_id: str) -> None:
+        """Cloud refuses a run's live view to a viewer without a grant the run needs, such as watching its machine."""
 
     async def hidden_workflow_permanent_ids(
         self, principal: RequestPrincipal | None, organization_id: str
@@ -1336,6 +1707,22 @@ class AgentFunction:
         """OSS has no customer audit store; cloud overrides this best-effort hook."""
         return None
 
+    async def record_audit_event_strict(self, principal: RequestPrincipal | None, event: AuditEvent) -> None:
+        """OSS has no customer audit store; cloud overrides this strict hook."""
+        return None
+
+    async def record_request_reads(
+        self,
+        principal: RequestPrincipal | None,
+        *,
+        method: str,
+        action: str | None,
+        resource: Mapping[str, object],
+        reads: RequestReads,
+    ) -> None:
+        """Called after a request's handler returns; OSS has no customer audit store, so it records nothing."""
+        return None
+
     async def authorize_request(
         self,
         principal: RequestPrincipal | None,
@@ -1347,6 +1734,10 @@ class AgentFunction:
     async def enforce_request_authorization(
         self, principal: RequestPrincipal | None, action: str, *, always_enforce: bool = False
     ) -> None:
+        return None
+
+    async def authorize_ui_session_mint(self, organization_id: str, bearer_token: str | None) -> None:
+        """Raising refuses the mint; OSS has no user identity provider, so the organization key alone suffices."""
         return None
 
     async def enforce_request_role(
@@ -1380,6 +1771,12 @@ class AgentFunction:
         """Cloud enforces connect permission and origin-folder access; OSS preserves existing stream behavior."""
         return True
 
+    async def browser_session_console_enabled(
+        self, principal: RequestPrincipal | None, organization_id: str, browser_session_id: str | None = None
+    ) -> bool:
+        """Whether this principal may run JavaScript in the session's page from the live view."""
+        return False
+
     async def browser_session_stream_reauthorization_required(
         self, principal: RequestPrincipal | None, organization_id: str
     ) -> bool:
@@ -1399,6 +1796,7 @@ class AgentFunction:
         *,
         action: str = "browser_session.connect",
         folder_action: str = "workflow_run.run",
+        check_membership: bool = False,
     ) -> bool:
         """Recheck a stream when its session state changes; OSS retains its allow-by-default behavior."""
         return await self.authorize_browser_session_stream(principal, organization_id, browser_session_id)
@@ -1411,6 +1809,8 @@ class AgentFunction:
         action: str,
         *,
         folder_action: str | None = None,
+        check_membership: bool = False,
+        browser_session_id: str | None = None,
     ) -> bool:
         return True
 
@@ -1436,6 +1836,14 @@ class AgentFunction:
     # offered the codes either way. The setting forces it on; where it is off, cloud gates this per organization.
     async def task_v3_error_code_on_finish(self, *, organization_id: str) -> bool:
         return settings.TASK_V3_ERROR_CODE_ON_FINISH
+
+    # Width of the viewport picture a v3 observe attaches, 0 for none. Read once per task.
+    async def task_v3_observe_screenshot_width(self, *, organization_id: str | None) -> int:
+        return observe_screenshot_width(SettingsManager.get_settings().TASK_V3_OBSERVE_SCREENSHOT_WIDTH, source="env")
+
+    # Read once when a run group is submitted; the group stores its bound, so a later change never reaches it.
+    async def workflow_run_group_limits(self, *, organization_id: str) -> RunGroupLimits:
+        return DEFAULT_RUN_GROUP_LIMITS
 
     # Whether a v3 run holds its first terminated verdict once for what prevents the task. Read once per run.
     async def task_v3_justify_hold_enabled(self, *, task_id: str | None, organization_id: str | None) -> bool:
@@ -1472,6 +1880,7 @@ class AgentFunction:
         organization_id: str | None,
         step: Step | None,
         declaring: bool = False,
+        goal_sources: GoalSources | None = None,
     ) -> AnswerBasisAudit | None:
         return None
 
@@ -1537,6 +1946,26 @@ class AgentFunction:
         (``time.monotonic()``), when that status says the host did not accept the provider's connection."""
         return None
 
+    async def proxy_provider_refusal(
+        self, *, browser_session_id: str, host: str, since_wall: float
+    ) -> ProxyProviderRefusal | None:
+        """The refusal, with the reason it stated, the proxy provider gave this browser's connection to ``host`` at
+        or after ``since_wall`` (``time.time()``)."""
+        return None
+
+    async def read_workflow_authority_epoch(self, organization_id: str, workflow_permanent_id: str) -> int | None:
+        return None
+
+    async def read_template_workflow_authority_epoch(
+        self, workflow_permanent_id: str, workflow_id: str | None, version: int | None
+    ) -> tuple[str, str, int | None] | None:
+        return None
+
+    async def capture_workflow_run_authority(
+        self, session: AsyncSession, run: WorkflowRunModel, workflow: Workflow | None
+    ) -> None:
+        return None
+
     async def capture_workflow_run_created(
         self,
         *,
@@ -1550,6 +1979,10 @@ class AgentFunction:
 
     def is_backup_queue_organization(self, organization_id: str) -> bool:
         return False
+
+    async def scheduled_run_skip_reason(self, organization_id: str) -> str | None:
+        """Let a deployment name a reason to skip a recurring schedule's fire."""
+        return None
 
     workflow_schedules_enabled: bool = settings.ENABLE_WORKFLOW_SCHEDULES
     """Whether the workflow scheduler routes should serve traffic on this build.
@@ -1571,7 +2004,27 @@ class AgentFunction:
     def get_cloud_integration_entries(self) -> list[IntegrationEntry]:
         return []
 
-    async def get_cloud_integration_accounts(self, organization_id: str) -> AccountsById:
+    def get_cloud_oauth_providers(self) -> frozenset[str]:
+        """OAuth provider ids that cloud entries name in `oauth_provider`, besides Google and Microsoft."""
+        return frozenset()
+
+    def get_cloud_integration_action_runners(self) -> Mapping[str, ActionRunner]:
+        """Runners for the ``runner:<name>`` actions of the cloud entries, by name. A built-in runner name wins."""
+        return {}
+
+    async def more_integration_entries(self, known: list[IntegrationEntry]) -> list[IntegrationEntry]:
+        """Request-only apps the Integrations page lists after the catalog; Ember and pickers never see them."""
+        return []
+
+    def get_cloud_integration_triggers(self) -> dict[str, list[IntegrationTrigger]]:
+        """Triggers cloud adds to entries it does not define, keyed by entry id."""
+        return {}
+
+    def integration_setup_path(self, entry: IntegrationEntry) -> str | None:
+        """App path Copilot links for setting up this catalog entry, or None to link no page."""
+        return None
+
+    async def get_cloud_integration_accounts(self, organization_id: str, user_id: str | None = None) -> AccountsById:
         return {}
 
     def onepassword_instance_default_policy_mode(self) -> str:
@@ -1585,6 +2038,12 @@ class AgentFunction:
         return False
 
     def build_proxy_session_extra_http_headers(self, proxy_session_id: str | None) -> dict[str, str] | None:
+        return None
+
+    def has_legacy_proxy_session_header(self, extra_http_headers: dict[str, str] | None) -> bool:
+        return False
+
+    def proxy_session_id_from_headers(self, extra_http_headers: dict[str, str] | None) -> str | None:
         return None
 
     def has_proxy_session_extra_http_headers(self, extra_http_headers: dict[str, str] | None) -> bool:
@@ -1627,15 +2086,17 @@ class AgentFunction:
         """
         return True
 
-    async def resolve_stream_transport(
-        self, *, browser_session_id: str | None, organization_id: str | None, ip_address: str | None = None
-    ) -> str:
-        """Which live-view transport serves this session: "vnc" or "cdp".
-
-        A self-hosted deployment streams every browser the same way, so the
-        deployment-wide setting decides.
-        """
-        return settings.BROWSER_STREAMING_MODE
+    async def browser_session_ids_with_live_view(
+        self, browser_sessions: Sequence[PersistentBrowserSession]
+    ) -> set[str]:
+        """``supports_live_view`` for a list of sessions, so that an override can answer it with one read."""
+        return {
+            browser_session.persistent_browser_session_id
+            for browser_session in browser_sessions
+            if await self.supports_live_view(
+                browser_session.persistent_browser_session_id, ip_address=browser_session.ip_address
+            )
+        }
 
     async def select_browser_session_recordings(
         self,
@@ -1753,7 +2214,6 @@ class AgentFunction:
         block_label: str | None,
         browser_session_id: str | None,
         code: str | None = None,
-        authored_code: str | None = None,
     ) -> bool:
         """Whether a workflow CodeBlock run should execute in the secure runner.
 
@@ -1779,6 +2239,12 @@ class AgentFunction:
         """Cloud overrides this with the runner's canonical parameter serialization."""
         return parameters
 
+    def codeblock_credential_redaction_parameters(
+        self, parameters: dict[str, Any], credential_parameter_keys: Collection[str]
+    ) -> dict[str, Any]:
+        """Cloud overrides this with the runner's redaction form, which drops credential field names."""
+        return parameters
+
     def page_operation_contracts(self) -> PageOperationContracts | None:
         return None
 
@@ -1799,6 +2265,9 @@ class AgentFunction:
     ) -> Any:
         """Cloud overrides this with the runner's canonical parameter scrubber."""
         return value
+
+    def can_redact_codeblock_parameter_values(self) -> bool:
+        return False
 
     def prepare_codeblock_control_flow_exception(self, exception: BaseException) -> bool:
         if type(exception) not in {asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit}:
@@ -1867,6 +2336,7 @@ class AgentFunction:
         download_evidence: DownloadEvidenceProbe | None = None,
         download_log: BlockDownloadLog | None = None,
         authored_code: str | None = None,
+        open_root_page: CodeBlockPageOpener | None = None,
     ) -> CodeBlockEngineResult | None:
         """Run a CodeBlock through the secure runner, or return None for legacy.
 
@@ -1876,7 +2346,7 @@ class AgentFunction:
         """
         return None
 
-    async def should_dispatch_copilot_block_run_to_worker(
+    async def should_dispatch_ember_block_run_to_worker(
         self,
         *,
         organization_id: str,
@@ -1885,17 +2355,62 @@ class AgentFunction:
         """Base no-op; callers fail closed when worker dispatch is unavailable."""
         return False
 
-    async def copilot_browser_code_mode(
+    async def ember_browser_code_mode(
         self, *, organization_id: str, workflow_permanent_id: str
-    ) -> CopilotBrowserCodeMode:
+    ) -> EmberBrowserCodeMode:
         """Whether run_browser_code joins the copilot surface, and whether it replaces the browser tools;
         OSS has no isolated interpreter to host it."""
-        return CopilotBrowserCodeMode.OFF
+        return EmberBrowserCodeMode.OFF
 
-    def copilot_browser_pattern_accepting_calls(self) -> tuple[str, ...]:
+    def ember_browser_pattern_accepting_calls(self) -> tuple[str, ...]:
         return ()
 
-    async def open_copilot_browser_code_session(
+    async def agent_skills(
+        self, *, organization_id: str, workflow_permanent_id: str | None, agent: str
+    ) -> list[AvailableSkill]:
+        return []
+
+    async def agent_skills_enabled(self, *, organization_id: str) -> bool:
+        return False
+
+    async def record_agent_skill_load(
+        self,
+        *,
+        organization_id: str,
+        workflow_permanent_id: str | None,
+        skill_workflow_permanent_id: str | None,
+        name: str,
+        version: int,
+        workflow_run_id: str | None,
+        ember_chat_id: str | None,
+    ) -> None:
+        return None
+
+    async def save_ember_skill(
+        self,
+        *,
+        organization_id: str,
+        workflow_permanent_id: str | None,
+        name: str,
+        skill_md: str,
+        ember_chat_id: str | None,
+        confirm: SkillWriteConfirm | None,
+    ) -> EmberSkillWriteResult:
+        """Saves SKILL.md as the skill's next version for the signed-in requester; never raises."""
+        return EmberSkillWriteResult(error=EMBER_SKILLS_UNAVAILABLE)
+
+    async def delete_ember_skill(
+        self,
+        *,
+        organization_id: str,
+        workflow_permanent_id: str | None,
+        name: str,
+        ember_chat_id: str | None,
+        confirm: SkillWriteConfirm | None,
+    ) -> EmberSkillWriteResult:
+        return EmberSkillWriteResult(error=EMBER_SKILLS_UNAVAILABLE)
+
+    async def open_ember_browser_code_session(
         self,
         *,
         page: Page,
@@ -1913,32 +2428,48 @@ class AgentFunction:
         self,
         *,
         organization_id: str,
-    ) -> CopilotOrganizationUsage:
+    ) -> EmberOrganizationUsage:
         """OSS keeps no billing records; cloud overrides this with the authenticated read."""
         del organization_id
-        return CopilotOrganizationUsage(credits_note="This deployment does not track billing.")
+        return EmberOrganizationUsage(credits_note="This deployment does not track billing.")
 
-    async def create_copilot_webhook_trigger(
-        self, *, organization_id: str, workflow_permanent_id: str, mapping: dict[str, str]
-    ) -> CopilotTriggerResult:
-        return CopilotTriggerResult(error=COPILOT_TRIGGERS_UNAVAILABLE)
+    async def ember_run_stop_rule(self, *, organization_id: str) -> str | None:
+        """The billing check that stops this organization's runs, in one sentence; None when it cannot be stated."""
+        del organization_id
+        return None
 
-    async def dry_run_copilot_trigger_mapping(
+    def ember_trigger_sources(self) -> list[EmberTriggerSource]:
+        return []
+
+    async def create_ember_trigger(
         self,
         *,
         organization_id: str,
         workflow_permanent_id: str,
-        mapping: dict[str, str],
-        payload: dict[str, JsonValue],
-    ) -> CopilotTriggerResult:
-        return CopilotTriggerResult(error=COPILOT_TRIGGERS_UNAVAILABLE)
+        source_kind: str,
+        settings: dict[str, JsonValue],
+        mapping: TriggerMapping,
+        enabled: bool,
+    ) -> EmberTriggerResult:
+        return EmberTriggerResult(error=EMBER_TRIGGERS_UNAVAILABLE)
 
-    async def list_copilot_workflow_triggers(
+    async def dry_run_ember_trigger_mapping(
+        self,
+        *,
+        organization_id: str,
+        workflow_permanent_id: str,
+        source_kind: str,
+        mapping: TriggerMapping,
+        payload: dict[str, JsonValue] | None,
+    ) -> EmberTriggerResult:
+        return EmberTriggerResult(error=EMBER_TRIGGERS_UNAVAILABLE)
+
+    async def list_ember_workflow_triggers(
         self, *, organization_id: str, workflow_permanent_id: str
-    ) -> CopilotTriggerResult:
-        return CopilotTriggerResult(error=COPILOT_TRIGGERS_UNAVAILABLE)
+    ) -> EmberTriggerResult:
+        return EmberTriggerResult(error=EMBER_TRIGGERS_UNAVAILABLE)
 
-    def resolve_copilot_dispatch_trigger_type(self) -> WorkflowRunTriggerType | None:
+    def resolve_ember_dispatch_trigger_type(self) -> WorkflowRunTriggerType | None:
         """Base no-op (no dispatch routing hint); overridden per deployment."""
         return None
 
@@ -1958,14 +2489,10 @@ class AgentFunction:
         """
         return []
 
-    def allow_copilot_inline_code_execution(self) -> bool:
+    def allow_ember_inline_code_execution(self) -> bool:
         """Whether a copilot block test run may execute in the API process when sandbox dispatch is
-        unavailable. Developer checkouts only."""
-        # ENV alone cannot carry this: self-hosted Docker and Kubernetes are documented with
-        # ENV=local, so a packaged deployment would look identical to a laptop.
-        if settings.is_cloud_environment() or running_in_packaged_deployment():
-            return False
-        return settings.COPILOT_ALLOW_INLINE_CODE_EXECUTION
+        unavailable. Open source has no sandbox and already runs every workflow in the API process."""
+        return True
 
     async def is_workflow_tagging_enabled(self, organization_id: str) -> bool:
         """OSS always-on; cloud overrides to gate per-org for staged rollout."""
@@ -1998,7 +2525,7 @@ class AgentFunction:
         """Fetch per-run analytics metadata. OSS builds have no sidecar table."""
         return None
 
-    def capture_copilot_message_feedback(
+    def capture_ember_message_feedback(
         self,
         *,
         organization_id: str,
@@ -2032,14 +2559,6 @@ class AgentFunction:
         """Return whether this workflow run was created for scoped block execution."""
         return workflow_run.debug_session_id is not None
 
-    async def has_sufficient_credit_for_otp_parse(self, organization_id: str) -> bool:
-        """Gate the paid OTP extraction before the LLM call. OSS has no billing."""
-        return True
-
-    async def charge_for_otp_parse(self, organization_id: str) -> None:
-        """Bill one OTP-code extraction. OSS builds have no billing and no-op."""
-        return None
-
     async def bank_credential_profile_after_login(
         self,
         workflow_run: WorkflowRun,
@@ -2065,6 +2584,19 @@ class AgentFunction:
         """Whole-dir write the run's credential living-profile at healthy (completed) run end, only
         when the run was seeded from that profile (seed==sink). No-op in OSS; cloud overrides."""
         return None
+
+    async def capture_external_browser_state(self, workflow_run: WorkflowRun) -> None:
+        """Record an external browser's storage state before cleanup releases it. No-op in OSS."""
+        return None
+
+    async def persist_external_browser_profile(
+        self,
+        workflow_run: WorkflowRun,
+        browser_state: BrowserState | None,
+        workflow_run_status: WorkflowRunStatus,
+    ) -> bool:
+        """Save an external browser's state to the run's sink; True skips the directory write-back. OSS no-op."""
+        return False
 
     async def should_apply_banked_cookies(self, organization_id: str | None) -> bool:
         """Whether a profile's banked-cookie sidecar should be injected at boot. Default True (OSS
@@ -2154,15 +2686,86 @@ class AgentFunction:
     ) -> tuple[str, str] | None:
         return None
 
+    async def ensure_api_key_issuance_allowed(self, organization_id: str) -> None:
+        """Raise HTTPException when the organization may not be handed an API key."""
+        return None
+
     async def resolve_member_api_key_user_id(self, organization_id: str, token_id: str) -> str | None:
         return None
 
     async def resolve_api_key_profile(self, organization_id: str, token_id: str) -> APIKeyAuthProfile | None:
         return APIKeyAuthProfile("full_org", None, True)
 
+    async def resolve_api_key_by_lookup_digest(
+        self, db: AgentDB, organization_id: str, lookup_digest: str
+    ) -> OrganizationAuthToken | None:
+        return None
+
+    async def resolve_api_key_state(
+        self, db: AgentDB, organization_id: str, token_id: str
+    ) -> tuple[bool, datetime | None] | None:
+        return None
+
+    def api_key_fix_hint(self, *, expired: bool) -> str | None:
+        return None
+
     async def resolve_org_api_key(self, organization_id: str) -> str | None:
         """Return an org-scoped API key; returns None in the base implementation."""
         return None
+
+    async def resolve_ember_loopback_api_key(
+        self, principal: RequestPrincipal | None, organization_id: str, request_key: str | None
+    ) -> str | None:
+        """The key Copilot's tools send to the API on behalf of the chat user; raises HTTPException to refuse."""
+        return request_key
+
+    async def ember_check_back_principal(self, organization_id: str, user_id: str | None) -> RequestPrincipal | None:
+        """Who a check-back's turn runs as: the person who set it, re-read now, or the organization key when user_id is
+        None; None when the person can no longer act in the organization."""
+        if user_id is None:
+            return RequestPrincipal(organization_id, AuthKind.api_key, api_key_access_mode="full_org")
+        return RequestPrincipal(organization_id, AuthKind.bearer, user_id)
+
+    def new_ember_turn_id(self) -> str:
+        """Generate the opaque identifier used by the turn and its response transports."""
+        return uuid4().hex
+
+    def ember_credential_pause_cache(self, turn_id: str) -> BaseCache | None:
+        """Select the cache used by both sides of one credential pause."""
+        return getattr(app, "CACHE", None)
+
+    def ember_cancel_signals(self) -> EmberCancelSignals | None:
+        """Transport for early and active turn cancellation flags."""
+        return getattr(app, "CACHE", None)
+
+    def ember_steer_signal_cache(self, turn_id: str | None) -> BaseCache | None:
+        """Doorbell authority for steering a known durable turn."""
+        return getattr(app, "CACHE", None)
+
+    async def ember_turn_control_allowed(
+        self,
+        principal: RequestPrincipal | None,
+        organization_id: str,
+        starter_user_id: str | None,
+        control: EmberTurnControl,
+    ) -> bool:
+        """Whether the caller may steer, answer or cancel a running Copilot turn."""
+        return True
+
+    async def authorize_skill_card_approval(
+        self,
+        principal: RequestPrincipal | None,
+        organization_id: str,
+        action: Literal["save", "delete"],
+        from_runs: bool,
+    ) -> None:
+        """Cloud raises 403 unless the approving caller may make the card's organization skill change now."""
+
+    async def should_retire_debug_prewarm(
+        self, *, browser_vendor: str | None, organization_id: str, workflow_permanent_id: str
+    ) -> bool:
+        """Whether the published prewarm is incompatible with the workflow's browser policy."""
+        return False
 
     async def browser_context_route_handlers_allowed(self, **_: Any) -> bool:
         return True
@@ -2178,6 +2781,9 @@ class AgentFunction:
         return False
 
     def note_page_action(self, page: Page, action: Action) -> None:
+        return None
+
+    async def get_computer_surface(self, task: Task) -> ComputerSurface | None:
         return None
 
     async def on_browser_context_acquired(
@@ -2197,11 +2803,20 @@ class AgentFunction:
     def on_browser_run_released(self, browser_context: BrowserContext | BrowserArtifacts | None) -> None:
         """A run released a browser that no other run shares. OSS no-op."""
 
+    def set_browser_run_http_cache(
+        self, browser_context: BrowserContext, generation: str | None, *, fresh_run: bool = False
+    ) -> None:
+        """Start a fresh run-scoped static response store on this context, or turn it off with None. OSS no-op."""
+
     def on_browser_context_retired(self, browser_context: BrowserContext) -> None:
         """A replacement took over from this context, which no run uses again; it may never emit close. OSS no-op."""
 
     def on_browser_context_abandoned(self, browser_context: BrowserContext) -> None:
         """Creation failed after this context was created, so no run ever acquired it. OSS no-op."""
+
+    def on_raw_har_read(self, path: str, driver: Playwright | None) -> None:
+        """Nothing reads the unmasked HAR file after this, but the driver that wrote it may still be running after a
+        cancelled close. Self-hosted installations keep the file."""
 
     async def on_run_har_captured(
         self,
@@ -2261,6 +2876,167 @@ class AgentFunction:
     ) -> None:
         return
 
+    async def before_run_target_dispatch(
+        self,
+        *,
+        organization_id: str,
+        run_id: str,
+        run_kind: str,
+        computer_use_engines: frozenset[RunEngine] | None = None,
+        fits_machine: bool = False,
+    ) -> bool:
+        """Cloud may bind the run to a desktop machine; True means it did, so the run must never get a hosted browser.
+        `fits_machine` means every browser the workflow opens would be the machine's; `computer_use_engines` is None
+        when some block needs that browser."""
+        return False
+
+    async def get_run_target_browser(
+        self, organization_id: str, workflow_run_id: str | None, task_id: str | None
+    ) -> tuple[str, dict[str, str]] | None:
+        """The CDP address and connect headers of the machine browser a targeted run must use; None for any other run."""
+        return None
+
+    async def on_run_target_terminal(self, *, organization_id: str, run_id: str, run_kind: str) -> None:
+        """Cloud may request desktop input stop after a run becomes terminal."""
+        return
+
+    async def is_run_desktop_targeted(self, *, organization_id: str, workflow_run_id: str) -> bool:
+        return False
+
+    async def get_run_desktop(self, *, organization_id: str, workflow_run_id: str) -> RunDesktop | None:
+        """The desktop machine this process runs the workflow run on; None for a run on any other browser."""
+        return None
+
+    def share_run_desktop(
+        self, *, organization_id: str, workflow_run_id: str, child_workflow_run_id: str
+    ) -> AbstractContextManager[None]:
+        """While open, a child run its parent waits on uses the parent's machine and the one browser open there."""
+        return nullcontext()
+
+    async def create_child_run_on_desktop(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow: Workflow,
+        create: Callable[[str], Awaitable[_T]],
+    ) -> _T:
+        """Cloud binds a new run id to the parent's machine, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def start_desktop_targeted_workflow_run(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_run_request: WorkflowRunRequest,
+        create: Callable[[str], Awaitable[_T]],
+        started_by: str | None = None,
+    ) -> _T:
+        """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def desktop_machine_for_browser_session(self, organization_id: str, browser_session_id: str) -> str | None:
+        """The machine hosting a browser session; None for a hosted or external one."""
+        return None
+
+    async def check_browser_session_fits_run(
+        self, *, organization_id: str, browser_session_id: str, misfit: str | None
+    ) -> None:
+        """Cloud refuses a run whose `misfit` step a machine-hosted browser session can't run."""
+        return None
+
+    async def start_browser_session_run(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        drives_desktop: Callable[[], Awaitable[bool]],
+        create: Callable[[], Awaitable[WorkflowRun]],
+    ) -> WorkflowRun:
+        """Cloud checks the caller may drive the desktop of a machine hosting the session before creating the run."""
+        return await create()
+
+    async def bind_browser_session_desktop(
+        self, *, organization_id: str, run_id: str, browser_session_id: str, engines: frozenset[RunEngine]
+    ) -> bool:
+        """Cloud gives a run's computer_use blocks the desktop of the machine hosting `browser_session_id`, under
+        that session's lease; False when no machine hosts it."""
+        return False
+
+    async def check_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, replacing: str | None
+    ) -> None:
+        """Cloud refuses a move onto the machine before the current browser is closed."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def create_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, timeout_minutes: int
+    ) -> PersistentBrowserSession:
+        """Cloud opens a browser session hosted by the machine's own browser, holding the machine until it closes."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def authorize_desktop_targeted_schedule(
+        self, *, organization_id: str, desktop_machine_id: str, workflow: Workflow
+    ) -> None:
+        """Cloud checks the caller may schedule runs of `workflow` on the machine."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def create_scheduled_run_on_desktop_machine(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_schedule_id: str,
+        workflow_run_id: str,
+        workflow: Workflow,
+        create: Callable[[], Awaitable[_T]],
+    ) -> _T:
+        """Cloud checks `workflow` fits the machine, binds the fire's run id, then calls `create`; never a hosted run."""
+        raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
+
+    async def ember_test_machine(
+        self,
+        *,
+        organization_id: str,
+        workflow: Workflow,
+        requested: str | None,
+        preferred: str | None = None,
+        labels: Collection[str] | None = None,
+    ) -> EmberTestMachine | str:
+        """Cloud picks the machine an Ember test of `workflow` (only the `labels` blocks, when given) runs on: the
+        active one `requested` names (by name or id), else `preferred` when it is free and Ready, else the first free
+        Ready machine by name. A string says why none can, for the model to read."""
+        del organization_id, workflow, requested, preferred, labels
+        return "This server has no desktop machines, so a workflow with computer_use blocks cannot be test-run here."
+
+    async def create_ember_test_run_on_machine(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_permanent_id: str,
+        create: Callable[[str], Awaitable[_T]],
+    ) -> _T:
+        """Cloud binds a new run id to the machine, then calls `create` with it, so the run can only use that machine."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    def desktop_machine_workflow_refusal(self, workflow: Workflow) -> str | None:
+        """Cloud returns why `workflow`'s blocks cannot run on a desktop machine, or None if they can."""
+        return None
+
+    async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
+        """Cloud reports whether the run carries the terminal marker of a refused desktop fire."""
+        return False
+
+    async def mark_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> None:
+        """Cloud records that a scheduled fire was refused its machine, so the run can never be retried or dispatched."""
+        return None
+
+    async def queued_workflow_run_reason(self, *, organization_id: str, workflow_run_id: str) -> str | None:
+        """Cloud says what a queued run is waiting on, such as its desktop machine, when it knows."""
+        return None
+
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:
         return False
 
@@ -2289,6 +3065,10 @@ class AgentFunction:
     ) -> None:
         return
 
+    async def block_refusal_reason(self, organization_id: str | None) -> str | None:
+        """Why no block of this organization may execute now, or None. Asked right before every block executes."""
+        return None
+
     async def validate_task_execution(
         self, organization_id: str, task_id: str | None = None, task_version: str | None = None
     ) -> None:
@@ -2302,10 +3082,34 @@ class AgentFunction:
         return
 
     def browser_session_create_admission(
-        self, organization_id: str, *, copilot: bool = False
+        self, organization_id: str, *, ember: bool = False
     ) -> AbstractAsyncContextManager[None]:
         """Held around a browser-session create; a deployment refuses it by raising TooManyStartingBrowserSessions."""
         return nullcontext()
+
+    def browser_session_creation_disallows_fallback(self, error: Exception) -> bool:
+        return False
+
+    def is_fixed_ip_browser_session_incompatibility(self, error: Exception) -> bool:
+        return False
+
+    def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
+        """What no available browser infrastructure can start a session with, when that refused the session."""
+        return None
+
+    async def browser_session_has_external_downloads(self, browser_session_id: str) -> bool:
+        return False
+
+    async def refuse_replacement_browser(self, browser_session_id: str) -> None:
+        """Raise when a new browser must not stand in for this session's own. OSS no-op."""
+
+    def browser_session_profile_capture_fixed(self, browser_session: PersistentBrowserSession) -> bool:
+        """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""
+        return False
+
+    def browser_session_profile_saved_at_teardown(self, browser_session: PersistentBrowserSession) -> bool:
+        """Whether teardown writes the session's new-profile archive, so a retried teardown would write it again."""
+        return False
 
     async def parse_enterprise_totp_secret(
         self,
@@ -2358,6 +3162,17 @@ class AgentFunction:
     ) -> bool:
         return False
 
+    async def register_bitwarden_passkeys(
+        self,
+        *,
+        workflow_run_id: str,
+        organization_id: str,
+        source_id: str,
+        vault_passkeys: list[VaultPasskey],
+        login_sites: list[LoginSite] | None,
+    ) -> None:
+        return None
+
     async def process_registered_credential_item(
         self,
         *,
@@ -2395,6 +3210,23 @@ class AgentFunction:
     async def post_step_execution(self, task: Task, step: Step) -> None:
         if step.status == StepStatus.completed:
             await self._maybe_close_magic_link_page(task)
+
+    async def bind_page_reload_owner(self, *, task: Task, browser_state: BrowserState) -> None:
+        """Bind `task` to its browser, so a page-level handler finishing later raises the reload signal only for
+        the task and page document that sent its request."""
+        return None
+
+    async def settle_page_reload_signal(
+        self, *, task: Task, raise_signal: bool = True, accept: bool = False
+    ) -> bool | None:
+        """None means ordinary recovery; False withholds a private request; True prepares its checked executor."""
+        return None
+
+    async def page_submission_evidence(self, *, task: Task) -> str | None:
+        return None
+
+    async def release_page_reload_owner(self, *, task: Task) -> None:
+        return None
 
     async def gate_step_completion(
         self,
@@ -2514,23 +3346,6 @@ class AgentFunction:
         """Cloud-overridable sample gate for extract-information shadow mode. OSS no-op."""
         return False
 
-    async def lookup_cross_run_extraction_cache(
-        self,
-        workflow_permanent_id: str | None,
-        cache_key: str,
-    ) -> Any | None:
-        """Cross-run (wpid-scoped) extraction-cache read. OSS no-op."""
-        return None
-
-    async def store_cross_run_extraction_cache(
-        self,
-        workflow_permanent_id: str | None,
-        cache_key: str,
-        value: Any,
-    ) -> None:
-        """Cross-run (wpid-scoped) extraction-cache write. OSS no-op."""
-        return None
-
     async def collect_virtualized_grid_rows(self, *, task: Task, page: Page) -> str | None:
         """Harvest the complete row set of a server-windowed virtualized data grid and
         serialize it for prompt injection, or None when no such grid is present or
@@ -2596,6 +3411,11 @@ class AgentFunction:
         Cloud override provides actual solving; OSS base is a no-op."""
         return False
 
+    async def solver_extension_check(self, page: Page) -> SolverExtensionCheck | None:
+        """What the solver extension found and did on this page, or None when the deployment has none. Exceptions
+        reach the caller."""
+        return None
+
     async def solve_recaptcha_token(
         self,
         page: Page,
@@ -2603,9 +3423,9 @@ class AgentFunction:
         organization_id: str | None = None,
         workflow_run_id: str | None = None,
         browser_session_id: str | None = None,
-    ) -> bool:
-        """Solve and apply a reCAPTCHA token. OSS has no solver client."""
-        return False
+    ) -> bool | None:
+        """Solve and apply a reCAPTCHA token; None when no token was requested. OSS has no solver client."""
+        return None
 
     async def detect_vendor_challenge(self, page: Page | RecordingPage) -> ChallengeVendor | None:
         """The vendor whose challenge page this is, detect-only; raises when the page cannot be read, so an
@@ -2615,6 +3435,20 @@ class AgentFunction:
     async def run_vendor_challenge_handler(self, page: Page | RecordingPage, vendor: ChallengeVendor) -> None:
         """Run the deployment's handler for ``vendor``'s challenge page, keeping its own failures; the caller
         re-detects afterward rather than trusting it."""
+        return None
+
+    def build_recovery_capture_publisher(
+        self,
+        *,
+        organization_id: str,
+        download_run_id: str,
+        browser_state: BrowserState | None,
+        workflow_run_context: WorkflowRunContext,
+        download_claim_outcome: DownloadClaimOutcome | None,
+        formats: tuple[CaptureFormat, ...],
+        full_page: bool,
+    ) -> RecoveryCapturePublisher | None:
+        """Where the Code block AI fallback publishes a page capture in ``formats``; None withholds the tool."""
         return None
 
     def supports_image_captcha_ocr(self) -> bool:
@@ -2668,11 +3502,98 @@ class AgentFunction:
         """
         return default_timeout
 
+    async def recaptcha_challenge_solver_active(self, page: Page | RecordingPage) -> bool:
+        """Whether a deployment solver is working reCAPTCHA image challenges on this page, so the direct ladder waits
+        for a challenge its click opened instead of resetting it. OSS has no such solver."""
+        return False
+
     async def is_captcha_solver_completion_confirmed(self, page: Page | RecordingPage, default_result: bool) -> bool:
         """Confirm a direct-ladder arm's own success verdict against a deployment's completion truth; OSS
         returns it unchanged. A vendor override narrows it (a token seeded while the challenge is still open
         is not yet a real completion) so the solver scope is not disarmed early."""
         return default_result
+
+    async def google_credential_access(
+        self,
+        organization_id: str,
+        action: Literal["list", "use", "manage", "claim"],
+        *,
+        credential_id: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+    ) -> GoogleCredentialAccess | None:
+        return None
+
+    async def authorize_google_credential(
+        self,
+        organization_id: str,
+        credential_id: str,
+        action: Literal["list", "use", "manage", "revoke_departed_owner"],
+        context: GoogleCredentialAuthorizationContext,
+    ) -> GoogleCredentialAuthorization:
+        return GoogleCredentialAuthorization(GoogleCredentialAccessDecision.SHARED, credential_id)
+
+    async def invalidate_google_client_config(
+        self, organization_id: str, context: GoogleCredentialAuthorizationContext
+    ) -> int:
+        raise NotImplementedError
+
+    async def make_google_credential_personal(self, organization_id: str, credential_id: str) -> bool:
+        return False
+
+    async def share_google_credential(
+        self, organization_id: str, credential_id: str
+    ) -> Literal["shared", "already"] | None:
+        return None
+
+    async def can_share_google_credentials(self, organization_id: str) -> bool:
+        return False
+
+    async def revoke_departed_google_credential(self, organization_id: str, credential_id: str) -> bool:
+        return False
+
+    async def count_google_client_config_impact(self, organization_id: str, client_id: str | None) -> int:
+        return await app.DATABASE.google_oauth.count_active_mismatched_client(organization_id, client_id)
+
+    async def google_client_config_affected_ids(self, organization_id: str, client_id: str | None) -> list[str]:
+        return await app.DATABASE.google_oauth.list_active_mismatched_client_ids(organization_id, client_id)
+
+    def google_oauth_cache(self) -> BaseCache:
+        """Token-cache authority for refresh and invalidation."""
+        return app.CACHE
+
+    def google_oauth_lock(
+        self, name: str, *, wait: int, lease: int, cache: BaseCache | None = None
+    ) -> AsyncLock | AbstractAsyncContextManager[None]:
+        authority = self.google_oauth_cache() if cache is None else cache
+        get_lock = getattr(authority, "get_lock", None)
+        if get_lock is None:
+            return NoopLock(name)
+        return get_lock(name, blocking_timeout=wait, timeout=lease)
+
+    def google_client_config_requires_shared_lock(self) -> bool:
+        return False
+
+    async def apply_google_client_config(
+        self, organization_id: str, client_id: str | None, config_payload: str | None
+    ) -> tuple[int, list[str]]:
+        if config_payload is None:
+            changed = await app.DATABASE.organizations.invalidate_org_auth_tokens(
+                organization_id=organization_id, token_type=OrganizationAuthTokenType.google_oauth_client_config
+            )
+        else:
+            await app.DATABASE.organizations.replace_org_auth_token(
+                organization_id=organization_id,
+                token_type=OrganizationAuthTokenType.google_oauth_client_config,
+                token=config_payload,
+                encrypted_method=DEFAULT_ENCRYPT_METHOD,
+            )
+            changed = 1
+        flipped = await app.DATABASE.google_oauth.mark_active_mismatched_client_as_error(
+            organization_id=organization_id,
+            new_client_id=client_id,
+            now=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        return changed, flipped
 
     async def resolve_google_credential_id(self, organization_id: str, credential_id: str) -> str:
         """Accept a Google connection name or account email wherever a credential id is expected.
@@ -2691,45 +3612,89 @@ class AgentFunction:
             )
             return credential_id
 
+    async def get_or_mint_google_access_token(
+        self,
+        organization_id: str,
+        credential_id: str,
+        mint: Callable[[], Awaitable[str]],
+        *,
+        lock_wait_seconds: int = google_oauth_service.GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+        rejected_token: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+        required_scopes: list[str] | tuple[str, ...] | None = None,
+    ) -> str:
+        """Read-through access-token cache keyed on a stored credential id; ``mint`` errors propagate.
+        A cached ``rejected_token`` is a miss, and a miss waits at most ``lock_wait_seconds`` for another minter."""
+        return await mint()
+
+    async def refresh_google_credential(
+        self,
+        organization_id: str,
+        credential_id: str,
+        operation: Callable[[], Awaitable[google_oauth_service.GoogleRefreshResult]],
+        *,
+        required_scopes: Sequence[str],
+    ) -> google_oauth_service.GoogleRefreshResult:
+        return await operation()
+
     async def get_google_sheets_credentials(
         self,
         organization_id: str,
         credential_id: str,
     ) -> str | None:
-        """Mint a Google Sheets access token from the stored refresh token.
-
-        Returns None on any failure so callers can surface a reconnect prompt
-        instead of crashing. Cloud overrides this with an access-token cache
-        on top of the same backend.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
-                organization_id=organization_id,
-                credential_id=credential_id,
-            )
-            return await google_oauth_service.access_token_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        result = await google_tokens.resolve_google_access_token(
+            organization_id,
+            credential_id,
+            cache_hook=self.get_or_mint_google_access_token,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Sheets credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.access_token
+
+    async def microsoft_credential_access(
+        self,
+        organization_id: str,
+        action: Literal["list", "use", "manage"],
+        *,
+        credential_id: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+    ) -> MicrosoftCredentialAccess | None:
+        """None leaves access organization-wide here; a cloud override that returns None denies it."""
+        return None
+
+    async def authorize_microsoft_credential(
+        self, organization_id: str, credential_id: str, context: GoogleCredentialAuthorizationContext | None = None
+    ) -> GoogleCredentialAuthorization:
+        """Whether the request or run may use this Microsoft account, for every account except Power BI."""
+        return GoogleCredentialAuthorization(GoogleCredentialAccessDecision.SHARED, credential_id)
+
+    async def can_share_microsoft_credentials(self, organization_id: str) -> bool:
+        return False
+
+    async def share_microsoft_credential(
+        self, organization_id: str, credential_id: str
+    ) -> Literal["shared", "already"] | None:
+        return None
+
+    async def make_microsoft_credential_personal(self, organization_id: str, credential_id: str) -> bool:
+        return False
+
+    async def revoke_departed_microsoft_credential(self, organization_id: str, credential_id: str) -> bool:
+        return False
 
     async def get_microsoft_credentials(
         self,
@@ -2743,8 +3708,11 @@ class AgentFunction:
         scope_profile: str | None = None,
         principal: RequestPrincipal | None = None,
         force_refresh: bool = False,
+        workflow_run_id: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
     ) -> str | None:
-        del force_refresh  # The SDK implementation has no access-token cache.
+        # The SDK has no token cache, run-owner lookup or account sharing.
+        del force_refresh, workflow_run_id, authorization_context
         powerbi_profile = microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
         if scope_profile not in (
             None,
@@ -2802,7 +3770,6 @@ class AgentFunction:
         workflow_run_block_id: str,
         connection_id: str,
         hop_token: str | None = None,
-        credential_source: Literal["nango"] = "nango",
         dataset_id: str,
         query: str,
         max_rows: int = 1_000,
@@ -2819,47 +3786,43 @@ class AgentFunction:
         credential_id: str,
         required_scopes: list[str] | None = None,
     ) -> Credentials | None:
-        """Return a refreshed ``google.oauth2.credentials.Credentials``, or None on failure.
-
-        ``required_scopes`` gates use of a credential whose grant does not cover
-        the API the caller is about to use.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
+        result = await google_tokens.resolve_google_credentials(
+            organization_id,
+            credential_id,
+            required_scopes=required_scopes,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.MISSING_SCOPE:
+            LOG.info(
+                "Google OAuth credential missing required scopes",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
+                required_scopes=required_scopes,
             )
-            if required_scopes and not google_oauth_service.has_required_scopes(secrets.scopes, required_scopes):
-                LOG.info(
-                    "Google OAuth credential missing required scopes",
-                    organization_id=organization_id,
-                    credential_id=credential_id,
-                    required_scopes=required_scopes,
-                )
-                return None
-            return await google_oauth_service.credentials_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        elif result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Workspace credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.credentials
+
+    def get_extra_email_otp_sources(self) -> list[EmailOTPSource]:
+        """Email code sources a deployment adds after the built-in inbox sources."""
+        return []
+
+    async def get_private_email_recipient(self, organization_id: str, workflow_run_id: str) -> str | None:
+        """Return an address only the sender of this run's verification email can know."""
+        return None
 
     async def get_otp_value_from_email(
         self,
@@ -2878,7 +3841,6 @@ class AgentFunction:
 
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.services.otp_service import (
-            InsufficientCreditsForOTPParse,
             looks_like_magic_link,
             parse_otp_login,
         )
@@ -2888,6 +3850,12 @@ class AgentFunction:
         async with httpx.AsyncClient(timeout=20.0) as client:
             for source in sources:
                 source_context = lookup_context.for_source(source.name)
+                if source.name == "gmail":
+                    source_context.get_private_recipient = (
+                        partial(self.get_private_email_recipient, organization_id, workflow_run_id)
+                        if workflow_run_id and lookup_context.spam_sender_site
+                        else None
+                    )
                 now = datetime.now(timezone.utc)
                 credential_cache_age = (
                     (now - source_context.credential_ids_loaded_at).total_seconds()
@@ -2903,7 +3871,9 @@ class AgentFunction:
                     # completed one; CancelledError bypasses the handler below.
                     source_context.credential_list_refresh_failed = True
                     try:
-                        source_context.credential_ids = await source.list_credential_ids(organization_id)
+                        source_context.credential_ids = await source.list_credential_ids(
+                            organization_id, source_context
+                        )
                         source_context.credential_ids_loaded_at = now
                         source_context.credential_list_refresh_failed = False
                         source_context.failed_credential_ids &= set(source_context.credential_ids)
@@ -2964,17 +3934,13 @@ class AgentFunction:
                                 organization_id,
                                 enforced_otp_type=expected_otp_type,
                             )
-                        except InsufficientCreditsForOTPParse:
-                            source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
-                            source_context.remember_message(credential_id, candidate.message_id)
-                            return None
-                        except Exception:
+                        except Exception as exc:
                             LOG.warning(
                                 "Failed to parse email OTP candidate",
                                 source=source.name,
                                 credential_id=credential_id,
                                 message_id=candidate.message_id,
-                                exc_info=True,
+                                exception_type=type(exc).__name__,
                             )
                             continue
                         source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
@@ -3299,12 +4265,48 @@ class AgentFunction:
         closing the DNS-rebinding window between validation and connect.
         """
         async with bound_webhook_request(attempts, timeout_seconds), pinned_ip_client(resolved_ips) as client:
-            return await client.post(
+            async with client.stream(
+                "POST",
                 url,
                 content=payload,
-                headers=headers,
+                headers=_bounded_response_headers(headers),
                 timeout=httpx.Timeout(timeout_seconds),
-            )
+            ) as response:
+                body, _ = await aiohttp_helper.read_httpx_response_body_limited(response, OUTBOUND_RESPONSE_LIMIT_BYTES)
+                return aiohttp_helper.buffered_httpx_response(response, body)
+
+    async def relay_http_request_hop(
+        self,
+        *,
+        organization_id: str | None = None,
+        method: str,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        data: Any | None = None,
+        json_data: dict[str, Any] | None = None,
+        files: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        timeout_seconds: float,
+        response_limit_bytes: int,
+        resolved_ips: Callable[[], tuple[str, ...]],
+    ) -> GuardedHTTPHopResponse | None:
+        """Relay one validated HTTP hop in Cloud; OSS keeps its guarded direct transport."""
+        return None
+
+    @asynccontextmanager
+    async def relay_http_download_hop(
+        self,
+        *,
+        organization_id: str | None = None,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        timeout_seconds: float,
+        response_limit_bytes: int,
+        resolved_ips: Callable[[], tuple[str, ...]],
+    ) -> AsyncIterator[GuardedHTTPHopStream | None]:
+        """Stream one validated download hop in Cloud; OSS keeps its guarded direct transport."""
+        yield None
 
     async def post_totp_verification_request(
         self,
@@ -3320,18 +4322,25 @@ class AgentFunction:
         # operation, so a slow-drip endpoint needs the outer cap to stay within the budget.
         try:
             async with asyncio.timeout(timeout_seconds), pinned_ip_client(resolved_ips) as client:
-                response = await client.request(
+                async with client.stream(
                     method,
                     url,
                     content=payload or None,
-                    headers=headers,
+                    headers=_bounded_response_headers(headers),
                     timeout=httpx.Timeout(timeout_seconds),
-                )
+                ) as upstream:
+                    body, _ = await aiohttp_helper.read_httpx_response_body_limited(
+                        upstream, OUTBOUND_RESPONSE_LIMIT_BYTES
+                    )
+                    response = aiohttp_helper.buffered_httpx_response(upstream, body)
+                    response_text = await aiohttp_helper.decode_response_text_off_loop(
+                        response.headers.get("content-type", ""), response.content
+                    )
         except TimeoutError as e:
             raise httpx.ReadTimeout(f"TOTP verification request exceeded {timeout_seconds}s") from e
         return TOTPVerificationResponse(
             status_code=response.status_code,
-            body=response.text,
+            body=response_text,
             # Original casing, as the earlier aiohttp path returned; otp_service's Content-Type gate is case-sensitive.
             headers={key.decode("latin-1"): value.decode("latin-1") for key, value in response.headers.raw},
         )
@@ -3372,23 +4381,55 @@ class AgentFunction:
             return destination.customer_uri
 
         if destination.storage_type == FileStorageType.AZURE:
-            if not destination.azure_storage_account_name or not destination.azure_storage_account_key:
+            if not destination.azure_storage_account_name:
                 raise AzureConfigurationError("Azure Storage is not configured")
-            azure_client = app.AZURE_CLIENT_FACTORY.create_storage_client(
-                storage_account_name=destination.azure_storage_account_name,
-                storage_account_key=destination.azure_storage_account_key,
-            )
-            await azure_client.upload_file_from_path(destination.sdk_uri, file_path)
+            if destination.azure_uses_service_principal:
+                try:
+                    azure_client = app.AZURE_CLIENT_FACTORY.create_storage_client(
+                        storage_account_name=destination.azure_storage_account_name,
+                        service_principal=AzureClientSecretCredential(
+                            tenant_id=destination.azure_tenant_id or "",
+                            client_id=destination.azure_client_id or "",
+                            client_secret=destination.azure_client_secret or "",
+                        ),
+                    )
+                except ValueError as exc:
+                    # azure.identity rejects a malformed tenant ID in the credential constructor.
+                    raise AzureConfigurationError(f"Azure service principal settings are invalid: {exc}") from exc
+            elif destination.azure_storage_account_key:
+                azure_client = app.AZURE_CLIENT_FACTORY.create_storage_client(
+                    storage_account_name=destination.azure_storage_account_name,
+                    storage_account_key=destination.azure_storage_account_key,
+                )
+            else:
+                raise AzureConfigurationError("Azure Storage is not configured")
+            try:
+                await azure_client.upload_file_from_path(destination.sdk_uri, file_path)
+            except ClientAuthenticationError as exc:
+                if not destination.azure_uses_service_principal:
+                    raise
+                raise AzureConfigurationError(
+                    "Azure service principal sign-in failed: check the tenant ID, client ID and client secret"
+                ) from exc
+            finally:
+                await azure_client.close()
             return destination.customer_uri
 
         if destination.storage_type == FileStorageType.GOOGLE_DRIVE:
             if not destination.google_access_token:
                 raise ValueError("Google Drive destination is missing required fields")
-            uploaded_file = await google_drive_service.upload_file(
-                access_token=destination.google_access_token,
-                file_path=file_path,
-                folder_id=destination.google_drive_folder_id,
-            )
+            try:
+                uploaded_file = await google_drive_service.upload_file(
+                    access_token=destination.google_access_token,
+                    file_path=file_path,
+                    folder_id=destination.google_drive_folder_id,
+                    save_as_sheet=destination.google_drive_save_as_sheet,
+                )
+            except google_drive_service.GoogleDriveAPIError as exc:
+                explained = google_drive_service.explain_access_error(exc, operation="upload")
+                if explained:
+                    raise explained from None
+                raise
             return uploaded_file.web_view_link or f"https://drive.google.com/file/d/{uploaded_file.id}/view"
 
         if destination.storage_type == FileStorageType.SFTP:
@@ -3411,6 +4452,33 @@ class AgentFunction:
 
         raise ValueError(f"Unsupported storage type: {destination.storage_type}")
 
+    async def download_file_from_sftp(
+        self,
+        *,
+        output_dir: str,
+        remote_path: str,
+        host: str,
+        port: int,
+        username: str,
+        password: str | None = None,
+        private_key: str | None = None,
+        private_key_passphrase: str | None = None,
+        host_key: str | None = None,
+        connect_timeout: int = 30,
+    ) -> str:
+        return await sftp_service.download_file(
+            output_dir=output_dir,
+            remote_path=remote_path,
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            private_key=private_key,
+            private_key_passphrase=private_key_passphrase,
+            host_key=host_key,
+            connect_timeout=connect_timeout,
+        )
+
     @staticmethod
     async def _enforce_upload_size_cap(file_path: str) -> None:
         """Reject files larger than CUSTOMER_STORAGE_UPLOAD_MAX_BYTES.
@@ -3426,37 +4494,42 @@ class AgentFunction:
         if size > CUSTOMER_STORAGE_UPLOAD_MAX_BYTES:
             raise UploadFileMaxSizeExceeded(file_size_bytes=size, max_size_bytes=CUSTOMER_STORAGE_UPLOAD_MAX_BYTES)
 
-    def copilot_candidate_network_guard(
+    def ember_candidate_network_guard(
         self,
         browser_context: BrowserContext,
         *,
         expected_origin: str,
-    ) -> AbstractAsyncContextManager[list[CopilotCandidateNetworkHop]]:
-        return self._unavailable_copilot_candidate_network_guard(browser_context, expected_origin=expected_origin)
+    ) -> AbstractAsyncContextManager[list[EmberCandidateNetworkHop]]:
+        return self._unavailable_ember_candidate_network_guard(browser_context, expected_origin=expected_origin)
 
     @asynccontextmanager
-    async def _unavailable_copilot_candidate_network_guard(
+    async def _unavailable_ember_candidate_network_guard(
         self,
         browser_context: BrowserContext,
         *,
         expected_origin: str,
-    ) -> AsyncIterator[list[CopilotCandidateNetworkHop]]:
+    ) -> AsyncIterator[list[EmberCandidateNetworkHop]]:
         del browser_context, expected_origin
-        raise RuntimeError("Copilot candidate pre-connect enforcement is unavailable")
+        raise RuntimeError("Ember candidate pre-connect enforcement is unavailable")
         yield []  # pragma: no cover
 
-    def get_copilot_config(self, code_block_mode: bool | None = None) -> CopilotConfig | None:
+    def get_ember_config(self, code_block_mode: bool | None = None) -> EmberConfig | None:
         """Return an optional workflow copilot config override."""
         del code_block_mode
-        return CopilotConfig()
+        return EmberConfig()
 
-    async def _copilot_default_code_block_mode(self, organization_id: str | None) -> bool | None:
+    async def ember_default_code_block_mode(self, organization_id: str | None) -> bool | None:
         """The mode for a turn whose request states none: False is agent blocks only, None lets the model
         choose per step, True is code blocks only."""
         del organization_id
-        return None if settings.WORKFLOW_COPILOT_CODE_BLOCK_MODE else False
+        return None if settings.EMBER_CODE_BLOCK_MODE else False
 
     async def agent_step_enabled(self, organization_id: str | None) -> bool:
+        del organization_id
+        return False
+
+    async def ember_desktop_machines_enabled(self, organization_id: str | None) -> bool:
+        """Whether Ember may author `computer_use` blocks, which run only on the org's desktop machines."""
         del organization_id
         return False
 
@@ -3465,7 +4538,7 @@ class AgentFunction:
         del organization_id, user_id
         return False
 
-    async def _resolve_copilot_requested_code_block_mode(
+    async def _resolve_ember_requested_code_block_mode(
         self,
         organization_id: str | None,
         code_block_mode: bool | None,
@@ -3475,17 +4548,17 @@ class AgentFunction:
         # the field get plain Build instead of inheriting deployment state.
         return code_block_mode is True
 
-    async def get_copilot_config_for_request(
+    async def get_ember_config_for_request(
         self,
         organization_id: str | None = None,
         code_block_mode: bool | None = None,
-    ) -> CopilotConfig | None:
+    ) -> EmberConfig | None:
         """Return a request-scoped workflow copilot config override."""
         # The composer sends no mode, so the org's dial decides it; off is the rollback lever ADR-0011
         # names, taking every such turn to agent blocks only without a deploy.
         if code_block_mode is None:
-            code_block_mode = await self._copilot_default_code_block_mode(organization_id)
-        requested_code_block_mode = await self._resolve_copilot_requested_code_block_mode(
+            code_block_mode = await self.ember_default_code_block_mode(organization_id)
+        requested_code_block_mode = await self._resolve_ember_requested_code_block_mode(
             organization_id,
             code_block_mode,
         )
@@ -3493,26 +4566,37 @@ class AgentFunction:
             has_code_block_access = await self.has_code_block_access(organization_id)
         except Exception:
             LOG.warning(
-                "Failed to resolve Copilot code-block access; using non-code authoring",
+                "Failed to resolve Ember code-block access; using non-code authoring",
                 organization_id=organization_id,
                 exc_info=True,
             )
             has_code_block_access = False
         effective_code_block_mode = requested_code_block_mode and has_code_block_access
-        config = self.get_copilot_config(effective_code_block_mode)
+        config = self.get_ember_config(effective_code_block_mode)
         if config is None:
             return None
         try:
             agent_step_enabled = await self.agent_step_enabled(organization_id)
         except Exception:
             LOG.warning(
-                "Failed to resolve Copilot agent_step access; leaving it unavailable",
+                "Failed to resolve Ember agent_step access; leaving it unavailable",
                 organization_id=organization_id,
                 exc_info=True,
             )
             agent_step_enabled = False
+        try:
+            desktop_machines_enabled = await self.ember_desktop_machines_enabled(organization_id)
+        except Exception:
+            LOG.warning(
+                "Failed to resolve Ember desktop machine access; leaving computer_use unavailable",
+                organization_id=organization_id,
+                exc_info=True,
+            )
+            desktop_machines_enabled = False
         config.authoring_capability = replace(
-            authoring_capability_for_request(code_block_mode, has_code_block_access), agent_step=agent_step_enabled
+            authoring_capability_for_request(code_block_mode, has_code_block_access),
+            agent_step=agent_step_enabled,
+            desktop_machines=desktop_machines_enabled,
         )
         config.code_block_available = has_code_block_access
         config.effective_code_block_mode = effective_code_block_mode
@@ -3555,6 +4639,17 @@ class AgentFunction:
         a markerless (generated) script or a failed import.
         """
         return None
+
+    async def static_script_module_for_run(self, workflow: Any, workflow_run: Any) -> str | None:
+        """The platform module ensure_static_script would pin for this run; the loader trusts no other header."""
+        return None
+
+    def static_script_run_signatures(self, workflow: Any, loaded_module: Any) -> dict[str, str]:
+        """Run signature per workflow block label for a module returned by try_import_static_script.
+
+        The loader runs these in place of a static pin's stored signatures; a block missing here runs via the agent.
+        """
+        return {}
 
     async def ensure_static_script(
         self,
@@ -3708,6 +4803,8 @@ class AgentFunction:
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         """Fired after a workflow is saved. Overrides must be best-effort and never raise."""
         return
@@ -3809,6 +4906,11 @@ class AgentFunction:
         """
         return
 
+    async def on_run_waiting_for_person(self, *, organization_id: str, workflow_run_id: str, need: str) -> None:
+        """Fired once when a workflow run has waited a while for something only a person can give, such as a
+        verification code. Overrides must return at once (the code poll waits on them) and never raise."""
+        return
+
     async def on_workflow_run_final(
         self,
         *,
@@ -3822,6 +4924,19 @@ class AgentFunction:
         resumes between the fresh ownership check and this call. Overrides must be best-effort and
         never raise.
         """
+        return
+
+    async def on_workflow_run_settled(
+        self, *, workflow_run_id: str, organization_id: str, unless_cleanup_settles: bool = False
+    ) -> None:
+        """Fired once a run's outcome is settled: after its finally block, its cleanup and any credential
+        fallback decision. It can fire more than once for one run; overrides must be idempotent and never raise.
+        With unless_cleanup_settles, it does nothing for a run whose clean_up_workflow claimed the settle.
+        """
+        return
+
+    async def claim_workflow_run_settle(self, *, workflow_run_id: str) -> None:
+        """Records, before the run's own process returns, that clean_up_workflow will fire the settled hook."""
         return
 
     # Called after a user rates a run or a copilot turn. OSS keeps the row and nothing else;
@@ -3845,3 +4960,7 @@ class AgentFunction:
             api_key=settings.MCP_POSTHOG_PROJECT_API_KEY,
             host=settings.MCP_POSTHOG_PROJECT_HOST,
         )
+
+    async def powerbi_native_connections_available(self, organization_id: str) -> bool:
+        """Whether this org may connect and query Power BI through its own Microsoft OAuth connection."""
+        return integration_is_live("powerbi")

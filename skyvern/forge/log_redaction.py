@@ -7,7 +7,7 @@ it from here would break logging on a core ``pip install skyvern``.
 Public surface (imported by ``forge_log``, ``request_logging`` and the copilot
 tracing modules): ``REDACTED``, ``SENSITIVE_HEADERS``, ``SENSITIVE_FIELDS``,
 ``is_sensitive_key``, ``strip_artifact_url_query``, ``redact_bearer_tokens_in_text``,
-``redact_sensitive_fields``, ``is_proxy_observability_key``,
+``redact_sensitive_fields``, ``llm_response_log_metadata``, ``is_proxy_observability_key``,
 ``register_proxy_observability_renderer`` and ``redact_proxy_observability_value``.
 ``ProxyObservabilityField`` and ``RedactedProxyLogValue`` are defined in
 ``skyvern.schemas.proxy_pinning``.
@@ -19,6 +19,7 @@ import json
 import re
 import typing
 from collections.abc import Mapping
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from pydantic import BaseModel
 
@@ -43,8 +44,14 @@ SENSITIVE_HEADERS = {
     "sec-websocket-protocol",
     "x-posthog-attribution",
     "x-copilot-credential-recovery-token",
+    "x-ember-credential-recovery-token",
     "x-skyvern-signature",
+    "x-skyvern-sms-token",
     "stripe-signature",
+    "svix-id",
+    "svix-timestamp",
+    "svix-signature",
+    "x-drive-resource-key",
 }
 
 # Exact field names that are always redacted.  Use a set for O(1) lookup
@@ -56,6 +63,7 @@ SENSITIVE_FIELDS: set[str] = {
     "password",
     "secret",
     "token",
+    "inbound_token",
     "credential_recovery_token",
     "resume_token",
     "api_key",
@@ -87,6 +95,7 @@ SENSITIVE_FIELDS: set[str] = {
     "billing_details",
     "payment_method_details",
     "receipt_email",
+    "skip_senders",
 } | SENSITIVE_HEADERS
 
 _PROXY_OBSERVABILITY_FIELDS = {field.value: field for field in ProxyObservabilityField}
@@ -109,7 +118,7 @@ _ARTIFACT_CONTENT_URL_QUERY_RE = re.compile(r"(/v1/artifacts/[^/\s\"'<>]+/conten
 # pass `?token=Bearer%20<jwt>` as a query string. The token class spans base64url,
 # standard base64 (`+ / =`) and opaque values (`~`), so a credential is consumed whole.
 _BEARER_TOKEN_RE = re.compile(r"(?i)(token=)(?:Bearer(?:%20|\s+))?[A-Za-z0-9._%~+/=-]+")
-# Deprecated `?apikey=<key>` streaming query credential.
+# Streaming auth no longer honors `?apikey=<key>`, but a stale client can still put a live key in a URL.
 _APIKEY_QUERY_RE = re.compile(r"(?i)(\bapikey=)[A-Za-z0-9._%~+/=-]+")
 # Streaming credentials carried as `Sec-WebSocket-Protocol` items: `bearer.<jwt>` / `apikey.<key>`.
 _WS_PROTOCOL_CREDENTIAL_RE = re.compile(r"(?i)\b(bearer|apikey)\.[A-Za-z0-9._~+/=-]+")
@@ -180,6 +189,83 @@ def redact_proxy_observability_value(key: object, value: object) -> RedactedProx
 
 def strip_artifact_url_query(value: str) -> str:
     return _ARTIFACT_CONTENT_URL_QUERY_RE.sub(r"\1", value)
+
+
+_MAX_LOGGED_QUERY_NAMES = 20
+# A second pass must read "[query:k1,k2]" as one part of the URL, so these stay encoded in a name.
+_ENCODED_IN_QUERY_NAME_RE = re.compile(r"[\s\"'<>#&=]")
+_STRIPPED_QUERY_RE = re.compile(r"\[query:[^\s\"'<>#&=]*\]")
+
+
+def is_url_log_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    normalized = key.lower()
+    if normalized not in ("url", "urls", "href") and not normalized.endswith(("_url", "_urls")):
+        return False
+    return not (is_sensitive_key(normalized) or is_proxy_observability_key(normalized))
+
+
+def strip_url_query(value: str) -> str:
+    """Drop URL userinfo and fragment, and replace the query with its key names: ``?[query:k1,k2]``."""
+    if "?" not in value and "#" not in value and "@" not in value:
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return REDACTED
+    netloc = parts.netloc.rpartition("@")[2]
+    query = ""
+    if _STRIPPED_QUERY_RE.fullmatch(parts.query):
+        query = parts.query
+    elif parts.query:
+        names: dict[str, None] = {}
+        for item in parts.query.split("&"):
+            name, has_value, _raw = item.partition("=")
+            if not has_value:
+                continue
+            names[_ENCODED_IN_QUERY_NAME_RE.sub(lambda match: quote(match[0]), unquote_plus(name))] = None
+            if len(names) >= _MAX_LOGGED_QUERY_NAMES:
+                break
+        query = f"[query:{','.join(names)}]" if names else "[query]"
+    stripped = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    return f"{stripped}?{query}" if query else stripped
+
+
+# A quote ends a URL unless more of the same URL follows it.
+_URL_REST = r"[^\s\"'<>]*(?:[\"'](?!https?://)(?=[\w%+&=/.-])[^\s\"'<>]*)*+"
+_URL_IN_TEXT_RE = re.compile(rf"https?://{_URL_REST}", re.IGNORECASE)
+
+
+def strip_url_queries_in_text(value: str) -> str:
+    if "?" not in value and "#" not in value and "@" not in value:
+        return value
+    return _URL_IN_TEXT_RE.sub(lambda match: strip_url_query(match.group(0)), value)
+
+
+# Masking runs first, so a URL can begin with a placeholder that covers everything up to or past its question mark.
+_QUERY_AFTER_MASK_RE = re.compile(r"(\[(?:REDACTED_SECRET|redacted)\])[?#]?(?=[^\s\"'<>?&=/#]{1,100}=)")
+_PRINTED_URL_OR_QUERY_RE = re.compile(rf"https?://{_URL_REST}|[?&]([^\s\"'<>?&=]*={_URL_REST})", re.IGNORECASE)
+
+
+def _strip_printed_url_or_query(match: re.Match[str]) -> str:
+    if match[1] is None:
+        return strip_url_query(match[0])
+    return match[0][0] + strip_url_query(f"?{match[1]}")[1:]
+
+
+def strip_url_queries_in_printed_object(value: str) -> str:
+    return _PRINTED_URL_OR_QUERY_RE.sub(_strip_printed_url_or_query, _QUERY_AFTER_MASK_RE.sub(r"\1?", value))
+
+
+def llm_response_log_metadata(response: typing.Any) -> dict[str, str | int]:
+    """Return content-free metadata suitable for logging an LLM response."""
+    metadata: dict[str, str | int] = {"response_type": type(response).__name__}
+    if isinstance(response, dict):
+        metadata["response_keys_count"] = len(response)
+    elif isinstance(response, (list, str)):
+        metadata["response_length"] = len(response)
+    return metadata
 
 
 def redact_bearer_tokens_in_text(value: str) -> str:

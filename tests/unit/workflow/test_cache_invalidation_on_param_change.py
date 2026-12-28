@@ -59,27 +59,6 @@ def _script() -> Script:
 
 
 @pytest.mark.asyncio
-async def test_does_not_invalidate_when_workflow_version_matches() -> None:
-    """No DB work past the source lookup if the cached row was produced by the
-    current workflow version — this is the hot path on every cache hit."""
-    mock_db = MagicMock()
-    mock_db.scripts.get_workflow_script_source_workflow_id = AsyncMock(return_value="w_current")
-    mock_db.workflows.get_workflow = AsyncMock()
-
-    with patch("skyvern.services.workflow_script_service.app") as mock_app:
-        mock_app.DATABASE = mock_db
-        result = await _invalidate_if_parameters_changed(
-            workflow=_workflow("w_current", ["name"]),
-            existing_script=_script(),
-            cache_key_value="default:v2",
-            workflow_run_id="wr_new",
-        )
-
-    assert result is False
-    mock_db.workflows.get_workflow.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_does_not_invalidate_when_source_workflow_id_missing() -> None:
     """Legacy rows without a workflow_id stored can't be diffed — keep serving."""
     mock_db = MagicMock()

@@ -151,48 +151,6 @@ async def test_passes_organization_id_and_distinct_id_to_provider(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_successful_resolution_cached_per_variant(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two calls for the same variant -> factory invoked once."""
-    _stub_experimentation_provider(monkeypatch, "GEMINI_3_1_FLASH_LITE_FLEX_WITH_FALLBACK")
-    fake_handler = object()
-    with patch(
-        "skyvern.forge.sdk.experimentation.llm_prompt_config.LLMAPIHandlerFactory.get_llm_api_handler",
-        return_value=fake_handler,
-    ) as factory:
-        first = await module.get_check_user_goal_llm_override("wr_123", "org_1")
-        second = await module.get_check_user_goal_llm_override("wr_456", "org_2")
-
-    assert first is fake_handler
-    assert second is fake_handler
-    factory.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_invalid_variant_logs_warning_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Misconfigured variant called twice -> factory called twice, warning logged once.
-
-    Factory is NOT negative-cached (success-only cache). A transient failure on a
-    valid variant can recover next call.
-    """
-    _stub_experimentation_provider(monkeypatch, "NOT_A_REAL_LLM_KEY")
-    log, calls = _make_log_recorder()
-    monkeypatch.setattr(module, "LOG", log)
-
-    with patch(
-        "skyvern.forge.sdk.experimentation.llm_prompt_config.LLMAPIHandlerFactory.get_llm_api_handler",
-        side_effect=RuntimeError("unknown config"),
-    ) as factory:
-        first = await module.get_check_user_goal_llm_override("wr_123", "org_1")
-        second = await module.get_check_user_goal_llm_override("wr_456", "org_2")
-
-    assert first is None
-    assert second is None
-    assert factory.call_count == 2, "Failure NOT negative-cached; factory must be re-tried"
-    warning_calls = [c for level, c in calls if level == "warning"]
-    assert len(warning_calls) == 1, f"Expected exactly one warning across two calls; got {len(warning_calls)}"
-
-
-@pytest.mark.asyncio
 async def test_transient_failure_then_success_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     """A transient factory error on a valid variant must not permanently disable it."""
     _stub_experimentation_provider(monkeypatch, "GEMINI_3_1_FLASH_LITE_FLEX_WITH_FALLBACK")

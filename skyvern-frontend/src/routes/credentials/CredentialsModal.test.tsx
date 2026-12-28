@@ -2,6 +2,7 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -13,7 +14,11 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getClient } from "@/api/AxiosClient";
-import type { CredentialApiResponse } from "@/api/types";
+import {
+  type CreateCredentialRequest,
+  type CredentialApiResponse,
+  PINNED_RESIDENTIAL_ISP_PROXY_LOCATION,
+} from "@/api/types";
 import CloudContext from "@/store/CloudContext";
 import { PageSlotsProvider, type PermissionsState } from "@/store/PageSlots";
 
@@ -23,6 +28,11 @@ import {
 } from "./CredentialAuthenticatorSupportContext";
 import { getAuthenticatorKeyError } from "./credentialTotpValidation";
 import { CredentialsModal } from "./CredentialsModal";
+import {
+  chooseMethod,
+  openMenu,
+  sampleAuthenticatorApp,
+} from "@/testUtils/credentialWindow";
 import { CredentialModalTypes } from "./useCredentialModalState";
 
 const postMock = vi.hoisted(() => vi.fn());
@@ -95,13 +105,18 @@ vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importActual) => {
   };
 });
 
+const credentialList = vi.hoisted(() => ({
+  data: [] as { name: string }[] | undefined,
+}));
 vi.mock("@/routes/workflows/hooks/useCredentialsQuery", () => ({
-  useCredentialsQuery: () => ({ data: [] }),
+  useCredentialsQuery: () => credentialList,
 }));
 
 // Default off so the existing legacy-path tests are unaffected; the browser-memory
 // describe flips it on per-test.
-const useFeatureFlagMock = vi.hoisted(() => vi.fn(() => false));
+const useFeatureFlagMock = vi.hoisted(() =>
+  vi.fn<() => boolean | undefined>(() => false),
+);
 vi.mock("@/hooks/useFeatureFlag", () => ({
   useFeatureFlag: useFeatureFlagMock,
 }));
@@ -158,7 +173,10 @@ function renderPasswordCredentialsModal(
     <QueryClientProvider client={queryClient}>
       <PageSlotsProvider value={{ permissions }}>
         <CredentialAuthenticatorSupportProvider
-          value={{ additionalTwoFactorMethods }}
+          value={{
+            additionalTwoFactorMethods,
+            authenticatorApps: [sampleAuthenticatorApp],
+          }}
         >
           <MemoryRouter>
             <CredentialsModal
@@ -234,6 +252,7 @@ function renderEditPasswordCredentialsModal(
 
 afterEach(() => {
   cleanup();
+  credentialList.data = [];
   vi.clearAllMocks();
   vi.restoreAllMocks();
   getMock.mockReset();
@@ -243,28 +262,13 @@ describe("getAuthenticatorKeyError", () => {
   it("requires an authenticator key when authenticator 2FA is selected", () => {
     expect(
       getAuthenticatorKeyError({ totp: " ", totp_type: "authenticator" }),
-    ).toBe("Authenticator key is required.");
+    ).toBe("Paste the setup key to save.");
   });
 
   it("lets backend validation decide authenticator key format", () => {
     expect(
       getAuthenticatorKeyError({
         totp: "provider-specific-payload",
-        totp_type: "authenticator",
-      }),
-    ).toBeNull();
-  });
-
-  it("accepts a raw Base32 key or a full otpauth URI", () => {
-    expect(
-      getAuthenticatorKeyError({
-        totp: "JBSW-Y3DP EHPK3PXP",
-        totp_type: "authenticator",
-      }),
-    ).toBeNull();
-    expect(
-      getAuthenticatorKeyError({
-        totp: "otpauth://totp/user@example.com?secret=JBSWY3DPEHPK3PXP",
         totp_type: "authenticator",
       }),
     ).toBeNull();
@@ -322,14 +326,9 @@ describe("CredentialsModal additional two-factor methods", () => {
     renderPasswordCredentialsModal([additionalMethod]);
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
+      expect(screen.getByLabelText("Name for this login")).toBeTruthy();
     });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
+    const usernameInput = screen.getByLabelText("Username or email");
     expect(usernameInput).toBeTruthy();
     fireEvent.change(usernameInput as HTMLInputElement, {
       target: { value: "user@example.com" },
@@ -340,11 +339,12 @@ describe("CredentialsModal additional two-factor methods", () => {
       target: { value: "password" },
     });
 
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    fireEvent.click(screen.getByText("Security Device"));
+    chooseMethod("Security Device");
 
-    const saveButton = screen.getByRole("button", { name: "Save" });
-    expect((saveButton as HTMLButtonElement).disabled).toBe(true);
+    const saveButton = screen.getByRole("button", { name: "Add login" });
+    expect((saveButton as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText("Device code is required.")).toBeNull();
+    fireEvent.click(saveButton);
     expect(screen.getByText("Device code is required.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Device code"), {
       target: { value: "device-value" },
@@ -400,23 +400,17 @@ describe("CredentialsModal additional two-factor methods", () => {
     renderPasswordCredentialsModal([additionalMethod], onOpenChange);
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
+      expect(screen.getByLabelText("Name for this login")).toBeTruthy();
     });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
+    const usernameInput = screen.getByLabelText("Username or email");
     fireEvent.change(usernameInput as HTMLInputElement, {
       target: { value: "user@example.com" },
     });
     fireEvent.change(document.querySelector('input[type="password"]')!, {
       target: { value: "password" },
     });
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    fireEvent.click(screen.getByText("Security Device"));
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    chooseMethod("Security Device");
+    fireEvent.click(screen.getByRole("button", { name: "Add login" }));
 
     await waitFor(() => {
       expect(toastMock).toHaveBeenCalledWith({
@@ -473,25 +467,17 @@ describe("CredentialsModal additional two-factor methods", () => {
       );
 
       await waitFor(() => {
-        expect(screen.getByDisplayValue("credentials")).toBeTruthy();
+        expect(screen.getByLabelText("Name for this login")).toBeTruthy();
       });
-      const usernameInput = Array.from(
-        document.querySelectorAll<HTMLInputElement>("input"),
-      ).find(
-        (input) =>
-          input.type === "text" &&
-          input.value === "" &&
-          input.placeholder === "",
-      );
+      const usernameInput = screen.getByLabelText("Username or email");
       fireEvent.change(usernameInput as HTMLInputElement, {
         target: { value: "user@example.com" },
       });
       fireEvent.change(document.querySelector('input[type="password"]')!, {
         target: { value: "password" },
       });
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-      fireEvent.click(screen.getByText("Passkey"));
-      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      chooseMethod("Passkey");
+      fireEvent.click(screen.getByRole("button", { name: "Add login" }));
 
       await waitFor(() => {
         expect(onSaved).toHaveBeenCalledWith(
@@ -540,12 +526,11 @@ describe("CredentialsModal additional two-factor methods", () => {
       [additionalMethod],
     );
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
-    fireEvent.change(screen.getByPlaceholderText("••••••••"), {
+    fireEvent.change(screen.getByLabelText("Password"), {
       target: { value: "password" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Security Device" }));
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    chooseMethod("Off");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     // Removing a saved 2FA method now requires confirming an in-app dialog.
     fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
@@ -569,16 +554,15 @@ describe("CredentialsModal additional two-factor methods", () => {
     });
   });
 
-  it.each(["Authenticator App", "Email", "Text Message"])(
+  it.each(["Authenticator app", "Email", "Text message"])(
     "keeps the inline test affordance for %s",
     (methodLabel) => {
       renderPasswordCredentialsModal();
 
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-      fireEvent.click(screen.getByText(methodLabel));
+      chooseMethod(methodLabel);
 
       const inlineTestToggle = screen.getByLabelText(
-        "Save browser session for future logins",
+        "Stay signed in between runs",
       ) as HTMLButtonElement;
       expect(inlineTestToggle.disabled).toBe(false);
       fireEvent.click(inlineTestToggle);
@@ -593,18 +577,13 @@ describe("CredentialsModal additional two-factor methods", () => {
 });
 
 describe("CredentialsModal authenticator save errors", () => {
-  async function fillAndSubmitAuthenticatorCredential(totp: string) {
+  async function fillAuthenticatorCredential(totp: string) {
     renderPasswordCredentialsModal();
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
+      expect(screen.getByLabelText("Name for this login")).toBeTruthy();
     });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
+    const usernameInput = screen.getByLabelText("Username or email");
     expect(usernameInput).toBeTruthy();
     fireEvent.change(usernameInput as HTMLInputElement, {
       target: { value: "user@example.com" },
@@ -615,31 +594,43 @@ describe("CredentialsModal authenticator save errors", () => {
       target: { value: "password" },
     });
 
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
+    chooseMethod("Authenticator app");
     const authenticatorInput = screen.getByPlaceholderText(
-      "e.g. JBSWY3DPEHPK3PXP",
+      "Paste the key or a QR code",
     );
-    fireEvent.change(authenticatorInput, {
-      target: { value: totp },
+    expect(passwordInput?.getAttribute("autocomplete")).toBe("new-password");
+    expect(authenticatorInput.getAttribute("autocomplete")).toBe(
+      "new-password",
+    );
+    fireEvent.paste(authenticatorInput, {
+      clipboardData: { getData: () => totp },
     });
+    if (!(authenticatorInput as HTMLInputElement).readOnly) {
+      fireEvent.change(authenticatorInput, { target: { value: totp } });
+    }
 
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     return authenticatorInput as HTMLInputElement;
   }
 
-  it("shows a rejected authenticator QR inline and keeps the submitted value in the field", async () => {
+  it("summarizes a rejected QR and submits a pasted replacement URI without displaying it", async () => {
     postMock.mockRejectedValueOnce(
       axiosErrorWithDetail({
         error_code: "authenticator_no_code_secret",
         message: "This QR code enrolls push approval.",
-        vendor: "microsoft",
+        vendor: "sample",
       }),
     );
 
-    const decodedQrPayload = "phonefactor://activate_account?code=123456";
+    const decodedQrPayload = "sampleauth://activate?code=123456";
     const authenticatorInput =
-      await fillAndSubmitAuthenticatorCredential(decodedQrPayload);
+      await fillAuthenticatorCredential(decodedQrPayload);
+    expect(screen.getByAltText("Sample")).toBeTruthy();
+    expect(authenticatorInput.value).toBe("No key in this QR code");
+    expect(authenticatorInput.readOnly).toBe(true);
+    expect(authenticatorInput.getAttribute("aria-invalid")).toBe("false");
+    expect(screen.getByText(/On the Sample setup page, pick/)).toBeTruthy();
+    const save = screen.getByRole("button", { name: "Add login" });
+    fireEvent.click(save);
 
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith(
@@ -658,12 +649,59 @@ describe("CredentialsModal authenticator save errors", () => {
     expect(submittedCredential.credential).not.toHaveProperty(
       "additionalTwoFactorState",
     );
-    await waitFor(() => {
-      expect(screen.getByText(/push-approval app/)).toBeTruthy();
+    const error = await screen.findByRole("alert");
+    expect(error.textContent).toContain("On the Sample setup page, pick");
+    expect(screen.getAllByText(/Use a code/)).toHaveLength(1);
+    expect(authenticatorInput.value).toBe("No key in this QR code");
+
+    const unknown = "otpauth-migration://offline?data=abc";
+    fireEvent.paste(authenticatorInput, {
+      clipboardData: { getData: () => unknown },
     });
-    expect((authenticatorInput as HTMLInputElement).value).toBe(
-      decodedQrPayload,
+    expect(authenticatorInput.value).toBe("Can't read this QR code");
+    expect(
+      screen.getByText(
+        /Get the setup key from the website’s security settings/,
+      ),
+    ).toBeTruthy();
+    postMock.mockRejectedValueOnce(
+      axiosErrorWithDetail({
+        error_code: "authenticator_totp_config_unsupported",
+        message: "Unsupported setup key.",
+      }),
     );
+    fireEvent.click(save);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Unsupported setup key.",
+    );
+    expect(postMock.mock.calls[1]?.[1].credential.totp).toBe(unknown);
+    expect(
+      screen.queryByText(
+        /Get the setup key from the website’s security settings/,
+      ),
+    ).toBeNull();
+
+    const uri =
+      "otpauth://totp/Other:ops@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Vendor%20portal";
+    fireEvent.paste(authenticatorInput, {
+      clipboardData: { getData: () => uri },
+    });
+    expect(authenticatorInput.value).toBe("Key read from QR code");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body.textContent).not.toContain(uri);
+    expect(
+      Array.from(
+        document.querySelectorAll("input"),
+        (input) => input.value,
+      ).join(" "),
+    ).not.toContain(uri);
+    let submitted: string | undefined;
+    postMock.mockImplementationOnce(async (_url, body) => {
+      submitted = body.credential.totp;
+      return { data: { credential_id: "cred-replacement", name: body.name } };
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(submitted).toBe(uri));
   }, 10_000);
 
   it("shows enterprise-required feedback inline without a destructive toast", async () => {
@@ -671,16 +709,19 @@ describe("CredentialsModal authenticator save errors", () => {
       axiosErrorWithDetail({
         error_code: "authenticator_feature_restricted",
         message: "Enterprise plan required.",
-        vendor: "okta",
+        vendor: "unknown",
       }),
     );
 
-    await fillAndSubmitAuthenticatorCredential(
-      '{"methods":[{"type":"totp","sharedSecret":"JBSWY3DPEHPK3PXP"}]}',
-    );
+    await fillAuthenticatorCredential("unknown://activate?data=abc");
 
+    fireEvent.click(screen.getByRole("button", { name: "Add login" }));
     await waitFor(() => {
-      expect(screen.getByText(/Skyvern enterprise plan/)).toBeTruthy();
+      expect(
+        screen.getByText(
+          "This authenticator requires a Skyvern enterprise plan.",
+        ),
+      ).toBeTruthy();
     });
     expect(toastMock).not.toHaveBeenCalled();
   }, 10_000);
@@ -735,10 +776,9 @@ describe("CredentialsModal email forwarding", () => {
       adminPermissions,
       true,
     );
-    const update = await screen.findByRole("button", { name: "Update" });
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    fireEvent.click(screen.getByRole("button", { name: "Email" }));
+    const update = await screen.findByRole("button", { name: "Save changes" });
+
+    chooseMethod("Email");
     fireEvent.click(
       await screen.findByRole("button", {
         name: "Generate a Skyvern forwarding address",
@@ -814,7 +854,6 @@ describe("CredentialsModal edit-mode inline test", () => {
       memberPermissions,
     );
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
     const passwordInput = document.querySelector('input[type="password"]');
     expect(passwordInput).toBeTruthy();
     fireEvent.change(passwordInput as HTMLInputElement, {
@@ -835,11 +874,9 @@ describe("CredentialsModal edit-mode inline test", () => {
     // Uncheck "Save browser session" after the test completed — the checkbox
     // has no side effect on testStatus/testCredentialId, so this must not be
     // able to skip cleanup of the now-orphaned temp credential.
-    fireEvent.click(
-      screen.getByLabelText("Save browser session for future logins"),
-    );
+    fireEvent.click(screen.getByLabelText("Stay signed in between runs"));
 
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(deleteMock).toHaveBeenCalledWith(
@@ -877,12 +914,11 @@ describe("CredentialsModal edit-mode inline test", () => {
 
     renderEditPasswordCredentialsModal();
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
     fireEvent.change(
       document.querySelector('input[type="password"]') as HTMLInputElement,
       { target: { value: "rotated-password" } },
     );
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalled();
@@ -918,11 +954,10 @@ describe("CredentialsModal edit-mode save callback", () => {
       onCredentialCreated,
     );
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
     fireEvent.change(screen.getByDisplayValue("user@example.com"), {
       target: { value: "renamed@example.com" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() =>
       expect(onCredentialCreated).toHaveBeenCalledWith(
@@ -936,34 +971,66 @@ describe("CredentialsModal edit-mode save callback", () => {
 describe("CredentialsModal edit-mode password preservation", () => {
   const noPasswordLabel = "This login has no password";
 
-  it("omits password from the overwrite payload when the field is left untouched", async () => {
-    postMock.mockResolvedValueOnce({
-      data: { credential_id: "real-cred-id", name: "Acme Login" },
-    });
+  it("preserves untouched passwords and stored setup keys when editing a login", async () => {
+    installEmailCredentialHooks();
+    getMock.mockResolvedValue({ data: [] });
     patchMock.mockResolvedValue({ data: {} });
-    renderEditPasswordCredentialsModal();
+    for (const [saved, selected, expectedKey] of [
+      ["none", "none", null],
+      ["email", "email", undefined],
+      ["text", "text", undefined],
+      ["text", "email", null],
+      ["authenticator", "authenticator", "JBSWY3DPEHPK3PXP"],
+    ] as const) {
+      postMock
+        .mockClear()
+        .mockResolvedValueOnce({ data: editingPasswordCredential });
+      const view = renderEditPasswordCredentialsModal({
+        ...editingPasswordCredential,
+        credential: {
+          username: "user@example.com",
+          totp_type: saved,
+          totp_identifier:
+            saved === "email"
+              ? "ops@example.com"
+              : saved === "text"
+                ? "+15551234567"
+                : null,
+          has_totp: saved !== "none",
+        },
+      });
+      fireEvent.change(screen.getByLabelText("Username or email"), {
+        target: { value: "ops@example.com" },
+      });
+      if (selected !== saved) chooseMethod("Email");
+      if (expectedKey) {
+        fireEvent.change(screen.getByLabelText("Setup key"), {
+          target: { value: expectedKey },
+        });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      if (selected !== saved) {
+        fireEvent.click(await screen.findByRole("button", { name: "Replace" }));
+      }
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
-    const usernameInput = screen.getByDisplayValue("user@example.com");
-    fireEvent.change(usernameInput, {
-      target: { value: "renamed@example.com" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
-
-    await waitFor(() => {
-      expect(postMock).toHaveBeenCalledWith(
-        "/credentials/real-cred-id/update",
-        expect.objectContaining({
-          credential: expect.objectContaining({
-            username: "renamed@example.com",
-          }),
-        }),
+      await waitFor(() =>
+        expect(postMock.mock.calls[0]?.[0]).toBe(
+          "/credentials/real-cred-id/update",
+        ),
       );
-    });
-    const submitted = postMock.mock.calls[0]?.[1] as {
-      credential: Record<string, unknown>;
-    };
-    expect(submitted.credential).not.toHaveProperty("password");
+      const submitted = postMock.mock.calls[0]?.[1].credential;
+      expect(submitted).toMatchObject({
+        username: "ops@example.com",
+        totp_type: selected,
+      });
+      expect(submitted).not.toHaveProperty("password");
+      if (expectedKey === undefined) {
+        expect(submitted).not.toHaveProperty("totp");
+      } else {
+        expect(submitted).toHaveProperty("totp", expectedKey);
+      }
+      view.unmount();
+    }
   }, 10_000);
 
   it("sends an empty password only when the no-password box is checked", async () => {
@@ -973,9 +1040,9 @@ describe("CredentialsModal edit-mode password preservation", () => {
     patchMock.mockResolvedValue({ data: {} });
     renderEditPasswordCredentialsModal();
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
     fireEvent.click(screen.getByRole("checkbox", { name: noPasswordLabel }));
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith(
@@ -994,11 +1061,10 @@ describe("CredentialsModal edit-mode password preservation", () => {
     patchMock.mockResolvedValue({ data: {} });
     renderEditPasswordCredentialsModal();
 
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
-    fireEvent.change(screen.getByPlaceholderText("••••••••"), {
+    fireEvent.change(screen.getByLabelText("Password"), {
       target: { value: "rotated-password" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith(
@@ -1012,27 +1078,17 @@ describe("CredentialsModal edit-mode password preservation", () => {
     });
   }, 10_000);
 
-  it("hides the no-password box until the values group is opened", () => {
+  it("hides the no-password box until the password field receives focus", () => {
     renderEditPasswordCredentialsModal();
 
     expect(
       screen.queryByRole("checkbox", { name: noPasswordLabel }),
     ).toBeNull();
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
+
+    fireEvent.focus(screen.getByLabelText("Password"));
     expect(
       screen.getByRole("checkbox", { name: noPasswordLabel }),
     ).toBeTruthy();
-  });
-
-  it("does not offer the no-password box on create, where a blank field already means none", async () => {
-    renderPasswordCredentialsModal();
-
-    await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
-    });
-    expect(
-      screen.queryByRole("checkbox", { name: noPasswordLabel }),
-    ).toBeNull();
   });
 });
 
@@ -1041,21 +1097,16 @@ describe("CredentialsModal password-less inline test", () => {
     renderPasswordCredentialsModal();
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
+      expect(screen.getByLabelText("Name for this login")).toBeTruthy();
     });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
+    const usernameInput = screen.getByLabelText("Username or email");
     fireEvent.change(usernameInput as HTMLInputElement, {
       target: { value: "user@example.com" },
     });
-    fireEvent.click(
-      screen.getByLabelText("Save browser session for future logins"),
-    );
-    fireEvent.change(screen.getByPlaceholderText("https://example.com/login"), {
+    fireEvent.click(screen.getByLabelText("Stay signed in between runs"));
+    const signIn = screen.getByLabelText(/Sign-in page/) as HTMLInputElement;
+    expect(signIn.labels?.[0]?.textContent).toContain("*");
+    fireEvent.change(signIn, {
       target: { value: "https://example.com/login" },
     });
 
@@ -1081,8 +1132,10 @@ describe("CredentialsModal password-less inline test", () => {
 
   it("keeps Test disabled in edit mode until the password is entered or declared absent", async () => {
     renderEditPasswordCredentialsModal();
-
-    fireEvent.click(screen.getAllByLabelText("Edit credential values")[0]!);
+    fireEvent.change(screen.getByLabelText("Username or email"), {
+      target: { value: "ops@example.com" },
+    });
+    fireEvent.focus(screen.getByLabelText("Password"));
     const testButton = screen.getByRole("button", {
       name: "Test",
     }) as HTMLButtonElement;
@@ -1109,88 +1162,94 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
     useFeatureFlagMock.mockImplementation(() => false);
   });
 
-  it("create mode shows the auto-save caption and a collapsed Advanced section", async () => {
+  it("shows both browser settings checked on create without a profile selector", () => {
     renderPasswordCredentialsModal();
-    await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
-    });
+    for (const name of [
+      "Stay signed in between runs",
+      "Keep the same IP address",
+    ]) {
+      expect(
+        screen.getByRole("checkbox", { name }).getAttribute("aria-checked"),
+      ).toBe("true");
+    }
     expect(
-      screen.getByText(/Skyvern saves this login.s browser state/i),
-    ).toBeTruthy();
-    const advanced = screen.getByRole("button", { name: "Advanced" });
-    // Both browser-memory controls live behind the disclosure.
-    expect(
-      screen.queryByRole("checkbox", {
-        name: "Don't automatically save or reuse a browser profile for this credential",
-      }),
+      screen.queryByRole("combobox", { name: "Browser profile" }),
     ).toBeNull();
-    expect(
-      screen.queryByRole("checkbox", {
-        name: "Keep the same IP for this credential",
-      }),
-    ).toBeNull();
-    fireEvent.click(advanced);
-    expect(
-      screen.getByRole("checkbox", {
-        name: "Keep the same IP for this credential",
-      }),
-    ).toBeTruthy();
-    expect(
-      screen
-        .getByRole("checkbox", {
-          name: "Don't automatically save or reuse a browser profile for this credential",
-        })
-        .getAttribute("data-state"),
-    ).toBe("unchecked");
-    expect(screen.queryByText("Browser profile")).toBeNull();
   });
 
-  it("create mode submits the IP pin and automatic-profile opt-out", async () => {
-    postMock.mockResolvedValueOnce({
-      data: { credential_id: "c1", name: "credentials" },
-    });
-    renderPasswordCredentialsModal();
-    await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
-    });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
-    fireEvent.change(usernameInput as HTMLInputElement, {
-      target: { value: "user@example.com" },
-    });
-    fireEvent.change(
-      document.querySelector('input[type="password"]') as HTMLInputElement,
-      { target: { value: "password" } },
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
-    fireEvent.click(
-      screen.getByRole("checkbox", {
-        name: "Keep the same IP for this credential",
-      }),
-    );
-    fireEvent.click(
-      screen.getByRole("checkbox", {
-        name: "Don't automatically save or reuse a browser profile for this credential",
-      }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => {
-      expect(postMock).toHaveBeenCalledWith(
-        "/credentials",
-        expect.objectContaining({
-          browser_profile_id: null,
-          pin_saved_session_ip: true,
-          auto_profile_disabled: true,
-        }),
-      );
-    });
+  it("create mode defaults the visible IP pin on and preserves opt-outs as the flag resolves", async () => {
+    for (const initialFlag of [false, true, undefined]) {
+      for (const optOutOfPin of [false, true]) {
+        useFeatureFlagMock.mockReturnValue(initialFlag);
+        let submitted: Record<string, unknown> | undefined;
+        let saved = false;
+        postMock.mockImplementationOnce(async (_url: string, body) => {
+          submitted = body;
+          return { data: { credential_id: "c1", name: "credentials" } };
+        });
+        const view = renderPasswordCredentialsModal(undefined, vi.fn(), () => {
+          saved = true;
+        });
+        await screen.findByLabelText("Name for this login");
+
+        const pin = screen.getByRole("checkbox", {
+          name: "Keep the same IP address",
+        });
+        expect(pin.getAttribute("aria-checked")).toBe("true");
+        if (optOutOfPin) fireEvent.click(pin);
+
+        if (initialFlag === undefined) {
+          useFeatureFlagMock.mockReturnValue(true);
+        }
+        const usernameInput = screen.getByLabelText("Username or email");
+        fireEvent.change(usernameInput as HTMLInputElement, {
+          target: { value: "user@example.com" },
+        });
+        fireEvent.change(
+          document.querySelector('input[type="password"]') as HTMLInputElement,
+          { target: { value: "password" } },
+        );
+        const flagEnabled = initialFlag !== false;
+
+        expect(
+          screen
+            .getByRole("checkbox", {
+              name: "Keep the same IP address",
+            })
+            .getAttribute("aria-checked"),
+        ).toBe(String(!optOutOfPin));
+        if (flagEnabled) {
+          expect(
+            screen.queryByRole("checkbox", {
+              name: "Use a consistent IP address",
+            }),
+          ).toBeNull();
+          fireEvent.click(
+            screen.getByRole("checkbox", {
+              name: "Stay signed in between runs",
+            }),
+          );
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Add login" }));
+        await waitFor(() => expect(saved).toBe(true));
+        expect(submitted).toMatchObject({
+          proxy_location: optOutOfPin
+            ? null
+            : PINNED_RESIDENTIAL_ISP_PROXY_LOCATION,
+          pin_saved_session_ip: !optOutOfPin,
+        });
+        if (flagEnabled) {
+          expect(submitted).toMatchObject({
+            browser_profile_id: null,
+            auto_profile_disabled: true,
+          });
+        }
+        view.unmount();
+      }
+    }
   }, 10_000);
 
-  it("edit mode shows the Browser profile select and Advanced section", async () => {
+  it("edit mode shows the attached browser profile", async () => {
     getMock.mockImplementation((url: string) =>
       url.includes("/browser_profiles/")
         ? Promise.resolve({
@@ -1204,14 +1263,46 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
         : Promise.resolve({ data: [] }),
     );
     renderEditPasswordCredentialsModal();
-    await waitFor(() => {
-      expect(screen.getByText("Browser profile")).toBeTruthy();
-    });
-    expect(screen.getByRole("combobox")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Advanced" })).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("combobox", { name: "Browser profile" }).textContent,
+      ).toContain("Saved login"),
+    );
+    const name = "Help: Stay signed in between runs";
+    const help = screen.getByRole("button", { name });
+    const dialog = screen.getByRole("dialog");
+    fireEvent.pointerDown(help, { pointerType: "touch" });
+    fireEvent.pointerUp(help, { pointerType: "touch" });
+    fireEvent.click(help);
+    const note = await screen.findByRole("dialog", { name });
+    expect(dialog.contains(note)).toBe(true);
     expect(
-      screen.queryByText(/Skyvern saves this login.s browser state/i),
-    ).toBeNull();
+      document.getElementById(help.getAttribute("aria-describedby")!)
+        ?.textContent,
+    ).toBe(note.textContent);
+    expect(note.textContent).toContain(
+      "When this is off, a linked browser profile stays linked but is not used or updated.",
+    );
+    expect(
+      screen
+        .getByLabelText("Stay signed in between runs")
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    fireEvent.click(help);
+    expect(screen.queryByRole("dialog", { name })).toBeNull();
+    fireEvent.click(screen.getByLabelText("Stay signed in between runs"));
+    const automatic = openMenu("Browser profile").getByRole("option", {
+      name: "Automatic",
+    });
+    fireEvent.keyDown(automatic, { key: "Enter" });
+    patchMock.mockResolvedValueOnce({ data: editingPasswordCredential });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(patchMock.mock.calls[0]?.[1]).toMatchObject({
+        auto_profile_disabled: true,
+        browser_profile_id: null,
+      }),
+    );
   });
 
   it("edit mode persists opting back in without unlinking the profile", async () => {
@@ -1225,16 +1316,12 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
       ...editingPasswordCredential,
       auto_profile_disabled: true,
     });
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Advanced" })).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     const optOut = screen.getByRole("checkbox", {
-      name: "Don't automatically save or reuse a browser profile for this credential",
+      name: "Stay signed in between runs",
     });
-    expect(optOut.getAttribute("data-state")).toBe("checked");
+    expect(optOut.getAttribute("data-state")).toBe("unchecked");
     fireEvent.click(optOut);
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1251,14 +1338,14 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
       ...editingPasswordCredential,
       auto_profile_disabled: false,
     });
-    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+
     expect(
       screen
         .getByRole("checkbox", {
-          name: "Don't automatically save or reuse a browser profile for this credential",
+          name: "Stay signed in between runs",
         })
         .getAttribute("data-state"),
-    ).toBe("unchecked");
+    ).toBe("checked");
   });
 
   it("keeps the proxy IP-pin UI for card credentials under the flag", async () => {
@@ -1279,25 +1366,18 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    // The password-only "Keep the same IP" checkbox does not cover card/secret,
-    // so the proxy-pin UI must stay for them even when the flag is on.
-    await waitFor(() => {
-      expect(screen.getByText("Use a consistent IP address")).toBeTruthy();
-    });
+    expect(await screen.findByLabelText("Name for this card")).toBeTruthy();
     expect(
-      screen.queryByText(/Skyvern saves this login.s browser state/i),
-    ).toBeNull();
+      screen
+        .getByLabelText("Keep the same IP address")
+        .getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(screen.queryByLabelText("Stay signed in between runs")).toBeNull();
   });
 
   const pinnedEditCredential: CredentialApiResponse = {
     ...editingPasswordCredential,
     proxy_session_id: "psi_9f8a7b6c5d4e3f2a1b",
-    pin_saved_session_ip: true,
-  };
-
-  const pinnedNoSessionCredential: CredentialApiResponse = {
-    ...editingPasswordCredential,
-    proxy_session_id: null,
     pin_saved_session_ip: true,
   };
 
@@ -1335,45 +1415,33 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
     );
   }
 
-  async function openAdvanced() {
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Advanced" })).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
-  }
-
-  it("shows the IP session identity and Rotate when the credential is pinned", async () => {
+  it("offers a change when a session is pinned", () => {
+    const view = renderEditModalFor(pinnedEditCredential);
+    expect(screen.getByText("IP session psi_9f8a7b…")).toBeTruthy();
+    view.unmount();
+    useFeatureFlagMock.mockReturnValue(false);
     renderEditModalFor(pinnedEditCredential);
-    await openAdvanced();
-    await waitFor(() => {
-      expect(screen.getByText(/psi_9f8a7b/)).toBeTruthy();
-    });
-    expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
+    expect(screen.getByText("IP session psi...1b")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Get a new address" }),
+    ).toBeTruthy();
   });
 
-  it("hides the IP session identity and Rotate when no session is pinned", async () => {
-    renderEditModalFor(pinnedNoSessionCredential);
-    await openAdvanced();
-    await waitFor(() => {
-      expect(
-        screen.getByText("Keep the same IP for this credential"),
-      ).toBeTruthy();
-    });
-    expect(screen.queryByRole("button", { name: "Rotate" })).toBeNull();
-    expect(screen.queryByText(/IP session:/)).toBeNull();
-  });
-
-  it("Rotate sends rotate_proxy_session_id on save", async () => {
+  it("Rotating the IP sends rotate_proxy_session_id on save", async () => {
     patchMock.mockResolvedValueOnce({
       data: { credential_id: "real-cred-id", name: "Acme Login" },
     });
     renderEditModalFor(pinnedEditCredential);
-    await openAdvanced();
+
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Get a new address" }),
+      ).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Rotate" }));
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Get a new address" }));
+    expect(screen.getByText("New address after you save")).toBeTruthy();
+    expect(screen.queryByText(/IP session /)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
         "/credentials/real-cred-id",
@@ -1384,8 +1452,7 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
 });
 
 describe("CredentialsModal copilot-context tested_url default", () => {
-  function renderCopilotPasswordModal(opts: {
-    defaultTestUrl?: string;
+  function renderEmberPasswordModal(opts: {
     onCredentialCreated?: (id: string, name?: string) => void;
   }) {
     const queryClient = new QueryClient({
@@ -1401,7 +1468,6 @@ describe("CredentialsModal copilot-context tested_url default", () => {
             isOpen
             onOpenChange={vi.fn()}
             overrideType={CredentialModalTypes.PASSWORD}
-            defaultTestUrl={opts.defaultTestUrl}
             onCredentialCreated={opts.onCredentialCreated}
           />
         </MemoryRouter>
@@ -1411,14 +1477,9 @@ describe("CredentialsModal copilot-context tested_url default", () => {
 
   async function fillUsername() {
     await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
+      expect(screen.getByLabelText("Name for this login")).toBeTruthy();
     });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
+    const usernameInput = screen.getByLabelText("Username or email");
     expect(usernameInput).toBeTruthy();
     fireEvent.change(usernameInput as HTMLInputElement, {
       target: { value: "user@example.com" },
@@ -1434,40 +1495,14 @@ describe("CredentialsModal copilot-context tested_url default", () => {
     });
   }
 
-  it("persists tested_url from defaultTestUrl on a plain create (no test run)", async () => {
-    postMock.mockResolvedValueOnce({
-      data: { credential_id: "cred-x", name: "credentials" },
-    });
-    patchMock.mockResolvedValue({ data: {} });
-    const onCredentialCreated = vi.fn();
-    renderCopilotPasswordModal({
-      defaultTestUrl: "https://news.ycombinator.com/login",
-      onCredentialCreated,
-    });
-    await fillUsernameAndPassword();
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(postMock).toHaveBeenCalledWith("/credentials", expect.anything()),
-    );
-    await waitFor(() =>
-      expect(patchMock).toHaveBeenCalledWith(
-        "/credentials/cred-x",
-        expect.objectContaining({
-          tested_url: "https://news.ycombinator.com/login",
-        }),
-      ),
-    );
-    expect(onCredentialCreated).toHaveBeenCalledWith("cred-x", "credentials");
-  }, 10_000);
-
   it("saves a password-less credential when the password is left empty", async () => {
     postMock.mockResolvedValueOnce({
       data: { credential_id: "cred-z", name: "credentials" },
     });
     const onCredentialCreated = vi.fn();
-    renderCopilotPasswordModal({ onCredentialCreated });
+    renderEmberPasswordModal({ onCredentialCreated });
     await fillUsername();
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add login" }));
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith(
         "/credentials",
@@ -1487,8 +1522,19 @@ describe("CredentialsModal copilot-context tested_url default", () => {
       data: { credential_id: "cred-e", name: "credentials" },
     });
     const onCredentialCreated = vi.fn();
-    renderCopilotPasswordModal({ onCredentialCreated });
+    credentialList.data = undefined;
+    renderEmberPasswordModal({ onCredentialCreated });
     await fillUsernameAndPassword();
+    const save = screen.getByRole("button", {
+      name: "Add login",
+    }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    const name = screen.getByLabelText("Name for this login");
+    fireEvent.change(name, { target: { value: "Vendor portal" } });
+    expect(save.disabled).toBe(false);
+    credentialList.data = [{ name: "credentials" }];
+    fireEvent.change(name, { target: { value: "" } });
+    expect(save.disabled).toBe(false);
     fireEvent.keyDown(
       document.querySelector('input[type="password"]') as HTMLInputElement,
       { key: "Enter" },
@@ -1496,6 +1542,7 @@ describe("CredentialsModal copilot-context tested_url default", () => {
     await waitFor(() =>
       expect(onCredentialCreated).toHaveBeenCalledWith("cred-e", "credentials"),
     );
+    expect(postMock.mock.calls[0]?.[1].name).toBe("credentials_1");
   }, 10_000);
 
   it("sends no tested_url when defaultTestUrl is absent (modal from elsewhere)", async () => {
@@ -1503,9 +1550,9 @@ describe("CredentialsModal copilot-context tested_url default", () => {
       data: { credential_id: "cred-y", name: "credentials" },
     });
     const onCredentialCreated = vi.fn();
-    renderCopilotPasswordModal({ onCredentialCreated });
+    renderEmberPasswordModal({ onCredentialCreated });
     await fillUsernameAndPassword();
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add login" }));
     await waitFor(() =>
       expect(onCredentialCreated).toHaveBeenCalledWith("cred-y", "credentials"),
     );
@@ -1514,9 +1561,12 @@ describe("CredentialsModal copilot-context tested_url default", () => {
 });
 
 describe("CredentialsModal run-sequentially toggle", () => {
-  const sequentialLabel = /Run workflows sequentially for this credential/i;
+  const sequentialLabel = "One run at a time";
 
-  function renderEditModalFor(cred: CredentialApiResponse) {
+  function renderEditModalFor(
+    cred: CredentialApiResponse,
+    onOpenChange = vi.fn(),
+  ) {
     const queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false },
@@ -1528,7 +1578,7 @@ describe("CredentialsModal run-sequentially toggle", () => {
         <MemoryRouter>
           <CredentialsModal
             isOpen
-            onOpenChange={vi.fn()}
+            onOpenChange={onOpenChange}
             overrideType={CredentialModalTypes.PASSWORD}
             editingCredential={cred}
             onStartBackgroundTest={vi.fn()}
@@ -1538,21 +1588,49 @@ describe("CredentialsModal run-sequentially toggle", () => {
     );
   }
 
-  it("reflects run_sequentially=false as an unchecked toggle", async () => {
-    renderEditModalFor(editingPasswordCredential);
-    const toggle = await screen.findByLabelText(sequentialLabel);
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("helper copy says scheduled/sync runs fail closed and does not over-promise", async () => {
-    renderEditModalFor(editingPasswordCredential);
-    await screen.findByLabelText(sequentialLabel);
-    expect(
-      screen.getByText(
-        /scheduled or sync-triggered runs are not yet supported and fail closed/i,
-      ),
-    ).toBeTruthy();
-    expect(screen.queryByText(/run without serialization/i)).toBeNull();
+  it("explains which runs wait and which fail without dismissing the login", async () => {
+    const onOpenChange = vi.fn();
+    renderEditModalFor(editingPasswordCredential, onOpenChange);
+    const name = "Help: One run at a time";
+    const help = await screen.findByRole("button", { name });
+    const description =
+      /Other runs with this login wait their turn.*Runs started inside another agent fail instead of waiting/;
+    act(() => help.focus());
+    expect((await screen.findByRole("tooltip")).textContent).toMatch(
+      description,
+    );
+    fireEvent.keyDown(help, { key: "Escape" });
+    expect(onOpenChange.mock.calls).toHaveLength(0);
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    act(() => screen.getByLabelText("Username or email").focus());
+    fireEvent.pointerMove(help, { pointerType: "mouse" });
+    expect((await screen.findByRole("tooltip")).textContent).toMatch(
+      description,
+    );
+    fireEvent.pointerDown(help);
+    act(() => help.focus());
+    fireEvent.pointerUp(help);
+    fireEvent.click(help);
+    expect((await screen.findByRole("dialog", { name })).textContent).toMatch(
+      description,
+    );
+    expect(onOpenChange.mock.calls).toHaveLength(0);
+    fireEvent.keyDown(help, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name })).toBeNull();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(onOpenChange.mock.calls).toHaveLength(0);
+    for (const outside of [
+      screen.getByLabelText("Username or email"),
+      document.body,
+    ]) {
+      fireEvent.click(help);
+      await screen.findByRole("dialog", { name });
+      fireEvent.pointerDown(outside);
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name })).toBeNull(),
+      );
+      expect(onOpenChange.mock.calls).toHaveLength(0);
+    }
   });
 
   it("reflects run_sequentially=true as a checked toggle (readback)", async () => {
@@ -1571,7 +1649,7 @@ describe("CredentialsModal run-sequentially toggle", () => {
     renderEditModalFor(editingPasswordCredential);
     const toggle = await screen.findByLabelText(sequentialLabel);
     fireEvent.click(toggle);
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1596,15 +1674,23 @@ describe("CredentialsModal run-sequentially toggle", () => {
       extra_site_urls: ["https://b.example.com/login"],
     });
     const sites = (await screen.findByLabelText(
-      "Also signs in on",
-    )) as HTMLTextAreaElement;
+      "Also allowed on",
+    )) as HTMLInputElement;
     expect(sites.value).toBe("https://b.example.com/login");
-    fireEvent.change(sites, {
-      target: {
-        value: "https://b.example.com/login\nhttps://c.example.com/login",
+    fireEvent.click(
+      screen.getByRole("button", { name: "Allow another website" }),
+    );
+    fireEvent.paste(screen.getAllByLabelText("Also allowed on")[1]!, {
+      clipboardData: {
+        getData: () =>
+          "https://c.example.com/login\r\n https://portal.example.com/login \n",
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    expect(screen.getAllByLabelText("Also allowed on")).toHaveLength(3);
+    expect(
+      screen.getByDisplayValue("https://portal.example.com/login"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1613,6 +1699,7 @@ describe("CredentialsModal run-sequentially toggle", () => {
           extra_site_urls: [
             "https://b.example.com/login",
             "https://c.example.com/login",
+            "https://portal.example.com/login",
           ],
           expected_site_urls: [
             "https://a.example.com/login",
@@ -1636,7 +1723,7 @@ describe("CredentialsModal run-sequentially toggle", () => {
       await screen.findByDisplayValue("https://a.example.com/login"),
       { target: { value: "https://c.example.com/login" } },
     );
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1657,14 +1744,18 @@ describe("CredentialsModal run-sequentially toggle", () => {
       ...editingPasswordCredential,
       vault_type: "onepassword",
       tested_url: "https://a.example.com/login",
-      extra_site_urls: [],
+      extra_site_urls: ["https://portal.example.com/login"],
     });
 
     const sites = (await screen.findByLabelText(
-      "Also signs in on",
-    )) as HTMLTextAreaElement;
+      "Also allowed on",
+    )) as HTMLInputElement;
     expect(sites.disabled).toBe(true);
-    expect(screen.getByText(/come from its connected vault/)).toBeTruthy();
+    const allow = screen.getByRole("button", { name: "Allow another website" });
+    expect(allow.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(allow);
+    expect(screen.getAllByLabelText("Also allowed on")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
   }, 10_000);
 
   it("surfaces the save failure and shows no success toast when the PATCH rejects", async () => {
@@ -1672,7 +1763,7 @@ describe("CredentialsModal run-sequentially toggle", () => {
     renderEditModalFor(editingPasswordCredential);
     const toggle = await screen.findByLabelText(sequentialLabel);
     fireEvent.click(toggle);
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1687,7 +1778,7 @@ describe("CredentialsModal run-sequentially toggle", () => {
 });
 
 describe("CredentialsModal save-browser-session toggle", () => {
-  const saveSessionLabel = /Save browser session for future logins/i;
+  const saveSessionLabel = "Stay signed in between runs";
 
   const noIntentNoSession: CredentialApiResponse = {
     ...editingPasswordCredential,
@@ -1706,7 +1797,7 @@ describe("CredentialsModal save-browser-session toggle", () => {
     });
     renderEditPasswordCredentialsModal(noIntentNoSession);
     fireEvent.click(await screen.findByLabelText(saveSessionLabel));
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1725,11 +1816,17 @@ describe("CredentialsModal save-browser-session toggle", () => {
     patchMock.mockResolvedValueOnce({
       data: { credential_id: "real-cred-id", name: "Acme Login" },
     });
-    renderEditPasswordCredentialsModal(intentWithoutSession);
+    renderEditPasswordCredentialsModal({
+      ...intentWithoutSession,
+      user_context: "Sign in first",
+    });
     const checkbox = await screen.findByLabelText(saveSessionLabel);
     expect(checkbox.getAttribute("aria-checked")).toBe("true");
+    fireEvent.change(screen.getByLabelText("Login instructions (optional)"), {
+      target: { value: "" },
+    });
     fireEvent.click(checkbox);
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
@@ -1737,6 +1834,7 @@ describe("CredentialsModal save-browser-session toggle", () => {
         expect.objectContaining({ save_browser_session_intent: false }),
       );
     });
+    expect(patchMock.mock.calls[0]?.[1]).not.toHaveProperty("user_context");
   }, 10_000);
 
   it("tells the user a ticked box alone has not saved a session", async () => {
@@ -1748,25 +1846,50 @@ describe("CredentialsModal save-browser-session toggle", () => {
     renderEditPasswordCredentialsModal(editingPasswordCredential);
     await screen.findByLabelText(saveSessionLabel);
     expect(screen.queryByText(/No session is saved yet/i)).toBeNull();
+    patchMock.mockResolvedValueOnce({ data: editingPasswordCredential });
+    fireEvent.change(screen.getByLabelText("Login instructions (optional)"), {
+      target: { value: "  Sign in first  " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(patchMock.mock.calls[0]).toEqual([
+        "/credentials/real-cred-id",
+        {
+          name: editingPasswordCredential.name,
+          user_context: "Sign in first",
+        },
+      ]),
+    );
+    expect(postMock.mock.calls).toHaveLength(0);
   }, 10_000);
 
   // A saved profile ticks the box even with the intent flag unset, so the change
   // check has to compare against that same hydrated value or every bare Update
   // would issue a no-op PATCH.
-  it("sends no request when a credential with a saved session is closed untouched", async () => {
-    renderEditPasswordCredentialsModal({
-      ...editingPasswordCredential,
-      save_browser_session_intent: false,
-    });
-    const checkbox = await screen.findByLabelText(saveSessionLabel);
-    expect(checkbox.getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
-
-    await waitFor(() => {
+  it("sends no request for an untouched session or emptied instructions", async () => {
+    for (const clearInstructions of [false, true]) {
+      const view = renderEditPasswordCredentialsModal({
+        ...editingPasswordCredential,
+        save_browser_session_intent: false,
+        user_context: "Sign in first",
+      });
+      const checkbox = await screen.findByLabelText(saveSessionLabel);
+      expect(checkbox.getAttribute("aria-checked")).toBe("true");
+      if (clearInstructions) {
+        fireEvent.change(
+          screen.getByLabelText("Login instructions (optional)"),
+          {
+            target: { value: "   " },
+          },
+        );
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      expect(screen.queryByDisplayValue("user@example.com")).toBeNull();
       expect(toastMock).not.toHaveBeenCalled();
-    });
-    expect(patchMock).not.toHaveBeenCalled();
-    expect(postMock).not.toHaveBeenCalled();
+      expect(patchMock).not.toHaveBeenCalled();
+      expect(postMock).not.toHaveBeenCalled();
+      view.unmount();
+    }
   }, 10_000);
 });
 
@@ -1775,6 +1898,7 @@ describe("CredentialsModal record-browser defaults", () => {
     overrideType?: (typeof CredentialModalTypes)[keyof typeof CredentialModalTypes];
     defaultTotpType?: "authenticator" | "email";
     heading?: string;
+    editingCredential?: CredentialApiResponse;
   }) {
     const queryClient = new QueryClient({
       defaultOptions: {
@@ -1791,6 +1915,7 @@ describe("CredentialsModal record-browser defaults", () => {
             overrideType={opts.overrideType ?? CredentialModalTypes.PASSWORD}
             defaultTotpType={opts.defaultTotpType}
             heading={opts.heading}
+            editingCredential={opts.editingCredential}
           />
         </MemoryRouter>
       </QueryClientProvider>,
@@ -1808,14 +1933,27 @@ describe("CredentialsModal record-browser defaults", () => {
         name: "Add Two-Factor Authentication",
       }),
     ).toBeTruthy();
-    // Every method tile renders whenever the accordion is open, so presence alone passes
-    // for defaultTotpType "email" too; aria-pressed is what distinguishes the selection.
-    const authenticatorMethod = await screen.findByRole("button", {
-      name: /authenticator app/i,
-    });
-    expect(authenticatorMethod.getAttribute("aria-pressed")).toBe("true");
-    const emailMethod = await screen.findByRole("button", { name: /email/i });
-    expect(emailMethod.getAttribute("aria-pressed")).toBe("false");
+    const menu = openMenu();
+    const app = menu.getByRole("option", { name: "Authenticator app" });
+    await waitFor(() => expect(document.activeElement).toBe(app));
+    expect(app.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(app, { key: "ArrowDown" });
+    const email = menu.getByRole("option", { name: "Email" });
+    await waitFor(() => expect(document.activeElement).toBe(email));
+    fireEvent.keyDown(email, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    const dialog = screen.getByRole("dialog");
+    expect(screen.getByLabelText("Setup key")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Where do I find it?" }),
+    );
+    expect(
+      dialog.contains(
+        await screen.findByRole("dialog", {
+          name: "Where to find the setup key",
+        }),
+      ),
+    ).toBe(true);
   });
 
   it("editing a credential without 2FA opens on the default method", async () => {
@@ -1825,11 +1963,12 @@ describe("CredentialsModal record-browser defaults", () => {
       undefined,
       "authenticator",
     );
-    const authenticatorMethod = await screen.findByRole("button", {
-      name: /authenticator app/i,
-    });
-    expect(authenticatorMethod.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.queryAllByDisplayValue("••••••••")).toHaveLength(0);
+    expect(await screen.findByLabelText("Setup key")).toBeTruthy();
+    expect(screen.queryByText("Paste the setup key to save.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(
+      await screen.findByText("Paste the setup key to save."),
+    ).toBeTruthy();
   });
 
   it("opens 2FA on the email method for a magic-link prompt", async () => {
@@ -1841,12 +1980,14 @@ describe("CredentialsModal record-browser defaults", () => {
     expect(
       await screen.findByRole("heading", { name: "Add Magic Link" }),
     ).toBeTruthy();
-    const emailMethod = await screen.findByRole("button", { name: /email/i });
-    expect(emailMethod.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      screen.getByRole("combobox", { name: "Two Factor Authentication" })
+        .textContent,
+    ).toContain("Email");
   });
 
   it("renders the secret form for a secret override", async () => {
-    renderRecordingModal({
+    const view = renderRecordingModal({
       overrideType: CredentialModalTypes.SECRET,
       heading: "Add Secret",
     });
@@ -1854,6 +1995,243 @@ describe("CredentialsModal record-browser defaults", () => {
     expect(
       await screen.findByRole("heading", { name: "Add Secret" }),
     ).toBeTruthy();
-    expect(screen.getByText("Secret Label (optional)")).toBeTruthy();
+    expect(screen.getByLabelText("Label (optional)")).toBeTruthy();
+    expect(screen.getByLabelText("Secret").getAttribute("type")).toBe(
+      "password",
+    );
+    expect(screen.getByLabelText("Name for this secret")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add secret" })).toBeTruthy();
+    expect(screen.queryByLabelText("Stay signed in between runs")).toBeNull();
+    view.unmount();
+    renderRecordingModal({
+      overrideType: CredentialModalTypes.SECRET,
+      editingCredential: {
+        ...editingPasswordCredential,
+        credential_type: "secret",
+        credential: { secret_label: "API key" },
+      },
+    });
+    const label = screen.getByLabelText("Label (optional)");
+    const secret = screen.getByLabelText("Secret") as HTMLInputElement;
+    expect(secret.autocomplete).toBe("new-password");
+    expect(secret.placeholder).toMatch(/^•+$/);
+    fireEvent.change(label, { target: { value: "Key" } });
+    expect(secret.placeholder).toBe("Type the secret again");
+    fireEvent.change(label, { target: { value: "API key" } });
+    expect(secret.placeholder).toMatch(/^•+$/);
   });
+});
+
+describe("CredentialsModal folder selection", () => {
+  const LOGIN_URL = "https://example.com/login";
+  const folders = ["Team folder", "Other folder"].map((title, index) => ({
+    folder_id: `folder-${index + 1}`,
+    organization_id: "org_1",
+    title,
+    description: null,
+    credential_count: 0,
+    created_at: "2026-10-18T00:00:00Z",
+    modified_at: "2026-10-18T00:00:00Z",
+  }));
+  // Everything the form did, in order: requests, then what its host was told.
+  let events: string[];
+  let created: CreateCredentialRequest[];
+  let patched: object[];
+  let toasts: { title?: string; description?: string }[];
+
+  beforeEach(() => {
+    installEmailCredentialHooks();
+    events = [];
+    created = [];
+    patched = [];
+    toasts = [];
+    toastMock.mockImplementation((toast) => toasts.push(toast));
+    getMock.mockImplementation(async (path: string) => ({
+      data: path === "/credential_folders" ? folders : [],
+    }));
+    patchMock.mockImplementation(async (path: string, body: object) => {
+      events.push(`PATCH ${path}`);
+      patched.push(body);
+      return { data: {} };
+    });
+    deleteMock.mockImplementation(async (path: string) => {
+      events.push(`DELETE ${path}`);
+      return { data: {} };
+    });
+  });
+  afterEach(() => {
+    for (const mock of [toastMock, postMock, patchMock, deleteMock])
+      mock.mockReset();
+  });
+
+  function answerCreates(
+    ...answers: Array<
+      { credential_id: string; folder_id: string | null } | AxiosError
+    >
+  ) {
+    postMock.mockImplementation(
+      async (path: string, body: CreateCredentialRequest) => {
+        events.push(`POST ${path}`);
+        created.push(body);
+        const answer = answers.shift();
+        if (answer instanceof AxiosError) throw answer;
+        return { data: { name: "Portal", ...answer } };
+      },
+    );
+  }
+
+  function renderForm() {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PageSlotsProvider value={{ permissions: adminPermissions }}>
+          <MemoryRouter>
+            <CredentialsModal
+              isOpen
+              onOpenChange={(open) => events.push(`open ${open}`)}
+              overrideType={CredentialModalTypes.PASSWORD}
+              defaultTestUrl={LOGIN_URL}
+              allowFolderSelection
+              onCredentialCreated={(id, name) =>
+                events.push(`created ${id} ${name}`)
+              }
+            />
+          </MemoryRouter>
+        </PageSlotsProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Name for this login"), {
+      target: { value: "Portal" },
+    });
+    fireEvent.change(screen.getByLabelText("Username or email"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(document.querySelector('input[type="password"]')!, {
+      target: { value: "pw-1" },
+    });
+  }
+
+  const folderButton = () => screen.findByRole("button", { name: /^Folder/ });
+  async function pickFolder(title: string) {
+    fireEvent.click(await folderButton());
+    fireEvent.click(await screen.findByRole("button", { name: title }));
+    await waitFor(async () =>
+      expect((await folderButton()).textContent).toContain(title),
+    );
+  }
+  async function save() {
+    const button = screen.getByRole("button", { name: "Add login" });
+    await waitFor(() => expect(button).toHaveProperty("disabled", false));
+    fireEvent.click(button);
+  }
+
+  // Bug: the chat resumes before the user has seen where the login was saved.
+  it("selected folder: sends its id, confirms the saved folder, and reports the login on Continue", async () => {
+    answerCreates({ credential_id: "cred-1", folder_id: "folder-1" });
+    renderForm();
+    await pickFolder("Team folder");
+    await save();
+
+    await screen.findByText(/Portal.*Team folder/);
+    expect(created).toMatchObject([{ folder_id: "folder-1" }]);
+    expect(patched).toMatchObject([{ tested_url: LOGIN_URL }]);
+    expect(patched[0]).not.toHaveProperty("folder_id");
+    expect(events).toEqual(["POST /credentials", "PATCH /credentials/cred-1"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(events.slice(2)).toEqual(["created cred-1 Portal", "open false"]);
+  }, 10_000);
+
+  // Bug: Escape on the confirmation drops the saved login, or also stops the page's own work.
+  it("Escape on the confirmation counts as Continue and stays in the form", async () => {
+    const recordKey = (event: KeyboardEvent) =>
+      events.push(`page saw ${event.key}`);
+    window.addEventListener("keydown", recordKey);
+    try {
+      answerCreates({ credential_id: "cred-1", folder_id: "folder-1" });
+      renderForm();
+      await pickFolder("Team folder");
+      await save();
+      fireEvent.keyDown(
+        await screen.findByRole("button", { name: "Continue" }),
+        { key: "Escape" },
+      );
+      expect(events.slice(2)).toEqual(["created cred-1 Portal", "open false"]);
+    } finally {
+      window.removeEventListener("keydown", recordKey);
+    }
+  }, 10_000);
+
+  // Bug: a refused folder closes the form or resumes the chat without a login.
+  it("rejected folder: keeps the form and its values, and saves in another folder", async () => {
+    answerCreates(axiosErrorWithDetail("Credential folder not found", 404), {
+      credential_id: "cred-2",
+      folder_id: "folder-2",
+    });
+    renderForm();
+    await pickFolder("Team folder");
+    await save();
+    await waitFor(() =>
+      expect(toasts).toMatchObject([
+        {
+          title: expect.stringContaining("Team folder"),
+          description: "Credential folder not found",
+        },
+      ]),
+    );
+    expect(events).toEqual(["POST /credentials"]);
+
+    await pickFolder("Other folder");
+    await save();
+    await screen.findByText(/Portal.*Other folder/);
+    expect(created[1]).toMatchObject({
+      folder_id: "folder-2",
+      credential: { username: "user@example.com", password: "pw-1" },
+    });
+  }, 10_000);
+
+  // Bug: a login saved without a folder needs an extra click, sends a folder key, or loses its login page.
+  it("omitted folder: sends no folder and finishes at once", async () => {
+    answerCreates({ credential_id: "cred-1", folder_id: null });
+    renderForm();
+    expect((await folderButton()).textContent).toContain("No folder");
+    await save();
+    await waitFor(() =>
+      expect(events).toEqual([
+        "POST /credentials",
+        "PATCH /credentials/cred-1",
+        "created cred-1 Portal",
+        "open false",
+      ]),
+    );
+    expect(created[0]).not.toHaveProperty("folder_id");
+    expect(patched).toMatchObject([{ tested_url: LOGIN_URL }]);
+  }, 10_000);
+
+  // Bug: a login filed elsewhere resumes the chat, or a retry leaves two logins.
+  it.each(["folder-2", null])(
+    "removes a login the server put in %s and leaves the form open",
+    async (returnedFolder) => {
+      answerCreates(
+        { credential_id: "cred-1", folder_id: returnedFolder },
+        { credential_id: "cred-2", folder_id: "folder-1" },
+      );
+      renderForm();
+      await pickFolder("Team folder");
+      await save();
+      await waitFor(() =>
+        expect(toasts).toMatchObject([
+          { title: expect.stringContaining("Team folder") },
+        ]),
+      );
+      await save();
+      await screen.findByRole("button", { name: "Continue" });
+      expect(events).toEqual([
+        "POST /credentials",
+        "DELETE /credentials/cred-1",
+        "POST /credentials",
+        "PATCH /credentials/cred-2",
+      ]);
+    },
+    10_000,
+  );
 });

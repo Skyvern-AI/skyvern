@@ -31,7 +31,10 @@ import {
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
-import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
+import {
+  selectEmberComparison,
+  useWorkflowPanelStore,
+} from "@/store/WorkflowPanelStore";
 
 import { filterBlockSearchTargets } from "./blockSearch";
 import { PANE_HEADER_ICON_BUTTON_CLASS, studioPanelId } from "./constants";
@@ -52,10 +55,8 @@ export function EditorPaneModeToggle() {
   const storedPresentation = useWorkflowPresentationStore(
     (s) => s.presentation,
   );
-  // Version comparison replaces the canvas, so the Doc can't show there.
-  const comparing = useWorkflowPanelStore((s) =>
-    Boolean(s.workflowPanelState.data?.showComparison),
-  );
+  // An Ember review comparison replaces the canvas, so the Doc can't show there.
+  const comparing = useWorkflowPanelStore(selectEmberComparison);
   const presentation = comparing ? "visual" : storedPresentation;
   useEffect(() => {
     useWorkflowPresentationStore
@@ -66,7 +67,8 @@ export function EditorPaneModeToggle() {
   const committing = useWorkflowYamlEditorStore((s) => s.committing);
   const enterYamlMode = useWorkflowYamlEditorStore((s) => s.enterYamlMode);
   const switchPresentation = async (next: WorkflowPresentation) => {
-    if (committing || (!active && storedPresentation === next)) return;
+    // The pressed segment is a no-op: during a comparison Visual shows pressed, and a click must not store it.
+    if (committing || (!active && presentation === next)) return;
     const generation = useWorkflowPresentationStore.getState().generation;
     if (active && !(await commitYamlDraft(false))) return;
     const state = useWorkflowPresentationStore.getState();
@@ -76,6 +78,41 @@ export function EditorPaneModeToggle() {
   if (!enterYamlMode) {
     return null;
   }
+  // Doc first where the Doc is available; without it the control reads as it always did.
+  const docToggle = (
+    <ViewToggle
+      active={!active && presentation === "doc"}
+      onClick={() => void switchPresentation("doc")}
+      disabled={committing}
+      compact={compact}
+      label="Doc"
+      icon={<FileTextIcon className="h-3 w-3" />}
+    />
+  );
+  const yamlToggle = (
+    <ViewToggle
+      active={active}
+      onClick={() => {
+        if (!active) {
+          enterYamlMode();
+        }
+      }}
+      disabled={committing}
+      compact={compact}
+      label="YAML"
+      icon={<CodeIcon className="h-3 w-3" />}
+    />
+  );
+  const visualToggle = (
+    <ViewToggle
+      active={!active && (!docEnabled || presentation === "visual")}
+      onClick={() => void switchPresentation("visual")}
+      disabled={committing}
+      compact={compact}
+      label="Visual"
+      icon={<EyeOpenIcon className="h-3 w-3" />}
+    />
+  );
   return (
     <>
       <div
@@ -83,35 +120,17 @@ export function EditorPaneModeToggle() {
         aria-label="Editor view"
         className="flex shrink-0 items-center gap-1"
       >
-        <ViewToggle
-          active={!active && (!docEnabled || presentation === "visual")}
-          onClick={() => void switchPresentation("visual")}
-          disabled={committing}
-          compact={compact}
-          label="Visual"
-          icon={<EyeOpenIcon className="h-3 w-3" />}
-        />
-        <ViewToggle
-          active={active}
-          onClick={() => {
-            if (!active) {
-              enterYamlMode();
-            }
-          }}
-          disabled={committing}
-          compact={compact}
-          label="YAML"
-          icon={<CodeIcon className="h-3 w-3" />}
-        />
-        {docEnabled && !comparing && (
-          <ViewToggle
-            active={!active && presentation === "doc"}
-            onClick={() => void switchPresentation("doc")}
-            disabled={committing}
-            compact={compact}
-            label="Doc"
-            icon={<FileTextIcon className="h-3 w-3" />}
-          />
+        {docEnabled ? (
+          <>
+            {!comparing && docToggle}
+            {yamlToggle}
+            {visualToggle}
+          </>
+        ) : (
+          <>
+            {visualToggle}
+            {yamlToggle}
+          </>
         )}
       </div>
     </>
@@ -131,9 +150,7 @@ export function EditorPaneBlockSearch() {
   const handle = useWorkflowBlockSearchStore((s) => s.handle);
   const yamlModeActive = useWorkflowYamlEditorStore((s) => s.active);
   const presentation = useWorkflowPresentationStore((s) => s.presentation);
-  const comparing = useWorkflowPanelStore((s) =>
-    Boolean(s.workflowPanelState.data?.showComparison),
-  );
+  const comparing = useWorkflowPanelStore(selectEmberComparison);
   const targets = useMemo(
     () => (open && handle ? handle.getTargets() : []),
     [open, handle],

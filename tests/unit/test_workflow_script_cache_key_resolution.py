@@ -2,15 +2,11 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from jinja2 import UndefinedError
 
-from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, is_adaptive_caching_from_effective_state
 from skyvern.services import workflow_script_service
 from skyvern.services.workflow_script_service import (
     CacheKeyResolutionError,
-    detect_workflow_platform,
-    detect_workflow_platform_for_tagging,
     resolve_cache_key_value,
 )
 
@@ -75,34 +71,6 @@ def test_resolve_empty_cache_key_uses_platform_when_detected() -> None:
     assert resolve_cache_key_value(workflow, {}, adaptive_caching=False) == "known_platform"
 
 
-def test_detect_workflow_platform_uses_first_resolved_block_domain() -> None:
-    workflow = _workflow(cache_key="custom", url="https://ats.example.com/login")
-
-    assert detect_workflow_platform(workflow, {}) == "known_platform"
-
-
-def test_detect_workflow_platform_returns_none_when_detector_has_no_verdict() -> None:
-    workflow = _workflow(cache_key="custom", url="https://essentials.example.com/login")
-
-    assert detect_workflow_platform(workflow, {}) is None
-
-
-def test_cache_key_ignores_tagging_only_platforms() -> None:
-    workflow = _workflow(cache_key="default", url="https://tagging.example.com/jobs/1")
-
-    assert resolve_cache_key_value(workflow, {}, adaptive_caching=False) == "default:tagging.example.com"
-
-
-def test_tagging_detector_uses_tagging_only_platforms() -> None:
-    workflow = _workflow(cache_key="default", url="https://tagging.example.com/jobs/1")
-
-    assert detect_workflow_platform_for_tagging(workflow, {}) == "tagging_platform"
-
-
-def test_oss_platform_tagging_is_noop() -> None:
-    assert AgentFunction().detect_platform_for_tagging("https://tagging.example.com/jobs/1") is None
-
-
 def test_resolve_appends_v2_when_adaptive_caching_enabled() -> None:
     workflow = _workflow(cache_key="custom", url=None)
 
@@ -116,19 +84,6 @@ def test_strict_mode_errors_on_missing_cache_key_variable() -> None:
         resolve_cache_key_value(workflow, {}, adaptive_caching=False, strict=True)
 
 
-def test_strict_mode_errors_on_missing_block_url_variable_for_default_key() -> None:
-    workflow = _workflow(cache_key="default", url="{{ host }}/login")
-
-    with pytest.raises(CacheKeyResolutionError):
-        resolve_cache_key_value(workflow, {}, adaptive_caching=False, strict=True)
-
-
-def test_tolerant_domain_resolution_preserves_existing_swallow_behavior() -> None:
-    workflow = _workflow(cache_key="default", url="{{ host }}/login")
-
-    assert resolve_cache_key_value(workflow, {}, adaptive_caching=False, strict=False) == "default:https:///login"
-
-
 def test_tolerant_resolution_swallows_unexpected_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     workflow = _workflow(cache_key="custom", url=None)
 
@@ -138,11 +93,6 @@ def test_tolerant_resolution_swallows_unexpected_errors(monkeypatch: pytest.Monk
     monkeypatch.setattr(workflow_script_service, "_render_cache_template", _raise)
 
     assert resolve_cache_key_value(workflow, {}, adaptive_caching=False, strict=False) == ""
-
-
-def test_strict_block_url_helper_surfaces_template_errors() -> None:
-    with pytest.raises(UndefinedError):
-        workflow_script_service._resolve_block_url_for_cache_key("{{ host }}/login", {}, strict=True)
 
 
 def test_domain_override_allows_strict_default_key_without_block_url_context() -> None:

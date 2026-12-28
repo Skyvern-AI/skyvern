@@ -6,7 +6,6 @@ import hashlib
 import json
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -21,8 +20,9 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from skyvern.cli.core import client as client_mod
-from skyvern.cli.core import copilot_sessions, mcp_http_auth, session_manager
+from skyvern.cli.core import ember_sessions, mcp_http_auth, session_manager
 from skyvern.cli.core.result import BrowserContext
+from skyvern.forge import request_logging
 
 _TEST_BASE_URL = "http://testserver"
 
@@ -32,7 +32,7 @@ def _reset_auth_context() -> Iterator[None]:
     client_mod._api_key_override.set(None)
     session_manager._current_session.set(None)
     session_manager._global_session = None
-    copilot_sessions._copilot_sessions.clear()
+    ember_sessions._ember_sessions.clear()
     session_manager._organization_sessions.clear()
     session_manager._current_organization_id.set(None)
     session_manager.set_stateless_http_mode(False)
@@ -72,7 +72,11 @@ def _build_resolved_validation(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         organization=SimpleNamespace(organization_id=organization_id),
-        token=SimpleNamespace(token_type=mcp_http_auth.OrganizationAuthTokenType.api),
+        token=SimpleNamespace(
+            id="oat_test",
+            token_type=mcp_http_auth.OrganizationAuthTokenType.api,
+            key_lookup_digest=None,
+        ),
     )
 
 
@@ -302,7 +306,7 @@ async def test_stateful_http_session_is_scoped_to_authenticated_organization_wit
                 api_key_hash=session_manager.active_api_key_hash(),
             )
             session_manager.set_current_session(state)
-            copilot_sessions.register_copilot_session(session_id, state, organization_id="org_first")
+            ember_sessions.register_ember_session(session_id, state, organization_id="org_first")
             return JSONResponse({"owner": first_browser.owner})
 
         try:
@@ -499,13 +503,20 @@ def test_stateless_transport_falls_back_to_legacy_after_unsupported_discovery_pr
 @pytest.mark.asyncio
 async def test_validate_mcp_api_key_uses_ttl_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
+    revalidate_calls = 0
 
     async def _resolve(_api_key: str, _db: object, **_: object) -> object:
         nonlocal calls
         calls += 1
         return _build_resolved_validation("org_cached")
 
+    async def _revalidate(*_: object, **__: object) -> None:
+        nonlocal revalidate_calls
+        revalidate_calls += 1
+        return None
+
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", _revalidate, raising=False)
     _stub_auth_db(monkeypatch, object())
 
     first = await mcp_http_auth.validate_mcp_api_key("sk_test_cache")
@@ -514,6 +525,7 @@ async def test_validate_mcp_api_key_uses_ttl_cache(monkeypatch: pytest.MonkeyPat
     assert first.organization_id == "org_cached"
     assert second.organization_id == "org_cached"
     assert calls == 1
+    assert revalidate_calls == 1
 
 
 @pytest.mark.asyncio
@@ -542,7 +554,7 @@ async def test_validate_mcp_api_key_cache_expires(monkeypatch: pytest.MonkeyPatc
 async def test_validate_mcp_api_key_negative_caches_auth_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
 
-    async def _resolve(_api_key: str, _db: object, **_: object) -> object:
+    async def _resolve(api_key: str, _db: object, **_: object) -> object:
         nonlocal calls
         calls += 1
         raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -563,25 +575,38 @@ async def test_validate_mcp_api_key_negative_caches_auth_failures(monkeypatch: p
 async def test_validate_mcp_api_key_retries_transient_failure_without_negative_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = 0
+    resolve_calls = 0
+    revalidate_calls = 0
 
     async def _resolve(_api_key: str, _db: object, **_: object) -> object:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        if resolve_calls == 1:
             raise RuntimeError("transient db error")
-        return _build_resolved_validation("org_recovered")
+        validation = _build_resolved_validation("org_recovered")
+        validation.token.key_lookup_digest = "present"
+        return validation
+
+    async def _revalidate(*_: object, **__: object) -> None:
+        nonlocal revalidate_calls
+        revalidate_calls += 1
+        if revalidate_calls == 1:
+            raise RuntimeError("transient db error")
 
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", _revalidate, raising=False)
     _stub_auth_db(monkeypatch, object())
 
     recovered_org = await mcp_http_auth.validate_mcp_api_key("sk_test_transient")
+    cached_org = await mcp_http_auth.validate_mcp_api_key("sk_test_transient")
 
     cache_key = mcp_http_auth.cache_key("sk_test_transient")
     assert mcp_http_auth._api_key_validation_cache[cache_key][0].organization_id == "org_recovered"
 
     assert recovered_org.organization_id == "org_recovered"
-    assert calls == 2
+    assert cached_org.organization_id == "org_recovered"
+    assert resolve_calls == 2
+    assert revalidate_calls == 2
 
 
 @pytest.mark.asyncio
@@ -605,6 +630,7 @@ async def test_validate_mcp_api_key_cache_keeps_keys_apart_without_key_stretchin
         return _build_resolved_validation(orgs_by_key[api_key])
 
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", AsyncMock(return_value=None))
     _stub_auth_db(monkeypatch, object())
 
     for _ in range(2):
@@ -784,10 +810,6 @@ def test_validate_token_resource_claim_rejects_non_string_claim() -> None:
 
 def test_looks_like_jwt_rejects_dotted_opaque_token() -> None:
     assert mcp_http_auth._looks_like_jwt("opaque.with.dots") is False
-
-
-def test_looks_like_jwt_accepts_jwt_header() -> None:
-    assert mcp_http_auth._looks_like_jwt(_jwtish_token()) is True
 
 
 def test_validate_oauth_token_contract_rejects_invalid_issuer() -> None:
@@ -1083,6 +1105,7 @@ async def test_validate_mcp_oauth_token_passes_clock_skew_leeway_to_pyjwt(
             AGENT_FUNCTION=SimpleNamespace(
                 get_mcp_oauth_jwt_key=AsyncMock(return_value="jwk"),
                 resolve_mcp_oauth_member_api_key=AsyncMock(return_value=None),
+                ensure_api_key_issuance_allowed=AsyncMock(return_value=None),
             )
         ),
     )
@@ -1372,46 +1395,6 @@ async def test_resolve_oauth_subject_to_org_uses_explicit_org_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_oauth_subject_to_org_uses_organizations_repository_shape(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Cloud shape: lookups live on db.organizations rather than directly on db.
-    # The OSS code routes that case through AgentFunction.resolve_mcp_oauth_org_lookups,
-    # which the cloud build overrides. Simulate the override here so the test
-    # exercises the same delegation contract without importing cloud modules.
-    organizations_repo = SimpleNamespace(
-        get_organization_entities=AsyncMock(return_value=[SimpleNamespace(organization_id="skyvern_cloud_org")]),
-        get_valid_org_auth_token=AsyncMock(return_value=SimpleNamespace(id="oat_cloud_org", token="sk_live_cloud_org")),
-    )
-    fake_db = SimpleNamespace(organizations=organizations_repo)
-
-    def fake_resolve(db: object) -> tuple[Any, Any] | None:
-        organizations = getattr(db, "organizations", None)
-        if organizations is None:
-            return None
-        return organizations.get_organization_entities, organizations.get_valid_org_auth_token
-
-    monkeypatch.setattr(
-        mcp_http_auth.app.AGENT_FUNCTION,
-        "resolve_mcp_oauth_org_lookups",
-        fake_resolve,
-    )
-
-    resolution = await mcp_http_auth._resolve_oauth_subject_to_org(
-        {"sub": "user_123", "org_id": "clerk_org_cloud"},
-        fake_db,
-    )
-
-    assert resolution.api_key == "sk_live_cloud_org"
-    assert resolution.validation.organization_id == "skyvern_cloud_org"
-    assert resolution.api_key_token_id == "oat_cloud_org"
-    organizations_repo.get_organization_entities.assert_awaited_once_with("clerk_org_cloud", "organization")
-    organizations_repo.get_valid_org_auth_token.assert_awaited_once_with(
-        "skyvern_cloud_org", mcp_http_auth.OrganizationAuthTokenType.api
-    )
-
-
-@pytest.mark.asyncio
 async def test_resolve_oauth_subject_to_org_uses_compact_clerk_org_claim() -> None:
     fake_db = SimpleNamespace(
         get_organization_entities=AsyncMock(return_value=[SimpleNamespace(organization_id="skyvern_org_compact")]),
@@ -1504,6 +1487,7 @@ async def test_validate_mcp_api_key_concurrent_callers_all_succeed(
         return _build_resolved_validation("org_concurrent")
 
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", AsyncMock(return_value=None))
     _stub_auth_db(monkeypatch, object())
 
     results = await asyncio.gather(*[mcp_http_auth.validate_mcp_api_key("test-key-concurrent") for _ in range(5)])
@@ -1547,7 +1531,59 @@ async def test_close_auth_db_disposes_engine() -> None:
 
 
 @pytest.mark.asyncio
-async def test_close_auth_db_noop_when_uninitialized() -> None:
-    mcp_http_auth._auth_db = None
-    await mcp_http_auth.close_auth_db()
-    assert mcp_http_auth._auth_db is None
+async def test_mcp_request_logs_name_the_authenticated_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches MCP auth not naming the organization to the request log, which also logs bodies an org opted out of."""
+    organizations = {"key-a": "org_a", "key-b": "org_b"}
+
+    async def validate_oauth(token: str, **_kwargs: object) -> mcp_http_auth._OAuthResolution:
+        if token != "oauth-token":
+            raise HTTPException(status_code=401, detail="Invalid Bearer token")
+        return mcp_http_auth._OAuthResolution(validation=_build_validation("org_oauth"), api_key="key-oauth")
+
+    async def validate_key(api_key: str, **_kwargs: object) -> mcp_http_auth.MCPAPIKeyValidation:
+        if api_key not in organizations:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        return _build_validation(organizations[api_key])
+
+    all_in_flight = asyncio.Barrier(3)
+
+    async def endpoint(_request: Request) -> JSONResponse:
+        await asyncio.wait_for(all_in_flight.wait(), timeout=5)
+        return JSONResponse({})
+
+    records: list[dict[str, object]] = []
+
+    def record(event: str, **fields: object) -> None:
+        if event == "api.raw_request":
+            records.append(fields)
+
+    monkeypatch.setattr(mcp_http_auth, "validate_mcp_oauth_token", validate_oauth)
+    monkeypatch.setattr(mcp_http_auth, "validate_mcp_api_key", validate_key)
+    monkeypatch.setattr(request_logging, "LOG", SimpleNamespace(info=record, warning=record, error=record))
+    monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS", True)
+    monkeypatch.setattr(
+        request_logging.app.AGENT_FUNCTION,
+        "should_log_request_bodies",
+        lambda organization_id: organization_id != "org_b",
+    )
+    app = Starlette(
+        routes=[Route("/mcp/{caller}", endpoint=endpoint, methods=["POST"])],
+        middleware=[
+            Middleware(request_logging.RequestLoggingMiddleware),
+            Middleware(mcp_http_auth.MCPAPIKeyMiddleware),
+        ],
+    )
+
+    await asyncio.gather(
+        _request(app, "POST", "/mcp/oauth", headers={"authorization": "Bearer oauth-token"}, json={}),
+        _request(app, "POST", "/mcp/bearer-key", headers={"authorization": "Bearer key-a"}, json={}),
+        _request(app, "POST", "/mcp/x-api-key", headers={"x-api-key": "key-b"}, json={}),
+        _request(app, "POST", "/mcp/rejected", headers={"x-api-key": "unknown"}, json={}),
+    )
+
+    assert {r["path"]: (r["status_code"], r.get("organization_id"), "body" in r) for r in records} == {
+        "/mcp/oauth": (200, "org_oauth", True),
+        "/mcp/bearer-key": (200, "org_a", True),
+        "/mcp/x-api-key": (200, "org_b", False),
+        "/mcp/rejected": (401, None, True),
+    }

@@ -13,6 +13,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { SelectPortalContainer } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   isCredentialNotFoundError,
@@ -26,7 +27,7 @@ import {
   ExclamationTriangleIcon,
   PlusIcon,
 } from "@radix-ui/react-icons";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useContext, useMemo, useState } from "react";
 import { useDebounce } from "use-debounce";
 import { useCredentialsQuery } from "../hooks/useCredentialsQuery";
 
@@ -52,8 +53,20 @@ type SelectedValueState = {
 type QuerySettings = {
   enabled?: boolean;
   vaultType?: string;
+  credentialType?: CredentialApiResponse["credential_type"];
   excludeCredentialIds?: ReadonlySet<string>;
 };
+
+type CredentialComboboxTriggerProps = Pick<
+  ButtonProps,
+  | "id"
+  | "disabled"
+  | "aria-required"
+  | "aria-invalid"
+  | "aria-labelledby"
+  | "aria-describedby"
+  | "className"
+>;
 
 type Props = {
   value?: string;
@@ -69,7 +82,7 @@ type Props = {
   placeholder?: string;
   disabled?: boolean;
   query?: QuerySettings;
-  triggerProps?: Pick<ButtonProps, "aria-required" | "className">;
+  triggerProps?: CredentialComboboxTriggerProps;
 };
 
 function CredentialCombobox({
@@ -85,6 +98,7 @@ function CredentialCombobox({
   query: querySettings,
   triggerProps,
 }: Props) {
+  const dialogContainer = useContext(SelectPortalContainer);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [debouncedQuery] = useDebounce(query, 300);
@@ -96,6 +110,7 @@ function CredentialCombobox({
     enabled: querySettings?.enabled,
     page_size: 100,
     vault_type: querySettings?.vaultType,
+    credential_type: querySettings?.credentialType,
     search: debouncedQuery.trim() || undefined,
     placeholderData: keepPreviousData,
   });
@@ -212,7 +227,12 @@ function CredentialCombobox({
         </Button>
       </PopoverTrigger>
       <PopoverContent
-        className="w-[var(--radix-popover-trigger-width)] p-0"
+        container={dialogContainer}
+        className={cn(
+          "w-[var(--radix-popover-trigger-width)] p-0",
+          dialogContainer &&
+            "flex max-h-[var(--radix-popover-content-available-height)] flex-col",
+        )}
         align="start"
       >
         <Command shouldFilter={false}>
@@ -304,5 +324,6 @@ export { CredentialCombobox };
 export type {
   CredentialComboboxExtraOption,
   CredentialComboboxSelection,
+  CredentialComboboxTriggerProps,
   SelectedValueState,
 };

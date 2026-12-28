@@ -1,5 +1,8 @@
 import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
-import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
+import {
+  selectEmberComparison,
+  useWorkflowPanelStore,
+} from "@/store/WorkflowPanelStore";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 
@@ -7,9 +10,7 @@ import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 export function useEditorShowsDoc(): boolean {
   const docEnabled = useWorkflowDocEditorFlag();
   const presentation = useWorkflowPresentationStore((s) => s.presentation);
-  const comparing = useWorkflowPanelStore((s) =>
-    Boolean(s.workflowPanelState.data?.showComparison),
-  );
+  const comparing = useWorkflowPanelStore(selectEmberComparison);
   const yamlActive = useWorkflowYamlEditorStore((s) => s.active);
   const editable = useWorkflowYamlEditorStore((s) => s.enterYamlMode !== null);
   return (

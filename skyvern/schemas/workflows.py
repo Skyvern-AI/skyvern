@@ -8,11 +8,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args
 
+import jinja2
 import structlog
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import (
+    AfterValidator,
     BaseModel,
+    ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
     StrictInt,
@@ -27,21 +30,57 @@ from pydantic import (
 from pydantic_core import to_jsonable_python
 
 from skyvern.config import settings
-from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_PDF_OCR_PAGES
+from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_FILE_PARSE_INPUT_TOKENS, MAX_PDF_OCR_PAGES
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
+from skyvern.forge.sdk.db.id import is_uploaded_file_id
+from skyvern.forge.sdk.integrations.public_mail_domains import PUBLIC_MAIL_DOMAINS
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.browser_profile_key import validate_browser_profile_key
-from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.parameter import (
+    BITWARDEN_AWS_KEY_DEFAULTS,
+    OutputParameter,
+    ParameterType,
+    WorkflowParameterSensitivity,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.run_limits import (
     WORKFLOW_RUN_MAX_ELAPSED_TIME_MINUTES,
     MaxScreenshotScrolls,
     reject_bool_max_elapsed_time_minutes,
 )
 from skyvern.forge.sdk.workflow.models.validators import normalize_run_with
-from skyvern.schemas.agent_step_tool_names import AGENT_STEP_TOOL_NAMES, current_tool_names
+from skyvern.schemas.agent_step_tool_names import (
+    AGENT_STEP_TOOL_NAMES,
+    BROWSER_TOOL_NAMES,
+    CATALOG_TOOL_NAMES,
+    current_tool_names,
+)
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
-from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
-from skyvern.schemas.runs import GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
+from skyvern.schemas.emails import (
+    CHECKED_LABEL_NAME_REASON,
+    CHECKED_LABEL_REASON,
+    EMAIL_SENDER_OR_DOMAIN,
+    GMAIL_IMMUTABLE_LABELS,
+    GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
+    INBOX_FILTER_FIELDS,
+    INBOX_FILTERS_WITH_ONE_EMAIL_REASON,
+    ORGANIZE_ACTIONS_WITH_LABEL,
+    ORGANIZE_MESSAGE_ID_REASON,
+    OUTLOOK_ORGANIZE_FORBIDDEN_REASON,
+    OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS,
+    RECEIVED_AFTER_UNPARSEABLE_REASON,
+    SKIP_KNOWN_SENDERS_REASON,
+    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
+    EmailBodyFormat,
+    EmailOrganizeAction,
+    EmailTransport,
+    is_gmail_system_label,
+    normal_sender,
+    parse_received_after,
+    sets_inbox_filter,
+)
+from skyvern.schemas.runs import CUA_ENGINES, GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.strings import sanitize_identifier
 from skyvern.utils.templating import (
@@ -85,6 +124,29 @@ def _has_jinja_syntax(value: str) -> bool:
     return "{{" in value or "{%" in value
 
 
+# Marks a block field whose value is the id of a connected account. The condition names the sibling field values
+# under which the block reads it; with none, the field is always read.
+CONNECTED_ACCOUNT_SCHEMA_MARK = "x-skyvern-connected-account"
+CONNECTED_ACCOUNT_CONDITION_MARK = "x-skyvern-connected-account-when"
+# Marks a connected-account field the block uses to act on the outside world (send, upload), not only to read. True
+# when every use acts; a condition of its own when the block acts only under those sibling values, a use on top of
+# the read condition.
+CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
+# Marks a setting whose value is the id of a saved credential. The mark's value is the credential type it must be.
+CREDENTIAL_SCHEMA_MARK = "x-skyvern-credential"
+
+
+def _connected_account_field(
+    *, acts: bool | dict[str, str | tuple[str, ...]] = False, **condition: str | tuple[str | None, ...]
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {CONNECTED_ACCOUNT_SCHEMA_MARK: True}
+    if condition:
+        extra[CONNECTED_ACCOUNT_CONDITION_MARK] = condition
+    if acts:
+        extra[CONNECTED_ACCOUNT_ACTS_MARK] = acts
+    return extra
+
+
 @functools.lru_cache(maxsize=1)
 def _get_text_prompt_model_name_by_llm_key() -> dict[str, str]:
     """Build a reverse mapping from internal llm_key to public model_name.
@@ -103,6 +165,18 @@ def _get_text_prompt_model_name_by_llm_key() -> dict[str, str]:
 
 ENGINE_PINNED_DESCRIPTION = (
     "Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise."
+)
+
+BLOCK_ENGINE_DESCRIPTION = (
+    "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. "
+    "skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and "
+    "blocks saved with one before keep it."
+)
+
+MAX_STEPS_PER_RUN_DESCRIPTION = (
+    "Action-step budget for one run, not an exact stop. On the skyvern-3.0 (Task V3) engine, except on action and "
+    "validation blocks, the effective budget is never below 24: a positive value under 24 runs as 24, and a run "
+    "still making progress can be granted steps past the budget."
 )
 
 FORCE_OCR_DESCRIPTION = (
@@ -156,7 +230,7 @@ def _normalize_llm_selection(
         return block
 
     # Local on purpose: config_registry imports litellm, and the stdio MCP server must not load it at boot.
-    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry  # noqa: PLC0415
+    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 
     if raw_llm_key in LLMConfigRegistry.get_model_names():
         block.llm_key = raw_llm_key
@@ -507,6 +581,11 @@ class WorkflowStatus(StrEnum):
     import_failed = "import_failed"
 
 
+DEFAULT_LISTED_WORKFLOW_STATUSES = (WorkflowStatus.published, WorkflowStatus.draft)
+# The save-notice code for a trigger target or browser profile id that a new workflow could not resolve and cleared.
+REFERENCE_CLEARED_WARNING_CODE = "reference_cleared"
+
+
 class BlockType(StrEnum):
     TASK = "task"
     TaskV2 = "task_v2"
@@ -543,6 +622,8 @@ class BlockType(StrEnum):
     DATA_EXPORT = "data_export"
     TERMINATE = "terminate"
     AGENT_STEP = "agent_step"
+    INTEGRATION_ACTION = "integration_action"
+    COMPUTER_USE = "computer_use"
 
 
 class AIFallbackMode(StrEnum):
@@ -596,8 +677,12 @@ class BlockResult:
     can_continue_after_failure: bool = True
     # A failed CodeBlock's failing tab showed a sign-in form. Kept off the output so templates never see it.
     sign_in_form_visible: bool = False
+    # A loop's output is a list, so the category of a declared-code child (or nested loop) rides here to the run.
+    failure_category: list[dict[str, Any]] | None = None
     # Set only by an executor that can classify a failed CodeBlock; None means unclassified, not "no failure".
     codeblock_failure_kind: CodeBlockFailureKind | None = None
+    # Downloads that finished but could not be saved. Running the block again would only download them again.
+    unsaved_files: list[str] = field(default_factory=list)
 
 
 class FileType(StrEnum):
@@ -615,6 +700,20 @@ class PDFFormat(StrEnum):
     LETTER = "Letter"
     LEGAL = "Legal"
     TABLOID = "Tabloid"
+
+
+class PrintPageCaptureFormat(StrEnum):
+    PDF = "pdf"
+    PNG = "png"
+
+
+PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION = (
+    "How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot "
+    "with password fields and fields whose whole value is a registered secret masked; a long page is cut off after "
+    "10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are "
+    "ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or "
+    "downloaded_file_urls from this block's output."
+)
 
 
 class FileStorageType(StrEnum):
@@ -668,11 +767,15 @@ class FileUploadDestination(BaseModel):
 
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
     azure_blob_name: str | None = None
 
     google_access_token: str | None = None
     google_drive_folder_id: str | None = None
+    google_drive_save_as_sheet: bool = False
     sftp_host: str | None = None
     sftp_port: int | None = None
     sftp_username: str | None = None
@@ -681,6 +784,10 @@ class FileUploadDestination(BaseModel):
     sftp_private_key_passphrase: str | None = None
     sftp_remote_path: str | None = None
     sftp_host_key: str | None = None
+
+    @property
+    def azure_uses_service_principal(self) -> bool:
+        return bool(self.azure_tenant_id and self.azure_client_id and self.azure_client_secret)
 
 
 class ParameterYAML(BaseModel, abc.ABC):
@@ -729,10 +836,11 @@ class BitwardenLoginCredentialParameterYAML(ParameterYAML):
     # to infer the type of the parameter_type attribute.
     parameter_type: Literal[ParameterType.BITWARDEN_LOGIN_CREDENTIAL] = ParameterType.BITWARDEN_LOGIN_CREDENTIAL  # type: ignore
 
-    # bitwarden cli required fields
-    bitwarden_client_id_aws_secret_key: str
-    bitwarden_client_secret_aws_secret_key: str
-    bitwarden_master_password_aws_secret_key: str
+    bitwarden_client_id_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_id_aws_secret_key"]
+    bitwarden_client_secret_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_secret_aws_secret_key"]
+    bitwarden_master_password_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS[
+        "bitwarden_master_password_aws_secret_key"
+    ]
     # parameter key for the url to request the login credentials from bitwarden
     url_parameter_key: str | None = None
     # bitwarden collection id to filter the login credentials from,
@@ -759,10 +867,11 @@ class BitwardenSensitiveInformationParameterYAML(ParameterYAML):
     # to infer the type of the parameter_type attribute.
     parameter_type: Literal["bitwarden_sensitive_information"] = ParameterType.BITWARDEN_SENSITIVE_INFORMATION  # type: ignore
 
-    # bitwarden cli required fields
-    bitwarden_client_id_aws_secret_key: str
-    bitwarden_client_secret_aws_secret_key: str
-    bitwarden_master_password_aws_secret_key: str
+    bitwarden_client_id_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_id_aws_secret_key"]
+    bitwarden_client_secret_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_secret_aws_secret_key"]
+    bitwarden_master_password_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS[
+        "bitwarden_master_password_aws_secret_key"
+    ]
     # bitwarden collection id to filter the Bitwarden Identity from
     bitwarden_collection_id: str
     # unique key to identify the Bitwarden Identity in the collection
@@ -778,10 +887,11 @@ class BitwardenCreditCardDataParameterYAML(ParameterYAML):
     # This pattern already works in block.py but since the ParameterType is not defined in this file, mypy is not able
     # to infer the type of the parameter_type attribute.
     parameter_type: Literal[ParameterType.BITWARDEN_CREDIT_CARD_DATA] = ParameterType.BITWARDEN_CREDIT_CARD_DATA  # type: ignore
-    # bitwarden cli required fields
-    bitwarden_client_id_aws_secret_key: str
-    bitwarden_client_secret_aws_secret_key: str
-    bitwarden_master_password_aws_secret_key: str
+    bitwarden_client_id_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_id_aws_secret_key"]
+    bitwarden_client_secret_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_secret_aws_secret_key"]
+    bitwarden_master_password_aws_secret_key: str = BITWARDEN_AWS_KEY_DEFAULTS[
+        "bitwarden_master_password_aws_secret_key"
+    ]
     # bitwarden ids for the credit card item
     bitwarden_collection_id: str
     bitwarden_item_id: str
@@ -811,6 +921,25 @@ class WorkflowParameterYAML(ParameterYAML):
     parameter_type: Literal[ParameterType.WORKFLOW] = ParameterType.WORKFLOW  # type: ignore
     workflow_parameter_type: WorkflowParameterType
     default_value: str | int | float | bool | dict | list | None = None
+    # Left out on a save, the input keeps the level its previous version had.
+    sensitivity: WorkflowParameterSensitivity | None = None
+
+    @model_validator(mode="after")
+    def validate_sensitivity_fits_type(self) -> "WorkflowParameterYAML":
+        if (
+            self.sensitivity == WorkflowParameterSensitivity.REDACTED
+            and self.workflow_parameter_type.is_credential_type()
+        ):
+            raise ValueError(
+                f"Input '{self.key}' is a credential, which is already hidden from the model and from stored "
+                "run data; 'redacted' applies to inputs the model reads."
+            )
+        if (
+            self.sensitivity == WorkflowParameterSensitivity.SECRET
+            and self.workflow_parameter_type != WorkflowParameterType.STRING
+        ):
+            raise ValueError(f"Input '{self.key}' must be a string input to be marked 'secret'.")
+        return self
 
 
 class ContextParameterYAML(ParameterYAML):
@@ -831,6 +960,26 @@ class OutputParameterYAML(ParameterYAML):
 
 
 BLOCK_NOTE_MAX_LENGTH = 2000
+BLOCK_IMAGE_CAPTION_MAX_LENGTH = 200
+BLOCK_DOC_IMAGES_MAX = 10
+BLOCK_PROMPT_IMAGES_MAX = 3
+
+
+def _uploaded_file_id(value: str) -> str:
+    if not is_uploaded_file_id(value):
+        raise ValueError(f"{value!r} is not an uploaded file id")
+    return value.strip()
+
+
+class BlockImage(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"x-internal": True})
+
+    file_id: Annotated[str, AfterValidator(_uploaded_file_id)]
+    caption: str | None = Field(default=None, max_length=BLOCK_IMAGE_CAPTION_MAX_LENGTH)
+    placement: Literal["above", "trailing", "block"] = "block"
+
+
+BLOCK_IMAGE_FIELDS = ("doc_images", "prompt_images")
 
 
 class BlockYAML(BaseModel, abc.ABC):
@@ -864,6 +1013,23 @@ class BlockYAML(BaseModel, abc.ABC):
         "changing it never clears cached scripts. Omitting it on an update keeps the saved description; send null "
         "or an empty string to delete it.",
     )
+    doc_images: list[BlockImage] | None = Field(
+        default=None,
+        max_length=BLOCK_DOC_IMAGES_MAX,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"x-internal": True},
+        description="Uploaded images shown with this block, for people reading the workflow. The agent never sees "
+        "them, and changing them never clears cached scripts. Omit to keep the saved images; send null or [] to "
+        "delete them.",
+    )
+    prompt_images: list[BlockImage] | None = Field(
+        default=None,
+        max_length=BLOCK_PROMPT_IMAGES_MAX,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"x-internal": True},
+        description="Uploaded images reserved for this block's prompt; no block reads them yet. Omit to keep the "
+        "saved images; send null or [] to delete them.",
+    )
     next_block_label: str | None = Field(
         default=None,
         description="Optional pointer to the label of the next block. "
@@ -883,7 +1049,7 @@ class BlockYAML(BaseModel, abc.ABC):
     def _preserve_explicit_note_clears(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
         data = handler(self)
         if isinstance(data, dict):
-            for field in ("notes", "trailing_notes", "description"):
+            for field in ("notes", "trailing_notes", "description", *BLOCK_IMAGE_FIELDS):
                 if field in self.model_fields_set and getattr(self, field) is None:
                     data[field] = None
         return data
@@ -918,14 +1084,14 @@ class TaskBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     data_extraction_goal: str | None = None
     data_schema: dict[str, Any] | list | str | None = None
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     complete_on_download: bool = False
     download_suffix: str | None = (
@@ -1166,11 +1332,14 @@ class CodeBlockYAML(BlockYAML):
     block_type: Literal[BlockType.CODE] = BlockType.CODE  # type: ignore
 
     code: str
-    error_code_mapping: dict[str, str] | None = None
+    error_code_mapping: dict[str, str] | None = Field(
+        default=None,
+        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember',
+    )
     parameter_keys: list[str] | None = None
     prompt: str | None = Field(
         default=None,
-        description="Plain-language goal of this code block, shown as the block's Goal in the editor",
+        description="Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback",
     )
     steps: list[CodeBlockStepYAML] | None = Field(
         default=None,
@@ -1182,15 +1351,19 @@ class CodeBlockYAML(BlockYAML):
     )
     user_owned_goal: bool | None = Field(
         default=None,
-        description="True when a person wrote this block's Goal, so copilot regenerations keep their text. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person wrote this block's Goal, so Ember regenerations keep their text. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one",
     )
     goal_needs_regeneration: bool | None = Field(
         default=None,
-        description="True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one",
     )
     code_edited_by_hand: bool | None = Field(
         default=None,
-        description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one",
+    )
+    totp_verification_url: str | None = Field(
+        default=None,
+        description="2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument",
     )
 
     @model_validator(mode="before")
@@ -1267,10 +1440,17 @@ class FileUploadBlockYAML(BlockYAML):
     endpoint_url: str | None = None
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
     azure_folder_path: str | None = None
-    google_credential_id: str | None = Field(default=None, json_schema_extra={"x-skyvern-connected-account": True})
+    google_credential_id: str | None = Field(
+        default=None,
+        json_schema_extra=_connected_account_field(acts=True, storage_type=FileStorageType.GOOGLE_DRIVE.value),
+    )
     google_drive_folder_id: str | None = None
+    google_drive_save_as_sheet: bool = False
     sftp_host: str | None = None
     sftp_port: int | None = None
     sftp_username: str | None = None
@@ -1298,49 +1478,109 @@ class SendEmailBlockYAML(BlockYAML):
     # On the platform path an omitted key is provisioned and a key that is set must name a
     # declared AWS secret. With custom_smtp_host these are never read, so any key resolves to
     # an inert placeholder.
-    smtp_host_secret_parameter_key: str | None = None
-    smtp_port_secret_parameter_key: str | None = None
-    smtp_username_secret_parameter_key: str | None = None
-    smtp_password_secret_parameter_key: str | None = None
-    custom_smtp_host: str | None = None
-    custom_smtp_port: int | None = Field(default=None, ge=1, le=65535)
-    custom_smtp_username: str | None = None
-    custom_smtp_password: str | None = None
-    sender: str = Field(default="", description="From address. Required unless transport is 'gmail'.")
-    recipients: list[str]
-    subject: str
-    body: str
-    body_format: EmailBodyFormat = EmailBodyFormat.TEXT
-    file_attachments: list[str] | None = None
+    smtp_host_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP host secret",
+        description="Name of the stored secret with the SMTP host. Leave empty to use Skyvern's own.",
+    )
+    smtp_port_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP port secret",
+        description="Name of the stored secret with the SMTP port. Leave empty to use Skyvern's own.",
+    )
+    smtp_username_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP username secret",
+        description="Name of the stored secret with the SMTP username. Leave empty to use Skyvern's own.",
+    )
+    smtp_password_secret_parameter_key: str | None = Field(
+        default=None,
+        title="Skyvern SMTP password secret",
+        description="Name of the stored secret with the SMTP password. Leave empty to use Skyvern's own.",
+    )
+    custom_smtp_host: str | None = Field(
+        default=None,
+        title="SMTP host",
+        description="Your own SMTP server, such as smtp.example.com. Leave empty to send with Skyvern's sender.",
+    )
+    custom_smtp_port: int | None = Field(
+        default=None,
+        ge=1,
+        le=65535,
+        title="SMTP port",
+        description="Port of your SMTP server. Empty means 587; port 465 uses implicit TLS and the others STARTTLS.",
+    )
+    custom_smtp_username: str | None = Field(
+        default=None, title="SMTP username", description="Sign-in name for your SMTP server."
+    )
+    custom_smtp_password: str | None = Field(
+        default=None, title="SMTP password", description="Password for your SMTP server, or a secret parameter."
+    )
+    sender: str = Field(
+        default="",
+        description="From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host "
+        "from its own fixed address and ignores this field. Not used by connected email transports.",
+    )
+    recipients: list[str] = Field(title="To", description="Email addresses the email is sent to.")
+    subject: str = Field(title="Subject", description="Subject line of the email. A reply keeps the original subject.")
+    body: str = Field(title="Body", description="Text of the email, or its HTML when the format is HTML.")
+    body_format: EmailBodyFormat = Field(
+        default=EmailBodyFormat.TEXT,
+        title="Format",
+        description="Text sends the body exactly as written; HTML sends a formatted email.",
+    )
+    file_attachments: list[str] | None = Field(
+        default=None,
+        description="Files to attach: a file or folder from this run, an uploaded file id, a file URL, or SKYVERN_DOWNLOAD_DIRECTORY for every file this run downloaded.",
+    )
     transport: EmailTransport | None = Field(
         default=None,
-        description="How the email is sent. Omit for SMTP. 'gmail' sends from the connected Google account named "
-        "by credential_id; sender and the SMTP settings are then unused.",
+        title="Send from",
+        description="How the email is sent. Omit for SMTP. Connected email transports use credential_id "
+        "and do not use sender or SMTP settings.",
     )
     credential_id: str | None = Field(
         default=None,
-        description="ID of a connected Google account that has send permission. Used only with transport 'gmail'.",
-        json_schema_extra={"x-skyvern-connected-account": True},
+        title="Account",
+        description="ID of a connected account with send permission.",
+        json_schema_extra=_connected_account_field(
+            acts=True, transport=(EmailTransport.GMAIL.value, EmailTransport.OUTLOOK.value), credential_source="native"
+        ),
+    )
+    credential_source: Literal["native", "nango"] = Field(
+        default="native",
+        title="Account type",
+        description="'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
+    )
+    connection_id: str | None = Field(
+        default=None, title="Retired account ID", description="Used only by saved steps with a retired account."
     )
     reply_to_message_id: str | None = Field(
         default=None,
-        description="Gmail message ID to reply to in its original thread; requires send and read permissions.",
+        title="Reply to (message ID)",
+        description="Gmail message ID to reply to in its original thread. The account needs send and read permission.",
     )
-    cc: list[str] = Field(default_factory=list, description="Cc recipients. Only with transport 'gmail'.")
-    bcc: list[str] = Field(default_factory=list, description="Bcc recipients. Only with transport 'gmail'.")
+    cc: list[str] = Field(
+        default_factory=list, title="Cc", description="Addresses that get a copy. Gmail and Outlook only."
+    )
+    bcc: list[str] = Field(
+        default_factory=list,
+        title="Bcc",
+        description="Addresses that get a copy the other recipients cannot see. Gmail and Outlook only.",
+    )
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> "SendEmailBlockYAML":
         if self.reply_to_message_id is not None and self.transport != EmailTransport.GMAIL:
             raise ValueError("reply_to_message_id is only supported with the gmail transport")
-        if self.transport == EmailTransport.GMAIL:
+        if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             custom_smtp_text = (self.custom_smtp_host, self.custom_smtp_username, self.custom_smtp_password)
             if self.custom_smtp_port is not None or any(value and value.strip() for value in custom_smtp_text):
-                raise ValueError("custom SMTP settings cannot be combined with the gmail transport")
-        elif "sender" not in self.model_fields_set:
-            raise ValueError("sender is required unless the transport is gmail")
+                raise ValueError(f"custom SMTP settings cannot be combined with the {self.transport} transport")
+        elif self.custom_smtp_host and self.custom_smtp_host.strip() and not self.sender.strip():
+            raise ValueError("sender is required with custom_smtp_host")
         elif any(entry.strip() for entry in (*self.cc, *self.bcc)):
-            raise ValueError("cc and bcc are only supported with the gmail transport")
+            raise ValueError("cc and bcc are only supported with connected email transports")
         return self
 
 
@@ -1349,7 +1589,12 @@ class FileParserBlockYAML(BlockYAML):
 
     file_url: str
     file_type: FileType = FileType.AUTO_DETECT
-    json_schema: dict[str, Any] | None = None
+    json_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=f"With json_schema, a separate model reads the parsed content (cut at "
+        f"{MAX_FILE_PARSE_INPUT_TOKENS:,} tokens) and the block's output is that model's answer, checked against the "
+        "schema, instead of the content. A ZIP archive ignores json_schema and returns its file list.",
+    )
     worksheet: str | None = None
     force_ocr: bool = Field(default=False, description=FORCE_OCR_DESCRIPTION)
 
@@ -1364,12 +1609,12 @@ class PDFParserBlockYAML(BlockYAML):
 class ValidationBlockYAML(BlockYAML):
     block_type: Literal[BlockType.VALIDATION] = BlockType.VALIDATION  # type: ignore
 
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     complete_criterion: str | None = None
     terminate_criterion: str | None = None
     error_code_mapping: dict[str, str] | None = None
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     disable_cache: bool = False
     without_page_information: bool = False
@@ -1380,14 +1625,14 @@ class ActionBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     selector: str | None = None
     ai_fallback: AIFallbackMode = AIFallbackMode.FALLBACK
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     complete_on_download: bool = False
     download_suffix: str | None = (
@@ -1404,11 +1649,11 @@ class NavigationBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     complete_on_download: bool = False
     download_suffix: str | None = (
@@ -1424,26 +1669,78 @@ class NavigationBlockYAML(BlockYAML):
     include_action_history_in_verification: bool = False
 
 
+class ComputerUseBlockYAML(BlockYAML):
+    block_type: Literal[BlockType.COMPUTER_USE] = BlockType.COMPUTER_USE  # type: ignore
+
+    navigation_goal: str
+    engine: RunEngine = RunEngine.anthropic_cua
+    max_retries: int = 0
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
+    parameter_keys: list[str] | None = None
+    complete_criterion: str | None = None
+    terminate_criterion: str | None = None
+
+    @field_validator("engine")
+    @classmethod
+    def _computer_use_engine(cls, engine: RunEngine) -> RunEngine:
+        if engine not in CUA_ENGINES:
+            raise ValueError(f"A computer_use block needs a computer-use engine, not {engine}")
+        return engine
+
+
 class ExtractionBlockYAML(BlockYAML):
     block_type: Literal[BlockType.EXTRACTION] = BlockType.EXTRACTION  # type: ignore
 
     data_extraction_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     data_schema: dict[str, Any] | list | str | None = None
     max_retries: int = 0
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     disable_cache: bool = False
 
     # Export as a Parquet file, as an output option of this block rather than a
     # separate Data Export block. See skyvern.forge.sdk.workflow.models.data_export_block.
-    export_enabled: bool = False
-    export_data_schema: dict[str, Any] | None = None
-    export_file_name: str | None = None
-    export_records: str | None = None
+    export_enabled: bool = Field(
+        default=False,
+        description=(
+            "When true, the block also writes a Parquet file, which becomes one of the run's downloaded files. Parquet "
+            "is the only format it writes. Its rows are the extracted_information inside this block's output "
+            "(`<label>_output`): a list gives one row per item, an object gives a single row. export_records, when "
+            "set, replaces it."
+        ),
+    )
+    export_data_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The columns of the exported file, separate from data_schema: a JSON Schema array whose items are an "
+            "object, one property per column. Required when export_enabled is true. Each column is filled from the "
+            "row key with the same name, so every column must name a key of the rows. A data_schema that is itself the "
+            "array of records, such as [{name, price}], gives one row per record with those keys. A data_schema object "
+            "that holds the list, such as {items: [{name, price}]}, gives one row whose only key is items, and columns "
+            "name and price would hold no data. A value of another type is written as null. The data_export block "
+            "writes the same file from a list inside an earlier block's output, so that block's data_schema can stay "
+            "as it is."
+        ),
+    )
+    export_file_name: str | None = Field(
+        default=None,
+        description=(
+            "Defaults to the label. .parquet is added unless the name already ends in it: report.csv is saved as "
+            "report.csv.parquet and holds Parquet, not CSV. Inside a loop each iteration's file name ends in its number."
+        ),
+    )
+    export_records: str | None = Field(
+        default=None,
+        description=(
+            "Replaces this block's extracted_information as the source of the rows: a template that renders to a "
+            "JSON array of objects. It is rendered before this block extracts, so it can read workflow parameters "
+            "and earlier blocks' outputs, but not the result of this extraction."
+        ),
+    )
 
 
 class LoginBlockYAML(BlockYAML):
@@ -1451,12 +1748,12 @@ class LoginBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     totp_verification_url: str | None = None
     totp_identifier: str | None = None
@@ -1471,6 +1768,20 @@ class LoginBlockYAML(BlockYAML):
 class WaitBlockYAML(BlockYAML):
     block_type: Literal[BlockType.WAIT] = BlockType.WAIT  # type: ignore
     wait_sec: int = 0
+
+
+def wait_sec_range() -> tuple[int, int]:
+    return 1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC
+
+
+def require_wait_sec_range(wait_schema: dict[str, Any]) -> None:
+    lo, hi = wait_sec_range()
+    wait_sec = wait_schema["properties"]["wait_sec"]
+    wait_sec.pop("default", None)
+    wait_sec.update(minimum=lo, maximum=hi)
+    required = wait_schema.setdefault("required", [])
+    if "wait_sec" not in required:
+        required.append("wait_sec")
 
 
 class HumanInteractionBlockYAML(BlockYAML):
@@ -1543,6 +1854,59 @@ AGENT_STEP_BLOCK_SUMMARY = (
 )
 
 
+class AgentStepApprovedDestinations(BaseModel):
+    """Where one agent step tool may still send data after the step has read private data."""
+
+    url_hosts: list[str] | None = Field(
+        default=None, description="Host names, such as api.example.com. A leading *. also allows subdomains."
+    )
+    recipient_domains: list[str] | None = Field(
+        default=None, description="Email domains, such as example.com. A public mail domain is refused."
+    )
+    recipient_addresses: list[str] | None = Field(default=None, description="Exact email addresses.")
+    attachment_url_hosts: list[str] | None = Field(
+        default=None, description="Host names a remote attachment may be fetched from."
+    )
+    spreadsheet_ids: list[str] | None = Field(default=None, description="Spreadsheet ids, as in the sheet's URL.")
+
+    @field_validator("url_hosts", "recipient_domains", "recipient_addresses", "attachment_url_hosts")
+    @classmethod
+    def lowercase(cls, value: list[str] | None) -> list[str] | None:
+        return value and [entry.strip().lower() for entry in value if entry.strip()]
+
+    @field_validator("spreadsheet_ids")
+    @classmethod
+    def strip(cls, value: list[str] | None) -> list[str] | None:
+        return value and [entry.strip() for entry in value if entry.strip()]
+
+
+def _approved_destination_problems(tool: str, approval: AgentStepApprovedDestinations) -> list[str]:
+    problems = []
+    for host in (*(approval.url_hosts or ()), *(approval.attachment_url_hosts or ())):
+        name = host.removeprefix("*.")
+        if "." not in name or any(char in name for char in "/:@* "):
+            problems.append(f"{tool}: {host!r} is not a host name such as api.example.com or *.example.com.")
+        elif not name.isascii():
+            problems.append(f"{tool}: write {host!r} in its encoded form, which starts with xn--.")
+    for domain in approval.recipient_domains or ():
+        if domain in PUBLIC_MAIL_DOMAINS:
+            problems.append(
+                f"{tool}: {domain} is a public mail domain, so anyone can have an address there. "
+                "List exact addresses in recipient_addresses instead."
+            )
+        elif "." not in domain or any(char in domain for char in "/:@* "):
+            problems.append(f"{tool}: {domain!r} is not an email domain such as example.com.")
+        elif not domain.isascii():
+            problems.append(f"{tool}: write {domain!r} in its encoded form, which starts with xn--.")
+    for address in approval.recipient_addresses or ():
+        if address.count("@") != 1 or " " in address or not all(address.split("@")):
+            problems.append(f"{tool}: {address!r} is not an email address.")
+    for spreadsheet_id in approval.spreadsheet_ids or ():
+        if any(char in spreadsheet_id for char in "/:? "):
+            problems.append(f"{tool}: {spreadsheet_id!r} is not a spreadsheet id. Use the id inside the sheet's URL.")
+    return problems
+
+
 class AgentStepBlockYAML(BlockYAML):
     block_type: Literal[BlockType.AGENT_STEP] = BlockType.AGENT_STEP  # type: ignore
 
@@ -1564,7 +1928,7 @@ class AgentStepBlockYAML(BlockYAML):
         ge=1,
         le=200,
         description="Model turns the step may take. When they run out, the step gets one more turn in which only "
-        "finish runs.",
+        "finish and fail run.",
     )
     parameter_keys: list[str] | None = Field(
         default=None, description="Keys of the workflow parameters and earlier block outputs the step uses."
@@ -1572,9 +1936,43 @@ class AgentStepBlockYAML(BlockYAML):
     tools: list[str] | None = Field(
         default=None,
         description="The tools the step may call. A block it runs through run_block is named by its block type, such "
-        "as http_request. finish and read_run_data are always offered, and login only when parameter_keys lists a "
-        "credential parameter. Without a list the step has no other tools.",
+        "as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. "
+        "finish, fail and read_run_data are always offered, and login only when parameter_keys lists a credential "
+        "parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. "
+        "Without a list the step has no other tools.",
     )
+    error_code_mapping: dict[str, str] | None = Field(
+        default=None,
+        description="Maps each error code to the condition it reports, merged over the workflow's error_code_mapping. "
+        "fail then takes an optional error_code from these codes, and a fail that names one ends the block terminated, "
+        'and the run too unless the block continues on failure, with the failure reason "<code>: <reason>"; a fail '
+        "without a code ends it failed",
+    )
+    approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
+        default=None,
+        description="Where each listed tool may still send data after the step has read private data, keyed by tool "
+        "name. Each tool needs its own entry: one for send_email does not cover gmail__send_email. Browser tools "
+        "cannot be listed.",
+        json_schema_extra={"x-internal": True},
+    )
+    allow_open_destinations_after_private_read: bool = Field(
+        default=False,
+        description="Lets the step send data anywhere after it has read private data.",
+        json_schema_extra={"x-internal": True},
+    )
+
+    @model_validator(mode="after")
+    def validate_approved_destinations(self) -> "AgentStepBlockYAML":
+        problems = []
+        for tool, approval in (self.approved_destinations or {}).items():
+            if tool not in (self.tools or ()):
+                problems.append(f"{tool}: not one of this step's tools.")
+            elif tool in BROWSER_TOOL_NAMES:
+                problems.append(f"{tool}: a browser tool cannot have approved destinations yet.")
+            problems += _approved_destination_problems(tool, approval)
+        if problems:
+            raise ValueError("approved_destinations: " + " ".join(problems))
+        return self
 
     @field_validator("tools")
     @classmethod
@@ -1582,8 +1980,10 @@ class AgentStepBlockYAML(BlockYAML):
         if value is None:
             return None
         value = current_tool_names(value)
-        if unknown := sorted(set(value) - AGENT_STEP_TOOL_NAMES):
-            raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(sorted(AGENT_STEP_TOOL_NAMES))}.")
+        valid_names = AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES
+        if unknown := sorted(name for name in set(value) if name not in valid_names):
+            valid = sorted(valid_names)
+            raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(valid)}.")
         return value
 
     @field_validator("data_schema")
@@ -1610,8 +2010,24 @@ class FileDownloadBlockYAML(BlockYAML):
     endpoint_url: str | None = None
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
-    google_credential_id: str | None = Field(default=None, json_schema_extra={"x-skyvern-connected-account": True})
+    google_credential_id: str | None = Field(
+        default=None,
+        # A Drive target uploads with this account. Any other target except website only reads a Drive source URL
+        # through it, and an SFTP source skips that read.
+        json_schema_extra=_connected_account_field(
+            acts={"download_target": FileDownloadTarget.GOOGLE_DRIVE.value},
+            download_target=tuple(
+                target.value
+                for target in FileDownloadTarget
+                if target not in (FileDownloadTarget.WEBSITE, FileDownloadTarget.GOOGLE_DRIVE)
+            ),
+            sftp_source_path=(None, ""),
+        ),
+    )
     google_drive_folder_id: str | None = None
     sftp_host: str | None = None
     sftp_port: int | None = None
@@ -1628,11 +2044,11 @@ class FileDownloadBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
-    max_steps_per_run: int | None = None
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
     download_suffix: str | None = (
         None  # DEPRECATED: This field now sets the complete filename instead of appending to a random name
@@ -1745,11 +2161,31 @@ class HttpRequestBlockYAML(BlockYAML):
     headers: dict[str, str] | None = None
     body: dict[str, Any] | None = None  # Changed to consistently be dict only
     files: dict[str, str] | None = None  # Dictionary mapping field names to file paths/URLs for multipart file uploads
-    timeout: int = 30
+    timeout: int = Field(default=30, ge=1)
     follow_redirects: bool = True
     download_filename: str | None = None
     save_response_as_file: bool = False
     secret_response_paths: list[str] | None = None
+    max_retries: int = Field(
+        default=0,
+        ge=0,
+        le=10,
+        description="How many times to send the request again before the block fails. Failures to connect and 429 "
+        "answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, "
+        "unless retry_non_idempotent is on. Other 4xx answers never retry.",
+    )
+    retry_delay_seconds: int = Field(
+        default=5,
+        ge=0,
+        le=300,
+        description="Seconds to wait between tries. A 429 or 503 answer's Retry-After header can lengthen the wait. "
+        "If it asks for more than 300 seconds, the block fails instead of retrying early.",
+    )
+    retry_non_idempotent: bool = Field(
+        default=False,
+        description="Also retry POST and PATCH requests after a timeout or 5xx answer. The server may already have "
+        "acted on the first request, so turn this on only when sending it twice is safe.",
+    )
 
     # Parameter keys for templating
     parameter_keys: list[str] | None = None
@@ -1763,6 +2199,9 @@ class HttpRequestBlockYAML(BlockYAML):
 
 class PrintPageBlockYAML(BlockYAML):
     block_type: Literal[BlockType.PRINT_PAGE] = BlockType.PRINT_PAGE  # type: ignore
+    capture_format: PrintPageCaptureFormat = Field(
+        default=PrintPageCaptureFormat.PDF, description=PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION
+    )
     include_timestamp: bool = True
     custom_filename: str | None = None
     format: PDFFormat = PDFFormat.A4
@@ -1819,46 +2258,309 @@ class WorkflowTriggerBlockYAML(BlockYAML):
     parameter_keys: list[str] | None = None
 
 
+_SHEET_DESTINATION = "Set sheet_name, range, or both; the block fails when neither is set."
+
+
 class GoogleSheetsReadBlockYAML(BlockYAML):
     block_type: Literal[BlockType.GOOGLE_SHEETS_READ] = BlockType.GOOGLE_SHEETS_READ  # type: ignore
     spreadsheet_url: str
-    sheet_name: str | None = None
-    range: str | None = None
-    credential_id: str | None = Field(default=None, json_schema_extra={"x-skyvern-connected-account": True})
+    sheet_name: str | None = Field(default=None, description=f"The tab's name. {_SHEET_DESTINATION}")
+    range: str | None = Field(default=None, description=f"An A1 range such as A1:C10. {_SHEET_DESTINATION}")
+    credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field())
     has_header_row: bool = True
     parameter_keys: list[str] | None = None
 
 
 class EmailInboxBlockYAML(BlockYAML):
     block_type: Literal[BlockType.EMAIL_INBOX] = BlockType.EMAIL_INBOX  # type: ignore
-    email_client: Literal["gmail", "outlook"]
-    credential_source: Literal["native", "nango"] = "native"
-    connection_id: str | None = Field(default=None, json_schema_extra={"x-skyvern-connected-account": True})
-    credential_id: str | None = Field(default=None, json_schema_extra={"x-skyvern-connected-account": True})
-    message_id: str | None = None
-    folder: str | None = None
-    prompt: str | None = None
-    sender: str | None = None
-    subject: str | None = None
-    newer_than_days: int | None = None
-    max_results: int = 25
-    include_body: bool = True
-    download_attachments: bool = Field(
-        default=False, description="Download non-inline attachments from matched emails for downstream blocks."
+    email_client: Literal["gmail", "outlook"] = Field(
+        title="Inbox", description="The mailbox to read: Gmail or Outlook."
     )
-    parameter_keys: list[str] | None = None
+    credential_source: Literal["native", "nango"] = Field(
+        default="native",
+        title="Account type",
+        description="'nango' is retired: a saved step that holds it still opens, but fails when it runs.",
+    )
+    connection_id: str | None = Field(
+        default=None, title="Retired account ID", description="Used only by saved steps with a retired account."
+    )
+    credential_id: str | None = Field(
+        default=None,
+        title="Account",
+        description="ID of the connected Gmail or Outlook account.",
+        json_schema_extra=_connected_account_field(
+            credential_source="native",
+            acts={
+                "credential_source": "native",
+                "email_client": "outlook",
+                "organize_action": tuple(action.value for action in EmailOrganizeAction),
+            },
+        ),
+    )
+    message_id: str | None = Field(
+        default=None,
+        title="Message ID",
+        description="Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run.",
+    )
+    trigger_email: bool = Field(
+        default=False,
+        title="Use the email that started this agent",
+        description="Change only the email that started this run. Use it when the workflow's Gmail trigger uses the "
+        "same account, and leave the sender, the subject and the number of days empty.",
+    )
+    folder: str | None = Field(
+        default=None,
+        title="Label or folder",
+        description="Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. "
+        "Empty means the inbox.",
+    )
+    prompt: str | None = Field(
+        default=None,
+        title="Keep only emails that match (AI check)",
+        description="An AI model reads each email the filters find and keeps it if it fits. It adds time and cost and "
+        "can be wrong; an email it cannot check is left out. Empty keeps all.",
+    )
+    sender: str | None = Field(
+        default=None,
+        title="From",
+        description="Read only emails from this address. Outlook needs the full address; Gmail also finds part of it.",
+    )
+    subject: str | None = Field(
+        default=None, title="Subject contains", description="Read only emails with this text in the subject."
+    )
+    newer_than_days: int | None = Field(
+        default=None,
+        title="Received in the last (days)",
+        description="Read only emails received in this many days. Gmail counts whole days.",
+    )
+    max_results: int = Field(default=25, title="Most emails to read", description="1 to 100, newest first.")
+    include_body: bool = Field(
+        default=True,
+        title="Include the email text",
+        description="Return the text of each email. Without it, the AI check sees only the sender, subject and preview.",
+    )
+    download_attachments: bool = Field(
+        default=False,
+        title="Save attachments as files",
+        description="Saved files can be uploaded or sent by a later step. Pictures inside the email text are skipped.",
+    )
+    organize_action: EmailOrganizeAction | None = Field(
+        default=None,
+        title="Action",
+        description="Add a Gmail label or Outlook category, archive, move or mark each matched email read. "
+        "The account must allow Skyvern to organize email.",
+    )
+    organize_label: str | None = Field(
+        default=None,
+        max_length=256,
+        title="Label",
+        description="An existing Gmail label. For Outlook, a category to add or an existing folder to move to. "
+        "It cannot come from an earlier step.",
+    )
+    unread_only: bool = Field(
+        default=False,
+        title="Unread only",
+        description="Read only unread emails. With Mark email read, the next run skips emails this run handled.",
+    )
+    skip_label: str | None = Field(
+        default=None,
+        title="Skip emails with this label or category",
+        description="Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a "
+        "skip label, Gmail checks the newest 100 emails and Outlook the newest 250 at most, so "
+        "add a time bound for a folder with a backlog. If this step adds the label or category, the next run "
+        "skips emails this run handled.",
+    )
+    received_since_run_start: bool = Field(
+        default=False,
+        title="Only emails received after this run started",
+        description="Read only emails received after this run started.",
+    )
+    received_after: str | None = Field(
+        default=None,
+        title="Received after",
+        description="Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. "
+        "A time with no offset is UTC. If the step also reads only emails received after the run started, "
+        "the later time wins.",
+    )
+    max_wait_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        title="Wait up to (seconds)",
+        description="Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if "
+        "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so also "
+        "read only emails received after the run started, or after a set time, to skip older mail.",
+    )
+    skip_known_senders: bool = Field(
+        default=False,
+        title="Leave people you know alone",
+        description="Never change an email from the account's own company domain, from someone this Gmail account has "
+        "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
+        "Gmail account connected on the Integrations page.",
+    )
+    skip_senders: list[Annotated[str, Field(max_length=320)]] = Field(
+        default_factory=list,
+        max_length=1000,
+        title="Senders to leave alone",
+        description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
+        "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
+    )
+    checked_label: str | None = Field(
+        default=None,
+        max_length=256,
+        title="Label for checked emails",
+        description="Existing Gmail label that marks every email this step has judged, so that each email is judged "
+        "once. The step reads emails without this label, max_results at a time, up to 500 per run. It returns counts "
+        "and one entry in emails for each email it labels. Each entry has id, matched, reason and rule. The reason is "
+        "a few words or null if a rule decided or the model gave no reason. The rule is a code or null if the model "
+        "decided. Entries never include the sender, subject or text. Needs received_after or newer_than_days, so that "
+        "it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the "
+        "Integrations page.",
+    )
+    parameter_keys: list[str] | None = Field(
+        default=None,
+        title="Parameter bindings",
+        description="Keys of the parameters and earlier outputs this step uses.",
+    )
+
+    @field_validator("skip_senders")
+    @classmethod
+    def _normalize_skip_senders(cls, senders: list[str]) -> list[str]:
+        normalized = [normal_sender(sender) for sender in senders]
+        for position, sender in enumerate(normalized, 1):
+            if not EMAIL_SENDER_OR_DOMAIN.fullmatch(sender):
+                raise ValueError(
+                    f"Entry {position} of skip_senders is not an email address or a domain. Write it like "
+                    "ana@example.com or example.com, without commas, brackets or stars."
+                )
+        return list(dict.fromkeys(normalized))
+
+    @model_validator(mode="after")
+    def _validate_organize(self) -> "EmailInboxBlockYAML":
+        if sets_inbox_filter(self.model_dump(include=set(INBOX_FILTER_FIELDS))) and (
+            self.message_id or self.trigger_email
+        ):
+            raise ValueError(INBOX_FILTERS_WITH_ONE_EMAIL_REASON)
+        if self.organize_action is not None and any(
+            marker in value
+            for value in (self.skip_label or "", self.received_after or "")
+            for marker in ("{{", "{%", "{#")
+        ):
+            raise ValueError("skip_label and received_after must be literal on organize steps; type the value itself")
+        if (
+            self.received_after
+            and not any(marker in self.received_after for marker in ("{{", "{%", "{#"))
+            and parse_received_after(self.received_after) is None
+        ):
+            raise ValueError(RECEIVED_AFTER_UNPARSEABLE_REASON)
+        # Checked here, not as the field's `le`: the published OpenAPI schema must not change with a deployment setting.
+        if self.max_wait_seconds is not None and self.max_wait_seconds > settings.WORKFLOW_WAIT_BLOCK_MAX_SEC:
+            raise ValueError(f"max_wait_seconds is at most {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}; lower the wait")
+        outlook_read = self.email_client == "outlook" and self.organize_action is None
+        if (
+            self.skip_known_senders
+            and not outlook_read
+            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
+        ):
+            raise ValueError(SKIP_KNOWN_SENDERS_REASON)
+        if (
+            self.skip_senders
+            and not outlook_read
+            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
+        ):
+            raise ValueError(
+                "This step has a list of senders to leave alone (skip_senders). Only a step that organizes email in a "
+                "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
+                "new step without the list."
+            )
+        if self.checked_label is not None and not outlook_read:
+            if (
+                self.organize_action is None
+                or self.email_client != "gmail"
+                or self.credential_source != "native"
+                or not (self.prompt or "").strip()
+                or not (self.received_after or self.newer_than_days)
+                or self.trigger_email
+                or self.received_since_run_start
+                or self.skip_label
+                or self.max_wait_seconds is not None
+                or self.download_attachments
+            ):
+                raise ValueError(CHECKED_LABEL_REASON)
+            checked = self.checked_label.strip()
+            taken = {(self.organize_label or "").strip().casefold(), (self.folder or "").strip().casefold()}
+            if (
+                not checked
+                or any(marker in checked for marker in ("{{", "{%", "{#"))
+                or is_gmail_system_label(checked)
+                or checked.casefold() in taken
+            ):
+                raise ValueError(CHECKED_LABEL_NAME_REASON)
+        if self.organize_action is None:
+            if self.organize_label is not None:
+                raise ValueError("organize_label is only used with organize_action")
+            if self.trigger_email:
+                raise ValueError("trigger_email is only used with organize_action")
+            return self
+        if self.email_client == "outlook" and self.credential_source != "native":
+            raise ValueError("Organizing Outlook email requires a native Outlook account")
+        if self.message_id:
+            raise ValueError(ORGANIZE_MESSAGE_ID_REASON)
+        if self.trigger_email and (self.email_client != "gmail" or self.credential_source != "native"):
+            raise ValueError(TRIGGER_EMAIL_NATIVE_ONLY_REASON)
+        if self.trigger_email and (self.sender or self.subject or self.newer_than_days is not None):
+            raise ValueError(
+                "trigger_email changes only the email that started the run, so sender, subject and newer_than_days "
+                "must be empty"
+            )
+        if (self.organize_action in ORGANIZE_ACTIONS_WITH_LABEL) != bool(
+            self.organize_label and self.organize_label.strip()
+        ):
+            raise ValueError("organize_label is required for label and move, and not allowed otherwise")
+        if any(
+            marker in value for value in (self.organize_label or "", self.folder or "") for marker in ("{{", "{%", "{#")
+        ):
+            raise ValueError("organize_label and folder must be literal for organize actions")
+        if self.email_client == "gmail" and (
+            (self.organize_label or "").strip().upper() in GMAIL_ORGANIZE_FORBIDDEN_TARGETS
+            or (
+                self.organize_action == EmailOrganizeAction.MOVE
+                and (self.folder or "").strip().upper() in GMAIL_IMMUTABLE_LABELS
+            )
+        ):
+            raise ValueError("SENT, DRAFT, SPAM and TRASH cannot be organize targets; SENT and DRAFT cannot be sources")
+        if self.email_client == "outlook" and self.organize_action == EmailOrganizeAction.MOVE:
+            first_folder = next((part.strip() for part in (self.organize_label or "").split("/") if part.strip()), "")
+            if first_folder.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS:
+                raise ValueError(OUTLOOK_ORGANIZE_FORBIDDEN_REASON)
+        if (
+            self.organize_action == EmailOrganizeAction.MOVE
+            and (self.organize_label or "").strip().casefold() == ((self.folder or "").strip() or "INBOX").casefold()
+        ):
+            raise ValueError("move source and target must differ")
+        return self
 
 
 class GoogleSheetsWriteBlockYAML(BlockYAML):
     block_type: Literal[BlockType.GOOGLE_SHEETS_WRITE] = BlockType.GOOGLE_SHEETS_WRITE  # type: ignore
     spreadsheet_url: str
-    sheet_name: str | None = None
-    range: str | None = None
-    credential_id: str | None = Field(default=None, json_schema_extra={"x-skyvern-connected-account": True})
+    sheet_name: str | None = Field(default=None, description=f"The tab's name. {_SHEET_DESTINATION}")
+    range: str | None = Field(default=None, description=f"An A1 range such as A1:C10. {_SHEET_DESTINATION}")
+    credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field(acts=True))
     write_mode: Literal["append", "update"] = "append"
-    values: str = ""
+    values: str = Field(
+        default="",
+        description='JSON text of the rows to write: an array of rows, each an array of cell values, e.g. [["30 %"]] '
+        "for one cell. A text cell must be a quoted JSON string; a bare value such as 30 % is rejected. "
+        "Rows may instead all be JSON objects; column_mapping is then required and maps their keys to sheet column "
+        "letters at or after the range's first column.",
+        examples=['[["30 %"]]'],
+    )
     column_mapping: dict[str, str] | None = None
-    create_sheet_if_missing: bool = False
+    create_sheet_if_missing: bool = Field(
+        default=False,
+        description="Add the tab named by sheet_name to the spreadsheet when it has no tab with that name. "
+        "The spreadsheet itself must already exist.",
+    )
     parameter_keys: list[str] | None = None
 
 
@@ -1869,9 +2571,9 @@ class PowerBIQueryBlockYAML(BlockYAML):
     connection_id: str = Field(
         min_length=1,
         description="Power BI connection ID for this user.",
-        json_schema_extra={"x-skyvern-connected-account": True},
+        json_schema_extra=_connected_account_field(credential_source="native"),
     )
-    credential_source: Literal["nango"] = "nango"
+    credential_source: Literal["nango", "native"] = "native"
     dataset_id: str = Field(min_length=1)
     query: str = Field(min_length=1, description="A single read-only DAX query.")
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)
@@ -1883,6 +2585,21 @@ class PowerBIQueryBlockYAML(BlockYAML):
         if not value.strip() or _has_jinja_syntax(value):
             raise ValueError("Power BI connection_id must be a literal credential ID.")
         return value
+
+
+class IntegrationActionBlockYAML(BlockYAML):
+    block_type: Literal[BlockType.INTEGRATION_ACTION] = BlockType.INTEGRATION_ACTION  # type: ignore
+    integration_id: str = Field(min_length=1, description="Integration catalog entry id, e.g. 'google_sheets'.")
+    action_id: str = Field(min_length=1, description="Action id within that entry, e.g. 'read_rows'.")
+    connection_id: str | None = Field(
+        default=None,
+        description="ID of the connected account the action runs as.",
+        json_schema_extra=_connected_account_field(),
+    )
+    inputs: dict[str, Any] = Field(
+        default_factory=dict, description="Values for the action's inputs, keyed by the catalog action's input names."
+    )
+    parameter_keys: list[str] | None = None
 
 
 PARAMETER_YAML_SUBCLASSES = (
@@ -1935,6 +2652,8 @@ BLOCK_YAML_SUBCLASSES = (
     | EmailInboxBlockYAML
     | GoogleSheetsWriteBlockYAML
     | PowerBIQueryBlockYAML
+    | IntegrationActionBlockYAML
+    | ComputerUseBlockYAML
 )
 BLOCK_YAML_TYPES = Annotated[BLOCK_YAML_SUBCLASSES, Field(discriminator="block_type")]
 BLOCK_TYPE_MAP: dict[str, type[BlockYAML]] = {
@@ -2015,7 +2734,7 @@ class WorkflowDefinitionYAML(BaseModel):
     workflow_system_prompt: str | None = None
     completion_contract: dict[str, Any] | None = Field(
         default=None,
-        description="Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
+        description="Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
     )
     browser_settings: BrowserSettings | None = Field(
         default=None,
@@ -2058,6 +2777,33 @@ class WorkflowDefinitionYAML(BaseModel):
         return self
 
 
+class _StoredKeyTemplates(Protocol):
+    cache_key: str | None
+    browser_profile_key: str | None
+    sequential_key: str | None
+
+
+def stored_key_secret_input_problem(request: _StoredKeyTemplates, secret_keys: set[str]) -> str | None:
+    if not secret_keys:
+        return None
+    for field_name in ("cache_key", "browser_profile_key", "sequential_key"):
+        template = getattr(request, field_name)
+        if not template:
+            continue
+        try:
+            parsed = jinja2.Environment().parse(template)
+        except jinja2.TemplateSyntaxError:
+            # Unreadable, so it cannot be shown to stay clear of the secret inputs.
+            return f"{field_name} is not a valid template, so it cannot be checked against secret inputs."
+        # Names read anywhere in the template, found without compiling it, so a filter only the runtime
+        # registers (such as `domain`) does not hide the references.
+        referenced = {node.name for node in parsed.find_all(jinja2.nodes.Name) if node.ctx == "load"}
+        # A rendered key is stored with the run, so it would keep the secret value in plain text.
+        if used := sorted(referenced & secret_keys):
+            return f"{field_name} cannot use secret input(s) {', '.join(used)}."
+    return None
+
+
 class WorkflowCreateYAMLRequest(BaseModel):
     title: str
     description: str | None = None
@@ -2088,7 +2834,7 @@ class WorkflowCreateYAMLRequest(BaseModel):
     mask_secrets: bool | None = Field(
         default=None,
         title="Mask Secrets",
-        description="Mask secret values across this workflow's runs: hide them while they are typed (screenshots, recordings, live view) and redact them from stored artifacts, network logs, and LLM-bound text.",
+        description="Mask secret values across this workflow's runs. A new workflow defaults to true; on PUT updates, omission keeps the stored value. With this off, stored text artifacts (page HTML, element trees, LLM prompts and responses, logs and network logs) are still scrubbed of known secret values of 8 or more characters. With it on, shorter secret values are scrubbed too, secrets are hidden while they are typed (screenshots, recordings, live view), and they are redacted from LLM-bound text and failure reasons.",
     )
     pin_saved_session_ip: bool = False
     browser_profile_id: str | None = None
@@ -2102,7 +2848,10 @@ class WorkflowCreateYAMLRequest(BaseModel):
         default=None,
         description=(
             "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. "
-            "An empty object ({}) clears the header map. Values, including ***, are literal."
+            "An empty object ({}) clears the header map. Responses show each value as *** unless it is one bare "
+            "parameter reference such as {{ token }}. On updates and runs, a *** value keeps the stored value for "
+            "that key, and a *** value for a key with no stored value is rejected with 422. A new workflow has no "
+            "stored values, so creating one drops *** entries."
         ),
     )
     cdp_connect_headers: dict[str, str] | None = Field(
@@ -2152,9 +2901,25 @@ class WorkflowCreateYAMLRequest(BaseModel):
     def _normalize_browser_profile_key(cls, v: str | None) -> str | None:
         return validate_browser_profile_key(v)
 
+    @model_validator(mode="after")
+    def _keys_do_not_read_secret_inputs(self) -> "WorkflowCreateYAMLRequest":
+        secret_keys = {
+            parameter.key
+            for parameter in self.workflow_definition.parameters
+            if isinstance(parameter, WorkflowParameterYAML)
+            and parameter.sensitivity == WorkflowParameterSensitivity.SECRET
+        }
+        if problem := stored_key_secret_input_problem(self, secret_keys):
+            raise ValueError(problem)
+        return self
+
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
 
 class WorkflowRequest(BaseModel):

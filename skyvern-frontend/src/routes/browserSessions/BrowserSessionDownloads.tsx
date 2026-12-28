@@ -7,6 +7,7 @@ import { freshArtifactUrl } from "@/api/artifactUrls";
 import { ArtifactDownloadLink } from "@/components/ArtifactDownloadLink";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { type BrowserSession } from "@/routes/workflows/types/browserSessionTypes";
+import { parseServerDate } from "@/util/timeFormat";
 
 const PREVIEWABLE_EXTENSIONS = new Set([
   "pdf",
@@ -133,7 +134,7 @@ function BrowserSessionDownloads() {
                 </span>
                 {file.modified_at && (
                   <div className="mt-0.5 text-xs text-gray-500">
-                    {new Date(file.modified_at).toLocaleString()}
+                    {parseServerDate(file.modified_at)?.toLocaleString()}
                   </div>
                 )}
               </div>

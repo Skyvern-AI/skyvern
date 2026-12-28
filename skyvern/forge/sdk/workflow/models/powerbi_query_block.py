@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import re
+from enum import StrEnum
 from typing import Any, ClassVar, Literal
 from uuid import UUID
 
 import structlog
 from pydantic import Field, field_validator
 
+from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import FailureCategory
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.services.powerbi_query_service import PowerBIQueryError
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block, get_all_blocks
@@ -22,14 +25,49 @@ HUMAN_RUN_REQUIRED_REASON = (
     "workflow editor. Open this workflow in the editor and run it there."
 )
 INTEGRATION_UNAVAILABLE_REASON = "Power BI queries are not currently available."
-
 PLAN_REQUIRED_REASON = "Power BI is available on Enterprise plans."
 
-NO_ACCESS_REASON = (
-    "This run wasn't given access to Power BI. Power BI queries run only when the person who connected the "
-    "account starts the run from the workflow editor, with that connection still active."
+ACCOUNT_DISCONNECTED_REASON = (
+    "This Power BI account was disconnected. Reconnect it, then select it again in this block."
 )
+MANUAL_RUN_REQUIRED_REASON = "Power BI blocks run only when you start the workflow manually."
+UNSAFE_QUERY_INPUT_REASON = "Power BI dataset_id and query may use only workflow input parameters or literals."
 INTERNAL_ERROR_REASON = "Power BI query couldn't run because of an internal error. Retry the run."
+
+
+class PowerBIHopRefusal(StrEnum):
+    """Why a run was issued no Power BI capability, recorded per block wherever a capability is prepared."""
+
+    plan_required = "plan_required"
+    account_disconnected = "account_disconnected"
+    run_not_supported = "run_not_supported"
+    unsafe_query_input_source = "unsafe_query_input_source"
+    integration_unavailable = "integration_unavailable"
+
+
+_REFUSAL_DENIALS: dict[PowerBIHopRefusal, tuple[str, str, FailureCategory | None]] = {
+    PowerBIHopRefusal.plan_required: ("plan_required", PLAN_REQUIRED_REASON, None),
+    PowerBIHopRefusal.account_disconnected: (
+        "account_disconnected",
+        ACCOUNT_DISCONNECTED_REASON,
+        FailureCategory.CREDENTIAL_ERROR,
+    ),
+    PowerBIHopRefusal.run_not_supported: (
+        "manual_run_required",
+        MANUAL_RUN_REQUIRED_REASON,
+        None,
+    ),
+    PowerBIHopRefusal.unsafe_query_input_source: (
+        "unsafe_query_input_source",
+        UNSAFE_QUERY_INPUT_REASON,
+        None,
+    ),
+    PowerBIHopRefusal.integration_unavailable: (
+        "integration_unavailable",
+        INTEGRATION_UNAVAILABLE_REASON,
+        None,
+    ),
+}
 
 
 def normalize_powerbi_query(query: str) -> str:
@@ -40,7 +78,7 @@ class PowerBIQueryBlock(Block):
     block_type: Literal[BlockType.POWERBI_QUERY] = BlockType.POWERBI_QUERY  # type: ignore
 
     connection_id: str
-    credential_source: Literal["nango"] = "nango"
+    credential_source: Literal["nango", "native"] = "native"
     dataset_id: str
     query: str
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)
@@ -136,18 +174,6 @@ class PowerBIQueryBlock(Block):
         except Exception:  # noqa: BLE001 - unverified run inputs must fail closed.
             return None
 
-    async def _powerbi_offered(self, organization_id: str) -> bool:
-        try:
-            return await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
-        except Exception:  # noqa: BLE001 - an unreadable gate keeps the generic unavailable message.
-            return False
-
-    async def _powerbi_plan_allows(self, organization_id: str) -> bool | None:
-        try:
-            return await app.AGENT_FUNCTION.powerbi_plan_allows(organization_id)
-        except Exception:  # noqa: BLE001 - an unknown plan keeps the existing message.
-            return None
-
     async def _failure(
         self,
         *,
@@ -173,6 +199,35 @@ class PowerBIQueryBlock(Block):
             status=BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
+        )
+
+    async def _no_capability_failure(
+        self,
+        *,
+        workflow_run_context: WorkflowRunContext,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        organization_id: str | None,
+    ) -> BlockResult:
+        recorded = workflow_run_context.get_powerbi_hop_refusal(self.label)
+        try:
+            refusal: PowerBIHopRefusal | None = PowerBIHopRefusal(recorded) if recorded else None
+        except ValueError:
+            refusal = None
+
+        if refusal is not None:
+            error_code, failure_reason, category = _REFUSAL_DENIALS[refusal]
+        else:
+            error_code, failure_reason, category = "integration_unavailable", INTEGRATION_UNAVAILABLE_REASON, None
+
+        return await self._failure(
+            workflow_run_context=workflow_run_context,
+            workflow_run_id=workflow_run_id,
+            workflow_run_block_id=workflow_run_block_id,
+            organization_id=organization_id,
+            error_code=error_code,
+            failure_reason=failure_reason,
+            category=category,
         )
 
     async def execute(
@@ -202,6 +257,17 @@ class PowerBIQueryBlock(Block):
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         effective_org_id = organization_id or workflow_run_context.organization_id
 
+        if self.credential_source == "nango":
+            return await self._failure(
+                workflow_run_context=workflow_run_context,
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=effective_org_id,
+                error_code="account_disconnected",
+                failure_reason=CONNECT_ACCOUNT_DIRECTLY,
+                category=FailureCategory.CREDENTIAL_ERROR,
+            )
+
         if not self.has_valid_input_shape():
             return await self._failure(
                 workflow_run_context=workflow_run_context,
@@ -209,31 +275,16 @@ class PowerBIQueryBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=effective_org_id,
                 error_code="unsafe_query_input_source",
-                failure_reason="Power BI dataset_id and query may use only workflow input parameters or literals.",
+                failure_reason=UNSAFE_QUERY_INPUT_REASON,
             )
 
         hop_token = workflow_run_context.get_powerbi_hop_token(self.label)
         if not hop_token:
-            # Minting skips a run for several reasons (not owner-started, inactive connection, mint failure), so
-            # the wording states the rule without guessing which one applied here and records no category.
-            refused_by_design = effective_org_id is not None and await self._powerbi_offered(effective_org_id)
-            # Only a confirmed non-Enterprise plan gets the plan message; an unreadable plan keeps the generic one.
-            if refused_by_design and effective_org_id and await self._powerbi_plan_allows(effective_org_id) is False:
-                return await self._failure(
-                    workflow_run_context=workflow_run_context,
-                    workflow_run_id=workflow_run_id,
-                    workflow_run_block_id=workflow_run_block_id,
-                    organization_id=effective_org_id,
-                    error_code="plan_required",
-                    failure_reason=PLAN_REQUIRED_REASON,
-                )
-            return await self._failure(
+            return await self._no_capability_failure(
                 workflow_run_context=workflow_run_context,
                 workflow_run_id=workflow_run_id,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=effective_org_id,
-                error_code="human_run_required" if refused_by_design else "integration_unavailable",
-                failure_reason=NO_ACCESS_REASON if refused_by_design else INTEGRATION_UNAVAILABLE_REASON,
             )
 
         if "{{" in self.connection_id or "{%" in self.connection_id:
@@ -278,7 +329,6 @@ class PowerBIQueryBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 connection_id=self.connection_id,
                 hop_token=hop_token,
-                credential_source=self.credential_source,
                 dataset_id=self.dataset_id,
                 query=self.query,
                 max_rows=self.max_rows,
@@ -293,7 +343,17 @@ class PowerBIQueryBlock(Block):
                 failure_reason="Power BI queries are not supported in this runtime.",
             )
         except PowerBIQueryError as exc:
-            if exc.code in {"principal_unavailable", "event_trigger_run"}:
+            if exc.code == "connection_unavailable":
+                return await self._failure(
+                    workflow_run_context=workflow_run_context,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=effective_org_id,
+                    error_code="account_disconnected",
+                    failure_reason=ACCOUNT_DISCONNECTED_REASON,
+                    category=FailureCategory.CREDENTIAL_ERROR,
+                )
+            if exc.code == "principal_unavailable":
                 return await self._failure(
                     workflow_run_context=workflow_run_context,
                     workflow_run_id=workflow_run_id,
@@ -301,18 +361,15 @@ class PowerBIQueryBlock(Block):
                     organization_id=effective_org_id,
                     error_code="human_run_required",
                     failure_reason=HUMAN_RUN_REQUIRED_REASON,
-                    # principal_unavailable also stands for a failed principal lookup, so only the event-trigger
-                    # fact is labeled.
-                    category=FailureCategory.CREDENTIAL_ERROR if exc.code == "event_trigger_run" else None,
                 )
-            if exc.code == "copilot_test_run_unsupported":
+            if exc.code == EMBER_TEST_RUN_UNSUPPORTED_CODE:
                 return await self._failure(
                     workflow_run_context=workflow_run_context,
                     workflow_run_id=workflow_run_id,
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=effective_org_id,
-                    error_code="copilot_test_run_unsupported",
-                    failure_reason="Power BI blocks can't run in Copilot test runs yet; run the saved workflow instead.",
+                    error_code=EMBER_TEST_RUN_UNSUPPORTED_CODE,
+                    failure_reason="Power BI blocks can't run in Ember test runs yet; run the saved workflow instead.",
                 )
             if exc.code == "row_limit_exceeded":
                 return await self._failure(
@@ -358,7 +415,7 @@ class PowerBIQueryBlock(Block):
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=effective_org_id,
                     error_code="unsafe_query_input_source",
-                    failure_reason="Power BI dataset_id and query may use only workflow input parameters or literals.",
+                    failure_reason=UNSAFE_QUERY_INPUT_REASON,
                 )
             return await self._failure(
                 workflow_run_context=workflow_run_context,

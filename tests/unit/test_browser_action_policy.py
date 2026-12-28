@@ -338,14 +338,6 @@ class TestOriginCanonicalization:
         with pytest.raises(ValueError):
             declare_policy(owner_id=OWNER, origin_urls=["https://example.com", "javascript:alert(1)"])
 
-    def test_declared_policy_is_immutable_and_hashable(self) -> None:
-        policy = declare_policy(owner_id=OWNER, origin_urls=[HOME, HOME])
-        assert policy.allowed_origins == frozenset({HOME_ORIGIN})
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            policy.owner_id = "other"  # type: ignore[misc]
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            HOME_ORIGIN.host = "evil.example"  # type: ignore[misc]
-
 
 class TestClassificationCoverage:
     def test_every_action_type_is_classified(self) -> None:

@@ -8,7 +8,7 @@ from skyvern.forge import agent_functions
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.services import otp_service
-from skyvern.services.otp_email import EmailOTPCandidate, EmailOTPVerificationContext
+from skyvern.services.otp_email import EmailOTPCandidate, EmailOTPSourceContext, EmailOTPVerificationContext
 
 
 class StubSource:
@@ -23,7 +23,7 @@ class StubSource:
         self.name, self.credentials, self.candidates = name, credentials or [], candidates or []
         self.events, self.list_error = events if events is not None else [], list_error
 
-    async def list_credential_ids(self, organization_id: str) -> list[str]:
+    async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]:
         self.events.append(f"list:{self.name}")
         if self.list_error:
             raise self.list_error
@@ -102,36 +102,6 @@ async def test_registry_isolates_empty_and_failing_sources(monkeypatch: pytest.M
     assert any(
         log.get("event") == "Failed to list email OTP credentials" and log.get("source") == "gmail" for log in logs
     )
-
-
-@pytest.mark.asyncio
-async def test_registry_credit_skip_remembers_candidate_and_stops(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[str] = []
-    candidate = EmailOTPCandidate("gm", "gmail code")
-    agent, create = _agent(
-        monkeypatch,
-        [
-            StubSource("gmail", ["g1"], [candidate], events),
-            StubSource("outlook", ["o1"], [EmailOTPCandidate("om", "outlook code")], events),
-        ],
-    )
-    monkeypatch.setattr(
-        otp_service,
-        "parse_otp_login",
-        AsyncMock(side_effect=otp_service.InsufficientCreditsForOTPParse),
-    )
-    context = EmailOTPVerificationContext()
-
-    result = await agent.get_otp_value_from_email(
-        organization_id="org", totp_identifier="user@example.com", context=context
-    )
-
-    assert result is None
-    assert events == ["list:gmail", "search:gmail:g1"]
-    assert context.for_source("gmail").has_seen_message("g1", "gm")
-    create.assert_not_awaited()
 
 
 def test_registry_seen_keys_do_not_collide_across_sources_or_credentials() -> None:

@@ -1,19 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
-import { newWssBaseUrl, getWebSocketProtocols } from "@/util/env";
+import {
+  newWssBaseUrl,
+  getWebSocketProtocols,
+  hasWebSocketCredential,
+} from "@/util/env";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import {
   useRecordingMessageChannel,
+  writeCopiedText,
   type Command,
 } from "@/routes/streaming/useRecordingMessageChannel";
 import { toast } from "@/components/ui/use-toast";
 import { InteractiveStreamView } from "@/routes/streaming/InteractiveStreamView";
+import { BrowserSessionConsole } from "./BrowserSessionConsole";
 import {
   useDemonstrationControl,
   useManualSignInControl,
 } from "@/store/useManualSignInStore";
+import { DemonstrationHintCard } from "@/routes/streaming/DemonstrationHintCard";
+import { DemonstrationIdlePrompt } from "@/routes/streaming/DemonstrationIdlePrompt";
 import {
   toastClipboardReadFailed,
   toastNothingToPaste,
@@ -26,6 +34,8 @@ import {
   startDebugReport,
 } from "@/routes/streaming/streamStats";
 import {
+  STREAM_ERROR_DIAGNOSTIC,
+  STREAM_STARTING_DIAGNOSTIC,
   StreamStatusPanel,
   type StreamDiagnostic,
 } from "@/routes/streaming/StreamDiagnostics";
@@ -36,8 +46,6 @@ import {
 import {
   STREAM_ABNORMAL_CLOSE_CODE,
   STREAM_STALE_FRAME_AFTER_ATTEMPTS,
-  STREAM_VNC_FALLBACK_CLOSE_CODE,
-  STREAM_VNC_FALLBACK_CLOSE_REASON,
   diagnosticForReconnectExhausted,
   diagnosticForStreamEnded,
   isStreamStatusOnlyMessage,
@@ -65,25 +73,11 @@ type StreamMessage = {
 
 // Mirrors MAX_CLIPBOARD_PASTE_BYTES in skyvern/forge/sdk/routes/streaming/payload_limits.py.
 const MAX_CLIPBOARD_PASTE_BYTES = 1024 * 1024;
-
-const STARTING_DIAGNOSTIC: StreamDiagnostic = {
-  title: "Waking up your local browser",
-  detail: "Opening the stream and waiting for the first frame...",
-  pending: true,
-};
+const DEMONSTRATION_START_URL_HINT_TITLE = "Start with a URL";
+const DEMONSTRATION_START_URL_HINT =
+  "Get started by adding the starting URL here and pressing enter.";
 
 function diagnosticForClose(event: CloseEvent): StreamDiagnostic {
-  if (
-    event.code === STREAM_VNC_FALLBACK_CLOSE_CODE ||
-    event.reason === STREAM_VNC_FALLBACK_CLOSE_REASON
-  ) {
-    return {
-      title: "Backend wants to use VNC streaming",
-      detail:
-        "The UI tried local browser streaming, but the backend asked for VNC instead.",
-      hint: "Check BROWSER_STREAMING_MODE on the backend and the runtime config response.",
-    };
-  }
   if (event.code === STREAM_ABNORMAL_CLOSE_CODE) {
     return {
       title: "The connection slipped away",
@@ -106,8 +100,6 @@ interface Props {
   onStreamStateChange?: StreamStateChangeHandler;
   onUrlChange?: (url: string) => void;
   onActivity?: () => void;
-  // Bypasses a stale RFB selection after the authenticated RFB socket has failed.
-  forceCdp?: boolean;
   // Opt-in: turns the read-only URL bar into a navigable input. Only the
   // hosted-browser-session live view passes this today (SKY-13683) -- the
   // workflow studio/editor callers of this component leave it unset and keep
@@ -115,6 +107,10 @@ interface Props {
   enableUrlInput?: boolean;
   // Passing this hands the window frame to the caller (see InteractiveStreamView).
   onFrameWidthChange?: (width: number | null) => void;
+  // Opt-in: the server still decides per org and role whether the console is available.
+  showConsole?: boolean;
+  // Embed tokens are rejected on the message channel, so clipboard stays on the CDP input socket.
+  disableMessageChannel?: boolean;
 }
 
 function BrowserSessionStream({
@@ -126,9 +122,10 @@ function BrowserSessionStream({
   onStreamStateChange,
   onUrlChange,
   onActivity,
-  forceCdp = false,
   enableUrlInput = false,
   onFrameWidthChange,
+  showConsole = false,
+  disableMessageChannel = false,
 }: Props) {
   const [clientId] = useState(generateClientId);
   const [streamImgSrc, setStreamImgSrc] = useState<string>("");
@@ -137,8 +134,9 @@ function BrowserSessionStream({
   const [viewportWidth, setViewportWidth] = useState(1280);
   const [viewportHeight, setViewportHeight] = useState(720);
   const [currentUrl, setCurrentUrl] = useState("");
-  const [diagnostic, setDiagnostic] =
-    useState<StreamDiagnostic>(STARTING_DIAGNOSTIC);
+  const [diagnostic, setDiagnostic] = useState<StreamDiagnostic>(
+    STREAM_STARTING_DIAGNOSTIC,
+  );
   const [isStopped, setIsStopped] = useState(false);
   const credentialGetter = useCredentialGetter();
   const logging = useLogging();
@@ -153,6 +151,11 @@ function BrowserSessionStream({
   const navigateDemonstration = useRecordingLauncherStore(
     (state) => state.navigateDemonstration,
   );
+  // Dismissing the starting-URL hint lasts for the demonstration it was shown in.
+  const [startUrlHintDismissed, setStartUrlHintDismissed] = useState(false);
+  useEffect(() => {
+    if (!recordingDemonstration) setStartUrlHintDismissed(false);
+  }, [recordingDemonstration]);
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamImgSrcRef = useRef("");
@@ -243,6 +246,13 @@ function BrowserSessionStream({
     [],
   );
 
+  // Clipboard goes over the already-open CDP input socket: the message channel attaches a fresh
+  // CDP connection per request, which takes seconds. It stays as the fallback while that socket reconnects.
+  const cdpClipboardRef = useRef<{
+    insertText: (text: string) => boolean;
+    copySelection: () => boolean;
+  } | null>(null);
+
   const onClipboardPaste = useCallback(
     (text: string) => {
       if (!text) {
@@ -260,6 +270,7 @@ function BrowserSessionStream({
         return;
       }
       if (
+        !cdpClipboardRef.current?.insertText(text) &&
         !sendClipboardCommand({ kind: "clipboard-paste", text }, "Paste failed")
       ) {
         return;
@@ -269,8 +280,35 @@ function BrowserSessionStream({
     [sendClipboardCommand, showPasted],
   );
   const onClipboardCopy = useCallback(() => {
-    sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    if (!cdpClipboardRef.current?.copySelection()) {
+      sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    }
   }, [sendClipboardCommand]);
+  const onPasteFailed = useCallback(() => {
+    toast({
+      variant: "destructive",
+      title: "Paste failed",
+      description: "Failed to paste into browser.",
+    });
+  }, []);
+  const onCopiedText = useCallback((text: string | null) => {
+    if (text === null) {
+      toast({
+        variant: "destructive",
+        title: "Copy failed",
+        description: "Failed to copy selected text.",
+      });
+      return;
+    }
+    writeCopiedText(text);
+  }, []);
+
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const wasConsoleOpenRef = useRef(false);
+
+  const handleToggleConsole = useCallback(() => {
+    setConsoleOpen((wasOpen) => !wasOpen);
+  }, []);
 
   // The CDP input socket must be wired whenever the stream can be controlled,
   // whether by default interaction or via the take-control button.
@@ -284,23 +322,50 @@ function BrowserSessionStream({
     userIsControlling,
     setUserIsControlling,
     inputReady,
+    inputOutage,
     containerRef,
     handlers,
     navigate,
     historyNavigate,
     navigateError,
+    isNavigating,
     pasteClipboard,
+    insertText,
+    copySelection,
+    consoleAvailable,
+    evaluateExpression,
+    selectPopup,
   } = useCdpInput({
     clientId,
     inputWsUrl,
     interactive: controllable,
+    pictureShown: streamImgSrc.length > 0,
     viewportWidth,
     viewportHeight,
     onClipboardPaste: controllable ? onClipboardPaste : undefined,
     onClipboardPasteError: toastClipboardReadFailed,
     onClipboardCopy: controllable ? onClipboardCopy : undefined,
+    onCopiedText,
+    onPasteFailed,
     forwardCopyShortcut: true,
+    onToggleConsole:
+      showConsole && !demonstrating ? handleToggleConsole : undefined,
   });
+  cdpClipboardRef.current = { insertText, copySelection };
+
+  useEffect(() => {
+    if (!consoleAvailable || !showConsole || demonstrating) {
+      setConsoleOpen(false);
+    }
+  }, [consoleAvailable, showConsole, demonstrating]);
+
+  useEffect(() => {
+    const wasOpen = wasConsoleOpenRef.current;
+    wasConsoleOpenRef.current = consoleOpen;
+    if (wasOpen && !consoleOpen && userIsControlling) {
+      containerRef.current?.focus();
+    }
+  }, [consoleOpen, userIsControlling, containerRef]);
   useManualSignInControl(
     controllable ? browserSessionId : undefined,
     setUserIsControlling,
@@ -311,18 +376,17 @@ function BrowserSessionStream({
     setUserIsControlling,
     inputReady,
   );
-  const keepMessageChannelAlive = userIsControlling;
+  const keepMessageChannelAlive = userIsControlling && !disableMessageChannel;
   keepMessageChannelAliveRef.current = keepMessageChannelAlive;
 
   // The channel is open only while the user is in control, so pasting works
   // without holding a socket per passive viewer.
-  const messageChannelEnabled = userIsControlling;
+  const messageChannelEnabled = keepMessageChannelAlive;
   const { isMessageConnected, sendCommand: sendMessageCommand } =
     useRecordingMessageChannel({
       clientId,
       browserSessionId,
       enabled: messageChannelEnabled,
-      clipboard: "message",
       reconnectTrigger: recordingReconnectTrigger,
       onConnectionChange: handleRecordingConnectionChange,
     });
@@ -352,14 +416,6 @@ function BrowserSessionStream({
 
   useEffect(() => startDebugReport(), []);
 
-  // Once control can't be offered (input socket torn down), forget any prior
-  // grab so re-enabling doesn't silently restore control without a new click.
-  useEffect(() => {
-    if (!controllable) {
-      setUserIsControlling(false);
-    }
-  }, [controllable, setUserIsControlling]);
-
   useEffect(() => {
     let cancelled = false;
     streamImgSrcRef.current = "";
@@ -368,7 +424,7 @@ function BrowserSessionStream({
     setViewportWidth(1280);
     setViewportHeight(720);
     setCurrentUrl("");
-    setDiagnostic(STARTING_DIAGNOSTIC);
+    setDiagnostic(STREAM_STARTING_DIAGNOSTIC);
     setIsStopped(false);
     hasFrameRef.current = false;
     reconnectAttemptsRef.current = 0;
@@ -392,12 +448,24 @@ function BrowserSessionStream({
     };
 
     async function connect() {
-      const protocols = await getWebSocketProtocols(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter).catch(
+        (error) => {
+          console.error("Failed to get stream credentials", error);
+          return [];
+        },
+      );
       if (cancelled) {
         return;
       }
+      // A missing token can be temporary. Connecting without it ends the stream for good.
+      if (!hasWebSocketCredential(protocols)) {
+        retryOrGiveUp(STREAM_ERROR_DIAGNOSTIC);
+        return;
+      }
 
-      const url = `${newWssBaseUrl}/stream/browser_sessions/${browserSessionId}${forceCdp ? "?force_cdp=true" : ""}`;
+      // An API server from before live view became CDP-only screencasts a first-party session only when asked to,
+      // so the UI keeps asking until every deployment it may talk to has upgraded.
+      const url = `${newWssBaseUrl}/stream/browser_sessions/${browserSessionId}?force_cdp=true`;
 
       socketRef.current?.close();
       const socket = new WebSocket(url, protocols);
@@ -528,6 +596,10 @@ function BrowserSessionStream({
           // The backend only sends non-JSON text to reject credentials, and
           // retrying that would just burn the reconnect budget in silence.
           streamFinishedRef.current = true;
+          clearPendingFrame();
+          hasFrameRef.current = false;
+          streamImgSrcRef.current = "";
+          setStreamImgSrc("");
           setIsStopped(true);
           setDiagnostic({
             title: "The stream said something funny",
@@ -540,10 +612,7 @@ function BrowserSessionStream({
         if (!isCurrentSocket()) {
           return;
         }
-        setDiagnostic({
-          title: "The stream hit a snag",
-          detail: "The connection ran into a network or server error.",
-        });
+        setDiagnostic(STREAM_ERROR_DIAGNOSTIC);
       });
 
       socket.addEventListener("close", (event) => {
@@ -555,16 +624,18 @@ function BrowserSessionStream({
 
         // Prefer the reason the server gave over "the socket closed": after a clean
         // close those are the same event, and only the former says anything useful.
-        const closeDiagnostic =
-          streamEndedDiagnosticRef.current ?? diagnosticForClose(event);
+        retryOrGiveUp(
+          streamEndedDiagnosticRef.current ?? diagnosticForClose(event),
+        );
+      });
+
+      function retryOrGiveUp(closeDiagnostic: StreamDiagnostic) {
         if (!cancelled && !hasFrameRef.current && !streamFinishedRef.current) {
           setDiagnostic(closeDiagnostic);
         }
         const canReconnect =
           !cancelled &&
           shouldReconnectStream({
-            closeCode: event.code,
-            closeReason: event.reason,
             streamFinished: streamFinishedRef.current,
             reconnectAttempts: reconnectAttemptsRef.current,
           });
@@ -591,13 +662,7 @@ function BrowserSessionStream({
             reconnectTimerRef.current = null;
             void connect();
           }, delayMs);
-        } else if (
-          !cancelled &&
-          !streamFinishedRef.current &&
-          // A transport switch is the caller's cue to re-mount on VNC, not a drop.
-          event.code !== STREAM_VNC_FALLBACK_CLOSE_CODE &&
-          event.reason !== STREAM_VNC_FALLBACK_CLOSE_REASON
-        ) {
+        } else if (!cancelled && !streamFinishedRef.current) {
           // Out of retries with nothing live behind the last frame: say so instead
           // of leaving that frame up as if it were current.
           hasFrameRef.current = false;
@@ -615,7 +680,7 @@ function BrowserSessionStream({
             reconnect_attempts: reconnectAttemptsRef.current,
           });
         }
-      });
+      }
     }
     void connect();
 
@@ -629,7 +694,7 @@ function BrowserSessionStream({
         socket.close();
       }
     };
-  }, [credentialGetter, browserSessionId, forceCdp, logging]);
+  }, [credentialGetter, browserSessionId, logging]);
 
   const isReady = streamImgSrc.length > 0;
   const streamState: StreamState = isReady
@@ -676,8 +741,19 @@ function BrowserSessionStream({
   }, [isReady, browserSessionId]);
 
   const streamNavigate = demonstrating ? navigateDemonstration : navigate;
+  const handleStreamNavigate = streamNavigate
+    ? (url: string) => {
+        setStartUrlHintDismissed(true);
+        streamNavigate(url);
+      }
+    : undefined;
+  const showStartUrlHint =
+    enableUrlInput &&
+    recordingDemonstration &&
+    !startUrlHintDismissed &&
+    (currentUrl === "" || currentUrl === "about:blank");
   if (isReady) {
-    return (
+    const streamView = (
       <InteractiveStreamView
         streamImgSrc={streamImgSrc}
         streamFormat={streamFormat}
@@ -685,15 +761,17 @@ function BrowserSessionStream({
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
+        inputOutage={showControlButtons ? inputOutage : null}
         containerRef={containerRef}
         showControlButtons={showControlButtons && !demonstrating}
         handlers={handlers}
         currentUrl={currentUrl}
         centered={centered}
-        onNavigate={enableUrlInput ? (streamNavigate ?? undefined) : undefined}
+        onNavigate={enableUrlInput ? handleStreamNavigate : undefined}
         navigateError={
           enableUrlInput && !demonstrating ? navigateError : undefined
         }
+        isNavigating={enableUrlInput && !demonstrating && isNavigating}
         onHistoryNavigate={
           enableUrlInput && !demonstrating ? historyNavigate : undefined
         }
@@ -702,7 +780,36 @@ function BrowserSessionStream({
         onFrameLoad={markLoad}
         onPasteClipboard={controllable ? pasteClipboard : undefined}
         pastedCharacters={pastedCharacters}
+        selectPopup={selectPopup}
+        urlHint={
+          showStartUrlHint ? (
+            <DemonstrationHintCard
+              title={DEMONSTRATION_START_URL_HINT_TITLE}
+              body={DEMONSTRATION_START_URL_HINT}
+              onDismiss={() => setStartUrlHintDismissed(true)}
+            />
+          ) : undefined
+        }
+        overlay={
+          <DemonstrationIdlePrompt browserSessionId={browserSessionId} />
+        }
       />
+    );
+    if (!showConsole) {
+      return streamView;
+    }
+    return (
+      <div className="flex h-full w-full flex-col">
+        <div className="min-h-0 w-full flex-1">{streamView}</div>
+        {consoleAvailable && !demonstrating && (
+          <BrowserSessionConsole
+            canRun={userIsControlling}
+            onEvaluate={evaluateExpression}
+            open={consoleOpen}
+            onOpenChange={setConsoleOpen}
+          />
+        )}
+      </div>
     );
   }
 

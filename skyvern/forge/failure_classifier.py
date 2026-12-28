@@ -76,6 +76,17 @@ _SITE_THROTTLE_RE = re.compile(
     r"\brate[\s-]?limit|too many requests|requested too many times|\b(?:http|status(?: code)?|error)\s*:?\s*429\b"
 )
 _SITE_FORBIDDEN_RE = re.compile(r"\b403 (?:error|forbidden)\b|\b(?:http|status(?: code)?|error)\s*:?\s*403\b")
+# Our own solve_captcha replies ("no captcha challenge was detected") reach model-written reasons, and saying no captcha
+# was there is not evidence one blocked the run; a captcha solved and then rejected still counts.
+_FAILED_SOLVE_NEARBY = r"(?![^.;]{0,25}\b(?:solv|solution|token|answer|respon|result))"
+_ABSENT_CAPTCHA_MENTION_RE = re.compile(
+    r"\bsolve_captcha\b(?=[^.;]{0,80}?\b(?:found nothing|no (?:\w+ )?(?:captcha|challenge)(?: \w+){0,2} (?:detected|found|present))\b)"
+    + r"|\bthere (?:is|was|were) no (?:re|h)?captcha"
+    + _FAILED_SOLVE_NEARBY
+    + r"|\bno (?:visible |active |interactive |blocking )?(?:re|h)?captcha"
+    + _FAILED_SOLVE_NEARBY
+    + r"(?=[^.;]{0,40}?\b(?:detected|found|present|visible|shown|exposed)\b)"
+)
 # Integration, vault and storage APIs report their own quota or status, which no site produced. Each "<block_type>
 # block failed|terminated|timed out" prefix (loops, conditionals and workflow triggers forward their child's) is read
 # before the reason it wraps, and an unlisted block type counts as an integration so a new one is never labeled bot
@@ -113,6 +124,8 @@ _NON_SITE_FAILURE_PREFIXES = (
 # Wording only our own LLM failure paths produce: every LLMProviderError message names "LLMProvider" whatever the
 # cause class, and the max-steps summary says "LLM service errors".
 _LLM_ORIGIN_TEXT_MARKERS = ("llm rate limit", "llmprovider", "ratelimiterror", "llm service error")
+# The computer use agent's ending when a model request failed opens with this, whatever the status.
+_LLM_PROVIDER_FAILURE_MARKER = "the model provider "
 
 
 def _non_agent_block_type(reason: str) -> tuple[str | None, str]:
@@ -248,7 +261,8 @@ def classify_from_failure_reason(
         _antibot_keywords.append("access denied")
 
     _is_llm_exception = any(kw in exc_name for kw in ["LLM", "APIError", "RateLimit"])
-    _has_llm_origin_text = any(marker in reason for marker in _LLM_ORIGIN_TEXT_MARKERS)
+    _is_provider_failure = _LLM_PROVIDER_FAILURE_MARKER in reason
+    _has_llm_origin_text = _is_provider_failure or any(marker in reason for marker in _LLM_ORIGIN_TEXT_MARKERS)
     _is_llm_origin = _is_llm_exception or _has_llm_origin_text
     _is_non_site = _is_non_site_failure(reason)
     _has_throttle_wording = bool(_SITE_THROTTLE_RE.search(reason))
@@ -260,7 +274,8 @@ def classify_from_failure_reason(
     )
 
     # "http_request block failed" contains "request block", so integration failures skip the keyword list.
-    if not _is_pageless_failure(reason) and any(kw in reason for kw in _antibot_keywords):
+    antibot_scan_reason = _ABSENT_CAPTCHA_MENTION_RE.sub(" ", reason)
+    if not _is_pageless_failure(reason) and any(kw in antibot_scan_reason for kw in _antibot_keywords):
         categories.append(
             {
                 "category": FailureCategory.ANTI_BOT_DETECTION.value,
@@ -493,7 +508,7 @@ def classify_from_failure_reason(
 
     # LLM error
     # Free text says "rate limit" about a site's page as well, so it counts only with LLM-origin wording.
-    if _is_llm_exception or ("rate limit" in reason and _has_llm_origin_text):
+    if _is_llm_exception or _is_provider_failure or ("rate limit" in reason and _has_llm_origin_text):
         categories.append(
             {
                 "category": FailureCategory.LLM_ERROR.value,
@@ -609,6 +624,74 @@ def classify_from_failure_reason(
     return categories
 
 
+# (keywords, case-sensitive, category, confidence, evidence_source), in the order classify_from_failure_reason appends
+# entries when the failure reason is a fixed message naming the exception, so both give the same list.
+_EXCEPTION_NAME_RULES: tuple[tuple[tuple[str, ...], bool, FailureCategory, float, str], ...] = (
+    (("captcha", "cloudflare", "turnstile"), False, FailureCategory.ANTI_BOT_DETECTION, 0.7, "keyword_only"),
+    (("NoProxy", "ProxyError", "GetOutboundIP"), True, FailureCategory.PROXY_ERROR, 0.9, "exception_type"),
+    (("Browser", "CDP", "TargetClosed"), True, FailureCategory.BROWSER_ERROR, 0.9, "exception_type"),
+    (("FailedToNavigateToUrl",), True, FailureCategory.NAVIGATION_FAILURE, 0.9, "exception_type"),
+    (("404",), False, FailureCategory.NAVIGATION_FAILURE, 0.9, "keyword_match"),
+    (("Timeout",), True, FailureCategory.PAGE_LOAD_TIMEOUT, 0.8, "exception_type"),
+    (("timeout",), False, FailureCategory.PAGE_LOAD_TIMEOUT, 0.8, "keyword_match"),
+    (("password", "mfa"), False, FailureCategory.AUTH_FAILURE, 0.7, "keyword_match"),
+    (("Bitwarden",), True, FailureCategory.CREDENTIAL_ERROR, 0.8, "exception_type"),
+    (("LLM", "APIError", "RateLimit"), True, FailureCategory.LLM_ERROR, 0.9, "exception_type"),
+    (("Scraping",), True, FailureCategory.DATA_EXTRACTION_FAILURE, 0.7, "exception_type"),
+    (("scraping",), False, FailureCategory.DATA_EXTRACTION_FAILURE, 0.7, "keyword_match"),
+    (("ElementNotFound",), True, FailureCategory.ELEMENT_NOT_FOUND, 0.8, "exception_type"),
+    (("hallucin",), False, FailureCategory.LLM_REASONING_ERROR, 0.6, "keyword_match"),
+)
+
+
+_KEYWORD_REASONING = {
+    FailureCategory.ANTI_BOT_DETECTION: "Keywords matched in failure reason",
+    FailureCategory.PAGE_LOAD_TIMEOUT: "Timeout in failure reason",
+}
+
+
+def failure_category_for_exception_name(exception_name: str) -> list[dict]:
+    """Categories for a failure known only by its exception class name or typed cause code, read from the name alone.
+
+    For finalizers whose failure reason is a fixed message about that cause, such as an activity failure that
+    crossed the Temporal boundary or a run whose worker restarted."""
+    entries: list[dict] = []
+    seen: set[FailureCategory] = set()
+    for keywords, case_sensitive, category, confidence, evidence_source in _EXCEPTION_NAME_RULES:
+        name = exception_name if case_sensitive else exception_name.lower()
+        # One entry per category, and a proxy name is not also a browser failure.
+        if category in seen or (category is FailureCategory.BROWSER_ERROR and FailureCategory.PROXY_ERROR in seen):
+            continue
+        if any(kw in name for kw in keywords):
+            seen.add(category)
+            entries.append(
+                {
+                    "category": category.value,
+                    "confidence_float": confidence,
+                    "reasoning": f"Exception: {exception_name}"
+                    if evidence_source == "exception_type"
+                    else _KEYWORD_REASONING.get(category, "Keywords matched"),
+                    "evidence_source": evidence_source,
+                }
+            )
+    if exception_name == WORKER_CONTAINER_RESTARTED_REASON_CODE:
+        entries.append(
+            {
+                "category": FailureCategory.INFRASTRUCTURE_ERROR.value,
+                "confidence_float": 0.95,
+                "reason_code": WORKER_CONTAINER_RESTARTED_REASON_CODE,
+                "reasoning": "Worker container restarted mid-run",
+                "evidence_source": "reason_code",
+            }
+        )
+    if not entries:
+        return [
+            {"category": FailureCategory.UNKNOWN.value, "confidence_float": 0.5, "reasoning": "No keyword match found"}
+        ]
+    entries.sort(key=lambda entry: entry["confidence_float"], reverse=True)
+    return entries
+
+
 # ── Infra-failure attribution (SKY-16588) ─────────────────────────────────────
 # Derives one bounded internal attribution document from the typed failure_category
 # above; introduces no second classifier. Persisted to workflow_runs.failure_attribution
@@ -617,7 +700,7 @@ def classify_from_failure_reason(
 
 # Bump when the taxonomy or the category->component mapping below changes, so a frozen
 # coverage baseline stays reproducible per classifier_version.
-CLASSIFIER_VERSION = 11
+CLASSIFIER_VERSION = 12
 FAILURE_ATTRIBUTION_SCHEMA_VERSION = 1
 
 # Bounded sentinels — neither is an infra component id.
@@ -629,6 +712,9 @@ _MIN_ATTRIBUTION_CONFIDENCE = 0.7
 
 # Shared with typed run emitters; dynamic/user-defined categories remain excluded.
 _FAILURE_CATEGORY_LITERALS = frozenset(category.value for category in FailureCategory)
+# Labels only the model failure classifier writes (a real business reason in the target system or the run's inputs).
+# They stay out of FailureCategory, whose membership decides how model-written task categories are read (ADR 0028).
+MODEL_ONLY_FAILURE_CATEGORIES = frozenset({"BUSINESS_OUTCOME"})
 
 
 def partition_failure_categories(value: Any) -> tuple[list[dict], list[str]]:
@@ -683,6 +769,11 @@ SITE_THROTTLE_REASON_CODE = "site_throttle"
 EXTERNAL_SERVICE_THROTTLE_REASON_CODE = "external_service_throttle"
 SIGN_IN_FORM_VISIBLE_REASON_CODE = "sign_in_form_visible"
 SAVED_PROFILE_SIGNED_OUT_REASON_CODE = "saved_profile_signed_out"
+# Marks a primary entry written by the model-based failure classifier, so a reader can tell it from a rule's.
+FAILURE_CLASSIFIER_V2_REASON_CODE = "failure_classifier_v2"
+# Marks a classifier's label for one failure text; the run-level label replaces it, and run-level readers skip it.
+FAILURE_CLASSIFIER_TEXT_REASON_CODE = "failure_classifier_text"
+CLASSIFIER_LABEL_REASON_CODES = frozenset({FAILURE_CLASSIFIER_V2_REASON_CODE, FAILURE_CLASSIFIER_TEXT_REASON_CODE})
 # The user-defined errors a task v2 root's own failure summary matched, carried for the run's errors[] output.
 TASK_V2_ROOT_USER_ERRORS_REASON_CODE = "task_v2_root_user_errors"
 _MAX_ROOT_USER_ERRORS = 10
@@ -703,8 +794,39 @@ OUTPUT_ONLY_LABEL_REASON_CODES = frozenset(
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         TASK_V2_ROOT_USER_ERRORS_REASON_CODE,
         FINAL_HAR_USER_MATCH_REASON_CODE,
+        # The model classifier's label is for the run page and API; runtime readers keep following the rule
+        # classifier's entries (ADR 0028).
+        FAILURE_CLASSIFIER_V2_REASON_CODE,
+        FAILURE_CLASSIFIER_TEXT_REASON_CODE,
     }
 )
+
+
+V3_MODEL_VERDICT_REASON_CODE = "model_verdict"
+V3_EXTRACTION_MISSING_REASON_CODE = "extraction_missing"
+V3_BROWSER_CONNECTION_LOST_REASON_CODE = "browser_connection_lost"
+V3_BLANK_PAGE_REASON_CODE = "blank_page"
+# The check, or the model's own verdict, that ended a Task V3 task, by name. Only the task records it: a task block's
+# output, which the workflow run, templates and Ember read, carries the reason's classification in its place.
+V3_STOP_CATEGORIES: dict[str, FailureCategory] = {
+    V3_MODEL_VERDICT_REASON_CODE: FailureCategory.UNKNOWN,
+    "perception_stall": FailureCategory.UNKNOWN,
+    "action_loop": FailureCategory.UNKNOWN,
+    "page_refresh_exhausted": FailureCategory.UNKNOWN,
+    "answer_basis_hold_bound": FailureCategory.UNKNOWN,
+    "no_outcome": FailureCategory.UNKNOWN,
+    "completion_gate": FailureCategory.UNKNOWN,
+    "browser_lost": FailureCategory.BROWSER_ERROR,
+    V3_BROWSER_CONNECTION_LOST_REASON_CODE: FailureCategory.BROWSER_ERROR,
+    "llm_call_failed": FailureCategory.LLM_ERROR,
+    V3_BLANK_PAGE_REASON_CODE: FailureCategory.WRONG_PAGE_STATE,
+    V3_EXTRACTION_MISSING_REASON_CODE: FailureCategory.DATA_EXTRACTION_FAILURE,
+}
+V3_STOP_REASON_CODES = frozenset(V3_STOP_CATEGORIES)
+
+
+def is_v3_stop_entry(category: object) -> bool:
+    return isinstance(category, dict) and category.get("reason_code") in V3_STOP_REASON_CODES
 
 
 def with_sign_in_form_visible(categories: list[dict] | None) -> list[dict]:
@@ -752,12 +874,13 @@ def with_diagnostic_entry(categories: list | None, entry: dict[str, Any]) -> lis
 
 def with_root_user_errors(categories: list[dict] | None, user_errors: list[dict[str, Any]]) -> list[dict] | None:
     """``categories`` with the root's matched user errors appended after every entry. The entry repeats the primary's
-    category, so readers of the category set (credential fallback) see the same run."""
-    if not categories or not user_errors:
+    category, skipping a model label entry, so readers of the category set (credential fallback) see the same run."""
+    primary = next((c for c in categories or [] if c.get("reason_code") not in CLASSIFIER_LABEL_REASON_CODES), None)
+    if not categories or primary is None or not user_errors:
         return categories
     entry = {
-        "category": categories[0].get("category"),
-        "confidence_float": categories[0].get("confidence_float"),
+        "category": primary.get("category"),
+        "confidence_float": primary.get("confidence_float"),
         "reason_code": TASK_V2_ROOT_USER_ERRORS_REASON_CODE,
         "reasoning": "User-defined errors the run's failure summary matched",
         "user_errors": user_errors[:_MAX_ROOT_USER_ERRORS],
@@ -766,12 +889,15 @@ def with_root_user_errors(categories: list[dict] | None, user_errors: list[dict[
 
 
 def has_classifier_primary(categories: object) -> bool:
-    """Whether ``categories[0]`` is a classifier entry; an output-only label there is not a primary to follow."""
+    """Whether ``categories[0]`` is a classifier entry; an output-only label there is not a primary to follow, except
+    a classifier label, which is the run's primary label."""
     return (
         isinstance(categories, list)
         and bool(categories)
         and isinstance(categories[0], dict)
-        and not is_output_only_entry(categories[0])
+        and (
+            not is_output_only_entry(categories[0]) or categories[0].get("reason_code") in CLASSIFIER_LABEL_REASON_CODES
+        )
     )
 
 
@@ -911,6 +1037,7 @@ _REASON_CODE_LITERALS = frozenset(
         SIGN_IN_FORM_VISIBLE_REASON_CODE,
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
+        FAILURE_CLASSIFIER_V2_REASON_CODE,
     }
 )
 
@@ -935,6 +1062,7 @@ _NON_INFRA_CATEGORIES = {
     "LLM_REASONING_ERROR",
     "WRONG_PAGE_STATE",
     "BROWSER_SESSION_EXPIRED",
+    "BUSINESS_OUTCOME",
 }
 
 
@@ -969,7 +1097,12 @@ def _bounded_category(primary: dict) -> str | None:
     membership lookup, so this cannot raise ``TypeError`` and terminal derivation never fails.
     """
     category = primary.get("category")
-    return category if isinstance(category, str) and category in _FAILURE_CATEGORY_LITERALS else None
+    return (
+        category
+        if isinstance(category, str)
+        and (category in _FAILURE_CATEGORY_LITERALS or category in MODEL_ONLY_FAILURE_CATEGORIES)
+        else None
+    )
 
 
 def _bounded_reason_code(primary: dict) -> str | None:
@@ -1045,7 +1178,18 @@ def derive_failure_attribution(failure_category: list[dict] | None) -> dict[str,
         # A historical/producer value may be a non-list (object or scalar); indexing it would
         # raise inside the terminal status transaction. Only a non-empty list is subscripted;
         # anything else abstains safely.
-        primary = failure_category[0] if isinstance(failure_category, list) and failure_category else None
+        primary = (
+            next(
+                (
+                    c
+                    for c in failure_category
+                    if not (isinstance(c, dict) and c.get("reason_code") == FAILURE_CLASSIFIER_TEXT_REASON_CODE)
+                ),
+                None,
+            )
+            if isinstance(failure_category, list)
+            else None
+        )
         if not isinstance(primary, dict):
             primary = None
         document: dict[str, Any] = {

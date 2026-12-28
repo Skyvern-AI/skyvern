@@ -53,7 +53,7 @@ export function useEmailForwardingAvailability(
         (isAxiosError(error) && (error.response?.status ?? 0) >= 500)),
     staleTime: Infinity,
   });
-  if (!isCloud) return true;
+  if (!isCloud) return data !== false;
   if (!capabilityAllowed || !canList) return false;
   if (isPending) return undefined;
   return data === true;
@@ -80,14 +80,27 @@ export function useForwardingAddresses(enabled = true) {
   const credentialGetter = useCredentialGetter();
   const orgId = useActiveOrgId();
   const canList = useForwardingCapability("list");
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: ["emailForwarding", orgId, "addresses"],
-    queryFn: async () =>
-      (
-        await (
-          await getClient(credentialGetter, "sans-api-v1")
-        ).get<ForwardingAddress[]>(`${ROOT}/addresses`)
-      ).data,
+    queryFn: async () => {
+      try {
+        return (
+          await (
+            await getClient(credentialGetter, "sans-api-v1")
+          ).get<ForwardingAddress[]>(`${ROOT}/addresses`)
+        ).data;
+      } catch (error) {
+        // A backend with the feature turned off answers 404 on every forwarding route.
+        if (isAxiosError(error) && error.response?.status === 404) {
+          queryClient.setQueryData(
+            ["emailForwarding", orgId, "availability"],
+            false,
+          );
+        }
+        throw error;
+      }
+    },
     enabled: canList && enabled,
     refetchInterval: (query) =>
       isForbiddenError(query.state.error) ? false : 10_000,

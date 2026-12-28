@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 from typing import Awaitable, Callable, Protocol
 
+import boto3
 import structlog
 from anthropic import AsyncAnthropic, AsyncAnthropicBedrock
 from fastapi import FastAPI
@@ -99,10 +101,10 @@ class ForgeApp:
     SCRIPT_GENERATION_LLM_API_HANDLER: LLMAPIHandler
     SCRIPT_REVIEWER_LLM_API_HANDLER: LLMAPIHandler
     ADAPTIVE_SCRIPT_GEN_LLM_API_HANDLER: LLMAPIHandler
-    WORKFLOW_COPILOT_LLM_API_HANDLER: LLMAPIHandler
-    WORKFLOW_COPILOT_AGENT_LLM_API_HANDLER: LLMAPIHandler
-    WORKFLOW_COPILOT_FAST_LLM_API_HANDLER: LLMAPIHandler
-    WORKFLOW_COPILOT_LITE_LLM_API_HANDLER: LLMAPIHandler | None
+    EMBER_LLM_API_HANDLER: LLMAPIHandler
+    EMBER_AGENT_LLM_API_HANDLER: LLMAPIHandler
+    EMBER_FAST_LLM_API_HANDLER: LLMAPIHandler
+    EMBER_LITE_LLM_API_HANDLER: LLMAPIHandler | None
     WORKFLOW_CONTEXT_MANAGER: WorkflowContextManager
     WORKFLOW_SERVICE: WorkflowService
     AGENT_FUNCTION: AgentFunction
@@ -127,6 +129,8 @@ class ForgeApp:
 def create_forge_app() -> ForgeApp:
     """Create and initialize a ForgeApp instance with all services"""
     settings: Settings = SettingsManager.get_settings()
+    if settings.REQUIRE_INJECTED_PLATFORM_SECRETS and settings.AWS_CREDENTIAL_VAULT_REGION:
+        raise ValueError("The AWS credential vault requires runtime Secrets Manager access.")
 
     app = ForgeApp()
 
@@ -153,6 +157,11 @@ def create_forge_app() -> ForgeApp:
             secret_key=settings.ENCRYPTOR_AES_SECRET_KEY,
             salt=settings.ENCRYPTOR_AES_SALT,
             iv=settings.ENCRYPTOR_AES_IV,
+            v2_secret_key=settings.ENCRYPTOR_AES_SECRET_KEY_V2,
+            v2_salt=settings.ENCRYPTOR_AES_SALT_V2,
+            scoped_secret_key=settings.ENCRYPTOR_AES_SCOPED_SECRET_KEY,
+            write_scoped=settings.ENCRYPTOR_AES_WRITE_SCOPED,
+            write_version=settings.ENCRYPTOR_AES_WRITE_VERSION,
         )
 
     app.ARTIFACT_MANAGER = ArtifactManager()
@@ -176,7 +185,9 @@ def create_forge_app() -> ForgeApp:
 
     app.ANTHROPIC_CLIENT = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY or "dummy")
     if settings.ENABLE_BEDROCK_ANTHROPIC:
-        app.ANTHROPIC_CLIENT = AsyncAnthropicBedrock()
+        # anthropic 1.x raises when it finds no region; 0.x looked in the same places and then used us-east-1.
+        region = os.environ.get("AWS_REGION") or boto3.Session().region_name or "us-east-1"
+        app.ANTHROPIC_CLIENT = AsyncAnthropicBedrock(aws_region=region)
 
     app.UI_TARS_CLIENT = None
     if settings.ENABLE_VOLCENGINE:
@@ -244,25 +255,25 @@ def create_forge_app() -> ForgeApp:
         if settings.ADAPTIVE_SCRIPT_GEN_LLM_KEY
         else app.LLM_API_HANDLER
     )
-    app.WORKFLOW_COPILOT_LLM_API_HANDLER = (
-        LLMAPIHandlerFactory.get_llm_api_handler(settings.WORKFLOW_COPILOT_LLM_KEY)
-        if settings.WORKFLOW_COPILOT_LLM_KEY
+    app.EMBER_LLM_API_HANDLER = (
+        LLMAPIHandlerFactory.get_llm_api_handler(settings.EMBER_LLM_KEY)
+        if settings.EMBER_LLM_KEY
         else app.LLM_API_HANDLER
     )
-    app.WORKFLOW_COPILOT_AGENT_LLM_API_HANDLER = (
-        LLMAPIHandlerFactory.get_llm_api_handler(settings.WORKFLOW_COPILOT_AGENT_LLM_KEY)
-        if settings.WORKFLOW_COPILOT_AGENT_LLM_KEY
-        else app.WORKFLOW_COPILOT_LLM_API_HANDLER
+    app.EMBER_AGENT_LLM_API_HANDLER = (
+        LLMAPIHandlerFactory.get_llm_api_handler(settings.EMBER_AGENT_LLM_KEY)
+        if settings.EMBER_AGENT_LLM_KEY
+        else app.EMBER_LLM_API_HANDLER
     )
-    app.WORKFLOW_COPILOT_FAST_LLM_API_HANDLER = (
-        LLMAPIHandlerFactory.get_llm_api_handler(settings.WORKFLOW_COPILOT_FAST_LLM_KEY)
-        if settings.WORKFLOW_COPILOT_FAST_LLM_KEY
+    app.EMBER_FAST_LLM_API_HANDLER = (
+        LLMAPIHandlerFactory.get_llm_api_handler(settings.EMBER_FAST_LLM_KEY)
+        if settings.EMBER_FAST_LLM_KEY
         else app.SECONDARY_LLM_API_HANDLER
     )
-    app.WORKFLOW_COPILOT_LITE_LLM_API_HANDLER = (
-        LLMAPIHandlerFactory.get_llm_api_handler(settings.WORKFLOW_COPILOT_LITE_LLM_KEY)
-        if settings.WORKFLOW_COPILOT_LITE_LLM_KEY
-        else None
+    app.EMBER_LITE_LLM_API_HANDLER = (
+        LLMAPIHandlerFactory.get_llm_api_handler(settings.EMBER_LITE_LLM_KEY)
+        if settings.EMBER_LITE_LLM_KEY
+        else app.EMBER_LLM_API_HANDLER
     )
     app.WORKFLOW_CONTEXT_MANAGER = WorkflowContextManager()
     app.WORKFLOW_SERVICE = WorkflowService()

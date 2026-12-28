@@ -21,8 +21,8 @@ import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeCon
 import type { MicrosoftOAuthCredential } from "@/api/types";
 import {
   beginSaveTransaction,
-  beginCopilotAcceptance,
-  finishCopilotAcceptance,
+  beginEmberAcceptance,
+  finishEmberAcceptance,
   createYamlCommitOwner,
   finishSaveTransaction,
   useWorkflowYamlEditorStore,
@@ -67,8 +67,10 @@ function microsoftCredential(
 
 function DeferredCredentialHarness({
   autoFillFirst,
+  autoFill = true,
 }: {
   autoFillFirst: boolean;
+  autoFill?: boolean;
 }) {
   const [value, setValue] = useState("");
   return (
@@ -81,6 +83,7 @@ function DeferredCredentialHarness({
           value={value}
           onChange={setValue}
           requiredScopes={[mailScope]}
+          autoFill={autoFill}
         />
         {autoFillFirst && (
           <WorkflowBlockInputTextarea
@@ -155,9 +158,9 @@ describe("MicrosoftOAuthCredentialSelector", () => {
           expect(beginSaveTransaction(owner)).toBe(true);
           releaseLock = () => finishSaveTransaction(owner);
         } else {
-          const token = beginCopilotAcceptance();
+          const token = beginEmberAcceptance();
           expect(token).not.toBeNull();
-          releaseLock = () => finishCopilotAcceptance(token!);
+          releaseLock = () => finishEmberAcceptance(token!);
         }
       });
       const deferKey = JSON.stringify([
@@ -228,6 +231,11 @@ describe("MicrosoftOAuthCredentialSelector", () => {
     });
     act(() => finishSaveTransaction(owner));
     expect(onChange).toHaveBeenCalledTimes(1);
+    cleanup();
+    render(
+      <DeferredCredentialHarness autoFillFirst={false} autoFill={false} />,
+    );
+    expect(screen.getByTestId("saved-credential").textContent).toBe("");
   });
 
   test("only offers active accounts with the selected Microsoft profile", () => {

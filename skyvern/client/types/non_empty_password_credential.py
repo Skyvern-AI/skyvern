@@ -37,6 +37,11 @@ class NonEmptyPasswordCredential(UniversalBaseModel):
     Identifier (email or phone number) used to fetch TOTP codes
     """
 
+    metadata: typing.Optional[typing.Dict[str, str]] = pydantic.Field(default=None)
+    """
+    Optional additional password credential metadata fields
+    """
+
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
     else:

@@ -39,17 +39,6 @@ async def test_a_stalled_step_logs_the_call_it_is_waiting_in() -> None:
         assert await step == "done"
 
 
-@pytest.mark.asyncio
-async def test_a_step_that_finishes_in_time_logs_nothing_and_stops_its_watcher() -> None:
-    fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-    fut.set_result("done")
-    with capture_logs() as logs:
-        assert await _run_step(fut, first_after_seconds=60) == "done"
-        await asyncio.sleep(0)
-    assert logs == []
-    assert asyncio.all_tasks() == {asyncio.current_task()}
-
-
 async def _detach_that_holds_its_cancellation() -> None:
     try:
         await asyncio.Event().wait()

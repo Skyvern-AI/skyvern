@@ -16,13 +16,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { ModelCombobox } from "@/components/ModelCombobox";
 import { useToast } from "@/components/ui/use-toast";
 
 const SKYVERN_DEFAULT_VALUE = "__SKYVERN_DEFAULT__";
@@ -68,33 +62,25 @@ function ModelSelect({
     <div className="grid gap-2">
       <Label htmlFor={id}>{label}</Label>
       <p className="text-sm text-muted-foreground">{description}</p>
-      <Select
+      <ModelCombobox
+        id={id}
+        aria-label={label}
         value={value ?? SKYVERN_DEFAULT_VALUE}
-        onValueChange={(nextValue) =>
+        options={[
+          { value: SKYVERN_DEFAULT_VALUE, label: "Skyvern Default" },
+          ...(deletedKey === null
+            ? []
+            : [{ value: deletedKey, label: `${deletedKey} (deleted)` }]),
+          ...customLLMs.map((customLLM) => ({
+            value: `${CUSTOM_LLM_PREFIX}${customLLM.id}`,
+            label: customLLM.config.display_name,
+          })),
+        ]}
+        onChange={(nextValue) =>
           onValueChange(nextValue === SKYVERN_DEFAULT_VALUE ? null : nextValue)
         }
         disabled={disabled}
-      >
-        <SelectTrigger id={id}>
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={SKYVERN_DEFAULT_VALUE}>Skyvern Default</SelectItem>
-          {deletedKey !== null && (
-            <SelectItem value={deletedKey} disabled>
-              {deletedKey} (deleted)
-            </SelectItem>
-          )}
-          {customLLMs.map((customLLM) => (
-            <SelectItem
-              key={customLLM.id}
-              value={`${CUSTOM_LLM_PREFIX}${customLLM.id}`}
-            >
-              {customLLM.config.display_name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      />
     </div>
   );
 }
@@ -186,14 +172,14 @@ function OrgLLMDefaultsCard() {
   }
 
   return (
-    <Card>
+    <Card className="max-md:overflow-hidden">
       <CardHeader className="border-b-2">
         <CardTitle className="text-lg">Default Models</CardTitle>
         <CardDescription>
           Choose which custom models your organization uses by default.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-6 p-8">
+      <CardContent className="space-y-6 p-8 max-md:space-y-4 max-md:p-4 max-md:[&_button>span]:truncate max-md:[&_button]:min-h-11">
         <AdminOnlyTooltip allowed={canUpdate} className="w-full">
           <ModelSelect
             id="smart-llm-default"
@@ -216,8 +202,12 @@ function OrgLLMDefaultsCard() {
             onValueChange={setFastDraft}
           />
         </AdminOnlyTooltip>
-        <AdminOnlyTooltip allowed={canUpdate}>
+        <AdminOnlyTooltip
+          allowed={canUpdate}
+          className="inline-flex max-md:w-full"
+        >
           <Button
+            className="max-md:w-full"
             type="button"
             onClick={saveDefaults}
             disabled={!hasChanges || controlsAreDisabled}

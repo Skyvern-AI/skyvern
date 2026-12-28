@@ -4,6 +4,25 @@ export function mouseButtonName(button: number): string {
   return "left";
 }
 
+// DOM MouseEvent.buttons and CDP's Input.dispatchMouseEvent buttons use the same bits:
+// 1 left, 2 right, 4 middle.
+export function mouseButtons(e: Pick<MouseEvent, "buttons">): number {
+  return e.buttons & 0b111;
+}
+
+export function mouseButtonBit(button: number): number {
+  if (button === 2) return 2;
+  if (button === 1) return 4;
+  return 1;
+}
+
+export function heldButtonName(buttons: number): string {
+  if (buttons & 1) return "left";
+  if (buttons & 2) return "right";
+  if (buttons & 4) return "middle";
+  return "none";
+}
+
 // CDP's Input.dispatchKeyEvent only performs the browser's default edit action (delete
 // forward/backward, arrow-key caret movement, etc.) for non-printable keys when given a
 // windowsVirtualKeyCode alongside eventType "rawKeyDown" - key/code alone are a no-op.

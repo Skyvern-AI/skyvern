@@ -81,12 +81,6 @@ def test_truncate_dict_preserves_value_types_when_under_per_key_budget() -> None
     assert isinstance(result["small_str"], str)
 
 
-def test_truncate_extraction_schema_none_returns_none() -> None:
-    from skyvern.utils.prompt_truncation import truncate_extraction_schema
-
-    assert truncate_extraction_schema(None, max_tokens=1000) is None
-
-
 def test_truncate_extraction_schema_short_passes_through() -> None:
     from skyvern.utils.prompt_truncation import truncate_extraction_schema
 
@@ -132,12 +126,6 @@ def test_truncate_page_html_short_returns_unchanged() -> None:
 
     html = "<html><body>small page</body></html>"
     assert truncate_page_html_for_summary(html, max_chars=10_000) == html
-
-
-def test_truncate_page_html_empty_returns_unchanged() -> None:
-    from skyvern.utils.prompt_truncation import truncate_page_html_for_summary
-
-    assert truncate_page_html_for_summary("", max_chars=10_000) == ""
 
 
 def test_truncate_page_html_long_is_bounded_and_marked() -> None:

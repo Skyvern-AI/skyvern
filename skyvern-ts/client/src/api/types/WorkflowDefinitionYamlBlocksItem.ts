@@ -4,8 +4,11 @@ import type * as Skyvern from "../index.js";
 
 export type WorkflowDefinitionYamlBlocksItem =
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Action
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.AgentStep
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Code
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.ComputerUse
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Conditional
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.DataExport
     | Skyvern.WorkflowDefinitionYamlBlocksItem.DownloadToS3
     | Skyvern.WorkflowDefinitionYamlBlocksItem.EmailInbox
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Extraction
@@ -18,19 +21,23 @@ export type WorkflowDefinitionYamlBlocksItem =
     | Skyvern.WorkflowDefinitionYamlBlocksItem.GotoUrl
     | Skyvern.WorkflowDefinitionYamlBlocksItem.HttpRequest
     | Skyvern.WorkflowDefinitionYamlBlocksItem.HumanInteraction
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.IntegrationAction
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Login
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Navigation
     | Skyvern.WorkflowDefinitionYamlBlocksItem.PdfFill
     | Skyvern.WorkflowDefinitionYamlBlocksItem.PdfParser
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.PowerbiQuery
     | Skyvern.WorkflowDefinitionYamlBlocksItem.PrintPage
     | Skyvern.WorkflowDefinitionYamlBlocksItem.SendEmail
     | Skyvern.WorkflowDefinitionYamlBlocksItem.SplitPdf
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Task
     | Skyvern.WorkflowDefinitionYamlBlocksItem.TaskV2
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.Terminate
     | Skyvern.WorkflowDefinitionYamlBlocksItem.TextPrompt
     | Skyvern.WorkflowDefinitionYamlBlocksItem.UploadToS3
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Validation
     | Skyvern.WorkflowDefinitionYamlBlocksItem.Wait
+    | Skyvern.WorkflowDefinitionYamlBlocksItem.WebSearch
     | Skyvern.WorkflowDefinitionYamlBlocksItem.WhileLoop
     | Skyvern.WorkflowDefinitionYamlBlocksItem.WorkflowTrigger;
 
@@ -39,12 +46,24 @@ export namespace WorkflowDefinitionYamlBlocksItem {
         block_type: "action";
     }
 
+    export interface AgentStep extends Skyvern.AgentStepBlockYaml {
+        block_type: "agent_step";
+    }
+
     export interface Code extends Skyvern.CodeBlockYaml {
         block_type: "code";
     }
 
+    export interface ComputerUse extends Skyvern.ComputerUseBlockYaml {
+        block_type: "computer_use";
+    }
+
     export interface Conditional extends Skyvern.ConditionalBlockYaml {
         block_type: "conditional";
+    }
+
+    export interface DataExport extends Skyvern.DataExportBlockYaml {
+        block_type: "data_export";
     }
 
     export interface DownloadToS3 extends Skyvern.DownloadToS3BlockYaml {
@@ -95,6 +114,10 @@ export namespace WorkflowDefinitionYamlBlocksItem {
         block_type: "human_interaction";
     }
 
+    export interface IntegrationAction extends Skyvern.IntegrationActionBlockYaml {
+        block_type: "integration_action";
+    }
+
     export interface Login extends Skyvern.LoginBlockYaml {
         block_type: "login";
     }
@@ -109,6 +132,10 @@ export namespace WorkflowDefinitionYamlBlocksItem {
 
     export interface PdfParser extends Skyvern.PdfParserBlockYaml {
         block_type: "pdf_parser";
+    }
+
+    export interface PowerbiQuery extends Skyvern.PowerBiQueryBlockYaml {
+        block_type: "powerbi_query";
     }
 
     export interface PrintPage extends Skyvern.PrintPageBlockYaml {
@@ -131,6 +158,10 @@ export namespace WorkflowDefinitionYamlBlocksItem {
         block_type: "task_v2";
     }
 
+    export interface Terminate extends Skyvern.TerminateBlockYaml {
+        block_type: "terminate";
+    }
+
     export interface TextPrompt extends Skyvern.TextPromptBlockYaml {
         block_type: "text_prompt";
     }
@@ -145,6 +176,10 @@ export namespace WorkflowDefinitionYamlBlocksItem {
 
     export interface Wait extends Skyvern.WaitBlockYaml {
         block_type: "wait";
+    }
+
+    export interface WebSearch extends Skyvern.WebSearchBlockYaml {
+        block_type: "web_search";
     }
 
     export interface WhileLoop extends Skyvern.WhileLoopBlockYaml {

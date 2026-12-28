@@ -6,6 +6,7 @@ import { SelectionBar, SelectionBarDivider } from "@/components/SelectionBar";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AdminOnlyTooltip } from "@/components/AdminOnlyTooltip";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useHasCapability } from "@/store/PageSlots";
 import { bulkResultToast } from "@/util/bulkResultToast";
@@ -21,6 +22,7 @@ type Props = {
   selectedCredentials: CredentialApiResponse[];
   isOperating: boolean;
   onOperatingChange: (operating: boolean) => void;
+  onSelectAll?: () => void;
   onClear: () => void;
   onReplaceSelection: (ids: Iterable<string>) => void;
 };
@@ -29,9 +31,11 @@ function CredentialsBulkBar({
   selectedCredentials,
   isOperating,
   onOperatingChange,
+  onSelectAll,
   onClear,
   onReplaceSelection,
 }: Props) {
+  const isPhone = useIsBelowMd();
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
   const canDelete = useHasCapability("credential.delete");
@@ -135,7 +139,12 @@ function CredentialsBulkBar({
 
   return (
     <>
-      <SelectionBar count={count} isOperating={isOperating} onClear={onClear}>
+      <SelectionBar
+        count={count}
+        isOperating={isOperating}
+        onClear={onClear}
+        onSelectAll={onSelectAll}
+      >
         <CredentialFolderSelector
           currentFolderId={null}
           bulkCount={count}
@@ -145,9 +154,14 @@ function CredentialsBulkBar({
           )}
           disabled={isOperating}
           trigger={
-            <Button size="sm" variant="ghost" disabled={isOperating}>
-              <FolderIcon className="mr-1.5 h-4 w-4" />
-              Move to folder
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={isOperating}
+              className="max-md:px-2"
+            >
+              <FolderIcon className="mr-1.5 h-4 w-4 max-md:hidden" />
+              {isPhone ? "Move" : "Move to folder"}
             </Button>
           }
         />
@@ -156,7 +170,7 @@ function CredentialsBulkBar({
           <Button
             size="sm"
             variant="ghost"
-            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive max-md:px-2 max-md:text-destructive-text"
             disabled={isOperating || !canDelete}
             onClick={() =>
               setDeleteDialog({
@@ -167,7 +181,7 @@ function CredentialsBulkBar({
               })
             }
           >
-            <TrashSolidIcon className="mr-1.5 h-4 w-4" />
+            <TrashSolidIcon className="mr-1.5 h-4 w-4 max-md:hidden" />
             Delete
           </Button>
         </AdminOnlyTooltip>
