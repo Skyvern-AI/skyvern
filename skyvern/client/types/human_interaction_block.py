@@ -6,6 +6,7 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel, update_forward_refs
+from .email_body_format import EmailBodyFormat
 from .human_interaction_block_data_schema import HumanInteractionBlockDataSchema
 from .human_interaction_block_parameters_item import HumanInteractionBlockParametersItem
 from .output_parameter import OutputParameter
@@ -45,7 +46,9 @@ class HumanInteractionBlock(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -70,6 +73,7 @@ class HumanInteractionBlock(UniversalBaseModel):
     recipients: typing.Optional[typing.List[str]] = None
     subject: typing.Optional[str] = None
     body: typing.Optional[str] = None
+    body_format: typing.Optional[EmailBodyFormat] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

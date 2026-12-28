@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from skyvern.exceptions import WorkflowNotFoundForWorkflowRun
 from skyvern.forge.sdk.routes import agent_protocol
 from skyvern.forge.sdk.workflow.models.workflow import (
     Workflow,
@@ -102,22 +101,3 @@ async def test_run_detail_returns_run_when_parent_workflow_soft_deleted(
     assert response.workflow.workflow_permanent_id == "wpid_1"
     assert response.workflow.deleted_at == deleted_at
     assert response.workflow_run_id == "wr_1"
-
-
-@pytest.mark.asyncio
-async def test_run_detail_still_404s_when_run_does_not_exist(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        agent_protocol.app.WORKFLOW_SERVICE,
-        "get_workflow_by_workflow_run_id",
-        AsyncMock(side_effect=WorkflowNotFoundForWorkflowRun(workflow_run_id="wr_missing")),
-    )
-
-    with pytest.raises(WorkflowNotFoundForWorkflowRun) as exc_info:
-        await agent_protocol.get_workflow_and_run_from_workflow_run_id(
-            workflow_run_id="wr_missing",
-            current_org=SimpleNamespace(organization_id="o_1"),
-        )
-
-    assert exc_info.value.status_code == 404

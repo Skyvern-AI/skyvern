@@ -4,33 +4,37 @@ import copy
 import io
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 import filetype
 import json_repair
 import litellm
 import structlog
+from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from PIL import Image
 
-from skyvern.constants import MAX_IMAGE_BLOCKS
+from skyvern.constants import MAX_DECODED_IMAGE_PIXELS, MAX_IMAGE_BLOCKS, MAX_TOTAL_DECODED_IMAGE_PIXELS
+from skyvern.forge.log_redaction import llm_response_log_metadata  # noqa: F401
 from skyvern.forge.sdk.api.llm import commentjson
 from skyvern.forge.sdk.api.llm.exceptions import (
     EmptyLLMResponseError,
     InvalidLLMResponseFormat,
     InvalidLLMResponseType,
     LLMOutputTruncatedError,
+    cause_type_name,
 )
+from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
 
 LOG = structlog.get_logger()
 
 _PASS_THROUGH_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
-# A file under the upload cap can still decode to hundreds of megapixels, which RGBA conversion
-# would expand to gigabytes in the worker process.
-_MAX_DECODED_IMAGE_PIXELS = 25_000_000
 _MAX_DECODED_IMAGE_FRAMES = MAX_IMAGE_BLOCKS
-# Keep the frame cap as the limiting guard for roughly 4 MP fax pages.
-_MAX_TOTAL_DECODED_IMAGE_PIXELS = _MAX_DECODED_IMAGE_FRAMES * 4_000_000
+
+GPT_ROUTE_PREFIXES = ("openai/responses/", "azure/responses/", "openai/", "azure/")
+_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?:-|$)")
 
 
 def is_anthropic_model(model: str) -> bool:
@@ -45,6 +49,44 @@ def uses_only_anthropic_models(llm_config: LLMConfig | LLMRouterConfig) -> bool:
     if isinstance(llm_config, LLMConfig):
         return is_anthropic_model(llm_config.model_name)
     return all(is_anthropic_model(deployment.litellm_params["model"]) for deployment in llm_config.model_list)
+
+
+def gpt_cache_model(model: str) -> str | None:
+    """The bare name of a GPT-5.6 or later model, which caches a prompt only up to a mark; None for any other."""
+    normalized = model.lower()
+    for prefix in GPT_ROUTE_PREFIXES:
+        if normalized.startswith(prefix):
+            normalized = normalized.removeprefix(prefix)
+            break
+    version = _GPT_VERSION.match(normalized)
+    if version is None or (int(version[1]), int(version[2] or 0)) < (5, 6):
+        return None
+    return normalized
+
+
+def _reaches_openai_itself(api_base: str | None) -> bool:
+    # A gateway may refuse the marks, and litellm also takes its address from OPENAI_BASE_URL or OPENAI_API_BASE.
+    return urlsplit(OpenAIGPTConfig.get_api_base(api_base) or "").hostname == "api.openai.com"
+
+
+def _caches_up_to_a_mark(model: str, params: Mapping[str, Any], model_info: Mapping[str, Any]) -> bool:
+    if model.startswith("azure/"):
+        # The route holds a deployment name, which does not have to match the model behind it.
+        served = model_info.get("model_name") or model_info.get("base_model") or ""
+        # Behind Azure's chat API, the GPT-5.6 deployments have not been tried with the marks.
+        return model.startswith("azure/responses/") and gpt_cache_model(served) is not None
+    return gpt_cache_model(model) is not None and _reaches_openai_itself(params.get("api_base"))
+
+
+def takes_openai_cache_marks(llm_config: LLMConfig | LLMRouterConfig) -> bool:
+    """Whether every deployment is a GPT-5.6 or later model at OpenAI or on Azure's Responses API."""
+    if isinstance(llm_config, LLMConfig):
+        params = llm_config.litellm_params or {}
+        return _caches_up_to_a_mark(llm_config.model_name, params, params.get("model_info") or {})
+    return all(
+        _caches_up_to_a_mark(deployment.litellm_params["model"], deployment.litellm_params, deployment.model_info)
+        for deployment in llm_config.model_list
+    )
 
 
 def is_image_message(message: dict[str, Any]) -> bool:
@@ -84,11 +126,11 @@ def _reencode_llm_image_as_png(image: bytes, media_type: str) -> tuple[str, byte
                         refusal = "it stores more than 8 bits per channel"
                         break
                     frame_pixels = decoded.width * decoded.height
-                    if frame_pixels > _MAX_DECODED_IMAGE_PIXELS:
-                        refusal = f"it decodes to more than {_MAX_DECODED_IMAGE_PIXELS} pixels"
+                    if frame_pixels > MAX_DECODED_IMAGE_PIXELS:
+                        refusal = f"it decodes to more than {MAX_DECODED_IMAGE_PIXELS} pixels"
                         break
-                    if total_pixels + frame_pixels > _MAX_TOTAL_DECODED_IMAGE_PIXELS:
-                        refusal = f"it decodes to more than {_MAX_TOTAL_DECODED_IMAGE_PIXELS} pixels across frames"
+                    if total_pixels + frame_pixels > MAX_TOTAL_DECODED_IMAGE_PIXELS:
+                        refusal = f"it decodes to more than {MAX_TOTAL_DECODED_IMAGE_PIXELS} pixels across frames"
                         break
                     total_pixels += frame_pixels
                     buffer = io.BytesIO()
@@ -158,6 +200,7 @@ async def llm_messages_builder_with_history(
     screenshots: list[bytes] | None = None,
     message_history: list[dict[str, Any]] | None = None,
     message_pattern: str = "openai",
+    image_prune_batch: int = 1,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     if message_history:
@@ -211,6 +254,9 @@ async def llm_messages_builder_with_history(
     )
     images_to_delete = history_image_count + current_image_count - MAX_IMAGE_BLOCKS
     if images_to_delete > 0:
+        # Dropping the oldest image changes the prompt prefix and voids the provider's prompt cache from that
+        # point on, so a batch > 1 drops extra images at once to keep the prefix stable for the next steps.
+        images_to_delete = min(history_image_count, images_to_delete + image_prune_batch - 1)
         new_messages = []
         for message in messages:
             blocks = message.get("content")
@@ -277,13 +323,16 @@ def _reassemble_list_response(response: list[Any], allow_action_list_wrap: bool)
     return None
 
 
-def llm_response_log_metadata(response: Any) -> dict[str, str | int]:
-    """Return content-free metadata suitable for logging an LLM response."""
-    metadata: dict[str, str | int] = {"response_type": type(response).__name__}
-    if isinstance(response, dict):
-        metadata["response_keys_count"] = len(response)
-    elif isinstance(response, (list, str)):
-        metadata["response_length"] = len(response)
+def llm_prompt_log_metadata(prompt: str) -> dict[str, int]:
+    """Return content-free metadata suitable for logging an LLM prompt."""
+    return {"prompt_length": len(prompt)}
+
+
+def llm_error_log_metadata(error: BaseException) -> dict[str, str]:
+    """Return content-free metadata suitable for logging an LLM call error."""
+    metadata = exception_log_fields(error)
+    if (cause_name := cause_type_name(error)) is not None:
+        metadata["cause_type"] = cause_name
     return metadata
 
 

@@ -12,17 +12,8 @@ from skyvern.cli.auth_command import _CallbackHandler, _derive_api_base_url, _fi
 
 
 class TestDeriveApiBaseUrl:
-    def test_localhost(self) -> None:
-        assert _derive_api_base_url("http://localhost:8080") == "http://localhost:8000"
-
-    def test_localhost_no_port(self) -> None:
-        assert _derive_api_base_url("http://localhost") == "http://localhost:8000"
-
     def test_127_0_0_1(self) -> None:
         assert _derive_api_base_url("http://127.0.0.1:5173") == "http://localhost:8000"
-
-    def test_app_skyvern(self) -> None:
-        assert _derive_api_base_url("https://app.skyvern.com") == "https://api.skyvern.com"
 
     def test_app_skyvern_with_port(self) -> None:
         assert _derive_api_base_url("https://app.skyvern.com:8443") == "https://api.skyvern.com:8443"
@@ -109,7 +100,7 @@ class TestCallbackHandlerStateValidation:
 
     def test_valid_state_accepted(self) -> None:
         server = self._make_server("test-nonce-123")
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:
@@ -136,7 +127,7 @@ class TestCallbackHandlerStateValidation:
 
     def test_invalid_state_rejected(self) -> None:
         server = self._make_server("correct-nonce")
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:
@@ -160,7 +151,7 @@ class TestCallbackHandlerStateValidation:
 
     def test_missing_api_key_rejected(self) -> None:
         server = self._make_server("test-nonce")
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:

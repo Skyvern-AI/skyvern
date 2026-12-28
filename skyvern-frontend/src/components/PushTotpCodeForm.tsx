@@ -2,6 +2,10 @@ import { type FormEventHandler, useEffect, useMemo, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { getClient } from "@/api/AxiosClient";
 import { OtpType, type OtpType as OtpTypeValue } from "@/api/types";
+import {
+  usePushTotpDraft,
+  type PushTotpDraft,
+} from "@/components/usePushTotpDraft";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -30,6 +34,8 @@ type Props = {
   defaultTaskId?: string | null;
   fixedOtpType?: OtpTypeValue;
   showAdvancedFields?: boolean;
+  /** Typed values held by the parent, so they outlive this mount. */
+  draft?: PushTotpDraft;
   onOtpTypeChange?: (otpType: OtpTypeValue) => void;
   onSuccess?: () => void;
 };
@@ -45,18 +51,32 @@ function PushTotpCodeForm({
   defaultTaskId,
   fixedOtpType,
   showAdvancedFields = false,
+  draft,
   onOtpTypeChange,
   onSuccess,
 }: Props) {
-  const [identifier, setIdentifier] = useState(defaultIdentifier?.trim() ?? "");
-  const [content, setContent] = useState("");
-  const [workflowRunId, setWorkflowRunId] = useState(
-    defaultWorkflowRunId?.trim() ?? "",
-  );
-  const [workflowId, setWorkflowId] = useState(defaultWorkflowId?.trim() ?? "");
-  const [taskId, setTaskId] = useState(defaultTaskId?.trim() ?? "");
-  const [otpType, setOtpType] = useState<OtpTypeValue>(OtpType.Totp);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const ownDraft = usePushTotpDraft({
+    identifier: defaultIdentifier,
+    workflowRunId: defaultWorkflowRunId,
+    workflowId: defaultWorkflowId,
+    taskId: defaultTaskId,
+  });
+  const {
+    identifier,
+    setIdentifier,
+    content,
+    setContent,
+    workflowRunId,
+    setWorkflowRunId,
+    workflowId,
+    setWorkflowId,
+    taskId,
+    setTaskId,
+    otpType,
+    setOtpType,
+    advancedOpen,
+    setAdvancedOpen,
+  } = draft ?? ownDraft;
   const [contentError, setContentError] = useState<string | null>(null);
   const effectiveOtpType = fixedOtpType ?? otpType;
   const isMagicLink = effectiveOtpType === OtpType.MagicLink;
@@ -73,7 +93,7 @@ function PushTotpCodeForm({
     ) {
       setIdentifier(defaultIdentifier.trim());
     }
-  }, [defaultIdentifier, identifier]);
+  }, [defaultIdentifier, identifier, setIdentifier]);
 
   useEffect(() => {
     if (
@@ -83,7 +103,7 @@ function PushTotpCodeForm({
     ) {
       setWorkflowRunId(defaultWorkflowRunId.trim());
     }
-  }, [defaultWorkflowRunId, workflowRunId]);
+  }, [defaultWorkflowRunId, workflowRunId, setWorkflowRunId]);
 
   useEffect(() => {
     if (
@@ -93,7 +113,7 @@ function PushTotpCodeForm({
     ) {
       setWorkflowId(defaultWorkflowId.trim());
     }
-  }, [defaultWorkflowId, workflowId]);
+  }, [defaultWorkflowId, workflowId, setWorkflowId]);
 
   useEffect(() => {
     if (
@@ -103,7 +123,7 @@ function PushTotpCodeForm({
     ) {
       setTaskId(defaultTaskId.trim());
     }
-  }, [defaultTaskId, taskId]);
+  }, [defaultTaskId, taskId, setTaskId]);
 
   const trimmedIdentifier = useMemo(() => identifier.trim(), [identifier]);
   const trimmedContent = useMemo(() => content.trim(), [content]);

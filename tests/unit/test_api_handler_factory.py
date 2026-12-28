@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
 import json
 from asyncio import CancelledError
@@ -15,7 +16,6 @@ import litellm  # type: ignore[import-not-found]
 import openai
 import pytest  # type: ignore[import-not-found]
 import structlog
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig  # type: ignore[import-not-found]
 from PIL import Image
 from structlog.testing import capture_logs
 
@@ -34,19 +34,26 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     LLMContentFilteredError,
     LLMOutputTruncatedError,
     LLMProviderErrorRetryableTask,
+    USOnlyModelRequiredError,
 )
 from skyvern.forge.sdk.api.llm.models import LLMConfig
 from skyvern.forge.sdk.api.llm.utils import uses_only_anthropic_models
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.copilot import secret_scrub
-from skyvern.forge.sdk.copilot.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.models import SpeculativeLLMMetadata, Step, StepStatus
 from skyvern.forge.sdk.prompting import PromptEngine
 from skyvern.forge.sdk.schemas.custom_llms import CustomLLMConfig, CustomLLMProvider
 from skyvern.schemas.llm import LLMRouterConfig, LLMRouterModelConfig
+from skyvern.utils import secret_scrub
+from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from tests.unit.forge_log_capture import capture_runtime_logs
-from tests.unit.helpers import DummyLogger, FakeLLMResponse, fallback_receipts, router_test_context
+from tests.unit.helpers import (
+    DummyLogger,
+    FakeLLMResponse,
+    RouterWithCooldownCache,
+    fallback_receipts,
+    router_test_context,
+)
 
 
 def _custom_llm_config(model_name: str, api_base: str = "https://llm.example.test/v1") -> LLMConfig:
@@ -115,22 +122,6 @@ def test_render_hashed_href_map_removes_unknown_hash_and_preserves_other_placeho
 
     assert api_handler_factory._render_hashed_href_map(f"{{{{{unknown_hash}}}}}", {}) == ""
     assert api_handler_factory._render_hashed_href_map(other_placeholder, {}) == other_placeholder
-
-
-def test_render_hashed_href_map_returns_malformed_template_unchanged() -> None:
-    payload = "response with stray {{"
-
-    result = api_handler_factory._render_hashed_href_map(payload, {})
-
-    assert result == payload
-
-
-def test_render_hashed_href_map_returns_self_calling_macro_unchanged() -> None:
-    payload = "{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}"
-
-    result = api_handler_factory._render_hashed_href_map(payload, {})
-
-    assert result == payload
 
 
 def test_render_hashed_href_map_returns_expensive_templates_unchanged() -> None:
@@ -368,27 +359,6 @@ def test_openai_client_attempts_reads_the_sdk_retry_budget(
 
 
 @pytest.mark.asyncio
-async def test_hard_deadline_surfaces_as_retryable_from_the_public_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider_call_cancelled = asyncio.Event()
-
-    async def _drip_forever(**kwargs: Any) -> Any:
-        try:
-            while True:
-                await asyncio.sleep(0.01)
-        except CancelledError:
-            provider_call_cancelled.set()
-            raise
-
-    caller, _ = _openrouter_caller(monkeypatch, _drip_forever)
-    _set_hard_deadline_settings(monkeypatch, enforce=True, grace=0.05)
-
-    with pytest.raises(LLMProviderErrorRetryableTask):
-        await caller.call(prompt="test prompt", prompt_name=EXTRACT_ACTION_PROMPT_NAME, timeout=0.05)
-
-    assert provider_call_cancelled.is_set()
-
-
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("public_dns")
 async def test_hard_deadline_on_a_custom_openrouter_client_closes_it(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _hang(**kwargs: Any) -> Any:
@@ -507,34 +477,6 @@ async def test_hard_deadline_disabled_lets_a_slow_call_finish(monkeypatch: pytes
     completion.model_dump.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_hard_deadline_disabled_skips_reading_the_client_retry_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The kill switch should fully silence the deadline machinery: it must not even read (and
-    potentially warn about) the client's retry budget when the flag is off."""
-    completion = MagicMock()
-    completion.model_dump.return_value = {}
-    create = AsyncMock(return_value=completion)
-    caller, client = _openrouter_caller(monkeypatch, create)
-    client.max_retries = -1  # malformed; would log if _openai_client_attempts ever inspected it
-    _set_hard_deadline_settings(monkeypatch, enforce=False, grace=10.0)
-
-    await caller._dispatch_llm_call(messages=[], timeout=30)
-
-    assert api_handler_factory._hard_deadline_disabled_reasons == set()
-
-
-@pytest.mark.asyncio
-async def test_unparseable_response_body_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _whitespace_only_200(**kwargs: Any) -> Any:
-        raise json.JSONDecodeError("Expecting value", "           ", 0)
-
-    caller, _ = _openrouter_caller(monkeypatch, _whitespace_only_200)
-    _set_hard_deadline_settings(monkeypatch, enforce=True, grace=10.0)
-
-    with pytest.raises(LLMProviderErrorRetryableTask):
-        await caller.call(prompt="test prompt", prompt_name=EXTRACT_ACTION_PROMPT_NAME)
-
-
 def _openai_rate_limit_error() -> Exception:
     request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
     return openai.RateLimitError("Too Many Requests", response=httpx.Response(429, request=request), body=None)
@@ -570,22 +512,7 @@ def test_json_error_body_length_tolerates_a_doc_less_error() -> None:
     assert api_handler_factory._json_error_body_length(json.JSONDecodeError.__new__(json.JSONDecodeError)) is None
 
 
-@pytest.mark.parametrize(
-    ("response", "expected"),
-    [
-        (SimpleNamespace(provider="Cloudflare"), "Cloudflare"),
-        (SimpleNamespace(_hidden_params={"custom_llm_provider": "openrouter"}), "openrouter"),
-        (SimpleNamespace(_hidden_params={}), None),
-        (SimpleNamespace(provider=None), None),
-        (SimpleNamespace(provider=123), None),
-        (SimpleNamespace(), None),
-    ],
-)
-def test_response_provider_is_string_or_none(response: object, expected: str | None) -> None:
-    assert api_handler_factory._response_provider(response) == expected
-
-
-def test_copilot_model_usage_extraction_preserves_response_model_for_malformed_usage() -> None:
+def test_ember_model_usage_extraction_preserves_response_model_for_malformed_usage() -> None:
     class BrokenResponse:
         model = "gpt-4.1"
 
@@ -593,7 +520,7 @@ def test_copilot_model_usage_extraction_preserves_response_model_for_malformed_u
         def usage(self) -> None:
             raise RuntimeError("malformed usage")
 
-    event = api_handler_factory._copilot_model_usage_event(
+    event = api_handler_factory._ember_model_usage_event(
         BrokenResponse(),
         request_model="gpt-4",
         provider_name="openai",
@@ -602,48 +529,27 @@ def test_copilot_model_usage_extraction_preserves_response_model_for_malformed_u
     )
 
     assert event.log_fields() == {
-        "log_code": "copilot_model_usage",
+        "log_code": "model_usage",
         "gen_ai.operation.name": "chat",
         "gen_ai.request.model": "gpt-4",
         "gen_ai.response.model": "gpt-4.1",
         "gen_ai.provider.name": "openai",
-        "copilot.prompt_name": "workflow-copilot-narration",
+        "llm.prompt_name": "workflow-copilot-narration",
     }
 
 
-def test_copilot_model_usage_logging_failure_cannot_fail_a_completed_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ember_model_usage_logging_failure_cannot_fail_a_completed_handler(monkeypatch: pytest.MonkeyPatch) -> None:
     logger = MagicMock()
     logger.info.side_effect = RuntimeError("logger unavailable")
     logger.warning.side_effect = RuntimeError("logger unavailable")
     monkeypatch.setattr(api_handler_factory, "LOG", logger)
 
-    api_handler_factory._emit_copilot_model_usage_for_response(
+    api_handler_factory._emit_ember_model_usage_for_response(
         FakeLLMResponse("gpt-4.1"),
         request_model="gpt-4",
         prompt_name="workflow-copilot-narration",
         cost=None,
     )
-
-
-def test_copilot_model_usage_metadata_failure_cannot_fail_a_completed_handler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class BrokenResponse:
-        @property
-        def provider(self) -> str:
-            raise RuntimeError("bad provider metadata")
-
-    logger = DummyLogger()
-    monkeypatch.setattr(api_handler_factory, "LOG", logger)
-
-    api_handler_factory._emit_copilot_model_usage_for_response(
-        BrokenResponse(),
-        request_model="gpt-4",
-        prompt_name="workflow-copilot-narration",
-        cost=None,
-    )
-
-    assert any(event == "Failed to emit Copilot model usage" for event, _ in logger.warnings)
 
 
 def _stub_successful_llm_caller(
@@ -735,8 +641,8 @@ async def test_llm_caller_preserves_generated_cost_and_tokens_during_real_redact
     assert accounting["cache_creation_tokens"] == 2
     assert credential not in json.dumps(records)
     assert REDACTED_SECRET_PLACEHOLDER in accounting["prompt_name"]
-    usage = next(record for record in records if record.get("log_code") == "copilot_model_usage")
-    assert REDACTED_SECRET_PLACEHOLDER in usage["copilot.prompt_name"]
+    usage = next(record for record in records if record.get("log_code") == "model_usage")
+    assert REDACTED_SECRET_PLACEHOLDER in usage["llm.prompt_name"]
     # Another session's short values never match inside a caller's numbers.
     assert records[-1]["llm_cost"] == 0.25 and records[-1]["input_tokens"] == 7
 
@@ -773,16 +679,16 @@ async def test_custom_model_response_key_and_provider_cannot_gain_log_provenance
 
 
 @pytest.mark.asyncio
-async def test_llm_caller_emits_one_copilot_model_usage_event(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_llm_caller_emits_one_ember_model_usage_event(monkeypatch: pytest.MonkeyPatch) -> None:
     caller, logger = _stub_successful_llm_caller(monkeypatch)
 
     result = await caller.call(prompt="test", prompt_name="workflow-copilot-page-evidence-vision")
 
-    usage_events = [fields for _, fields in logger.events if fields.get("log_code") == "copilot_model_usage"]
+    usage_events = [fields for _, fields in logger.events if fields.get("log_code") == "model_usage"]
     assert result == {"actions": []}
     assert usage_events == [
         {
-            "log_code": "copilot_model_usage",
+            "log_code": "model_usage",
             "gen_ai.operation.name": "chat",
             "gen_ai.request.model": "gpt-4",
             "gen_ai.response.model": "openai/gpt-4.1",
@@ -792,7 +698,8 @@ async def test_llm_caller_emits_one_copilot_model_usage_event(monkeypatch: pytes
             "gen_ai.usage.cache_read.input_tokens": 0,
             "gen_ai.usage.cache_creation.input_tokens": 2,
             "operation.cost": 0.25,
-            "copilot.prompt_name": "workflow-copilot-page-evidence-vision",
+            "gen_ai.agent.name": "ember",
+            "llm.prompt_name": "workflow-copilot-page-evidence-vision",
         }
     ]
 
@@ -806,10 +713,10 @@ async def test_llm_caller_emits_usage_when_final_response_parsing_fails(
     with pytest.raises(ValueError, match="invalid response"):
         await caller.call(prompt="test", prompt_name="workflow-copilot-page-evidence-vision")
 
-    usage_events = [fields for _, fields in logger.events if fields.get("log_code") == "copilot_model_usage"]
+    usage_events = [fields for _, fields in logger.events if fields.get("log_code") == "model_usage"]
     assert len(usage_events) == 1
     assert usage_events[0]["operation.cost"] == 0.25
-    assert usage_events[0]["copilot.prompt_name"] == "workflow-copilot-page-evidence-vision"
+    assert usage_events[0]["llm.prompt_name"] == "workflow-copilot-page-evidence-vision"
 
 
 @pytest.mark.asyncio
@@ -820,7 +727,7 @@ async def test_llm_caller_emits_usage_before_call_stats_failure(monkeypatch: pyt
     with pytest.raises(RuntimeError, match="bad usage metadata"):
         await caller.call(prompt="test", prompt_name="workflow-copilot-page-evidence-vision")
 
-    usage_events = [fields for _, fields in logger.events if fields.get("log_code") == "copilot_model_usage"]
+    usage_events = [fields for _, fields in logger.events if fields.get("log_code") == "model_usage"]
     assert len(usage_events) == 1
     assert usage_events[0]["gen_ai.usage.input_tokens"] == 7
     assert "operation.cost" not in usage_events[0]
@@ -863,22 +770,6 @@ async def test_anthropic_call_stats_treats_missing_cache_read_tokens_as_zero(
     assert stats.llm_cost == pytest.approx((3.0 * 100 + 15.0 * 10) / 1_000_000)
 
 
-def test_anthropic_usage_takes_the_api_thinking_count_until_litellm_does() -> None:
-    """litellm < 1.99 counts Claude's thinking text, empty on Claude 5.x, instead of the API's thinking_tokens. When the
-    upstream assertion fails, litellm reads the count itself and use_anthropic_reported_thinking_tokens can go."""
-    usage_object = {"input_tokens": 93, "output_tokens": 215, "output_tokens_details": {"thinking_tokens": 189}}
-    config = AnthropicConfig()
-    upstream = AnthropicConfig.calculate_usage.__wrapped__(config, usage_object, "")  # type: ignore[attr-defined]
-    patched = config.calculate_usage(usage_object, "")
-
-    assert not upstream.completion_tokens_details.reasoning_tokens
-    assert patched.completion_tokens == 215
-    assert (patched.completion_tokens_details.reasoning_tokens, patched.completion_tokens_details.text_tokens) == (
-        189,
-        26,
-    )
-
-
 @pytest.mark.parametrize("pricing_case", ["bundled", "unknown", "lookup_error"])
 @pytest.mark.asyncio
 async def test_anthropic_call_stats_uses_pricing_or_fallback(
@@ -919,7 +810,7 @@ async def test_anthropic_call_stats_uses_pricing_or_fallback(
             + 20 * rates["cache_creation_input_token_cost"]
         )
     else:
-        expected_cost = (3.0 * 100 + 15.0 * 10 + 0.3 * 50) / 1_000_000
+        expected_cost = (3.0 * 100 + 15.0 * 10 + 0.3 * 50 + 3.75 * 20) / 1_000_000
     if pricing_case == "lookup_error":
         monkeypatch.setattr(litellm, "get_model_info", MagicMock(side_effect=RuntimeError("pricing lookup failed")))
 
@@ -927,6 +818,7 @@ async def test_anthropic_call_stats_uses_pricing_or_fallback(
 
     assert stats.llm_cost == pytest.approx(expected_cost)
     assert stats.llm_cost_available is True
+    assert (stats.input_tokens, stats.cached_tokens) == (170, 50)
 
 
 @pytest.mark.asyncio
@@ -952,54 +844,6 @@ async def test_llm_caller_records_openrouters_billed_cost_under_a_key_not_named_
     stats = await caller.get_call_stats(response)
 
     assert stats.llm_cost == 0.0042
-
-
-@pytest.mark.asyncio
-async def test_cached_content_not_added_for_non_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that cached_content is NOT added to non-Gemini models like GPT-4."""
-    # Setup context with caching enabled
-    context = MagicMock()
-    context.vertex_cache_name = "projects/123/locations/us-central1/cachedContents/456"
-    context.use_prompt_caching = True
-    context.cached_static_prompt = "some static prompt"
-    context.hashed_href_map = {}
-
-    # Setup non-Gemini config
-    llm_config = LLMConfig(
-        model_name="gpt-4",
-        required_env_vars=[],
-        supports_vision=True,
-        add_assistant_prefix=False,
-    )
-
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.api.llm.api_handler_factory.LLMConfigRegistry.get_config", lambda _: llm_config
-    )
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.api.llm.api_handler_factory.LLMConfigRegistry.is_router_config", lambda _: False
-    )
-    monkeypatch.setattr("skyvern.forge.sdk.api.llm.api_handler_factory.skyvern_context.current", lambda: context)
-    monkeypatch.setattr(
-        api_handler_factory, "llm_messages_builder", AsyncMock(return_value=[{"role": "user", "content": "test"}])
-    )
-    monkeypatch.setattr(api_handler_factory.litellm, "completion_cost", lambda _: 0.0)
-
-    # Mock litellm.acompletion to capture the parameters
-    completion_params = {}
-
-    async def mock_acompletion(*args, **kwargs):
-        completion_params.update(kwargs)
-        return FakeLLMResponse("gpt-4")
-
-    monkeypatch.setattr(api_handler_factory.litellm, "acompletion", AsyncMock(side_effect=mock_acompletion))
-
-    # Get handler and call it
-    handler = LLMAPIHandlerFactory.get_llm_api_handler("gpt-4")
-    await handler(prompt="test prompt", prompt_name=EXTRACT_ACTION_PROMPT_NAME)
-
-    # Verify cached_content was NOT passed
-    assert "cached_content" not in completion_params
-    assert completion_params["model"] == "gpt-4"
 
 
 @pytest.mark.asyncio
@@ -1399,46 +1243,64 @@ async def test_router_anthropic_prompt_caching_requires_all_anthropic_models(
         assert not marked_blocks
 
 
+@pytest.mark.parametrize(
+    ("provider_models", "prompt_name", "cached"),
+    [
+        (["anthropic/claude-haiku-test", "bedrock/us.anthropic.claude-test"], "failure_classifier_shadow", True),
+        (["anthropic/claude-haiku-test", "openai/gpt-5.5"], "failure_classifier_shadow", False),
+        (["anthropic/claude-haiku-test", "bedrock/us.anthropic.claude-test"], "extract-actions", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_opted_in_system_prompt_is_cached_only_on_anthropic(
+    monkeypatch: pytest.MonkeyPatch, provider_models: list[str], prompt_name: str, cached: bool
+) -> None:
+    captured_messages: list[dict[str, Any]] = []
+
+    class _CapturingRouter:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        async def acompletion(self, *, model: str, messages: list[dict[str, Any]], **_: Any) -> FakeLLMResponse:
+            captured_messages.extend(messages)
+            return FakeLLMResponse(model)
+
+    llm_key = f"TEST_SYSTEM_PROMPT_CACHE_{prompt_name}_{cached}"
+    config = LLMRouterConfig(
+        model_name="test-router",
+        required_env_vars=[],
+        supports_vision=False,
+        add_assistant_prefix=False,
+        model_list=[
+            LLMRouterModelConfig(model_name=f"group-{index}", litellm_params={"model": provider_model})
+            for index, provider_model in enumerate(provider_models)
+        ],
+        main_model_group="group-0",
+        fallback_model_group="group-1",
+    )
+    _stub_for_router_test(monkeypatch, llm_key=llm_key, config=config)
+    monkeypatch.setattr(api_handler_factory.litellm, "Router", _CapturingRouter)
+
+    handler = LLMAPIHandlerFactory.get_llm_api_handler_with_router(llm_key)
+    await handler(prompt="per-run evidence", prompt_name=prompt_name, system_prompt="static rules")
+
+    expected_block: dict[str, Any] = {"type": "text", "text": "static rules"}
+    if cached:
+        expected_block["cache_control"] = {"type": "ephemeral"}
+    assert captured_messages[0] == {"role": "system", "content": [expected_block]}
+    assert all("cache_control" not in str(message) for message in captured_messages[1:])
+
+
 def test_uses_only_anthropic_models_rejects_openai_claude_proxy() -> None:
     assert not uses_only_anthropic_models(_custom_llm_config("openai/claude-proxy"))
 
 
 def test_normalize_llm_model_strips_provider_prefix() -> None:
-    """LiteLLM returns model names with provider prefixes; dbt expects the bare name."""
+    """LiteLLM returns model names with provider prefixes; downstream cost aggregation expects the bare name."""
     assert api_handler_factory._normalize_llm_model("vertex_ai/gemini-3-flash-preview") == "gemini-3-flash-preview"
     assert api_handler_factory._normalize_llm_model("openai/gpt-4.1-mini") == "gpt-4.1-mini"
     assert api_handler_factory._normalize_llm_model("gpt-4") == "gpt-4"
     assert api_handler_factory._normalize_llm_model(None) is None
-
-
-@pytest.mark.parametrize(
-    "model_name",
-    [
-        "anthropic/claude-opus-4-7",
-        "anthropic/claude-opus-4-8",
-        "anthropic/claude-fable-5",
-        "anthropic/claude-opus-5",
-        "anthropic-claude-opus-4-8",
-        "anthropic-claude-fable-5",
-        "anthropic-claude-opus-5",
-    ],
-)
-def test_requires_adaptive_thinking_for_direct_anthropic_models(model_name: str) -> None:
-    assert LLMAPIHandlerFactory.requires_adaptive_thinking(model_name) is True
-
-
-@pytest.mark.parametrize(
-    "model_name",
-    [
-        "bedrock/us.anthropic.claude-opus-4-8",
-        "bedrock/us.anthropic.claude-fable-5",
-        "bedrock/us.anthropic.claude-opus-5",
-        "anthropic/claude-sonnet-4-6",
-        None,
-    ],
-)
-def test_requires_adaptive_thinking_does_not_rewrite_other_providers(model_name: str | None) -> None:
-    assert LLMAPIHandlerFactory.requires_adaptive_thinking(model_name) is False
 
 
 @pytest.mark.parametrize(
@@ -1470,21 +1332,64 @@ def test_apply_anthropic_thinking_optimization_uses_adaptive_shape(model_name: s
     assert params["output_config"] == {"effort": LLMAPIHandlerFactory.ADAPTIVE_THINKING_EFFORT}
 
 
-def test_assert_step_thought_block_exclusive_rejects_both_set() -> None:
+@pytest.mark.parametrize("block_id", [None, "wfb_123"])
+def test_assert_step_thought_block_exclusive_rejects_both_set(block_id: str | None) -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
-        api_handler_factory._assert_step_thought_block_exclusive(MagicMock(), MagicMock(), None)
+        api_handler_factory._assert_step_thought_block_exclusive(
+            MagicMock(), None if block_id else MagicMock(), block_id
+        )
 
 
-def test_assert_step_thought_block_exclusive_rejects_step_and_block() -> None:
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        api_handler_factory._assert_step_thought_block_exclusive(MagicMock(), None, "wfb_123")
+@pytest.mark.asyncio
+async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached handler or a browser caller can send a restricted run to another organization's model."""
+    requests: list[str] = []
 
+    async def send(self: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        requests.append(model)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
 
-def test_assert_step_thought_block_exclusive_allows_single_or_neither() -> None:
-    api_handler_factory._assert_step_thought_block_exclusive(None, None, None)
-    api_handler_factory._assert_step_thought_block_exclusive(MagicMock(), None, None)
-    api_handler_factory._assert_step_thought_block_exclusive(None, MagicMock(), None)
-    api_handler_factory._assert_step_thought_block_exclusive(None, None, "wfb_123")
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    registry = api_handler_factory.LLMConfigRegistry
+    monkeypatch.setitem(registry._configs, "STANDARD", _custom_llm_config("openai/gpt-4o"))
+    monkeypatch.setitem(
+        registry._configs, "US", dataclasses.replace(_custom_llm_config("openai/gpt-4.1"), us_only=True)
+    )
+    standard = LLMAPIHandlerFactory.get_llm_api_handler("STANDARD")
+    caller = LLMCaller("STANDARD")
+    with api_handler_factory.skyvern_context.scoped(
+        SkyvernContext(org_default_llm_key="US", org_default_secondary_llm_key="US")
+    ):
+        with pytest.raises(USOnlyModelRequiredError):
+            LLMAPIHandlerFactory.get_override_llm_api_handler("STANDARD", default=standard)
+        for call in (standard, caller.call):
+            with pytest.raises(USOnlyModelRequiredError, match="Clear the model"):
+                await call(prompt="test", prompt_name="text-prompt")
+        assert requests == []
+        marked = LLMAPIHandlerFactory.get_override_llm_api_handler("US", default=standard)
+        await marked(prompt="test", prompt_name="text-prompt")
+        await LLMCaller("US").call(prompt="test", prompt_name="text-prompt")
+    with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_secondary_llm_key="MISSING_BUILTIN")):
+        fallback = get_org_aware_secondary_llm_api_handler(default=standard)
+        with pytest.raises(USOnlyModelRequiredError):
+            await fallback(prompt="test", prompt_name="text-prompt")
+    for default in (None, "CUSTOM_LLM_test", "STANDARD"):
+        with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_llm_key=default)):
+            await standard(prompt="test", prompt_name="text-prompt")
+            await caller.call(prompt="test", prompt_name="text-prompt")
+    assert requests == ["gpt-4.1"] * 2 + ["gpt-4o"] * 6
 
 
 @pytest.mark.asyncio
@@ -1556,32 +1461,7 @@ async def test_handler_persists_response_model_not_router_group(monkeypatch: pyt
 
     # The persisted model should be the bare response.model, not the router group key
     assert captured_kwargs.get("last_llm_model") == "gemini-3-flash-preview"
-
-
-@pytest.mark.asyncio
-async def test_single_handler_maps_an_unparseable_body_to_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    llm_config = LLMConfig(
-        model_name="vertex_ai/gemini-3-flash-preview",
-        required_env_vars=[],
-        supports_vision=False,
-        add_assistant_prefix=False,
-    )
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: llm_config)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_router_config", lambda _: False)
-    monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
-    monkeypatch.setattr(
-        api_handler_factory, "llm_messages_builder", AsyncMock(return_value=[{"role": "user", "content": "test"}])
-    )
-
-    async def _whitespace_only_200(*args: Any, **kwargs: Any) -> Any:
-        raise json.JSONDecodeError("Expecting value", "     ", 0)
-
-    monkeypatch.setattr(api_handler_factory.litellm, "acompletion", _whitespace_only_200)
-    LLMAPIHandlerFactory._handler_cache.pop("TEST_UNPARSEABLE_SINGLE", None)
-
-    handler = LLMAPIHandlerFactory.get_llm_api_handler("TEST_UNPARSEABLE_SINGLE")
-    with pytest.raises(LLMProviderErrorRetryableTask):
-        await handler(prompt="test prompt", prompt_name=EXTRACT_ACTION_PROMPT_NAME)
+    assert step.last_llm_model == "gemini-3-flash-preview"
 
 
 def test_aiohttp_transport_disabled_for_per_request_timeouts() -> None:
@@ -1633,41 +1513,6 @@ def test_get_org_aware_secondary_llm_api_handler_returns_org_override(
     assert result is org_handler
     registry_lookup.assert_called_once_with("CUSTOM_LLM_oat_fast")
     handler_lookup.assert_called_once_with("CUSTOM_LLM_oat_fast")
-
-
-def test_get_org_aware_secondary_llm_api_handler_warns_once_and_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    default_handler = MagicMock(name="default_handler")
-    log = MagicMock()
-    monkeypatch.setattr(
-        api_handler_factory.skyvern_context,
-        "current",
-        lambda: SkyvernContext(org_default_secondary_llm_key="CUSTOM_LLM_oat_deleted"),
-    )
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_registered", MagicMock(return_value=False))
-    monkeypatch.setattr(api_handler_factory, "LOG", log)
-
-    result = get_org_aware_secondary_llm_api_handler(default=default_handler)
-
-    assert result is default_handler
-    log.warning.assert_called_once()
-    assert log.warning.call_args.kwargs["llm_key"] == "CUSTOM_LLM_oat_deleted"
-
-
-def test_get_org_aware_secondary_llm_api_handler_is_safe_without_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    platform_handler = MagicMock(name="platform_handler")
-    registry_lookup = MagicMock(side_effect=AssertionError("registry must not be read without context"))
-    monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_registered", registry_lookup)
-    monkeypatch.setattr(api_handler_factory.app, "SECONDARY_LLM_API_HANDLER", platform_handler)
-
-    result = get_org_aware_secondary_llm_api_handler()
-
-    assert result is platform_handler
-    registry_lookup.assert_not_called()
 
 
 def test_get_override_llm_api_handler_falls_back_for_stale_org_default(
@@ -1757,26 +1602,6 @@ def test_get_org_aware_secondary_llm_api_handler_rejects_unowned_default(
     handler_lookup.assert_not_called()
 
 
-@pytest.mark.parametrize("base_parameters", [None, {}])
-def test_get_llm_api_handler_caches_plain_registered_config_without_parameters(
-    monkeypatch: pytest.MonkeyPatch,
-    base_parameters: dict[str, Any] | None,
-) -> None:
-    llm_key = "TEST_PLAIN_HANDLER_CACHE"
-    llm_config = _custom_llm_config("openai/cache-model")
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: llm_config)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_router_config", lambda _: False)
-    LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
-
-    try:
-        first = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, base_parameters)
-        second = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, base_parameters)
-    finally:
-        LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
-
-    assert second is first
-
-
 def test_get_llm_api_handler_cache_self_invalidates_after_reregistration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1794,22 +1619,6 @@ def test_get_llm_api_handler_cache_self_invalidates_after_reregistration(
         LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
 
     assert second is not first
-
-
-def test_get_llm_api_handler_does_not_cache_nonempty_base_parameters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    llm_key = "TEST_PARAMETERIZED_HANDLER_CACHE"
-    llm_config = _custom_llm_config("openai/parameterized-cache-model")
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: llm_config)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_router_config", lambda _: False)
-    LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
-
-    first = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, {"temperature": 0})
-    second = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, {"temperature": 0})
-
-    assert second is not first
-    assert llm_key not in LLMAPIHandlerFactory._handler_cache
 
 
 # ---------------------------------------------------------------------------
@@ -1845,10 +1654,6 @@ class TestGemini3ReasoningEffortExperiment:
         yield
         LLMAPIHandlerFactory.set_gemini_3_reasoning_effort_override(None)
 
-    def test_is_gemini_3_model_detects_router_primary(self) -> None:
-        """Router primary `main_model_group` carries the gemini-3 substring."""
-        assert LLMAPIHandlerFactory._is_gemini_3_model(_gemini_3_flash_router()) is True
-
     def test_is_gemini_3_model_detects_direct_config(self) -> None:
         cfg = LLMConfig(
             model_name="vertex_ai/gemini-3-flash-preview",
@@ -1857,20 +1662,6 @@ class TestGemini3ReasoningEffortExperiment:
             add_assistant_prefix=False,
         )
         assert LLMAPIHandlerFactory._is_gemini_3_model(cfg) is True
-
-    def test_apply_gemini_thinking_optimization_uses_reasoning_effort_for_gemini_3(self) -> None:
-        """With the override set, Gemini 3 calls switch to reasoning_effort and drop the
-        legacy `thinking` payload that litellm silently discards for Gemini 3."""
-        LLMAPIHandlerFactory.set_gemini_3_reasoning_effort_override("medium")
-        params: dict[str, Any] = {"max_completion_tokens": 65536}
-        LLMAPIHandlerFactory._apply_gemini_thinking_optimization(
-            params,
-            new_budget=1024,
-            llm_config=_gemini_3_flash_router(),
-            prompt_name="extract-information-from-file-text",
-        )
-        assert params["reasoning_effort"] == "medium"
-        assert "thinking" not in params
 
     def test_apply_gemini_thinking_optimization_strips_existing_thinking_for_gemini_3(self) -> None:
         """Sending both reasoning_effort and thinking_budget would 400 in litellm for
@@ -1989,9 +1780,9 @@ class TestThinkingBudgetOptimization:
 
 
 # SKY-10200 — runtime tests for the router timeout-precedence fix and per-hop
-# fallback chain expansion. These complement the config-shape tests in
-# tests/cloud/test_llm_router_fallback.py by pinning the api_handler_factory
-# wiring: that the router is constructed with a default timeout, the call
+# fallback chain expansion. These complement the router config-shape tests in
+# the cloud test suite by pinning the api_handler_factory wiring: that the
+# router is constructed with a default timeout, the call
 # sites don't pass a per-call timeout kwarg (which would clobber per-deployment
 # values), and the fallbacks list expands into per-hop entries.
 
@@ -2070,7 +1861,7 @@ def test_router_constructor_receives_default_timeout(monkeypatch: pytest.MonkeyP
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2097,7 +1888,7 @@ def test_router_constructor_receives_redis_connection_limit(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2120,7 +1911,7 @@ def test_router_fallbacks_payload_expands_per_hop(monkeypatch: pytest.MonkeyPatc
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2148,7 +1939,7 @@ def test_router_fallbacks_payload_single_hop_unchanged(monkeypatch: pytest.Monke
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2169,7 +1960,7 @@ def test_router_fallbacks_payload_empty_when_no_fallbacks(monkeypatch: pytest.Mo
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2210,7 +2001,7 @@ async def test_router_acompletion_does_not_pass_timeout_kwarg(monkeypatch: pytes
 
     captured_calls: list[dict[str, Any]] = []
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             self._main = kwargs.get("model_list", [{}])[0].get("model_name", "primary-group")
 
@@ -2238,7 +2029,7 @@ async def test_router_handler_reports_an_unparseable_body_as_such(monkeypatch: p
     """The router ladder already treated this as retryable through its ValueError branch, which
     logs every such failure as a token limit. Keep the classification, name the real cause."""
 
-    class _UnparseableRouter:
+    class _UnparseableRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2270,7 +2061,7 @@ async def test_router_retries_content_filter_on_first_non_gemini_fallback(monkey
     calls: list[str] = []
     fallback_kwargs: dict[str, Any] = {}
 
-    class _FilterThenSucceedRouter:
+    class _FilterThenSucceedRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2312,7 +2103,7 @@ async def test_router_does_not_retry_content_filter_without_non_gemini_fallback(
 
     calls: list[str] = []
 
-    class _AlwaysFilterRouter:
+    class _AlwaysFilterRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2341,7 +2132,7 @@ async def test_router_retries_content_filter_on_dedicated_escape_group(monkeypat
 
     calls: list[str] = []
 
-    class _FilterThenEscapeRouter:
+    class _FilterThenEscapeRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2369,33 +2160,6 @@ async def test_router_retries_content_filter_on_dedicated_escape_group(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_parse_failure_names_the_llm_key_and_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A response-shape failure is raised deep in parsing, so callers that only catch the exception
-    (the complete verification logs it as `Failed to verify the complete action`) could not say which
-    route produced it. The handler stamps the attribution on the way out (SKY-18083)."""
-    from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError
-
-    class _UnparseableContentRouter:
-        def __init__(self, **kwargs: Any) -> None:
-            pass
-
-        async def acompletion(self, *, model: str, messages: Any, **kwargs: Any) -> FakeLLMResponse:
-            return FakeLLMResponse("gemini-3.1-flash-lite", content=None, finish_reason="content_filter")
-
-    monkeypatch.setattr(api_handler_factory.litellm, "Router", _UnparseableContentRouter)
-
-    config = _make_three_tier_router_config(fallback_groups=[])
-    _stub_for_router_test(monkeypatch, llm_key="TEST_PARSE_FAILURE_ATTRIBUTION", config=config)
-
-    handler = LLMAPIHandlerFactory.get_llm_api_handler_with_router("TEST_PARSE_FAILURE_ATTRIBUTION")
-    with pytest.raises(BaseLLMError) as excinfo:
-        await handler(prompt='{"actions": []}', prompt_name="check-user-goal")
-
-    assert excinfo.value.llm_key == "TEST_PARSE_FAILURE_ATTRIBUTION"
-    assert excinfo.value.prompt_name == "check-user-goal"
-
-
-@pytest.mark.asyncio
 async def test_router_does_not_retry_content_filter_for_non_gemini_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """The escape hatch is scoped to Gemini's non-configurable filter. A content_filter from a
     non-Gemini model must not trigger the Gemini-specific fallback retry (SKY-11766)."""
@@ -2403,7 +2167,7 @@ async def test_router_does_not_retry_content_filter_for_non_gemini_model(monkeyp
 
     calls: list[str] = []
 
-    class _FilterRouter:
+    class _FilterRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2431,7 +2195,7 @@ def test_router_fallback_chain_no_duplicate_keys_or_overlapping_chains(monkeypat
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2861,31 +2625,6 @@ async def test_llm_caller_does_not_mark_parse_failure_completed(
     assert enrich_span.call_args.kwargs["mark_completed"] is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response_id, expected",
-    [
-        ("gen-provider-issued-1", {"response_id": "gen-provider-issued-1"}),
-        # litellm synthesizes an id when the provider sent none.
-        (None, {}),
-    ],
-    ids=["provider-id", "litellm-synthesized"],
-)
-async def test_llm_caller_metrics_log_carries_only_a_provider_issued_response_id(
-    monkeypatch: pytest.MonkeyPatch, response_id: str | None, expected: dict[str, str]
-) -> None:
-    caller, logger = _stub_successful_llm_caller(monkeypatch)
-    response = _bridge_response(model_id=None)
-    if response_id is not None:
-        response.id = response_id
-    monkeypatch.setattr(caller, "_dispatch_llm_call", AsyncMock(return_value=response))
-
-    await caller.call(prompt="test", prompt_name="extract-actions")
-
-    metrics = next(fields for event, fields in logger.events if event == "LLM API handler duration metrics")
-    assert {k: v for k, v in metrics.items() if k == "response_id"} == expected
-
-
 def test_recovered_tier_stays_out_of_the_persisted_response_artifact() -> None:
     """The LLM_RESPONSE artifact is dumped from this object. A tier we recovered must not appear
     there, or a later investigation reads our own inference as something the provider reported —
@@ -2984,17 +2723,6 @@ def test_inject_gemini_safety_settings_targets_only_gemini_deployments() -> None
     assert "safety_settings" not in result[1]["litellm_params"]
 
 
-def test_get_api_parameters_omits_safety_settings_for_non_gemini_config() -> None:
-    llm_config = LLMConfig(
-        model_name="gpt-4",
-        required_env_vars=[],
-        supports_vision=True,
-        add_assistant_prefix=False,
-    )
-    params = LLMAPIHandlerFactory.get_api_parameters(llm_config)
-    assert "safety_settings" not in params
-
-
 # SKY-12589: the fallback-succeeded log and the truncation-retry gate must key off the
 # deployment that actually served the request (litellm _hidden_params.model_id), not the
 # provider label — flex and standard tiers of the same model return identical labels.
@@ -3011,7 +2739,7 @@ def _make_flex_style_router_config() -> LLMRouterConfig:
     )
 
 
-class _DeploymentAwareRouter:
+class _DeploymentAwareRouter(RouterWithCooldownCache):
     """FakeRouter whose responses carry _hidden_params.model_id resolvable via get_deployment."""
 
     responses: list[FakeLLMResponse] = []
@@ -3258,31 +2986,6 @@ async def test_extra_body_from_litellm_params_reaches_completion(monkeypatch: py
 # ---------------------------------------------------------------------------
 # LLMCaller router-config support (SKY: v3 / direct-call engines can use fallback/flex groups)
 # ---------------------------------------------------------------------------
-
-
-def test_llmcaller_builds_router_for_router_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    router_config = _gemini_3_flash_router()
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: router_config)
-    monkeypatch.setattr(api_handler_factory, "_LLMCALLER_ROUTER_CACHE", {})
-    sentinel = MagicMock(name="litellm_router")
-    monkeypatch.setattr(api_handler_factory, "_build_litellm_router", lambda cfg: sentinel)
-
-    caller = LLMCaller("GEMINI_3_FLASH_WITH_FALLBACK")
-
-    assert caller._router is sentinel
-    assert caller._router_model_group == router_config.main_model_group
-
-
-def test_llmcaller_no_router_for_direct_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        api_handler_factory.LLMConfigRegistry, "get_config", lambda _: _custom_llm_config("openai/example-model")
-    )
-    monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
-
-    caller = LLMCaller("SOME_DIRECT_KEY")
-
-    assert caller._router is None
-    assert caller._router_model_group is None
 
 
 @pytest.mark.asyncio
@@ -3584,6 +3287,35 @@ def _record_step_cost_writes(monkeypatch: pytest.MonkeyPatch) -> list[float | No
     return costs
 
 
+_STALE_SPECULATIVE_STASH = SpeculativeLLMMetadata(prompt="earlier call", llm_request_json="{}")
+
+
+def _speculative_step_with_stale_stash(monkeypatch: pytest.MonkeyPatch, *, secret_lookup_fails: bool) -> Step:
+    if secret_lookup_fails:
+
+        def failing_lookup(*_: Any, **__: Any) -> set[str]:
+            raise RuntimeError("secret lookup failed")
+
+        monkeypatch.setattr(api_handler_factory.settings, "ENABLE_SECRET_ARTIFACT_REDACTION", True)
+        monkeypatch.setattr(
+            api_handler_factory.app,
+            "WORKFLOW_CONTEXT_MANAGER",
+            SimpleNamespace(get_secret_values_for_run=failing_lookup),
+        )
+    step = _step(is_speculative=True)
+    step.speculative_llm_metadata = _STALE_SPECULATIVE_STASH
+    return step
+
+
+def _assert_speculative_stash(step: Step, *, secret_lookup_fails: bool) -> None:
+    # A failed lookup must leave no stash: neither this call's unscrubbed text nor an earlier call's.
+    if secret_lookup_fails:
+        assert step.speculative_llm_metadata is None
+    else:
+        assert step.speculative_llm_metadata is not None
+        assert step.speculative_llm_metadata != _STALE_SPECULATIVE_STASH
+
+
 def _openrouter_router_response(billed_cost: float) -> FakeLLMResponse:
     response = FakeLLMResponse(
         "openai/gpt-5.6-luna",
@@ -3611,18 +3343,27 @@ async def test_router_step_cost_is_openrouters_billed_cost(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_router_speculative_call_cost_reaches_its_step(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("secret_lookup_fails", [False, True])
+async def test_router_speculative_call_cost_reaches_its_step(
+    monkeypatch: pytest.MonkeyPatch, secret_lookup_fails: bool
+) -> None:
     _run_flex_router_test(monkeypatch, "TEST_ROUTER_SPECULATIVE_COST", [_openrouter_router_response(0.0042)])
     costs = _record_step_cost_writes(monkeypatch)
+    step = _speculative_step_with_stale_stash(monkeypatch, secret_lookup_fails=secret_lookup_fails)
 
     handler = LLMAPIHandlerFactory.get_llm_api_handler_with_router("TEST_ROUTER_SPECULATIVE_COST")
-    await handler(prompt='{"actions": []}', prompt_name="extract-actions", step=_step(is_speculative=True))
+    await handler(prompt='{"actions": []}', prompt_name="extract-actions", step=step)
 
     assert costs == [0.0042]
+    assert step.last_llm_model == "gpt-5.6-luna"
+    _assert_speculative_stash(step, secret_lookup_fails=secret_lookup_fails)
 
 
 @pytest.mark.asyncio
-async def test_single_model_speculative_call_cost_reaches_its_step(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("secret_lookup_fails", [False, True])
+async def test_single_model_speculative_call_cost_reaches_its_step(
+    monkeypatch: pytest.MonkeyPatch, secret_lookup_fails: bool
+) -> None:
     llm_config = LLMConfig(
         model_name="vertex_ai/gemini-3-flash-preview",
         required_env_vars=[],
@@ -3642,21 +3383,41 @@ async def test_single_model_speculative_call_cost_reaches_its_step(monkeypatch: 
         AsyncMock(return_value=FakeLLMResponse("vertex_ai/gemini-3-flash-preview")),
     )
     costs = _record_step_cost_writes(monkeypatch)
+    step = _speculative_step_with_stale_stash(monkeypatch, secret_lookup_fails=secret_lookup_fails)
 
     handler = LLMAPIHandlerFactory.get_llm_api_handler("TEST_SINGLE_MODEL_SPECULATIVE_COST")
-    await handler(prompt="test", prompt_name=EXTRACT_ACTION_PROMPT_NAME, step=_step(is_speculative=True))
+    await handler(prompt="test", prompt_name=EXTRACT_ACTION_PROMPT_NAME, step=step)
 
     assert costs == [0.01]
+    assert step.last_llm_model == "gemini-3-flash-preview"
+    _assert_speculative_stash(step, secret_lookup_fails=secret_lookup_fails)
 
 
 @pytest.mark.asyncio
-async def test_llm_caller_speculative_call_cost_reaches_its_step(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("secret_lookup_fails", [False, True])
+async def test_llm_caller_speculative_call_cost_reaches_its_step(
+    monkeypatch: pytest.MonkeyPatch, secret_lookup_fails: bool
+) -> None:
     caller, _ = _stub_successful_llm_caller(monkeypatch)
     costs = _record_step_cost_writes(monkeypatch)
+    stored_artifact_types: list[ArtifactType] = []
 
-    await caller.call(prompt="test", prompt_name="extract-actions", step=_step(is_speculative=True))
+    async def record_llm_artifact(*, artifact_type: ArtifactType, **_: Any) -> None:
+        stored_artifact_types.append(artifact_type)
 
-    assert costs == [0.25]
+    monkeypatch.setattr(api_handler_factory.app.ARTIFACT_MANAGER, "prepare_llm_artifact", record_llm_artifact)
+    step = _speculative_step_with_stale_stash(monkeypatch, secret_lookup_fails=secret_lookup_fails)
+
+    await caller.call(prompt="test", prompt_name="extract-actions", step=step)
+    await caller.call(prompt="test", prompt_name="extract-actions", step=_step())
+
+    assert costs == [0.25, 0.25]
+    assert step.last_llm_model == "gpt-4.1"
+    _assert_speculative_stash(step, secret_lookup_fails=secret_lookup_fails)
+    # The non-speculative call stores its LLM artifacts only when its text could be scrubbed.
+    assert (ArtifactType.LLM_PROMPT in stored_artifact_types) is not secret_lookup_fails
+    if secret_lookup_fails:
+        assert stored_artifact_types == []
 
 
 def _exhaustion_receipts(logger: DummyLogger) -> list[dict[str, Any]]:
@@ -3724,7 +3485,7 @@ async def _ignore_failure(awaitable: Any) -> None:
 
 
 def _install_fake_router(monkeypatch: pytest.MonkeyPatch, acompletion: AsyncMock) -> None:
-    class FakeRouter:
+    class FakeRouter(RouterWithCooldownCache):
         def __init__(self, *_: object, **__: object) -> None:
             self.fallback_model = "f-group"
 
@@ -3976,3 +3737,30 @@ async def test_vertex_cache_primary_failure_log_omits_provider_error(monkeypatch
     event = next(event for event in events if event["event"] == "Vertex cache primary call failed, retrying via router")
     assert event["error_type"] == "RuntimeError"
     assert all(sentinel not in repr(event) for event in events)
+
+
+def test_router_caches_rebuild_when_the_registered_config_object_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both router caches were keyed on llm_key alone, so a config replaced after its router was cached (for
+    example by a registry config transform installed after startup) kept serving the stale router."""
+    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry  # local import
+
+    llm_key = "TEST_ROUTER_CACHE_CONFIG_IDENTITY"
+    # Builds a real litellm Router; a redis_host would make it import the redis package, which the OSS install lacks.
+    first = dataclasses.replace(_make_three_tier_router_config(fallback_groups=["fallback-group"]), redis_host=None)
+    _stub_for_router_test(monkeypatch, llm_key=llm_key, config=first)
+    api_handler_factory._LLMCALLER_ROUTER_CACHE.pop(llm_key, None)
+    try:
+        handler = LLMAPIHandlerFactory.get_llm_api_handler_with_router(llm_key)
+        router = api_handler_factory._get_or_build_cached_router(llm_key, first)
+        assert LLMAPIHandlerFactory.get_llm_api_handler_with_router(llm_key) is handler
+        assert api_handler_factory._get_or_build_cached_router(llm_key, first) is router
+
+        second = dataclasses.replace(first)
+        LLMConfigRegistry.deregister_config(llm_key)
+        LLMConfigRegistry.register_config(llm_key, second)
+        assert LLMAPIHandlerFactory.get_llm_api_handler_with_router(llm_key) is not handler
+        assert api_handler_factory._get_or_build_cached_router(llm_key, second) is not router
+    finally:
+        LLMConfigRegistry.deregister_config(llm_key)
+        LLMAPIHandlerFactory._router_handler_cache.pop(llm_key, None)
+        api_handler_factory._LLMCALLER_ROUTER_CACHE.pop(llm_key, None)

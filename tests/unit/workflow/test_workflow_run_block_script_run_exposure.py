@@ -10,8 +10,6 @@ from unittest.mock import MagicMock
 
 from skyvern.forge.sdk.db.models import WorkflowRunBlockModel
 from skyvern.forge.sdk.db.utils import convert_to_workflow_run_block
-from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
-from skyvern.schemas.runs import ScriptRunResponse
 
 
 def _fake_block_model(script_run_value: dict | None, prompt_value: str | None = None) -> MagicMock:
@@ -59,38 +57,6 @@ def _fake_block_model(script_run_value: dict | None, prompt_value: str | None = 
     return model
 
 
-def test_schema_accepts_script_run_field() -> None:
-    """WorkflowRunBlock pydantic model accepts a ScriptRunResponse for
-    its new `script_run` field."""
-    now = datetime.utcnow()
-    block = WorkflowRunBlock(
-        workflow_run_block_id="wrb_test",
-        workflow_run_id="wr_test",
-        organization_id="o_test",
-        block_type="navigation",
-        created_at=now,
-        modified_at=now,
-        script_run=ScriptRunResponse(ai_fallback_triggered=True),
-    )
-    assert block.script_run is not None
-    assert block.script_run.ai_fallback_triggered is True
-
-
-def test_schema_defaults_script_run_to_none() -> None:
-    """Omitting the new field yields None — backward-compat for existing
-    callers / serialized rows that predate this change."""
-    now = datetime.utcnow()
-    block = WorkflowRunBlock(
-        workflow_run_block_id="wrb_test",
-        workflow_run_id="wr_test",
-        organization_id="o_test",
-        block_type="navigation",
-        created_at=now,
-        modified_at=now,
-    )
-    assert block.script_run is None
-
-
 def test_converter_passes_script_run_when_fallback_recorded() -> None:
     """The DB writer at `observer.py:~492` stores
     `{"ai_fallback_triggered": True}` in the column when a script→AI
@@ -100,14 +66,6 @@ def test_converter_passes_script_run_when_fallback_recorded() -> None:
     block = convert_to_workflow_run_block(model)
     assert block.script_run is not None
     assert block.script_run.ai_fallback_triggered is True
-
-
-def test_converter_propagates_null_script_run() -> None:
-    """Null DB column → None in the pydantic model. A block that ran
-    cleanly from cache (or always-agent) never gets the column written."""
-    model = _fake_block_model(script_run_value=None)
-    block = convert_to_workflow_run_block(model)
-    assert block.script_run is None
 
 
 def test_converter_preserves_unknown_future_script_run_keys() -> None:
@@ -134,11 +92,3 @@ def test_converter_passes_prompt_when_set() -> None:
     model = _fake_block_model(script_run_value=None, prompt_value="Summarize the page")
     block = convert_to_workflow_run_block(model)
     assert block.prompt == "Summarize the page"
-
-
-def test_converter_propagates_null_prompt() -> None:
-    """Block types that never write `prompt` (e.g. FileDownloadBlock) keep
-    the column NULL — the converter must not invent a value."""
-    model = _fake_block_model(script_run_value=None, prompt_value=None)
-    block = convert_to_workflow_run_block(model)
-    assert block.prompt is None

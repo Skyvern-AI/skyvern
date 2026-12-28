@@ -20,8 +20,16 @@ export interface CreateCredentialRequest {
     proxy_session_id?: string;
     /** Rotate the Skyvern-managed proxy sticky-session id when updating this credential. */
     rotate_proxy_session_id?: boolean;
+    /** Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns. */
+    browser_profile_id?: string;
+    /** Disable automatic saving and reuse of this credential's browser profile. */
+    auto_profile_disabled?: boolean;
+    /** Keep the same IP across sign-ins that reuse this credential's saved profile. */
+    pin_saved_session_ip?: boolean;
     /** Login page URL used during the credential test */
     tested_url?: string;
+    /** Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400. */
+    folder_id?: string;
 }
 
 export namespace CreateCredentialRequest {

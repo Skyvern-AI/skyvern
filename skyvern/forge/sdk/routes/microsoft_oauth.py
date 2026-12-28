@@ -6,9 +6,11 @@ from typing import Annotated
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
-from skyvern.forge.sdk.integrations.catalog import integration_is_live
+from skyvern.forge.sdk.db.repositories.microsoft_oauth import STATE_ACTIVE
+from skyvern.forge.sdk.integrations.account_fit import action_fits
 from skyvern.forge.sdk.schemas.microsoft_oauth import (
     CreateMicrosoftOAuthAuthorizeRequest,
     CreateMicrosoftOAuthCallbackRequest,
@@ -21,7 +23,11 @@ from skyvern.forge.sdk.schemas.microsoft_oauth import (
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import microsoft_oauth_service, org_auth_service
 from skyvern.forge.sdk.services.microsoft_oauth_service import InvalidAppOriginError
-from skyvern.forge.sdk.services.request_principal import synthetic_user_id
+from skyvern.forge.sdk.services.request_principal import (
+    get_request_principal,
+    interactive_human_user_id,
+    synthetic_user_id,
+)
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.services.email import outlook
 from skyvern.utils.email_validation import normalize_email_address
@@ -54,6 +60,7 @@ async def _backfill_microsoft_email_addresses(
         credential
         for credential in credentials
         if credential.email_address is None
+        and credential.state == STATE_ACTIVE
         and credential.id not in _EMAIL_BACKFILL_FAILURES
         and not microsoft_oauth_service.is_powerbi_connection(credential.scopes_requested, credential.scopes_granted)
     ]
@@ -126,7 +133,7 @@ async def microsoft_oauth_authorize(
     _request_authorization: None = Depends(require_request_actions(frozenset({"microsoft_oauth.authorize"}))),
 ) -> MicrosoftOAuthAuthorizeResponse:
     if request.scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
-        if not integration_is_live("powerbi"):
+        if not await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id):
             raise HTTPException(status_code=403, detail="Power BI connections are not currently available")
         current_user_id = _require_powerbi_user(current_org.organization_id, current_user_id)
     try:
@@ -136,8 +143,22 @@ async def microsoft_oauth_authorize(
             credential_name=request.credential_name,
             scope_profile=request.scope_profile,
             app_origin=request.app_origin,
+            credential_id=request.credential_id,
             initiator_id=current_user_id,
         )
+    except microsoft_oauth_service.CredentialNotReauthorizableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (
+        microsoft_oauth_service.ReconnectIdentityUnavailableError,
+        microsoft_oauth_service.IncompatibleScopeProfileError,
+    ) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (
+        microsoft_oauth_service.PowerBIReconnectAccessDenied,
+        microsoft_oauth_service.MicrosoftAccountOwnerRequired,
+        microsoft_oauth_service.SharedAccountScopeDenied,
+    ) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except InvalidAppOriginError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except microsoft_oauth_service.UnsupportedScopeProfileError as exc:
@@ -171,9 +192,10 @@ async def microsoft_oauth_callback(
         )
     scope_profile = microsoft_oauth_service.scope_profile_from_scopes(context.scopes_requested)
     if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
-        if not integration_is_live("powerbi"):
-            raise HTTPException(status_code=403, detail="Power BI connections are not currently available")
         current_user_id = _require_powerbi_user(current_org.organization_id, current_user_id)
+        available = await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id)
+        if not available:
+            raise HTTPException(status_code=403, detail="Power BI connections are not currently available")
         if microsoft_oauth_service.has_required_scopes(context.scopes_requested, ["Mail.Read"]):
             raise HTTPException(
                 status_code=400,
@@ -184,6 +206,16 @@ async def microsoft_oauth_callback(
             status_code=400,
             detail="OAuth consent row is missing the PKCE verifier; restart the consent flow",
         )
+    is_reconnect = context.state in {
+        microsoft_oauth_service.STATE_ACTIVE,
+        microsoft_oauth_service.STATE_ERROR,
+    }
+    # Resolve sharing before the exchange so a failed role lookup does not consume the one-time code.
+    can_share = (
+        not is_reconnect
+        and scope_profile != microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
+        and await app.AGENT_FUNCTION.can_share_microsoft_credentials(current_org.organization_id)
+    )
     try:
         token_data = await microsoft_oauth_service.exchange_code_for_tokens(
             code=request.code,
@@ -195,7 +227,12 @@ async def microsoft_oauth_callback(
         LOG.exception("Microsoft OAuth client credentials not configured")
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except microsoft_oauth_service.MicrosoftOAuthError as exc:
-        LOG.warning("Microsoft OAuth exchange failed", error=str(exc))
+        LOG.warning(
+            "Microsoft OAuth exchange failed",
+            error_type=type(exc).__name__,
+            status_code=exc.status_code,
+            error_code=exc.error_code,
+        )
         raise HTTPException(
             status_code=400,
             detail="Microsoft authorization failed. Please reconnect the Microsoft account.",
@@ -214,6 +251,42 @@ async def microsoft_oauth_callback(
             detail="No refresh token received. Ensure offline_access is included in the OAuth flow.",
         )
     scopes_granted = _require_scopes_from_token(token_data)
+    requested_writes = [
+        scope for scope in context.scopes_requested or [] if scope.rsplit("/", 1)[-1] in {"Mail.Send", "Mail.ReadWrite"}
+    ]
+    if not microsoft_oauth_service.has_required_scopes(scopes_granted, requested_writes):
+        raise HTTPException(
+            status_code=409,
+            detail="Grant every required Microsoft permission and try again. The previous connection is unchanged.",
+        )
+    tenant_id, object_id = microsoft_oauth_service.identity_from_id_token(token_data.get("id_token"))
+    if is_reconnect:
+        if not (tenant_id and object_id) or (tenant_id, object_id) != (context.tenant_id, context.object_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Reconnect with the same Microsoft account. The previous connection is unchanged.",
+            )
+        openid_scopes = {"openid", "profile", "email", "offline_access"}
+        required_scopes = [
+            scope for scope in context.scopes_granted or [] if scope.rsplit("/", 1)[-1] not in openid_scopes
+        ]
+        required_scopes.append(
+            microsoft_oauth_service.POWERBI_DATASET_READ_SCOPE
+            if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
+            else "Mail.Read"
+        )
+        if not microsoft_oauth_service.has_required_scopes(scopes_granted, required_scopes):
+            raise HTTPException(
+                status_code=409,
+                detail="Grant every required Microsoft permission and try again. The previous connection is unchanged.",
+            )
+        # Microsoft can return permissions the person granted elsewhere; adding one here has its own checks.
+        scopes_granted = [
+            scope
+            for scope in scopes_granted
+            if scope.rsplit("/", 1)[-1] not in {"Mail.Send", "Mail.ReadWrite"}
+            or microsoft_oauth_service.has_required_scopes(context.scopes_requested, [scope])
+        ]
     if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
         if not microsoft_oauth_service.is_powerbi_scope_profile(context.scopes_requested, scopes_granted):
             raise HTTPException(
@@ -227,21 +300,7 @@ async def microsoft_oauth_callback(
             detail="Microsoft did not grant Mail.Read. Please re-connect and accept all requested permissions.",
         )
 
-    prior_state = None
-    prior_state_known = False
-    try:
-        prior_state = await app.DATABASE.microsoft_oauth.get_credential_state(
-            current_org.organization_id, context.credential_id
-        )
-        prior_state_known = True
-    except Exception:
-        LOG.warning(
-            "Failed to read Microsoft OAuth credential state before promotion",
-            organization_id=current_org.organization_id,
-            credential_id=context.credential_id,
-            exc_info=True,
-        )
-    tenant_id, object_id = microsoft_oauth_service.identity_from_id_token(token_data.get("id_token"))
+    prior_state = context.state
     try:
         credential = await microsoft_oauth_service.promote_pending_credential(
             organization_id=current_org.organization_id,
@@ -251,13 +310,19 @@ async def microsoft_oauth_callback(
             scopes_granted=scopes_granted,
             tenant_id=tenant_id,
             object_id=object_id,
+            # An account that can change or send mail stays its owner's until they share it from Integrations.
+            share=can_share
+            and not any(
+                microsoft_oauth_service.has_required_scopes(scopes_granted, [scope])
+                for scope in ("Mail.Send", "Mail.ReadWrite")
+            ),
         )
     except microsoft_oauth_service.InvalidConsentNonceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except microsoft_oauth_service.EncryptionNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    if not prior_state_known or prior_state in {
+    if prior_state in {
         microsoft_oauth_service.STATE_ACTIVE,
         microsoft_oauth_service.STATE_ERROR,
     }:
@@ -273,31 +338,25 @@ async def microsoft_oauth_callback(
             "microsoft_oauth.create",
             "microsoft_oauth_credential",
             credential.id,
+            metadata={"sharing": "shared"} if credential.is_shared else None,
         )
 
-    if not prior_state_known:
+    try:
+        await app.AGENT_FUNCTION.on_integration_connected(
+            organization_id=current_org.organization_id,
+            provider="microsoft",
+            credential_id=credential.id,
+            is_reconnect=is_reconnect,
+            actor_user_id=current_user_id,
+            connected_at=credential.modified_at,
+        )
+    except Exception:
         LOG.warning(
-            "Skipping Microsoft integration lifecycle analytics because prior credential state is unknown",
+            "Microsoft integration lifecycle analytics hook failed",
             organization_id=current_org.organization_id,
             credential_id=credential.id,
+            exc_info=True,
         )
-    else:
-        try:
-            await app.AGENT_FUNCTION.on_integration_connected(
-                organization_id=current_org.organization_id,
-                provider="microsoft",
-                credential_id=credential.id,
-                is_reconnect=prior_state in {microsoft_oauth_service.STATE_ACTIVE, microsoft_oauth_service.STATE_ERROR},
-                actor_user_id=current_user_id,
-                connected_at=credential.modified_at,
-            )
-        except Exception:
-            LOG.warning(
-                "Microsoft integration lifecycle analytics hook failed",
-                organization_id=current_org.organization_id,
-                credential_id=credential.id,
-                exc_info=True,
-            )
 
     email_address = None
     should_resolve_email = True
@@ -349,11 +408,15 @@ async def list_microsoft_oauth_credentials(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
     current_user_id: Annotated[str | None, Depends(org_auth_service.get_current_user_id_or_none)],
     include_email: bool = False,
+    outlook_organize_only: bool = False,
 ) -> MicrosoftOAuthCredentialListResponse:
-    credentials = await microsoft_oauth_service.get_credentials_for_org(
-        organization_id=current_org.organization_id,
-        user_id=current_user_id,
-    )
+    async def visible_credentials() -> list[MicrosoftOAuthCredentialBase]:
+        return await microsoft_oauth_service.get_visible_credentials_for_org(
+            organization_id=current_org.organization_id,
+            user_id=current_user_id,
+        )
+
+    credentials = await visible_credentials()
     if include_email:
         try:
             async with asyncio.timeout(10):
@@ -365,7 +428,80 @@ async def list_microsoft_oauth_credentials(
             LOG.warning("Timed out backfilling Microsoft account emails")
         except Exception:
             LOG.warning("Failed to backfill Microsoft account emails", exc_info=True)
-    return MicrosoftOAuthCredentialListResponse(credentials=credentials)
+        # A rejected refresh during the backfill moves a row to error; re-read so the response shows it.
+        credentials = await visible_credentials()
+    signed_in_user_id = interactive_human_user_id(get_request_principal(), current_org.organization_id)
+    connected_by_you = {
+        credential.id: signed_in_user_id is not None and credential.initiating_user_id == signed_in_user_id
+        for credential in credentials
+    }
+    shareable = [
+        credential
+        for credential in credentials
+        if connected_by_you[credential.id]
+        and not credential.is_shared
+        and not microsoft_oauth_service.is_powerbi_connection(credential.scopes_requested, credential.scopes_granted)
+    ]
+    if shareable and await app.AGENT_FUNCTION.can_share_microsoft_credentials(current_org.organization_id):
+        for credential in shareable:
+            credential.can_share = True
+    return MicrosoftOAuthCredentialListResponse(
+        credentials=credentials,
+        action_fit=(
+            {credential.id: action_fits("microsoft", credential.scopes_granted) for credential in credentials}
+            if outlook_organize_only or settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED
+            else None
+        ),
+        connected_by_you=connected_by_you,
+        shared_by={
+            credential.id: credential.initiating_user_id
+            for credential in credentials
+            if credential.is_shared
+            and credential.initiating_user_id
+            and credential.initiating_user_id != synthetic_user_id(current_org.organization_id)
+        },
+    )
+
+
+@microsoft_oauth_router.post("/oauth/credentials/{credential_id}/share")
+async def share_microsoft_oauth_credential(
+    credential_id: str,
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    _request_authorization: None = Depends(require_request_actions(frozenset({"microsoft_oauth.share"}))),
+) -> dict[str, bool]:
+    shared = await app.AGENT_FUNCTION.share_microsoft_credential(current_org.organization_id, credential_id)
+    if shared is None:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    if shared == "shared":
+        await record_request_audit_event(
+            current_org.organization_id,
+            "microsoft_oauth.update",
+            "microsoft_oauth_credential",
+            credential_id,
+            changed_fields=("sharing",),
+            metadata={"sharing": "shared"},
+        )
+    return {"success": True}
+
+
+@microsoft_oauth_router.post("/oauth/credentials/{credential_id}/make-personal")
+async def make_microsoft_oauth_credential_personal(
+    credential_id: str,
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    _request_authorization: None = Depends(require_request_actions(frozenset({"microsoft_oauth.make_personal"}))),
+) -> dict[str, bool]:
+    changed = await app.AGENT_FUNCTION.make_microsoft_credential_personal(current_org.organization_id, credential_id)
+    if not changed:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    await record_request_audit_event(
+        current_org.organization_id,
+        "microsoft_oauth.update",
+        "microsoft_oauth_credential",
+        credential_id,
+        changed_fields=("sharing",),
+        metadata={"sharing": "personal"},
+    )
+    return {"success": True}
 
 
 @microsoft_oauth_router.patch("/oauth/credentials/{credential_id}")
@@ -409,6 +545,10 @@ async def delete_microsoft_oauth_credential(
         credential_id=credential_id,
         requesting_user_id=current_user_id,
     )
+    if not revoked:
+        revoked = await app.AGENT_FUNCTION.revoke_departed_microsoft_credential(
+            current_org.organization_id, credential_id
+        )
     if not revoked:
         raise HTTPException(status_code=404, detail="Credential not found")
     await record_request_audit_event(

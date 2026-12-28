@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Theme, ThemeProviderContext } from "./themeProviderContext";
 
 const THEME_STORAGE_KEY = "skyvern-theme";
@@ -13,12 +13,17 @@ export function ThemeProvider({
   defaultTheme = "system",
   ...props
 }: ThemeProviderProps) {
-  const [theme, setTheme] = useState<Theme>(
-    () =>
-      (localStorage.getItem(THEME_STORAGE_KEY) as Theme | null) ?? defaultTheme,
+  const [pickedTheme, setPickedTheme] = useState(
+    () => localStorage.getItem(THEME_STORAGE_KEY) as Theme | null,
   );
+  const [pageTheme, setPageTheme] = useState<Theme | null>(
+    // The page's own script can set a theme before the first frame.
+    () =>
+      (document.documentElement.dataset.pageTheme as Theme | undefined) ?? null,
+  );
+  const theme = pickedTheme ?? pageTheme ?? defaultTheme;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = window.document.documentElement;
     root.classList.remove("light", "dark");
 
@@ -39,8 +44,9 @@ export function ThemeProvider({
     theme,
     setTheme: (theme: Theme) => {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
-      setTheme(theme);
+      setPickedTheme(theme);
     },
+    setPageTheme,
   };
 
   return (

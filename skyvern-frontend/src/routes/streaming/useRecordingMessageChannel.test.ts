@@ -74,22 +74,22 @@ describe("useRecordingMessageChannel", () => {
   it("sends commands once the socket is open", async () => {
     const { result } = renderHook(() =>
       useRecordingMessageChannel({
+        clientId: "client-test",
         browserSessionId: "pbs-1",
         enabled: true,
-        clipboard: "none",
       }),
     );
 
-    expect(result.current.sendCommand({ kind: "take-control" })).toBe(false);
+    expect(result.current.sendCommand({ kind: "clipboard-copy" })).toBe(false);
     const socket = await openSocket();
 
     let sent = false;
     act(() => {
-      sent = result.current.sendCommand({ kind: "take-control" });
+      sent = result.current.sendCommand({ kind: "clipboard-copy" });
     });
     expect(sent).toBe(true);
     expect(socket.send).toHaveBeenCalledWith(
-      JSON.stringify({ kind: "take-control" }),
+      JSON.stringify({ kind: "clipboard-copy" }),
     );
   });
 
@@ -104,9 +104,9 @@ describe("useRecordingMessageChannel", () => {
     );
     const { unmount } = renderHook(() =>
       useRecordingMessageChannel({
+        clientId: "client-test",
         browserSessionId: "pbs-1",
         enabled: true,
-        clipboard: "none",
       }),
     );
 
@@ -127,9 +127,9 @@ describe("useRecordingMessageChannel", () => {
 
     renderHook(() =>
       useRecordingMessageChannel({
+        clientId: "client-test",
         browserSessionId: "pbs-1",
         enabled: true,
-        clipboard: "none",
         onConnectionChange,
       }),
     );

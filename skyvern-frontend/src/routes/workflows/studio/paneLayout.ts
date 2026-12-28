@@ -85,14 +85,14 @@ export function paneFlex(
   // Browser remains greedy so pinned widths and minimums take precedence.
   let share: number;
   if (panes.length === 2) {
-    share = id === "copilot" && greedy === "browser" ? 30 : 35;
+    share = id === "ember" && greedy === "browser" ? 30 : 35;
   } else if (
     panes.length === 3 &&
-    panes.includes("copilot") &&
+    panes.includes("ember") &&
     panes.includes("browser") &&
     panes.includes("editor")
   ) {
-    share = id === "copilot" ? 25 : 30;
+    share = id === "ember" ? 25 : 30;
   } else {
     return `0 1 ${STUDIO_PANE_DEFAULT_WIDTH}px`;
   }
@@ -114,12 +114,12 @@ export function paneWidthsKey(widths: PaneWidths): string {
 
 export function clampResizeDelta(
   delta: number,
-  left: { id: StudioPaneId; width: number },
-  right: { id: StudioPaneId; width: number },
+  left: { id: StudioPaneId; width: number; min?: number },
+  right: { id: StudioPaneId; width: number; min?: number },
 ): number {
   return Math.min(
-    Math.max(delta, STUDIO_PANE_MIN_WIDTH[left.id] - left.width),
-    right.width - STUDIO_PANE_MIN_WIDTH[right.id],
+    Math.max(delta, (left.min ?? STUDIO_PANE_MIN_WIDTH[left.id]) - left.width),
+    right.width - (right.min ?? STUDIO_PANE_MIN_WIDTH[right.id]),
   );
 }
 

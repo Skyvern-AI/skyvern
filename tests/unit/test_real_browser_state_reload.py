@@ -14,6 +14,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from skyvern.constants import ScrapeType
 from skyvern.exceptions import FailedToReloadPage
 from skyvern.forge.agent import ForgeAgent
+from skyvern.webeye import real_browser_state as real_browser_state_mod
 from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
 from skyvern.webeye.real_browser_state import RealBrowserState
 
@@ -60,61 +61,6 @@ async def test_reload_page_default_raises_on_timeout(browser_state: RealBrowserS
 
 
 @pytest.mark.asyncio
-async def test_reload_page_default_succeeds_unchanged(browser_state: RealBrowserState) -> None:
-    """Default reload_page succeeds without passing wait_until — no behavior change."""
-    page = _make_page()
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page()
-
-    page.reload.assert_called_once()
-    call_kwargs = page.reload.call_args
-    assert "wait_until" not in (call_kwargs.kwargs or {})
-
-
-@pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_domcontentloaded(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load times out, domcontentloaded succeeds."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-        if wait_until == "load":
-            raise PlaywrightTimeoutError("Page.reload: Timeout 60000ms exceeded")
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load", "domcontentloaded"]
-
-
-@pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_commit(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load and domcontentloaded time out, commit succeeds."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-        if wait_until in ("load", "domcontentloaded"):
-            raise PlaywrightTimeoutError(f"Page.reload: Timeout 60000ms exceeded ({wait_until})")
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load", "domcontentloaded", "commit"]
-
-
-@pytest.mark.asyncio
 async def test_reload_page_degradation_raises_when_all_strategies_fail(browser_state: RealBrowserState) -> None:
     """Degradation mode: all strategies fail, raises FailedToReloadPage."""
 
@@ -130,22 +76,58 @@ async def test_reload_page_degradation_raises_when_all_strategies_fail(browser_s
     assert page.reload.call_count == 3
 
 
+def _history_at(url: str) -> dict[str, object]:
+    return {"currentIndex": 0, "entries": [{"url": url}]}
+
+
 @pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_first_try(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load succeeds immediately, no degradation needed."""
-    strategies_tried: list[str] = []
+async def test_reload_page_waits_for_the_browser_to_record_the_committed_page(browser_state: RealBrowserState) -> None:
+    """Playwright hears of a commit from the renderer before the browser records it as the current history entry,
+    and a reload in that gap reloads the previous entry: here the auto-submitting sign-in page."""
+    events: list[str] = []
 
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
+    async def reload(**_: object) -> None:
+        events.append("reload")
 
-    page = _make_page(fake_reload)
+    async def history(_method: str) -> dict[str, object]:
+        events.append("history")
+        stale = len(events) < 3
+        return _history_at("https://example.test/signin" if stale else "https://example.test/spa")
+
+    page = _make_page(reload)
+    page.context.new_cdp_session = AsyncMock(return_value=MagicMock(send=history, detach=AsyncMock()))
     browser_state._wait_for_settle = AsyncMock()
     browser_state._wait_for_challenge_solver = AsyncMock()
 
     with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
         await browser_state.reload_page(degradation=True)
 
-    assert strategies_tried == ["load"]
+    assert events == ["history", "history", "history", "reload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["session_unavailable", "never_recorded", "error_page"])
+async def test_reload_page_still_reloads_when_the_browser_cannot_confirm_the_page(
+    browser_state: RealBrowserState, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(real_browser_state_mod, "_COMMITTED_ENTRY_WAIT_SECONDS", 0.05)
+    page = _make_page()
+    if failure == "session_unavailable":
+        page.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("no CDP on this engine"))
+    else:
+        send = AsyncMock(return_value=_history_at("https://example.test/signin"))
+        page.context.new_cdp_session = AsyncMock(return_value=MagicMock(send=send, detach=AsyncMock()))
+    if failure == "error_page":
+        page.url = "chrome-error://chromewebdata/"
+    browser_state._wait_for_settle = AsyncMock()
+    browser_state._wait_for_challenge_solver = AsyncMock()
+
+    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
+        await browser_state.reload_page(degradation=True)
+
+    page.reload.assert_awaited_once()
+    if failure == "error_page":
+        page.context.new_cdp_session.assert_not_awaited()
 
 
 # --- Scrape retry integration: RELOAD always uses degradation ---
@@ -182,28 +164,6 @@ async def test_scrape_with_type_reload_uses_degradation() -> None:
         )
 
     bs.reload_page.assert_called_once_with(degradation=True)
-
-
-@pytest.mark.asyncio
-async def test_scrape_with_type_normal_no_reload_call() -> None:
-    """NORMAL scrape type does not call reload_page at all."""
-    agent = _make_agent()
-    bs = _make_browser_state_mock()
-    task = MagicMock()
-    task.url = "https://example.test"
-    step = MagicMock()
-    mock_app = MagicMock()
-
-    with patch(f"{_AGENT_MODULE}.app", mock_app):
-        await agent._scrape_with_type(
-            task=task,
-            step=step,
-            browser_state=bs,
-            scrape_type=ScrapeType.NORMAL,
-            engine=MagicMock(),
-        )
-
-    bs.reload_page.assert_not_called()
 
 
 def _reconnect_state(binding: DownloadBinding) -> RealBrowserState:

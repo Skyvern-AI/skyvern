@@ -40,6 +40,8 @@ from skyvern.utils.phone_validation import normalize_identifier
 
 LOG = structlog.get_logger()
 INBOUND_BODY_READ_TIMEOUT_SECONDS = 30
+INBOX_SCAN_LIMIT = 200
+INBOX_SCAN_BATCH_SIZE = 100
 _MUTABLE_ADDRESS_STATUSES = (
     ForwardingAddressStatus.PENDING,
     ForwardingAddressStatus.ACTIVE,
@@ -313,6 +315,7 @@ async def create_forwarding_address(
             match_mode=data.match_mode,
             credential_id=data.credential_id,
             sender_allowlist=data.sender_allowlist,
+            identifier_instruction=data.identifier_instruction,
         )
     except ForwardingAddressAlreadyExists as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -339,27 +342,53 @@ async def list_forwarding_addresses(
     current_org: Organization = Depends(get_current_org_for_email_forwarding),
 ) -> list[ForwardingAddress]:
     addresses = await app.DATABASE.email_forwarding.list_addresses(current_org.organization_id)
-    credential_ids = {address.credential_id for address in addresses if address.credential_id is not None}
-    if credential_ids and await app.AGENT_FUNCTION.credential_folders_restricted(current_org.organization_id):
-        accessible_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-            get_request_principal(), "credential.read", credential_ids
-        )
-        for address in addresses:
-            if address.credential_id not in accessible_credential_ids:
-                address.credential_id = None
-    return addresses
+    if not addresses or not await app.AGENT_FUNCTION.credential_folders_restricted(current_org.organization_id):
+        return addresses
+    credential_ids_by_address = await _credential_ids_by_address(addresses, current_org.organization_id)
+    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
+        get_request_principal(), "credential.use", set().union(*credential_ids_by_address.values())
+    )
+    return [
+        address
+        for address in addresses
+        if credential_ids_by_address[address.forwarding_address_id] <= allowed_credential_ids
+    ]
+
+
+async def _credential_ids_by_address(addresses: list[ForwardingAddress], organization_id: str) -> dict[str, set[str]]:
+    """Credentials bound to each address, plus those whose TOTP identifier is the address itself."""
+    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+        {normalize_identifier(address.email_address) for address in addresses}, organization_id
+    )
+    return {
+        address.forwarding_address_id: {
+            *credential_ids_by_identifier.get(normalize_identifier(address.email_address), ()),
+            *([address.credential_id] if address.credential_id else []),
+        }
+        for address in addresses
+    }
+
+
+async def enforce_forwarding_address_credential_use(address: ForwardingAddress) -> None:
+    """Check the credentials behind an address, which the route guard cannot see from an address id."""
+    if not await app.AGENT_FUNCTION.credential_folders_restricted(address.organization_id):
+        return
+    credential_ids_by_address = await _credential_ids_by_address([address], address.organization_id)
+    await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+        get_request_principal(),
+        "credential.use",
+        {
+            ("credential_id", credential_id)
+            for credential_id in credential_ids_by_address[address.forwarding_address_id]
+        },
+    )
 
 
 async def _get_address_or_404(forwarding_address_id: str, organization_id: str) -> ForwardingAddress:
     address = await app.DATABASE.email_forwarding.get_address(forwarding_address_id, organization_id)
     if address is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarding address not found")
-    if address.credential_id is not None:
-        # The guard cannot see the credential behind an address id, so every route that reaches an
-        # address by id checks the binding here before reading its inbox or changing it.
-        await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
-            get_request_principal(), "credential.use", {("credential_id", address.credential_id)}
-        )
+    await enforce_forwarding_address_credential_use(address)
     return address
 
 
@@ -389,40 +418,71 @@ async def list_forwarded_emails(
     emails = await app.DATABASE.email_forwarding.list_inbound_emails(
         forwarding_address_id, current_org.organization_id, limit + 1, offset
     )
+    if (
+        address.credential_id is None
+        and emails
+        and await app.AGENT_FUNCTION.credential_folders_restricted(current_org.organization_id)
+    ):
+        principal = get_request_principal()
+        if not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
+            extracted_identifiers: dict[str, str] = {}
+
+            def email_identifier(email: InboundEmail) -> str:
+                if address.match_mode == ForwardingMatchMode.EXTRACTED and email.totp_code_id in extracted_identifiers:
+                    return normalize_identifier(extracted_identifiers[email.totp_code_id])
+                if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and email.original_recipient:
+                    return normalize_identifier(email.original_recipient)
+                if address.match_mode == ForwardingMatchMode.ORIGINAL_SENDER and email.original_sender:
+                    return normalize_identifier(email.original_sender)
+                return normalize_identifier(address.email_address)
+
+            visible: list[InboundEmail] = []
+            scanned = 0
+            batch_size = limit + 1
+            while emails:
+                if address.match_mode == ForwardingMatchMode.EXTRACTED:
+                    extracted_identifiers = await app.DATABASE.email_forwarding.get_totp_identifiers(
+                        current_org.organization_id, {email.totp_code_id for email in emails if email.totp_code_id}
+                    )
+                identifiers = {email_identifier(email) for email in emails}
+                credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+                    identifiers, current_org.organization_id
+                )
+                credential_ids = set().union(*credential_ids_by_identifier.values())
+                allowed_credential_ids = (
+                    await app.AGENT_FUNCTION.accessible_credential_ids(principal, "credential.use", credential_ids)
+                    if credential_ids
+                    else set()
+                )
+                for index, email in enumerate(emails):
+                    linked_ids = credential_ids_by_identifier.get(email_identifier(email))
+                    if linked_ids is not None and linked_ids <= allowed_credential_ids:
+                        if len(visible) == limit:
+                            response.headers["X-Has-More"] = "true"
+                            response.headers["X-Next-Cursor"] = str(offset + index)
+                            return visible
+                        visible.append(email)
+                scanned += len(emails)
+                if len(emails) < batch_size:
+                    break
+                offset += len(emails)
+                if scanned >= INBOX_SCAN_LIMIT:
+                    # Unscanned rows may still contain visible mail.
+                    response.headers["X-Has-More"] = "true"
+                    response.headers["X-Next-Cursor"] = str(offset)
+                    return visible
+                batch_size = min(max(limit + 1, INBOX_SCAN_BATCH_SIZE), INBOX_SCAN_LIMIT - scanned)
+                emails = await app.DATABASE.email_forwarding.list_inbound_emails(
+                    forwarding_address_id, current_org.organization_id, batch_size, offset
+                )
+            response.headers["X-Has-More"] = "false"
+            return visible
+
     has_more = len(emails) > limit
-    emails = emails[:limit]
     response.headers["X-Has-More"] = str(has_more).lower()
-    if address.credential_id is not None or not emails:
-        return emails
-    if not await app.AGENT_FUNCTION.credential_folders_restricted(current_org.organization_id):
-        return emails
-    principal = get_request_principal()
-    if await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
-        return emails
-
-    def email_identifier(email: InboundEmail) -> str:
-        return normalize_identifier(
-            email.original_recipient
-            if address.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT and email.original_recipient
-            else address.email_address
-        )
-
-    identifiers = {email_identifier(email) for email in emails}
-    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-        identifiers, current_org.organization_id
-    )
-    credential_ids = set().union(*credential_ids_by_identifier.values())
-    if not credential_ids:
-        return []
-    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-        principal, "credential.use", credential_ids
-    )
-    return [
-        email
-        for email in emails
-        if (linked_ids := credential_ids_by_identifier.get(email_identifier(email))) is not None
-        and linked_ids <= allowed_credential_ids
-    ]
+    if has_more:
+        response.headers["X-Next-Cursor"] = str(offset + limit)
+    return emails[:limit]
 
 
 @email_forwarding_router.post(

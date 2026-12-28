@@ -8,7 +8,11 @@ export function validateEmailInboxNode(node: EmailInboxNode): Array<string> {
   if (missing(node.data.emailClient)) {
     errors.push(`${label}: Email client is required.`);
   }
-  if (missing(node.data.credentialId)) {
+  // The step itself says a saved old account no longer works; it must not block saving the workflow.
+  if (
+    node.data.credentialSource !== "nango" &&
+    missing(node.data.credentialId)
+  ) {
     errors.push(`${label}: Email account is required.`);
   }
   return errors;

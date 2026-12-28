@@ -1,5 +1,4 @@
 import {
-  Fragment,
   createContext,
   useContext,
   useEffect,
@@ -8,27 +7,29 @@ import {
   type ReactNode,
 } from "react";
 import type { Edge } from "@xyflow/react";
-import { ChevronRightIcon, MagicWandIcon } from "@radix-ui/react-icons";
+import {
+  ChevronRightIcon,
+  CounterClockwiseClockIcon,
+  MagicWandIcon,
+} from "@radix-ui/react-icons";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import type { WorkflowVersion } from "../../hooks/useWorkflowVersionsQuery";
 import { queryClient } from "@/api/QueryClient";
 import { Button } from "@/components/ui/button";
-import { humanizeBlockLabel } from "../../copilot/blockLabel";
-import { useCopilotProposalStore } from "@/store/CopilotProposalStore";
+import { humanizeBlockLabel } from "../../ember/blockLabel";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
+import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
 import { cn } from "@/util/utils";
-import {
-  ACCEPT_BUTTON_CLASS,
-  REJECT_BUTTON_CLASS,
-} from "../../copilot/cards/cardLayout";
+import { ACCEPT_BUTTON_CLASS } from "../../ember/cards/cardLayout";
 import {
   DuplicateWriteRows,
   ReviewCoverageBadge,
   humanizedList,
   reviewCoverageTag,
-} from "../../copilot/cards/ReviewEvidence";
+} from "../../ember/cards/ReviewEvidence";
 import type { WorkflowBlock } from "../../types/workflowTypes";
 import { apiWorkflowToSettings } from "../apiWorkflowToSettings";
 import { getInitialParameters } from "../utils";
@@ -52,23 +53,87 @@ import {
   type DocRemovedStep,
 } from "./docProposal";
 import { DocText } from "./DocText";
+import { ReviewBlockChanges, ReviewStatusChip } from "../review/ReviewParts";
+import type { DocGoToDetails } from "./WorkflowDocActionsContext";
 
 const DocProposalContext = createContext<DocProposal | null>(null);
 
 export const DocProposalProvider = DocProposalContext.Provider;
 
-// The pending Copilot proposal for this workflow, rendered from what Accept would save.
+type DocHistoryActions = {
+  restore: (version: WorkflowVersion) => void;
+  exit: () => void;
+};
+
+const DocHistoryActionsContext = createContext<DocHistoryActions | null>(null);
+
+// The Workspace's Version history actions, for the Doc's comparison card.
+export const DocHistoryActionsProvider = DocHistoryActionsContext.Provider;
+
+// A step Ember added and the user has not accepted yet: its tag is drawn dashed.
+// eslint-disable-next-line react-refresh/only-export-components
+export function useDocStepPending(node: AppNode | undefined): boolean {
+  const proposal = useContext(DocProposalContext);
+  return Boolean(
+    proposal &&
+    !proposal.history &&
+    node &&
+    isWorkflowBlockNode(node) &&
+    proposal.marks.get(node.data.label) === "added",
+  );
+}
+
+/** The saved keys a proposal changes on this step; empty unless it is marked Changed. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useDocStepChangedKeys(node: AppNode): string[] {
+  const proposal = useContext(DocProposalContext);
+  if (!proposal || !isWorkflowBlockNode(node)) return [];
+  const label = node.data.label;
+  return proposal.marks.get(label) === "changed"
+    ? (proposal.changedKeys?.get(label) ?? [])
+    : [];
+}
+
+/** Whether the pending proposal adds this step. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useDocStepAdded(node: AppNode): boolean {
+  const proposal = useContext(DocProposalContext);
+  return (
+    Boolean(proposal) &&
+    isWorkflowBlockNode(node) &&
+    proposal!.marks.get(node.data.label) === "added"
+  );
+}
+
+// The pending Ember proposal for this workflow, rendered from what Accept would save, or the
+// Version history comparison, which takes precedence because the user opened it on purpose.
 // eslint-disable-next-line react-refresh/only-export-components
 export function useDocProposal(
   workflowId: string | null,
   liveNodes: AppNode[],
   liveEdges: Edge[],
 ): DocProposal | null {
-  const pending = useCopilotProposalStore((s) => s.proposal);
+  const pending = useEmberProposalStore((s) => s.proposal);
   const credentialGetter = useCredentialGetter();
   const orgId = useActiveOrgId();
   const getSaveData = useWorkflowHasChangesStore((s) => s.getSaveData);
+  const panelData = useWorkflowPanelStore((s) => s.workflowPanelState.data);
+  const historyFrom =
+    panelData?.showComparison && panelData.mode !== "ember"
+      ? panelData.version1
+      : undefined;
+  const historyTo = historyFrom ? panelData?.version2 : undefined;
+  const history = useMemo(
+    () =>
+      historyFrom &&
+      historyTo &&
+      (!workflowId || historyTo.workflow_permanent_id === workflowId)
+        ? { from: historyFrom, to: historyTo }
+        : null,
+    [historyFrom, historyTo, workflowId],
+  );
   const forThisWorkflow =
+    !history &&
     pending &&
     (!workflowId || pending.proposed.workflow_permanent_id === workflowId)
       ? pending
@@ -77,15 +142,15 @@ export function useDocProposal(
   // Without a proposal there is nothing to compare, so the live graph is not serialized.
   const liveBaselineNodes =
     !forThisWorkflow || forThisWorkflow.baseline ? null : liveNodes;
-  const proposed = forThisWorkflow?.proposed;
+  const proposed = history?.to ?? forThisWorkflow?.proposed;
   const stagedBaseline = forThisWorkflow?.baseline ?? null;
   // The chat republishes the proposal whenever its gate state changes, so these key on the proposal
   // itself; keying on the store object would re-run the baseline conversion on every republish.
   const liveBaseline = useMemo(() => {
-    if (!proposed || stagedBaseline) return null;
+    if (!proposed || stagedBaseline || history) return null;
     const saveData = getSaveData();
     return saveData ? reviewBaselineFromSaveData(saveData) : null;
-  }, [proposed, stagedBaseline, getSaveData]);
+  }, [proposed, stagedBaseline, history, getSaveData]);
   const elements = useMemo(() => {
     if (!proposed) return null;
     const { nodes, edges } = getElements(
@@ -109,8 +174,9 @@ export function useDocProposal(
             : [],
     [stagedBaseline, liveBaseline, liveBaselineNodes, liveEdges],
   );
+  // Saved versions are already in block form, so a history comparison needs no conversion.
   const sourceBaseline = useMemo(() => {
-    if (!proposed) return null;
+    if (!proposed || history) return null;
     return (
       stagedBaseline ??
       liveBaseline ?? {
@@ -121,7 +187,7 @@ export function useDocProposal(
         },
       }
     );
-  }, [stagedBaseline, liveBaseline, proposed, baselineBlocks]);
+  }, [stagedBaseline, liveBaseline, proposed, history, baselineBlocks]);
   const [converted, setConverted] = useState<{
     source: WorkflowVersion;
     orgId: string | undefined;
@@ -158,27 +224,29 @@ export function useDocProposal(
       ? converted
       : null;
   return useMemo(() => {
-    if (!elements || !proposed || !forThisWorkflow) return null;
+    if (!elements || !proposed || (!forThisWorkflow && !history)) return null;
     const proposedBlocks = getWorkflowBlocks(elements.nodes, elements.edges);
-    const baseline = comparison?.baseline ?? proposed;
+    const comparedBaseline = history?.from ?? comparison?.baseline;
+    const baseline = comparedBaseline ?? proposed;
     return {
       ...buildDocProposal({
         nodes: elements.nodes,
         edges: elements.edges,
         proposedBlocks,
-        baselineBlocks: comparison?.baseline
+        baselineBlocks: comparedBaseline
           ? baseline.workflow_definition.blocks
           : proposedBlocks,
         diff: diffWorkflowVersions(baseline, proposed),
-        review: forThisWorkflow.review,
-        tested: forThisWorkflow.tested ?? false,
+        review: forThisWorkflow?.review ?? null,
+        tested: forThisWorkflow?.tested ?? false,
         description: proposed.description?.trim() ? proposed.description : null,
         parameters: getInitialParameters(proposed),
       }),
-      comparisonPending: !comparison,
-      comparisonError: comparison?.error,
+      history: history ?? undefined,
+      comparisonPending: !history && !comparison,
+      comparisonError: history ? undefined : comparison?.error,
     };
-  }, [elements, proposed, forThisWorkflow, comparison]);
+  }, [elements, proposed, forThisWorkflow, history, comparison]);
 }
 
 function plural(count: number, word: string) {
@@ -190,9 +258,11 @@ export function DocProposalCard({
   goTo,
 }: {
   proposal: DocProposal;
-  goTo: (nodeId: string) => void;
+  goTo: (nodeId: string, details?: DocGoToDetails) => void;
 }) {
-  const pending = useCopilotProposalStore((s) => s.proposal);
+  const pending = useEmberProposalStore((s) => s.proposal);
+  const historyActions = useContext(DocHistoryActionsContext);
+  const history = proposal.history;
   const [open, setOpen] = useState(false);
   const [deciding, setDeciding] = useState(false);
   const idByLabel = new Map(
@@ -244,70 +314,120 @@ export function DocProposalCard({
     proposal.comparisonPending || Boolean(proposal.comparisonError);
   return (
     <section
-      aria-label="Copilot proposal"
-      className="mb-5 rounded-lg border border-sky-500/30 bg-sky-500/[0.06]"
+      aria-label={history ? "Version comparison" : "Ember proposal"}
+      className={cn(
+        "mb-[18px] rounded-lg shadow-[0_1px_3px_rgba(0,0,0,0.12)]",
+        history
+          ? "bg-slate-elevation2"
+          : "bg-[#F3EEF8] dark:bg-[rgba(183,147,218,.15)]",
+      )}
     >
       {/* One line unless the title cannot sit beside the buttons; then they wrap below it. */}
-      <div className="flex min-h-10 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2 py-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-3 py-[9px] text-[13.5px]">
         <button
           type="button"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-min flex-1 basis-0 items-start gap-2 rounded-md py-1 pl-1 text-left text-xs leading-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex min-w-[200px] flex-1 basis-0 items-center gap-2.5 rounded-md text-left leading-[1.45] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ChevronRightIcon
             aria-hidden="true"
             className={cn(
-              "size-4 shrink-0 text-sky-700 transition-transform dark:text-sky-300",
+              "size-3.5 shrink-0 text-[#8456A8] transition-transform dark:text-[#B793DA]",
               open && "rotate-90",
             )}
           />
-          {/* The summary wraps under the title, between its counts, rather than being cut off. */}
-          <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="flex shrink-0 items-center gap-2">
-              <MagicWandIcon
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-sky-700 dark:text-sky-300"
-              />
-              <span className="font-semibold text-sky-700 dark:text-sky-300">
-                Copilot proposal
+          {history ? (
+            <CounterClockwiseClockIcon
+              aria-hidden="true"
+              className="size-3.5 shrink-0"
+            />
+          ) : (
+            <MagicWandIcon
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-[#8456A8] dark:text-[#B793DA]"
+            />
+          )}
+          <span className="flex min-w-0 flex-col">
+            <span className="flex items-center gap-1.5">
+              <span className="font-[550] text-foreground">
+                {history
+                  ? `Version ${history.to.version} compared with version ${history.from.version}`
+                  : "Proposed changes"}
               </span>
+              {!history && (
+                <span className="rounded-full border border-border bg-[hsl(0_0%_98.3%)] px-2 py-px text-[11.5px] font-semibold text-muted-foreground dark:bg-[hsl(222_50%_7.5%)]">
+                  {proposal.tested ? "Tested" : "Untested"}
+                </span>
+              )}
             </span>
-            {!comparisonUnavailable && summaryParts.length > 0 && (
-              <span className="flex min-w-0 flex-wrap gap-x-1 text-muted-foreground">
-                {summaryParts.map((part, index) => (
-                  <Fragment key={part}>
-                    {index > 0 && " "}
-                    <span className="whitespace-nowrap">
-                      {index < summaryParts.length - 1 ? `${part} ·` : part}
-                    </span>
-                  </Fragment>
-                ))}
+            {history ? (
+              <span>
+                {summaryParts.length > 0
+                  ? `${summaryParts.join(" · ")} since version ${history.from.version}.`
+                  : "No changes."}
               </span>
+            ) : (
+              !comparisonUnavailable &&
+              summaryParts.length > 0 && (
+                <span>{summaryParts.join(" · ")} by Ember.</span>
+              )
             )}
           </span>
         </button>
-        <div className="ml-auto flex shrink-0 gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={locked}
-            onClick={() => void decide("reject")}
-            className={cn("h-7 shrink-0 px-2.5", REJECT_BUTTON_CLASS)}
-          >
-            Reject
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={locked || !pending?.acceptable || comparisonUnavailable}
-            onClick={() => void decide("approve")}
-            className={cn("h-7 shrink-0 px-2.5", ACCEPT_BUTTON_CLASS)}
-          >
-            Accept
-          </Button>
-        </div>
+        {history ? (
+          historyActions && (
+            <div className="ml-auto flex min-w-0 flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={historyActions.exit}
+                title="Exit comparison"
+                className="h-[29px] shrink-0 px-3 text-[13px]"
+              >
+                Keep current version
+              </Button>
+              {[history.from, history.to].map((version) => (
+                <Button
+                  key={version.version}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => historyActions.restore(version)}
+                  className="h-[29px] shrink-0 px-3 text-[13px]"
+                >
+                  Restore version {version.version}
+                </Button>
+              ))}
+            </div>
+          )
+        ) : (
+          <div className="ml-auto flex shrink-0 gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={locked}
+              onClick={() => void decide("reject")}
+              className="h-[29px] shrink-0 px-3 text-[13px]"
+            >
+              Reject
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={locked || !pending?.acceptable || comparisonUnavailable}
+              onClick={() => void decide("approve")}
+              className={cn(
+                "h-[29px] shrink-0 px-3 text-[13px]",
+                ACCEPT_BUTTON_CLASS,
+              )}
+            >
+              Accept
+            </Button>
+          </div>
+        )}
       </div>
       {proposal.comparisonPending && (
         <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">
@@ -321,15 +441,15 @@ export function DocProposalCard({
         </p>
       )}
       {open && !comparisonUnavailable && (
-        <div className="flex flex-col gap-1 border-t border-sky-500/20 px-3 pb-2.5 pt-2 text-[13px]">
+        <div className="flex flex-col gap-1 border-t border-[#8456A8]/20 px-3 pb-2.5 pt-2 text-[13px] dark:border-[#B793DA]/20">
           {marked.map(([label, mark]) => (
             <button
               key={label}
               type="button"
-              onClick={() => goTo(idByLabel.get(label)!)}
+              onClick={() => goTo(idByLabel.get(label)!, "proposal")}
               className="flex min-w-0 items-center gap-2 rounded text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <MarkChip mark={mark} />
+              <MarkChip history={Boolean(history)} mark={mark} />
               <span className="truncate" title={label}>
                 {humanizeBlockLabel(label)}
               </span>
@@ -337,7 +457,7 @@ export function DocProposalCard({
           ))}
           {proposal.removed.map((step) => (
             <div key={step.label} className="flex min-w-0 items-center gap-2">
-              <MarkChip mark="removed" />
+              <MarkChip history={Boolean(history)} mark="removed" />
               <span
                 className="truncate text-muted-foreground line-through"
                 title={step.label}
@@ -349,6 +469,7 @@ export function DocProposalCard({
           {proposal.descriptionChange && (
             <div className="flex flex-col gap-1 border-l-2 border-amber-500/50 pl-3">
               <MarkChip
+                history={Boolean(history)}
                 mark={
                   proposal.descriptionChange.before === null
                     ? "added"
@@ -390,6 +511,7 @@ export function DocProposalCard({
                   <li key={input.key}>
                     <span className="inline-flex flex-wrap items-center gap-1.5">
                       <MarkChip
+                        history={Boolean(history)}
                         mark={input.status === "new" ? "added" : input.status}
                       />
                       <code>{input.key}</code>
@@ -439,7 +561,7 @@ export function DocProposalCard({
 
 const MARK_CLASSES = {
   added:
-    "border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+    "border-[#8456A8]/30 bg-[#F3EEF8] text-[#8456A8] dark:border-[#B793DA]/30 dark:bg-[rgba(183,147,218,.15)] dark:text-[#B793DA]",
   changed:
     "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300",
   removed: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400",
@@ -447,7 +569,51 @@ const MARK_CLASSES = {
 
 const MARK_TEXT = { added: "Added", changed: "Changed", removed: "Removed" };
 
-function MarkChip({ mark }: { mark: keyof typeof MARK_CLASSES }) {
+// A Version history comparison speaks the comparison canvas's vocabulary: its chips, colors and struck-through
+// old values; an Ember proposal keeps its purple palette.
+const HISTORY_STATUS = {
+  added: "new",
+  changed: "changed",
+  removed: "removed",
+} as const;
+
+const HISTORY_BORDER = {
+  added: "border-success",
+  changed: "border-warning",
+  removed: "border-dashed border-destructive",
+} as const;
+
+const PROPOSAL_BORDER = {
+  added: "border-[#8456A8]/60 dark:border-[#B793DA]/60",
+  changed: "border-amber-500/60",
+  removed: "border-red-500/50",
+} as const;
+
+const HISTORY_STRIKE = "decoration-destructive decoration-2";
+
+function useHistoryMarks(): boolean {
+  return Boolean(useContext(DocProposalContext)?.history);
+}
+
+function markBorder(mark: keyof typeof MARK_CLASSES, history: boolean) {
+  return cn(
+    "border-l-2 pl-3",
+    (history ? HISTORY_BORDER : PROPOSAL_BORDER)[mark],
+  );
+}
+
+function MarkChip({
+  mark,
+  history,
+}: {
+  mark: keyof typeof MARK_CLASSES;
+  history?: boolean;
+}) {
+  const historyFromContext = useHistoryMarks();
+  if (history ?? historyFromContext)
+    return (
+      <ReviewStatusChip status={HISTORY_STATUS[mark]} className="self-start" />
+    );
   return (
     <span
       className={cn(
@@ -461,28 +627,51 @@ function MarkChip({ mark }: { mark: keyof typeof MARK_CLASSES }) {
 }
 
 function RemovedStep({ step }: { step: DocRemovedStep }) {
+  const history = useHistoryMarks();
   const title =
     workflowBlockTitle[step.blockType as keyof typeof workflowBlockTitle] ??
     step.blockType;
   return (
     <div
       data-doc-removed={step.label}
-      className="flex flex-col gap-1 border-l-2 border-red-500/50 pl-3"
+      className={cn("flex flex-col gap-1", markBorder("removed", history))}
     >
       {step.notes && (
-        <p className="text-base leading-[1.55] text-muted-foreground line-through">
+        <p
+          className={cn(
+            "text-base leading-[1.55] text-muted-foreground line-through",
+            history && HISTORY_STRIKE,
+          )}
+        >
           <DocText value={step.notes} />
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
         <MarkChip mark="removed" />
-        <span className="rounded bg-muted px-[7px] py-px font-semibold text-muted-foreground line-through">
+        <span
+          className={cn(
+            "rounded bg-muted px-[7px] py-px font-semibold text-muted-foreground line-through",
+            history && HISTORY_STRIKE,
+          )}
+        >
           {title}
         </span>
-        <span className="text-muted-foreground line-through">{step.label}</span>
+        <span
+          className={cn(
+            "text-muted-foreground line-through",
+            history && HISTORY_STRIKE,
+          )}
+        >
+          {step.label}
+        </span>
       </div>
       {step.trailingNotes && (
-        <p className="text-base leading-[1.55] text-muted-foreground line-through">
+        <p
+          className={cn(
+            "text-base leading-[1.55] text-muted-foreground line-through",
+            history && HISTORY_STRIKE,
+          )}
+        >
           <DocText value={step.trailingNotes} />
         </p>
       )}
@@ -491,10 +680,16 @@ function RemovedStep({ step }: { step: DocRemovedStep }) {
 }
 
 function RemovedNote({ change }: { change: DocNoteChange }) {
+  const history = useHistoryMarks();
   return (
-    <div className="border-l-2 border-red-500/50 pl-3">
+    <div className={markBorder("removed", history)}>
       <MarkChip mark="removed" />
-      <p className="mt-0.5 text-base leading-[1.55] text-muted-foreground line-through">
+      <p
+        className={cn(
+          "mt-0.5 text-base leading-[1.55] text-muted-foreground line-through",
+          history && HISTORY_STRIKE,
+        )}
+      >
         {change.before}
       </p>
     </div>
@@ -577,6 +772,9 @@ export function DocProposalStepMark({
   const label = node.data.label;
   const mark = proposal.marks.get(label);
   const notes = proposal.notes.get(label);
+  const history = Boolean(proposal.history);
+  const changes =
+    mark === "changed" ? proposal.fieldChanges?.get(label) : undefined;
   const before = proposal.removed.filter(
     (r) => r.anchor?.label === label && r.anchor.side === "before",
   );
@@ -593,13 +791,26 @@ export function DocProposalStepMark({
       )}
       <div
         className={cn(
-          mark && "border-l-2 pl-3",
-          mark === "added" && "border-emerald-500/60",
-          mark === "changed" && "border-amber-500/60",
+          (mark === "changed" || (history && mark === "added")) &&
+            markBorder(mark, history),
         )}
       >
-        {mark && <MarkChip mark={mark} />}
+        {(mark === "changed" || (history && mark === "added")) && (
+          <MarkChip mark={mark} />
+        )}
         {children}
+        {history && changes?.length ? (
+          <div className="mt-3">
+            <ReviewBlockChanges
+              review={{
+                kind: "block",
+                status: "changed",
+                changes,
+                showStatus: true,
+              }}
+            />
+          </div>
+        ) : null}
       </div>
       {notes?.trailing && notes.trailing.after === null && (
         <RemovedNote change={notes.trailing} />
@@ -634,17 +845,21 @@ export function DocProposalNoteMark({
   if (!change && !kept) return <>{children}</>;
   return (
     <div
-      className={cn(
-        "border-l-2 pl-3",
+      className={
         change
-          ? change.before === null
-            ? "border-emerald-500/60"
-            : "border-amber-500/60"
-          : "border-border",
-      )}
+          ? markBorder(
+              change.before === null ? "added" : "changed",
+              Boolean(proposal.history),
+            )
+          : "border-l-2 border-border pl-3"
+      }
     >
       {change ? (
-        <MarkChip mark={change.before === null ? "added" : "changed"} />
+        change.before === null ? (
+          proposal.history && <MarkChip mark="added" />
+        ) : (
+          <MarkChip mark="changed" />
+        )
       ) : (
         <span className="text-[11px] font-semibold text-muted-foreground">
           Kept your note
@@ -652,7 +867,12 @@ export function DocProposalNoteMark({
       )}
       {children}
       {change?.before && (
-        <p className="text-[13.5px] leading-[1.55] text-muted-foreground line-through">
+        <p
+          className={cn(
+            "text-[13.5px] leading-[1.55] text-muted-foreground line-through",
+            proposal.history && HISTORY_STRIKE,
+          )}
+        >
           <DocText value={change.before} />
         </p>
       )}

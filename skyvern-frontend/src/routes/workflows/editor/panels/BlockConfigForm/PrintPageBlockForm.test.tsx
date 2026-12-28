@@ -7,7 +7,7 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { Children, isValidElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const mockNodes = new Map<
@@ -59,7 +59,11 @@ vi.mock("@/components/ui/select", () => {
     children,
   }: SelectProps) => (
     <select
-      data-testid="page-format-select"
+      data-testid={
+        Children.toArray(children)
+          .filter(isValidElement<{ "data-testid"?: string }>)
+          .find((child) => child.props["data-testid"])?.props["data-testid"]
+      }
       value={value}
       disabled={disabled}
       onChange={(e) => onValueChange?.(e.target.value)}
@@ -127,6 +131,7 @@ afterEach(() => {
 function setPrintPageNode(
   id: string,
   data: Partial<{
+    captureFormat: "pdf" | "png";
     format: string;
     printBackground: boolean;
     includeTimestamp: boolean;
@@ -140,6 +145,7 @@ function setPrintPageNode(
     id,
     type: "printPage",
     data: {
+      captureFormat: data.captureFormat ?? "pdf",
       format: data.format ?? "A4",
       printBackground: data.printBackground ?? true,
       includeTimestamp: data.includeTimestamp ?? true,
@@ -167,7 +173,7 @@ describe("PrintPageBlockForm (SKY-9361)", () => {
     expect(container.firstChild).toBeNull();
   });
 
-  test("renders all 6 fields with current node data", () => {
+  test("renders all 7 fields with current node data", () => {
     setPrintPageNode("p1", {
       format: "Letter",
       printBackground: false,
@@ -178,6 +184,7 @@ describe("PrintPageBlockForm (SKY-9361)", () => {
     });
     render(<PrintPageBlockForm blockId="p1" />);
 
+    expect(screen.getByText("Save as")).toBeDefined();
     expect(screen.getByText("Page Format")).toBeDefined();
     expect(screen.getByText("Print Background")).toBeDefined();
     expect(screen.getByText("Headers & Footers")).toBeDefined();

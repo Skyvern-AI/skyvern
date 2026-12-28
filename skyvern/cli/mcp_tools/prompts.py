@@ -14,8 +14,6 @@ from typing import Annotated
 
 from pydantic import Field
 
-from ._common import CODE_ONLY_SCHEMA_GUIDANCE
-
 # ---------------------------------------------------------------------------
 # build_workflow
 # ---------------------------------------------------------------------------
@@ -71,29 +69,18 @@ BAD navigation_goal — describes HOW to do it (Skyvern already knows):
 8. **action** — single focused action on the current page (e.g., click one button).
 
 Use skyvern_block_schema() to see full schemas and examples for any block type.
-{CODE_ONLY_SCHEMA_GUIDANCE}
 
 ### Engine selection for workflow blocks
 
-Task-based blocks (navigation, extraction, action, login, file_download) run on the default engine
-when `engine` is omitted; which engine that is depends on when the workflow was created.
-Omit the `engine` field unless you need 2.0 or the user asks for a specific engine.
-If the user asks for 1.0, set `engine: skyvern-1.0` explicitly (likewise `engine: skyvern-2.0` for 2.0).
+Omit the `engine` field on task-based blocks (navigation, extraction, action, login, file_download,
+validation): Skyvern picks the engine. In Skyvern Cloud, blocks in a new workflow run on skyvern-3.0, which
+decides each action from the current page, so a goal with dynamic questions or unknown items needs no special
+engine.
+`skyvern-1.0` and `skyvern-2.0` are legacy values the API still accepts; set one only when the user names it. An
+organization with legacy engines turned off gets a 400 for a save that adds one.
 Non-task blocks (for_loop, conditional, code, wait, etc.) do not have an engine field — do not set one.
 
-Use engine 2.0 (`"engine": "skyvern-2.0"`) on a **navigation** block when:
-- The block's goal requires dynamic planning — discovering what to do at runtime, conditional
-  branching, or looping over unknown items on the page.
-- Example: "Navigate through a multi-step insurance quote wizard, handling dynamic questions
-  based on previous answers, then extract the final quote."
-
-Keep the default engine (omit the field) when:
-- The path is known upfront — all fields, values, and actions are specified in the prompt.
-- A long prompt with many form fields still omits it.  Complexity means dynamic planning, not field count.
-- Example: "Fill in SSN, first name, last name, select 'Sole Proprietor', click Continue."
-
-When in doubt, split into multiple default-engine blocks rather than using one 2.0 block — it's cheaper and
-gives you per-block observability.  Only navigation blocks support engine 2.0.
+When in doubt, split a long flow into multiple blocks — it gives you per-block observability.
 
 ### Model selection for text_prompt blocks
 
@@ -117,7 +104,6 @@ GOOD (3 blocks):
 BAD (1 block):
   Block 1 (navigation): "Search for the product, click the first result, add to cart, go to checkout,
    fill in shipping, enter payment, and submit the order."
-{CODE_ONLY_SCHEMA_GUIDANCE}
 
 ### Common workflow shapes
 
@@ -239,7 +225,7 @@ Before calling skyvern_workflow_create, verify:
 6. Login is handled by a login block (not embedded in a navigation goal).
 7. You have test parameter values ready for the first skyvern_workflow_run call.
 8. Validate blocks with skyvern_block_validate before submitting the full definition.
-""".replace("{CODE_ONLY_SCHEMA_GUIDANCE}", CODE_ONLY_SCHEMA_GUIDANCE)
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +397,6 @@ or what the data looks like), not the schema.
 When omitted, run_with defaults to "agent" and code_version defaults to 2 for workflows created \
 via MCP, for both JSON and YAML definitions. Set run_with="code" on the workflow (or at run time) \
 to opt into cached script execution.
-{CODE_ONLY_SCHEMA_GUIDANCE}
 
 ### What this means for workflow design
 
@@ -435,7 +420,7 @@ in navigation_goal become part of the script literally.
 Pass `run_with="code"` to `skyvern_workflow_run` to force cached-script execution for a single run \
 without changing the workflow definition (only meaningful once a script exists). Pass \
 `run_with="agent"` to force AI execution for debugging or after a site redesign.
-""".replace("{CODE_ONLY_SCHEMA_GUIDANCE}", CODE_ONLY_SCHEMA_GUIDANCE)
+"""
 
 
 # ---------------------------------------------------------------------------

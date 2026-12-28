@@ -48,6 +48,7 @@ def _task(**overrides: Any) -> SimpleNamespace:
         "url": "https://example.com/login",
         "organization_id": "o_1",
         "workflow_run_id": None,
+        "otp_request_id": None,
         "totp_verification_url": None,
         "totp_identifier": None,
         "navigation_payload": None,
@@ -155,9 +156,10 @@ async def test_get_verification_code_polling_budget_bounds_a_never_answering_sou
     # polls for at most the per-call cap and returns "not yet", the cumulative polling is capped at
     # VERIFICATION_CODE_POLLING_TIMEOUT_MINS, and once spent the tool says so without awaiting the
     # resolver again.
-    monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=0.1 / 60))
-    monkeypatch.setattr(auth_tools, "_PER_CALL_WAIT_SECONDS", 0.005)
-    monkeypatch.setattr(auth_tools, "_MIN_SLICE_SECONDS", 0.0)
+    monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=1.0))
+    monkeypatch.setattr(auth_tools, "_PER_CALL_WAIT_SECONDS", 20.0)
+    clock = [0.0]
+    monkeypatch.setattr(auth_tools, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     resolver_calls = 0
     caps: list[float] = []
 
@@ -165,7 +167,7 @@ async def test_get_verification_code_polling_budget_bounds_a_never_answering_sou
         nonlocal resolver_calls
         resolver_calls += 1
         caps.append(max_wait_seconds)
-        await asyncio.sleep(max_wait_seconds)
+        clock[0] += max_wait_seconds
         raise NoTOTPVerificationCodeFound(task_id="tsk_1")
 
     monkeypatch.setattr(auth_tools, "resolve_otp_value", _never_answers)
@@ -190,7 +192,7 @@ async def test_get_verification_code_polling_budget_bounds_a_never_answering_sou
     assert {e["reason"] for e in armings} == {"budget_exhausted"}
     assert {e["tool"] for e in armings} == {"get_verification_code"}
     assert [e["arming_count"] for e in armings] == list(range(1, len(exhausted) + 1))
-    assert all(cap <= 0.005 for cap in caps) and sum(caps) <= 0.1 + 0.005
+    assert all(cap <= 20.0 for cap in caps) and sum(caps) <= 60.0
 
 
 @pytest.mark.asyncio
@@ -1254,21 +1256,54 @@ async def test_open_verification_link_opens_it_backend_side_without_exposing_the
     assert {_LINK, _LINK_TOKEN} <= ctx.runtime_secret_values
 
 
+@pytest.mark.parametrize("landing", ["moved_back", "already_at_origin", "return_failed"])
 @pytest.mark.asyncio
 async def test_open_verification_link_returns_to_the_original_page_after_a_close_this_window_landing(
     monkeypatch: pytest.MonkeyPatch,
+    landing: str,
 ) -> None:
     # Many link flows land on a dead-end "you may now close this window" page; the run must be back on
-    # the page it came from, or the model observes a page it can do nothing with.
+    # the page it came from, and told it was moved there, or the model sees the earlier form with no reason.
     monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(return_value=OTPValue(value=_LINK, type=None)))
-    page = _FakePage(url="https://app.test/login", body_text="Verified! You may now close this window.")
-    skyvern_context.set(SkyvernContext(task_id="tsk_1"))
+    filler = "Thanks for confirming your address.  \n\n " * 20
+    hidden = "acct-7Q2\n  K9Z"
+    page = _FakePage(
+        url="https://app.test/login",
+        body_text=f"{filler}Verified!\n You may now close this window. Ref {hidden}. {filler}",
+    )
+
+    async def _redirect_to_origin(*_a: Any, **_k: Any) -> None:
+        page.url = page.origin_url
+
+    open_link = page.goto
+
+    async def _return_fails(url: str, timeout: float | None = None) -> Any:
+        if url == page.origin_url:
+            page.goto_calls.append(url)
+            raise TimeoutError("return navigation timed out")
+        return await open_link(url, timeout)
+
+    if landing == "already_at_origin":
+        monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", _redirect_to_origin)
+    if landing == "return_failed":
+        monkeypatch.setattr(page, "goto", _return_fails)
+    ctx = SkyvernContext(task_id="tsk_1")
+    ctx.register_secret_value(hidden, hide_from_model=True)
+    skyvern_context.set(ctx)
     try:
         result = await _link_tools(page)["open_verification_link"]({})
     finally:
         skyvern_context.reset()
     assert result.status == "ok"
-    assert page.goto_calls == [_LINK, "https://app.test/login"]
+    assert page.goto_calls == ([_LINK] if landing == "already_at_origin" else [_LINK, "https://app.test/login"])
+    if landing != "moved_back":
+        assert result.content == auth_tools._LINK_OPENED
+        return
+    assert "200" in result.content
+    _, quote = result.content.split(taskv3_loop.REQUEST_RECORD_PAGE_TEXT_HEADER)
+    assert "You may now close this window." in quote
+    assert len(quote.strip().strip('"')) <= 300 and "  " not in quote and "\n" not in quote
+    assert "7Q2" not in ctx.hide_from_model(result.content)
 
 
 @pytest.mark.parametrize("status", [200, 410])

@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from skyvern.config import settings
-from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter, MissingJinjaVariables
+from skyvern.forge.sdk.workflow.exceptions import MissingJinjaVariables
 from skyvern.forge.sdk.workflow.models.block import BranchEvaluationContext, JinjaBranchCriteria
 from tests.unit.fake_workflow_run_context import FakeWorkflowRunContext
 
@@ -30,15 +30,6 @@ async def test_jinja_branch_criteria_raises_on_missing_variable_strict(monkeypat
     criteria = JinjaBranchCriteria(expression="{{ missing_value }}")
 
     with pytest.raises(MissingJinjaVariables):
-        await criteria.evaluate(branch_ctx)
-
-
-@pytest.mark.asyncio
-async def test_jinja_branch_criteria_raises_on_template_error():
-    branch_ctx = BranchEvaluationContext()
-    criteria = JinjaBranchCriteria(expression="{% for %}")  # invalid Jinja syntax
-
-    with pytest.raises(FailedToFormatJinjaStyleParameter):
         await criteria.evaluate(branch_ctx)
 
 

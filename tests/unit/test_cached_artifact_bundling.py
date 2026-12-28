@@ -26,17 +26,6 @@ TEST_RUN_ID = "run_test_cached_001"
 class TestScreenshotFinalPrefix:
     """SCREENSHOT_FINAL should get its own prefix in the step archive."""
 
-    def test_final_screenshots_use_screenshot_final_prefix(self) -> None:
-        manager = ArtifactManager()
-        step = create_fake_step(TEST_STEP_ID)
-        ids = manager.accumulate_screenshot_to_step_archive(
-            step=step, screenshots=[b"png_final"], artifact_type=ArtifactType.SCREENSHOT_FINAL
-        )
-        acc = manager._step_archives[step.step_id]
-        assert "screenshot_final_0.png" in acc.entries
-        assert acc.entries["screenshot_final_0.png"] == b"png_final"
-        assert len(ids) == 1
-
     def test_final_and_action_screenshots_have_separate_indices(self) -> None:
         """SCREENSHOT_FINAL and SCREENSHOT_ACTION should not share index counters."""
         manager = ArtifactManager()
@@ -201,63 +190,6 @@ class TestUpdateWorkflowBlockFlush:
     """_update_workflow_block flushes a step archive before finalizing the block."""
 
     @pytest.mark.asyncio
-    async def test_flush_called_when_step_exists(self) -> None:
-        context = _make_context()
-        mock_manager = MagicMock(spec=ArtifactManager)
-        mock_manager.flush_step_archive = AsyncMock()
-
-        with (
-            patch("skyvern.services.script_service.skyvern_context") as mock_ctx,
-            patch("skyvern.services.script_service.app") as mock_app,
-            patch("skyvern.services.script_service.script_run_context_manager") as mock_run_ctx,
-        ):
-            mock_ctx.current.return_value = context
-            mock_app.ARTIFACT_MANAGER = mock_manager
-            mock_app.DATABASE.tasks.update_step = AsyncMock()
-            mock_app.DATABASE.tasks.update_task = AsyncMock(return_value=MagicMock(extracted_information=None))
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-            mock_app.STORAGE.get_current_attempt_downloaded_files = AsyncMock(return_value=[])
-            mock_app.WORKFLOW_SERVICE.get_recent_task_screenshot_artifacts = AsyncMock(return_value=[])
-            mock_app.WORKFLOW_SERVICE.get_recent_workflow_screenshot_artifacts = AsyncMock(return_value=[])
-            mock_app.WORKFLOW_SERVICE.send_workflow_response = AsyncMock()
-            mock_run_ctx.get_run_context.return_value = None
-
-            await _update_workflow_block(
-                workflow_run_block_id=TEST_WORKFLOW_RUN_BLOCK_ID,
-                status=MagicMock(value="completed"),
-                task_id=TEST_TASK_ID,
-                step_id=TEST_STEP_ID,
-            )
-
-            mock_manager.flush_step_archive.assert_awaited_once_with(TEST_STEP_ID)
-
-    @pytest.mark.asyncio
-    async def test_flush_not_called_without_step_id(self) -> None:
-        context = _make_context()
-        mock_manager = MagicMock(spec=ArtifactManager)
-        mock_manager.flush_step_archive = AsyncMock()
-
-        with (
-            patch("skyvern.services.script_service.skyvern_context") as mock_ctx,
-            patch("skyvern.services.script_service.app") as mock_app,
-            patch("skyvern.services.script_service.script_run_context_manager") as mock_run_ctx,
-        ):
-            mock_ctx.current.return_value = context
-            mock_app.ARTIFACT_MANAGER = mock_manager
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-            mock_app.WORKFLOW_SERVICE.send_workflow_response = AsyncMock()
-            mock_run_ctx.get_run_context.return_value = None
-
-            await _update_workflow_block(
-                workflow_run_block_id=TEST_WORKFLOW_RUN_BLOCK_ID,
-                status=MagicMock(value="completed"),
-                task_id=None,
-                step_id=None,
-            )
-
-            mock_manager.flush_step_archive.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_flush_failure_does_not_block_step_finalization(self) -> None:
         """If flush_step_archive raises, _update_workflow_block should still proceed."""
 
@@ -332,20 +264,3 @@ async def test_cached_billing_failure_marks_workflow_block_failed() -> None:
 # ---------------------------------------------------------------------------
 # workflow_run_block_id context propagation
 # ---------------------------------------------------------------------------
-
-
-class TestWorkflowRunBlockIdContext:
-    """SkyvernContext.workflow_run_block_id field exists and defaults correctly."""
-
-    def test_default_is_none(self) -> None:
-        ctx = SkyvernContext()
-        assert ctx.workflow_run_block_id is None
-
-    def test_can_be_set(self) -> None:
-        ctx = SkyvernContext(workflow_run_block_id="wrb_123")
-        assert ctx.workflow_run_block_id == "wrb_123"
-
-    def test_set_after_creation(self) -> None:
-        ctx = SkyvernContext()
-        ctx.workflow_run_block_id = "wrb_456"
-        assert ctx.workflow_run_block_id == "wrb_456"

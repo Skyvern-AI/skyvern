@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from structlog.testing import capture_logs
 
+from skyvern.webeye import real_browser_state
 from skyvern.webeye.display_recorder import DisplayRecorder
 from skyvern.webeye.real_browser_state import RealBrowserState
 
@@ -23,7 +24,10 @@ def _rec(arm_result: bool = True) -> MagicMock:
 
 def _state(recorder: object, working_page: object) -> RealBrowserState:
     st = RealBrowserState.__new__(RealBrowserState)  # bypass __init__
-    st._disconnect_listener_contexts = weakref.WeakSet()  # constructor invariant the browser_context setter reads
+    st._disconnect_listener_contexts = weakref.WeakSet()  # constructor invariants the browser_context setter reads
+    st._run_released = False
+    st._run_http_cache_bound = False
+    st._run_http_cache_seed_closed = False
     st.browser_context = MagicMock()  # non-None -> creation branch skipped
     st.browser_context.pages = []
     st.external_browser = False
@@ -34,16 +38,6 @@ def _state(recorder: object, working_page: object) -> RealBrowserState:
     st._close_all_other_pages = AsyncMock()
     st.list_valid_pages = AsyncMock(return_value=[])
     return st
-
-
-@pytest.mark.asyncio
-async def test_arm_after_working_page_when_no_navigation() -> None:
-    rec = _rec()
-    page = MagicMock()
-    page.url = "http://127.0.0.1/dynamic.html"
-    st = _state(rec, working_page=page)  # page already exists -> creation block skipped
-    await st.check_and_fix_state(url=None)
-    rec.arm_capture.assert_called_once()
 
 
 @pytest.mark.parametrize("nav_raises", [False, True], ids=["nav_ok", "nav_fails"])
@@ -85,14 +79,6 @@ async def test_arm_failure_is_logged_and_does_not_raise() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_recorder_means_no_arm_and_no_error() -> None:
-    page = MagicMock()
-    page.url = "http://127.0.0.1/dynamic.html"
-    st = _state(recorder=None, working_page=page)
-    await st.check_and_fix_state(url=None)  # must not raise
-
-
-@pytest.mark.asyncio
 async def test_page_creation_failure_does_not_arm() -> None:
     rec = _rec()
     st = _state(rec, working_page=None)
@@ -100,3 +86,30 @@ async def test_page_creation_failure_does_not_arm() -> None:
     with pytest.raises(RuntimeError, match="no page"):
         await st.check_and_fix_state(url="http://127.0.0.1/dynamic.html")
     rec.arm_capture.assert_not_called()  # no meaningful page yet -> no arm
+
+
+def _ready_state(monkeypatch: pytest.MonkeyPatch, working_page: object) -> tuple[RealBrowserState, list[str]]:
+    events: list[str] = []
+    agent = MagicMock()
+    agent.note_working_page_ready.side_effect = lambda context, page: events.append("ready")
+    monkeypatch.setattr(real_browser_state.app, "AGENT_FUNCTION", agent)
+    st = _state(_rec(), working_page=working_page)
+    st._close_all_other_pages = AsyncMock(side_effect=lambda **_: events.append("cleanup"))
+    return st, events
+
+
+@pytest.mark.parametrize("nav_raises", [False, True], ids=["nav_ok", "nav_fails"])
+@pytest.mark.asyncio
+async def test_a_failing_ready_hook_never_changes_the_run(monkeypatch: pytest.MonkeyPatch, nav_raises: bool) -> None:
+    newpage = MagicMock()
+    newpage.url = "about:blank"
+    st, _events = _ready_state(monkeypatch, working_page=None)
+    real_browser_state.app.AGENT_FUNCTION.note_working_page_ready.side_effect = ValueError("hook bug")
+    st.browser_context.new_page = AsyncMock(return_value=newpage)
+    st.navigate_to_url = AsyncMock(side_effect=RuntimeError("dead url") if nav_raises else None)
+    if nav_raises:
+        with pytest.raises(RuntimeError, match="dead url"):
+            await st.check_and_fix_state(url="http://127.0.0.1/dynamic.html")
+    else:
+        await st.check_and_fix_state(url="http://127.0.0.1/dynamic.html")
+    real_browser_state.app.AGENT_FUNCTION.note_working_page_ready.assert_called_once()

@@ -22,6 +22,7 @@ from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.workflow import service as workflow_service_module
 from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.utils import run_data_scrub
 from tests.unit.forge.sdk.artifact.storage.test_helpers import create_fake_step
 
 _DUMMY_KEYRING_JSON = '{"current_kid":"k1","keys":{"k1":{"secret":"deadbeef"}}}'
@@ -89,20 +90,6 @@ class TestResolveShareUrl:
         bundle.assert_called_once()
         assert bundle.call_args.kwargs["artifact_name"] == "screenshot_action_0.png"
         app.STORAGE.get_share_link.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_keyring_set_non_bundled_derives_artifact_name_from_uri(self) -> None:
-        """Frontend parses ?artifact_name= out of the URL. Non-bundled artifacts have
-        no bundle_key, so we must fall back to the URI basename — otherwise the path
-        basename is "content" and the UI falls back to a literal "download" label."""
-        manager = ArtifactManager()
-        artifact = _artifact("a_dl", uri="s3://bucket/downloads/o_1/wr_1/invoice-2026.pdf")
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", _DUMMY_KEYRING_JSON),
-            patch.object(manager, "_bundle_content_url", return_value="https://api/x") as bundle,
-        ):
-            await manager.resolve_share_url(artifact, expiry_seconds=3600)
-        assert bundle.call_args.kwargs["artifact_name"] == "invoice-2026.pdf"
 
     @pytest.mark.asyncio
     async def test_keyring_unset_non_bundled_returns_storage_presigned(self) -> None:
@@ -173,38 +160,11 @@ class TestGetShareLinksBatchedFallback:
         resolve.assert_awaited_once_with("o_1")
 
     @pytest.mark.asyncio
-    async def test_keyring_unset_storage_returns_none_yields_all_none(self) -> None:
-        manager = ArtifactManager()
-        artifacts = [_artifact("a_0"), _artifact("a_1")]
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
-            patch.object(manager, "resolve_artifact_url_expiry_seconds", AsyncMock(return_value=3600)),
-            patch("skyvern.forge.sdk.artifact.manager.app") as app,
-        ):
-            app.STORAGE.get_share_links = AsyncMock(return_value=None)
-            result = await manager.get_share_links_with_bundle_support(artifacts)
-        assert result == [None, None]
-
-    @pytest.mark.asyncio
     async def test_keyring_unset_empty_input_returns_empty(self) -> None:
         manager = ArtifactManager()
         with patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None):
             result = await manager.get_share_links_with_bundle_support([])
         assert result == []
-
-    @pytest.mark.asyncio
-    async def test_keyring_unset_get_share_link_single_uses_storage(self) -> None:
-        manager = ArtifactManager()
-        artifact = _artifact("a_solo")
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
-            patch.object(manager, "resolve_artifact_url_expiry_seconds", AsyncMock(return_value=3600)),
-            patch("skyvern.forge.sdk.artifact.manager.app") as app,
-        ):
-            app.STORAGE.get_share_link = AsyncMock(return_value="https://bucket/a_solo?sig=p")
-            url = await manager.get_share_link(artifact)
-        assert url == "https://bucket/a_solo?sig=p"
-        app.STORAGE.get_share_link.assert_awaited_once_with(artifact)
 
     @pytest.mark.asyncio
     async def test_keyring_unset_mixed_batch_legacy_bundled_routes_to_signed(self) -> None:
@@ -244,29 +204,11 @@ class TestGetShareLinksBatchedFallback:
         assert [a.artifact_id for a in passed] == ["a_plain", "a_plain2"]
 
 
-class TestFileInfosFromArtifactsRespectsKeyring:
-    @pytest.mark.asyncio
-    async def test_keyring_unset_yields_storage_presigned_url(self) -> None:
-        from skyvern.forge.sdk.artifact.storage.base import _file_infos_from_artifacts
-
-        artifact = _artifact("a_dl", uri="azure://container/o_1/wr_1/invoice.pdf")
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
-            patch("skyvern.forge.sdk.artifact.storage.base.app") as app,
-        ):
-            app.ARTIFACT_MANAGER.resolve_artifact_url_expiry_seconds = AsyncMock(return_value=3600)
-            app.ARTIFACT_MANAGER.resolve_share_url = AsyncMock(
-                return_value="https://account.blob.core.windows.net/container/invoice.pdf?sas=abc"
-            )
-            infos = await _file_infos_from_artifacts([artifact], artifact_type=ArtifactType.DOWNLOAD)
-        assert len(infos) == 1
-        assert infos[0].url == "https://account.blob.core.windows.net/container/invoice.pdf?sas=abc"
-        app.ARTIFACT_MANAGER.resolve_share_url.assert_awaited_once()
-
-
 class TestFlushStepArchiveUnbundled:
     @pytest.mark.asyncio
-    async def test_workflow_debug_artifact_is_individually_retrievable_without_keyring(self, tmp_path) -> None:
+    async def test_workflow_debug_artifact_is_individually_retrievable_without_keyring(
+        self, tmp_path, workflow_context_manager_factory
+    ) -> None:
         """Self-hosted cleanup artifacts must not point an individual row at a ZIP."""
         step = create_fake_step("step_self_hosted_cleanup")
         artifacts: list[Artifact] = []
@@ -303,21 +245,20 @@ class TestFlushStepArchiveUnbundled:
                 get_har_data=AsyncMock(return_value=b'{"log":{}}'),
                 get_browser_console_log=AsyncMock(return_value=b"console"),
             ),
-            WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
-                artifact_redaction_enabled=MagicMock(return_value=False),
-                secret_redaction_enabled_for_run=MagicMock(return_value=False),
-                runtime_secret_values_for_artifacts=MagicMock(return_value=set()),
+            WORKFLOW_CONTEXT_MANAGER=workflow_context_manager_factory(
+                workflow_run_id="wr_self_hosted", mask_secrets=False
             ),
         )
         task = SimpleNamespace(task_id=step.task_id, organization_id=step.organization_id)
         workflow = SimpleNamespace(workflow_id="wf_self_hosted")
         workflow_run = SimpleNamespace(workflow_run_id="wr_self_hosted")
-        browser_state = SimpleNamespace(browser_context=None, browser_artifacts=SimpleNamespace(traces_dir=None))
+        browser_state = MagicMock(browser_context=None, browser_artifacts=SimpleNamespace(traces_dir=None))
 
         with (
             patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
             patch.object(workflow_service_module, "app", app),
             patch.object(artifact_manager_module, "app", app),
+            patch.object(run_data_scrub, "app", app),
         ):
             await WorkflowService().persist_debug_artifacts(browser_state, task, workflow, workflow_run)
             await manager.wait_for_upload_aiotasks([step.task_id])

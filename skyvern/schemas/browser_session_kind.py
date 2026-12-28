@@ -2,6 +2,11 @@
 
 from enum import StrEnum
 
+# runnable_type of an unclaimed Copilot pre-started browser; uptime billing skips it until a test claims it.
+EMBER_PRESTART_RUNNABLE_TYPE = "copilot_build_test_prestart"
+# runnable_type of a user's running browser while an Ember chat's turn holds it; runnable_id is that chat's id.
+EMBER_RUNNING_BROWSER_RUNNABLE_TYPE = "copilot_running_browser"
+
 
 class BrowserSessionKind(StrEnum):
     """Which surface requested a browser session. Logged on its creation and Chrome-exit lines, never stored on
@@ -11,5 +16,5 @@ class BrowserSessionKind(StrEnum):
     api = "api"
     editor = "editor"
     editor_prewarm = "editor_prewarm"
-    copilot = "copilot"
+    ember = "copilot"
     workflow_run = "workflow_run"

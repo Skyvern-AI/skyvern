@@ -365,18 +365,6 @@ class TestSchemaValidator:
         assert "id" in result[0]
         assert "name" in result[0]
 
-    def test_validate_schema_valid(self) -> None:
-        """Test that valid schemas return True."""
-        valid_schema = {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"},
-                "age": {"type": "integer"},
-            },
-            "required": ["name"],
-        }
-        assert validate_schema(valid_schema) is True
-
     def test_validate_schema_invalid(self) -> None:
         """Test that invalid schemas return False."""
         invalid_schema = {

@@ -43,7 +43,7 @@ class FakeOrganizationsRepository:
             None,
         )
 
-    async def create_org_auth_token(
+    async def replace_org_auth_token(
         self,
         organization_id: str,
         token_type: OrganizationAuthTokenType,
@@ -59,6 +59,7 @@ class FakeOrganizationsRepository:
             created_at=now,
             modified_at=now,
         )
+        await self.invalidate_org_auth_tokens(organization_id, token_type)
         self.tokens.append(auth_token)
         return auth_token
 
@@ -267,7 +268,7 @@ async def test_onepassword_token_mutation_failures_capture_only_error_class(
     )
     monkeypatch.setattr(routes, "record_request_audit_event", AsyncMock())
     monkeypatch.setattr(routes, "_validate_onepassword_service_account_token", AsyncMock())
-    fake_organizations.create_org_auth_token = AsyncMock(side_effect=RuntimeError("sensitive failure"))
+    fake_organizations.replace_org_auth_token = AsyncMock(side_effect=RuntimeError("sensitive failure"))
 
     with pytest.raises(HTTPException):
         await routes.update_onepassword_token(CreateOnePasswordTokenRequest(token="op_service_secret"), org)

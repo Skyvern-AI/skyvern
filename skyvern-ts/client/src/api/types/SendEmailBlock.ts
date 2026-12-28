@@ -21,9 +21,25 @@ export interface SendEmailBlock {
     recipients: string[];
     subject: string;
     body: string;
+    body_format?: Skyvern.EmailBodyFormat;
     file_attachments?: string[];
     custom_smtp_host?: string;
     custom_smtp_port?: number;
     custom_smtp_username?: string;
     custom_smtp_password?: string;
+    transport?: Skyvern.EmailTransport;
+    credential_id?: string;
+    credential_source?: SendEmailBlock.CredentialSource;
+    connection_id?: string;
+    reply_to_message_id?: string;
+    cc?: string[];
+    bcc?: string[];
+}
+
+export namespace SendEmailBlock {
+    export const CredentialSource = {
+        Native: "native",
+        Nango: "nango",
+    } as const;
+    export type CredentialSource = (typeof CredentialSource)[keyof typeof CredentialSource];
 }

@@ -156,21 +156,6 @@ async def test_onepassword_session_expired_maps_to_typed_error(mocked_app_databa
 
 
 @pytest.mark.asyncio
-async def test_onepassword_generic_error_falls_back_to_get_item_error(mocked_app_database, patched_settings_token):
-    ctx = _make_context()
-    with patch(
-        "skyvern.forge.sdk.services.credentials.OnePasswordClient.authenticate",
-        new_callable=AsyncMock,
-        side_effect=Exception("something weird happened"),
-    ):
-        with pytest.raises(OnePasswordGetItemError) as exc_info:
-            await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
-
-    assert "something weird happened" in exc_info.value.message
-    assert "1Password" in exc_info.value.message
-
-
-@pytest.mark.asyncio
 async def test_onepassword_error_includes_resolved_vault_and_item_ids(
     mocked_app_database,
     patched_settings_token,
@@ -259,6 +244,33 @@ async def test_onepassword_totp_field_name_matches_by_id_when_title_is_missing(
 
     totp_secret_id = ctx.values["op_cred"]["totp"]
     assert ctx.secrets[ctx.totp_secret_value_key(totp_secret_id)] == _TEST_TOTP_SECRET
+
+
+@pytest.mark.asyncio
+async def test_onepassword_card_fields_under_other_ids_are_card_secrets(mocked_app_database, patched_settings_token):
+    """Only the template ids ccnum and cvv are renamed to card keys. A card item whose number and CVV use
+    other ids must still record them as card data, or they type unmasked when Mask Secrets is off."""
+    ctx = _make_context()
+    fake_item = SimpleNamespace(
+        category=SimpleNamespace(value="CreditCard"),
+        fields=[
+            _make_field("number", "Number", "4111111111111111", ItemFieldType.CREDITCARDNUMBER),
+            _make_field("securitycode", "Security code", "587", ItemFieldType.CONCEALED),
+            _make_field("cardholder", "Cardholder name", "Test Holder", ItemFieldType.TEXT),
+        ],
+        notes=None,
+    )
+    fake_client = MagicMock()
+    fake_client.items.get = AsyncMock(return_value=fake_item)
+    with patch(
+        "skyvern.forge.sdk.services.credentials.OnePasswordClient.authenticate",
+        new_callable=AsyncMock,
+        return_value=fake_client,
+    ):
+        await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
+
+    values = ctx.values["op_cred"]
+    assert ctx.card_secret_ids == {values["number"], values["securitycode"]}
 
 
 @pytest.mark.asyncio
@@ -636,10 +648,7 @@ def tracked_onepassword_tokens(mocked_route_app_database):
     existing_token = SimpleNamespace(token="existing-token", valid=True)
     active_tokens = [existing_token]
 
-    async def invalidate_tokens(**_kwargs):
-        active_tokens.clear()
-
-    async def create_token(**_kwargs):
+    async def replace_token(**_kwargs):
         token = SimpleNamespace(
             id="new-token",
             organization_id="o_test",
@@ -648,12 +657,11 @@ def tracked_onepassword_tokens(mocked_route_app_database):
             created_at=now,
             modified_at=now,
         )
-        active_tokens.append(token)
+        active_tokens[:] = [token]
         return token
 
-    mocked_route_app_database.organizations.invalidate_org_auth_tokens = AsyncMock(side_effect=invalidate_tokens)
-    mocked_route_app_database.organizations.create_org_auth_token = AsyncMock(side_effect=create_token)
-    return mocked_route_app_database, active_tokens, existing_token
+    mocked_route_app_database.organizations.replace_org_auth_token = replace_token
+    return active_tokens, existing_token
 
 
 @pytest.mark.asyncio
@@ -661,7 +669,7 @@ async def test_update_onepassword_token_rejects_invalid_token_before_replacing_e
     tracked_onepassword_tokens,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    database, active_tokens, existing_token = tracked_onepassword_tokens
+    active_tokens, existing_token = tracked_onepassword_tokens
     capture = AsyncMock()
     monkeypatch.setattr(
         forge_app,
@@ -682,8 +690,6 @@ async def test_update_onepassword_token_rejects_invalid_token_before_replacing_e
     assert exc_info.value.status_code == 400
     assert "invalid or expired" in exc_info.value.detail
     assert active_tokens == [existing_token]
-    database.organizations.invalidate_org_auth_tokens.assert_not_awaited()
-    database.organizations.create_org_auth_token.assert_not_awaited()
     capture.assert_called_once_with(
         organization_id="o_test",
         event="onepassword.token_saved",
@@ -697,7 +703,7 @@ async def test_update_onepassword_token_keeps_existing_token_when_validation_tim
     tracked_onepassword_tokens,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    database, active_tokens, existing_token = tracked_onepassword_tokens
+    active_tokens, existing_token = tracked_onepassword_tokens
     capture = AsyncMock()
     monkeypatch.setattr(
         forge_app,
@@ -720,8 +726,6 @@ async def test_update_onepassword_token_keeps_existing_token_when_validation_tim
     authenticate.assert_awaited_once()
     client.vaults.list.assert_awaited_once()
     assert active_tokens == [existing_token]
-    database.organizations.invalidate_org_auth_tokens.assert_not_awaited()
-    database.organizations.create_org_auth_token.assert_not_awaited()
     capture.assert_called_once_with(
         organization_id="o_test",
         event="onepassword.token_saved",

@@ -4,11 +4,13 @@ import {
   DebugRoute,
   EditRoute,
   StudioRoute,
+  TriggersRoute,
   WorkflowRunRoute,
 } from "@/routes/workflows/StudioRouteGates";
 import { LegacyWorkflowsRedirect } from "@/routes/workflows/LegacyWorkflowsRedirect";
 import { BrowserSession } from "@/routes/browserSessions/BrowserSession";
 import { BrowserSessions } from "@/routes/browserSessions/BrowserSessions";
+import { BrowserSessionEmbed } from "@/routes/embed/BrowserSessionEmbed";
 import { PageLayout } from "./components/PageLayout";
 import { DiscoverPage } from "./routes/discover/DiscoverPage";
 import { HistoryPage } from "./routes/history/HistoryPage";
@@ -24,8 +26,6 @@ import { TaskParameters } from "./routes/tasks/detail/TaskParameters";
 import { TaskRecording } from "./routes/tasks/detail/TaskRecording";
 import { TasksPage } from "./routes/tasks/list/TasksPage";
 import { WorkflowPage } from "./routes/workflows/WorkflowPage";
-import { WorkflowScriptDetailPage } from "./routes/workflows/WorkflowScriptDetailPage";
-import { WorkflowScriptsPage } from "./routes/workflows/WorkflowScriptsPage";
 import { WorkflowRunParameters } from "./routes/workflows/WorkflowRunParameters";
 import { Workflows } from "./routes/workflows/Workflows";
 import { WorkflowsPageLayout } from "./routes/workflows/WorkflowsPageLayout";
@@ -38,6 +38,7 @@ import { Integrations } from "@/routes/integrations/Integrations";
 import { RecipeComingSoonPage } from "@/routes/recipes/RecipeComingSoonPage";
 import { RecipesPage } from "@/routes/recipes/RecipesPage";
 import { RunRouter } from "@/routes/runs/RunRouter";
+import { WorkflowRunGroupPage } from "@/routes/workflows/workflowRun/WorkflowRunGroupPage";
 import { SchedulesRoute } from "@/routes/schedules/SchedulesRoute";
 import { ScheduleDetailRoute } from "@/routes/schedules/ScheduleDetailRoute";
 import { OidcCallback } from "@/routes/auth/OidcCallback";
@@ -119,6 +120,10 @@ const router = createBrowserRouter([
     element: <OidcCallback />,
   },
   {
+    path: "/embed/browser-sessions/:browserSessionId",
+    element: <BrowserSessionEmbed />,
+  },
+  {
     path: "browser-session/:browserSessionId",
     element: <BrowserSession />,
     children: [
@@ -151,6 +156,11 @@ const router = createBrowserRouter([
       {
         path: "runs/:runId/*",
         element: <RunRouter />,
+      },
+      {
+        path: "run-groups/:groupId",
+        element: <PageLayout />,
+        children: [{ index: true, element: <WorkflowRunGroupPage /> }],
       },
       {
         path: "schedules",
@@ -269,6 +279,10 @@ const router = createBrowserRouter([
                 element: <StudioRoute />,
               },
               {
+                path: "triggers",
+                element: <TriggersRoute />,
+              },
+              {
                 path: "run",
                 element: <WorkflowRunParameters />,
               },
@@ -277,18 +291,9 @@ const router = createBrowserRouter([
                 element: <WorkflowPage />,
               },
               {
-                path: "scripts",
-                element: <Outlet />,
-                children: [
-                  {
-                    index: true,
-                    element: <WorkflowScriptsPage />,
-                  },
-                  {
-                    path: ":scriptId",
-                    element: <WorkflowScriptDetailPage />,
-                  },
-                ],
+                // Script pages were removed; old links land on the agent's runs.
+                path: "scripts/*",
+                element: <Navigate to="../runs" replace />,
               },
               {
                 path: ":workflowRunId/*",
@@ -385,6 +390,10 @@ const router = createBrowserRouter([
           },
           {
             path: "microsoft/callback",
+            element: <Navigate to="/integrations" replace />,
+          },
+          {
+            path: "oauth/:provider/callback",
             element: <Navigate to="/integrations" replace />,
           },
         ],

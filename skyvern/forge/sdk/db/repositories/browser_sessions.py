@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import cast
 
 import structlog
-from sqlalchemy import Select, and_, case, desc, exists, func, or_, select, update
+from sqlalchemy import Select, Update, and_, case, delete, desc, exists, func, or_, select, union, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from skyvern.config import settings
+from skyvern.constants import EMBER_RUN_CREATOR
 from skyvern.exceptions import (
     BrowserProfileNotFound,
     BrowserSessionAlreadyEndedError,
@@ -29,6 +33,8 @@ from skyvern.forge.sdk.db.models import (
     BrowserRecordingModel,
     CredentialModel,
     DebugSessionModel,
+    EmbedTokenRedemptionModel,
+    OrganizationEmbedSettingsModel,
     PersistentBrowserSessionModel,
     TaskModel,
     TaskV2Model,
@@ -42,7 +48,11 @@ from skyvern.forge.sdk.db.repositories.workflow_runs import (
     _hidden_workflow_ids,
     lock_workflow_run_for_dispatch,
 )
-from skyvern.forge.sdk.db.utils import browser_settings_receipt_replaceable, serialize_proxy_location
+from skyvern.forge.sdk.db.utils import (
+    browser_settings_receipt_replaceable,
+    escape_like_term,
+    serialize_proxy_location,
+)
 from skyvern.forge.sdk.schemas.browser_profiles import (
     BrowserProfile,
     BrowserProfileUsage,
@@ -60,9 +70,16 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     is_final_status,
     resolve_terminal_status,
 )
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
+from skyvern.schemas.browser_session_kind import EMBER_PRESTART_RUNNABLE_TYPE
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsReceipt, requested_timezone_id
-from skyvern.schemas.proxy_pinning import generate_proxy_session_id, parse_proxy_location_input
+from skyvern.schemas.proxy_pinning import (
+    fixed_ip_fits_location,
+    generate_proxy_session_id,
+    parse_proxy_location_input,
+)
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
 
 LOG = structlog.get_logger()
@@ -81,11 +98,66 @@ _VISIBLE_TO_CUSTOMER = or_(
 _NOT_EXTERNAL_CDP = PersistentBrowserSessionModel.browser_vendor.is_distinct_from(EXTERNAL_CDP_BROWSER_VENDOR)
 
 
+def release_browser_session_update(
+    session_id: str,
+    organization_id: str,
+    *,
+    expected_runnable_id: str,
+    expected_runnable_generation_id: str | None,
+    observed_last_activity_at: datetime | None,
+    allow_retirement_release: bool,
+    current_target_id: str | None | object = _UNSET,
+) -> Update:
+    model = PersistentBrowserSessionModel
+    statement = update(model).where(
+        model.persistent_browser_session_id == session_id,
+        model.organization_id == organization_id,
+        model.deleted_at.is_(None),
+        model.runnable_id == expected_runnable_id,
+    )
+    if not allow_retirement_release:
+        statement = statement.where(model.runnable_type.is_distinct_from(SESSION_RETIREMENT_RUNNABLE_TYPE))
+    if expected_runnable_generation_id is not None:
+        statement = statement.where(model.runnable_generation_id == expected_runnable_generation_id)
+    if observed_last_activity_at is not None:
+        statement = statement.where(
+            model.last_activity_at.is_not_distinct_from(to_naive_utc(observed_last_activity_at))
+        )
+    values: dict[str, object] = {
+        "runnable_type": None,
+        "runnable_id": None,
+        "runnable_generation_id": None,
+        "download_run_id": None,
+    }
+    if current_target_id is not _UNSET:
+        values["current_target_id"] = current_target_id
+    return statement.values(**values)
+
+
 def clear_terminal_session_fields(row: PersistentBrowserSessionModel) -> None:
     """A registration's upstream carries the caller's CDP credential, which must not outlive it."""
     row.download_run_id = None
     if row.browser_vendor == EXTERNAL_CDP_BROWSER_VENDOR:
         row.upstream_cdp_url = None
+
+
+def complete_browser_session_row(row: PersistentBrowserSessionModel, close_reason: str | None = None) -> bool:
+    """Apply the normal completed outcome to a locked row. The caller commits."""
+    if row.completed_at is not None:
+        return False
+    row.completed_at = naive_utc_now()
+    row.close_reason = row.close_reason or close_reason
+    row.status = resolve_terminal_status("completed", row.close_reason)
+    clear_terminal_session_fields(row)
+    return True
+
+
+def archive_browser_session_row(row: PersistentBrowserSessionModel) -> bool:
+    address = row.browser_address
+    if not address or "::closed::" in address:
+        return False
+    row.browser_address = f"{address}::closed::{uuid.uuid4().hex}"
+    return True
 
 
 # Longer than a registration probe can run: a 10 s connect plus a detach bounded by BROWSER_CLOSE_TIMEOUT (180 s).
@@ -114,14 +186,14 @@ def _managed_browser_profile_query(
     )
 
 
-def unattributed_copilot_session(organization_id: str) -> ColumnElement[bool]:
+def unattributed_ember_session(organization_id: str) -> ColumnElement[bool]:
     """A Copilot browser that names no workflow and that no run, task, debug session, recording, binding or managed
     profile ties to one: it predates the record of the workflow it authors, so whose browser it is cannot be known."""
     browser = PersistentBrowserSessionModel
     session_id = browser.persistent_browser_session_id
     return and_(
         # NULL-safe: a plain session has no creator, and NOT of a NULL comparison would hide it from every list.
-        browser.created_by.is_not_distinct_from("copilot"),
+        browser.created_by.is_not_distinct_from(EMBER_RUN_CREATOR),
         browser.created_for_workflow_permanent_id.is_(None),
         browser.created_for_workflow_run_id.is_(None),
         browser.bound_workflow_permanent_id.is_(None),
@@ -172,7 +244,7 @@ async def _session_folder_filter(organization_id: str) -> ColumnElement[bool] | 
         return None
     if not hidden:
         # Restrictions exist but hide no workflow from this caller: only the unattributed rule applies, as in authorize.
-        return ~unattributed_copilot_session(organization_id)
+        return ~unattributed_ember_session(organization_id)
     session_id = PersistentBrowserSessionModel.persistent_browser_session_id
     bound = PersistentBrowserSessionModel.bound_workflow_permanent_id
     created_for = PersistentBrowserSessionModel.created_for_workflow_permanent_id
@@ -181,7 +253,7 @@ async def _session_folder_filter(organization_id: str) -> ColumnElement[bool] | 
         # A Copilot chat's own browser belongs to the workflow being authored. One from before that was recorded is
         # judged by whatever else links it, and hidden only when nothing does.
         or_(created_for.is_(None), created_for.not_in(hidden)),
-        ~unattributed_copilot_session(organization_id),
+        ~unattributed_ember_session(organization_id),
         # A session being provisioned for a run belongs to that run before the run row records it.
         ~exists().where(
             WorkflowRunModel.organization_id == organization_id,
@@ -223,8 +295,86 @@ async def _session_folder_filter(organization_id: str) -> ColumnElement[bool] | 
     )
 
 
+def browser_cell_download_drain_failure_update(session_id: str, organization_id: str) -> Update:
+    # Keep an open session eligible for reaping while making an already closed session failed.
+    return (
+        update(PersistentBrowserSessionModel)
+        .where(PersistentBrowserSessionModel.persistent_browser_session_id == session_id)
+        .where(PersistentBrowserSessionModel.organization_id == organization_id)
+        .where(PersistentBrowserSessionModel.deleted_at.is_(None))
+        .values(
+            close_reason=BrowserSessionCloseReason.download_drain_failed,
+            status=case(
+                (PersistentBrowserSessionModel.completed_at.is_not(None), PersistentBrowserSessionStatus.failed),
+                else_=PersistentBrowserSessionModel.status,
+            ),
+        )
+    )
+
+
 class BrowserSessionsRepository(BaseRepository):
     """Database operations for browser profiles and persistent browser sessions."""
+
+    def _session_from_row(self, row: PersistentBrowserSessionModel) -> PersistentBrowserSession:
+        # Every session read goes through here so a subclass can derive fields the row stores in reduced form.
+        return PersistentBrowserSession.model_validate(row)
+
+    @db_operation("get_embed_policy")
+    async def get_embed_policy(self, organization_id: str) -> EmbedPolicy:
+        async with self.Session() as session:
+            row = await session.get(OrganizationEmbedSettingsModel, organization_id)
+            if row is None:
+                return EmbedPolicy()
+            return EmbedPolicy(
+                allowed_browsing_hosts=list(row.allowed_browsing_hosts or []),
+                allow_file_uploads=bool(row.allow_file_uploads),
+            )
+
+    @db_operation("set_embed_policy")
+    async def set_embed_policy(self, organization_id: str, policy: EmbedPolicy) -> EmbedPolicy:
+        now = naive_utc_now()
+        values = {
+            "allowed_browsing_hosts": policy.allowed_browsing_hosts,
+            "allow_file_uploads": policy.allow_file_uploads,
+        }
+        async with self.Session() as session:
+            insert = sqlite_insert if session.bind.dialect.name == "sqlite" else pg_insert
+            stmt = insert(OrganizationEmbedSettingsModel).values(
+                organization_id=organization_id, created_at=now, modified_at=now, **values
+            )
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[OrganizationEmbedSettingsModel.organization_id],
+                    set_={**values, "modified_at": now},
+                )
+            )
+            await session.commit()
+            return policy
+
+    @db_operation("redeem_embed_token")
+    async def redeem_embed_token(self, *, token_id: str, organization_id: str, expires_at: datetime) -> bool:
+        """Record a single-use token as spent; False when it was already spent."""
+        now = naive_utc_now()
+        async with self.Session() as session:
+            # The margin keeps a row past the token's own expiry check, so a replay at the expiry instant still collides.
+            swept_before = now - timedelta(minutes=1)
+            await session.execute(
+                delete(EmbedTokenRedemptionModel).where(EmbedTokenRedemptionModel.expires_at < swept_before)
+            )
+            session.add(
+                EmbedTokenRedemptionModel(
+                    token_id=token_id,
+                    organization_id=organization_id,
+                    expires_at=to_naive_utc(expires_at),
+                    created_at=now,
+                )
+            )
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return False
+            return True
 
     @db_operation("create_browser_profile")
     async def create_browser_profile(
@@ -235,9 +385,15 @@ class BrowserSessionsRepository(BaseRepository):
         source_browser_type: str | None = None,
         proxy_location: ProxyLocationInput = None,
         proxy_session_id: str | None = None,
+        *,
+        browser_profile_id: str | None = None,
+        workflow_permanent_id: str | None = None,
+        source_browser_session_id: str | None = None,
+        source_workflow_run_id: str | None = None,
+        session: AsyncSession | None = None,
     ) -> BrowserProfile:
-        async with self.Session() as session:
-            browser_profile_id = generate_browser_profile_id()
+        async with nullcontext(session) if session is not None else self.Session() as connection:
+            browser_profile_id = browser_profile_id or generate_browser_profile_id()
             proxy_location, proxy_session_id = normalize_proxy_pin_for_create(
                 proxy_location=proxy_location,
                 proxy_session_id=proxy_session_id,
@@ -251,11 +407,200 @@ class BrowserSessionsRepository(BaseRepository):
                 source_browser_type=source_browser_type,
                 proxy_location=serialize_proxy_location(proxy_location),
                 proxy_session_id=proxy_session_id,
+                workflow_permanent_id=workflow_permanent_id,
+                source_browser_session_id=source_browser_session_id,
+                source_workflow_run_id=source_workflow_run_id,
             )
-            session.add(browser_profile)
-            await session.commit()
-            await session.refresh(browser_profile)
+            connection.add(browser_profile)
+            if session is None:
+                await connection.commit()
+            else:
+                await connection.flush()
+            await connection.refresh(browser_profile)
             return BrowserProfile.model_validate(browser_profile)
+
+    @db_operation("commit_created_browser_profile_writer")
+    async def commit_created_browser_profile_writer(
+        self,
+        *,
+        profile_id: str,
+        organization_id: str,
+        source_browser_type: str,
+        source_workflow_run_id: str,
+        source_browser_session_id: str | None,
+    ) -> BrowserProfile:
+        async with self.Session() as session:
+            row = await session.scalar(
+                update(BrowserProfileModel)
+                .filter_by(
+                    browser_profile_id=profile_id,
+                    organization_id=organization_id,
+                    source_workflow_run_id=source_workflow_run_id,
+                    source_browser_session_id=source_browser_session_id,
+                    source_browser_type=None,
+                    deleted_at=None,
+                )
+                .values(source_browser_type=source_browser_type)
+                .returning(BrowserProfileModel)
+            )
+            if row is None:
+                raise BrowserProfileNotFound(profile_id=profile_id, organization_id=organization_id)
+            profile = BrowserProfile.model_validate(row)
+            await session.commit()
+            return profile
+
+    @db_operation("delete_unwritten_workflow_browser_profile")
+    async def delete_unwritten_workflow_browser_profile(
+        self,
+        *,
+        profile_id: str,
+        organization_id: str,
+        source_workflow_run_id: str,
+        source_browser_session_id: str | None,
+    ) -> bool:
+        async with self.Session() as session:
+            removed = await session.scalar(
+                delete(BrowserProfileModel)
+                .filter_by(
+                    browser_profile_id=profile_id,
+                    organization_id=organization_id,
+                    source_workflow_run_id=source_workflow_run_id,
+                    source_browser_session_id=source_browser_session_id,
+                    source_browser_type=None,
+                    deleted_at=None,
+                )
+                .returning(BrowserProfileModel.browser_profile_id)
+            )
+            await session.commit()
+            return removed is not None
+
+    @db_operation("get_browser_session_workflow_permanent_ids")
+    async def get_browser_session_workflow_permanent_ids(
+        self, *, organization_id: str, browser_session_id: str
+    ) -> frozenset[str]:
+        """Every workflow a session's browser state came from, by the same links the session folder rule counts."""
+        browser = PersistentBrowserSessionModel
+        run = WorkflowRunModel
+        this_session = and_(
+            browser.organization_id == organization_id, browser.persistent_browser_session_id == browser_session_id
+        )
+        sources = [
+            select(browser.bound_workflow_permanent_id.label("wpid")).where(this_session),
+            select(browser.created_for_workflow_permanent_id.label("wpid")).where(this_session),
+            select(run.workflow_permanent_id.label("wpid")).where(
+                this_session,
+                run.organization_id == organization_id,
+                run.workflow_run_id == browser.created_for_workflow_run_id,
+            ),
+            select(BrowserProfileModel.workflow_permanent_id.label("wpid")).where(
+                this_session,
+                BrowserProfileModel.organization_id == organization_id,
+                BrowserProfileModel.browser_profile_id == browser.browser_profile_id,
+            ),
+            *(
+                select(model.workflow_permanent_id.label("wpid")).where(
+                    model.organization_id == organization_id, model.browser_session_id == browser_session_id
+                )
+                for model in (WorkflowRunModel, DebugSessionModel, BrowserRecordingModel, TaskV2Model)
+            ),
+            *(
+                select(run.workflow_permanent_id.label("wpid")).where(
+                    task.organization_id == organization_id,
+                    task.browser_session_id == browser_session_id,
+                    run.organization_id == organization_id,
+                    run.workflow_run_id == task.workflow_run_id,
+                )
+                for task in (TaskModel, TaskV2Model)
+            ),
+            select(run.workflow_permanent_id.label("wpid")).where(
+                WorkflowRunAttemptModel.organization_id == organization_id,
+                WorkflowRunAttemptModel.pinned_browser_session_id == browser_session_id,
+                run.organization_id == organization_id,
+                run.workflow_run_id == WorkflowRunAttemptModel.workflow_run_id,
+            ),
+        ]
+        async with self.Session() as session:
+            rows = await session.scalars(union(*sources))
+            return frozenset(workflow_permanent_id for workflow_permanent_id in rows if workflow_permanent_id)
+
+    @db_operation("get_browser_profile_sources")
+    async def get_browser_profile_sources(
+        self, *, organization_id: str, browser_profile_ids: set[str]
+    ) -> dict[str, tuple[str | None, str | None]]:
+        """(source session, source run) for each profile that was saved from one."""
+        if not browser_profile_ids:
+            return {}
+        async with self.Session() as session:
+            rows = await session.execute(
+                select(
+                    BrowserProfileModel.browser_profile_id,
+                    BrowserProfileModel.source_browser_session_id,
+                    BrowserProfileModel.source_workflow_run_id,
+                ).where(
+                    BrowserProfileModel.organization_id == organization_id,
+                    BrowserProfileModel.browser_profile_id.in_(browser_profile_ids),
+                    or_(
+                        BrowserProfileModel.source_browser_session_id.is_not(None),
+                        BrowserProfileModel.source_workflow_run_id.is_not(None),
+                    ),
+                )
+            )
+            return {profile_id: (session_id, run_id) for profile_id, session_id, run_id in rows.all()}
+
+    @db_operation("get_browser_session_seed_profile_ids")
+    async def get_browser_session_seed_profile_ids(
+        self, *, organization_id: str, browser_session_ids: set[str]
+    ) -> dict[str, str]:
+        """The profile each session was started from, for sessions started from one."""
+        if not browser_session_ids:
+            return {}
+        async with self.Session() as session:
+            rows = await session.execute(
+                select(
+                    PersistentBrowserSessionModel.persistent_browser_session_id,
+                    PersistentBrowserSessionModel.browser_profile_id,
+                ).where(
+                    PersistentBrowserSessionModel.organization_id == organization_id,
+                    PersistentBrowserSessionModel.persistent_browser_session_id.in_(browser_session_ids),
+                    PersistentBrowserSessionModel.browser_profile_id.is_not(None),
+                )
+            )
+            return {browser_session_id: browser_profile_id for browser_session_id, browser_profile_id in rows.all()}
+
+    @db_operation("get_browser_profile_source_seed_ids")
+    async def get_browser_profile_source_seed_ids(
+        self, *, organization_id: str, browser_session_id: str | None, workflow_run_id: str | None
+    ) -> set[str]:
+        """Profiles the source session or run was seeded from; their state is part of what the source holds."""
+        seeds: list[Select[tuple[str | None]]] = []
+        if browser_session_id:
+            seeds.append(
+                select(PersistentBrowserSessionModel.browser_profile_id).where(
+                    PersistentBrowserSessionModel.organization_id == organization_id,
+                    PersistentBrowserSessionModel.persistent_browser_session_id == browser_session_id,
+                )
+            )
+        if workflow_run_id:
+            seeds.append(
+                select(WorkflowRunModel.browser_profile_id).where(
+                    WorkflowRunModel.organization_id == organization_id,
+                    WorkflowRunModel.workflow_run_id == workflow_run_id,
+                )
+            )
+        if not seeds:
+            return set()
+        async with self.Session() as session:
+            rows = await session.scalars(union(*seeds))
+            return {browser_profile_id for browser_profile_id in rows.all() if browser_profile_id}
+
+    async def is_browser_profile_access_scoped(self, *, organization_id: str, profile: BrowserProfile) -> bool:
+        """Whether a profile carries a workflow's or a source's access rules beyond the organization."""
+        if profile.workflow_permanent_id is not None:
+            return True
+        sources = await self.get_browser_profile_sources(
+            organization_id=organization_id, browser_profile_ids={profile.browser_profile_id}
+        )
+        return profile.browser_profile_id in sources
 
     @db_operation("get_or_create_managed_browser_profile")
     async def get_or_create_managed_browser_profile(
@@ -371,11 +716,11 @@ class BrowserSessionsRepository(BaseRepository):
             if managed is not None:
                 query = query.filter(BrowserProfileModel.is_managed.is_(managed))
             if search_key:
-                search_like = f"%{search_key}%"
+                search_like = f"%{escape_like_term(search_key)}%"
                 query = query.filter(
                     or_(
-                        BrowserProfileModel.name.ilike(search_like),
-                        BrowserProfileModel.description.ilike(search_like),
+                        BrowserProfileModel.name.ilike(search_like, escape="\\"),
+                        BrowserProfileModel.description.ilike(search_like, escape="\\"),
                     )
                 )
                 if exclude_search_profile_ids:
@@ -741,7 +1086,7 @@ class BrowserSessionsRepository(BaseRepository):
                 query = query.filter(_NOT_EXTERNAL_CDP)
             result = await session.execute(query)
             sessions = result.scalars().all()
-            return [PersistentBrowserSession.model_validate(session) for session in sessions]
+            return [self._session_from_row(session) for session in sessions]
 
     @db_operation("get_persistent_browser_sessions_history")
     async def get_persistent_browser_sessions_history(
@@ -777,7 +1122,7 @@ class BrowserSessionsRepository(BaseRepository):
                 .limit(page_size)
             )
             sessions = result.scalars().all()
-            return [PersistentBrowserSession.model_validate(session) for session in sessions]
+            return [self._session_from_row(session) for session in sessions]
 
     @db_operation("get_persistent_browser_sessions_history_count")
     async def get_persistent_browser_sessions_history_count(
@@ -846,7 +1191,7 @@ class BrowserSessionsRepository(BaseRepository):
             persistent_browser_session = (await session.scalars(query)).first()
             if persistent_browser_session is None:
                 return None
-            return PersistentBrowserSession.model_validate(persistent_browser_session)
+            return self._session_from_row(persistent_browser_session)
 
     @db_operation("clear_persistent_browser_session_binding")
     async def clear_persistent_browser_session_binding(
@@ -921,8 +1266,26 @@ class BrowserSessionsRepository(BaseRepository):
                 query = query.filter_by(organization_id=organization_id)
             persistent_browser_session = (await session.scalars(query)).first()
             if persistent_browser_session:
-                return PersistentBrowserSession.model_validate(persistent_browser_session)
+                return self._session_from_row(persistent_browser_session)
             return None
+
+    @read_retry()
+    @db_operation("get_persistent_browser_session_ids_by_runnable_ids", log_errors=False)
+    async def get_persistent_browser_session_ids_by_runnable_ids(
+        self, runnable_ids: set[str], organization_id: str
+    ) -> set[str]:
+        if not runnable_ids:
+            return set()
+        async with self.Session() as session:
+            rows = await session.scalars(
+                select(PersistentBrowserSessionModel.persistent_browser_session_id).where(
+                    PersistentBrowserSessionModel.runnable_id.in_(runnable_ids),
+                    PersistentBrowserSessionModel.organization_id == organization_id,
+                    PersistentBrowserSessionModel.deleted_at.is_(None),
+                    PersistentBrowserSessionModel.completed_at.is_(None),
+                )
+            )
+            return set(rows)
 
     @read_retry()
     @db_operation("get_persistent_browser_session", log_errors=False)
@@ -944,7 +1307,7 @@ class BrowserSessionsRepository(BaseRepository):
                 query = query.filter_by(organization_id=organization_id)
             persistent_browser_session = (await session.scalars(query)).first()
             if persistent_browser_session:
-                return PersistentBrowserSession.model_validate(persistent_browser_session)
+                return self._session_from_row(persistent_browser_session)
             return None
 
     @db_operation("create_imported_persistent_browser_session")
@@ -968,7 +1331,7 @@ class BrowserSessionsRepository(BaseRepository):
             session.add(browser_session)
             await session.commit()
             await session.refresh(browser_session)
-            return PersistentBrowserSession.model_validate(browser_session)
+            return self._session_from_row(browser_session)
 
     @db_operation("create_vendor_cdp_browser_session")
     async def create_vendor_cdp_browser_session(
@@ -1002,7 +1365,7 @@ class BrowserSessionsRepository(BaseRepository):
                 exc.hide_parameters = True
                 raise
             await session.refresh(browser_session)
-            return PersistentBrowserSession.model_validate(browser_session)
+            return self._session_from_row(browser_session)
 
     @db_operation("get_persistent_browser_session_unscoped")
     async def get_persistent_browser_session_unscoped(self, session_id: str) -> PersistentBrowserSession | None:
@@ -1016,7 +1379,7 @@ class BrowserSessionsRepository(BaseRepository):
             )
             persistent_browser_session = (await session.scalars(query)).first()
             if persistent_browser_session:
-                return PersistentBrowserSession.model_validate(persistent_browser_session)
+                return self._session_from_row(persistent_browser_session)
             return None
 
     @db_operation("touch_last_activity")
@@ -1159,6 +1522,28 @@ class BrowserSessionsRepository(BaseRepository):
             await session.commit()
             return result.first() is not None
 
+    @db_operation("claim_copilot_prestart")
+    async def claim_ember_prestart(self, *, session_id: str, organization_id: str) -> bool:
+        async with self.Session() as session:
+            result = await session.scalars(
+                update(PersistentBrowserSessionModel)
+                .where(
+                    PersistentBrowserSessionModel.persistent_browser_session_id == session_id,
+                    PersistentBrowserSessionModel.organization_id == organization_id,
+                    PersistentBrowserSessionModel.runnable_type == EMBER_PRESTART_RUNNABLE_TYPE,
+                    PersistentBrowserSessionModel.runnable_id.is_(None),
+                    PersistentBrowserSessionModel.deleted_at.is_(None),
+                    PersistentBrowserSessionModel.completed_at.is_(None),
+                    PersistentBrowserSessionModel.close_requested_at.is_(None),
+                    PersistentBrowserSessionModel.cdp_unreachable_at.is_(None),
+                    PersistentBrowserSessionModel.status.in_(("created", "running", "retry")),
+                )
+                .values(runnable_type=None, claimed_at=naive_utc_now())
+                .returning(PersistentBrowserSessionModel.persistent_browser_session_id)
+            )
+            await session.commit()
+            return result.first() is not None
+
     @db_operation("create_persistent_browser_session")
     async def create_persistent_browser_session(
         self,
@@ -1187,6 +1572,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_settings: BrowserSettings | None = None,
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
+        stage_infra: Callable[[AsyncSession, str], None] | None = None,
     ) -> PersistentBrowserSession:
         """Create a new persistent browser session."""
         extensions_str: list[str] | None = (
@@ -1206,7 +1592,12 @@ class BrowserSessionsRepository(BaseRepository):
                 )
                 if run is None or run.browser_session_id != expected_browser_session_id:
                     raise WorkflowAttemptDispatchSuperseded(workflow_run_id, attempt_number)
-            if inherit_profile_proxy and browser_profile_id and proxy_session_id is None:
+            if (
+                inherit_profile_proxy
+                and browser_profile_id
+                and proxy_session_id is None
+                and fixed_ip_fits_location(proxy_location)
+            ):
                 query = (
                     select(BrowserProfileModel)
                     .filter_by(browser_profile_id=browser_profile_id)
@@ -1264,7 +1655,9 @@ class BrowserSessionsRepository(BaseRepository):
                 run.browser_session_id = browser_session.persistent_browser_session_id
             # Validate after this flush (the proxy pin's UPDATE stamps modified_at) and before commit expires the row.
             await session.flush()
-            created = PersistentBrowserSession.model_validate(browser_session)
+            if stage_infra is not None:
+                stage_infra(session, browser_session.persistent_browser_session_id)
+            created = self._session_from_row(browser_session)
             await session.commit()
             return created
 
@@ -1287,6 +1680,39 @@ class BrowserSessionsRepository(BaseRepository):
             await session.commit()
             return bool(result.rowcount)
 
+    @db_operation("set_open_persistent_browser_session_profile_generation")
+    async def set_open_persistent_browser_session_profile_generation(
+        self, browser_session_id: str, organization_id: str, generate_browser_profile: bool
+    ) -> PersistentBrowserSession | None:
+        """Set the flag teardown reads, or return None once teardown may already have read it.
+
+        A close writes close_reason before signalling and close_requested_at after; either means the decision may be
+        taken, so the predicate is in the statement rather than in a prior read.
+        """
+        model = PersistentBrowserSessionModel
+        async with self.Session() as session:
+            row = (
+                await session.scalars(
+                    update(model)
+                    .where(
+                        model.persistent_browser_session_id == browser_session_id,
+                        model.organization_id == organization_id,
+                        model.deleted_at.is_(None),
+                        model.completed_at.is_(None),
+                        model.close_requested_at.is_(None),
+                        model.close_reason.is_(None),
+                        or_(model.status.is_(None), model.status.not_in(_FINAL_STATUS_VALUES)),
+                    )
+                    .values(generate_browser_profile=generate_browser_profile)
+                    .returning(model)
+                    .execution_options(populate_existing=True)
+                )
+            ).first()
+            # Read before the commit expires the returned row.
+            updated = self._session_from_row(row) if row is not None else None
+            await session.commit()
+            return updated
+
     @db_operation("update_persistent_browser_session", expected_errors=(BrowserSessionAlreadyEndedError,))
     async def update_persistent_browser_session(
         self,
@@ -1303,6 +1729,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_profile_loaded: bool | None = None,
         workflow_run_id: str | None = None,
         exit_identity_digest: str | None = None,
+        created_by: str | None = None,
     ) -> PersistentBrowserSession:
         is_liveness_write = (status is not None and status not in FINAL_STATUSES) or (
             status is None and any(value is not None for value in (started_at, browser_address, upstream_cdp_url))
@@ -1329,6 +1756,8 @@ class BrowserSessionsRepository(BaseRepository):
             values["browser_profile_loaded"] = browser_profile_loaded
         if exit_identity_digest is not None:
             values["exit_identity_digest"] = exit_identity_digest
+        if created_by is not None:
+            values["created_by"] = created_by
 
         async with self.Session() as session:
             scope = (
@@ -1365,6 +1794,8 @@ class BrowserSessionsRepository(BaseRepository):
                             browser_session_id, existing.status, existing.completed_at
                         )
                 else:
+                    if completed_at or is_final_status(status):
+                        query = query.with_for_update()
                     persistent_browser_session = (await session.scalars(query)).first()
                     if persistent_browser_session is None:
                         raise NotFoundError(f"PersistentBrowserSession {browser_session_id} not found")
@@ -1388,7 +1819,7 @@ class BrowserSessionsRepository(BaseRepository):
                 exc.hide_parameters = True
                 raise
             await session.refresh(persistent_browser_session)
-            return PersistentBrowserSession.model_validate(persistent_browser_session)
+            return self._session_from_row(persistent_browser_session)
 
     @db_operation("set_persistent_browser_session_browser_address", expected_errors=(BrowserSessionAlreadyEndedError,))
     async def set_persistent_browser_session_browser_address(
@@ -1401,6 +1832,8 @@ class BrowserSessionsRepository(BaseRepository):
         upstream_cdp_url: str | None = None,
         browser_vendor: str | None = None,
         mark_started: bool = False,
+        *,
+        require_no_close_request: bool = False,
     ) -> None:
         """Set the browser address for a persistent browser session.
 
@@ -1415,7 +1848,7 @@ class BrowserSessionsRepository(BaseRepository):
 
         Terminal is absorbing: the conditional predicate travels inside the UPDATE, so it refuses
         to publish liveness onto a row a concurrent close/timeout already ended. A late worker
-        cannot resurrect an ended session.
+        cannot resurrect an ended session. Cell provisioning also requires an open reservation.
         """
         values: dict[str, object] = {}
         if browser_address:
@@ -1455,6 +1888,9 @@ class BrowserSessionsRepository(BaseRepository):
                             PersistentBrowserSessionModel.organization_id == organization_id,
                             PersistentBrowserSessionModel.deleted_at.is_(None),
                             PersistentBrowserSessionModel.completed_at.is_(None),
+                            or_(
+                                not require_no_close_request, PersistentBrowserSessionModel.close_requested_at.is_(None)
+                            ),
                             or_(
                                 PersistentBrowserSessionModel.status.is_(None),
                                 PersistentBrowserSessionModel.status.not_in(_FINAL_STATUS_VALUES),
@@ -1535,6 +1971,74 @@ class BrowserSessionsRepository(BaseRepository):
                 await session.refresh(persistent_browser_session)
             else:
                 raise NotFoundError(f"PersistentBrowserSession {session_id} not found")
+
+    @db_operation("prepare_browser_cell_download_lease", log_errors=False)
+    async def prepare_browser_cell_download_lease(self, session_id: str, organization_id: str) -> None:
+        """Give a preassigned lease its generation before sampling the unpublished browser."""
+        model = PersistentBrowserSessionModel
+        async with self.Session() as session:
+            await session.execute(
+                update(model)
+                .where(
+                    model.persistent_browser_session_id == session_id,
+                    model.organization_id == organization_id,
+                    model.runnable_id.is_not(None),
+                    model.runnable_generation_id.is_(None),
+                    model.upstream_cdp_url.is_(None),
+                    model.close_requested_at.is_(None),
+                    model.completed_at.is_(None),
+                    model.deleted_at.is_(None),
+                )
+                .values(runnable_generation_id=uuid.uuid4().hex)
+            )
+            await session.commit()
+
+    @db_operation("publish_armed_browser_cell", log_errors=False)
+    async def publish_armed_browser_cell(
+        self,
+        session_id: str,
+        organization_id: str,
+        upstream: str,
+        browser_vendor: str,
+        observed_lease: tuple[str, str] | None,
+    ) -> str | None:
+        """Publish only the lease covered by the collector's initial snapshot."""
+        model = PersistentBrowserSessionModel
+        async with self.Session() as session:
+            row = await session.scalar(
+                select(model)
+                .where(
+                    model.persistent_browser_session_id == session_id,
+                    model.organization_id == organization_id,
+                    model.deleted_at.is_(None),
+                )
+                .with_for_update()
+            )
+            if row is None:
+                raise NotFoundError(f"PersistentBrowserSession {session_id} not found")
+            if row.close_requested_at is not None or row.completed_at is not None or row.status in FINAL_STATUSES:
+                raise BrowserSessionAlreadyEndedError(
+                    session_id, cast(str | None, row.status), cast(datetime | None, row.completed_at)
+                )
+            if row.runnable_id and row.download_run_id and row.download_run_id != session_id:
+                if observed_lease != (row.download_run_id, f"lease:{row.runnable_generation_id}"):
+                    return None
+            elif observed_lease is not None:
+                return None
+            if not row.browser_address or (row.upstream_cdp_url and row.upstream_cdp_url != upstream):
+                raise ValueError("browser cell readiness does not match the current session")
+            address = row.browser_address
+            if not row.upstream_cdp_url:
+                row.upstream_cdp_url = upstream
+                row.browser_vendor = browser_vendor
+                row.started_at = naive_utc_now()
+                row.status = PersistentBrowserSessionStatus.running.value
+                try:
+                    await session.commit()
+                except StatementError as exc:
+                    exc.hide_parameters = True
+                    raise
+            return address
 
     @db_operation("occupy_persistent_browser_session")
     async def occupy_persistent_browser_session(
@@ -1630,8 +2134,9 @@ class BrowserSessionsRepository(BaseRepository):
         expected_runnable_generation_id: str | None = None,
         observed_last_activity_at: datetime | None = None,
         allow_retirement_release: bool = False,
+        current_target_id: str | None | object = _UNSET,
     ) -> PersistentBrowserSession | None:
-        """Release a specific persistent browser session."""
+        """Release a specific persistent browser session; a given current_target_id is written with the release."""
         async with self.Session() as session:
             base_filters = (
                 PersistentBrowserSessionModel.persistent_browser_session_id == session_id,
@@ -1639,35 +2144,22 @@ class BrowserSessionsRepository(BaseRepository):
                 PersistentBrowserSessionModel.deleted_at.is_(None),
             )
             if expected_runnable_id is not None:
-                statement = update(PersistentBrowserSessionModel).where(
-                    *base_filters,
-                    PersistentBrowserSessionModel.runnable_id == expected_runnable_id,
+                statement = release_browser_session_update(
+                    session_id,
+                    organization_id,
+                    expected_runnable_id=expected_runnable_id,
+                    expected_runnable_generation_id=expected_runnable_generation_id,
+                    observed_last_activity_at=observed_last_activity_at,
+                    allow_retirement_release=allow_retirement_release,
+                    current_target_id=current_target_id,
                 )
-                if not allow_retirement_release:
-                    statement = statement.where(
-                        PersistentBrowserSessionModel.runnable_type.is_distinct_from(SESSION_RETIREMENT_RUNNABLE_TYPE)
-                    )
-                if expected_runnable_generation_id is not None:
-                    statement = statement.where(
-                        PersistentBrowserSessionModel.runnable_generation_id == expected_runnable_generation_id
-                    )
-                if observed_last_activity_at is not None:
-                    statement = statement.where(
-                        PersistentBrowserSessionModel.last_activity_at.is_not_distinct_from(
-                            to_naive_utc(observed_last_activity_at)
-                        )
-                    )
-                result = await session.scalars(
-                    statement.values(
-                        runnable_type=None, runnable_id=None, runnable_generation_id=None, download_run_id=None
-                    ).returning(PersistentBrowserSessionModel)
-                )
+                result = await session.scalars(statement.returning(PersistentBrowserSessionModel))
                 persistent_browser_session = result.first()
                 if persistent_browser_session is None:
                     return None
                 await session.commit()
                 await session.refresh(persistent_browser_session)
-                return PersistentBrowserSession.model_validate(persistent_browser_session)
+                return self._session_from_row(persistent_browser_session)
 
             statement = select(PersistentBrowserSessionModel).where(*base_filters)
             if not allow_retirement_release:
@@ -1690,9 +2182,11 @@ class BrowserSessionsRepository(BaseRepository):
             persistent_browser_session.runnable_id = None
             persistent_browser_session.runnable_generation_id = None
             persistent_browser_session.download_run_id = None
+            if current_target_id is not _UNSET:
+                persistent_browser_session.current_target_id = current_target_id
             await session.commit()
             await session.refresh(persistent_browser_session)
-            return PersistentBrowserSession.model_validate(persistent_browser_session)
+            return self._session_from_row(persistent_browser_session)
 
     @db_operation("close_persistent_browser_session")
     async def close_persistent_browser_session(
@@ -1712,20 +2206,15 @@ class BrowserSessionsRepository(BaseRepository):
                     .filter_by(persistent_browser_session_id=session_id)
                     .filter_by(organization_id=organization_id)
                     .filter_by(deleted_at=None)
+                    .with_for_update()
                 )
             ).first()
             if persistent_browser_session:
-                if persistent_browser_session.completed_at:
-                    return PersistentBrowserSession.model_validate(persistent_browser_session)
-                persistent_browser_session.completed_at = naive_utc_now()
-                persistent_browser_session.close_reason = persistent_browser_session.close_reason or close_reason
-                persistent_browser_session.status = resolve_terminal_status(
-                    "completed", persistent_browser_session.close_reason
-                )
-                clear_terminal_session_fields(persistent_browser_session)
+                if not complete_browser_session_row(persistent_browser_session, close_reason):
+                    return self._session_from_row(persistent_browser_session)
                 await session.commit()
                 await session.refresh(persistent_browser_session)
-                return PersistentBrowserSession.model_validate(persistent_browser_session)
+                return self._session_from_row(persistent_browser_session)
             raise NotFoundError(f"PersistentBrowserSession {session_id} not found")
 
     @db_operation("get_all_active_persistent_browser_sessions")
@@ -1749,13 +2238,8 @@ class BrowserSessionsRepository(BaseRepository):
                 )
             ).first()
 
-            if not row or not row.browser_address:
-                return
-            if "::closed::" in row.browser_address:
-                return
-
-            row.browser_address = f"{row.browser_address}::closed::{uuid.uuid4().hex}"
-            await session.commit()
+            if row is not None and archive_browser_session_row(row):
+                await session.commit()
 
     @db_operation("get_uncompleted_persistent_browser_sessions")
     async def get_uncompleted_persistent_browser_sessions(
@@ -1820,4 +2304,4 @@ class BrowserSessionsRepository(BaseRepository):
             session.add(reserved)
             await session.commit()
             await session.refresh(reserved)
-            return PersistentBrowserSession.model_validate(reserved)
+            return self._session_from_row(reserved)

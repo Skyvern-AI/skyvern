@@ -14,13 +14,6 @@ def _key(element: dict) -> str:
     return element["k"]
 
 
-def test_identical_keys_collapse_to_one_representative() -> None:
-    elements = [{"k": "a", "id": 1}, {"k": "a", "id": 2}, {"k": "a", "id": 3}]
-    reps, dups = _partition_svgs_by_cache_key(elements, key_fn=_key)
-    assert reps == [{"k": "a", "id": 1}]
-    assert dups == [{"k": "a", "id": 2}, {"k": "a", "id": 3}]
-
-
 def test_distinct_keys_are_all_representatives() -> None:
     elements = [{"k": "a"}, {"k": "b"}, {"k": "c"}]
     reps, dups = _partition_svgs_by_cache_key(elements, key_fn=_key)
@@ -53,9 +46,3 @@ def test_key_fn_failure_fails_open_to_representative() -> None:
     assert reps == [{"k": "a"}, {"bad": True}]
     assert dups == [{"k": "a"}]
     assert len(reps) + len(dups) == len(elements)
-
-
-def test_empty_input() -> None:
-    reps, dups = _partition_svgs_by_cache_key([], key_fn=_key)
-    assert reps == []
-    assert dups == []

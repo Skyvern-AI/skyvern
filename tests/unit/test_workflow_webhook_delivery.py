@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Literal
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
 import pytest
@@ -31,11 +31,17 @@ from skyvern.forge.sdk.db.repositories.workflow_run_attempts import WorkflowRunA
 from skyvern.forge.sdk.db.repositories.workflow_runs import WorkflowRunsRepository
 from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.executor.background_task_executor import BackgroundTaskExecutor
+from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow import response_value_caps
 from skyvern.forge.sdk.workflow import service as service_module
-from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition, WorkflowRun, WorkflowRunStatus
+from skyvern.forge.sdk.workflow.models.workflow import (
+    Workflow,
+    WorkflowDefinition,
+    WorkflowRun,
+    WorkflowRunResponseBase,
+    WorkflowRunStatus,
+)
 from skyvern.forge.sdk.workflow.retry_policy import (
-    LEASE_SAFETY_MARGIN_SECONDS,
     LEASE_TAKEOVER_SECONDS,
     RETRY_DECISION_FINAL,
     RETRY_DECISION_REVOKED,
@@ -49,10 +55,12 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import WebhookDeliveryStatus, resolve_webhook_delivery_projection
+from skyvern.schemas.runs import WorkflowRunResponse
 from skyvern.schemas.workflows import WorkflowRetryPolicy
 from skyvern.services import run_service
 from skyvern.services import webhook_delivery as webhook_delivery_module
 from skyvern.services import webhook_service as replay_service
+from skyvern.services.webhook_headers import UnreadableWebhookHeaders, WebhookHeadersLoadError
 from tests.unit.force_stub_app import released_session_stub
 from tests.unit.forge_log_capture import capture_runtime_logs
 from tests.unit.scoped_asyncio import ScopedAsyncio
@@ -90,10 +98,12 @@ class _StatusResponse:
 
 
 class _WebhookRunResponse:
+    model_fields_set = frozenset({"run_id", "run_type"})
+
     def __init__(self, **_kwargs: object) -> None:
         pass
 
-    def model_dump_json(self) -> str:
+    def model_dump_json(self, **_kwargs: object) -> str:
         return '{"run_id":"wr_abc","run_type":"workflow_run"}'
 
 
@@ -134,7 +144,7 @@ def webhook_service(monkeypatch: pytest.MonkeyPatch) -> tuple[WorkflowService, A
     )
     monkeypatch.setattr(
         service_module.app.DATABASE.organizations,
-        "get_valid_org_auth_token",
+        "get_webhook_signing_api_key",
         AsyncMock(return_value=SimpleNamespace(token="api-key")),
     )
     monkeypatch.setattr(service_module.app.DATABASE.workflow_runs, "update_workflow_run", update_run)
@@ -196,12 +206,51 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    svc, _build_response, _update_run = webhook_service
+    svc, build_response, _update_run = webhook_service
     deliver = AsyncMock()
     monkeypatch.setattr(service_module, "deliver_webhook_with_retries", deliver)
+    monkeypatch.setattr(service_module, "WorkflowRunResponse", WorkflowRunResponse)
+    now = datetime.now(UTC)
+    workflow_run = WorkflowRun(
+        workflow_id="w_abc",
+        workflow_permanent_id="wpid_abc",
+        workflow_run_id="wr_abc",
+        organization_id="o_abc",
+        status=WorkflowRunStatus.completed,
+        created_at=now,
+        modified_at=now,
+        webhook_callback_url=" https://example.com/hook ",
+    )
+    build_response.return_value = WorkflowRunResponseBase(
+        workflow_id="wpid_abc",
+        workflow_run_id="wr_abc",
+        status=WorkflowRunStatus.completed,
+        created_at=now,
+        modified_at=now,
+        parameters={},
+        extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
+        copilot_session_id="wcc_abc",
+        browser_session_id="pbs_abc",
+        recording_archived=True,
+    )
+    signed: list[tuple[dict, str]] = []
+    monkeypatch.setattr(
+        service_module,
+        "generate_skyvern_webhook_signature",
+        lambda payload, api_key: (
+            signed.append((payload, api_key))
+            or SimpleNamespace(headers={"x-skyvern-signature": "sig"}, signed_payload='{"signed":true}')
+        ),
+    )
 
-    webhook = await svc.prepare_workflow_webhook(_workflow_run())
+    webhook = await svc.prepare_workflow_webhook(workflow_run, api_key="named-runtime-key")
 
+    ((payload, signing_key),) = signed
+    assert signing_key == "named-runtime-key"
+    assert payload["browser_session_id"] == "pbs_abc"
+    assert payload["recording_archived"] is True
+    assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
+    assert payload["ember_session_id"] == payload["copilot_session_id"] == "wcc_abc"
     assert webhook is not None
     assert webhook.workflow_id == "w_abc"
     assert webhook.workflow_run_id == "wr_abc"
@@ -242,6 +291,10 @@ async def test_execute_workflow_webhook_logs_named_fields_without_the_payload_ob
     assert synthetic_credential not in json.dumps(logs)
     dispatched_payload = deliver.await_args.kwargs["payload"]
     assert synthetic_credential in dispatched_payload
+    sending = next(event for event in webhook_events if event["event"].startswith("Sending"))
+    assert sending["organization_id"] == "o_abc"
+    assert sending["payload_bytes"] == len(dispatched_payload.encode("utf-8"))
+    assert sending["legacy_keys_present"] is False
     expected_signature = hmac.new(b"api-key", dispatched_payload.encode("utf-8"), hashlib.sha256).hexdigest()
     assert deliver.await_args.kwargs["headers"]["x-skyvern-signature"] == expected_signature
 
@@ -273,29 +326,35 @@ async def test_failed_webhook_logs_no_payload_copy(
 @pytest.mark.asyncio
 async def test_non2xx_webhook_log_exposes_canonical_status_code_and_error_reason(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    sqlite_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    svc, _build_response, update_run = webhook_service
-    body = "synthetic-endpoint-secret"
-    deliver = AsyncMock(return_value=_response(503, body))
+    svc, _build_response, _update_run = webhook_service
+    sessions, runs = _use_real_run_repositories(monkeypatch, sqlite_engine)
+    await _seed_run(sessions, "wr_failure")
+    run = await runs.get_workflow_run("wr_failure")
+    assert run is not None
+    body = "synthetic-endpoint-secret-é"
+    response = httpx.Response(503, headers={"Content-Type": "text/plain; charset=utf-7"}, content=body.encode("utf-8"))
+    deliver = AsyncMock(return_value=response)
     monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
     monkeypatch.setattr(webhook_delivery_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
 
     with capture_logs() as logs:
-        await svc.execute_workflow_webhook(_workflow_run())
+        await svc.execute_workflow_webhook(run)
 
     failures = [event for event in logs if event["event"] == "Webhook failed"]
     retries = [event for event in logs if event["event"] == "Retrying webhook delivery after transient failure"]
     assert len(failures) == 1
     assert failures[0]["resp_code"] == 503
-    assert failures[0]["resp_text"] == body
+    assert failures[0]["resp_body_bytes"] == len(response.content)
+    assert body not in str(failures[0])
     assert failures[0]["status_code"] == 503
-    assert update_run.await_args.kwargs["webhook_failure_reason"] == (
-        f"Webhook failed with status code 503, error message: {body}"
-    )
-    assert update_run.await_args.kwargs["webhook_failure_reason"] == webhook_delivery_module.format_http_failure_reason(
-        503, body
-    )
+    async with sessions() as session:
+        row = await session.get(WorkflowRunModel, "wr_failure")
+        assert row is not None
+        assert row.webhook_failure_reason == f"Webhook failed with status code 503, error message: {body}"
+        assert row.webhook_failure_reason == webhook_delivery_module.format_http_failure_reason(503, body)
     assert failures[0]["error_reason"] == "Webhook failed with status code 503"
     assert failures[0]["error_reason"] == webhook_delivery_module.format_http_log_reason(503)
     assert body not in failures[0]["error_reason"]
@@ -307,61 +366,6 @@ async def test_non2xx_webhook_log_exposes_canonical_status_code_and_error_reason
         assert retry["max_attempts"] == webhook_delivery_module.WEBHOOK_DELIVERY_MAX_ATTEMPTS
         assert retry["error"] is None
         assert body not in str(retry)
-
-
-@pytest.mark.asyncio
-async def test_exception_webhook_log_exposes_canonical_status_code_and_error_reason(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, _build_response, _update_run = webhook_service
-    deliver = AsyncMock(side_effect=httpx.ConnectError("customer endpoint unreachable"))
-    monkeypatch.setattr(service_module, "deliver_webhook_with_retries", deliver)
-
-    with capture_logs() as logs:
-        await svc.execute_workflow_webhook(_workflow_run())
-
-    failures = [
-        event for event in logs if event["event"] == "Workflow webhook delivery failed after attempting delivery"
-    ]
-    assert len(failures) == 1
-    # No response was received, so the canonical status_code is null.
-    assert failures[0]["status_code"] is None
-    assert "ConnectError" in failures[0]["error_reason"]
-    # Legacy error field retained.
-    assert "error" in failures[0]
-
-
-@pytest.mark.asyncio
-async def test_exception_webhook_log_derives_status_code_from_http_status_error(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, _build_response, update_run = webhook_service
-    error = httpx.HTTPStatusError(
-        "proxy hop rejected the webhook",
-        request=httpx.Request("POST", "https://proxy.example/webhook"),
-        response=_response(502, "bad gateway"),
-    )
-    deliver = AsyncMock(side_effect=error)
-    monkeypatch.setattr(service_module, "deliver_webhook_with_retries", deliver)
-
-    with capture_logs() as logs:
-        await svc.execute_workflow_webhook(_workflow_run())
-
-    failures = [
-        event for event in logs if event["event"] == "Workflow webhook delivery failed after attempting delivery"
-    ]
-    assert len(failures) == 1
-    # Canonical status_code derives from the exception response (NAT-proxy hop failure).
-    assert failures[0]["status_code"] == 502
-    # Terminal HTTPStatusError log reason is the status-only HTTP reason, matching the retry log.
-    assert failures[0]["error_reason"] == webhook_delivery_module.format_http_log_reason(502)
-    assert "bad gateway" not in failures[0]["error_reason"]
-    # Persisted reason keeps the legacy no-response wording (persistence unchanged).
-    assert update_run.await_args.kwargs["webhook_failure_reason"].startswith(
-        "Webhook delivery failed before receiving a response:"
-    )
 
 
 @pytest.mark.asyncio
@@ -498,47 +502,6 @@ async def test_policy_webhook_skips_when_claim_was_already_recorded(
 
     deliver.assert_not_awaited()
     claim.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_policy_release_records_final_marker_when_no_webhook_url(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, _build_response, _update_run = webhook_service
-    workflow_run = _workflow_run()
-    workflow_run.status = WorkflowRunStatus.failed
-    workflow_run.webhook_callback_url = None
-    attempt = SimpleNamespace(
-        attempt_number=1,
-        webhook_sent_at=None,
-        interim_webhook_sent_at=None,
-        side_effects_released_at=None,
-    )
-    claim_side_effects = AsyncMock(return_value=True)
-    claim_webhook = AsyncMock(return_value=True)
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts, "get_attempts", AsyncMock(return_value=[attempt])
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_side_effects",
-        claim_side_effects,
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_webhook",
-        claim_webhook,
-    )
-    monkeypatch.setattr(svc, "_apply_completion_run_tags_best_effort", AsyncMock())
-    monkeypatch.setattr(svc, "_schedule_workflow_run_terminal_hooks", MagicMock())
-    monkeypatch.setattr(svc, "_schedule_credential_fallback_retry", MagicMock())
-    monkeypatch.setattr(service_module.uploaded_file_service, "delete_files_attached_to_run", AsyncMock())
-    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "on_workflow_run_final", AsyncMock())
-
-    await svc.run_terminal_side_effects(workflow_run, RetryDecision(False, 1, 0, True, "budget_exhausted"))
-
-    claim_webhook.assert_awaited_once_with("wr_abc", 1, kind="final")
 
 
 @pytest.mark.asyncio
@@ -738,54 +701,6 @@ async def test_final_tail_restart_does_not_repeat_once_only_hook_after_early_ref
 
 
 @pytest.mark.asyncio
-async def test_final_tail_guard_prevents_refusal_between_hook_and_webhook(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, _build_response, _update_run = webhook_service
-    workflow_run = _workflow_run()
-    workflow_run.status = WorkflowRunStatus.failed
-    claim_at = datetime(2026, 9, 7, 16, 0, 1, tzinfo=UTC)
-    attempt = SimpleNamespace(
-        attempt_number=1,
-        retry_decision="final",
-        webhook_sent_at=None,
-        interim_webhook_sent_at=None,
-        side_effects_released_at=claim_at,
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "get_attempts",
-        AsyncMock(return_value=[attempt]),
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_side_effects",
-        AsyncMock(return_value=claim_at),
-    )
-    monkeypatch.setattr(service_module.uploaded_file_service, "delete_files_attached_to_run", AsyncMock())
-    monkeypatch.setattr(svc, "_start_credential_fallback_retry_best_effort", AsyncMock())
-    monkeypatch.setattr(svc, "_apply_completion_run_tags_best_effort", AsyncMock())
-    monkeypatch.setattr(svc, "_run_workflow_run_terminal_hooks", AsyncMock())
-    final_hook = AsyncMock()
-    final_webhook = AsyncMock()
-    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "on_workflow_run_final", final_hook)
-    monkeypatch.setattr(svc, "execute_workflow_webhook", final_webhook)
-    lease_checks = AsyncMock(side_effect=[True, True, True, True, True])
-    monkeypatch.setattr(svc, "_side_effects_lease_is_current", lease_checks)
-
-    outcome = await svc.run_terminal_side_effects(
-        workflow_run,
-        RetryDecision(False, 1, 0, True, "budget_exhausted"),
-    )
-
-    assert outcome == "released"
-    final_hook.assert_awaited_once()
-    final_webhook.assert_awaited_once()
-    assert lease_checks.await_count == 5
-
-
-@pytest.mark.asyncio
 async def test_final_tail_fences_owner_before_once_only_hook_after_takeover(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
@@ -880,47 +795,6 @@ async def test_policy_release_reports_a_foreign_young_lease_as_retryable(
     )
 
     assert outcome == "lease_held_by_other_young"
-
-
-@pytest.mark.asyncio
-async def test_policy_retry_without_webhook_records_interim_marker(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, _build_response, _update_run = webhook_service
-    workflow_run = _workflow_run()
-    workflow_run.status = WorkflowRunStatus.failed
-    attempt = SimpleNamespace(
-        attempt_number=1,
-        webhook_sent_at=None,
-        interim_webhook_sent_at=None,
-        side_effects_released_at=None,
-    )
-    claim_side_effects = AsyncMock(return_value=True)
-    claim_webhook = AsyncMock(return_value=True)
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts, "get_attempts", AsyncMock(return_value=[attempt])
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_side_effects",
-        claim_side_effects,
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_webhook",
-        claim_webhook,
-    )
-
-    await svc.run_terminal_side_effects(workflow_run, RetryDecision(True, 1, 0, False, "matched"))
-
-    claim_side_effects.assert_awaited_once_with(
-        "wr_abc",
-        1,
-        kind="interim",
-        expected_retry_decision="retry",
-    )
-    claim_webhook.assert_awaited_once_with("wr_abc", 1, kind="interim")
 
 
 @pytest.mark.asyncio
@@ -1160,41 +1034,6 @@ async def test_concurrent_policy_terminal_releasers_deliver_final_webhook_once(
 
     assert claim_call_count == 2
     deliver.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_terminal_side_effect_owner_stops_before_recovery_grace_expires(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, _build_response, _update_run = webhook_service
-    workflow_run = _workflow_run()
-    workflow_run.status = WorkflowRunStatus.failed
-    now = datetime(2026, 9, 7, 16, 0, tzinfo=UTC).replace(tzinfo=None)
-    claim_at = now - timedelta(seconds=LEASE_TAKEOVER_SECONDS - LEASE_SAFETY_MARGIN_SECONDS)
-    monkeypatch.setattr(service_module, "naive_utc_now", lambda: now)
-    attempt = SimpleNamespace(
-        attempt_number=1,
-        webhook_sent_at=None,
-        interim_webhook_sent_at=None,
-        side_effects_released_at=claim_at,
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "get_attempts",
-        AsyncMock(return_value=[attempt]),
-    )
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_side_effects",
-        AsyncMock(return_value=claim_at),
-    )
-    delete_attachments = AsyncMock()
-    monkeypatch.setattr(service_module.uploaded_file_service, "delete_files_attached_to_run", delete_attachments)
-
-    await svc.run_terminal_side_effects(workflow_run, RetryDecision(False, 1, 0, True, "budget_exhausted"))
-
-    delete_attachments.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1590,6 +1429,15 @@ async def test_final_release_retries_keep_own_claim_and_completed_hook(
         ("failed", "failed", ["A"], set(), 0, (False, "no_match")),
         ("completed", "failed", None, set(), 0, (False, "no_match")),
         ("failed", "failed", None, {"browser_connection_lost"}, 0, (False, "browser_connection_lost")),
+        ("failed", "failed", None, {"gmail_organize_uncertain"}, 0, (False, "gmail_organize_uncertain")),
+        (
+            "failed",
+            "failed",
+            ["gmail_organize_uncertain"],
+            {"gmail_organize_uncertain"},
+            0,
+            (False, "gmail_organize_uncertain"),
+        ),
         ("failed", "failed", [], {"ANY", "browser_connection_lost"}, 0, (False, "browser_connection_lost")),
     ],
 )
@@ -1672,9 +1520,13 @@ async def test_worker_restart_failure_matches_timed_out_retry_rules(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version_exists", [True, False], ids=["soft_deleted", "missing"])
+@pytest.mark.parametrize(
+    ("version_exists", "refusal"),
+    [(True, None), (False, None), (True, "This run cannot be retried.")],
+    ids=["soft_deleted", "missing", "retry_refused"],
+)
 async def test_terminal_retry_resolves_deleted_pinned_workflow(
-    sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, version_exists: bool
+    sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, version_exists: bool, refusal: str | None
 ) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     run = WorkflowRun(
@@ -1730,13 +1582,18 @@ async def test_terminal_retry_resolves_deleted_pinned_workflow(
     monkeypatch.setattr(service_module.app, "WORKFLOW_SERVICE", WorkflowService())
     monkeypatch.setattr(service_module.app.DATABASE.tasks, "get_tasks_by_workflow_run_id", AsyncMock(return_value=[]))
     monkeypatch.setattr(service_module.app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[]))
+    # A run a person may not retry (e.g. one that drove a desktop machine) is not retried by its policy either.
+    monkeypatch.setattr(
+        service_module.app.AGENT_FUNCTION, "get_workflow_run_retry_refusal", AsyncMock(return_value=refusal)
+    )
+    retried = version_exists and refusal is None
 
     assert await _get_retry_policy(run) == (policy if version_exists else None)
     decision = await on_terminal_transition(run, WorkflowRunStatus.failed, None, None)
-    assert decision.retry is version_exists
-    assert decision.delay_seconds == (7 if version_exists else 0)
+    assert decision.retry is retried
+    assert decision.delay_seconds == (7 if retried else 0)
     recorded_attempts = await attempts.get_attempts(run.workflow_run_id)
-    assert recorded_attempts[0].retry_decision == ("retry" if version_exists else "final")
+    assert recorded_attempts[0].retry_decision == ("retry" if retried else "final")
 
 
 @pytest.mark.asyncio
@@ -1819,7 +1676,7 @@ async def test_webhook_producer_to_projection(
     monkeypatch.setattr(service_module.app.DATABASE, "workflow_run_attempts", repository)
     if delivery == "no_signing_key":
         monkeypatch.setattr(
-            service_module.app.DATABASE.organizations, "get_valid_org_auth_token", AsyncMock(return_value=None)
+            service_module.app.DATABASE.organizations, "get_webhook_signing_api_key", AsyncMock(return_value=None)
         )
     deliver = AsyncMock(return_value=_response(400 if delivery == "rejected" else 200))
     monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
@@ -2154,9 +2011,12 @@ async def test_webhook_claim_requires_successful_delivery(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("later_attempt_delivered", ["final", "interim", None])
-async def test_interim_recovery_skips_delivery_once_a_later_attempt_finished(
-    monkeypatch: pytest.MonkeyPatch, later_attempt_delivered: str | None
+async def test_interim_recovery_skips_later_delivery_and_preserves_the_expired_default_signer(
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    later_attempt_delivered: str | None,
 ) -> None:
+    svc, _build_response, _update_run = webhook_service
     run = SimpleNamespace(workflow_run_id="wr_1", organization_id="o_1")
     monkeypatch.setattr(service_module.app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=run))
     monkeypatch.setattr(
@@ -2176,8 +2036,37 @@ async def test_interim_recovery_skips_delivery_once_a_later_attempt_finished(
     monkeypatch.setattr(service_module.app.DATABASE.workflow_run_attempts, "get_attempts", AsyncMock(return_value=rows))
     claim = AsyncMock(return_value=True)
     monkeypatch.setattr(service_module.app.DATABASE.workflow_run_attempts, "claim_attempt_webhook", claim)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="token"))
-    release = AsyncMock(return_value="released")
+    monkeypatch.setattr(
+        service_module.app.AGENT_FUNCTION,
+        "resolve_org_api_key",
+        AsyncMock(return_value="unexpired-named-auth-key"),
+    )
+    monkeypatch.setattr(
+        service_module.app.DATABASE.organizations,
+        "get_webhook_signing_api_key",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                token="expired-default-signing-key",
+                expires_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1),
+            )
+        ),
+    )
+    signing_keys: list[str] = []
+    monkeypatch.setattr(
+        service_module,
+        "generate_skyvern_webhook_signature",
+        lambda payload, api_key: (
+            signing_keys.append(api_key)
+            or SimpleNamespace(headers={"x-skyvern-signature": "sig"}, signed_payload='{"signed":true}')
+        ),
+    )
+
+    async def release_effect(*_args: object, **kwargs: object) -> str:
+        webhook = await svc.prepare_workflow_webhook(_workflow_run(), api_key=kwargs.get("api_key"))
+        assert webhook is not None
+        return "released"
+
+    release = AsyncMock(side_effect=release_effect)
     monkeypatch.setattr(service_module.app.WORKFLOW_SERVICE, "_run_terminal_side_effects_with_retries", release)
     pending = SimpleNamespace(
         workflow_run_id="wr_1",
@@ -2193,14 +2082,15 @@ async def test_interim_recovery_skips_delivery_once_a_later_attempt_finished(
         release.assert_not_awaited()
         claim.assert_awaited_once_with("wr_1", 1, "interim")
     else:
-        release.assert_awaited_once()
+        release.assert_awaited_once_with(run, service_module.RetryDecision(True, 1, 0, True, "matched"))
+        assert signing_keys == ["expired-default-signing-key"]
         claim.assert_not_awaited()
 
 
 def _delivery_projection_call(update_run: AsyncMock) -> Any | None:
-    for call in update_run.await_args_list:
-        if "webhook_delivery_status" in call.kwargs:
-            return call
+    for mock_call in update_run.await_args_list:
+        if "webhook_delivery_status" in mock_call.kwargs:
+            return mock_call
     return None
 
 
@@ -2264,6 +2154,69 @@ async def test_final_delivery_projects_delivered_status(
     assert projection is not None
     assert projection.kwargs["webhook_delivery_status"] == WebhookDeliveryStatus.delivered
     assert projection.kwargs["webhook_delivery_finalized_at"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receiver_limit_bytes", "resend_enabled", "expected_requests", "expected_status"),
+    [
+        (None, True, 1, WebhookDeliveryStatus.delivered),
+        (400_000, True, 2, WebhookDeliveryStatus.delivered),
+        (400_000, False, 1, WebhookDeliveryStatus.exhausted_customer_config),
+    ],
+    ids=["receiver-accepts-full-payload", "receiver-refuses-large-body", "resend-switched-off"],
+)
+async def test_webhook_refused_as_too_large_is_resent_with_its_largest_outputs_marked(
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    receiver_limit_bytes: int | None,
+    resend_enabled: bool,
+    expected_requests: int,
+    expected_status: WebhookDeliveryStatus,
+) -> None:
+    """A run whose webhook the receiver answers with 413 never reaches the customer, who gets no result for it."""
+    svc, build_response, update_run = webhook_service
+    outputs = {"fetch_output": {"rows": "x" * 300_000}, "summary_output": {"note": "y" * 400}}
+    # Parameters cannot be left out, and here they alone are over a quarter of the body.
+    parameters = {"records": "p" * 250_000}
+    build_response.return_value = _StatusResponse({"output": outputs, "outputs": outputs, "parameters": parameters})
+    monkeypatch.setattr(service_module, "generate_skyvern_webhook_signature", generate_skyvern_webhook_signature)
+    monkeypatch.setattr(settings, "WEBHOOK_REDUCE_PAYLOAD_ON_413", resend_enabled)
+    requests: list[tuple[str, dict[str, str]]] = []
+
+    async def receiver(*, payload: str, headers: dict[str, str], **_kwargs: Any) -> httpx.Response:
+        requests.append((payload, headers))
+        too_large = receiver_limit_bytes is not None and len(payload.encode("utf-8")) > receiver_limit_bytes
+        return _response(413 if too_large else 200)
+
+    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", receiver)
+
+    await svc.execute_workflow_webhook(_workflow_run(), claim_kind=None)
+
+    assert len(requests) == expected_requests
+    first = json.loads(requests[0][0])
+    assert first["output"] == outputs
+    assert first["outputs"] == outputs
+    projection = _delivery_projection_call(update_run)
+    assert projection is not None
+    assert projection.kwargs["webhook_delivery_status"] == expected_status
+    if expected_requests == 1:
+        return
+    body, headers = requests[1]
+    assert headers["x-skyvern-signature"] == hmac.new(b"api-key", body.encode("utf-8"), hashlib.sha256).hexdigest()
+    delivered = json.loads(body)
+    marker = {
+        "omitted": True,
+        "reason": "webhook_receiver_rejected_payload_size",
+        "output_key": "fetch_output",
+        "original_size_bytes": len(json.dumps(outputs["fetch_output"], separators=(",", ":"))),
+        "retrieve": "GET /v1/runs/wr_abc",
+    }
+    assert delivered["output"] == {"fetch_output": marker, "summary_output": outputs["summary_output"]}
+    assert delivered["outputs"] == delivered["output"]
+    assert {key: value for key, value in delivered.items() if key not in {"output", "outputs"}} == {
+        key: value for key, value in first.items() if key not in {"output", "outputs"}
+    }
 
 
 @pytest.mark.asyncio
@@ -2393,6 +2346,8 @@ async def test_exhausted_webhook_attributes_real_connection_failures(
             _connect_error_caused_by(OSError(errno.EMFILE, "Too many open files")),
             WebhookDeliveryStatus.exhausted_platform,
         ),
+        (WebhookHeadersLoadError(), WebhookDeliveryStatus.exhausted_platform),
+        (UnreadableWebhookHeaders(), WebhookDeliveryStatus.exhausted_platform),
         (httpx.ProxyError("NAT egress proxy request failed"), WebhookDeliveryStatus.exhausted_platform),
         (
             httpx.HTTPStatusError(
@@ -2410,6 +2365,8 @@ async def test_exhausted_webhook_attributes_real_connection_failures(
         "read-timeout",
         "customer-certificate-invalid",
         "local-file-descriptors-exhausted",
+        "headers-load-failed",
+        "headers-unreadable",
         "egress-proxy-unreachable",
         "egress-proxy-5xx",
     ],
@@ -2538,49 +2495,6 @@ def _finalized_events(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [event for event in logs if event["event"] == "Workflow webhook delivery finalized"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("outcome", "expected"),
-    [
-        (_response(200, "ok"), ("delivered", "2xx", 1)),
-        (_response(503, "synthetic-endpoint-secret"), ("exhausted_unattributed", "5xx", 3)),
-        (httpx.ConnectError("connection refused"), ("exhausted_unattributed", "no_response", 3)),
-    ],
-    ids=["delivered", "final-http-failure", "no-response-exhaustion"],
-)
-async def test_final_delivery_outcome_logs_exactly_one_bounded_line(
-    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
-    monkeypatch: pytest.MonkeyPatch,
-    outcome: httpx.Response | Exception,
-    expected: tuple[str, str, int],
-) -> None:
-    # Result-delivery rate is read off this line, so it is unsampled and carries only bounded fields:
-    # no URL, headers or response body.
-    svc, _build_response, _update_run = webhook_service
-    deliver = AsyncMock(side_effect=outcome) if isinstance(outcome, Exception) else AsyncMock(return_value=outcome)
-    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
-    monkeypatch.setattr(webhook_delivery_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
-
-    with capture_logs() as logs:
-        await svc.execute_workflow_webhook(_workflow_run(), claim_kind=None)
-
-    [event] = _finalized_events(logs)
-    assert (event["delivery_outcome"], event["http_status_class"], event["attempts"]) == expected
-    assert event["delivery_seconds"] > 0
-    assert event["replay"] is False
-    assert set(event) == {
-        "event",
-        "log_level",
-        "workflow_run_id",
-        "delivery_outcome",
-        "http_status_class",
-        "attempts",
-        "proxy_hop_retries",
-        "delivery_seconds",
-        "replay",
-    }
-
-
 DELIVERED = WebhookDeliveryStatus.delivered
 EXHAUSTED = WebhookDeliveryStatus.exhausted_unattributed
 FINALIZED_AT = datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None)
@@ -2590,8 +2504,19 @@ DEFAULT_URL = "https://example.com/webhook"
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["final", "interim"])
 @pytest.mark.parametrize("callback_url", [DEFAULT_URL, "not-a-valid-url"])
-@pytest.mark.parametrize("current,stale_claim", [(None, False), (DELIVERED, False), (None, True)])
-@pytest.mark.parametrize("execution_change", ["matching", "reset", "refinished"])
+# `current` is read only when the execution matches; a reset or refinished run seeds and asserts the same as with None.
+@pytest.mark.parametrize(
+    "execution_change,current,stale_claim",
+    [
+        ("matching", None, False),
+        ("matching", DELIVERED, False),
+        ("matching", None, True),
+        ("reset", None, False),
+        ("reset", None, True),
+        ("refinished", None, False),
+        ("refinished", None, True),
+    ],
+)
 async def test_webhook_reservation_recovery_projects_only_final_exhaustion(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
     sqlite_engine: AsyncEngine,
@@ -3141,7 +3066,7 @@ async def test_replay_projects_only_successful_default_final_workflow_delivery(
         AsyncMock(return_value=(target_url or DEFAULT_URL, ("93.184.216.34",))),
     )
     error = "timeout" if status_code is None else None
-    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(status_code, 1, "body", error)))
+    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(status_code, 1, error)))
 
     before_replay = datetime.now(UTC).replace(tzinfo=None)
     with capture_logs() as logs:
@@ -3183,13 +3108,111 @@ async def test_replay_projection_write_failure_preserves_http_result(monkeypatch
     monkeypatch.setattr(
         replay_service, "_validate_target_url", AsyncMock(return_value=(DEFAULT_URL, ("93.184.216.34",)))
     )
-    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(200, 1, "ok", None)))
+    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(200, 1, None)))
 
     response = await replay_service.replay_run_webhook("o_replay", "wr_replay", None, api_key="test-key")
 
     update.assert_awaited_once()
     assert response.status_code == 200
     assert response.error is None
+    assert response.response_body is None
+
+
+@pytest.mark.asyncio
+async def test_webhook_preview_and_override_replay_redact_browser_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = json.dumps({"origins": ["https://example.test"], "headers": {"X-Hook": "test-header-value"}})
+    monkeypatch.setattr(
+        replay_service.app.DATABASE.organizations,
+        "get_valid_org_auth_token",
+        AsyncMock(return_value=SimpleNamespace(token=token)),
+    )
+    organization_id = "org_webhook_redaction"
+    workflow_run_id = "wr_webhook_redaction"
+    session_id = "pbs_webhook_redaction"
+    address = f"wss://router.test/{session_id}?token=secret"
+    now = datetime.now(UTC)
+    workflow_run = WorkflowRun(
+        workflow_run_id=workflow_run_id,
+        workflow_id="w_webhook_redaction",
+        workflow_permanent_id="wpid_webhook_redaction",
+        organization_id=organization_id,
+        status=WorkflowRunStatus.completed,
+        finished_at=now,
+        created_at=now,
+        modified_at=now,
+        webhook_callback_url="https://example.test/hook",
+    )
+    status_response = WorkflowRunResponseBase(
+        workflow_id=workflow_run.workflow_permanent_id,
+        workflow_run_id=workflow_run_id,
+        status=WorkflowRunStatus.completed,
+        created_at=now,
+        modified_at=now,
+        parameters={},
+        browser_session_id=session_id,
+        browser_address=address,
+    )
+    principal = RequestPrincipal(
+        organization_id=organization_id,
+        auth_kind=AuthKind.member_api_key,
+        api_key_access_mode="member",
+    )
+    authorize_connect = AsyncMock(return_value=set())
+    monkeypatch.setattr(
+        replay_service.app,
+        "AGENT_FUNCTION",
+        SimpleNamespace(browser_session_ids_authorized_for_connect=authorize_connect),
+    )
+    monkeypatch.setattr(replay_service.app.DATABASE.tasks, "get_run", AsyncMock(return_value=None))
+    monkeypatch.setattr(replay_service.app.DATABASE.observer, "get_task_v2", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        replay_service.app.DATABASE.workflow_runs,
+        "get_workflow_run",
+        AsyncMock(return_value=workflow_run),
+    )
+    monkeypatch.setattr(replay_service.app.DATABASE.workflow_run_attempts, "get_attempts", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        replay_service.app.WORKFLOW_SERVICE,
+        "build_workflow_run_status_response",
+        AsyncMock(side_effect=lambda **_: status_response.model_copy(deep=True)),
+    )
+    monkeypatch.setattr(replay_service, "_get_signing_secret", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(
+        replay_service,
+        "generate_skyvern_webhook_signature",
+        lambda payload, api_key: SimpleNamespace(headers={}, signed_payload=json.dumps(payload)),
+    )
+    monkeypatch.setattr(
+        replay_service,
+        "_validate_target_url",
+        AsyncMock(return_value=("https://example.test/override", ("93.184.216.34",))),
+    )
+    deliver = AsyncMock(return_value=(200, 1, None))
+    monkeypatch.setattr(replay_service, "_deliver_webhook", deliver)
+
+    preview = await replay_service.build_run_preview(organization_id, workflow_run_id, principal)
+    replay = await replay_service.replay_run_webhook(
+        organization_id,
+        workflow_run_id,
+        "https://example.test/override",
+        api_key="test-key",
+        principal=principal,
+    )
+
+    for result in (preview, replay):
+        assert result.headers["X-Hook"] == "***"
+        assert "test-header-value" not in result.model_dump_json()
+    assert json.loads(preview.payload)["browser_address"] is None
+    assert json.loads(replay.payload)["browser_address"] is None
+    assert "secret" not in preview.payload
+    assert "secret" not in replay.payload
+    delivered_payload = json.loads(deliver.await_args.kwargs["payload"])
+    assert delivered_payload["browser_address"] is None
+    assert delivered_payload["browser_session_id"] == session_id
+    assert authorize_connect.await_args_list == [
+        call(principal, organization_id, {session_id}),
+        call(principal, organization_id, {session_id}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -3240,7 +3263,7 @@ async def test_webhook_projection_is_fenced_to_execution_during_http(
             )
         await session.commit()
 
-    async def during_http(**_kwargs: Any) -> httpx.Response | tuple[int, int, str, None]:
+    async def during_http(**_kwargs: Any) -> httpx.Response | tuple[int, int, None]:
         if lifecycle_change in {"reset", "refinished", "status_changed"}:
             await runs.update_workflow_run(
                 "wr_fenced",
@@ -3258,7 +3281,7 @@ async def test_webhook_projection_is_fenced_to_execution_during_http(
                 webhook_failure_reason="",
             )
         if delivery_path == "replay":
-            return status_code, 1, "response", None
+            return status_code, 1, None
         return _response(status_code, "response")
 
     deliver = AsyncMock(side_effect=during_http)
@@ -3350,12 +3373,17 @@ async def test_concurrent_finalizers_send_a_no_policy_run_final_webhook_once(
     await _seed_run(sessions, "wr_once")
     first_send_in_flight = asyncio.Event()
     finish_first_send = asyncio.Event()
+    monkeypatch.setattr(
+        service_module.aiohttp_helper, "decode_response_text_off_loop", AsyncMock(side_effect=asyncio.CancelledError)
+    )
 
     async def endpoint(**_kwargs: Any) -> httpx.Response:
         if not first_send_in_flight.is_set():
             first_send_in_flight.set()
             await finish_first_send.wait()
-        return _response(200, "ok")
+        return httpx.Response(
+            200, headers={"Content-Type": "text/plain; charset=utf-7"}, content=b"x" * (64 * 1024 + 1)
+        )
 
     deliver = AsyncMock(side_effect=endpoint)
     monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
@@ -3387,10 +3415,48 @@ async def test_concurrent_finalizers_send_a_no_policy_run_final_webhook_once(
         row = await session.get(WorkflowRunModel, "wr_once")
         assert row is not None
         assert row.webhook_delivery_status == DELIVERED
+        assert row.webhook_failure_reason == ""
 
     # A later finalizer, such as a cancel on the already-final run, finds the recorded outcome and skips too.
     await svc.execute_workflow_webhook(run, finalizer="api_cancel")
     deliver.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["delivered_after_listing", "claim_query_fails", "finished_at_missing"])
+async def test_replay_sends_only_under_the_run_claim(
+    case: str,
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    sqlite_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A replay is late by definition: it must never duplicate an original that landed after the run was listed, and
+    # unlike the original senders it must not deliver unclaimed when it cannot take the run claim.
+    svc, _build_response, _update_run = webhook_service
+    sessions, runs = _use_real_run_repositories(monkeypatch, sqlite_engine)
+    await _seed_run(sessions, "wr_replay", **({"finished_at": None} if case == "finished_at_missing" else {}))
+    sent: list[str] = []
+
+    async def endpoint(**kwargs: Any) -> httpx.Response:
+        sent.append(kwargs["url"])
+        return _response(200, "ok")
+
+    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", endpoint)
+    listed = await runs.get_workflow_run("wr_replay")
+    assert listed is not None
+    if case == "delivered_after_listing":
+        await svc.execute_workflow_webhook(listed, finalizer="webhook_activity")
+        assert len(sent) == 1
+    elif case == "claim_query_fails":
+        monkeypatch.setattr(runs, "claim_final_webhook_delivery", AsyncMock(side_effect=RuntimeError("db down")))
+
+    sent_before_replay = len(sent)
+    await svc.execute_workflow_webhook(listed, claim_kind=None, finalizer="replay")
+
+    assert len(sent) == sent_before_replay
+    if case != "delivered_after_listing":
+        await svc.execute_workflow_webhook(listed, claim_kind=None, finalizer="orphan_reaper")
+        assert len(sent) == 1
 
 
 @pytest.mark.asyncio

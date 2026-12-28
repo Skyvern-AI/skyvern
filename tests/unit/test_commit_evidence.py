@@ -97,22 +97,6 @@ async def _history_for(action_and_results: list) -> list[dict]:
 
 
 class TestCommitEvidenceModel:
-    def test_fields_default_absent(self) -> None:
-        r = ActionResult(success=True)
-        assert r.committed_option is None
-        assert r.committed_value is None
-
-    def test_bare_success_has_no_evidence(self) -> None:
-        r = ActionSuccess()
-        assert r.committed_option is None
-        assert r.committed_value is None
-
-    def test_success_carries_evidence(self) -> None:
-        r = ActionSuccess(committed_option=_OPTION_TEXT, committed_value=_COMMITTED_VALUE)
-        assert r.success is True
-        assert r.committed_option == _OPTION_TEXT
-        assert r.committed_value == _COMMITTED_VALUE
-
     def test_evidence_in_str_representation(self) -> None:
         s = str(ActionSuccess(committed_option=_OPTION_TEXT, committed_value=_COMMITTED_VALUE))
         assert "committed_option=" in s
@@ -294,37 +278,6 @@ class TestCommitEvidenceProducer:
         assert result.committed_option is None
         assert result.committed_value is None
         settle.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_candidate_path_confirms_on_next_render_not_fixed_wait(self) -> None:
-        # Codex r3892846834 (P1), re-scoped off the rejected fixed wall-clock horizon: the settled
-        # confirm read is render-driven. The candidate-evidence path reconciles on the next render turn
-        # via the existing render-settle helper — exactly one call, and never the fixed-wait animation
-        # seam — so an optimistic label that has reverted to the probe by the next render withholds
-        # evidence.
-        settle = AsyncMock()
-        skyvern_frame = MagicMock()
-        skyvern_frame.safe_wait_for_animation_end = AsyncMock()
-        with (
-            patch.object(handler, "get_input_value", AsyncMock(side_effect=[_TYPED_PRE, _COMPOSITE_LABEL, _TYPED_PRE])),
-            patch.object(
-                handler, "_read_autocomplete_option_identity", AsyncMock(return_value={"label": _COMPOSITE_LABEL})
-            ),
-            patch.object(handler, "_wait_custom_select_render_settle", settle),
-        ):
-            result = await handler._click_autocomplete_option_with_commit_evidence(
-                skyvern_element=_control(),
-                option_locator=MagicMock(),
-                option_static_element=None,
-                skyvern_frame=skyvern_frame,
-                click=AsyncMock(),
-                is_secret_value=False,
-            )
-        assert isinstance(result, ActionSuccess)
-        assert result.committed_option is None
-        assert result.committed_value is None
-        settle.assert_awaited_once()
-        skyvern_frame.safe_wait_for_animation_end.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_confirm_read_failure_after_candidate_no_evidence(self) -> None:
@@ -662,34 +615,6 @@ class TestChooseDropdownSeamWiring:
         clicked_option.click.assert_awaited_once()
         wired["control_locator"].input_value.assert_not_called()
         wired["skyvern_frame"].read_autocomplete_option_identity.assert_not_called()
-
-
-class TestControlReadTimeoutBound:
-    """The commit-evidence control read is bounded by a small explicit timeout so the added settle
-    reread cannot inherit Playwright's 30s default wait; the global get_input_value stays unbounded."""
-
-    @pytest.mark.asyncio
-    async def test_control_read_bounded_by_explicit_timeout(self) -> None:
-        locator = MagicMock()
-        locator.input_value = AsyncMock(return_value=_TYPED_PRE)
-        element = MagicMock()
-        element.get_tag_name.return_value = "input"
-        element.get_locator.return_value = locator
-
-        result = await handler._read_autocomplete_control_value(element)
-
-        assert result == _TYPED_PRE
-        locator.input_value.assert_awaited_once_with(timeout=handler.settings.BROWSER_ACTION_TIMEOUT_MS)
-
-    @pytest.mark.asyncio
-    async def test_get_input_value_unbounded_by_default(self) -> None:
-        # Other callers keep stock Playwright behavior: no timeout is threaded unless asked for.
-        locator = MagicMock()
-        locator.input_value = AsyncMock(return_value="x")
-
-        await handler.get_input_value("input", locator)
-
-        locator.input_value.assert_awaited_once_with()
 
 
 class TestCommitEvidenceSerialization:

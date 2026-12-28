@@ -6,10 +6,11 @@ import {
 } from "@radix-ui/react-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type AxiosError } from "axios";
-import { useId } from "react";
+import { type ReactNode, type RefObject, useId } from "react";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { getClient } from "@/api/AxiosClient";
+import { WorkflowFindingsMenuItem } from "@/components/WorkflowFindingsSlot";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -29,7 +30,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowRunQuery } from "@/routes/workflows/hooks/useWorkflowRunQuery";
-import { useCopilotProposalStore } from "@/store/CopilotProposalStore";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useProductTourStore } from "@/store/ProductTourStore";
 import {
   SaveRefusedError,
@@ -44,20 +45,27 @@ import { cn } from "@/util/utils";
 
 import { SaveFailedError, useSaveWorkflow } from "../hooks/useSaveWorkflow";
 import { useToggleHistoryPanel } from "../hooks/useToggleHistoryPanel";
-import { CodeSubmenu } from "./CodeSubmenu";
 
 export function EditorOverflowMenu({
   triggerClassName = "size-10 min-w-[2.5rem]",
+  triggerRef,
+  onIssueLog,
   onVersionHistory,
   embedded = false,
+  leadingItems,
 }: {
   triggerClassName?: string;
+  triggerRef?: RefObject<HTMLButtonElement>;
+  // Opens the Issue log panel, which the host's trigger holds.
+  onIssueLog?: () => void;
   // Studio override: the shell collapses to an editor-only layout before
   // opening the panel (comparison renders in the editor canvas).
   onVersionHistory?: () => void;
   // Embedded (studio) hosts provide their own TooltipProvider with the shell's
   // fast timing; standalone (legacy header) brings a local one.
   embedded?: boolean;
+  // Host controls folded into this menu (the studio top bar at phone width).
+  leadingItems?: ReactNode;
 } = {}) {
   const workflowPermanentId = useWorkflowPermanentId();
   const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
@@ -68,10 +76,10 @@ export function EditorOverflowMenu({
     (s) => s.saveBlockedReason,
   );
   const saveLockReason = useWorkflowYamlEditorStore(selectSaveLockReason);
-  const proposalPending = useCopilotProposalStore((s) => s.proposal !== null);
-  // Saving here would make a staged Copilot proposal durable without Accept.
+  const proposalPending = useEmberProposalStore((s) => s.proposal !== null);
+  // Saving here would make a staged Ember proposal durable without Accept.
   const templateSaveReason = proposalPending
-    ? "Resolve the Copilot proposal before saving."
+    ? "Resolve the Ember proposal before saving."
     : (saveBlockedReason ?? saveLockReason);
   const templateReasonId = useId();
   const requestTour = useProductTourStore((s) => s.requestTour);
@@ -125,7 +133,7 @@ export function EditorOverflowMenu({
   const handleTemplateToggle = async () => {
     const newIsTemplate = !isTemplate;
     if (newIsTemplate) {
-      if (useCopilotProposalStore.getState().proposal) return;
+      if (useEmberProposalStore.getState().proposal) return;
       await onSave();
     }
     templateMutation.mutate(newIsTemplate);
@@ -139,6 +147,7 @@ export function EditorOverflowMenu({
         <span className="inline-flex shrink-0">
           <DropdownMenuTrigger asChild>
             <Button
+              ref={triggerRef}
               size="icon"
               variant="tertiary"
               className={triggerClassName}
@@ -157,14 +166,20 @@ export function EditorOverflowMenu({
     <DropdownMenu modal={false}>
       {embedded ? trigger : <TooltipProvider>{trigger}</TooltipProvider>}
       <DropdownMenuContent align="end" className="min-w-[12rem]">
+        {leadingItems}
         {!embedded && enterYamlMode && (
           <DropdownMenuItem onSelect={() => enterYamlMode()}>
             <FileTextIcon className="mr-2 size-4" />
             View schema
           </DropdownMenuItem>
         )}
-        <CodeSubmenu />
-        {/* Restoring a version would replace the canvas a Copilot proposal is staged on. */}
+        {onIssueLog && workflowPermanentId ? (
+          <WorkflowFindingsMenuItem
+            workflowPermanentId={workflowPermanentId}
+            onSelect={onIssueLog}
+          />
+        ) : null}
+        {/* Restoring a version would replace the canvas an Ember proposal is staged on. */}
         {!workflowRunIsRunningOrQueued && !proposalPending && (
           <DropdownMenuItem
             onSelect={() => (onVersionHistory ?? toggleHistoryPanel)()}

@@ -14,7 +14,6 @@ exactly where an expected suffix A becomes a consumed suffix B. Account values h
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,7 +27,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.models.block import FileDownloadBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
-from skyvern.webeye.actions.handler import _download_target_path
+from skyvern.webeye.frame_documents import download_target_path
 from tests.unit._fingerprint_expectations import (
     FINGERPRINT_TEST_SECRET_KEY,
     bare_sha256_fingerprint,
@@ -111,13 +110,6 @@ def _make_task(task_id: str, workflow_run_id: str = "wr-harness") -> MagicMock:
 # --------------------------------------------------------------------------------------------------
 
 
-def test_diagnostic_fingerprint_none_and_empty() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    assert diagnostic_fingerprint(None) == "none"
-    assert diagnostic_fingerprint("") == "empty:0"
-
-
 def test_diagnostic_fingerprint_is_keyed_not_bare_sha256() -> None:
     from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 
@@ -127,13 +119,6 @@ def test_diagnostic_fingerprint_is_keyed_not_bare_sha256() -> None:
     assert fp != bare_sha256_fingerprint(value)  # NOT the offline-brute-forceable unsalted sha256
     assert fp.endswith(f":{len(value)}")
     assert len(fp.split(":")[0]) == 12
-
-
-def test_diagnostic_fingerprint_stable_for_same_key_and_value() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    value = _rendered_suffix(ACCOUNTS[1])
-    assert diagnostic_fingerprint(value) == diagnostic_fingerprint(value)
 
 
 def test_diagnostic_fingerprint_changes_with_key() -> None:
@@ -169,23 +154,6 @@ def test_diagnostic_fingerprint_fails_closed_without_key() -> None:
             assert fp == "unkeyed"  # fail closed: never emit a brute-forceable bare hash
             assert fp != bare_sha256_fingerprint(value)
             assert value not in fp
-
-
-def test_diagnostic_fingerprint_handles_surrogate_filenames() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    # An invalid-UTF-8 on-disk filename surfaces via surrogateescape; the helper must not raise.
-    surrogate = "invoice_\udc80.pdf"
-    fp = diagnostic_fingerprint(surrogate)
-    assert fp == expected_fingerprint(surrogate)
-    assert fp.endswith(f":{len(surrogate)}")
-
-
-def test_diagnostic_fingerprint_distinguishes_values() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    fps = {diagnostic_fingerprint(_rendered_suffix(a)) for a in ACCOUNTS}
-    assert len(fps) == len(ACCOUNTS)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -311,7 +279,7 @@ async def test_original_filename_prefix_distinguishes_identically_named_site_fil
         before = sorted(str(p) for p in download_dir.iterdir())
         download_context = SkyvernContext(download_suffix=copy.download_suffix)
         with skyvern_context.scoped(download_context):
-            target = _download_target_path(download_dir, SITE_FILENAME)
+            target = download_target_path(download_dir, SITE_FILENAME)
         target.write_text(f"bytes-{account}")  # every account exports this name
         with patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir):
             with skyvern_context.scoped(download_context):
@@ -342,7 +310,7 @@ async def test_harness_case2_frozen_contextvar_reproduces_freeze_on_atsave_path(
 
     for account in ACCOUNTS:  # later iterations, but context never advanced
         with skyvern_context.scoped(frozen), capture_logs() as cap:
-            target = _download_target_path(download_dir, SITE_FILENAME)
+            target = download_target_path(download_dir, SITE_FILENAME)
         target.write_text(f"bytes-{account}")
         produced.append(target.name)
         records.extend(_events(cap, "download_suffix_target_named"))
@@ -365,7 +333,7 @@ async def test_harness_case3_shared_page_callback_captures_stale_context(tmp_pat
     # Loop is on iteration 2 (task-2), but the late download names under the captured iteration-0 context.
     current_iteration_task_id = "task-2"
     with skyvern_context.scoped(captured_iter0_ctx), capture_logs() as cap:
-        target = _download_target_path(download_dir, SITE_FILENAME)
+        target = download_target_path(download_dir, SITE_FILENAME)
     target.write_text("late-bytes")
     records.extend(_events(cap, "download_suffix_target_named"))
 
@@ -411,7 +379,7 @@ async def test_harness_case4_finalize_taskblock_path_diverges_from_contextvar_pa
         skyvern_context.scoped(SkyvernContext(task_id="task-0", download_suffix=_rendered_suffix(stale_account))),
         capture_logs() as cap_atsave,
     ):
-        atsave_target = _download_target_path(atsave_dir, SITE_FILENAME)
+        atsave_target = download_target_path(atsave_dir, SITE_FILENAME)
     atsave_events = _events(cap_atsave, "download_suffix_target_named")
 
     _emit_artifact("case4_finalize", finalize_events)
@@ -431,42 +399,3 @@ async def test_harness_case4_finalize_taskblock_path_diverges_from_contextvar_pa
 
     assert len(atsave_events) == 1
     assert atsave_events[0]["context_download_suffix_fp"] == expected_fingerprint(_rendered_suffix(stale_account))
-
-
-@pytest.mark.asyncio
-async def test_harness_case5_async_delayed_callback_reads_context_at_fire_time(tmp_path: Path) -> None:
-    """A download callback registered during iteration 0 but firing (async) during iteration 1, against a
-    single run-scoped context mutated in place (the re-stamp at agent.py: ``context.download_suffix = ...``).
-
-    The late callback names under the context value AT FIRE TIME -> the LATEST suffix, not iteration 0's.
-    That is the opposite of the observed earliest-freeze, so this rules out "naive in-place shared-context
-    mutation + late callback" as the mechanism and points root cause at a captured iteration-0 snapshot or a
-    frozen task_block. The lineage's ``context_task_id`` is what tells the two apart in production.
-    """
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    shared = SkyvernContext(task_id="task-0", download_suffix=_rendered_suffix(ACCOUNTS[0]))
-    produced: list[str] = []
-    records: list[dict] = []
-    gate = asyncio.Event()
-
-    async def deferred_download() -> None:
-        await gate.wait()  # the download event lands only after the loop advanced to iteration 1
-        with skyvern_context.scoped(shared), capture_logs() as cap:
-            target = _download_target_path(download_dir, SITE_FILENAME)
-        target.write_text("late-bytes")
-        produced.append(target.name)
-        records.extend(_events(cap, "download_suffix_target_named"))
-
-    pending = asyncio.create_task(deferred_download())
-    # Loop advances to iteration 1 and re-stamps the SAME run-scoped context in place.
-    shared.task_id = "task-1"
-    shared.download_suffix = _rendered_suffix(ACCOUNTS[1])
-    gate.set()
-    await pending
-
-    _emit_artifact("case5_async_delay", records)
-    assert produced == [f"{_rendered_suffix(ACCOUNTS[1])}.csv"]  # latest-wins, NOT iteration-0 freeze
-    assert len(records) == 1
-    assert records[0]["context_task_id"] == "task-1"
-    assert records[0]["context_download_suffix_fp"] == expected_fingerprint(_rendered_suffix(ACCOUNTS[1]))

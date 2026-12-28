@@ -53,7 +53,7 @@ function CreateCredentialFolderDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-md:[&_input]:h-11">
         <DialogHeader>
           <DialogTitle>Create New Folder</DialogTitle>
           <DialogDescription>
@@ -61,7 +61,7 @@ function CreateCredentialFolderDialog({
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit}>
-          <div className="grid gap-4 py-4">
+          <div className="grid gap-4 py-4 max-md:pt-0">
             <div className="grid gap-2">
               <Label htmlFor="credential-folder-title">Title</Label>
               <Input

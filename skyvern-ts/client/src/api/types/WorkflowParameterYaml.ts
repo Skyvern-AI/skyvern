@@ -7,6 +7,7 @@ export interface WorkflowParameterYaml {
     description?: string;
     workflow_parameter_type: Skyvern.WorkflowParameterType;
     default_value?: WorkflowParameterYaml.DefaultValue;
+    sensitivity?: Skyvern.WorkflowParameterSensitivity;
 }
 
 export namespace WorkflowParameterYaml {

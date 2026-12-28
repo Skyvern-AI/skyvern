@@ -1,7 +1,7 @@
 import structlog
 from fastapi import HTTPException
 
-from skyvern.exceptions import HttpException
+from skyvern.exceptions import CredentialFolderNotFound, HttpException
 from skyvern.forge import app
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
@@ -47,16 +47,24 @@ class BitwardenCredentialVaultService(CredentialVaultService):
             credential=data.credential,
         )
 
-        credential = await self._create_db_credential(
-            organization_id=organization_id,
-            data=data,
-            item_id=item_id,
-            vault_type=CredentialVaultType.BITWARDEN,
-            created_by=created_by,
-            is_passkey_setup_pending=is_passkey_setup_pending,
-        )
-
-        return credential
+        try:
+            return await self._create_db_credential(
+                organization_id=organization_id,
+                data=data,
+                item_id=item_id,
+                vault_type=CredentialVaultType.BITWARDEN,
+                created_by=created_by,
+                is_passkey_setup_pending=is_passkey_setup_pending,
+            )
+        except (CredentialFolderNotFound, HTTPException):
+            # Both are raised before the INSERT commits, so no row can point at the item.
+            await self._reclaim_orphaned_vault_item(
+                delete=lambda: BitwardenService.delete_credential_item(item_id),
+                organization_id=organization_id,
+                item_id=item_id,
+                vault_type=CredentialVaultType.BITWARDEN,
+            )
+            raise
 
     async def update_credential(self, credential: Credential, data: CreateCredentialRequest) -> Credential:
         org_collection = await app.DATABASE.credentials.get_organization_bitwarden_collection(

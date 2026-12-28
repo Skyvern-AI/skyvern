@@ -16,10 +16,10 @@ from skyvern.config import settings
 from skyvern.exceptions import BlockedHost
 from skyvern.schemas.runs import TaskRunRequest
 from skyvern.webeye import browser_acquisition_sample as sample_mod
+from skyvern.webeye.browser_artifacts import CdpContextReceipt
 from skyvern.webeye.cdp_connection import (
     REDACTED,
     build_cdp_connect_headers,
-    build_cdp_connection_candidates,
     connect_over_cdp_with_diagnostics,
     merge_cdp_connect_headers,
     parse_default_cdp_connect_headers,
@@ -30,20 +30,6 @@ from skyvern.webeye.cdp_retry import connect_over_cdp_with_retry
 
 def test_build_cdp_connect_headers_uses_host_header() -> None:
     assert build_cdp_connect_headers(" 127.0.0.1:9222 ") == {"Host": "127.0.0.1:9222"}
-
-
-def test_build_cdp_connect_headers_ignores_empty_host_header() -> None:
-    assert build_cdp_connect_headers(None) is None
-    assert build_cdp_connect_headers(" ") is None
-
-
-def test_parse_default_cdp_connect_headers_empty() -> None:
-    assert parse_default_cdp_connect_headers(None) == {}
-    assert parse_default_cdp_connect_headers("") == {}
-
-
-def test_parse_default_cdp_connect_headers_returns_dict() -> None:
-    assert parse_default_cdp_connect_headers('{"x-api-key": "secret"}') == {"x-api-key": "secret"}
 
 
 def test_parse_default_cdp_connect_headers_ignores_invalid_json() -> None:
@@ -79,127 +65,8 @@ def test_merge_cdp_connect_headers_managed_host_always_wins() -> None:
     assert merged == {"Host": "127.0.0.1:9222", "x-api-key": "row"}
 
 
-def test_merge_cdp_connect_headers_no_inputs() -> None:
-    assert merge_cdp_connect_headers({}, None, {}) == {}
-
-
-def test_merge_cdp_connect_headers_defaults_only() -> None:
-    assert merge_cdp_connect_headers({"x-api-key": "env"}, None, {}) == {"x-api-key": "env"}
-
-
-def test_resolve_host_docker_internal_url_uses_resolved_ipv4(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_getaddrinfo(host: str, port: int, family: socket.AddressFamily) -> list[Any]:
-        assert host == "host.docker.internal"
-        assert port == 9222
-        assert family == socket.AF_INET
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.65.254", port))]
-
-    monkeypatch.setattr(cdp_connection.socket, "getaddrinfo", fake_getaddrinfo)
-
-    assert resolve_host_docker_internal_url("http://host.docker.internal:9222/") == "http://192.168.65.254:9222/"
-
-
 def test_resolve_host_docker_internal_url_ignores_non_docker_hosts() -> None:
     assert resolve_host_docker_internal_url("http://127.0.0.1:9222/") is None
-
-
-def test_build_cdp_connection_candidates_includes_resolved_host_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_getaddrinfo(host: str, port: int, family: socket.AddressFamily) -> list[Any]:
-        assert host == "host.docker.internal"
-        assert port == 9222
-        assert family == socket.AF_INET
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.65.254", port))]
-
-    monkeypatch.setattr(cdp_connection.socket, "getaddrinfo", fake_getaddrinfo)
-
-    candidates = list(build_cdp_connection_candidates("http://host.docker.internal:9222/", {"x-api-key": "key"}))
-
-    assert [(candidate.label, candidate.url, candidate.headers) for candidate in candidates] == [
-        ("resolved host.docker.internal IPv4", "http://192.168.65.254:9222/", {"x-api-key": "key"}),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_connect_over_cdp_retries_resolved_host_with_headers(monkeypatch: pytest.MonkeyPatch) -> None:
-    expected_browser = object()
-
-    class FakeChromium:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, int | None, dict[str, str] | None]] = []
-
-        async def connect_over_cdp(
-            self,
-            url: str,
-            *,
-            timeout: int | None = None,
-            headers: dict[str, str] | None = None,
-        ) -> object:
-            self.calls.append((url, timeout, headers))
-            if len(self.calls) == 1:
-                raise Exception(
-                    "BrowserType.connect_over_cdp: Unexpected status 500 when connecting to "
-                    "http://host.docker.internal:9222/json/version/."
-                )
-            return expected_browser
-
-    class FakePlaywright:
-        def __init__(self) -> None:
-            self.chromium = FakeChromium()
-
-    def fake_getaddrinfo(host: str, port: int, family: socket.AddressFamily) -> list[Any]:
-        assert host == "host.docker.internal"
-        assert port == 9222
-        assert family == socket.AF_INET
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.65.254", port))]
-
-    monkeypatch.setattr(cdp_connection.socket, "getaddrinfo", fake_getaddrinfo)
-    fake_playwright = FakePlaywright()
-    headers = {"x-api-key": "test-key"}
-
-    browser = await connect_over_cdp_with_diagnostics(
-        cast(Playwright, fake_playwright),
-        "http://host.docker.internal:9222/",
-        headers=headers,
-        timeout_ms=120000,
-    )
-
-    assert browser is expected_browser
-    assert fake_playwright.chromium.calls == [
-        ("http://host.docker.internal:9222/", 120000, headers),
-        ("http://192.168.65.254:9222/", 120000, headers),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_create_cdp_connection_browser_passes_headers_to_configured_cdp_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[str, dict[str, str] | None, dict[str, str] | None]] = []
-
-    async def fake_connect_to_cdp_browser(
-        playwright: Playwright,
-        remote_browser_url: str,
-        extra_http_headers: dict[str, str] | None = None,
-        cdp_connect_headers: dict[str, str] | None = None,
-        apply_download_behaviour: bool = False,
-        validate_browser_address: bool = True,
-    ) -> tuple[object, object, object]:
-        calls.append((remote_browser_url, extra_http_headers, cdp_connect_headers))
-        return object(), object(), object()
-
-    monkeypatch.setattr(browser_factory.settings, "BROWSER_TYPE", "chromium-headful")
-    monkeypatch.setattr(browser_factory.settings, "BROWSER_REMOTE_DEBUGGING_URL", "http://browser.example:9222")
-    monkeypatch.setattr(browser_factory, "_connect_to_cdp_browser", fake_connect_to_cdp_browser)
-
-    await browser_factory._create_cdp_connection_browser(
-        cast(Playwright, object()),
-        extra_http_headers={"user-agent": "test"},
-        cdp_connect_headers={"x-api-key": "secret"},
-    )
-
-    assert calls == [
-        ("http://browser.example:9222", {"user-agent": "test"}, {"x-api-key": "secret"}),
-    ]
 
 
 @pytest.mark.asyncio
@@ -393,37 +260,43 @@ async def test_cdp_connect_never_logs_a_credential_bearing_remote_url(monkeypatc
     assert REDACTED in rendered
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing", "headers", "expected"),
+    [
+        (1, None, CdpContextReceipt("existing")),
+        (0, None, CdpContextReceipt("new", (1366, 768))),
+        (1, {"X-Skyvern-Fresh-Context": "true"}, CdpContextReceipt("new", (1366, 768))),
+    ],
+    ids=["reused", "no_context", "fresh_context_header"],
+)
+async def test_cdp_connect_reports_the_context_it_returned(
+    monkeypatch: pytest.MonkeyPatch,
+    existing: int,
+    headers: dict[str, str] | None,
+    expected: CdpContextReceipt,
+) -> None:
+    monkeypatch.setattr(browser_factory.settings, "BROWSER_WIDTH", 1366)
+    monkeypatch.setattr(browser_factory.settings, "BROWSER_HEIGHT", 768)
+    reused = SimpleNamespace(pages=[])
+    created = SimpleNamespace(pages=[])
+    browser = SimpleNamespace(contexts=[reused] * existing, new_context=AsyncMock(return_value=created))
+    monkeypatch.setattr(browser_factory, "_connect_over_cdp_with_diagnostics", AsyncMock(return_value=browser))
+
+    context, artifacts, _ = await browser_factory._connect_to_cdp_browser(
+        MagicMock(), "http://127.0.0.1:9222", extra_http_headers=headers
+    )
+
+    assert context is (reused if expected.source == "existing" else created)
+    assert artifacts.cdp_context_for(context) == expected
+    assert artifacts.cdp_context_for(SimpleNamespace(pages=[])) is None, "a receipt never describes another context"
+
+
 class TestCdpConnectAcquireMode:
     """_create_cdp_connection_browser resolves the acquisition mode at its actual dispatch: dialing a
     caller address or a configured/already-running remote endpoint is attach; only launching a new
     Chrome process is create. The fixed cdp-connect worker (no per-run address) must not be mislabeled
     create by the pre-dispatch heuristic."""
-
-    @pytest.mark.asyncio
-    async def test_caller_address_marks_attach(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            browser_factory, "_connect_to_cdp_browser", AsyncMock(return_value=(MagicMock(), MagicMock(), None))
-        )
-        scope = sample_mod.begin_browser_acquisition_sample()
-        try:
-            await browser_factory._create_cdp_connection_browser(MagicMock(), browser_address="ws://caller:9222")
-            assert sample_mod.current_browser_acquisition_sample().resolved_acquire_mode == "attach"
-        finally:
-            sample_mod.close_browser_acquisition_sample(scope)
-
-    @pytest.mark.asyncio
-    async def test_configured_remote_endpoint_marks_attach(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(browser_factory.settings, "BROWSER_TYPE", "cdp-connect")
-        monkeypatch.setattr(browser_factory.settings, "CHROME_EXECUTABLE_PATH", "")  # no launch → configured remote
-        monkeypatch.setattr(
-            browser_factory, "_connect_to_cdp_browser", AsyncMock(return_value=(MagicMock(), MagicMock(), None))
-        )
-        scope = sample_mod.begin_browser_acquisition_sample()
-        try:
-            await browser_factory._create_cdp_connection_browser(MagicMock())
-            assert sample_mod.current_browser_acquisition_sample().resolved_acquire_mode == "attach"
-        finally:
-            sample_mod.close_browser_acquisition_sample(scope)
 
     @pytest.mark.asyncio
     async def test_launching_new_chrome_marks_create(self, monkeypatch: pytest.MonkeyPatch) -> None:

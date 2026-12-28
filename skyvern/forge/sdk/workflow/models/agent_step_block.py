@@ -3,17 +3,23 @@ from __future__ import annotations
 from typing import Any, ClassVar, Literal
 
 import structlog
+from pydantic import Field, field_validator
 
 from skyvern.forge import app
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
-from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
+from skyvern.schemas.agent_step_tool_names import current_tool_names
+from skyvern.schemas.workflows import (
+    AGENT_STEP_LLM_FLAG,
+    AgentStepApprovedDestinations,
+    BlockResult,
+    BlockStatus,
+    BlockType,
+)
 
 LOG = structlog.get_logger()
-
-LLM_FLAG = "AGENT_BLOCK_LLM_NAME"
 
 
 def usable_agent_llm_key(variant: str | None) -> bool:
@@ -31,19 +37,20 @@ async def read_flag_llm_key(workflow_run_id: str, organization_id: str | None, w
     """Raises ValueError naming the flag unless it gives a registered platform key with a pinned effort."""
     try:
         variant = await app.EXPERIMENTATION_PROVIDER.get_value_cached(
-            LLM_FLAG,
+            AGENT_STEP_LLM_FLAG,
             workflow_run_id,
             properties={"organization_id": organization_id, "workflow_permanent_id": workflow_permanent_id},
         )
     except Exception as e:
-        LOG.warning("Failed to read the agent block flag", flag=LLM_FLAG, exc_info=True)
-        raise ValueError(f"The agent block could not read {LLM_FLAG}.") from e
+        LOG.warning("Failed to read the agent block flag", flag=AGENT_STEP_LLM_FLAG, exc_info=True)
+        raise ValueError(f"The agent block could not read {AGENT_STEP_LLM_FLAG}.") from e
     if not isinstance(variant, str) or not variant:
-        raise ValueError(f"The agent block is not enabled for this run: {LLM_FLAG} has no variant for it.")
+        raise ValueError(f"The agent block is not enabled for this run: {AGENT_STEP_LLM_FLAG} has no variant for it.")
     if not usable_agent_llm_key(variant):
-        LOG.warning("Agent block flag variant is not usable", flag=LLM_FLAG, variant=variant)
+        LOG.warning("Agent block flag variant is not usable", flag=AGENT_STEP_LLM_FLAG, variant=variant)
         raise ValueError(
-            f"{LLM_FLAG} variant {variant!r} is not a registered platform llm_key that pins a reasoning effort."
+            f"{AGENT_STEP_LLM_FLAG} variant {variant!r} is not a registered platform llm_key "
+            "that pins a reasoning effort."
         )
     return variant
 
@@ -55,9 +62,19 @@ class AgentStepBlock(Block):
     data_schema: dict[str, Any]
     max_turns: int = 25
     tools: list[str] | None = None
+    error_code_mapping: dict[str, str] | None = None
+    approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
+        default=None, json_schema_extra={"x-internal": True}
+    )
+    allow_open_destinations_after_private_read: bool = Field(default=False, json_schema_extra={"x-internal": True})
     parameters: list[PARAMETER_TYPE] = []
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset({"prompt"})
+
+    @field_validator("tools")
+    @classmethod
+    def map_retired_tool_names(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else current_tool_names(value)
 
     def get_all_parameters(self, workflow_run_id: str) -> list[PARAMETER_TYPE]:
         return self.parameters
@@ -72,7 +89,18 @@ class AgentStepBlock(Block):
     ) -> BlockResult:
         run_context = self.get_workflow_run_context(workflow_run_id)
         try:
+            # The flag is read first because it gates access; the block's model only overrides which usable key runs.
             llm_key = await read_flag_llm_key(workflow_run_id, organization_id, run_context.workflow_permanent_id)
+            model_name = (self.model or {}).get("model_name")
+            if isinstance(model_name, str) and (
+                block_llm_key := self.override_llm_key_for_organization(organization_id)
+            ):
+                if not usable_agent_llm_key(block_llm_key):
+                    raise ValueError(
+                        f"Agent block model {model_name!r} resolves to llm_key {block_llm_key!r}, which is not a "
+                        "registered platform key that pins a reasoning effort."
+                    )
+                llm_key = block_llm_key
         except ValueError as e:
             return await self.build_block_result(
                 success=False,
@@ -91,8 +119,20 @@ class AgentStepBlock(Block):
             workflow_run_block_id=workflow_run_block_id, organization_id=organization_id, prompt=self.prompt
         )
         try:
+            run_context.reject_platform_smtp_references(self.model_dump())
             prompt = self.render_templatable_field("prompt", self.prompt, run_context)
             self._apply_workflow_system_prompt(run_context)
+            prompt = run_context.mask_platform_smtp_for_agent(prompt)
+            if self.workflow_system_prompt is not None:
+                self.workflow_system_prompt = run_context.mask_platform_smtp_for_agent(self.workflow_system_prompt)
+                run_context.record_block_workflow_system_prompt(self.label, self.workflow_system_prompt)
+            workflow_definition = run_context.workflow.workflow_definition if run_context.workflow else None
+            error_code_mapping = self._render_error_code_mapping(
+                self.error_code_mapping,
+                workflow_definition.error_code_mapping if workflow_definition else None,
+                run_context,
+                for_generated_code=False,
+            )
         except Exception as e:
             return await self._template_format_failure_result(
                 e,
@@ -114,4 +154,5 @@ class AgentStepBlock(Block):
             organization_id,
             browser_session_id,
             block_row,
+            error_code_mapping,
         )

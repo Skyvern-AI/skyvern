@@ -6,7 +6,11 @@ import { getRerunNavigationState } from "../utils";
 import { RunView } from "./runview/RunView";
 import { useStudioInspectedRun } from "./useStudioInspectedRun";
 import { useStudioPanes } from "./useStudioPanes";
-import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
+import {
+  useStudioGlobalWorkflow,
+  useStudioWorkflowDeletedAt,
+} from "./StudioShellContext";
+import { useDocOnScreen } from "../editor/doc/useDocOnScreen";
 
 /**
  * Overview pane of the studio shell — the run timeline + run-data view (the
@@ -17,14 +21,19 @@ export function RunTab() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const workflowPermanentId = useWorkflowPermanentId();
-  const { openPane } = useStudioPanes();
+  const { openPane, panes } = useStudioPanes();
+  // The Run pane stays mounted while closed; behind the Doc, its selection must not reach the URL,
+  // or a reload opens the run layout instead of the Doc.
+  const docOwnsEditor = useDocOnScreen();
+  const mirrorSelectionToUrl = !(docOwnsEditor && !panes.includes("overview"));
   const { runId, pending } = useStudioInspectedRun();
   const { data: workflowRun } = useWorkflowRunWithWorkflowQuery({
     workflowRunId: runId,
   });
-  // Fix (Copilot) and Retry both mutate/rerun the workflow — gone with the
+  // Fix (Ember) and Retry both mutate/rerun the workflow — gone with the
   // source agent, so the CTAs go too (the run stays viewable).
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
+  const globalWorkflow = useStudioGlobalWorkflow();
   // ?bl= marks a block-scoped run; "Retry" would rerun the whole workflow,
   // so suppress that CTA for block runs (the block is rerun from the editor).
   const isBlockRun = searchParams.has("bl");
@@ -47,15 +56,16 @@ export function RunTab() {
     <RunView
       workflowRunId={runId}
       runIdPending={pending}
+      mirrorSelectionToUrl={mirrorSelectionToUrl}
       onFix={
-        workflowDeleted || !runId
+        workflowDeleted || globalWorkflow || !runId
           ? undefined
           : (failingLabel) => {
               // One replace-navigation opens the pane and arms the action via
               // location.state, so the pane write can't race a state-only navigation.
-              openPane("copilot", {
+              openPane("ember", {
                 state: {
-                  copilotAction: {
+                  emberAction: {
                     kind: "diagnose_run",
                     workflowRunId: runId,
                     nonce: crypto.randomUUID(),

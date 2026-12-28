@@ -23,7 +23,10 @@ import { cn } from "@/util/utils";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useUpdate } from "../../useUpdate";
 import { AppNode, isWorkflowBlockNode } from "..";
-import { updateNodeAndDescendantsVisibility } from "../../workflowEditorUtils";
+import {
+  inferBranchCriteriaTypeFromExpression,
+  updateNodeAndDescendantsVisibility,
+} from "../../workflowEditorUtils";
 import { applyEdgeVisibility } from "./applyEdgeVisibility";
 import {
   getConditionLabel,
@@ -261,7 +264,7 @@ function BranchesEditor({ nodeId, data }: Props) {
     (branchId: string) => {
       // Switching branches only toggles which branch's nodes are visible; it is
       // view state, not a workflow data change. It must therefore work even in
-      // read-only/comparison canvases (version history, copilot review), so we
+      // read-only/comparison canvases (version history, Ember review), so we
       // write activeBranchId directly rather than through the editability-gated
       // `update` helper.
       // Mark as internal update to prevent triggering "unsaved changes" dialog.
@@ -399,6 +402,7 @@ function BranchesEditor({ nodeId, data }: Props) {
           criteria: {
             ...(branch.criteria ?? { ...defaultBranchCriteria }),
             expression,
+            criteria_type: inferBranchCriteriaTypeFromExpression(expression),
           },
         };
       }),

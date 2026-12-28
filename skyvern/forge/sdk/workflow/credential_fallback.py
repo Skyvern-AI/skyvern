@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from typing import Any
+
 import structlog
 from sqlalchemy.exc import IntegrityError
 
 from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE, WorkflowNotFound
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import (
+    CLASSIFIER_LABEL_REASON_CODES,
     classify_from_failure_reason,
 )
 from skyvern.forge.sdk.core import skyvern_context
@@ -19,6 +22,7 @@ from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
+from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
 
 LOG = structlog.get_logger()
@@ -67,7 +71,13 @@ async def _retry_enabled_for_organization(organization_id: str, workflow_run: Wo
 
 
 def _failure_category_names(workflow_run: WorkflowRun) -> set[str]:
-    categories = without_final_har_user_match(workflow_run.failure_category)
+    # The model classifier's entry is a label only (ADR 0028): dropped before the empty check, so the fallback reads the
+    # list it read before that entry existed, including the reclassification of a list that was empty.
+    categories: list[dict[str, Any]] | None = [
+        entry
+        for entry in without_final_har_user_match(workflow_run.failure_category) or []
+        if not (isinstance(entry, dict) and entry.get("reason_code") in CLASSIFIER_LABEL_REASON_CODES)
+    ]
     if not categories:
         categories = classify_from_failure_reason(workflow_run.failure_reason)
     return {
@@ -77,7 +87,7 @@ def _failure_category_names(workflow_run: WorkflowRun) -> set[str]:
     }
 
 
-def _trigger_matches(workflow_run: WorkflowRun, trigger: str | None, *, template_render_failed: bool = False) -> bool:
+def _trigger_matches(workflow_run: WorkflowRun, trigger: str | None, *, no_credential_can_fix: bool = False) -> bool:
     effective_trigger = trigger or CREDENTIAL_FAILURES
     if effective_trigger == ANY_FAILURE:
         return workflow_run.status in RETRYABLE_STATUSES
@@ -86,8 +96,9 @@ def _trigger_matches(workflow_run: WorkflowRun, trigger: str | None, *, template
     # A timeout is not a credential failure, so credential_failures keeps rejecting timed_out.
     if workflow_run.status not in {WorkflowRunStatus.failed, WorkflowRunStatus.terminated}:
         return False
-    # A template that failed to render is not a credential failure, whatever words its failure text holds (ADR 0028).
-    if template_render_failed:
+    # A template render failure or a Power BI query block ended the run: typed state says no credential is at fault,
+    # whatever its failure text or category (ADR 0028).
+    if no_credential_can_fix:
         return False
     return bool(_failure_category_names(workflow_run) & CREDENTIAL_FAILURE_CATEGORIES)
 
@@ -111,7 +122,7 @@ def _block_that_ended_the_run(
     )
 
 
-async def _ended_by_template_render_failure(
+async def _ended_by_a_block_no_credential_can_fix(
     run_blocks: list[WorkflowRunBlock], run_failure_reason: str | None, organization_id: str
 ) -> bool:
     """A workflow-trigger block that ended the run reports its child run's failure as its own, so the lookup continues
@@ -121,9 +132,18 @@ async def _ended_by_template_render_failure(
         ending_block = _block_that_ended_the_run(run_blocks, run_failure_reason)
         if ending_block is None:
             return False
-        if has_render_failure_record(ending_block.output):
-            return True
         output = ending_block.output if isinstance(ending_block.output, dict) else {}
+        # Power BI queries and Gmail or Outlook sends read no credential parameter, so a fallback credential can't
+        # change their outcome.
+        if (
+            has_render_failure_record(ending_block.output)
+            or ending_block.block_type == BlockType.POWERBI_QUERY
+            or (
+                ending_block.block_type == BlockType.SEND_EMAIL
+                and output.get("transport") in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
+            )
+        ):
+            return True
         child_run_id = output.get("workflow_run_id") if ending_block.block_type == BlockType.WORKFLOW_TRIGGER else None
         if not isinstance(child_run_id, str):
             return False
@@ -175,6 +195,13 @@ async def _maybe_start_credential_fallback_retry(workflow_run: WorkflowRun, orga
     # runs before the flag check and DB reads so the success path stays cheap. _trigger_matches
     # below still applies the finer per-parameter trigger (credential_failures vs any_failure).
     if workflow_run.status not in RETRYABLE_STATUSES:
+        return None
+
+    # Credential fallback is a new top-level run, not a child execution of this owner. Reusing the
+    # marker would collide with the original binding, while dropping it would silently downgrade a
+    # strict operation to legacy matching. Strict runs therefore fail closed; unmarked runs retain
+    # the existing automatic fallback behavior (including vault-backed credential selection).
+    if workflow_run.otp_request_id is not None:
         return None
 
     if await app.AGENT_FUNCTION.get_workflow_run_retry_refusal(workflow_run) is not None:
@@ -238,13 +265,13 @@ async def _maybe_start_credential_fallback_retry(workflow_run: WorkflowRun, orga
     run_blocks = await app.DATABASE.observer.get_workflow_run_blocks(
         workflow_run_id=workflow_run.workflow_run_id, organization_id=organization_id
     )
-    template_render_failed = await _ended_by_template_render_failure(
+    no_credential_can_fix = await _ended_by_a_block_no_credential_can_fix(
         run_blocks, workflow_run.failure_reason, organization_id
     )
     triggered_parameters = [
         parameter
         for parameter in credential_parameters
-        if _trigger_matches(workflow_run, parameter.fallback_trigger, template_render_failed=template_render_failed)
+        if _trigger_matches(workflow_run, parameter.fallback_trigger, no_credential_can_fix=no_credential_can_fix)
     ]
     if not triggered_parameters:
         return None

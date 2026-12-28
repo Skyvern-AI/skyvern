@@ -120,10 +120,7 @@ function ConfirmDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent
-        className={contentClassName}
-        onCloseAutoFocus={(e) => e.preventDefault()}
-      >
+      <DialogContent className={contentClassName}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           {hasDescriptionBlock ? (
@@ -153,6 +150,7 @@ function ConfirmDialog({
             </Label>
             <Input
               id={inputId}
+              className="max-md:h-11"
               value={typed}
               onChange={(event) => setTyped(event.target.value)}
               onKeyDown={(event) => {

@@ -29,12 +29,17 @@ class FileUploadBlockYaml(UniversalBaseModel):
     aws_access_key_id: typing.Optional[str] = None
     aws_secret_access_key: typing.Optional[str] = None
     region_name: typing.Optional[str] = None
+    endpoint_url: typing.Optional[str] = None
     azure_storage_account_name: typing.Optional[str] = None
     azure_storage_account_key: typing.Optional[str] = None
+    azure_tenant_id: typing.Optional[str] = None
+    azure_client_id: typing.Optional[str] = None
+    azure_client_secret: typing.Optional[str] = None
     azure_blob_container_name: typing.Optional[str] = None
     azure_folder_path: typing.Optional[str] = None
     google_credential_id: typing.Optional[str] = None
     google_drive_folder_id: typing.Optional[str] = None
+    google_drive_save_as_sheet: typing.Optional[bool] = None
     sftp_host: typing.Optional[str] = None
     sftp_port: typing.Optional[int] = None
     sftp_username: typing.Optional[str] = None

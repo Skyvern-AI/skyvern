@@ -19,6 +19,7 @@ import { cn } from "@/util/utils";
  */
 export function ControlTooltip({
   content,
+  keepWrapper = false,
   reason,
   blocked = false,
   side = "bottom",
@@ -27,6 +28,8 @@ export function ControlTooltip({
 }: {
   // Omit for a control whose visible text already names it: it then gets a tooltip only for a reason.
   content?: ReactNode;
+  // Keeps the wrapper while there is nothing to say, so a focused control keeps its focus when that changes.
+  keepWrapper?: boolean;
   // Why the control is unavailable. Pair it with `blocked` when the control is disabled.
   reason?: string | null;
   // True while the wrapped control is disabled: keeps the tooltip reachable
@@ -37,14 +40,16 @@ export function ControlTooltip({
   children: ReactElement;
 }) {
   const reasonId = useId();
-  if (!reason && content == null) {
+  const silent = !reason && content == null;
+  if (silent && !keepWrapper) {
     return children;
   }
   // Spread, never `aria-describedby={undefined}`: Radix's Slot lets a child prop override its
   // own, and an explicit undefined would erase the describedby Radix sets while the tip is open.
   const describedBy = reason ? { "aria-describedby": reasonId } : {};
   return (
-    <Tooltip>
+    // Open content closes the tooltip when the pointer leaves. Without content, the trigger has to.
+    <Tooltip disableHoverableContent={silent}>
       <TooltipTrigger asChild>
         <span
           className={cn(
@@ -62,9 +67,11 @@ export function ControlTooltip({
           ) : null}
         </span>
       </TooltipTrigger>
-      <TooltipContent side={side} className={reason ? "max-w-xs" : undefined}>
-        {reason || content}
-      </TooltipContent>
+      {silent ? null : (
+        <TooltipContent side={side} className={reason ? "max-w-xs" : undefined}>
+          {reason || content}
+        </TooltipContent>
+      )}
     </Tooltip>
   );
 }

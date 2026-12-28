@@ -1,9 +1,13 @@
-import re
-
 import pytest
 from jinja2.exceptions import SecurityError
+from jinja2.sandbox import SandboxedEnvironment
 
-from skyvern.utils.templating import Constants, get_missing_variables
+from skyvern.core.script_generations import real_skyvern_page_ai
+from skyvern.forge.sdk.workflow import context_manager
+from skyvern.forge.sdk.workflow.models import _jinja, block
+from skyvern.services import script_service, workflow_script_service
+from skyvern.utils.templating import get_missing_variables
+from tests.unit.conftest import make_block_output_parameter
 
 
 @pytest.mark.parametrize(
@@ -32,24 +36,6 @@ def test_get_missing_variables(template, data, expected):
 
 
 @pytest.mark.parametrize(
-    "template,expected",
-    [
-        ("{{ var }}", {"var"}),
-        ("{{ var.attr }}", {"var.attr"}),
-        ("{{ var[0] }}", {"var[0]"}),
-        ("{{ var['key'] }}", {"var['key']"}),
-        ('{{ var["key"] }}', {'var["key"]'}),
-        ("{{ var.attr[0] }}", {"var.attr[0]"}),
-        ("No variables here", set()),
-        ("{{ var1 }} and {{ var2.attr }}", {"var1", "var2.attr"}),
-    ],
-)
-def test_regex_missing_variable_pattern(template, expected):
-    matches = set(re.findall(Constants.MissingVariablePattern, template))
-    assert matches == expected
-
-
-@pytest.mark.parametrize(
     "gadget",
     [
         "{{ ''.__class__.__mro__[1].__subclasses__() }}",
@@ -60,3 +46,25 @@ def test_regex_missing_variable_pattern(template, expected):
 def test_get_missing_variables_never_renders_gadgets_unsandboxed(gadget):
     with pytest.raises(SecurityError):
         get_missing_variables(gadget, {})
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        block.jinja_sandbox_env,
+        context_manager.jinja_sandbox_env,
+        _jinja.jinja_json_finalize_required_binding_env,
+        _jinja.jinja_json_finalize_strict_env,
+        real_skyvern_page_ai.jinja_sandbox_env,
+        script_service.jinja_sandbox_env,
+        workflow_script_service.jinja_sandbox_env,
+        workflow_script_service.strict_jinja_sandbox_env,
+    ],
+)
+def test_workflow_templates_read_only_the_fields_of_a_model(env: SandboxedEnvironment) -> None:
+    """Catches a workflow template that can use more of a model than its fields."""
+    data = {"parameter": make_block_output_parameter("first_output")}
+    assert env.from_string("{{ parameter.key }}").render(data) == "first_output"
+    assert env.from_string("{{ parameter.model_fields_set | default('no field') }}").render(data) == "no field"
+    with pytest.raises(SecurityError):
+        env.from_string("{{ parameter.model_dump() }}").render(data)

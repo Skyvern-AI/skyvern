@@ -4,7 +4,9 @@ import { getClient } from "@/api/AxiosClient";
 import { ApiKeyApiResponse, OrganizationApiResponse } from "@/api/types";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
 import { getRuntimeApiKey } from "@/util/env";
+import { getCopyableApiCredential } from "@/util/apiCommands";
 import { useCredentialGetter } from "./useCredentialGetter";
+import { useRuntimeCredential } from "./useRuntimeCredential";
 
 type ApiCredentialStatus = {
   apiKey: string | null;
@@ -48,7 +50,9 @@ function useApiCredentialStatus(): ApiCredentialStatus {
         .get(`/organizations/${organizationId}/apikeys`)
         .then((response) => response.data.api_keys);
     },
-    enabled: !!organizationId && canReadApiKeys, // don't run this until organization id exists
+    // The server gives this list only to a real API key. A browser that holds a
+    // session token needs no key.
+    enabled: credentialsFromEnv === null && !!organizationId && canReadApiKeys,
   });
 
   if (credentialsFromEnv !== null) {
@@ -76,4 +80,10 @@ function useApiCredential() {
   return useApiCredentialStatus().apiKey;
 }
 
-export { useApiCredential, useApiCredentialStatus };
+function useCopyApiCredential() {
+  const apiCredential = useApiCredential();
+  const { expiresAt } = useRuntimeCredential();
+  return getCopyableApiCredential(apiCredential, expiresAt);
+}
+
+export { useApiCredential, useApiCredentialStatus, useCopyApiCredential };

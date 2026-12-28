@@ -5,7 +5,10 @@ import {
   type WorkflowBlockType,
 } from "../../types/workflowTypes";
 import { blockTypeFromNode } from "../nodes/blockTypeFromNode";
+import { workflowBlockTitle } from "../nodes/types";
+import { humanizeBlockLabel } from "../../ember/blockLabel";
 import { stripJinjaReferences } from "./docTextUtils";
+import { nodeLibraryItems } from "../panels/nodeLibraryItems";
 
 export type DocTagColor = "blue" | "green" | "purple" | "orange" | "brown";
 
@@ -27,6 +30,7 @@ const tagColors: Record<WorkflowBlockType, DocTagColor> = {
   task_v2: "blue",
   agent_step: "blue",
   navigation: "blue",
+  computer_use: "blue",
   action: "blue",
   login: "blue",
   validation: "blue",
@@ -52,6 +56,7 @@ const tagColors: Record<WorkflowBlockType, DocTagColor> = {
   email_inbox: "orange",
   google_sheets_read: "orange",
   google_sheets_write: "orange",
+  integration_action: "orange",
   file_download: "brown",
   download_to_s3: "brown",
   upload_to_s3: "brown",
@@ -63,6 +68,33 @@ const tagColors: Record<WorkflowBlockType, DocTagColor> = {
 export function docBlockType(node: Node): WorkflowBlockType | null {
   if (node.type === "dataExport") return "data_export";
   return blockTypeFromNode(node) as WorkflowBlockType | null;
+}
+
+const OUTPUT_BLOCK_TYPES = new Set<WorkflowBlockType>([
+  "agent_step",
+  "extraction",
+  "text_prompt",
+  "file_url_parser",
+  "pdf_parser",
+  "web_search",
+  "http_request",
+  "code",
+  "data_export",
+  "powerbi_query",
+  "human_interaction",
+  "email_inbox",
+  "google_sheets_read",
+  "file_download",
+  "download_to_s3",
+  "workflow_trigger",
+  "integration_action",
+]);
+
+/** Whether the step hands data to later steps; the others don't name an output. */
+export function docStepProducesData(node: Node): boolean {
+  const blockType = docBlockType(node);
+  if (!blockType) return false;
+  return OUTPUT_BLOCK_TYPES.has(blockType);
 }
 
 export function docStepCanRun(node: Node): boolean {
@@ -87,6 +119,7 @@ const proseFields: Record<string, DocProseField[]> = {
   ],
   taskv2: [field("prompt", "Prompt")],
   action: [field("navigationGoal", "Action")],
+  computerUse: [field("navigationGoal", "Prompt")],
   extraction: [field("dataExtractionGoal", "Extract")],
   login: [
     field("navigationGoal", "Login goal"),
@@ -98,9 +131,41 @@ const proseFields: Record<string, DocProseField[]> = {
   ],
   human_interaction: [field("instructions", "Instructions")],
   textPrompt: [field("prompt", "Prompt")],
+  // The Python itself stays in the visual editor; Doc edits the prompt that describes it.
+  codeBlock: [field("prompt", "Prompt")],
+  // Settings-driven steps: the main line is the field that drives the step, so what is typed is what runs.
+  url: [field("url", "URL")],
+  http_request: [field("url", "URL")],
+  sendEmail: [field("body", "Body")],
+  fileParser: [field("fileUrl", "File")],
+  pdfParser: [field("fileUrl", "File")],
+  download: [field("url", "URL")],
+  upload: [field("path", "Folder")],
+  fileUpload: [field("path", "Folder")],
+  googleSheetsRead: [field("spreadsheetUrl", "Spreadsheet")],
+  googleSheetsWrite: [field("spreadsheetUrl", "Spreadsheet")],
+  web_search: [field("query", "Query"), field("prompt", "Prompt")],
+  powerBIQuery: [field("query", "Query")],
+  emailInbox: [field("prompt", "Keep only emails that match (AI check)")],
+  terminate: [field("reason", "Reason")],
+  pdfFill: [field("prompt", "Prompt")],
+  splitPdf: [field("prompt", "Prompt")],
   agentStep: [field("prompt", "Prompt")],
   fileDownload: [field("navigationGoal", "Download goal")],
 };
+
+// As at run time, any nonempty loopVariableReference wins over loopValue, even one naming no list (`{{ }}`); a new loop uses it too.
+function loopSourceField(
+  data: Record<string, unknown>,
+): "loopVariableReference" | "loopValue" {
+  return !data.loopVariableReference &&
+    typeof data.loopValue === "string" &&
+    data.loopValue.trim()
+    ? "loopValue"
+    : "loopVariableReference";
+}
+
+export const loopSourceKey = (node: Node) => loopSourceField(node.data);
 
 export function getDocProseFields(node: Node): DocProseField[] {
   // "Complete if" isn't saved for 2.0 navigation, so it isn't shown there.
@@ -111,13 +176,131 @@ export function getDocProseFields(node: Node): DocProseField[] {
           field("navigationGoal", "Goal"),
           field("completeCriterion", "Complete if"),
         ];
+  if (node.type === "loop")
+    return node.data.loopKind === "while"
+      ? [field("whileConditionExpression", "Condition")]
+      : [];
   return proseFields[node.type ?? ""] ?? [];
+}
+
+/** The prose fields with text, in order; the first is the line the Doc shows as the step's prompt. */
+export function getDocFilledProseFields(
+  node: Node,
+  keep: readonly string[] = [],
+): (DocProseField & { value: string })[] {
+  return getDocProseFields(node).flatMap((f) => {
+    const value =
+      typeof node.data[f.key] === "string" ? (node.data[f.key] as string) : "";
+    return value.trim() || keep.includes(f.key) ? [{ ...f, value }] : [];
+  });
+}
+
+// Steps whose main line is a setting (a URL, a file), not an instruction; their title stays the summary.
+const SETTING_MAIN = new Set([
+  "url",
+  "http_request",
+  "fileParser",
+  "pdfParser",
+  "download",
+  "upload",
+  "fileUpload",
+  "googleSheetsRead",
+  "googleSheetsWrite",
+  "web_search",
+  "powerBIQuery",
+  "terminate",
+  "loop",
+]);
+
+export const docMainIsSetting = (node: Node) =>
+  SETTING_MAIN.has(node.type ?? "");
+
+/** True when the step has no field that drives it; its description is a note the agent does not read. */
+export function docStepIsNoteOnly(node: Node): boolean {
+  return (
+    getDocProseFields(node).length === 0 &&
+    node.type !== "conditional" &&
+    node.type !== "loop"
+  );
+}
+
+const NO_INSTRUCTIONS = "No instructions yet";
+const REFERENCE_HINT = "Type @ to use an input or an earlier step's result.";
+const editingHints: Record<string, string> = {
+  validation: `Write what must be true for this check to pass. ${REFERENCE_HINT}`,
+  human_interaction: `Write what the approver should look at before deciding. ${REFERENCE_HINT}`,
+};
+
+/** What an empty main line shows: the step's own summary when it has one, else an editing hint while editing. */
+export function getDocMainPlaceholder(node: Node, editable: boolean): string {
+  return (
+    fixedStepSummary(node) ??
+    (editable
+      ? (editingHints[node.type ?? ""] ??
+        `Write what the agent should do. ${REFERENCE_HINT}`)
+      : NO_INSTRUCTIONS)
+  );
+}
+
+// Settings a step cannot run without; Doc shows each as a chip while it is empty.
+const requiredSettings: Record<string, Array<[string, string]>> = {
+  url: [["url", "URL"]],
+  http_request: [["url", "URL"]],
+  download: [["url", "URL"]],
+  fileParser: [["fileUrl", "File"]],
+  pdfParser: [["fileUrl", "File"]],
+  pdfFill: [["fileUrl", "File"]],
+  splitPdf: [["fileUrl", "File"]],
+  googleSheetsRead: [["spreadsheetUrl", "Spreadsheet"]],
+  googleSheetsWrite: [["spreadsheetUrl", "Spreadsheet"]],
+  web_search: [["query", "Query"]],
+  powerBIQuery: [["query", "Query"]],
+  workflowTrigger: [["workflowPermanentId", "Agent"]],
+  wait: [["waitInSeconds", "Seconds"]],
+  sendEmail: [["recipients", "To"]],
+  agentStep: [["tools", "Tools"]],
+};
+
+export function getDocMissingSettings(
+  node: Node,
+  skip: (key: string) => boolean = () => false,
+): string[] {
+  return (requiredSettings[node.type ?? ""] ?? []).flatMap(([key, label]) =>
+    settingIsSet(node, key) || skip(key) ? [] : [label],
+  );
+}
+
+/** The data keys a step of this type cannot run without. */
+export const docRequiredSettingKeys = (node: Node): string[] =>
+  (requiredSettings[node.type ?? ""] ?? []).map(([key]) => key);
+
+// A Wait needs a whole number of seconds of at least 1; "" or "0" would save as a wait that does nothing or is refused.
+function settingIsSet(node: Node, key: string): boolean {
+  if (node.type === "wait")
+    return /^\d+$/.test(text(node, key)) && Number(text(node, key)) >= 1;
+  const value = node.data[key];
+  return Array.isArray(value) ? value.length > 0 : Boolean(text(node, key));
 }
 
 const text = (node: Node, key: string) =>
   typeof node.data[key] === "string" ? (node.data[key] as string).trim() : "";
 
+// The list a for-each loop goes through, or "" when its source names none.
+export function loopList(data: Record<string, unknown>): string {
+  const source = data[loopSourceField(data)];
+  const list = typeof source === "string" ? source.trim() : "";
+  return stripJinjaReferences(list).trim() ? list : "";
+}
+
+export const loopHasNoList = (data: Record<string, unknown>) =>
+  data.loopKind !== "while" && loopList(data) === "";
+
 export function getDocStepSummary(node: Node): string {
+  return fixedStepSummary(node) ?? NO_INSTRUCTIONS;
+}
+
+// Null for a step driven by its prompt, which has no summary of its own.
+function fixedStepSummary(node: Node): string | null {
   switch (node.type) {
     case "url":
       return text(node, "url") ? `Go to ${text(node, "url")}` : "Go to a URL";
@@ -135,6 +318,10 @@ export function getDocStepSummary(node: Node): string {
       return text(node, "prompt") || "Run Python code";
     case "fileParser":
       return "Read data from a file";
+    case "integrationAction":
+      return text(node, "actionId")
+        ? `Run ${text(node, "integrationId").replace(/_/g, " ")}: ${text(node, "actionId").replace(/_/g, " ")}`
+        : "Run an app action";
     case "pdfParser":
       return "Read data from a PDF";
     case "upload":
@@ -144,7 +331,9 @@ export function getDocStepSummary(node: Node): string {
     case "download":
       return "Download a file from S3";
     case "printPage":
-      return "Save the current page as a PDF";
+      return node.data.captureFormat === "png"
+        ? "Save a screenshot of the current page"
+        : "Save the current page as a PDF";
     case "workflowTrigger":
       return text(node, "workflowTitle")
         ? `Run ${text(node, "workflowTitle")}`
@@ -159,6 +348,8 @@ export function getDocStepSummary(node: Node): string {
       return text(node, "query")
         ? `Search the web for ${text(node, "query")}`
         : "Search the web";
+    case "powerBIQuery":
+      return "Run a Power BI query";
     case "emailInbox":
       return text(node, "prompt") || "Find an email";
     case "terminate":
@@ -170,9 +361,11 @@ export function getDocStepSummary(node: Node): string {
     case "loop":
       return node.data.loopKind === "while"
         ? `Repeat while ${text(node, "whileConditionExpression") || "a condition holds"}`
-        : `For each ${text(node, "loopVariableReference") || text(node, "loopValue") || "item"}`;
+        : loopList(node.data)
+          ? `For each of ${loopList(node.data)}`
+          : "For each item";
     default:
-      return "No instructions yet";
+      return null;
   }
 }
 
@@ -181,6 +374,8 @@ const SUMMARY_IS_SETTING = new Set([
   "loop",
   "terminate",
   "wait",
+  "printPage",
+  "workflowTrigger",
   "codeBlock",
   "emailInbox",
   "pdfFill",
@@ -193,46 +388,6 @@ export function getDocSettingSummary(node: Node): string | null {
   return SUMMARY_IS_SETTING.has(node.type ?? "")
     ? getDocStepSummary(node)
     : null;
-}
-
-export type DocKeyField = { key: string; label: string; value: string };
-
-const keyFields: Record<string, Array<[string, string]>> = {
-  url: [["url", "URL"]],
-  http_request: [
-    ["method", "Method"],
-    ["url", "URL"],
-  ],
-  sendEmail: [
-    ["recipients", "Recipients"],
-    ["subject", "Subject"],
-  ],
-  fileParser: [
-    ["fileUrl", "File"],
-    ["fileType", "Type"],
-  ],
-  pdfParser: [["fileUrl", "File"]],
-  workflowTrigger: [["workflowTitle", "Agent"]],
-  googleSheetsRead: [
-    ["spreadsheetUrl", "Spreadsheet"],
-    ["range", "Range"],
-  ],
-  googleSheetsWrite: [
-    ["spreadsheetUrl", "Spreadsheet"],
-    ["range", "Range"],
-  ],
-};
-
-export function getDocKeyFields(node: Node): DocKeyField[] {
-  return (keyFields[node.type ?? ""] ?? []).flatMap(([key, label]) => {
-    const value = node.data[key];
-    const shown = Array.isArray(value)
-      ? value.filter((v) => typeof v === "string" && v).join(", ")
-      : typeof value === "string" || typeof value === "number"
-        ? String(value).trim()
-        : "";
-    return shown ? [{ key, label, value: shown }] : [];
-  });
 }
 
 /** One line naming a step, for the outline and Jump buttons. */
@@ -253,22 +408,78 @@ export function docStepTitle(node: Node): string {
   }
   const description =
     typeof node.data.description === "string" ? node.data.description : "";
-  const prose = getDocProseFields(node)
-    .map((f) => text(node, f.key))
-    .find(Boolean);
+  const prose = SETTING_MAIN.has(node.type ?? "")
+    ? ""
+    : getDocProseFields(node)
+        .map((f) => text(node, f.key))
+        .find(Boolean);
   const title =
     prose ||
     description.trim() ||
-    (getDocProseFields(node).length
+    (getDocProseFields(node).length && !SETTING_MAIN.has(node.type ?? "")
       ? String(node.data.label)
       : getDocStepSummary(node));
   return clip(title);
+}
+
+/** A step type's name from the full library, so a type the picker hides today (Agent, Power BI) still has its title. */
+export const nodeLibraryTitle = (type: string) =>
+  nodeLibraryItems.find((item) => item.nodeType === type)?.title ?? type;
+
+/** The name stem for a step type: "Go to URL Block" gives go_to_url. */
+export function labelStem(title: string): string {
+  return (
+    title
+      .replace(/ Block$/, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .replace(/^(?=\d)/, "step_") || "step"
+  );
+}
+
+/** The step's label in words, or null for a default name (block_3, extraction_1) that says no more than its type. */
+export function docStepCaption(node: Node): string | null {
+  const label = typeof node.data.label === "string" ? node.data.label : "";
+  const blockType = docBlockType(node);
+  const stems = [
+    "block",
+    labelStem(nodeLibraryTitle(node.type ?? "")),
+    ...(blockType ? [labelStem(workflowBlockTitle[blockType])] : []),
+  ];
+  const unversioned = label.replace(/_v\d+$/, "");
+  const generic = stems.some(
+    (stem) =>
+      unversioned.startsWith(stem) &&
+      /^(_\d+)?$/.test(unversioned.slice(stem.length)),
+  );
+  if (!label.trim() || generic) return null;
+  // Sentence case reads as a title; a word with capitals after its first letter (PDF) keeps them.
+  return humanizeBlockLabel(label)
+    .split(" ")
+    .map((word, i) =>
+      i > 0 && word.slice(1) === word.slice(1).toLowerCase()
+        ? word.toLowerCase()
+        : word,
+    )
+    .join(" ");
 }
 
 function clip(title: string): string {
   const plain = stripJinjaReferences(title);
   return plain.length > 60 ? `${plain.slice(0, 59)}…` : plain;
 }
+
+/** A loop line that already starts "For each …" is a whole sentence, so the fixed "For each of" lead-in is left off. */
+export function loopLineLeadsIn(description: string | null): boolean {
+  return /^\s*for each\b/i.test(description ?? "");
+}
+
+// Words the Doc shows for a step that its library title doesn't contain.
+const STEP_ALIASES: Record<string, string[]> = {
+  loop: ["for each", "for", "repeat"],
+  conditional: ["if", "else", "branch"],
+};
 
 /** Ranks "Add a step" choices: a title match beats a word in a description. */
 export function docStepFilter(
@@ -283,5 +494,9 @@ export function docStepFilter(
   if (t.startsWith(q)) return 0.9;
   if (t.split(/\s+/).some((word) => word.startsWith(q))) return 0.8;
   if (t.includes(q)) return 0.6;
+  if (
+    STEP_ALIASES[t]?.some((alias) => alias.startsWith(q) || q.startsWith(alias))
+  )
+    return 0.85;
   return keywords.some((k) => k.toLowerCase().includes(q)) ? 0.2 : 0;
 }

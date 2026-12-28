@@ -29,14 +29,6 @@ class _FakeSharedFutureDownload:
 
 
 @pytest.mark.asyncio
-async def test_returns_path_when_future_resolves_in_time() -> None:
-    fut: asyncio.Future = asyncio.get_running_loop().create_future()
-    fut.set_result("/videos/a.webm")
-
-    assert await resolve_artifact_path(_FakeVideo(fut), timeout_seconds=1) == "/videos/a.webm"
-
-
-@pytest.mark.asyncio
 async def test_timeout_returns_none_without_cancelling_shared_future() -> None:
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
 

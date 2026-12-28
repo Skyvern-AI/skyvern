@@ -42,6 +42,11 @@ class Action(UniversalBaseModel):
     output: typing.Optional[ActionOutput] = None
     file_name: typing.Optional[str] = None
     file_url: typing.Optional[str] = None
+    download_url: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Origin URL recorded by a download action.
+    """
+
     download: typing.Optional[bool] = None
     download_triggered: typing.Optional[bool] = None
     downloaded_files: typing.Optional[typing.List[str]] = None
@@ -55,6 +60,8 @@ class Action(UniversalBaseModel):
     totp_timing_info: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     has_mini_agent: typing.Optional[bool] = None
     skip_auto_complete_tab: typing.Optional[bool] = None
+    started_at: typing.Optional[dt.datetime] = None
+    finished_at: typing.Optional[dt.datetime] = None
     created_at: typing.Optional[dt.datetime] = None
     modified_at: typing.Optional[dt.datetime] = None
     created_by: typing.Optional[str] = None

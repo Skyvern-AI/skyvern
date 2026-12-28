@@ -14,10 +14,6 @@ import { StudioPaneDefaultsProvider } from "./StudioPaneDefaults";
 import { type StudioPaneId } from "./panes";
 import { useStudioPanes } from "./useStudioPanes";
 
-const runtimeConfigMock = vi.hoisted(() => ({
-  browserStreamingMode: "vnc",
-}));
-
 const workflowRunQueryMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../hooks/useDebugSessionQuery", () => ({
@@ -67,39 +63,6 @@ vi.mock("../hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: () => ({ data: [], isPending: false }),
 }));
 
-vi.mock("@/hooks/useRuntimeConfig", () => ({
-  useBrowserStreamingMode: () => ({
-    browserStreamingMode: runtimeConfigMock.browserStreamingMode,
-  }),
-  useStreamTransport: () => ({
-    streamTransport: runtimeConfigMock.browserStreamingMode,
-  }),
-}));
-
-vi.mock("@/components/BrowserStream", () => ({
-  BrowserStream: ({
-    onActivity,
-    onStreamStateChange,
-    showControlButtons,
-  }: {
-    onActivity?: () => void;
-    onStreamStateChange?: StreamStateChangeHandler;
-    showControlButtons?: boolean;
-  }) => (
-    <div data-show-control-buttons={showControlButtons ? "yes" : "no"}>
-      <button
-        type="button"
-        onClick={() => onStreamStateChange?.("live", "pbs_test")}
-      >
-        emit vnc live
-      </button>
-      <button type="button" onClick={onActivity}>
-        emit vnc frame
-      </button>
-    </div>
-  ),
-}));
-
 vi.mock("@/routes/browserSessions/BrowserSessionStream", () => ({
   BrowserSessionStream: ({
     onActivity,
@@ -117,10 +80,10 @@ vi.mock("@/routes/browserSessions/BrowserSessionStream", () => ({
         type="button"
         onClick={() => onStreamStateChange?.("live", "pbs_test")}
       >
-        emit cdp live
+        emit live
       </button>
       <button type="button" onClick={onActivity}>
-        emit cdp activity
+        emit frame
       </button>
       <button
         type="button"
@@ -192,7 +155,6 @@ function controlButtonsAttr(streamButtonName: string): string | null {
 }
 
 beforeEach(() => {
-  runtimeConfigMock.browserStreamingMode = "vnc";
   useStudioBrowserStore.setState(initialBrowserState, true);
   workflowRunQueryMock.mockReset();
   workflowRunQueryMock.mockReturnValue({ data: undefined });
@@ -202,18 +164,18 @@ describe("StudioBrowserStream browser activity notifications", () => {
   it("marks activity while the Browser pane is closed", () => {
     renderStudioBrowserStream(BROWSER_CLOSED_PATH);
 
-    fireEvent.click(screen.getByRole("button", { name: "emit vnc frame" }));
+    fireEvent.click(screen.getByRole("button", { name: "emit frame" }));
 
     expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(true);
   });
 
-  it("marks VNC activity after the initial stream connection", () => {
+  it("marks activity after the initial stream connection", () => {
     renderStudioBrowserStream(BROWSER_CLOSED_PATH);
 
-    fireEvent.click(screen.getByRole("button", { name: "emit vnc live" }));
+    fireEvent.click(screen.getByRole("button", { name: "emit live" }));
     useStudioBrowserStore.getState().clearActivity();
 
-    fireEvent.click(screen.getByRole("button", { name: "emit vnc frame" }));
+    fireEvent.click(screen.getByRole("button", { name: "emit frame" }));
 
     expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(true);
   });
@@ -221,7 +183,7 @@ describe("StudioBrowserStream browser activity notifications", () => {
   it("clears activity when the Browser pane opens", async () => {
     renderStudioBrowserStream(BROWSER_CLOSED_PATH);
 
-    fireEvent.click(screen.getByRole("button", { name: "emit vnc frame" }));
+    fireEvent.click(screen.getByRole("button", { name: "emit frame" }));
     expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "open browser pane" }));
@@ -234,7 +196,7 @@ describe("StudioBrowserStream browser activity notifications", () => {
   it("keeps browser activity cleared while the Browser pane is open", () => {
     renderStudioBrowserStream(BROWSER_OPEN_PATH);
 
-    fireEvent.click(screen.getByRole("button", { name: "emit vnc frame" }));
+    fireEvent.click(screen.getByRole("button", { name: "emit frame" }));
 
     expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(false);
   });
@@ -243,7 +205,7 @@ describe("StudioBrowserStream browser activity notifications", () => {
     const { unmount } = renderStudioBrowserStream(BROWSER_OPEN_PATH);
     expect(
       screen
-        .getByRole("button", { name: "emit vnc frame" })
+        .getByRole("button", { name: "emit frame" })
         .parentElement?.getAttribute("data-show-control-buttons"),
     ).toBe("yes");
     unmount();
@@ -251,31 +213,12 @@ describe("StudioBrowserStream browser activity notifications", () => {
     renderStudioBrowserStream(BROWSER_CLOSED_PATH);
     expect(
       screen
-        .getByRole("button", { name: "emit vnc frame" })
+        .getByRole("button", { name: "emit frame" })
         .parentElement?.getAttribute("data-show-control-buttons"),
     ).toBe("no");
   });
 
-  it("marks CDP activity while the Browser pane is closed", () => {
-    runtimeConfigMock.browserStreamingMode = "cdp";
-    renderStudioBrowserStream(BROWSER_CLOSED_PATH);
-
-    fireEvent.click(screen.getByRole("button", { name: "emit cdp activity" }));
-
-    expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(true);
-  });
-
-  it("keeps CDP activity cleared while the Browser pane is open", () => {
-    runtimeConfigMock.browserStreamingMode = "cdp";
-    renderStudioBrowserStream(BROWSER_OPEN_PATH);
-
-    fireEvent.click(screen.getByRole("button", { name: "emit cdp activity" }));
-
-    expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(false);
-  });
-
   it("keeps the latest stream URL separate from unseen activity", () => {
-    runtimeConfigMock.browserStreamingMode = "cdp";
     renderStudioBrowserStream(BROWSER_OPEN_PATH);
 
     fireEvent.click(screen.getByRole("button", { name: "emit url" }));
@@ -285,22 +228,16 @@ describe("StudioBrowserStream browser activity notifications", () => {
     );
   });
 
-  it.each(["vnc", "cdp"] as const)(
-    "publishes which session the %s stream is painting",
-    (transport) => {
-      runtimeConfigMock.browserStreamingMode = transport;
-      renderStudioBrowserStream(BROWSER_OPEN_PATH);
-      expect(useStudioBrowserStore.getState().debugStream).toBeNull();
+  it("publishes which session the stream is painting", () => {
+    renderStudioBrowserStream(BROWSER_OPEN_PATH);
+    expect(useStudioBrowserStore.getState().debugStream).toBeNull();
 
-      fireEvent.click(
-        screen.getByRole("button", { name: `emit ${transport} live` }),
-      );
-      expect(useStudioBrowserStore.getState().debugStream).toEqual({
-        browserSessionId: "pbs_test",
-        state: "live",
-      });
-    },
-  );
+    fireEvent.click(screen.getByRole("button", { name: "emit live" }));
+    expect(useStudioBrowserStore.getState().debugStream).toEqual({
+      browserSessionId: "pbs_test",
+      state: "live",
+    });
+  });
 });
 
 describe("StudioBrowserStream block-run co-drive", () => {
@@ -308,18 +245,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Running, "pbs_test");
     renderStudioBrowserStream(BLOCK_RUN_OPEN_PATH);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("yes");
-    expect(screen.getByRole("status").textContent).toContain(
-      "Agent is running — you're sharing the browser",
-    );
-  });
-
-  it("keeps the CDP stream controllable the same way", () => {
-    runtimeConfigMock.browserStreamingMode = "cdp";
-    mockWorkflowRun(Status.Running, "pbs_test");
-    renderStudioBrowserStream(BLOCK_RUN_OPEN_PATH);
-
-    expect(controlButtonsAttr("emit cdp activity")).toBe("yes");
+    expect(controlButtonsAttr("emit frame")).toBe("yes");
     expect(screen.getByRole("status").textContent).toContain(
       "Agent is running — you're sharing the browser",
     );
@@ -329,7 +255,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Completed, "pbs_test");
     renderStudioBrowserStream(BLOCK_RUN_OPEN_PATH);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("yes");
+    expect(controlButtonsAttr("emit frame")).toBe("yes");
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -337,7 +263,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Paused, "pbs_test");
     renderStudioBrowserStream(BLOCK_RUN_OPEN_PATH);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("yes");
+    expect(controlButtonsAttr("emit frame")).toBe("yes");
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -347,7 +273,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Running, "pbs_other");
     renderStudioBrowserStream(BLOCK_RUN_OPEN_PATH);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("no");
+    expect(controlButtonsAttr("emit frame")).toBe("no");
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -357,7 +283,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Running, "pbs_test");
     renderStudioBrowserStream(`${BLOCK_RUN_OPEN_PATH}&active=act_1`);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("no");
+    expect(controlButtonsAttr("emit frame")).toBe("no");
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -365,7 +291,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Running, "pbs_test");
     renderStudioBrowserStream(`${BROWSER_OPEN_PATH}&wr=run_1`);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("yes");
+    expect(controlButtonsAttr("emit frame")).toBe("yes");
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -373,7 +299,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Running, "pbs_test");
     renderStudioBrowserStream(BLOCK_RUN_CLOSED_PATH);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("no");
+    expect(controlButtonsAttr("emit frame")).toBe("no");
     expect(screen.queryByRole("status")).toBeNull();
   });
 
@@ -381,7 +307,7 @@ describe("StudioBrowserStream block-run co-drive", () => {
     mockWorkflowRun(Status.Running, "pbs_test");
     renderStudioBrowserStream(BLOCK_RUN_OPEN_PATH, ["editor"]);
 
-    expect(controlButtonsAttr("emit vnc frame")).toBe("no");
+    expect(controlButtonsAttr("emit frame")).toBe("no");
     expect(screen.queryByRole("status")).toBeNull();
   });
 });

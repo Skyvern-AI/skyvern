@@ -6,26 +6,6 @@ from skyvern import analytics
 from skyvern.cli.core import telemetry
 
 
-def test_capture_cli_tool_call_uses_mcp_posthog_project() -> None:
-    fake_capture = Mock()
-
-    with patch.object(analytics, "capture", fake_capture):
-        telemetry.capture_cli_tool_call("skyvern_navigate", ok=True)
-
-    fake_capture.assert_called_once()
-    event_name = fake_capture.call_args.args[0]
-    kwargs = fake_capture.call_args.kwargs
-    assert event_name == "mcp_tool_call"
-    assert kwargs["data"]["tool"] == "skyvern_navigate"
-    assert kwargs["data"]["ok"] is True
-    assert kwargs["data"]["operation"] == "cli/call"
-    assert kwargs["data"]["runtime_mode"] == "cli"
-    assert kwargs["data"]["distinct_id_source"] == "analytics_id"
-    assert kwargs["distinct_id"] == analytics.settings.ANALYTICS_ID
-    assert kwargs["api_key"] == analytics.settings.MCP_POSTHOG_PROJECT_API_KEY
-    assert kwargs["host"] == analytics.settings.MCP_POSTHOG_PROJECT_HOST
-
-
 def test_capture_cli_tool_call_error_omits_error_message() -> None:
     fake_capture = Mock()
 

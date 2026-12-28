@@ -19,7 +19,7 @@ keywords:
 ---
 
 <Note>
-This page lists the public SDK methods with a one-line signature. The SDKs also carry methods for run and agent tags, custom LLMs and scripts; those APIs are hidden from the public API reference, so this page leaves them out too. Python names are shown; the TypeScript method is the camelCase name (`get_runs_v2` is `getRunsV2`) unless marked Python only. `?` marks an optional argument. The full reference for every method, with each parameter, return type and a runnable Python and TypeScript example, is generated from the SDK code: [Tasks and runs](/sdk-reference/runs), [Agents](/sdk-reference/agents), [Schedules](/sdk-reference/schedules), [Folders](/sdk-reference/folders), [Browser sessions](/sdk-reference/browser-sessions), [Browser profiles](/sdk-reference/browser-profiles), [Credentials](/sdk-reference/credentials), [Files](/sdk-reference/files), [Artifacts](/sdk-reference/artifacts), [Helpers](/sdk-reference/helpers), and for browser automation [Browsers](/sdk-reference/browser-automation/browsers), [Page actions](/sdk-reference/browser-automation/page), [Forms](/sdk-reference/browser-automation/forms), [Frames](/sdk-reference/browser-automation/frames) and [Page agent](/sdk-reference/browser-automation/agent). Where the two disagree, the generated pages are correct.
+This page lists the public SDK methods with a one-line signature. The SDKs also carry methods for run and agent tags, custom LLMs and scripts; those APIs are hidden from the public API reference, so this page leaves them out too. Python names are shown; the TypeScript method is the camelCase name (`get_runs_v2` is `getRunsV2`) unless marked Python only. `?` marks an optional argument. The full reference for every method, with each parameter, return type and a runnable Python and TypeScript example, is generated from the SDK code: [Tasks and runs](/sdk-reference/runs), [Agents](/sdk-reference/agents), [Schedules](/sdk-reference/schedules), [Folders](/sdk-reference/folders), [Browser sessions](/sdk-reference/browser-sessions), [Browser profiles](/sdk-reference/browser-profiles), [Credentials](/sdk-reference/credentials), [Files](/sdk-reference/files), [SMS numbers](/sdk-reference/sms-numbers), [Artifacts](/sdk-reference/artifacts), [Helpers](/sdk-reference/helpers), and for browser automation [Browsers](/sdk-reference/browser-automation/browsers), [Page actions](/sdk-reference/browser-automation/page), [Forms](/sdk-reference/browser-automation/forms), [Frames](/sdk-reference/browser-automation/frames) and [Page agent](/sdk-reference/browser-automation/agent). Where the two disagree, the generated pages are correct.
 </Note>
 
 ## Install and initialize
@@ -526,10 +526,10 @@ delete_browser_profile(profile_id)
 ## Credentials
 
 ```
-create_credential(name, credential_type, credential, vault_type?, proxy_location?, proxy_session_id?, rotate_proxy_session_id?, tested_url?) → CredentialResponse
+create_credential(name, credential_type, credential, vault_type?, proxy_location?, proxy_session_id?, rotate_proxy_session_id?, browser_profile_id?, auto_profile_disabled?, pin_saved_session_ip?, tested_url?, folder_id?) → CredentialResponse
 get_credential(credential_id) → CredentialResponse
 get_credentials(page?, page_size?, vault_type?, credential_type?, search?) → list[CredentialResponse]
-update_credential(credential_id, name, credential_type, credential, vault_type?, proxy_location?, proxy_session_id?, rotate_proxy_session_id?, tested_url?) → CredentialResponse   # Overwrites the stored values, keeps the same credential_id
+update_credential(credential_id, name, credential_type, credential, vault_type?, proxy_location?, proxy_session_id?, rotate_proxy_session_id?, browser_profile_id?, auto_profile_disabled?, pin_saved_session_ip?, tested_url?) → CredentialResponse   # Overwrites the stored values, keeps the same credential_id
 delete_credential(credential_id)
 send_totp_code(totp_identifier, content, task_id?, workflow_id?, workflow_run_id?, source?, expired_at?, type?) → TotpCode   # Push a 2FA code to a waiting run
 ```
@@ -539,12 +539,31 @@ send_totp_code(totp_identifier, content, task_id?, workflow_id?, workflow_run_id
 ## Files
 
 ```
-upload_file(file) → UploadFileResponse   # Returns s3uri and presigned_url
+upload_file(file, retention_days?) → UploadFileResponse   # Returns file_id, s3uri, presigned_url and expires_at
+delete_file(file_id)                                       # Delete an uploaded file
 ```
 
 <Warning>
-`upload_file` in the current Python and TypeScript SDKs fails with a 422 error: it sends `file` as a text field instead of the file's contents. Upload with a multipart request to `POST /v1/upload_file` instead, as shown on the [Files](/sdk-reference/files) page.
+In SDK versions 1.0.58 and earlier, `upload_file` fails with a 422 error: it sends `file` as a text field instead of the file's contents. Upload with a multipart request to `POST /v1/upload_file` instead, as shown on the [Files](/sdk-reference/files) page.
 </Warning>
+
+---
+
+## SMS numbers
+
+```
+list_managed_sms_numbers() → list[OrganizationPhoneNumberResponse]          # Skyvern-managed numbers of your organization
+search_managed_sms_numbers(area_code?) → list[AvailableManagedPhoneNumber]  # US numbers available to provision
+provision_managed_sms_number(phone_number) → OrganizationPhoneNumberResponse   # Purchases the number
+release_managed_sms_number(phone_number_id) → OrganizationPhoneNumberResponse
+twilio.create_credentials(credential) → TwilioCredentialResponse            # Validate and store your Twilio credentials
+twilio.get_credentials() → TwilioCredentialResponse
+twilio.delete_credentials() → dict[str, bool]
+twilio.list_phone_numbers() → list[TwilioPhoneNumberInfo]                   # SMS-capable numbers in your Twilio account
+twilio.list_registered_phone_numbers() → list[OrganizationPhoneNumberResponse]
+twilio.enable_phone_number(phone_number_sid, confirm_takeover?, credential_id?) → OrganizationPhoneNumberResponse
+twilio.disable_phone_number(phone_number_id) → OrganizationPhoneNumberResponse
+```
 
 ---
 
@@ -653,7 +672,7 @@ request_options=RequestOptions(
 - Python `download_files` does not support `wait_for_completion` - poll manually or use webhooks.
 - `publish_workflow=True` is deprecated and routes through the legacy Skyvern 2.0 publish path for backwards compatibility. Prefer creating reusable workflows with the workflow APIs.
 - Only workflow runs with `persist_browser_session=True` produce archives for profile creation.
-- `engine` accepts `RunEngine` enum values: `skyvern_v1`, `skyvern_v2`, `skyvern_v3` (Python SDK and REST; the TypeScript client's type does not list `"skyvern-3.0"` yet), `openai_cua`, `anthropic_cua`, `ui_tars`, `yutori_navigator`.
+- `engine` accepts `RunEngine` enum values: `skyvern_v1`, `skyvern_v2`, `skyvern_v3` (the current engine; `skyvern_v1` and `skyvern_v2` are legacy), `openai_cua`, `anthropic_cua`, `ui_tars`.
 - `launch_local_browser` requires Python local mode (`Skyvern.local()`) and the `skyvern[local]` extra.
 - `page.agent` methods always wait for completion.
 - Python-only features: `launch_local_browser`, `get_page_for`, `locator`/`AILocator`, `type`, `hover`, `scroll`, `keypress`, `move`, `drag`, `wait`, `download_file`, `reload_page`, `upload_file` (page-level), form automation (`fill_form`, `fill_multipage_form`, `extract_form_fields`, `dynamic_field_map`, `fill_from_mapping`, `validate_mapping`, `fill_autocomplete`), and iframe management (`frame_switch`, `frame_main`, `frame_list`).

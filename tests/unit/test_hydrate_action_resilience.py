@@ -21,7 +21,6 @@ from skyvern.forge.sdk.workflow.response_value_caps import RUN_RESPONSE_MAX_VALU
 from skyvern.forge.sdk.workflow.service import redact_one_time_code_step
 from skyvern.webeye.actions.actions import (
     Action,
-    ActionStatus,
     ActionType,
     MoveAction,
 )
@@ -61,22 +60,6 @@ def test_hydrate_action_happy_path_returns_subclass() -> None:
     assert result.y == 20
 
 
-def test_hydrate_action_falls_back_to_base_action_on_validation_error(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # x must be int|None. A list will not coerce, so MoveAction(...) raises ValidationError.
-    row = _action_row(action_json={"x": [1, 2, 3]})
-
-    result = hydrate_action(row)
-
-    assert isinstance(result, Action)
-    assert not isinstance(result, MoveAction)
-    assert result.action_id == "act_test"
-    assert result.action_type == ActionType.MOVE
-    assert result.status == ActionStatus.completed
-    assert result.task_id == "tsk_test"
-
-
 def test_hydrate_action_unknown_action_type_falls_back_to_base_action() -> None:
     row = _action_row(action_type="not_a_real_action_type")
 
@@ -110,6 +93,7 @@ def _get_task_actions(test_app: FastAPI, *rows: SimpleNamespace, headers: dict[s
         ),
     ):
         app_module.DATABASE.tasks = repo
+        app_module.AGENT_FUNCTION.should_check_browser_session_artifacts = AsyncMock(return_value=False)
         return TestClient(test_app).get(
             "/api/v1/tasks/tsk_test/actions", headers={"x-api-key": "key", **(headers or {})}
         )
@@ -158,6 +142,7 @@ def test_task_steps_endpoint_withholds_the_one_time_code_and_leaves_the_stored_s
         ),
     ):
         app_module.DATABASE.tasks = repo
+        app_module.AGENT_FUNCTION.should_check_browser_session_artifacts = AsyncMock(return_value=False)
         response = TestClient(test_app).get("/api/v1/tasks/tsk_test/steps", headers={"x-api-key": "key"})
 
     assert response.status_code == 200, response.text

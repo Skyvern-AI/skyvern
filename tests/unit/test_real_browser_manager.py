@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -34,6 +35,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.executor import run_liveness
 from skyvern.forge.sdk.streaming import registries
 from skyvern.forge.sdk.workflow import service as workflow_service_module
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsSource, build_timezone_receipt
@@ -86,6 +88,7 @@ def make_workflow_run(
 def patch_browser_manager_app() -> Iterator[MagicMock]:
     with patch.object(real_browser_manager, "app") as mock_app:
         mock_app.AGENT_FUNCTION.enforce_workflow_run_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_browser_session_credential_use = AsyncMock()
         yield mock_app
 
 
@@ -739,25 +742,49 @@ async def test_non_pbs_workflow_run_cache_hit_on_second_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_non_pbs_workflow_run_inherits_parent_browser() -> None:
-    """Non-PBS child runs must still inherit a healthy parent browser when no browser_session_id."""
+async def test_non_pbs_workflow_run_inherits_parent_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Non-PBS child runs must still inherit a healthy parent browser when no browser_session_id.
+
+    Catches a stored console log in which only the storing run's saved values are replaced, or one stays in a URL, or
+    what is left of a credential around one."""
+    contexts = WorkflowContextManager()
+    monkeypatch.setattr(forge_app, "WORKFLOW_CONTEXT_MANAGER", contexts)
+    for run_id, password in (("wfr_parent", "door parent 4417"), ("wfr_child", "Kx7!@b1")):
+        context = await contexts.initialize_workflow_run_context(
+            MagicMock(), run_id, "Test", "w_1", "wpid_1", [], [], [], []
+        )
+        context.secrets["placeholder_ab12_password"] = password
+    console_log = tmp_path / "console.log"
+    console_log.write_text(
+        "session_door parent 4417 sent\nKx7!@b1, boxKx7!@b1s, ?q=%20Kx7!%40b1\n"
+        "password=Kx7!@b1!FooBar1\npassword=Zz%20Kx7!@b1!FooBar1\npassword=Zz9!door parent 4417!FooBar1\n"
+    )
     manager = RealBrowserManager()
-    parent_state = MagicMock()
+    parent_state = MagicMock(browser_artifacts=BrowserArtifacts(browser_console_log_path=str(console_log)))
     parent_state.get_working_page = AsyncMock(return_value=MagicMock())
     manager.pages["wfr_parent"] = parent_state
 
-    workflow_run = make_workflow_run("wfr_child", parent_workflow_run_id="wfr_parent")
-
+    assert manager.get_for_workflow_run("wfr_parent") is parent_state
+    unshared_log = await manager.get_browser_console_log(parent_state, workflow_run_id="wfr_parent")
     result = await manager.get_or_create_for_workflow_run(
-        workflow_run=workflow_run,
+        workflow_run=make_workflow_run("wfr_child", parent_workflow_run_id="wfr_parent"),
         url=None,
         browser_session_id=None,
     )
+    child_log = await manager.get_browser_console_log(parent_state, workflow_run_id="wfr_child")
+    contexts.remove_workflow_run_context("wfr_child")
+    parent_log = await manager.get_browser_console_log(parent_state, workflow_run_id="wfr_parent")
 
     assert result is parent_state
     # Both entries should be synced
     assert manager.pages["wfr_child"] is parent_state
     assert manager.pages["wfr_parent"] is parent_state
+    assert unshared_log == console_log.read_bytes()
+    assert child_log == parent_log
+    assert parent_log.decode() == (
+        "session_[REDACTED_SECRET] sent\n[REDACTED_SECRET], boxKx7!@b1s, ?q=%20[REDACTED_SECRET]\n"
+        "password=[REDACTED_SECRET]\npassword=[REDACTED_SECRET]\npassword=[REDACTED_SECRET]\n"
+    )
 
 
 @pytest.mark.asyncio
@@ -1077,6 +1104,7 @@ def make_task(
     task.organization_id = organization_id
     task.proxy_location = proxy_location
     task.workflow_run_id = workflow_run_id
+    task.requested_by = None
     task.url = "https://example.com"
     task.workflow_permanent_id = None
     task.extra_http_headers = None
@@ -4576,6 +4604,7 @@ def _patch_forge_app(monkeypatch: pytest.MonkeyPatch, manager: RealBrowserManage
 
     fake_app = MagicMock(BROWSER_MANAGER=manager, PERSISTENT_SESSIONS_MANAGER=sessions)
     fake_app.AGENT_FUNCTION.enforce_workflow_run_credential_use = AsyncMock()
+    fake_app.AGENT_FUNCTION.enforce_browser_session_credential_use = AsyncMock()
     configure_browser_context_acquired_hook(fake_app)
     monkeypatch.setattr(forge_module, "app", fake_app)
     monkeypatch.setattr(real_browser_manager, "app", fake_app)
@@ -4932,3 +4961,81 @@ async def test_deferred_close_leaves_the_session_lease_with_the_execution_that_a
     assert manager._persistent_session_leases[workflow_run_id].browser_state is browser
     b_exit.set()
     await adopter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["task", "workflow", "task_v2"])
+async def test_actual_acquisition_binds_before_first_navigation_and_keeps_same_owner_generation(
+    monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    """Exercise manager acquisition and the real get_or_create_page; only browser IO is substituted."""
+    manager = RealBrowserManager()
+    sent: list[str | None] = []
+    monkeypatch.setattr(
+        real_browser_state_module.app.AGENT_FUNCTION,
+        "set_browser_run_http_cache",
+        lambda context, generation, **kwargs: sent.append(generation),
+    )
+    monkeypatch.setattr(real_browser_state_module.app.AGENT_FUNCTION, "on_browser_run_released", lambda _: None)
+    context = MagicMock()
+    page = MagicMock(url="about:blank")
+    context.new_page = AsyncMock(return_value=page)
+    state = RealBrowserState(pw=MagicMock(), browser_context=context)
+    working = None
+
+    async def get_page():
+        return working
+
+    async def set_page(page, index):
+        nonlocal working
+        working = page
+
+    observed = []
+
+    async def navigate(**kwargs):
+        observed.append((state._run_http_cache_bound, sent[-1], state.runtime_event_context))
+
+    monkeypatch.setattr(state, "get_working_page", get_page)
+    monkeypatch.setattr(state, "set_working_page", set_page)
+    monkeypatch.setattr(state, "_close_all_other_pages", AsyncMock())
+    monkeypatch.setattr(state, "navigate_to_url", navigate)
+    monkeypatch.setattr(state, "_arm_display_recorder", lambda: None)
+    monkeypatch.setattr(state, "_note_working_page_ready", lambda page: None)
+    monkeypatch.setattr(manager, "_create_browser_state", AsyncMock(return_value=state))
+    monkeypatch.setattr(manager, "_start_frame_publisher", AsyncMock())
+    monkeypatch.setattr(real_browser_manager, "_record_run_timezone_receipt", AsyncMock())
+    monkeypatch.setattr(real_browser_manager, "_retain_run_dialog_answers", lambda *args, **kwargs: None)
+    workflow = make_workflow_run("wr_cache_owner")
+    workflow.browser_address = None
+    task = MagicMock(
+        task_id="tsk_cache_owner", workflow_run_id=None, browser_address=None, url="https://fixture.invalid/"
+    )
+    task.requested_by = None
+    with patch_browser_manager_app() as mock_app:
+        configure_browser_context_acquired_hook(mock_app)
+        if owner == "task":
+            await manager.get_or_create_for_task(task)
+            await manager.get_or_create_for_task(task)
+        else:
+            await manager.get_or_create_for_workflow_run(
+                workflow, url="https://fixture.invalid/", navigate=owner != "task_v2"
+            )
+            acquired_generation = sent[-1]
+            await manager.get_or_create_for_workflow_run(workflow)
+            assert sent[-1] == acquired_generation
+            if owner == "task_v2":
+                assert observed == []
+                await state.navigate_to_url(page=page, url="https://fixture.invalid/")
+        assert len(observed) == 1
+        assert observed[0][0] is True and observed[0][1] == sent[-1]
+        assert len(sent) == 2  # initial attachment, then authoritative owner; reacquisition is idempotent
+        assert (observed[0][2].task_id if owner == "task" else observed[0][2].workflow_run_id) == (
+            task.task_id if owner == "task" else workflow.workflow_run_id
+        )
+        state.mark_run_released()
+        assert sent[-1] is None
+        if owner == "task":
+            await manager.get_or_create_for_task(task)
+        else:
+            await manager.get_or_create_for_workflow_run(workflow)
+        assert sent[-1] not in (None, observed[0][1])

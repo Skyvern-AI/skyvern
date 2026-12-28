@@ -152,6 +152,7 @@ class RawSchedulesClient:
         parameters: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         name: typing.Optional[str] = OMIT,
         description: typing.Optional[str] = OMIT,
+        pause_on_credits_exhausted: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[WorkflowScheduleResponse]:
         """
@@ -182,6 +183,9 @@ class RawSchedulesClient:
 
         description : typing.Optional[str]
 
+        pause_on_credits_exhausted : typing.Optional[bool]
+            Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -203,6 +207,7 @@ class RawSchedulesClient:
                 "parameters": parameters,
                 "name": name,
                 "description": description,
+                "pause_on_credits_exhausted": pause_on_credits_exhausted,
             },
             headers={
                 "content-type": "application/json",
@@ -305,6 +310,7 @@ class RawSchedulesClient:
         parameters: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         name: typing.Optional[str] = OMIT,
         description: typing.Optional[str] = OMIT,
+        pause_on_credits_exhausted: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[WorkflowScheduleResponse]:
         """
@@ -337,6 +343,9 @@ class RawSchedulesClient:
 
         description : typing.Optional[str]
 
+        pause_on_credits_exhausted : typing.Optional[bool]
+            Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -358,6 +367,7 @@ class RawSchedulesClient:
                 "parameters": parameters,
                 "name": name,
                 "description": description,
+                "pause_on_credits_exhausted": pause_on_credits_exhausted,
             },
             headers={
                 "content-type": "application/json",
@@ -737,6 +747,7 @@ class AsyncRawSchedulesClient:
         parameters: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         name: typing.Optional[str] = OMIT,
         description: typing.Optional[str] = OMIT,
+        pause_on_credits_exhausted: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[WorkflowScheduleResponse]:
         """
@@ -767,6 +778,9 @@ class AsyncRawSchedulesClient:
 
         description : typing.Optional[str]
 
+        pause_on_credits_exhausted : typing.Optional[bool]
+            Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -788,6 +802,7 @@ class AsyncRawSchedulesClient:
                 "parameters": parameters,
                 "name": name,
                 "description": description,
+                "pause_on_credits_exhausted": pause_on_credits_exhausted,
             },
             headers={
                 "content-type": "application/json",
@@ -890,6 +905,7 @@ class AsyncRawSchedulesClient:
         parameters: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         name: typing.Optional[str] = OMIT,
         description: typing.Optional[str] = OMIT,
+        pause_on_credits_exhausted: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[WorkflowScheduleResponse]:
         """
@@ -922,6 +938,9 @@ class AsyncRawSchedulesClient:
 
         description : typing.Optional[str]
 
+        pause_on_credits_exhausted : typing.Optional[bool]
+            Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. On update, an omitted value keeps the stored choice. Not available for a one-time schedule.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -943,6 +962,7 @@ class AsyncRawSchedulesClient:
                 "parameters": parameters,
                 "name": name,
                 "description": description,
+                "pause_on_credits_exhausted": pause_on_credits_exhausted,
             },
             headers={
                 "content-type": "application/json",

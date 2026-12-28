@@ -8,7 +8,7 @@ const buttonVariants = cva(
         default:
           "bg-cta text-cta-foreground shadow hover:bg-cta-hover font-bold",
         destructive:
-          "bg-red-900 text-destructive-foreground shadow-sm hover:bg-destructive/90",
+          "bg-red-700 text-destructive-foreground shadow-sm hover:bg-red-800",
         disabled:
           "hover:bg-accent hover:text-accent-foreground opacity-50 pointer-events-none",
         outline:

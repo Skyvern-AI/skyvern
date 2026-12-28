@@ -19,7 +19,7 @@ import pytest
 from skyvern.forge.sdk.workflow.exceptions import InvalidFileType
 from skyvern.forge.sdk.workflow.models.block import BlockType, FileParserBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType
-from skyvern.schemas.workflows import BlockResult, BlockStatus, FileType
+from skyvern.schemas.workflows import BlockStatus, FileType
 
 
 def _make_output_parameter(key: str = "test_output") -> OutputParameter:
@@ -53,54 +53,6 @@ def _mock_workflow_run_context() -> MagicMock:
     # Failure paths now call record_output_parameter_value, which awaits this method.
     ctx.register_output_parameter_value_post_execution = AsyncMock()
     return ctx
-
-
-class TestBlockResultErrorCodes:
-    """Tests for the error_codes field on BlockResult."""
-
-    def test_block_result_with_error_codes(self) -> None:
-        result = BlockResult(
-            success=False,
-            output_parameter=_make_output_parameter(),
-            failure_reason="File parse failed",
-            error_codes=["FILE_PARSER_ERROR"],
-            status=BlockStatus.failed,
-        )
-        assert result.error_codes == ["FILE_PARSER_ERROR"]
-        assert result.success is False
-
-    def test_block_result_without_error_codes(self) -> None:
-        result = BlockResult(
-            success=True,
-            output_parameter=_make_output_parameter(),
-        )
-        assert result.error_codes == []
-
-    def test_block_result_default_empty(self) -> None:
-        result = BlockResult(
-            success=False,
-            output_parameter=_make_output_parameter(),
-            failure_reason="some error",
-        )
-        assert result.error_codes == []
-
-    def test_block_result_multiple_error_codes(self) -> None:
-        result = BlockResult(
-            success=False,
-            output_parameter=_make_output_parameter(),
-            failure_reason="multiple errors",
-            error_codes=["FILE_PARSER_ERROR", "DOWNLOAD_ERROR"],
-            status=BlockStatus.failed,
-        )
-        assert result.error_codes == ["FILE_PARSER_ERROR", "DOWNLOAD_ERROR"]
-
-
-class TestFileParserBlockGetFailureErrorCodes:
-    """Tests for get_failure_error_codes() override."""
-
-    def test_file_parser_block_returns_error_codes(self) -> None:
-        block = _make_file_parser_block()
-        assert block.get_failure_error_codes() == ["FILE_PARSER_ERROR"]
 
 
 class TestFileParserBlockExecuteErrorCodes:

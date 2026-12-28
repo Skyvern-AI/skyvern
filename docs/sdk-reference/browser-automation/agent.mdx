@@ -49,7 +49,7 @@ Natural language description of the task to perform.
 </ParamField>
 
 <ParamField path={"engine"} type={"RunEngine"}>
-The engine that runs the task. Defaults to `skyvern_v1` (`"skyvern-1.0"`), suited to simple, single-goal tasks. `skyvern_v3` (`"skyvern-3.0"`) is the newest engine; the REST API and the Python SDK accept it, but the published TypeScript client's type does not list it yet. `skyvern_v2` remains for existing 2.0 runs. `openai_cua` and `anthropic_cua` use OpenAI's and Anthropic's computer-use models; `ui_tars` and `yutori_navigator` are also accepted.
+The engine that runs the task. Defaults to `skyvern_v1` (`"skyvern-1.0"`), a legacy engine. `skyvern_v3` (`"skyvern-3.0"`) is the current engine; the REST API and both SDKs accept it. `skyvern_v2` remains for existing 2.0 runs. `openai_cua` and `anthropic_cua` use OpenAI's and Anthropic's computer-use models; `ui_tars` is also accepted.
 
 Default: `RunEngine.skyvern_v1`
 </ParamField>
@@ -146,6 +146,7 @@ Default: `None` · Python only
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `run_type` | `"task_v1" \| "task_v2" \| "task_v3" \| "openai_cua" \| "anthropic_cua" \| "ui_tars"` | Types of a task run - task_v1, task_v2, openai_cua, anthropic_cua, ui_tars |
 | `run_request` | `TaskRunRequestOutput \| None` | The original request parameters used to start this task run |
 
 </Accordion>
@@ -388,9 +389,16 @@ Default: `1800`
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
+| `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>
@@ -547,9 +555,16 @@ Default: `1800`
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
+| `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>
@@ -704,9 +719,16 @@ Default: `1800`
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
+| `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>

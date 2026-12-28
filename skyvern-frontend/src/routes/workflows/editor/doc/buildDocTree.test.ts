@@ -7,10 +7,12 @@ import { getElements, getWorkflowBlocks } from "../workflowEditorUtils";
 import {
   buildDocTree,
   countDocSteps,
+  docStepNumbers,
   getDocNotesByNodeId,
   type DocBranch,
   type DocItem,
 } from "./buildDocTree";
+import { docOutlineEntries } from "./docOutlineEntries";
 import { block, code, conditional, forLoop, settings } from "./docTestBlocks";
 
 function project(blocks: WorkflowBlock[], finallyLabel: string | null = null) {
@@ -191,6 +193,28 @@ describe("buildDocTree", () => {
     ]);
   });
 
+  test("includes nested loop and conditional steps in the outline", () => {
+    const blocks = [
+      forLoop("outer", "after", [
+        conditional("check", null, [
+          { id: "yes", next: "inside", when: "found" },
+          { id: "otherwise", next: "fallback" },
+        ]),
+        code("inside", null),
+        code("fallback", null),
+      ]),
+      code("after", null),
+    ];
+    const { tree, nodes } = project(blocks);
+    const byId = new Map(
+      nodes.filter(isWorkflowBlockNode).map((node) => [node.id, node]),
+    );
+
+    expect(
+      docOutlineEntries(tree.items, byId).map(({ depth }) => depth),
+    ).toEqual([0, 1, 2, 2, 0]);
+  });
+
   test("lists six branches in check order with Otherwise last, each with its check mode", () => {
     const blocks = [
       conditional("route", "done", [
@@ -245,6 +269,24 @@ describe("buildDocTree", () => {
       synthetic: true,
     });
     expect(placedLabels(tree.items, labelOf)).toHaveLength(3);
+  });
+
+  test("a branch counts every step inside it but numbers only its own steps", () => {
+    const blocks = [
+      conditional("check", "after", [
+        { id: "yes", next: "each", when: "found" },
+        { id: "else", next: null },
+      ]),
+      forLoop("each", "after", [
+        code("a", "b"),
+        code("b", "c"),
+        code("c", null),
+      ]),
+      code("after", null),
+    ];
+    const { tree } = expectNothingMissing(blocks);
+    const { branches } = tree.items[0] as { branches: DocBranch[] };
+    expect(branches[0]).toMatchObject({ stepCount: 4, numberedCount: 1 });
   });
 
   test("branches that rejoin end in a Jump and the shared step shows once after the conditional", () => {
@@ -448,5 +490,60 @@ describe("doc fields round-trip through the editor graph", () => {
       },
       { label: "nulls" },
     ]);
+  });
+});
+
+test("docStepNumbers counts an Otherwise last and continues the count across branches and into loops", () => {
+  const branch = (
+    branchId: string,
+    kind: DocBranch["kind"],
+    children: DocItem[],
+  ): DocBranch => ({
+    branchId,
+    kind,
+    synthetic: false,
+    condition: "",
+    check: null,
+    children,
+    stepCount: children.length,
+    numberedCount: children.filter((c) => c.kind !== "note").length,
+  });
+  const items: DocItem[] = [
+    { kind: "step", nodeId: "a" },
+    { kind: "note", ownerNodeId: "a", placement: "trailing", text: "n" },
+    {
+      kind: "conditional",
+      nodeId: "c",
+      branches: [
+        branch("b0", "otherwise", [{ kind: "step", nodeId: "o1" }]),
+        branch("b1", "if", [
+          { kind: "step", nodeId: "i1" },
+          {
+            kind: "loop",
+            nodeId: "l",
+            children: [
+              {
+                kind: "loop",
+                nodeId: "l2",
+                children: [{ kind: "step", nodeId: "x" }],
+              },
+            ],
+          },
+        ]),
+        branch("b2", "elseIf", [{ kind: "step", nodeId: "e1" }]),
+      ],
+    },
+    { kind: "step", nodeId: "z" },
+  ];
+  expect(Object.fromEntries(docStepNumbers(items))).toEqual({
+    a: "1",
+    c: "2",
+    i1: "2.1",
+    l: "2.2",
+    l2: "2.2.1",
+    x: "2.2.1.1",
+    e1: "2.3",
+    o1: "2.4",
+    z: "3",
   });
 });

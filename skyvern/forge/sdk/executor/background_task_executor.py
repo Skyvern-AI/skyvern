@@ -3,7 +3,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from fastapi import BackgroundTasks, Request
@@ -35,6 +35,7 @@ from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import FORCED_WORKFLOW_SESSION_RUNNABLE_TYPE
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
+from skyvern.forge.sdk.services.browser_session_artifacts import browser_session_artifact_system_read
 from skyvern.forge.sdk.services.org_auth_token_service import get_valid_org_api_token
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import (
@@ -49,8 +50,9 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.runs import RunEngine, RunType
-from skyvern.services import script_service, task_v2_service
+from skyvern.services import task_v2_service
 from skyvern.utils.files import initialize_skyvern_state_file
+from skyvern.webeye.browser_artifacts import CredentialProfileFinalizer
 
 LOG = structlog.get_logger()
 
@@ -67,7 +69,7 @@ async def _run_with_own_context(
 
     asyncio.create_task copies the ContextVar binding but not the object it points at, and the
     caller keeps running (WorkflowTriggerBlock dispatches a child and resumes). Both would then
-    write the same context — execute_workflow assigns generate_script on it, block execution
+    write the same context — execute_workflow assigns the engine arm on it, block execution
     assigns task_id/step_id — and clobber each other. Shallow-copy so scalar writes stay local
     while inherited values survive.
     """
@@ -320,15 +322,7 @@ class BackgroundTaskExecutor(AsyncExecutor):
         *,
         side_effects_claim_at: Any = None,
     ) -> None:
-        try:
-            api_key = await self._get_valid_api_key(workflow_run.organization_id)
-        except Exception:
-            LOG.exception(
-                "Failed to load organization API token for terminal recovery",
-                organization_id=workflow_run.organization_id,
-            )
-            api_key = None
-        kwargs: dict[str, Any] = {"api_key": api_key} if api_key is not None else {}
+        kwargs: dict[str, Any] = {}
         if side_effects_claim_at is not None:
             kwargs["side_effects_claim_at"] = side_effects_claim_at
         run_with_retries = app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries
@@ -378,6 +372,9 @@ class BackgroundTaskExecutor(AsyncExecutor):
         return True
 
     async def _get_valid_api_key(self, organization_id: str) -> str | None:
+        resolved = await app.AGENT_FUNCTION.resolve_org_api_key(organization_id)
+        if isinstance(resolved, str):
+            return resolved
         organizations = getattr(app.DATABASE, "organizations", None)
         get_valid_org_auth_token = getattr(organizations, "get_valid_org_auth_token", None)
         if organizations is None or get_valid_org_auth_token is None:
@@ -779,8 +776,6 @@ class BackgroundTaskExecutor(AsyncExecutor):
                 engine = RunEngine.anthropic_cua
             elif run_obj and run_obj.task_run_type == RunType.ui_tars:
                 engine = RunEngine.ui_tars
-            elif run_obj and run_obj.task_run_type == RunType.yutori_navigator:
-                engine = RunEngine.yutori_navigator
             elif run_obj and run_obj.task_run_type == RunType.task_v3:
                 engine = RunEngine.skyvern_v3
 
@@ -956,6 +951,9 @@ class BackgroundTaskExecutor(AsyncExecutor):
         )
         # A dispatch lost with the process is recovered by the prepared-attempt sweep, which admits only a
         # queued run and attempt. The write re-reads the run, so it runs even when the lookups failed.
+        credential_profile_finalizer = cast(
+            CredentialProfileFinalizer | None, kwargs.get("credential_profile_options", {}).get("finalizer")
+        )
         if not await queue_initial_attempt(workflow_run_id, attempt_number):
             return
         execution_kwargs: dict[str, Any] = {
@@ -969,6 +967,8 @@ class BackgroundTaskExecutor(AsyncExecutor):
             "attempt_number": attempt_number,
             "claim_initial_attempt": True,
         }
+        if credential_profile_finalizer is not None:
+            execution_kwargs["credential_profile_finalizer"] = credential_profile_finalizer
         self._schedule(background_tasks, self._dispatch_retry_resume, attempt, execution_kwargs)
 
     async def execute_task_v2(
@@ -1033,7 +1033,8 @@ class BackgroundTaskExecutor(AsyncExecutor):
                     task_v2 = (
                         await app.DATABASE.observer.get_task_v2(task_v2_id, organization_id=organization_id) or task_v2
                     )
-                    await task_v2_service.send_task_v2_webhook(task_v2)
+                    with browser_session_artifact_system_read():
+                        await task_v2_service.send_task_v2_webhook(task_v2)
                 release_hold()
                 return
 
@@ -1055,23 +1056,3 @@ class BackgroundTaskExecutor(AsyncExecutor):
         except BaseException:
             release_hold()
             raise
-
-    async def execute_script(
-        self,
-        request: Request | None,
-        script_id: str,
-        organization_id: str,
-        parameters: dict[str, Any] | None = None,
-        workflow_run_id: str | None = None,
-        background_tasks: BackgroundTasks | None = None,
-        **kwargs: dict,
-    ) -> None:
-        self._schedule(
-            background_tasks,
-            script_service.execute_script,
-            script_id=script_id,
-            organization_id=organization_id,
-            parameters=parameters,
-            workflow_run_id=workflow_run_id,
-            background_tasks=background_tasks,
-        )

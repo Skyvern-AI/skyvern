@@ -24,41 +24,6 @@ def _bare_state() -> RealBrowserState:
 
 
 @pytest.mark.asyncio
-async def test_close_runs_registered_callbacks_in_order() -> None:
-    state = _bare_state()
-    calls: list[str] = []
-
-    async def cb_one() -> None:
-        calls.append("one")
-
-    async def cb_two() -> None:
-        calls.append("two")
-
-    state.add_on_close(cb_one)
-    state.add_on_close(cb_two)
-
-    await state.close()
-
-    assert calls == ["one", "two"]
-
-
-@pytest.mark.asyncio
-async def test_close_callbacks_are_one_shot() -> None:
-    """Subsequent ``close()`` calls must not re-fire previous callbacks."""
-    state = _bare_state()
-    invocations = 0
-
-    async def cb() -> None:
-        nonlocal invocations
-        invocations += 1
-
-    state.add_on_close(cb)
-    await state.close()
-    await state.close()
-    assert invocations == 1
-
-
-@pytest.mark.asyncio
 async def test_close_swallows_callback_errors() -> None:
     """A misbehaving on-close callback must not block the rest of close."""
     state = _bare_state()

@@ -1,3 +1,5 @@
+import { usePageSlots } from "@/store/PageSlots";
+import { WorkflowReliabilityBadge } from "../WorkflowReliabilityBadge";
 import { useWorkflowReliabilityQuery } from "../hooks/useWorkflowReliabilityQuery";
 import {
   reliabilityHasActivity,
@@ -8,19 +10,38 @@ import {
 
 type Props = {
   workflowPermanentId?: string;
+  // The findings trigger is drawn for this agent, so its panel can hold the agent's reliability.
+  triggerMounted?: boolean;
 };
 
 function formatRate(healRate: number): string {
   return `${Math.round(healRate * 100)}%`;
 }
 
-function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
+const neverShowsReliability = () => false;
+
+function WorkflowReliabilityPanel({
+  workflowPermanentId,
+  triggerMounted = false,
+}: Props) {
   const { data: reliability } = useWorkflowReliabilityQuery({
     workflowPermanentId,
   });
+  const { workflowFindingsTrigger } = usePageSlots();
+  const useShowsReliability =
+    workflowFindingsTrigger?.useShowsReliability ?? neverShowsReliability;
+  const shownByTrigger = useShowsReliability(workflowPermanentId);
+  // Where the findings slot is registered, the page header's Issue log counts a struggling score as an issue.
+  const attention = workflowFindingsTrigger ? null : (
+    <WorkflowReliabilityBadge reliability={reliability} />
+  );
+
+  if (shownByTrigger && triggerMounted) {
+    return null;
+  }
 
   if (!reliability || !reliabilityHasActivity(reliability)) {
-    return null;
+    return attention;
   }
 
   const showsState = reliabilityShowsState(reliability);
@@ -42,16 +63,17 @@ function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
         <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
           Reliability
         </p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {baseStory} - not enough runs to assess yet.
-        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          {attention}
+          <p className="text-sm text-muted-foreground">
+            {baseStory} - not enough runs to assess yet.
+          </p>
+        </div>
       </section>
     );
   }
 
-  const isHealthy = reliability.state === "healthy";
-  const tone = reliabilityTone(reliability.state);
-  const isAmber = tone === "amber";
+  const isAmber = reliabilityTone(reliability.state) === "amber";
 
   return (
     <section>
@@ -59,11 +81,12 @@ function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
         Reliability
       </p>
       <div className="mt-1 flex flex-wrap items-center gap-2">
-        {!isHealthy ? (
+        {reliability.state === "watch" ? (
           <span className="inline-flex items-center rounded border border-border bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-warning">
             {reliabilityLabel(reliability.state)}
           </span>
         ) : null}
+        {attention}
         <p
           className={
             isAmber ? "text-sm text-warning" : "text-sm text-muted-foreground"

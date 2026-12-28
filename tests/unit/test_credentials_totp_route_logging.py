@@ -1,19 +1,24 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import structlog.testing
 from fastapi import HTTPException, Response
+from fastapi.openapi.utils import get_openapi
+from fastapi.routing import APIRoute
 
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.routes import credentials
 from skyvern.forge.sdk.routes.routers import legacy_base_router
 from skyvern.forge.sdk.schemas.credentials import Credential, CredentialType, CredentialVaultType, TotpType
+from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
+from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCodeCreate
 from skyvern.forge.sdk.services.credential.custom_credential_vault_service import CustomCredentialNotConfiguredError
 from skyvern.services.otp_service import OTPValue
+from tests.unit._otp_route_fakes import matched_route_request
 from tests.unit.shared_route_app import shared_route_app
 
 
@@ -80,6 +85,119 @@ async def test_send_totp_code_save_log_redacts_identifier_and_normalizes_email_f
     assert storage_kwargs["totp_identifier"] == "qa-email-otp@example.test"
     assert storage_kwargs["content"] == raw_content
     assert storage_kwargs["code"] == raw_content
+
+    strict_calls: list[dict[str, object]] = []
+
+    async def create_strict_otp_code(**kwargs: object) -> SimpleNamespace:
+        strict_calls.append(kwargs)
+        return SimpleNamespace(totp_code_id="otp_strict")
+
+    strict_task = SimpleNamespace(
+        task_id="tsk_test",
+        organization_id="o_test",
+        workflow_run_id=None,
+        otp_request_id="otpr_test",
+        status=TaskStatus.running,
+    )
+    strict_request = matched_route_request("/v1/otp-bound/credentials/totp", otp_bound=True)
+    monkeypatch.setattr(
+        credentials.app,
+        "DATABASE",
+        SimpleNamespace(
+            otp=SimpleNamespace(
+                create_otp_code=create_strict_otp_code,
+                create_otp_code_if_new=create_strict_otp_code,
+                create_raw_otp_code=AsyncMock(),
+            ),
+            tasks=SimpleNamespace(get_task=AsyncMock(return_value=strict_task)),
+        ),
+    )
+    strict_result = await credentials.send_totp_code(
+        TOTPCodeCreate(
+            totp_identifier=raw_identifier,
+            content=raw_content,
+            task_id="tsk_test",
+            otp_request_id="otpr_test",
+        ),
+        curr_org=SimpleNamespace(organization_id="o_test"),
+        request=strict_request,
+    )
+
+    assert strict_result.totp_code_id == "otp_strict"
+    assert len(strict_calls) == 1
+    assert strict_calls[0]["otp_request_id"] == "otpr_test"
+
+    strict_task.status = TaskStatus.completed
+    with pytest.raises(HTTPException, match="terminal"):
+        await credentials.send_totp_code(
+            TOTPCodeCreate(
+                totp_identifier=raw_identifier,
+                content=raw_content,
+                task_id="tsk_test",
+                otp_request_id="otpr_test",
+            ),
+            curr_org=SimpleNamespace(organization_id="o_test"),
+            request=strict_request,
+        )
+
+    strict_task.status = TaskStatus.running
+    with pytest.raises(HTTPException, match="expired"):
+        await credentials.send_totp_code(
+            TOTPCodeCreate(
+                totp_identifier=raw_identifier,
+                content=raw_content,
+                task_id="tsk_test",
+                otp_request_id="otpr_test",
+                expired_at=datetime(2020, 1, 1, tzinfo=UTC),
+            ),
+            curr_org=SimpleNamespace(organization_id="o_test"),
+            request=strict_request,
+        )
+
+    monkeypatch.setattr(credentials, "parse_otp_login", AsyncMock(return_value=None))
+    with pytest.raises(HTTPException, match="parseable"):
+        await credentials.send_totp_code(
+            TOTPCodeCreate(
+                totp_identifier=raw_identifier,
+                content="This marked delivery has no parseable verification code.",
+                task_id="tsk_test",
+                otp_request_id="otpr_test",
+            ),
+            curr_org=SimpleNamespace(organization_id="o_test"),
+            request=strict_request,
+        )
+    assert len(strict_calls) == 1
+
+    strict_task_v2 = SimpleNamespace(
+        observer_cruise_id="tsk_v2_test",
+        workflow_run_id="wr_v2_test",
+        otp_request_id="otpr_v2_test",
+        status=TaskV2Status.running,
+    )
+    strict_workflow_run = SimpleNamespace(
+        workflow_run_id="wr_v2_test",
+        workflow_id="wf_v2_test",
+        otp_request_id="otpr_v2_test",
+        status=TaskStatus.running,
+    )
+    credentials.app.DATABASE.tasks.get_task.return_value = None
+    credentials.app.DATABASE.observer = SimpleNamespace(get_task_v2=AsyncMock(return_value=strict_task_v2))
+    credentials.app.DATABASE.workflow_runs = SimpleNamespace(
+        get_workflow_run=AsyncMock(return_value=strict_workflow_run)
+    )
+    await credentials.send_totp_code(
+        TOTPCodeCreate(
+            totp_identifier=raw_identifier,
+            content=raw_content,
+            task_id="tsk_v2_test",
+            otp_request_id="otpr_v2_test",
+        ),
+        curr_org=SimpleNamespace(organization_id="o_test"),
+        request=strict_request,
+    )
+    assert len(strict_calls) == 2
+    assert strict_calls[1]["task_id"] is None
+    assert strict_calls[1]["workflow_run_id"] == "wr_v2_test"
 
 
 @pytest.mark.asyncio
@@ -181,112 +299,20 @@ async def test_send_totp_code_parse_failure_log_redacts_identifier_and_content(
     _assert_raw_values_not_logged(logs, raw_identifier, raw_content, "135790")
 
 
-@pytest.mark.asyncio
-async def test_send_totp_code_insufficient_credits_returns_402_when_raw_content_over_cap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw_identifier = "relay@example.test"
-    raw_content = "Long relayed message without a verification code."
-    create_otp_code = AsyncMock()
-    create_raw_otp_code = AsyncMock()
-    llm_handler = AsyncMock()
-    charge = AsyncMock()
-    monkeypatch.setattr(
-        credentials.app,
-        "DATABASE",
-        _database_with_otp_create(create_otp_code, create_raw_otp_code),
-    )
-    monkeypatch.setattr(
-        credentials.app,
-        "AGENT_FUNCTION",
-        SimpleNamespace(
-            workflow_folders_restricted=AsyncMock(return_value=False),
-            credential_folders_restricted=AsyncMock(return_value=False),
-            has_sufficient_credit_for_otp_parse=AsyncMock(return_value=False),
-            charge_for_otp_parse=charge,
-        ),
-    )
-    monkeypatch.setattr(credentials.app, "SECONDARY_LLM_API_HANDLER", llm_handler)
-    monkeypatch.setattr(credentials.settings, "TOTP_RAW_CONTENT_MAX_LENGTH", 10)
-
-    with structlog.testing.capture_logs() as logs:
-        with pytest.raises(HTTPException) as exc_info:
-            await credentials.send_totp_code(
-                TOTPCodeCreate(totp_identifier=raw_identifier, content=raw_content),
-                curr_org=SimpleNamespace(organization_id="o_test"),
-            )
-
-    assert exc_info.value.status_code == 402
-    assert exc_info.value.detail == "Insufficient credits to parse OTP content"
-    assert exc_info.value.__cause__ is None
-    assert exc_info.value.__context__ is None
-    assert all(record.get("event") != "Failed to parse otp login" for record in logs)
-    assert any(record.get("event") == "Skipping OTP parse; organization has insufficient credits" for record in logs)
-    _assert_raw_values_not_logged(logs, raw_identifier, raw_content)
-    llm_handler.assert_not_awaited()
-    charge.assert_not_awaited()
-    create_otp_code.assert_not_awaited()
-    create_raw_otp_code.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_send_totp_code_insufficient_credits_persists_raw_within_cap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw_identifier = "relay@example.test"
-    raw_content = "Long relayed message without a verification code."
-    create_otp_code = AsyncMock()
-    create_raw_otp_code = AsyncMock(return_value=_raw_row("otp_raw"))
-    llm_handler = AsyncMock()
-    charge = AsyncMock()
-    monkeypatch.setattr(
-        credentials.app,
-        "DATABASE",
-        _database_with_otp_create(create_otp_code, create_raw_otp_code),
-    )
-    monkeypatch.setattr(
-        credentials.app,
-        "AGENT_FUNCTION",
-        SimpleNamespace(
-            workflow_folders_restricted=AsyncMock(return_value=False),
-            credential_folders_restricted=AsyncMock(return_value=False),
-            has_sufficient_credit_for_otp_parse=AsyncMock(return_value=False),
-            charge_for_otp_parse=charge,
-        ),
-    )
-    monkeypatch.setattr(credentials.app, "SECONDARY_LLM_API_HANDLER", llm_handler)
-
-    with structlog.testing.capture_logs() as logs:
-        response = await credentials.send_totp_code(
-            TOTPCodeCreate(totp_identifier=raw_identifier, content=raw_content),
-            curr_org=SimpleNamespace(organization_id="o_test"),
-        )
-
-    assert response.status_code == 200
-    body = json.loads(response.body)
-    assert body["totp_code_id"] == "otp_raw"
-    assert body["status"] == "raw_pending"
-    assert body["code"] == ""
-    assert all(record.get("event") != "Failed to parse otp login" for record in logs)
-    assert any(record.get("event") == "Skipping OTP parse; organization has insufficient credits" for record in logs)
-    _assert_raw_values_not_logged(logs, raw_identifier, raw_content)
-    llm_handler.assert_not_awaited()
-    charge.assert_not_awaited()
-    create_otp_code.assert_not_awaited()
-    create_raw_otp_code.assert_awaited_once()
-
-
-def test_send_totp_code_openapi_declares_200_totp_code_and_402_no_202(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_send_totp_code_openapi_declares_200_totp_code_no_202(monkeypatch: pytest.MonkeyPatch) -> None:
     fastapi_app = shared_route_app(monkeypatch)
+    totp_route = next(
+        route for route in fastapi_app.routes if isinstance(route, APIRoute) and route.path == "/v1/credentials/totp"
+    )
 
-    responses = fastapi_app.openapi()["paths"]["/v1/credentials/totp"]["post"]["responses"]
+    responses = get_openapi(title="totp", version="0", routes=[totp_route])["paths"]["/v1/credentials/totp"]["post"][
+        "responses"
+    ]
     assert responses["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/TOTPCode")
     assert "202" not in responses
-    assert responses["402"]["description"] == "Insufficient credits to parse OTP content"
 
     legacy_route = next(route for route in legacy_base_router.routes if route.path == "/totp")
     assert 202 not in legacy_route.responses
-    assert legacy_route.responses[402]["description"] == "Insufficient credits to parse OTP content"
 
 
 @pytest.mark.asyncio
@@ -388,6 +414,10 @@ async def test_send_totp_code_raw_fallback_body_validates_vendored_totp_code(
     parsed = VendoredTotpCode.model_validate(body)
     assert parsed.totp_code_id == "otp_raw"
     assert parsed.code == ""
+    assert parsed.claimed_by_task_id is None
+    assert parsed.claimed_by_workflow_run_id is None
+    assert parsed.claimed_at is None
+    assert parsed.rejected_at is None
     assert (parsed.model_extra or {})["status"] == "raw_pending"
     create_otp_code.assert_not_awaited()
     create_raw_otp_code.assert_awaited_once()
@@ -398,7 +428,12 @@ async def test_send_totp_code_parse_miss_over_cap_stays_400(monkeypatch: pytest.
     create_otp_code = AsyncMock()
     create_raw_otp_code = AsyncMock()
     monkeypatch.setattr(credentials.app, "DATABASE", _database_with_otp_create(create_otp_code, create_raw_otp_code))
-    monkeypatch.setattr(credentials, "parse_otp_login", AsyncMock(return_value=None))
+    parsed_contents: list[str] = []
+
+    async def parse_miss(content: str, organization_id: str) -> None:
+        parsed_contents.append(content)
+
+    monkeypatch.setattr(credentials, "parse_otp_login", parse_miss)
     monkeypatch.setattr(credentials.settings, "TOTP_RAW_CONTENT_MAX_LENGTH", 12)
 
     with pytest.raises(HTTPException) as exc_info:
@@ -409,6 +444,7 @@ async def test_send_totp_code_parse_miss_over_cap_stays_400(monkeypatch: pytest.
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Failed to parse otp login"
+    assert parsed_contents == ["x" * 12]
     create_otp_code.assert_not_awaited()
     create_raw_otp_code.assert_not_awaited()
 

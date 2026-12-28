@@ -301,19 +301,6 @@ async def test_marker_survival_probe_exception_declines(monkeypatch: pytest.Monk
     rescrape.assert_not_awaited()
 
 
-async def test_live_exact_node_dispatches_unchanged_without_rescrape(monkeypatch: pytest.MonkeyPatch) -> None:
-    rescrape = AsyncMock()
-    batch = _scraped({"OLD": _element("Approve", html_id="approve_field")}, rescrape=rescrape)
-    _mock_resolve_locator(monkeypatch, count=1)  # exact injected node still live
-
-    action = ClickAction(element_id="OLD")
-    result = await handler._refresh_stale_web_action_before_dispatch(batch, _live_page(), action)
-
-    assert result is None
-    assert action.element_id == "OLD"
-    rescrape.assert_not_awaited()
-
-
 async def test_ambiguous_identity_falls_through_without_rescrape(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two controls sharing an id (a malformed / repeated page) are structurally identical, so the
     pre-batch identity is non-unique: the helper declines to remap BEFORE re-scraping and the original

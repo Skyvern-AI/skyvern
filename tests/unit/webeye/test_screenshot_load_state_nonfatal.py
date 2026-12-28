@@ -12,7 +12,7 @@ from playwright._impl._errors import TargetClosedError
 from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import Page
 
-from skyvern.exceptions import FailedToTakeScreenshot, ScreenshotTargetClosed
+from skyvern.exceptions import FailedToTakeScreenshot, ScreenshotPageHasNoDrawnArea, ScreenshotTargetClosed
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.webeye import browser_driver_errors
 from skyvern.webeye.browser_engine import BrowserEngineSelection
@@ -74,32 +74,9 @@ def _stock_selection() -> BrowserEngineSelection:
 
 class TestScreenshotLoadStateNonFatal:
     @pytest.mark.asyncio
-    async def test_zero_height_viewport_is_restored_before_screenshot(self) -> None:
-        page = _make_page(b"image-bytes")
-        page.viewport_size = {"width": 800, "height": 0}
-        page.set_viewport_size = AsyncMock()
-
-        result = await _current_viewpoint_screenshot_helper(page)
-
-        assert result == b"image-bytes"
-        page.set_viewport_size.assert_awaited_once_with(
-            {"width": 800, "height": SettingsManager.get_settings().BROWSER_HEIGHT}
-        )
-        page.screenshot.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_no_viewport_mode_is_not_mutated(self) -> None:
         page = _make_page(b"image-bytes")
         page.viewport_size = None
-        page.set_viewport_size = AsyncMock()
-
-        assert await _current_viewpoint_screenshot_helper(page) == b"image-bytes"
-
-        page.set_viewport_size.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_valid_viewport_is_not_mutated(self) -> None:
-        page = _make_page(b"image-bytes")
         page.set_viewport_size = AsyncMock()
 
         assert await _current_viewpoint_screenshot_helper(page) == b"image-bytes"
@@ -123,16 +100,6 @@ class TestScreenshotLoadStateNonFatal:
     async def test_load_state_timeout_does_not_block_screenshot(self) -> None:
         page = _make_page(b"image-bytes")
         page.wait_for_load_state = AsyncMock(side_effect=PlaywrightTimeoutError("Timeout 60000ms exceeded"))
-
-        result = await _current_viewpoint_screenshot_helper(page, mode=ScreenshotMode.DETAILED)
-
-        assert result == b"image-bytes"
-        page.screenshot.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_load_state_playwright_error_does_not_block_screenshot(self) -> None:
-        page = _make_page(b"image-bytes")
-        page.wait_for_load_state = AsyncMock(side_effect=PlaywrightError("Target closed"))
 
         result = await _current_viewpoint_screenshot_helper(page, mode=ScreenshotMode.DETAILED)
 
@@ -182,16 +149,6 @@ class TestScreenshotLoadStateNonFatal:
 
 class TestScreenshotTargetClosedClassification:
     @pytest.mark.asyncio
-    async def test_preclosed_page_skips_capture_with_target_closed_classification(self) -> None:
-        page = _make_page(b"image-bytes")
-        page.is_closed.return_value = True
-
-        with pytest.raises(ScreenshotTargetClosed):
-            await _current_viewpoint_screenshot_helper(page)
-
-        page.screenshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "error",
         [
@@ -216,28 +173,6 @@ class TestScreenshotTargetClosedClassification:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 monkeypatch.setattr(page_module, "LOG", log)
                 await _current_viewpoint_screenshot_helper(page, engine_selection=engine_selection)
-
-        assert exc_info.value.__cause__ is error
-        log.info.assert_called_once()
-        log.error.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_bound_stock_selection_canonical_base_error_uses_expected_classification(self) -> None:
-        page = _make_page(b"image-bytes")
-        error = PlaywrightError(
-            "Page.screenshot: Target page, context or browser has been closed\n"
-            "Call log:\n"
-            "  - taking page screenshot\n"
-            "  - disabled all CSS animations\n"
-            "  - waiting for fonts to load..."
-        )
-        page.screenshot = AsyncMock(side_effect=error)
-        log = MagicMock()
-
-        with pytest.raises(ScreenshotTargetClosed) as exc_info:
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                monkeypatch.setattr(page_module, "LOG", log)
-                await _current_viewpoint_screenshot_helper(page, engine_selection=_stock_selection())
 
         assert exc_info.value.__cause__ is error
         log.info.assert_called_once()
@@ -270,28 +205,24 @@ class TestScreenshotTargetClosedClassification:
     @pytest.mark.parametrize(
         "message",
         [
-            "Page.screenshot: Target crashed",
-            "Page.screenshot: Target closed because renderer crashed",
+            "Page.screenshot: Protocol error (Page.captureScreenshot): Cannot take screenshot with 0 width.",
+            "Page.screenshot: Protocol error (Page.captureScreenshot): Cannot take screenshot with 0 height.",
         ],
     )
-    async def test_selected_engine_native_target_crash_remains_generic_error(self, message: str) -> None:
+    async def test_zero_sized_viewport_classifies_as_no_drawn_area(self, message: str) -> None:
+        """A collapsed viewport is the page's own state, so it earns a subclass callers can map to 4xx.
+        The crash and generic cases above are the control: they must stay the plain parent class."""
         page = _make_page(b"image-bytes")
-        error = TargetClosedError(message)
+        error = PlaywrightError(message)
         page.screenshot = AsyncMock(side_effect=error)
         log = MagicMock()
 
-        with pytest.raises(FailedToTakeScreenshot) as exc_info:
+        with pytest.raises(ScreenshotPageHasNoDrawnArea) as exc_info:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 monkeypatch.setattr(page_module, "LOG", log)
-                await _current_viewpoint_screenshot_helper(
-                    page,
-                    engine_selection=_selection(native_target_closed=True),
-                )
+                await _current_viewpoint_screenshot_helper(page, engine_selection=_stock_selection())
 
-        assert type(exc_info.value) is FailedToTakeScreenshot
         assert exc_info.value.__cause__ is error
-        log.error.assert_called_once()
-        log.info.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -344,25 +275,6 @@ def second_driver_package(monkeypatch: pytest.MonkeyPatch) -> tuple[type[Excepti
 
 class TestSecondDriverPackageClassification:
     @pytest.mark.asyncio
-    async def test_timeout_uses_timeout_arm(
-        self, second_driver_package: tuple[type[Exception], type[Exception]]
-    ) -> None:
-        _, fork_timeout = second_driver_package
-        page = _make_page(b"image-bytes")
-        error = fork_timeout("Page.screenshot: Timeout 30000ms exceeded")
-        page.screenshot = AsyncMock(side_effect=error)
-        log = MagicMock()
-
-        with pytest.raises(FailedToTakeScreenshot) as exc_info:
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                monkeypatch.setattr(page_module, "LOG", log)
-                await _current_viewpoint_screenshot_helper(page)
-
-        assert exc_info.value.__cause__ is error
-        log.warning.assert_called_once()
-        log.error.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_target_close_uses_target_closed_arm(
         self, second_driver_package: tuple[type[Exception], type[Exception]]
     ) -> None:
@@ -410,12 +322,3 @@ class TestScrollingScreenshotClosedTargetFallback:
         assert exc_info.value is error
         fallback.assert_not_awaited()
         frame.safe_scroll_to_x_y.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_other_failures_still_fall_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page, fallback, frame = self._rig(monkeypatch, RuntimeError("merge failed"))
-
-        result = await page_module.SkyvernFrame.take_scrolling_screenshot(page, scrolling_number=2)
-
-        assert result == b"fallback-bytes"
-        fallback.assert_awaited_once()

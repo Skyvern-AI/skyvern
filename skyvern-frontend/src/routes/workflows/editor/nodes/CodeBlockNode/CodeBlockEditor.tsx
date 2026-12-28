@@ -1,8 +1,22 @@
-import { ChevronDownIcon, MagicWandIcon } from "@radix-ui/react-icons";
+import {
+  ChevronDownIcon,
+  MagicWandIcon,
+  PlusIcon,
+} from "@radix-ui/react-icons";
 import { useNodes, useReactFlow } from "@xyflow/react";
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import type { Extension } from "@uiw/react-codemirror";
 
+import {
+  describeSchema,
+  type SchemaView,
+} from "@/components/DataSchemaInputGroup/describeSchema";
+import {
+  SchemaFieldList,
+  SchemaViewButton,
+} from "@/components/DataSchemaInputGroup/SchemaFieldList";
+import { HelpTooltip } from "@/components/HelpTooltip";
+import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { WorkflowBlockInputSet } from "@/components/WorkflowBlockInputSet";
@@ -11,31 +25,34 @@ import { CodeEditor } from "@/routes/workflows/components/CodeEditor";
 import {
   primaryButton,
   secondaryButton,
-} from "@/routes/workflows/copilot/PendingGoalChangesCard";
+} from "@/routes/workflows/ember/PendingGoalChangesCard";
 import { jinjaHighlight } from "@/routes/workflows/components/jinjaHighlight";
 import { lineHighlight } from "@/routes/workflows/components/lineHighlight";
 import { analyzeCodeBlockErrorCodes } from "@/routes/workflows/editor/codeBlockErrorCodeDiagnostics";
 import {
   classifyUse,
   codeBlockUses,
-  stripPythonComments,
 } from "@/routes/workflows/editor/jinjaReferences";
 import { ErrorCodeMappingEditor } from "@/routes/workflows/editor/ErrorCodeMappingEditor";
+import { placeholders } from "@/routes/workflows/editor/helpContent";
 import { pythonSyntaxExtensions } from "@/routes/workflows/editor/pythonSyntaxLinter";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import type { CodeBlockStep } from "@/routes/workflows/types/workflowTypes";
 import {
+  codeBlockHasCode,
   codeEditedNoticeIsShown,
   freshGoalSuggestion,
   goalChangeIsPending,
   goalChangeUndoPatch,
+  goalTextEditPatch,
   keepCodeWithGoalPatch,
 } from "@/routes/workflows/editor/workflowEditorUtils";
 import { getCodeStepPlainText } from "@/routes/workflows/workflowBlockUtils";
+import CloudContext from "@/store/CloudContext";
 import {
   goalActionIsLocked,
-  useCopilotActionStore,
-} from "@/store/useCopilotActionStore";
+  useEmberActionStore,
+} from "@/store/useEmberActionStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import {
   selectEditorMutationLocked,
@@ -98,6 +115,10 @@ function CodeBlockEditorBody({
   const [view, setView] = useState<CodeBlockView>(
     data.prompt == null ? "code" : "plain",
   );
+  const hasTotpVerificationUrl = Boolean(data.totpVerificationUrl?.trim());
+  const [twoFactorRequested, setTwoFactorRequested] = useState(
+    () => hasTotpVerificationUrl,
+  );
   const [stepsOpen, setStepsOpen] = useState(true);
   const [activeStepIndex, setActiveStepIndex] = useState<number | null>(null);
   const activeStep =
@@ -122,24 +143,21 @@ function CodeBlockEditorBody({
     ];
   }, [activeStep?.line_start, activeStep?.line_end]);
 
-  const requestBuild = useCopilotActionStore((state) => state.requestBuild);
-  const requestCancel = useCopilotActionStore((state) => state.requestCancel);
-  const stopBlockedReason = useCopilotActionStore(
+  const requestBuild = useEmberActionStore((state) => state.requestBuild);
+  const requestCancel = useEmberActionStore((state) => state.requestCancel);
+  const stopBlockedReason = useEmberActionStore(
     (state) => state.stopBlockedReason,
   );
-  const generatingBlockLabel = useCopilotActionStore(
+  const generatingBlockLabel = useEmberActionStore(
     (state) => state.generatingBlockLabel,
   );
   const isGenerating =
     generatingBlockLabel != null && generatingBlockLabel === data.label;
+  const hasGoal = (data.prompt ?? "").trim().length > 0;
   const canGenerate =
-    (data.prompt ?? "").trim().length > 0 &&
-    !isGenerating &&
-    editable &&
-    !scopeReadOnly &&
-    !mutationLocked;
-  const hasCode = stripPythonComments(data.code ?? "").trim().length > 0;
-  const isQueued = useCopilotActionStore((state) =>
+    hasGoal && !isGenerating && editable && !scopeReadOnly && !mutationLocked;
+  const hasCode = codeBlockHasCode(data);
+  const isQueued = useEmberActionStore((state) =>
     state.queuedBuilds.some((queued) => queued.blockLabel === data.label),
   );
   const goalChangePending = goalChangeIsPending(data);
@@ -147,16 +165,16 @@ function CodeBlockEditorBody({
   const undoPatch = goalChangeUndoPatch(data);
   const keepCodePatch = keepCodeWithGoalPatch(data);
   const codeEditedNotice = codeEditedNoticeIsShown(data);
-  const suggestedGoal = useCopilotActionStore((state) =>
+  const suggestedGoal = useEmberActionStore((state) =>
     freshGoalSuggestion(data, state.goalSuggestions[data.label]),
   );
-  const suggestingGoal = useCopilotActionStore((state) =>
+  const suggestingGoal = useEmberActionStore((state) =>
     state.suggestingGoalLabels.includes(data.label),
   );
-  const updateGoal = useCopilotActionStore((state) => state.updateGoal);
-  const keepGoal = useCopilotActionStore((state) => state.keepGoal);
-  const acceptGoal = useCopilotActionStore((state) => state.acceptGoal);
-  const canActOnCodeEdit = useCopilotActionStore(
+  const updateGoal = useEmberActionStore((state) => state.updateGoal);
+  const keepGoal = useEmberActionStore((state) => state.keepGoal);
+  const acceptGoal = useEmberActionStore((state) => state.acceptGoal);
+  const canActOnCodeEdit = useEmberActionStore(
     (state) =>
       !goalActionIsLocked(state, data.label, {
         readOnly: !editable || scopeReadOnly,
@@ -166,10 +184,14 @@ function CodeBlockEditorBody({
   const workflowStartNode = nodes
     .filter(isStartNode)
     .find((candidate) => "errorCodeMapping" in candidate.data);
-  const workflowErrorCodeMapping =
+  const workflowSettings =
     workflowStartNode && "errorCodeMapping" in workflowStartNode.data
-      ? workflowStartNode.data.errorCodeMapping
+      ? workflowStartNode.data
       : null;
+  const workflowErrorCodeMapping = workflowSettings?.errorCodeMapping ?? null;
+  const isCloud = useContext(CloudContext);
+  const aiFallbackNeedsGoal =
+    !hasGoal && isCloud && workflowSettings?.aiFallback !== false;
 
   const effectiveManifest = useMemo(() => {
     let blockMapping: Record<string, string> | null = null;
@@ -241,43 +263,24 @@ function CodeBlockEditorBody({
         name="prompt"
         nodeId={blockId}
         onChange={(value) => {
-          if (value === (data.prompt ?? "")) {
-            return;
+          const patch = goalTextEditPatch(data, value);
+          if (patch) {
+            update(patch);
           }
-          if (undoPatch && value === (data.goalBeforeEdit?.prompt ?? "")) {
-            update(undoPatch);
-            return;
-          }
-          if (value.trim().length > 0) {
-            update({
-              prompt: value,
-              userOwnedGoal: true,
-              goalNeedsRegeneration: true,
-              ...(!goalChangePending && {
-                goalBeforeEdit: {
-                  prompt: data.prompt,
-                  userOwnedGoal: data.userOwnedGoal,
-                  goalNeedsRegeneration: data.goalNeedsRegeneration,
-                },
-              }),
-            });
-            return;
-          }
-          update({
-            prompt: value,
-            ...(data.userOwnedGoal === true && { userOwnedGoal: false }),
-            ...(goalChangePending && {
-              goalNeedsRegeneration: false,
-              goalBeforeEdit: null,
-            }),
-          });
         }}
         value={data.prompt ?? ""}
         // The build in flight carries the Goal it was started with; a later edit would be lost to it.
         disabled={isGenerating || isQueued}
         className="nopan text-xs"
       />
-      {uses.length > 0 && (
+      {aiFallbackNeedsGoal && (
+        <p className="text-xs text-muted-foreground">
+          Without a Goal, AI fallback can't take over if a browser action in
+          this block fails.
+        </p>
+      )}
+      {/* Read from the code, so in the Code view it would move the editor while the person types. */}
+      {view === "plain" && uses.length > 0 && (
         <div className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
           <span aria-hidden="true" className="text-muted-foreground">
             Uses
@@ -306,19 +309,52 @@ function CodeBlockEditorBody({
   );
 
   const dataSchemaText = data.dataSchema?.trim() ?? "";
+  const schemaOutline = useMemo(
+    () => describeSchema(dataSchemaText),
+    [dataSchemaText],
+  );
+  // Scoped to blockId because the studio sidebar reuses this component across blocks without remounting it.
+  const [schemaChoice, setSchemaChoice] = useState<{
+    owner: string;
+    view: SchemaView;
+  } | null>(null);
+  const schemaView: SchemaView =
+    schemaOutline === null
+      ? "json"
+      : schemaChoice?.owner === blockId
+        ? schemaChoice.view
+        : "fields";
+  const showSchemaFields = schemaView === "fields" && schemaOutline !== null;
   const dataSchemaField =
     dataSchemaText === "" || dataSchemaText === "null" ? null : (
       <div className="space-y-2">
-        <Label className="text-xs text-tertiary-foreground">
-          Returned data schema
-        </Label>
-        <pre
-          data-testid="code-block-data-schema"
-          tabIndex={0}
-          className="nopan nowheel max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-elevation1 p-2 text-xs text-tertiary-foreground"
-        >
-          {dataSchemaText}
-        </pre>
+        <div className="flex items-center justify-between gap-2">
+          <Label className="text-xs text-tertiary-foreground">
+            Returned data schema
+          </Label>
+          {schemaOutline !== null && (
+            <SchemaViewButton
+              view={schemaView}
+              onClick={() =>
+                setSchemaChoice({
+                  owner: blockId,
+                  view: schemaView === "fields" ? "json" : "fields",
+                })
+              }
+            />
+          )}
+        </div>
+        {showSchemaFields ? (
+          <SchemaFieldList outline={schemaOutline} />
+        ) : (
+          <pre
+            data-testid="code-block-data-schema"
+            tabIndex={0}
+            className="nopan nowheel max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-elevation1 p-2 text-xs text-tertiary-foreground"
+          >
+            {dataSchemaText}
+          </pre>
+        )}
       </div>
     );
 
@@ -334,12 +370,10 @@ function CodeBlockEditorBody({
         }
         update({
           code: value,
-          ...((data.prompt ?? "").trim().length > 0 &&
+          ...(hasGoal &&
             data.codeEditedByHand !== true && { codeEditedByHand: true }),
-          ...(goalChangePending && {
-            goalNeedsRegeneration: false,
-            goalBeforeEdit: null,
-          }),
+          ...(goalChangePending && { goalNeedsRegeneration: false }),
+          ...(data.goalBeforeEdit && { goalBeforeEdit: null }),
         });
       }}
       className="nopan"
@@ -461,6 +495,47 @@ function CodeBlockEditorBody({
       )}
     </div>
   );
+
+  const totpVerificationUrlField =
+    twoFactorRequested || hasTotpVerificationUrl ? (
+      <div className="space-y-2">
+        <div className="flex gap-2">
+          <Label className="text-xs text-tertiary-foreground">
+            2FA Verification URL
+          </Label>
+          <HelpTooltip content="If your own system holds the 2FA codes, link its endpoint here. This block's code asks it before email and SMS sources." />
+        </div>
+        <WorkflowBlockInputTextarea
+          name="totpVerificationUrl"
+          nodeId={blockId}
+          onChange={(value) => update({ totpVerificationUrl: value })}
+          value={data.totpVerificationUrl ?? ""}
+          placeholder={placeholders["login"]["totpVerificationUrl"]}
+          className="nopan text-xs"
+        />
+        {!hasTotpVerificationUrl ? (
+          <button
+            type="button"
+            onClick={() => setTwoFactorRequested(false)}
+            className="text-xs text-muted-foreground transition-colors hover:text-foreground dark:hover:text-slate-200"
+          >
+            Cancel
+          </button>
+        ) : null}
+      </div>
+    ) : (
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-7 px-2 text-xs"
+        disabled={!editable || scopeReadOnly}
+        onClick={() => setTwoFactorRequested(true)}
+      >
+        <PlusIcon className="mr-1 h-3 w-3" />
+        Add two-factor authentication
+      </Button>
+    );
 
   // Technical step list shown alongside the code: clicking a step highlights
   // the lines it maps to in the editor.
@@ -668,9 +743,11 @@ function CodeBlockEditorBody({
             />
           </div>
           {errorCodeMappingField}
+          {totpVerificationUrlField}
         </>
       ) : (
         <>
+          {goalField}
           {stepLineList && (
             <div
               className={cn(goalChangePending && !isGenerating && "opacity-50")}
@@ -687,6 +764,7 @@ function CodeBlockEditorBody({
           </div>
           {codeEditedBanner}
           {errorCodeMappingField}
+          {totpVerificationUrlField}
         </>
       )}
     </div>

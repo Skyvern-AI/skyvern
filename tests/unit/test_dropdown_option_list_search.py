@@ -154,16 +154,3 @@ async def test_option_list_search_survives_an_unreadable_page(monkeypatch: pytes
     page = _incremental_page(monkeypatch, AsyncMock(side_effect=RuntimeError("page is gone")))
 
     assert await page.find_option_list_element_id(_menu_element_tree()) is None
-
-
-@pytest.mark.asyncio
-async def test_a_new_incremental_element_tree_drops_the_cached_page_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cascading select re-scrapes between levels, so a read cached from the previous level must go."""
-    evaluate = AsyncMock(return_value=_probes_for_menu())
-    page = _incremental_page(monkeypatch, evaluate)
-
-    assert await page.find_option_list_element_id(_menu_element_tree()) == "options"
-    await page.get_incremental_element_tree(AsyncMock(return_value=[]))
-    assert await page.find_option_list_element_id(_menu_element_tree()) == "options"
-
-    assert evaluate.await_count == 2

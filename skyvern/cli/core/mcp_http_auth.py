@@ -26,16 +26,26 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent
+from skyvern.forge.request_logging import set_request_organization
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
-from skyvern.forge.sdk.services.org_auth_service import resolve_org_from_api_key
+from skyvern.forge.sdk.services.org_auth_service import (
+    _API_KEY_VALIDATION_MAX_RETRIES,
+    _API_KEY_VALIDATION_RETRY_DELAY_SECONDS,
+    _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE,
+    record_api_key_hint,
+    resolve_org_from_api_key,
+    revalidate_api_key_state,
+)
 from skyvern.forge.sdk.services.request_principal import (
     AuthKind,
     RequestPrincipal,
     extract_clerk_impersonator_user_id,
+    resolve_api_key_profile_identity,
 )
 
+from .api_key_errors import rejected_api_key_message
 from .api_key_hash import hash_api_key_for_cache
 from .client import reset_api_key_override, set_api_key_override
 from .mcp_token_claims import MCPOrgRoleRequiredError, get_token_org_id
@@ -67,9 +77,9 @@ _api_key_cache_lock = RLock()
 _api_key_validation_cache: OrderedDict[str, tuple[MCPAPIKeyValidation | _OAuthResolution | None, float]] = OrderedDict()
 _OAUTH_CACHE_TTL_SECONDS = 30.0
 _NEGATIVE_CACHE_TTL_SECONDS = 5.0
-_VALIDATION_RETRY_EXHAUSTED_MESSAGE = "API key validation temporarily unavailable"
-_MAX_VALIDATION_RETRIES = 2
-_RETRY_DELAY_SECONDS = 0.25
+_VALIDATION_RETRY_EXHAUSTED_MESSAGE = _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE
+_MAX_VALIDATION_RETRIES = _API_KEY_VALIDATION_MAX_RETRIES
+_RETRY_DELAY_SECONDS = _API_KEY_VALIDATION_RETRY_DELAY_SECONDS
 _OAUTH_UNAVAILABLE_MSG = "OAuth authentication requires cloud deployment"
 _OAUTH_SERVICE_UNAVAILABLE_MSG = "Authentication service temporarily unavailable"
 _OAUTH_MISSING_ORG_CONTEXT_MSG = "Bearer token missing organization context"
@@ -88,6 +98,13 @@ _OrgAuthTokenGetter = Callable[[str, OrganizationAuthTokenType], Awaitable[Any |
 class MCPAPIKeyValidation:
     organization_id: str
     token_type: OrganizationAuthTokenType
+    token_id: str | None = None
+    scoped: bool = False
+
+    @property
+    def state_owner_id(self) -> str:
+        # Another key in the organization may save state from a session this scoped key cannot connect to.
+        return f"{self.organization_id}/{self.token_id}" if self.scoped else self.organization_id
 
 
 @dataclass(frozen=True)
@@ -331,6 +348,7 @@ async def _resolve_oauth_subject_to_org(
             api_key=api_key, validation=validation, api_key_token_id=api_key_token_id, user_id=subject
         )
 
+    await app.AGENT_FUNCTION.ensure_api_key_issuance_allowed(org_id)
     api_token = await get_auth_token(org_id, OrganizationAuthTokenType.api)
     if not api_token:
         from skyvern.forge.sdk.services import org_auth_token_service  # noqa: PLC0415
@@ -426,6 +444,7 @@ async def validate_mcp_api_key(
             fern_language = fern_language or request.headers.get("x-fern-language")
     key = cache_key(api_key)
 
+    cached_api_key_validation: MCPAPIKeyValidation | None = None
     # Check cache first.
     with _api_key_cache_lock:
         cached = _api_key_validation_cache.get(key)
@@ -436,28 +455,49 @@ async def validate_mcp_api_key(
                 if cached_validation is None:
                     raise HTTPException(status_code=401, detail="Invalid API key")
                 if isinstance(cached_validation, MCPAPIKeyValidation):
-                    return cached_validation
-                # The shared cache also stores OAuth resolutions under a different
-                # key namespace; treat any unexpected value here as a cache miss.
+                    cached_api_key_validation = cached_validation
+                else:
+                    # The shared cache also stores OAuth resolutions under a different
+                    # key namespace; treat any unexpected value here as a cache miss.
+                    _api_key_validation_cache.pop(key, None)
+            else:
                 _api_key_validation_cache.pop(key, None)
-            _api_key_validation_cache.pop(key, None)
 
-    # Cache miss — do the DB lookup with simple retry on transient errors.
+    # Run cache misses and digest-row revalidation through the same transient retry policy.
     last_exc: Exception | None = None
     for attempt in range(_MAX_VALIDATION_RETRIES + 1):
         if attempt > 0:
             await asyncio.sleep(_RETRY_DELAY_SECONDS)
         try:
+            if cached_api_key_validation is not None:
+                record_api_key_hint(api_key)
+                await revalidate_api_key_state(
+                    get_auth_db(),
+                    organization_id=cached_api_key_validation.organization_id,
+                    token_id=cached_api_key_validation.token_id or "",
+                )
+                return cached_api_key_validation
+            # A scoped key is safe here: tools reach data and cloud browser sessions only through API requests and
+            # session connections made with this same key, which enforce its scopes, and its state files stay its own.
             validation = await resolve_org_from_api_key(
                 api_key,
                 get_auth_db(),
                 token_types=_MCP_ALLOWED_TOKEN_TYPES,
                 user_agent=user_agent,
                 fern_language=fern_language,
+                allow_scoped_key=True,
             )
+            scoped = False
+            if validation.token.token_type == OrganizationAuthTokenType.api:
+                profile = await resolve_api_key_profile_identity(
+                    validation.organization.organization_id, validation.token.id
+                )
+                scoped = profile.access_mode == "scoped"
             caller_validation = MCPAPIKeyValidation(
                 organization_id=validation.organization.organization_id,
                 token_type=validation.token.token_type,
+                token_id=validation.token.id,
+                scoped=scoped,
             )
             with _api_key_cache_lock:
                 _api_key_validation_cache[key] = (
@@ -475,7 +515,7 @@ async def validate_mcp_api_key(
                     _api_key_validation_cache.move_to_end(key)
                     while len(_api_key_validation_cache) > _API_KEY_CACHE_MAX_SIZE:
                         _api_key_validation_cache.popitem(last=False)
-                raise
+                raise HTTPException(status_code=401, detail=e.detail) from e
             last_exc = e
         except Exception as e:
             last_exc = e
@@ -695,9 +735,12 @@ class MCPAPIKeyMiddleware:
         *,
         organization_id: str,
         api_key: str,
+        state_owner_id: str | None = None,
     ) -> None:
         scope.setdefault("state", {})
         scope["state"]["organization_id"] = organization_id
+        set_request_organization(organization_id)
+        scope["state"]["state_owner_id"] = state_owner_id or organization_id
         scope["user"] = AuthenticatedUser(
             AccessToken(
                 token="mcp-http-session-owner",
@@ -708,7 +751,8 @@ class MCPAPIKeyMiddleware:
         )
         token = set_api_key_override(api_key)
         try:
-            with request_session_scope(organization_id):
+            # Keyed like the state files, so on a stateful server a scoped key never inherits another key's browser.
+            with request_session_scope(scope["state"]["state_owner_id"]):
                 await self.app(scope, receive, send)
         finally:
             reset_api_key_override(token)
@@ -805,6 +849,10 @@ class MCPAPIKeyMiddleware:
             await response(scope, receive, send)
             return
         except HTTPException as e:
+            if e.status_code == 402:
+                response = JSONResponse({"error": {"code": "PAYMENT_REQUIRED", "message": e.detail}}, status_code=402)
+                await response(scope, receive, send)
+                return
             if e.status_code == 503:
                 oauth_service_error = e
             elif e.status_code not in {401, 403}:
@@ -852,6 +900,7 @@ class MCPAPIKeyMiddleware:
             send,
             organization_id=validation.organization_id,
             api_key=bearer_token,
+            state_owner_id=validation.state_owner_id,
         )
 
     async def _handle_api_key(
@@ -873,7 +922,12 @@ class MCPAPIKeyMiddleware:
             )
         except HTTPException as e:
             if e.status_code in {401, 403}:
-                response = _unauthorized_response(_INVALID_API_KEY_MESSAGE, include_oauth_challenge=False)
+                # A key the API cannot read at all keeps the generic message, which also covers keys pasted into
+                # a desktop client's settings.
+                message = rejected_api_key_message(
+                    e.status_code, e.detail, mcp_client=True, expired_or_revoked_only=True
+                )
+                response = _unauthorized_response(message or _INVALID_API_KEY_MESSAGE, include_oauth_challenge=False)
             elif e.status_code == 503:
                 response = _service_unavailable_response(e.detail or _VALIDATION_RETRY_EXHAUSTED_MESSAGE)
             else:
@@ -893,4 +947,5 @@ class MCPAPIKeyMiddleware:
             send,
             organization_id=validation.organization_id,
             api_key=api_key,
+            state_owner_id=validation.state_owner_id,
         )

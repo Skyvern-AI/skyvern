@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import typing
+from contextlib import suppress
 from enum import StrEnum
 from random import uniform
 from urllib.parse import urljoin, urlparse
@@ -15,6 +16,7 @@ from playwright.async_api import (
     FrameLocator,
     Locator,
     Page,
+    Response,
 )
 
 from skyvern.config import settings
@@ -41,7 +43,11 @@ from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.action_deadline import bounded_lookup_call
 from skyvern.webeye.actions import handler_utils
-from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
+from skyvern.webeye.browser_driver_errors import (
+    is_driver_error,
+    is_engine_timeout_error,
+    is_post_dispatch_click_timeout,
+)
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import (
     read_locator_accepts_text_fill,
@@ -51,8 +57,10 @@ from skyvern.webeye.dom_inspection import (
     read_whether_link_or_button,
 )
 from skyvern.webeye.navigation import revalidate_redirect_chain
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import IncrementalScrapePage, trim_element
+from skyvern.webeye.typed_logins import before_typing, record_typed_login
 from skyvern.webeye.utils.page import SECRET_VISUAL_MASK_SCRIPT, SkyvernFrame
 
 LOG = structlog.get_logger()
@@ -90,30 +98,6 @@ def is_engine_error(exc: BaseException, engine_selection: BrowserEngineSelection
     every installed Playwright-family driver's identity when no engine is pinned (callers built outside
     the per-run engine seam). A foreign engine's native error is rejected either way."""
     return engine_selection.is_engine_error(exc) if engine_selection is not None else is_driver_error(exc)
-
-
-def is_engine_timeout_error(exc: BaseException, engine_selection: BrowserEngineSelection | None = None) -> bool:
-    """Whether ``exc`` is THIS run's engine timeout. Same selection-vs-driver routing as
-    ``is_engine_error``."""
-    return (
-        engine_selection.is_engine_timeout_error(exc) if engine_selection is not None else is_driver_timeout_error(exc)
-    )
-
-
-def is_post_dispatch_click_timeout(
-    exc: BaseException,
-    engine_selection: BrowserEngineSelection | None = None,
-) -> bool:
-    """A Playwright `TimeoutError` whose message references the post-click
-    auto-wait for scheduled navigations means the click was physically
-    dispatched (Playwright logs ``click action done`` immediately before this
-    wait) and only the post-action wait timed out — typical for clicks that
-    trigger downloads, dialogs, or pseudo-navigations. Retrying via a fallback
-    chain would duplicate the already-applied side effect.
-    """
-    if not is_engine_timeout_error(exc, engine_selection):
-        return False
-    return "scheduled navigation" in str(exc).lower()
 
 
 def is_pointer_interception_error(exc: BaseException) -> bool:
@@ -310,7 +294,7 @@ class SkyvernElement:
         self._rect: FloatRect | None = None
 
     def __repr__(self) -> str:
-        return f"SkyvernElement({str(self.__static_element)})"
+        return f"SkyvernElement(id={self.__static_element.get('id')}, tagName={self.__static_element.get('tagName')})"
 
     def build_HTML(self, need_trim_element: bool = True, need_skyvern_attrs: bool = True) -> str:
         element_dict = self.get_element_dict()
@@ -806,7 +790,9 @@ class SkyvernElement:
 
         return resolved
 
-    async def try_navigate_via_href(self, page: Page) -> str | None:
+    async def try_navigate_via_href(
+        self, page: Page, *, on_response: typing.Callable[[Response], None] | None = None
+    ) -> str | None:
         """Follow this anchor's ``href`` directly via its owning frame.
 
         Intended for the ``blocking_element is None and blocked=True`` branch of
@@ -869,6 +855,8 @@ class SkyvernElement:
         # Outside the except above on purpose: that handler swallows every failure into a
         # coordinate-click fallback, which would turn a blocked redirect hop into a click.
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
+        if on_response is not None and response is not None:
+            on_response(response)
         return resolved
 
     async def find_blocking_element(
@@ -1202,10 +1190,42 @@ class SkyvernElement:
         if await self._safe_match_count(self.get_locator()) == 0:
             raise MissingElement(element_id=self.get_id()) from exc
 
-    async def input_sequentially(self, text: str, default_timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
+    async def input_sequentially(
+        self,
+        text: str,
+        default_timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS,
+        *,
+        clear_for_key_retry: bool = False,
+    ) -> None:
+        retry_strategy = None
+        if clear_for_key_retry:
+            strategy = EventStrategyFactory.get_input_strategy()
+            if strategy.supports_full_secret_retry():
+                retry_strategy = strategy
         await self.refresh_locator_if_stale()
+        target: ElementHandle | None = None
         try:
-            await handler_utils.input_sequentially(self.get_locator(), text, timeout=default_timeout)
+            if clear_for_key_retry:
+                if retry_strategy is not None:
+                    target = await self.get_element_handler(timeout=default_timeout)
+                await self.input_clear()
+                await self.refresh_locator_if_stale()
+            locator = self.get_locator()
+            if target is not None:
+                await cover_typed_redacted_values(None, locator, text)
+                if (
+                    await target.evaluate("(element) => element.isConnected")
+                    and await locator.evaluate(
+                        "(element, target) => element === target && element.type === 'text' && element.value === ''",
+                        target,
+                        timeout=default_timeout,
+                    )
+                    and EventStrategyFactory.get_input_strategy() is retry_strategy
+                ):
+                    record_typed_login(self.get_frame(), text)
+                    await EventStrategyFactory.type_text(locator.page, locator, text)
+                    return
+            await handler_utils.input_sequentially(locator, text, timeout=default_timeout, realm=self.get_frame())
         except Exception as exc:
             if is_engine_error(exc, self._engine_selection) and is_incompatible_text_input_error(exc):
                 raise InvalidElementForTextInput(element_id=self.get_id(), tag_name=self.get_tag_name())
@@ -1213,6 +1233,10 @@ class SkyvernElement:
                 raise
             await self._classify_typing_timeout(exc)
             raise
+        finally:
+            if target is not None:
+                with suppress(Exception):
+                    await target.dispose()
 
     async def mark_totp_box(self, page: Page, expected_digits: int) -> None:
         """Keep the smallest filled group length and this box's privacy provenance."""
@@ -1257,6 +1281,7 @@ class SkyvernElement:
     async def press_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         await self.refresh_locator_if_stale()
         locator = self.get_locator()
+        await before_typing(self.get_frame(), locator, text)
         try:
             await EventStrategyFactory.type_text(locator.page, locator, text)
         except Exception as exc:
@@ -1272,14 +1297,31 @@ class SkyvernElement:
         await self.input_sequentially(text=text, default_timeout=timeout)
 
     async def input_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
+        locator = self.get_locator()
+        await before_typing(self.get_frame(), locator, text)
         try:
-            await self.get_locator().fill(text, timeout=timeout)
+            await locator.fill(text, timeout=timeout)
         except Exception as exc:
             if not is_engine_error(exc, self._engine_selection):
                 raise
             if is_incompatible_text_input_error(exc):
                 raise InvalidElementForTextInput(element_id=self.get_id(), tag_name=self.get_tag_name())
             raise
+
+    async def commit_input_value(self, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
+        # An atomic fill emits only `input`, so a form that tracks edits on `change`/`blur` keeps its own state
+        # empty and leaves its submit disabled while the field visibly holds the value. Best effort: a dispatch
+        # failure must not fail a write that already landed.
+        locator = self.get_locator()
+        for event_name in ("change", "blur"):
+            try:
+                await locator.dispatch_event(event_name, timeout=timeout)
+            except Exception:
+                LOG.debug(
+                    "Failed to dispatch commit event after an atomic fill",
+                    event_name=event_name,
+                    element_id=self.get_id(),
+                )
 
     async def input_clear(self, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         locator = self.get_locator()
@@ -1508,7 +1550,12 @@ class SkyvernElement:
         )
 
     async def coordinate_click(
-        self, page: Page, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS, click_count: int = 1
+        self,
+        page: Page,
+        timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS,
+        click_count: int = 1,
+        *,
+        click_at: typing.Callable[[float, float], typing.Awaitable[None]] | None = None,
     ) -> None:
         click_x, click_y = await self.move_mouse_to(page=page, timeout=timeout)
         if click_count == 2:
@@ -1516,7 +1563,7 @@ class SkyvernElement:
         elif click_count >= 3:
             await page.mouse.click(click_x, click_y, click_count=click_count)
         else:
-            await page.mouse.click(click_x, click_y)
+            await (click_at or page.mouse.click)(click_x, click_y)
 
     async def blur(self) -> None:
         if not await self.is_visible():
@@ -1667,7 +1714,9 @@ class SkyvernElement:
 
         return True
 
-    async def navigate_to_a_href(self, page: Page) -> str | None:
+    async def navigate_to_a_href(
+        self, page: Page, *, on_response: typing.Callable[[Response], None] | None = None
+    ) -> str | None:
         if self.get_tag_name() != InteractiveElement.A:
             return None
 
@@ -1700,6 +1749,8 @@ class SkyvernElement:
             raise FailToOpenLink(page_moved=page.url != origin_url) from e
 
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
+        if on_response is not None and response is not None:
+            on_response(response)
         return href
 
     async def refresh_select_options(self) -> tuple[list, str] | None:

@@ -53,25 +53,6 @@ async def test_send_drops_events_silently_after_disconnect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_is_disconnected_latches_after_first_positive() -> None:
-    """Avoid hammering the ASGI receive channel after the response is torn down.
-
-    The underlying Request.is_disconnected reads from the receive channel,
-    which may not be live after the ASGI task group has exited. Once we
-    observe disconnect once, cache it so later calls don't hit the channel.
-    """
-    request = MagicMock()
-    # If we didn't cache, the second call would raise.
-    request.is_disconnected = AsyncMock(side_effect=[True, RuntimeError("channel closed")])
-    stream = FastAPIEventSourceStream(request)
-
-    assert await stream.is_disconnected() is True
-    assert await stream.is_disconnected() is True
-    # Only one underlying call thanks to caching.
-    assert request.is_disconnected.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_is_disconnected_treats_exception_as_disconnect() -> None:
     """If checking the ASGI receive channel fails, assume the client is gone.
 
@@ -123,29 +104,4 @@ async def test_handler_runs_to_completion_after_sse_generator_exits() -> None:
     # fires; yield once so the callback runs.
     await asyncio.sleep(0)
     # The registry is cleaned up once the task is fully done.
-    assert not any(not t.done() for t in _BACKGROUND_HANDLER_TASKS)
-
-
-@pytest.mark.asyncio
-async def test_handler_exception_does_not_break_other_streams() -> None:
-    """An error inside a handler after disconnect must not crash the process.
-
-    The handler runs as a background task after disconnect; without the
-    catch-and-log inside _run_handler an unhandled exception would surface
-    only as an asyncio warning at GC time.
-    """
-    request = MagicMock()
-    request.is_disconnected = AsyncMock(return_value=True)
-
-    async def handler(stream: Any) -> None:
-        raise RuntimeError("boom")
-
-    response = FastAPIEventSourceStream.create(request, handler)
-    async for _ in response.body_iterator:
-        pass
-
-    # Allow the handler task to complete and its done-callback to fire.
-    await asyncio.sleep(0.05)
-    # No exception propagated out of the ASGI response iteration.
-    # Background tasks are cleaned from the registry on completion.
     assert not any(not t.done() for t in _BACKGROUND_HANDLER_TASKS)

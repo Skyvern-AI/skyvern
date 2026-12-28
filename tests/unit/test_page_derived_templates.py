@@ -25,7 +25,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     PageDerivedRender,
     loop_source_is_page_derived,
 )
-from skyvern.forge.taskv3.goal_composition import present_page_derived
+from skyvern.forge.taskv3.goal_composition import goal_sources, present_page_derived
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import script_service
@@ -136,15 +136,23 @@ def test_a_triggered_run_s_workflow_parameters_are_of_unverified_origin(parent_w
     ctx = _ctx()
     ctx.parent_workflow_run_id = parent_workflow_run_id
 
-    primary, render = _render("Apply as {{ applicant }}", ctx)
+    # An unsigned URL may cross the span: only a signed one, masked whole, needs the field kept whole.
+    primary, render = _render(
+        "Open https://jobs.example.test/{{ applicant }}. If sponsorship is not given, answer No.", ctx
+    )
     shown = present_page_derived("navigation_goal", primary, render)
 
     if parent_workflow_run_id is None:
         assert render is not None and render.status == "none" and shown is None
     else:
         assert render is not None and render.root_classes == {"applicant": "parent_run_parameter"}
-        assert shown is not None and shown.presentation == "unverified"
-        assert shown.text.startswith("(This goal contains a value of unverified origin")
+        # Only the parent run's value is quoted: the owner's direction around it stays theirs for the agent and audit.
+        assert shown is not None and shown.presentation == "quoted"
+        assert shown.text == 'Open https://jobs.example.test/⟦"Ada"⟧. If sponsorship is not given, answer No.'
+        sources = goal_sources({"navigation_goal": primary}, {"navigation_goal": shown})
+        owner = ["Open https://jobs.example.test/", ". If sponsorship is not given, answer No."]
+        assert sources.owner == {"navigation_goal": owner}
+        assert sources.page == {"navigation_goal": ["Ada"]}
 
 
 def test_a_block_output_that_overwrote_a_same_named_parameter_is_page_derived() -> None:
@@ -221,8 +229,8 @@ def test_a_page_value_carrying_the_render_s_own_sentinel_fails_closed(monkeypatc
 def test_a_marked_render_that_diverges_from_the_primary_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     original = page_derived_templates._instrument
 
-    def divergent(ast: nodes.Template, page_roots: set[str]) -> None:
-        original(ast, page_roots)
+    def divergent(ast: nodes.Template, *args: Any) -> None:
+        original(ast, *args)
         ast.body.append(nodes.Output([nodes.TemplateData("extra")]))
 
     monkeypatch.setattr(page_derived_templates, "_instrument", divergent)

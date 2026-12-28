@@ -3,6 +3,7 @@ import {
   DENIED_CDP_METHODS,
   ERROR_CODES,
   EVENTS,
+  PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
   ProtocolError,
   isPageChangeExempt,
   isRestrictedUrl,
@@ -22,6 +23,7 @@ export const FOREIGN_FRAME_RECOVERY_LIMITS = Object.freeze({
 });
 
 const CHILD_AUTO_ATTACH_TIMEOUT_MS = 2_000;
+const CLOSE_DIALOG_TIMEOUT_MS = 2_000;
 const ATTACH_TIMEOUT_MS = 10_000;
 const COMMAND_TIMEOUT_MS = 25_000;
 const RECOVERY_TIMEOUT_MS = 2_000;
@@ -40,6 +42,13 @@ const URL_CHANGING_CDP_METHODS = new Set([
 function debuggerErrorReason(error) {
   const reason = error instanceof Error ? error.message.trim() : "";
   return reason ? reason.slice(0, 200) : "unknown reason";
+}
+
+function pageChangedError() {
+  return new ProtocolError(
+    ERROR_CODES.COMMAND_TIMEOUT,
+    PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
+  );
 }
 
 export class DebuggerRouter {
@@ -77,6 +86,7 @@ export class DebuggerRouter {
     this.attachedTabs = new Set();
     this.attachStates = new Map();
     this.childTargets = new Map();
+    this.closeWatchers = new Map();
     this.attachTimeoutMs = attachTimeoutMs;
     this.commandTimeoutMs = commandTimeoutMs;
     this.recoveryTimeoutMs = recoveryTimeoutMs;
@@ -84,9 +94,12 @@ export class DebuggerRouter {
     this.stateSequence = 0;
 
     chrome.debugger.onEvent.addListener((source, method, params) => {
-      void this.handleDebuggerEvent(source, method, params);
+      void this.handleDebuggerEvent(source, method, params).catch(
+        () => undefined,
+      );
     });
     chrome.debugger.onDetach.addListener((source, reason) => {
+      this.closeWatchers.get(source.tabId)?.disarm();
       void this.handleDebuggerDetach(source, reason).catch(() => undefined);
       this.releaseCaptures(source.tabId);
     });
@@ -97,6 +110,7 @@ export class DebuggerRouter {
   }
 
   async reset() {
+    for (const watcher of this.closeWatchers.values()) watcher.disarm();
     const finishRelease = this.beginReleaseAll();
     this.commandFences.clear();
     this.recoveries.clear();
@@ -156,11 +170,11 @@ export class DebuggerRouter {
     }
   }
 
-  async isDebuggerStillAttached(tabId) {
+  async isDebuggerStillAttached(tabId, timeoutMs = this.recoveryTimeoutMs) {
     try {
       const targets = await this.withTimeout(
         () => chrome.debugger.getTargets(),
-        this.recoveryTimeoutMs,
+        timeoutMs,
       );
       return targets.some(
         (target) => target.tabId === tabId && target.attached,
@@ -264,7 +278,7 @@ export class DebuggerRouter {
     const release = this.tabScope.beginRelease?.(tabId);
     this.cancelRecovery(tabId);
     try {
-      return await this.tabScope.runTabOperation(tabId, async (lease) => {
+      const detach = async (lease) => {
         await this.tabScope.assertScoped(tabId);
         if (!this.attachedTabs.has(tabId)) {
           await this.tabScope.handleDebuggerDetachLocked(tabId, lease);
@@ -317,7 +331,13 @@ export class DebuggerRouter {
         this.clearDetachedState(tabId, token, "detached");
         await this.tabScope.handleDebuggerDetachLocked(tabId, lease);
         return {};
-      });
+      };
+      return await this.tabScope.runTabOperation(
+        tabId,
+        detach,
+        this.tabScope.operationGeneration,
+        false,
+      );
     } finally {
       this.tabScope.endRelease?.(tabId, release);
     }
@@ -328,6 +348,9 @@ export class DebuggerRouter {
     const tabId = requireTabId(values.tabId);
     const detachSequence = this.detachSequences.get(tabId);
     this.assertNotFenced(tabId, detachSequence);
+    if (values.method === "Page.handleJavaScriptDialog") {
+      return this.answerDialog(tabId, values);
+    }
     const sendCommand = async (lease) => {
       this.assertNotFenced(tabId, detachSequence);
       await this.ensureStillControllableLocked(tabId, lease);
@@ -427,12 +450,20 @@ export class DebuggerRouter {
             error.commandTimedOut === true &&
             values.sessionId === undefined
           ) {
+            if (lease.pageChanged && !lease.pageChangeExempt)
+              throw pageChangedError();
             await this.recoverTimedOutCommandLocked(tabId);
           }
           throw error;
         }
         await this.ensureStillControllableLocked(tabId, lease);
         this.assertNotFenced(tabId, detachSequence);
+        if (
+          lease.pageChanged &&
+          (!lease.pageChangeExempt || values.method.startsWith("Input."))
+        ) {
+          throw pageChangedError();
+        }
         throw new ProtocolError(
           ERROR_CODES.CDP_ERROR,
           "Chrome rejected the CDP command.",
@@ -454,6 +485,8 @@ export class DebuggerRouter {
     };
     const classifyLease = (lease) => {
       lease.debuggerCommand = true;
+      lease.mouseEvent = values.method === "Input.dispatchMouseEvent";
+      lease.rootSession = values.sessionId === undefined;
       lease.dispatched = false;
       lease.pageChangeExempt = isPageChangeExempt(
         values.method,
@@ -673,7 +706,7 @@ export class DebuggerRouter {
     );
   }
 
-  async detachIfAttachedLocked(tabId) {
+  async detachIfAttachedLocked(tabId, timeoutMs = this.recoveryTimeoutMs) {
     if (!this.attachedTabs.has(tabId)) {
       if (
         !["attaching", "orphaned_attach"].includes(
@@ -693,7 +726,7 @@ export class DebuggerRouter {
     try {
       await this.withTimeout(
         () => detachPromise,
-        this.recoveryTimeoutMs,
+        timeoutMs,
         () => {
           timedOut = true;
           return new Error("timeout");
@@ -701,12 +734,14 @@ export class DebuggerRouter {
       );
     } catch {
       if (timedOut) {
+        if (this.attachStates.get(tabId)?.token !== token) return;
         this.quarantineTab(tabId, token, "detach_timeout");
         this.trackLateDetach(tabId, token, detachPromise);
-      } else if (!(await this.isDebuggerStillAttached(tabId))) {
-        this.clearDetachedState(tabId, token, "controllability_lost");
       } else {
-        this.quarantineTab(tabId, token, "detach_failed");
+        const attached = await this.isDebuggerStillAttached(tabId, timeoutMs);
+        if (this.attachStates.get(tabId)?.token !== token) return;
+        if (attached) this.quarantineTab(tabId, token, "detach_failed");
+        else this.clearDetachedState(tabId, token, "controllability_lost");
       }
       return;
     }
@@ -756,7 +791,7 @@ export class DebuggerRouter {
   }
 
   async compensateLateAttach(tabId, token) {
-    await this.tabScope.runTabOperation(tabId, async () => {
+    const detach = async () => {
       if (this.attachStates.get(tabId)?.token !== token) {
         return;
       }
@@ -785,7 +820,13 @@ export class DebuggerRouter {
           this.clearDetachedState(tabId, token, "attach_failed");
         }
       }
-    });
+    };
+    await this.tabScope.runTabOperation(
+      tabId,
+      detach,
+      this.tabScope.operationGeneration,
+      false,
+    );
   }
 
   async clearLateAttachFailure(tabId, token) {
@@ -853,7 +894,157 @@ export class DebuggerRouter {
     );
   }
 
+  // The command that opened the dialog holds the tab queue until the dialog is answered.
+  async answerDialog(tabId, { sessionId, params }) {
+    const attachment = this.attachStates.get(tabId);
+    const answer = async (lease) => {
+      await this.tabScope.assertDialogAnswerable(tabId);
+      try {
+        await this.withTimeout(() => {
+          lease.assertCurrent();
+          if (lease.remainingMs() === 0) {
+            throw new ProtocolError(
+              ERROR_CODES.COMMAND_TIMEOUT,
+              "The extension tab operation timed out.",
+            );
+          }
+          this.assertNotFenced(tabId);
+          this.tabScope.assertDialogAllowed(tabId);
+          if (
+            attachment?.status !== "attached" ||
+            this.attachStates.get(tabId) !== attachment
+          ) {
+            throw new ProtocolError(
+              ERROR_CODES.DEBUGGER_DETACHED,
+              "The debugger is not attached to this tab.",
+            );
+          }
+          return chrome.debugger.sendCommand(
+            sessionId === undefined ? { tabId } : { tabId, sessionId },
+            "Page.handleJavaScriptDialog",
+            params ?? {},
+          );
+        }, this.commandTimeoutMs);
+      } catch (error) {
+        if (error instanceof ProtocolError) throw error;
+        throw new ProtocolError(
+          ERROR_CODES.CDP_ERROR,
+          "Chrome rejected the CDP command.",
+        );
+      }
+      return { result: {} };
+    };
+    return this.tabScope.runTabOperation(
+      `dialog:${tabId}`,
+      answer,
+      this.tabScope.operationGeneration,
+      false,
+      (lease) => {
+        lease.pageChangeExempt = true;
+        this.tabScope.trackTabOperationLease(tabId, lease);
+      },
+    );
+  }
+
+  async watchCloseDialog(tabId, close, lease, deadlineMs) {
+    const attachment = this.attachStates.get(tabId);
+    if (!this.attachedTabs.has(tabId) || attachment?.status !== "attached") {
+      return null;
+    }
+    try {
+      await this.withTimeout(
+        () => chrome.debugger.sendCommand({ tabId }, "Page.enable", {}),
+        CLOSE_DIALOG_TIMEOUT_MS,
+      );
+    } catch {
+      return null;
+    }
+    lease.assertCurrent();
+    if (
+      this.attachStates.get(tabId) !== attachment ||
+      Date.now() >= deadlineMs
+    ) {
+      return null;
+    }
+    let signal;
+    const watcher = {
+      close,
+      attachment,
+      lease,
+      deadlineMs,
+      handling: null,
+      kept: new Promise((resolve) => {
+        signal = resolve;
+      }),
+      signal: () => {
+        close.kept = true;
+        signal({ kept: true });
+      },
+      disarm: () => {
+        clearTimeout(watcher.timer);
+        if (this.closeWatchers.get(tabId) === watcher) {
+          this.closeWatchers.delete(tabId);
+        }
+      },
+    };
+    this.closeWatchers.set(tabId, watcher);
+    watcher.timer = setTimeout(
+      watcher.disarm,
+      Math.max(0, deadlineMs - Date.now()),
+    );
+    lease.onCancel(watcher.disarm);
+    return watcher;
+  }
+
+  handleCloseDialog(source, method, params) {
+    const watcher = this.closeWatchers.get(source.tabId);
+    if (
+      !watcher ||
+      method !== "Page.javascriptDialogOpening" ||
+      params?.type !== "beforeunload" ||
+      source.sessionId !== undefined ||
+      !watcher.lease.isCurrent() ||
+      this.attachStates.get(source.tabId) !== watcher.attachment ||
+      this.tabScope.activeCloses.get(source.tabId) !== watcher.close
+    ) {
+      return false;
+    }
+    if (watcher.handling) return true;
+    if (Date.now() >= watcher.deadlineMs) {
+      watcher.disarm();
+      return false;
+    }
+    clearTimeout(watcher.timer);
+    // Native dispatch must bypass the tab queue occupied by tabs.remove.
+    watcher.handling = this.withTimeout(
+      () =>
+        chrome.debugger.sendCommand(
+          { tabId: source.tabId },
+          "Page.handleJavaScriptDialog",
+          { accept: false },
+        ),
+      CLOSE_DIALOG_TIMEOUT_MS,
+    )
+      .then(
+        () => {
+          if (
+            this.closeWatchers.get(source.tabId) !== watcher ||
+            !watcher.lease.isCurrent() ||
+            this.attachStates.get(source.tabId) !== watcher.attachment
+          )
+            return false;
+          watcher.signal();
+          return true;
+        },
+        () => false,
+      )
+      .finally(watcher.disarm);
+    void watcher.handling.catch(() => undefined);
+    return true;
+  }
+
   async handleDebuggerEvent(source, method, params) {
+    if (this.handleCloseDialog(source, method, params)) return;
     if (
       !Number.isInteger(source.tabId) ||
       !this.tabScope.isScoped(source.tabId) ||

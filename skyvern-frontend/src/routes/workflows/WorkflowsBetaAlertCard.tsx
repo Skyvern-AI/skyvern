@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button";
+import { DEMO_FORM_URL } from "@/util/externalLinks";
 
 function WorkflowsBetaAlertCard() {
   return (
@@ -21,11 +22,7 @@ function WorkflowsBetaAlertCard() {
           </a>
         </Button>
         <Button asChild>
-          <a
-            href="https://www.skyvern.com/contact"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
+          <a href={DEMO_FORM_URL} target="_blank" rel="noopener noreferrer">
             Book a demo
           </a>
         </Button>

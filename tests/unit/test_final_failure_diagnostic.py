@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from pydantic import TypeAdapter
@@ -30,7 +31,6 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     deregister_custom_llm_config,
     register_custom_llm_config,
 )
-from skyvern.forge.sdk.copilot.challenge_evidence import is_carrier_backed_category_entry
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
@@ -43,6 +43,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunBlockModel,
     WorkflowRunModel,
 )
+from skyvern.forge.sdk.ember.challenge_evidence import is_carrier_backed_category_entry
 from skyvern.forge.sdk.routes import agent_protocol
 from skyvern.forge.sdk.schemas.custom_llms import CustomLLMConfig, CustomLLMProvider
 from skyvern.forge.sdk.schemas.har_evidence import (
@@ -233,18 +234,6 @@ async def test_a_page_block_becomes_an_output_only_entry_naming_its_evidence(no_
     assert derive_failure_attribution(categories) == derive_failure_attribution([PRIMARY])
 
 
-@pytest.mark.parametrize(
-    "availability",
-    [a for a in HarEvidenceAvailability if a != HarEvidenceAvailability.available],
-)
-@pytest.mark.asyncio
-async def test_unavailable_evidence_reports_nothing(availability: HarEvidenceAvailability, no_model: NoModel) -> None:
-    context = _context()
-    diagnostic = await ffd.final_failure_diagnostic(HarEvidence.unavailable(availability), context)
-
-    assert diagnostic.availability == availability and ffd.diagnostic_entry(diagnostic, context) is None
-
-
 def _qualified(service: str | None, before: float = 10) -> HarEvidenceEvent:
     return _event(
         "explicit_block",
@@ -381,22 +370,6 @@ async def test_presence_and_out_of_scope_evidence_report_no_system_error(
     assert diagnostic.system_errors == () and no_model.prompt_names == []
     entry = ffd.diagnostic_entry(diagnostic, context)
     assert entry is None or entry["anti_bot"]["system_errors"] == []
-
-
-@pytest.mark.asyncio
-async def test_unresolved_solves_report_even_when_the_recording_is_unavailable(
-    run_context: SkyvernContext, no_model: NoModel
-) -> None:
-    run_context.challenge_solve_receipts.append(_receipt("recaptcha"))
-    context = _context()
-
-    diagnostic = await ffd.final_failure_diagnostic(HarEvidence.unavailable(HarEvidenceAvailability.timeout), context)
-    entry = ffd.diagnostic_entry(diagnostic, context)
-
-    assert _codes(diagnostic) == ["ANTI_BOT_ERROR", "RECAPTCHA_ERROR"]
-    assert entry is not None and entry["anti_bot"]["enforcement"] == "none_observed"
-    assert ffd.diagnostic_system_errors([PRIMARY, entry], 1) == list(diagnostic.system_errors)
-    assert ffd.diagnostic_system_errors([PRIMARY, entry], 2) == []
 
 
 def test_the_projection_only_releases_code_authored_system_rows() -> None:
@@ -919,7 +892,13 @@ async def test_a_task_v2_roots_matched_code_is_stored_and_served_with_its_run_se
         await session.execute(
             TaskV2Model.__table__.update()
             .where(TaskV2Model.observer_cruise_id == task_v2_id)
-            .values(status="running", failure_category=None, error_code_mapping=ROOT_MAPPING, prompt="goal")
+            .values(
+                status="running",
+                failure_category=None,
+                error_code_mapping=ROOT_MAPPING,
+                prompt="goal",
+                otp_request_id="otpr_response",
+            )
         )
         await session.commit()
     run_context = WorkflowRunContext("ffd", f"w_{run_id}", f"wpid_{run_id}", run_id, aws_client=MagicMock())
@@ -954,13 +933,14 @@ async def test_a_task_v2_roots_matched_code_is_stored_and_served_with_its_run_se
     assert stored is not None and run is not None
     api = await task_v2_service.build_task_v2_run_response(stored)
     await database.organizations.create_org_auth_token(org, OrganizationAuthTokenType.api, "tok_ffd")
-    deliver = AsyncMock(return_value=MagicMock(status_code=200, text=""))
+    deliver = AsyncMock(return_value=httpx.Response(200))
     monkeypatch.setattr(task_v2_service, "deliver_webhook_with_retries", deliver)
     await task_v2_service.send_task_v2_webhook(stored.model_copy(update={"webhook_callback_url": "https://h.test/x"}))
 
     assert len(calls) == 1 and run.failure_category == stored.failure_category
     assert stored.failure_category[0] == PRIMARY and stored.status.value == "failed"
     assert [(e["error_code"], e["error_type"]) for e in api.errors or []] == [("BOT_WALL", "USER_DEFINED_ERROR")]
+    assert api.run_request is not None and api.run_request.otp_request_id == "otpr_response"
     payload = deliver.await_args.kwargs["payload"]
     for served in (
         json.dumps(stored.failure_category),

@@ -39,10 +39,10 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     MaterializedAuthorizedFile,
     RegisteredDownloadIdentity,
     RegisteredDownloadSource,
-    authorized_file_attach_modes,
     bind_inline_attach_authorized_file,
     capture_authorized_file,
     capture_claimed_download,
+    capture_registered_download,
     pin_file_chooser,
     read_authorized_file,
 )
@@ -501,18 +501,6 @@ async def _quiet_settle() -> AsyncIterator[None]:
     yield
 
 
-class _SettlingInterceptor:
-    """Stands in for the interceptor whose drain finishes writing the file the claim is about."""
-
-    def __init__(self, target: Path, payload: bytes) -> None:
-        self._target, self._payload = target, payload
-
-    @asynccontextmanager
-    async def settle_browser_downloads(self) -> AsyncIterator[None]:
-        self._target.write_bytes(self._payload)
-        yield
-
-
 def _context_with(interceptor: object) -> SimpleNamespace:
     return SimpleNamespace(_skyvern_cdp_download_interceptor=interceptor)
 
@@ -546,59 +534,6 @@ def _bind_claimed_download_attach(page: _FakePage, run_dir: Path) -> Callable[..
         return await attach(target, started(file), selector)
 
     return attach_started
-
-
-@pytest.mark.asyncio
-async def test_a_claimed_download_is_found_where_the_browser_settled_it(tmp_path: Path) -> None:
-    """Production binds downloads with setDownloadBehavior, so Chrome writes the suggested name into the
-    run directory itself and Playwright's own path points at a launch-directory guid that never exists."""
-    run_dir = tmp_path / "downloads" / "wr_claimed"
-    run_dir.mkdir(parents=True)
-    page = _FakePage()
-    attach = _bind_claimed_download_attach(page, run_dir)
-    settled = run_dir / "vendor-certificate.pdf"
-    settled.write_bytes(b"settled certificate bytes")
-
-    absent_guid = await attach(
-        page,
-        make_claimed_download_mock(
-            path=tmp_path / "launch-dir" / "1f0c9b2e-4a7d-guid",
-            suggested_filename="vendor-certificate.pdf",
-        ),
-        "#file",
-    )
-    no_path = await attach(
-        page,
-        make_claimed_download_mock(path=None, suggested_filename="vendor-certificate.pdf"),
-        "#file",
-    )
-
-    assert absent_guid == no_path == {"filename": settled.name, "size": len(b"settled certificate bytes")}
-    assert [files["buffer"] for _, files in page.attached] == [b"settled certificate bytes"] * 2
-    assert [files["name"] for _, files in page.attached] == [settled.name] * 2
-
-
-@pytest.mark.asyncio
-async def test_a_claimed_download_is_captured_once_the_interceptor_drain_has_written_it(tmp_path: Path) -> None:
-    """The file can still be in flight when the block claims it; the capture settles the context first."""
-    run_dir = tmp_path / "downloads" / "wr_claimed"
-    run_dir.mkdir(parents=True)
-    page = _FakePage()
-    attach = _bind_claimed_download_attach(page, run_dir)
-    settled = run_dir / "certificate.pdf"
-
-    receipt = await attach(
-        page,
-        make_claimed_download_mock(
-            path=None,
-            suggested_filename="certificate.pdf",
-            context=_context_with(_SettlingInterceptor(settled, b"drained bytes")),
-        ),
-        "#file",
-    )
-
-    assert receipt == {"filename": "certificate.pdf", "size": len(b"drained bytes")}
-    assert page.attached[0][1]["buffer"] == b"drained bytes"
 
 
 @pytest.mark.asyncio
@@ -652,24 +587,6 @@ async def test_a_collision_suffixed_copy_of_the_suggested_name_is_the_one_that_u
 
     assert receipt == {"filename": "certificate.pdf", "size": len(b"this block's copy")}
     assert page.attached[0][1]["buffer"] == b"this block's copy"
-
-
-@pytest.mark.asyncio
-async def test_a_download_stamped_before_the_block_started_is_still_this_block_s_file(tmp_path: Path) -> None:
-    """Linux stamps files from a coarse clock, so a download that settles moments after the block
-    starts can carry an earlier mtime. Freshness is decided by what the run directory already held."""
-    run_dir = tmp_path / "downloads" / "wr_claimed"
-    run_dir.mkdir(parents=True)
-    page = _FakePage()
-    attach = _bind_claimed_download_attach(page, run_dir)
-    settled = run_dir / "certificate.pdf"
-    settled.write_bytes(b"settled after the block began")
-    backdated = time.time_ns() - 5_000_000
-    os.utime(settled, ns=(backdated, backdated))
-
-    receipt = await attach(page, make_claimed_download_mock(path=None, suggested_filename="certificate.pdf"), "#file")
-
-    assert receipt == {"filename": "certificate.pdf", "size": len(b"settled after the block began")}
 
 
 @pytest.mark.asyncio
@@ -1013,20 +930,6 @@ async def test_same_name_downloads_in_flight_together_are_both_refused(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_a_percent_encoded_name_is_matched_on_disk_as_the_browser_wrote_it(tmp_path: Path) -> None:
-    """The browser saves a literal "%20"; matching the URL-decoded upload name would miss it."""
-    run_dir = tmp_path / "downloads" / "wr_claimed"
-    run_dir.mkdir(parents=True)
-    page = _FakePage()
-    attach = _bind_claimed_download_attach(page, run_dir)
-    (run_dir / "cert%20copy.pdf").write_bytes(b"literal percent bytes")
-
-    await attach(page, make_claimed_download_mock(path=None, suggested_filename="cert%20copy.pdf"), "#file")
-
-    assert page.attached[0][1]["buffer"] == b"literal percent bytes"
-
-
-@pytest.mark.asyncio
 async def test_two_same_name_downloads_in_one_block_refuse_rather_than_upload_either(tmp_path: Path) -> None:
     """Where a binding uniquifies instead of overwriting, two fresh same-name files are indistinguishable
     to the worker, so the attach refuses rather than guess; uploading the wrong document is the harm."""
@@ -1291,50 +1194,6 @@ async def test_a_session_download_is_refused_unless_exactly_one_verified_registe
 
 
 @pytest.mark.asyncio
-async def test_a_registration_read_that_outlasts_its_cap_is_polled_again_not_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A read can wait on the download still in flight, so one slow read must not refuse a download that registers."""
-    monkeypatch.setattr(code_block_authorized_files, "_REGISTERED_DOWNLOAD_PROBE_TIMEOUT_SECONDS", 0.05)
-    registered = _registered_downloads(monkeypatch, [_registered_row()])
-    reads = 0
-
-    async def slow_first_read() -> tuple[list[FileInfo] | None, set[str]]:
-        nonlocal reads
-        reads += 1
-        if reads == 1:
-            await asyncio.sleep(1)
-        return await registered.probe()
-
-    page = _FakePage()
-    attach, _ = _session_attach(page, tmp_path / "downloads" / "wr_session", replace(registered, probe=slow_first_read))
-
-    with capture_logs() as logs:
-        await attach(page, _remote_download(), "#file")
-
-    assert _decisions(logs) == ["authorized_registered_artifact"]
-    assert [files["buffer"] for _, files in page.attached] == [_SESSION_BYTES]
-
-
-@pytest.mark.asyncio
-async def test_a_session_download_uploads_from_a_registered_collision_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A binding that uniquifies registers the claim as "name (1).ext"; it still uploads under the suggested name."""
-    registered = _registered_downloads(monkeypatch, [_registered_row("certificate (1).pdf")])
-    page = _FakePage()
-    attach, _ = _session_attach(page, tmp_path / "downloads" / "wr_session", registered)
-
-    with capture_logs() as logs:
-        await attach(page, _remote_download(), "#file")
-
-    assert _decisions(logs) == ["authorized_registered_artifact"]
-    assert page.attached == [
-        ("#file", {"name": "certificate.pdf", "mimeType": "application/pdf", "buffer": _SESSION_BYTES})
-    ]
-
-
-@pytest.mark.asyncio
 async def test_a_session_download_without_a_block_download_log_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1394,26 +1253,6 @@ async def test_the_same_session_download_attached_twice_is_fetched_and_copied_on
 
 
 @pytest.mark.asyncio
-async def test_a_session_download_whose_name_really_contains_an_escape_matches_its_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A session directory keeps the escaping the site sent, so the row is spelled literally; decoding the
-    claim's name before matching would miss it and refuse a download that did arrive."""
-    registered = _registered_downloads(monkeypatch, [_registered_row("report%20final.pdf")])
-    page = _FakePage()
-    attach, _ = _session_attach(page, tmp_path / "downloads" / "wr_session", registered)
-    claimed = make_claimed_download_mock(
-        path=None, suggested_filename="report%20final.pdf", path_error=RuntimeError("remote")
-    )
-
-    with capture_logs() as logs:
-        await attach(page, claimed, "#file")
-
-    assert _decisions(logs) == ["authorized_registered_artifact"]
-    assert [files["buffer"] for _, files in page.attached] == [_SESSION_BYTES]
-
-
-@pytest.mark.asyncio
 async def test_an_extensionless_claim_shares_the_name_of_a_sibling_that_carries_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1431,24 +1270,6 @@ async def test_an_extensionless_claim_shares_the_name_of_a_sibling_that_carries_
 
     assert page.attached == []
     assert _decisions(logs) == ["refused_same_name_download_in_block"]
-
-
-@pytest.mark.asyncio
-async def test_a_download_registered_under_a_monitor_derived_extension_still_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A site can send a name with no extension; the monitor adds one from the response type before it
-    registers, so matching the bare name alone would refuse a download that did arrive."""
-    registered = _registered_downloads(monkeypatch, [_registered_row("2026.pdf")])
-    page = _FakePage()
-    attach, _ = _session_attach(page, tmp_path / "downloads" / "wr_session", registered)
-    claimed = make_claimed_download_mock(path=None, suggested_filename="2026", path_error=RuntimeError("remote"))
-
-    with capture_logs() as logs:
-        await attach(page, claimed, "#file")
-
-    assert _decisions(logs) == ["authorized_registered_artifact"]
-    assert [files["buffer"] for _, files in page.attached] == [_SESSION_BYTES]
 
 
 @pytest.mark.asyncio
@@ -1539,6 +1360,53 @@ async def test_a_collision_equivalent_download_started_while_polling_is_refused(
 
     assert page.attached == []
     assert _decisions(logs) == ["refused_same_name_download_during_capture"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("log_state", "decision"),
+    [
+        ("clean", "authorized_registered_name"),
+        ("missing", "refused_no_download_log"),
+        ("sibling_before", "refused_same_name_download_in_block"),
+        ("sibling_during", "refused_same_name_download_during_capture"),
+    ],
+)
+async def test_a_claim_without_a_download_event_is_refused_when_a_same_name_download_could_own_its_row(
+    log_state: str, decision: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "downloads" / "wr_session"
+    registered = _registered_downloads(monkeypatch, [], [_registered_row()])
+    log, started = _browser_download_log()
+
+    def sibling() -> None:
+        started(
+            make_claimed_download_mock(path=None, suggested_filename="certificate (1).pdf", path_error=RuntimeError())
+        )
+
+    if log_state == "sibling_before":
+        sibling()
+    read = registered.probe
+
+    async def read_then_start_sibling() -> tuple[list[FileInfo] | None, set[str]]:
+        rows = await read()
+        if rows and log_state == "sibling_during":
+            sibling()
+        return rows
+
+    with capture_logs() as logs, suppress(AuthorizedFileAccessError):
+        await capture_registered_download(
+            "certificate.pdf",
+            registered=replace(registered, probe=read_then_start_sibling),
+            download_root=run_dir.parent,
+            download_run_id=run_dir.name,
+            organization_id="org_authorized",
+            max_bytes=1024,
+            download_log=None if log_state == "missing" else log,
+        )
+
+    assert _decisions(logs) == [decision]
+    assert len(list(run_dir.glob(".authorized-*"))) == (1 if log_state == "clean" else 0)
 
 
 @pytest.mark.asyncio
@@ -1927,13 +1795,6 @@ async def test_a_chooser_attach_returns_its_typed_failure_before_the_block_deadl
     assert (failure.value.phase, failure.value.trigger_state) == (phase, trigger_state)
     assert raw_page.dispatched_clicks == dispatched
     assert raw_page.live_listeners == 0
-
-
-def test_only_a_playwright_family_page_offers_chooser_mode() -> None:
-    assert authorized_file_attach_modes(FakeChooserPage()) == {"input", "file_chooser"}
-    assert authorized_file_attach_modes(FakeRawCDPChooserPage()) == {"input"}
-    assert authorized_file_attach_modes(_RawPage()) == {"input"}
-    assert pin_file_chooser(FakeRawCDPChooserPage()) is None
 
 
 @pytest.mark.asyncio

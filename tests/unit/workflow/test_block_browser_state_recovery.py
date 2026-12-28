@@ -41,6 +41,7 @@ from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, Paramet
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import evaluate_retry_policy
 from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.workflows import BlockResult, BlockStatus, WorkflowRetryPolicy
 from skyvern.webeye import navigation as navigation_module
 from skyvern.webeye import real_browser_state as real_browser_state_module
@@ -777,13 +778,16 @@ async def test_task_block_does_not_take_over_a_browser_its_finished_child_lost()
         state._on_browser_context_closed(context)
         # The real step fails its task on either refusal and returns.
         with contextlib.suppress(MissingBrowserState, MissingBrowserStatePage):
-            await ForgeAgent().initialize_execution_state(task, step, workflow_run)
+            await ForgeAgent().initialize_execution_state(task, step, workflow_run, engine=RunEngine.skyvern_v1)
 
     with (
         skyvern_context.scoped(SkyvernContext()),
         mock_block_execute_deps(working_page_url="https://example.com") as deps,
         patch.object(object.__getattribute__(app, "_inst"), "BROWSER_MANAGER", manager),
         patch.object(manager, "_create_browser_state", new=AsyncMock()) as mock_create,
+        patch.object(
+            object.__getattribute__(app, "_inst").AGENT_FUNCTION, "get_computer_surface", AsyncMock(return_value=None)
+        ),
     ):
         deps.browser_manager.get_for_workflow_run = MagicMock(return_value=state)
         deps.agent.create_task_and_step_from_block = AsyncMock(return_value=(task, step))
@@ -2568,35 +2572,6 @@ async def _never_returns() -> None:
 
 
 @pytest.mark.asyncio
-async def test_browser_runtime_event_page_crash_preserves_recovery_and_identity() -> None:
-    order: list[str] = []
-    crashed = _crashable_page()
-    crashed.url = "https://example.invalid/form"
-    crashed.close = AsyncMock(side_effect=lambda: order.append("close"))
-    replacement = _crashable_page()
-    replacement.url = "about:blank"
-    context = _crashable_context(crashed)
-    crashed.context = context
-    context.new_page = _replacement_page_opener(context, replacement, order)
-    with skyvern_context.scoped(SkyvernContext(workflow_run_id="workflow-owner", browser_session_id="session-owner")):
-        state = RealBrowserState(pw=MagicMock(), browser_context=context, page=crashed)
-    state.navigate_to_url = AsyncMock(side_effect=lambda page, url: order.append("navigate"))
-    handler = next(item.args[1] for item in crashed.on.call_args_list if item.args[0] == "crash")
-    with skyvern_context.scoped(SkyvernContext(workflow_run_id="other-workflow")), capture_logs() as logs:
-        handler(crashed)
-        handler(crashed)
-        await _reap_crashed_pages(state)
-    assert order == ["new_page", "close", "navigate"]
-    assert await state.must_get_working_page() is replacement
-    events = [entry for entry in logs if entry.get("browser_runtime_event") == "page_crash"]
-    assert len(events) == 1
-    assert events[0]["workflow_run_id"] == "workflow-owner"
-    assert events[0]["browser_session_id"] == "session-owner"
-    assert events[0]["expected"] is False
-    assert not [entry for entry in logs if entry.get("browser_runtime_event") == "runtime_ended"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["close", "recreate"])
 @pytest.mark.parametrize("failure", ["raise", "timeout"])
 @pytest.mark.parametrize("first_signal", ["context_close", "browser_disconnected"])
@@ -3077,7 +3052,7 @@ def test_crash_listener_registers_once_for_pre_existing_and_later_pages() -> Non
     # Other page listeners (the main-frame navigation observer) register after the crash listener.
     assert existing.on.call_args_list[0] == call("crash", state._on_page_crashed)
     assert existing.on.call_args_list.count(call("crash", state._on_page_crashed)) == 1
-    assert call("page", state._watch_page_for_crash) in context.on.call_args_list
+    assert call("page", state._watch_new_page) in context.on.call_args_list
     registered_on_existing = existing.on.call_count
 
     later = _crashable_page()

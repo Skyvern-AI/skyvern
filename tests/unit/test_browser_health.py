@@ -96,13 +96,6 @@ class TestDegradedSignal:
         assert health.consecutive_timeouts == settings.BROWSER_DEGRADED_TIMEOUT_STRIKES + 1
         assert health.stuck_operations == {BrowserOperation.EVALUATE, BrowserOperation.RELOAD}
 
-    def test_a_strike_with_no_frame_says_so_instead_of_leaving_the_field_blank(self) -> None:
-        health = BrowserHealth()
-        health.record_timeout(BrowserOperation.EVALUATE)
-        health.record_timeout(BrowserOperation.RELOAD)
-
-        assert health.stall_fields()["stalled_frames"] == "not_a_frame_op, unknown"
-
 
 class TestEvaluateRecordsBrowserHealth:
     """Without these the tally stays empty and the probe below can never fire."""

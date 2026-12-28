@@ -21,8 +21,8 @@ import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeCon
 import type { GoogleOAuthCredential } from "@/api/types";
 import {
   beginSaveTransaction,
-  beginCopilotAcceptance,
-  finishCopilotAcceptance,
+  beginEmberAcceptance,
+  finishEmberAcceptance,
   createYamlCommitOwner,
   finishSaveTransaction,
   useWorkflowYamlEditorStore,
@@ -34,6 +34,10 @@ const mocks = vi.hoisted(() => ({
   useGoogleOAuthCredentials: vi.fn(),
 }));
 
+vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIntegrationAppNames: () => [],
+}));
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => {
   const actual =
     await importActual<typeof import("@/hooks/useGoogleOAuthCredentials")>();
@@ -148,9 +152,9 @@ describe("GoogleOAuthCredentialSelector", () => {
           expect(beginSaveTransaction(owner)).toBe(true);
           releaseLock = () => finishSaveTransaction(owner);
         } else {
-          const token = beginCopilotAcceptance();
+          const token = beginEmberAcceptance();
           expect(token).not.toBeNull();
-          releaseLock = () => finishCopilotAcceptance(token!);
+          releaseLock = () => finishEmberAcceptance(token!);
         }
       });
       const deferKey = JSON.stringify([
@@ -315,4 +319,94 @@ test("for Gmail sending, offers only accounts the server says can send and flags
   expect(screen.getByText("Reports sender")).toBeDefined();
   expect(screen.queryByText("Unverified sender")).toBeNull();
   expect(onChange).not.toHaveBeenCalled();
+});
+
+test("combines native and additional accounts without changing the selected source automatically", () => {
+  const onChange = vi.fn();
+  mocks.useGoogleOAuthCredentials.mockReturnValue({
+    credentials: [
+      {
+        ...googleCredential("goac-connected"),
+        email_address: "SYNTHETIC_EMAIL_LABEL",
+      },
+    ],
+    isLoading: false,
+    isFetching: false,
+    error: null,
+  });
+  const { rerender } = render(
+    <GoogleOAuthCredentialSelector
+      nodeId="email"
+      value="goac-connected"
+      onChange={onChange}
+      requiredScopes={[driveScope]}
+      ariaLabel="Gmail account"
+      showEmail
+    />,
+  );
+  expect(mocks.useGoogleOAuthCredentials).toHaveBeenCalledWith({
+    includeEmail: true,
+  });
+  fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+  expect(screen.getByRole("listbox").hasAttribute("data-private")).toBe(true);
+  expect(
+    screen.getByRole("option", {
+      name: "Primary Drive (SYNTHETIC_EMAIL_LABEL)",
+    }),
+  ).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+  expect(onChange).not.toHaveBeenCalled();
+  rerender(
+    <GoogleOAuthCredentialSelector
+      nodeId="email"
+      value=""
+      onChange={onChange}
+      requiredScopes={[driveScope]}
+      ariaLabel="Gmail account"
+      showEmail
+      savedAccountRetired
+    />,
+  );
+  expect(onChange).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+  fireEvent.click(
+    screen.getByRole("option", {
+      name: "Primary Drive (SYNTHETIC_EMAIL_LABEL)",
+    }),
+  );
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("goac-connected");
+});
+
+test("can switch a retired Gmail account to a template without autofilling", () => {
+  const onChange = vi.fn();
+  function Picker() {
+    const [value, setValue] = useState("");
+    const [retired, setRetired] = useState(true);
+    return (
+      <ReactFlowProvider>
+        <WorkflowScopeContext.Provider
+          value={{ workflowId: "workflow-test", readOnly: false }}
+        >
+          <GoogleOAuthCredentialSelector
+            nodeId="email"
+            value={value}
+            onChange={(id) => {
+              onChange(id);
+              setValue(id);
+              setRetired(false);
+            }}
+            requiredScopes={[driveScope]}
+            ariaLabel="Gmail account"
+            showEmail
+            savedAccountRetired={retired}
+          />
+        </WorkflowScopeContext.Provider>
+      </ReactFlowProvider>
+    );
+  }
+  render(<Picker />);
+  fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+  fireEvent.click(screen.getByText("Use template expression"));
+  expect(screen.getByRole("textbox", { name: "Gmail account" })).toBeTruthy();
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("");
 });

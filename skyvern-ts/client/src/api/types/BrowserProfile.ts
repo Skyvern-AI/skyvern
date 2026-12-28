@@ -16,6 +16,9 @@ export interface BrowserProfile {
     created_at: string;
     modified_at: string;
     deleted_at?: string;
+    last_verified_login_at?: string;
+    linked_credential_id?: string;
+    linked_credential_name?: string;
 }
 
 export namespace BrowserProfile {

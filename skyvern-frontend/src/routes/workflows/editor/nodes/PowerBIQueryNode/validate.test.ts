@@ -27,7 +27,8 @@ function queryNode(
 }
 
 describe("Power BI query block validation", () => {
-  it("defaults to 1000 rows and requires connection, dataset, and query", () => {
+  it("defaults to a direct Microsoft account and 1000 rows and requires connection, dataset, and query", () => {
+    expect(powerBIQueryNodeDefaultData.credentialSource).toBe("native");
     expect(powerBIQueryNodeDefaultData.maxRows).toBe(
       POWERBI_QUERY_DEFAULT_MAX_ROWS,
     );
@@ -40,6 +41,18 @@ describe("Power BI query block validation", () => {
       "Query sales: Dataset ID is required.",
       "Query sales: DAX query is required.",
     ]);
+  });
+
+  it("accepts a native or saved old connection and requires a connection source", () => {
+    expect(
+      validatePowerBIQueryNode(queryNode({ credentialSource: "native" })),
+    ).toEqual([]);
+    expect(
+      validatePowerBIQueryNode(queryNode({ credentialSource: "nango" })),
+    ).toEqual([]);
+    expect(
+      validatePowerBIQueryNode(queryNode({ credentialSource: undefined })),
+    ).toContain("Query sales: Select a Power BI connection.");
   });
 
   it.each([0, -1, 1.5, POWERBI_QUERY_MAX_ROWS + 1, Number.NaN])(

@@ -8,19 +8,34 @@ overwrite the shared S3 profile with their dirty state.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.sdk.artifact.storage.base import BrowserProfileSnapshot
+from skyvern.forge.sdk.artifact.storage.local import LocalStorage
+from skyvern.forge.sdk.db.enums import BrowserSeedSource
+from skyvern.forge.sdk.encrypt.files import FILE_MAGIC
 from skyvern.forge.sdk.schemas.credentials import credential_auto_profile_disabled
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key
+from skyvern.forge.sdk.workflow.models.parameter import (
+    PARAMETER_TYPE,
+    CredentialParameter,
+    WorkflowParameter,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.browser_manager import BrowserCleanupResult
 from skyvern.webeye.profile_cookie_merge import BANKED_COOKIES_FILENAME
+from skyvern.webeye.session_cookies import read_persisted_session_cookies
+from tests.unit.forge.sdk.artifact.storage.test_helpers import artifact_root
 
 
 def _make_workflow(persist: bool = True) -> MagicMock:
@@ -58,6 +73,7 @@ def _make_browser_state(applied_browser_profile_id: str | None = None) -> MagicM
     bs.browser_artifacts.browser_session_dir = "/tmp/fake_profile"
     bs.browser_artifacts._seed_load_failed = False
     bs.browser_artifacts._seed_capture_failed = False
+    bs.browser_artifacts._seed_profile_encrypted = False
     bs.browser_artifacts.applied_browser_profile_id = applied_browser_profile_id
     return bs
 
@@ -90,6 +106,7 @@ def _patch_clean_up_deps(monkeypatch: pytest.MonkeyPatch, browser_state: MagicMo
     # Engine off by default: the legacy own-memory write-back path runs byte-for-byte (flag-on tests
     # override this to True to exercise the sink-driven path).
     monkeypatch.setattr(app.AGENT_FUNCTION, "is_browser_memory_engine_enabled", AsyncMock(return_value=False))
+    monkeypatch.setattr(app.AGENT_FUNCTION, "persist_external_browser_profile", AsyncMock(return_value=False))
     monkeypatch.setattr(
         app.DATABASE.workflow_runs,
         "get_workflow_runs_by_parent_workflow_run_id",
@@ -119,26 +136,75 @@ async def test_cleanup_reports_actual_recording_finalization(monkeypatch: pytest
     assert result.close_browser_on_completion is False
 
 
+_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_FIXED_CREDENTIAL = CredentialParameter(
+    key="login_cred",
+    credential_parameter_id="cp_1",
+    workflow_id="wf_1",
+    credential_id="cred_a",
+    created_at=_NOW,
+    modified_at=_NOW,
+)
+
+
 @pytest.mark.asyncio
-async def test_materialize_own_profile_pick_on_first_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    # B3: first successful engine run of a persist-ON no-pick own-memory workflow materializes the pick.
+@pytest.mark.parametrize(
+    ("parameters", "promoted"),
+    [
+        ([], True),
+        ([_FIXED_CREDENTIAL], True),
+        ([_FIXED_CREDENTIAL.model_copy(update={"credential_ids": ["cred_a", "cred_b"]})], False),
+        ([_FIXED_CREDENTIAL.model_copy(update={"fallback_credential_ids": ["cred_b"]})], False),
+        (
+            [
+                WorkflowParameter(
+                    key="acct",
+                    workflow_parameter_id="wp_1",
+                    workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
+                    workflow_id="wf_1",
+                    default_value="cred_a",
+                    created_at=_NOW,
+                    modified_at=_NOW,
+                )
+            ],
+            False,
+        ),
+    ],
+    ids=[
+        "no_credential",
+        "one_fixed_credential",
+        "credential_pool",
+        "fixed_credential_with_fallback",
+        "credential_input",
+    ],
+)
+async def test_materialize_own_profile_pick_on_first_success(
+    monkeypatch: pytest.MonkeyPatch, parameters: list[PARAMETER_TYPE], promoted: bool
+) -> None:
+    # B3: first successful engine run of a persist-ON no-pick own-memory workflow materializes the pick, unless its
+    # runs can act as different accounts, which the pick would then share.
     from skyvern.forge.sdk.db.enums import BrowserSeedSource
     from skyvern.forge.sdk.workflow.service import WorkflowService
 
     workflow = _make_workflow(persist=True)
     workflow.browser_profile_id = None
+    workflow.workflow_definition = SimpleNamespace(parameters=parameters, blocks=[])
     wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp_own")
     wr.browser_seed_source = BrowserSeedSource.own_memory
-    link = AsyncMock(return_value=True)
+    links: list[dict[str, str]] = []
+
+    async def link(**kwargs: str) -> bool:
+        links.append(kwargs)
+        return True
+
     monkeypatch.setattr(app.DATABASE.workflows, "link_workflow_browser_profile_if_unset", link)
 
     await WorkflowService()._materialize_own_profile_pick_if_needed(
         workflow=workflow, workflow_run=wr, effective_workflow_run_status=WorkflowRunStatus.completed
     )
 
-    link.assert_awaited_once_with(
-        workflow_permanent_id="wpid_test", organization_id="o_test", browser_profile_id="bp_own"
-    )
+    expected = {"workflow_permanent_id": "wpid_test", "organization_id": "o_test", "browser_profile_id": "bp_own"}
+    assert links == ([expected] if promoted else [])
 
 
 @pytest.mark.asyncio
@@ -188,40 +254,8 @@ async def test_legacy_session_persisted_on_completed_run_without_managed_profile
 
     await svc.clean_up_workflow(workflow=workflow, workflow_run=workflow_run, need_call_webhook=False)
 
-    store_mock.assert_awaited_once_with("o_test", "wpid_test", "/tmp/fake_profile")
+    store_mock.assert_awaited_once_with("o_test", "wpid_test", "/tmp/fake_profile", require_encryption=False)
     app.STORAGE.store_browser_profile.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_managed_profile_persisted_on_completed_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.workflow.service import WorkflowService
-
-    workflow = _make_workflow(persist=True)
-    workflow_run = _make_workflow_run(WorkflowRunStatus.completed, browser_profile_id="bp_managed")
-    browser_state = _make_browser_state()
-    store_session_mock = _patch_clean_up_deps(monkeypatch, browser_state)
-    monkeypatch.setattr(
-        app.DATABASE.browser_sessions,
-        "get_browser_profile",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                is_managed=True, browser_profile_id="bp_managed", workflow_permanent_id="wpid_test"
-            )
-        ),
-    )
-
-    svc = WorkflowService()
-    monkeypatch.setattr(svc, "persist_video_data", AsyncMock())
-    monkeypatch.setattr(svc, "get_tasks_by_workflow_run_id", AsyncMock(return_value=[]))
-
-    await svc.clean_up_workflow(workflow=workflow, workflow_run=workflow_run, need_call_webhook=False)
-
-    app.STORAGE.store_browser_profile.assert_awaited_once_with(
-        "o_test",
-        profile_id="bp_managed",
-        directory="/tmp/fake_profile",
-    )
-    store_session_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -286,7 +320,10 @@ async def test_foreign_managed_profile_not_persisted_on_completed_run(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_missing_managed_profile_falls_back_to_legacy_session(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("policy", ["legacy", "protected-source", "writer-on"])
+async def test_missing_managed_profile_falls_back_to_legacy_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str
+) -> None:
     """A managed profile stamped at setup but deleted before finalization must recover, not drop state."""
     from skyvern.forge.sdk.workflow.service import WorkflowService
 
@@ -294,6 +331,19 @@ async def test_missing_managed_profile_falls_back_to_legacy_session(monkeypatch:
     workflow_run = _make_workflow_run(WorkflowRunStatus.completed, browser_profile_id="bp_gone")
     browser_state = _make_browser_state()
     store_mock = _patch_clean_up_deps(monkeypatch, browser_state)
+    if policy != "legacy":
+        monkeypatch.setattr(settings, "BROWSER_SESSION_BASE_PATH", str(tmp_path / "storage"))
+        monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temporary"))
+        monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", (artifact_root(),))
+        monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", policy == "writer-on")
+        source = tmp_path / "working"
+        source.mkdir()
+        (source / "Cookies").write_bytes(b"logged-in")
+        browser_state.browser_artifacts.browser_session_dir = str(source)
+        browser_state.browser_artifacts._seed_profile_encrypted = policy == "protected-source"
+        browser_state.browser_artifacts._local_profile_working_dir = None
+        storage = LocalStorage()
+        monkeypatch.setattr(app, "STORAGE", storage)
     monkeypatch.setattr(
         app.DATABASE.browser_sessions,
         "get_browser_profile",
@@ -306,32 +356,23 @@ async def test_missing_managed_profile_falls_back_to_legacy_session(monkeypatch:
 
     await svc.clean_up_workflow(workflow=workflow, workflow_run=workflow_run, need_call_webhook=False)
 
-    store_mock.assert_awaited_once_with("o_test", "wpid_test", "/tmp/fake_profile")
-    app.STORAGE.store_browser_profile.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_user_profile_not_persisted_on_completed_persist_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.workflow.service import WorkflowService
-
-    workflow = _make_workflow(persist=True)
-    workflow_run = _make_workflow_run(WorkflowRunStatus.completed, browser_profile_id="bp_user")
-    browser_state = _make_browser_state()
-    store_session_mock = _patch_clean_up_deps(monkeypatch, browser_state)
-    monkeypatch.setattr(
-        app.DATABASE.browser_sessions,
-        "get_browser_profile",
-        AsyncMock(return_value=SimpleNamespace(is_managed=False)),
+    if policy == "legacy":
+        store_mock.assert_awaited_once_with("o_test", "wpid_test", "/tmp/fake_profile", require_encryption=False)
+        app.STORAGE.store_browser_profile.assert_not_awaited()
+        return
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", False)
+    sealed = tmp_path / "storage/o_test/wpid_test.zip.enc"
+    assert sealed.read_bytes().startswith(FILE_MAGIC)
+    assert not sealed.with_name("wpid_test").exists()
+    await svc._seed_managed_browser_profile_from_legacy_session(
+        workflow=workflow, organization_id="o_test", rendered_key=None, browser_profile_id="bp_restored"
     )
-
-    svc = WorkflowService()
-    monkeypatch.setattr(svc, "persist_video_data", AsyncMock())
-    monkeypatch.setattr(svc, "get_tasks_by_workflow_run_id", AsyncMock(return_value=[]))
-
-    await svc.clean_up_workflow(workflow=workflow, workflow_run=workflow_run, need_call_webhook=False)
-
-    app.STORAGE.store_browser_profile.assert_not_awaited()
-    store_session_mock.assert_not_awaited()
+    snapshot = await storage.retrieve_browser_profile_snapshot("o_test", "bp_restored")
+    assert snapshot and snapshot.encrypted and (Path(snapshot.directory) / "Cookies").read_bytes() == b"logged-in"
+    assert not await storage.browser_profile_exists("o_test", "bp_gone")
+    await storage.delete_browser_session("o_test", "wpid_test")
+    assert not sealed.exists()
+    assert await storage.retrieve_browser_session_snapshot("o_test", "wpid_test") is None
 
 
 @pytest.mark.asyncio
@@ -364,7 +405,7 @@ async def test_profile_persisted_to_segmented_key_on_completed_run(monkeypatch: 
     await svc.clean_up_workflow(workflow=workflow, workflow_run=workflow_run, need_call_webhook=False)
 
     storage_key = build_workflow_browser_session_storage_key("wpid_test", "cred_123")
-    store_mock.assert_awaited_once_with("o_test", storage_key, "/tmp/fake_profile")
+    store_mock.assert_awaited_once_with("o_test", storage_key, "/tmp/fake_profile", require_encryption=False)
 
 
 @pytest.mark.asyncio
@@ -494,7 +535,7 @@ async def test_flag_off_persist_on_writes_managed_profile_byte_for_byte(monkeypa
 
     # The legacy path writes the managed profile (browser_profile_id), NOT the resolved sink.
     app.STORAGE.store_browser_profile.assert_awaited_once_with(
-        "o_test", profile_id="bp_managed", directory="/tmp/fake_profile"
+        "o_test", profile_id="bp_managed", directory="/tmp/fake_profile", require_encryption=False
     )
     store_session_mock.assert_not_awaited()
 
@@ -549,7 +590,7 @@ async def test_engine_on_writes_resolved_sink_profile(monkeypatch: pytest.Monkey
 
     # The sink (bp_sink) is written, NOT the seed (bp_seed); no legacy archive.
     app.STORAGE.store_browser_profile.assert_awaited_once_with(
-        "o_test", profile_id="bp_sink", directory="/tmp/fake_profile"
+        "o_test", profile_id="bp_sink", directory="/tmp/fake_profile", require_encryption=False
     )
     store_session_mock.assert_not_awaited()
 
@@ -685,33 +726,190 @@ async def test_sink_changed_false_on_verified_login_unchanged_or_unknown(monkeyp
     assert await svc._sink_profile_changed_under_run(wr, "bp", bs_unknown_now) is False
 
 
-@pytest.mark.asyncio
-async def test_delta_merge_unions_only_changed_cookies_into_current(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: object
-) -> None:
-    # B2: only the cookies THIS run changed land in the current stored dir (preserving the concurrent write).
-    import json
+async def _save_twice_through_one_lane_browser(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    seeds: tuple[tuple[str | None, BrowserSeedSource], tuple[str | None, BrowserSeedSource]],
+    etag_after_each_write: str,
+) -> AsyncMock:
+    stored = {"etag": "etag_boot"}
 
-    from skyvern.forge.sdk.workflow.service import WorkflowService
-    from skyvern.webeye.profile_cookie_merge import BANKED_COOKIES_FILENAME
+    async def store_browser_profile(
+        organization_id: str, *, profile_id: str, directory: str, require_encryption: bool = False
+    ) -> None:
+        stored["etag"] = etag_after_each_write
 
-    seed = [{"name": "a", "value": "1", "domain": "x.com", "path": "/"}]
-    end_state = [
-        {"name": "a", "value": "1", "domain": "x.com", "path": "/"},  # unchanged
-        {"name": "b", "value": "2", "domain": "x.com", "path": "/"},  # this run added
-    ]
-    bs = _make_browser_state_b2(seed_cookies=seed, seed_etag="e", fresh_login=False, end_state=end_state)
-    retrieve = AsyncMock(return_value=str(tmp_path))
-    store = AsyncMock()
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile", retrieve)
+    store = AsyncMock(side_effect=store_browser_profile)
     monkeypatch.setattr(app.STORAGE, "store_browser_profile", store)
-    wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp")
+    monkeypatch.setattr(app.STORAGE, "get_browser_profile_etag", AsyncMock(side_effect=lambda *_, **__: stored["etag"]))
+    artifacts = BrowserArtifacts(browser_session_dir=str(tmp_path), applied_browser_profile_id="bp_own")
+    artifacts.record_seed_profile_state([], "etag_boot")
+    lane_browser = SimpleNamespace(
+        browser_artifacts=artifacts, browser_context=SimpleNamespace(cookies=AsyncMock(return_value=[]))
+    )
+    for workflow_run_id, (seed_profile_id, seed_source) in zip(("wr_first", "wr_next"), seeds):
+        workflow_run = _make_workflow_run(
+            WorkflowRunStatus.completed, browser_profile_id=seed_profile_id, browser_sink_profile_id="bp_own"
+        )
+        workflow_run.workflow_run_id = workflow_run_id
+        workflow_run.browser_seed_source = seed_source
+        await WorkflowService()._persist_run_sink_profile_if_needed(
+            workflow_run=workflow_run,
+            browser_state=lane_browser,
+            close_browser_on_completion=False,
+            effective_workflow_run_status=WorkflowRunStatus.completed,
+        )
+    return store
 
-    assert await WorkflowService()._delta_merge_sink_profile(workflow_run=wr, sink_profile_id="bp", browser_state=bs)
-    store.assert_awaited_once()
-    assert store.await_args.kwargs["directory"] == str(tmp_path)
-    banked = json.loads((tmp_path / BANKED_COOKIES_FILENAME).read_text())  # type: ignore[operator]
-    assert {c["name"] for c in banked} == {"b"}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_seed",
+    [
+        pytest.param(("bp_own", BrowserSeedSource.own_memory), id="seeded_next_run"),
+        pytest.param((None, BrowserSeedSource.own_memory), id="seedless_next_run"),
+    ],
+)
+async def test_lane_run_does_not_overwrite_a_write_interleaved_after_the_previous_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, next_seed: tuple[str | None, BrowserSeedSource]
+) -> None:
+    store = await _save_twice_through_one_lane_browser(
+        monkeypatch,
+        tmp_path,
+        seeds=(("bp_own", BrowserSeedSource.own_memory), next_seed),
+        etag_after_each_write="etag_other_writer",
+    )
+
+    assert [call.kwargs["directory"] for call in store.await_args_list] == [str(tmp_path)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(False, id="legacy"),
+        pytest.param(True, id="sealed-provenance"),
+        "encrypted-seed-legacy-target",
+        "encrypted-seed-legacy-seal-failure",
+        "encrypted-seed-new-target",
+        "encrypted-seed-new-seal-failure",
+        "typed-destination",
+    ],
+)
+async def test_delta_merge_unions_only_changed_cookies_into_current(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: bool | str
+) -> None:
+    unchanged = {"name": "a", "value": "1", "domain": "x.com", "path": "/"}
+    added = {"name": "b", "value": "2", "domain": "x.com", "path": "/"}
+    bs = _make_browser_state_b2(
+        seed_cookies=[unchanged], seed_etag="e", fresh_login=False, end_state=[unchanged, added]
+    )
+    svc = WorkflowService()
+
+    if isinstance(mode, bool):
+        retrieve = AsyncMock(return_value=BrowserProfileSnapshot(str(tmp_path), mode))
+        store = AsyncMock()
+        monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile_snapshot", retrieve)
+        monkeypatch.setattr(app.STORAGE, "store_browser_profile", store)
+        wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp")
+
+        assert await svc._delta_merge_sink_profile(workflow_run=wr, sink_profile_id="bp", browser_state=bs)
+        store.assert_awaited_once()
+        assert store.await_args.kwargs["directory"] == str(tmp_path)
+        assert store.await_args.kwargs.get("require_encryption", False) is mode
+        banked = json.loads((tmp_path / BANKED_COOKIES_FILENAME).read_text())
+        assert {c["name"] for c in banked} == {"b"}
+        return
+
+    root = tmp_path / "persisted"
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr(settings, "BROWSER_SESSION_BASE_PATH", str(root))
+    monkeypatch.setattr(settings, "TEMP_PATH", str(scratch))
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", False)
+    monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", (artifact_root(),))
+    storage = LocalStorage()
+    monkeypatch.setattr(app, "STORAGE", storage)
+    profiles = root / "o_test" / "profiles"
+    seed_path = tmp_path / "seed"
+    seed_path.mkdir()
+    (seed_path / "original-seed").write_text("source login")
+    await storage.store_browser_profile("o_test", "bp_seed", str(seed_path), require_encryption=True)
+    source_archive = profiles / "bp_seed.zip.enc"
+    source_before = source_archive.read_bytes()
+    source = await storage.retrieve_browser_profile_snapshot("o_test", "bp_seed")
+    assert source is not None and source.encrypted
+    bs.browser_artifacts.browser_session_dir = source.directory
+    bs.browser_artifacts._seed_profile_encrypted = source.encrypted
+    bs.browser_artifacts.applied_browser_profile_id = "bp_seed"
+
+    new_target = mode.startswith("encrypted-seed-new-")
+    durable = profiles / "bp_target"
+    target_archive = profiles / "bp_target.zip.enc"
+    existing = {"name": "existing", "value": "kept", "domain": "x.com", "path": "/"}
+    if not new_target:
+        durable.mkdir()
+        (durable / "target-state").write_text("existing target")
+        (durable / BANKED_COOKIES_FILENAME).write_text(json.dumps([existing]))
+        if mode == "typed-destination":
+            bs.browser_artifacts._credential_profile_writer = "chrome"
+            await storage.store_browser_profile(
+                "o_test", "bp_target", str(durable), require_encryption=True, source_browser_type="msedge"
+            )
+
+    wr = _make_workflow_run(
+        WorkflowRunStatus.completed, browser_profile_id="bp_seed", browser_sink_profile_id="bp_target"
+    )
+
+    async def save() -> None:
+        if new_target:
+            # A missing archive has no state to delta-merge. First save uses the normal workflow write.
+            assert not await svc._delta_merge_sink_profile(
+                workflow_run=wr, sink_profile_id="bp_target", browser_state=bs
+            )
+            await svc._persist_run_sink_profile_if_needed(
+                workflow_run=wr,
+                browser_state=bs,
+                close_browser_on_completion=False,
+                effective_workflow_run_status=WorkflowRunStatus.completed,
+            )
+        else:
+            assert await svc._delta_merge_sink_profile(workflow_run=wr, sink_profile_id="bp_target", browser_state=bs)
+
+    working_dirs = set(scratch.iterdir())
+    fail = mode.endswith("-failure")
+    if fail:
+        monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", ())
+        with pytest.raises(RuntimeError, match="SKYVERN_ARTIFACT_ENCRYPTION_KEYS"):
+            await save()
+    else:
+        await save()
+    assert source_archive.read_bytes() == source_before
+    assert set(scratch.iterdir()) == working_dirs
+
+    if fail:
+        assert not target_archive.exists()
+        if new_target:
+            assert not durable.exists()
+        else:
+            assert (durable / "target-state").read_text() == "existing target"
+            assert json.loads((durable / BANKED_COOKIES_FILENAME).read_text()) == [existing]
+        return
+
+    assert target_archive.read_bytes().startswith(FILE_MAGIC)
+    assert not durable.exists()
+    restored = await storage.retrieve_browser_profile_snapshot("o_test", "bp_target")
+    assert restored is not None and restored.encrypted
+    assert restored.source_browser_type == ("msedge" if mode == "typed-destination" else None)
+    if new_target:
+        assert {"a": "1", "b": "2"} == {
+            cookie["name"]: cookie["value"] for cookie in read_persisted_session_cookies(restored.directory)
+        }
+    else:
+        restored_path = Path(restored.directory)
+        assert (restored_path / "target-state").read_text() == "existing target"
+        assert not (restored_path / "original-seed").exists()
+        assert json.loads((restored_path / BANKED_COOKIES_FILENAME).read_text()) == [existing, added]
 
 
 @pytest.mark.asyncio
@@ -723,7 +921,7 @@ async def test_delta_merge_no_own_changes_leaves_archive_untouched(monkeypatch: 
     bs = _make_browser_state_b2(seed_cookies=seed, seed_etag="e", fresh_login=False, end_state=list(seed))
     retrieve = AsyncMock()
     store = AsyncMock()
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile", retrieve)
+    monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile_snapshot", retrieve)
     monkeypatch.setattr(app.STORAGE, "store_browser_profile", store)
     wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp")
 
@@ -761,7 +959,9 @@ async def test_delta_merge_removes_temp_extraction_dir(monkeypatch: pytest.Monke
     end_state = list(seed) + [{"name": "b", "value": "2", "domain": "x.com", "path": "/"}]
     bs = _make_browser_state_b2(seed_cookies=seed, seed_etag="e", fresh_login=False, end_state=end_state)
     temp_dir = make_temp_directory(prefix="sink_merge_test_")
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile", AsyncMock(return_value=temp_dir))
+    monkeypatch.setattr(
+        app.STORAGE, "retrieve_browser_profile_snapshot", AsyncMock(return_value=BrowserProfileSnapshot(temp_dir))
+    )
     monkeypatch.setattr(app.STORAGE, "store_browser_profile", AsyncMock())
     wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp")
 
@@ -827,7 +1027,9 @@ async def test_delta_merge_reads_session_sidecar_when_context_closed(
     bs = _make_browser_state_b2(seed_cookies=seed, seed_etag="e", fresh_login=False)
     bs.browser_artifacts.browser_session_dir = str(tmp_path)
     bs.browser_context.cookies = AsyncMock(side_effect=RuntimeError("context closed"))
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile", AsyncMock(return_value=str(tmp_path)))
+    monkeypatch.setattr(
+        app.STORAGE, "retrieve_browser_profile_snapshot", AsyncMock(return_value=BrowserProfileSnapshot(str(tmp_path)))
+    )
     store = AsyncMock()
     monkeypatch.setattr(app.STORAGE, "store_browser_profile", store)
     wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp")

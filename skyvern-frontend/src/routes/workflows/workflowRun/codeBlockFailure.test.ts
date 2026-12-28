@@ -9,7 +9,6 @@ import type {
 import {
   describeCodeBlockFailure,
   failingCodeLineFromActions,
-  failureSupportsScreenshot,
   findRunCodeBlockFailure,
 } from "./codeBlockFailure";
 
@@ -94,9 +93,14 @@ describe("describeCodeBlockFailure", () => {
     });
   });
 
-  test("a busy runner is an infrastructure state, not a code defect", () => {
+  test.each([
+    "busy",
+    "code_block_browser_not_acquired",
+    "code_block_browser_access_refused",
+    "code_block_browser_capture_failed",
+  ])("%s is an infrastructure state, not a code defect", (code) => {
     expect(
-      describeCodeBlockFailure(block({ error_codes: ["busy"] })),
+      describeCodeBlockFailure(block({ error_codes: [code] })),
     ).toMatchObject({ kind: "infrastructure", recovery: "retry" });
   });
 
@@ -122,11 +126,38 @@ describe("describeCodeBlockFailure", () => {
       kind: "limit",
       code: "memory_limit_exceeded",
       recovery: "fix",
-      guidance: expect.stringContaining("Process data in smaller batches"),
+      guidance: expect.stringContaining("smaller batches"),
     });
   });
 
-  test("names the exception and line for a user code error", () => {
+  test("leads with the code's own message when the run recorded it", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["user_code_error"],
+        failure_reason:
+          "CodeBlock failed with ValueError at line 4: Could not find the expiration input.",
+        output: {
+          code_failure: {
+            exception_class: "ValueError",
+            message: "Could not find the expiration input.",
+            line: 4,
+            source_line:
+              'raise ValueError("Could not find the expiration input.")',
+          },
+        },
+      }),
+    );
+    expect(failure).toMatchObject({
+      kind: "user-code",
+      title: "Could not find the expiration input.",
+      exceptionClass: "ValueError",
+      line: 4,
+      sourceLine: 'raise ValueError("Could not find the expiration input.")',
+      recovery: "fix",
+    });
+  });
+
+  test("an older row without recorded facts shows the template title, never a message parsed from the reason", () => {
     const failure = describeCodeBlockFailure(
       block({
         error_codes: ["user_code_error"],
@@ -136,10 +167,124 @@ describe("describeCodeBlockFailure", () => {
     );
     expect(failure).toMatchObject({
       kind: "user-code",
-      title: "The block's code raised NameError",
+      title: "The block's code raised an error",
+      message: null,
+      exceptionClass: "NameError",
       line: 6,
       recovery: "fix",
     });
+    expect(failure?.title).not.toContain("min");
+  });
+
+  test("an empty recorded message falls back to the template title", () => {
+    for (const message of ["", "   ", null]) {
+      expect(
+        describeCodeBlockFailure(
+          block({
+            error_codes: ["user_code_error"],
+            failure_reason: "CodeBlock failed with ValueError at line 2.",
+            output: {
+              code_failure: { exception_class: "ValueError", message, line: 2 },
+            },
+          }),
+        )?.title,
+      ).toBe("The block's code raised an error");
+    }
+  });
+
+  test.each([
+    ["insecure_code_detected", "a runner refusal"],
+    ["unsupported_page_operation", "a runner refusal"],
+    ["unsupported_skyvern_helper", "a runner refusal"],
+    ["user_code_error", "a class-less inline raise"],
+  ])(
+    "%s keeps its template title for %s, even with a recorded message",
+    (code) => {
+      const failure = describeCodeBlockFailure(
+        block({
+          error_codes: [code],
+          failure_reason:
+            "CodeBlock failed at line 3: page.evaluate is blocked.",
+          output: {
+            code_failure: {
+              exception_class: null,
+              message: "page.evaluate is blocked.",
+              line: 3,
+            },
+          },
+        }),
+      );
+      expect(failure?.title).not.toBe("page.evaluate is blocked.");
+      expect(failure?.message).toBe("page.evaluate is blocked.");
+    },
+  );
+
+  test("a browser failure keeps its plain title even with a recorded message", () => {
+    expect(
+      describeCodeBlockFailure(
+        block({
+          error_codes: ["browser_operation_failed"],
+          failure_reason:
+            "CodeBlock failed because a browser operation failed at line 3: Timeout 3000ms exceeded.",
+          output: {
+            code_failure: {
+              exception_class: null,
+              message: "Timeout 3000ms exceeded.",
+              line: 3,
+            },
+          },
+        }),
+      )?.title,
+    ).toBe("A browser operation did not finish within 3 seconds");
+  });
+
+  test("every fix or either guidance points to Fix with Ember, never to editing code", () => {
+    const failures = [
+      ...[
+        "user_code_error",
+        "insecure_code_detected",
+        "unsupported_page_operation",
+        "page_operation_limit_exceeded",
+        "unsupported_skyvern_helper",
+        "browser_operation_failed",
+        "timeout",
+        "output_limit_exceeded",
+        "result_limit_exceeded",
+        "memory_limit_exceeded",
+        "parameter_limit_exceeded",
+        "unspecified",
+      ].map((code) =>
+        describeCodeBlockFailure(
+          block({ error_codes: [code], failure_reason: "failed" }),
+        ),
+      ),
+      ...[
+        "codeblock.page_operation_broker.PageOperationLimitExceeded",
+        "codeblock.page_operation_broker.HandleLimitExceeded",
+        "codeblock.page_operation_broker.BlockedEgressError",
+      ].map((runnerClass) =>
+        describeCodeBlockFailure(
+          block({
+            error_codes: ["unsupported_page_operation"],
+            failure_reason: "denied",
+            output: { runner_exception_class: runnerClass },
+          }),
+        ),
+      ),
+      describeCodeBlockFailure(
+        block({
+          failure_reason:
+            "Failed to execute code block. Reason: ErrorCode is not declared in the effective error_code_mapping",
+        }),
+      ),
+    ];
+    for (const failure of failures) {
+      expect(failure?.recovery).not.toBe("retry");
+      expect(failure?.guidance).toContain("Fix with Ember");
+      expect(failure?.guidance).not.toMatch(
+        /open the block|fix the line|your code|\b(edit|rewrite)\b/i,
+      );
+    }
   });
 
   test("a page failure reads as a browser problem, not a code defect", () => {
@@ -230,7 +375,7 @@ describe("describeCodeBlockFailure", () => {
     });
   });
 
-  test("keeps code-specific guidance when the reason names an exception", () => {
+  test("keeps the code-specific title when the reason names an exception", () => {
     const failure = describeCodeBlockFailure(
       block({
         error_codes: ["insecure_code_detected"],
@@ -239,9 +384,9 @@ describe("describeCodeBlockFailure", () => {
       }),
     );
     expect(failure).toMatchObject({
-      title: "The block's code raised InsecureCodeError",
-      guidance:
-        "Code blocks run in a locked-down sandbox. Rewrite the step using a supported Skyvern helper instead.",
+      title: "The code used a blocked operation",
+      exceptionClass: "InsecureCodeError",
+      line: 4,
     });
   });
 
@@ -266,7 +411,7 @@ describe("describeCodeBlockFailure", () => {
       ),
     ).toMatchObject({
       kind: "user-code",
-      title: "The block's code raised RuntimeError",
+      exceptionClass: "RuntimeError",
       recovery: "fix",
     });
   });
@@ -296,7 +441,7 @@ describe("describeCodeBlockFailure", () => {
       ),
     ).toMatchObject({
       kind: "user-code",
-      title: "The block's code raised SyntaxError",
+      exceptionClass: "SyntaxError",
     });
   });
 
@@ -417,33 +562,6 @@ describe("findRunCodeBlockFailure", () => {
   });
 });
 
-describe("failureSupportsScreenshot", () => {
-  // Only faults that are claims about the page have a capture worth offering.
-  const kinds = {
-    "user-code": true,
-    browser: true,
-    declared: false,
-    infrastructure: false,
-    limit: false,
-    cancelled: false,
-  } as const;
-
-  for (const [kind, supported] of Object.entries(kinds)) {
-    test(`${kind} -> ${supported}`, () => {
-      expect(
-        failureSupportsScreenshot({
-          kind: kind as keyof typeof kinds,
-          code: null,
-          title: "t",
-          guidance: "g",
-          line: null,
-          recovery: "fix",
-        }),
-      ).toBe(supported);
-    });
-  }
-});
-
 describe("guard denials under unsupported_page_operation", () => {
   // All five guards report the same error code, so the code alone cannot pick the remedy.
   // The regression these guard against: telling someone who exhausted the per-run operation
@@ -474,6 +592,21 @@ describe("guard denials under unsupported_page_operation", () => {
     expect(egress?.guidance).not.toMatch(/supported page method/i);
     expect(quota?.guidance).toMatch(/split the work|narrow/i);
     expect(egress?.guidance).toMatch(/url|destination/i);
+
+    const typedQuota = describeCodeBlockFailure(
+      block({
+        error_codes: ["page_operation_limit_exceeded"],
+        failure_reason:
+          "CodeBlock reached its limit of 1000 browser operations at line 4.",
+        output: {
+          status: "failed",
+          runner_exception_class:
+            "codeblock.page_operation_broker.PageOperationLimitExceeded",
+        },
+      }),
+    );
+    expect(typedQuota?.code).toBe("page_operation_limit_exceeded");
+    expect(typedQuota?.title).toBe(quota?.title);
   });
 
   test("a handle-table breach is told apart from the operation quota", () => {
@@ -523,5 +656,140 @@ describe("guard denials under unsupported_page_operation", () => {
       }),
     );
     expect(failure?.code).toBe("no_tables_available");
+  });
+});
+
+describe("Playwright operation timeouts", () => {
+  const PAGE_LOAD = "Page.goto: Timeout 30000ms exceeded";
+
+  test("a secure-runner page-load timeout names the slow page, not a blocked browser", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["browser_operation_failed"],
+        failure_reason: `CodeBlock failed because a browser operation failed at line 22: ${PAGE_LOAD}`,
+      }),
+    );
+    expect(failure).toMatchObject({
+      kind: "browser",
+      code: "browser_operation_failed",
+      title: "A page took more than 30 seconds to load",
+      line: 22,
+      recovery: "either",
+    });
+    expect(failure?.guidance).toContain("smaller batches");
+  });
+
+  test("an inline-engine page-load timeout is not reported as the block running out of time", () => {
+    expect(
+      describeCodeBlockFailure(
+        block({
+          failure_reason: `Failed to execute code block. Reason: TimeoutError: ${PAGE_LOAD}`,
+        }),
+      ),
+    ).toMatchObject({
+      kind: "browser",
+      title: "A page took more than 30 seconds to load",
+    });
+  });
+
+  test("the block's own time limit keeps the time-limit state and suggests smaller batches", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["timeout"],
+        failure_reason: "CodeBlock execution timed out.",
+      }),
+    );
+    expect(failure).toMatchObject({
+      kind: "limit",
+      title: "The code block ran out of time",
+    });
+    expect(failure?.guidance).toContain("smaller batches");
+  });
+
+  test("a click timeout names the click and a covering element, in whole units", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["browser_operation_failed"],
+        failure_reason:
+          "CodeBlock failed because a browser operation failed at line 9: Locator.click: Timeout 1000ms exceeded",
+      }),
+    );
+    expect(failure?.title).toBe(
+      "A click on the page did not go through within 1 second",
+    );
+    expect(failure?.guidance).toMatch(/covering/);
+    expect(failure?.guidance).toContain("Fix with Ember");
+  });
+
+  test("a bare Playwright waiter timeout is an operation timeout on both engines", () => {
+    for (const failure_reason of [
+      "CodeBlock failed because a browser operation failed at line 7: Timeout 30000ms exceeded.",
+      "Failed to execute code block. Reason: TimeoutError: Timeout 30000ms exceeded.",
+    ]) {
+      expect(describeCodeBlockFailure(block({ failure_reason }))).toMatchObject(
+        {
+          kind: "browser",
+          title: "A browser operation did not finish within 30 seconds",
+        },
+      );
+    }
+  });
+
+  test("a declared workflow error keeps its heading and retry even when it quotes a timeout", () => {
+    expect(
+      describeCodeBlockFailure(
+        block({
+          error_codes: ["browser_operation_failed"],
+          failure_reason: `Gave up: ${PAGE_LOAD}`,
+          output: {
+            errors: [
+              {
+                error_type: "USER_DEFINED_ERROR",
+                error_code: "browser_operation_failed",
+              },
+            ],
+          },
+        }),
+      ),
+    ).toMatchObject({
+      kind: "declared",
+      title: 'The workflow reported "browser_operation_failed"',
+      recovery: "retry",
+    });
+  });
+
+  test("a code block whose AI fallback also failed is still the run's failure", () => {
+    const codeReason = `CodeBlock failed because a browser operation failed at line 22: ${PAGE_LOAD}`;
+    const blockReason = `${codeReason}\nAI fallback: The run reached its maximum step budget.`;
+    const codeItem = timelineBlock({
+      workflow_run_block_id: "wrb_code",
+      failure_reason: blockReason,
+      error_codes: ["browser_operation_failed"],
+    });
+    const fallback = timelineBlock({
+      workflow_run_block_id: "wrb_fallback",
+      failure_reason: "The run reached its maximum step budget.",
+    });
+    const timeline = [
+      {
+        ...codeItem,
+        children: [
+          {
+            ...fallback,
+            block: { ...fallback.block, block_type: "task" },
+          } as WorkflowRunTimelineItem,
+        ],
+      } as WorkflowRunTimelineItem,
+    ];
+
+    expect(
+      findRunCodeBlockFailure(
+        `code block failed. failure reason: ${blockReason}`,
+        timeline,
+      ),
+    ).toMatchObject({
+      workflowRunBlockId: "wrb_code",
+      title: "A page took more than 30 seconds to load",
+    });
   });
 });

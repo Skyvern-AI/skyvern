@@ -69,13 +69,17 @@ export function refreshDelayMs(
 export async function mintSignedArtifactUrl(
   credentialGetter: CredentialGetter | null,
   artifactId: string,
+  downloadScope?: { kid: string; workflow_run_block_id: string },
 ): Promise<ArtifactSignedUrlApiResponse> {
   // The signed-url route is registered on the `/v1` router only; the default
   // client's `/api/v1` base 404s.
   const client = await getClient(credentialGetter, "sans-api-v1");
-  const response = await client.get<ArtifactSignedUrlApiResponse>(
-    `/artifacts/${artifactId}/signed-url`,
-  );
+  const path = `/artifacts/${artifactId}/signed-url`;
+  const response = downloadScope
+    ? await client.get<ArtifactSignedUrlApiResponse>(path, {
+        params: downloadScope,
+      })
+    : await client.get<ArtifactSignedUrlApiResponse>(path);
   return response.data;
 }
 
@@ -87,13 +91,24 @@ export async function mintSignedArtifactUrl(
 export async function freshArtifactUrl(
   credentialGetter: CredentialGetter | null,
   url: string,
+  workflowRunBlockId?: string,
 ): Promise<string> {
   const artifactId = artifactIdFromContentUrl(url);
   if (!artifactId) {
     return url;
   }
   try {
-    const minted = await mintSignedArtifactUrl(credentialGetter, artifactId);
+    const kid =
+      workflowRunBlockId && artifactId.startsWith("s3-download-")
+        ? (new URL(url).searchParams.get("kid") ?? undefined)
+        : undefined;
+    const minted = await mintSignedArtifactUrl(
+      credentialGetter,
+      artifactId,
+      workflowRunBlockId && kid
+        ? { kid, workflow_run_block_id: workflowRunBlockId }
+        : undefined,
+    );
     return minted.signed_url;
   } catch {
     return url;

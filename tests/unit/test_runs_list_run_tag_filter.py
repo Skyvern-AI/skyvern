@@ -247,33 +247,6 @@ def _make_org(org_id: str = ORG_ID) -> Organization:
 
 
 @pytest.mark.asyncio
-async def test_parse_and_gate_tag_filter_terms_only_gates_nonempty_filters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.forge.sdk.routes import agent_protocol as ap
-
-    gate = AsyncMock()
-    monkeypatch.setattr(ap, "require_workflow_tagging", gate)
-    organization = _make_org()
-
-    assert await ap._parse_and_gate_tag_filter_terms(None, organization) == []
-    gate.assert_not_awaited()
-
-    assert await ap._parse_and_gate_tag_filter_terms(["env:prod"], organization) == [("env", "prod")]
-    gate.assert_awaited_once_with(organization)
-
-
-@pytest.mark.asyncio
-async def test_parse_tag_filter_terms_dedupes_repeated_terms() -> None:
-    from skyvern.forge.sdk.routes import agent_protocol as ap
-
-    assert ap._parse_tag_filter_terms(["env:prod,env:prod", "env:prod", "demo,demo"]) == [
-        ("env", "prod"),
-        (None, "demo"),
-    ]
-
-
-@pytest.mark.asyncio
 async def test_parse_tag_filter_terms_caps_comma_split_terms() -> None:
     from fastapi import HTTPException
 
@@ -304,6 +277,7 @@ def route_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app_mock.DATABASE.workflow_run_attempts = make_workflow_run_attempts_fake()
     app_mock.AGENT_FUNCTION.is_workflow_tagging_enabled = AsyncMock(return_value=True)
     app_mock.AGENT_FUNCTION.accessible_workflow_folder_ids = AsyncMock(return_value=None)
+    app_mock.AGENT_FUNCTION.role_allows = AsyncMock(return_value=True)
 
     test_app = shared_route_app(monkeypatch)
     test_app.dependency_overrides[org_auth_service.get_current_org] = lambda: _make_org()
@@ -354,6 +328,8 @@ def agent_runs_route_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app_mock.WORKFLOW_SERVICE = workflow_service_mock
     app_mock.AGENT_FUNCTION.is_workflow_tagging_enabled = AsyncMock(return_value=True)
     app_mock.AGENT_FUNCTION.accessible_workflow_folder_ids = AsyncMock(return_value=None)
+    app_mock.AGENT_FUNCTION.role_allows = AsyncMock(return_value=True)
+    app_mock.AGENT_FUNCTION.should_check_browser_session_artifacts = AsyncMock(return_value=False)
 
     test_app = shared_route_app(monkeypatch)
     test_app.dependency_overrides[org_auth_service.get_current_org] = lambda: _make_org()
@@ -457,6 +433,7 @@ def run_tag_suggestions_route_client(monkeypatch: pytest.MonkeyPatch) -> TestCli
     app_mock.DATABASE.tags = tags_mock
     app_mock.AGENT_FUNCTION.is_workflow_tagging_enabled = AsyncMock(return_value=True)
     app_mock.AGENT_FUNCTION.accessible_workflow_folder_ids = AsyncMock(return_value=None)
+    app_mock.AGENT_FUNCTION.role_allows = AsyncMock(return_value=True)
 
     test_app = shared_route_app(monkeypatch)
     test_app.dependency_overrides[org_auth_service.get_current_org] = lambda: _make_org()

@@ -27,6 +27,7 @@ export type BitwardenLoginCredentialParameter = WorkflowParameterBase & {
   bitwarden_collection_id: string | null;
   bitwarden_item_id: string | null;
   url_parameter_key: string | null;
+  totp_identifier?: string | null;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
@@ -68,6 +69,7 @@ export type OnePasswordCredentialParameter = WorkflowParameterBase & {
   vault_id: string;
   item_id: string;
   totp_field_name: string | null;
+  totp_identifier?: string | null;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
@@ -109,10 +111,13 @@ export type WorkflowParameter = WorkflowParameterBase & {
   workflow_parameter_id: string;
   workflow_parameter_type: WorkflowParameterValueType;
   default_value: unknown;
+  sensitivity?: WorkflowParameterSensitivity;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
 };
+
+export type WorkflowParameterSensitivity = "permissive" | "redacted" | "secret";
 
 export type ContextParameter = WorkflowParameterBase & {
   parameter_type: "context";
@@ -214,6 +219,7 @@ export type WorkflowBlock =
   | DataExportBlock
   | ActionBlock
   | NavigationBlock
+  | ComputerUseBlock
   | ExtractionBlock
   | LoginBlock
   | WaitBlock
@@ -232,7 +238,8 @@ export type WorkflowBlock =
   | GoogleSheetsWriteBlock
   | PowerBIQueryBlock
   | PdfFillBlock
-  | SplitPdfBlock;
+  | SplitPdfBlock
+  | IntegrationActionBlock;
 
 export const WorkflowBlockTypes = {
   Task: "task",
@@ -251,6 +258,7 @@ export const WorkflowBlockTypes = {
   DataExport: "data_export",
   Action: "action",
   Navigation: "navigation",
+  ComputerUse: "computer_use",
   Extraction: "extraction",
   Login: "login",
   Wait: "wait",
@@ -270,14 +278,15 @@ export const WorkflowBlockTypes = {
   PowerBIQuery: "powerbi_query",
   PDFFill: "pdf_fill",
   SplitPDF: "split_pdf",
+  IntegrationAction: "integration_action",
 } as const;
 
-// all of them
+// A computer_use block runs on a desktop machine, not in the debugger's browser session (see NodeHeader).
 export const debuggableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set(
-  Object.values(WorkflowBlockTypes),
+  Object.values(WorkflowBlockTypes).filter((type) => type !== "computer_use"),
 );
 
-export const scriptableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set([
+const taskVariantWorkflowBlockTypes: Set<WorkflowBlockType> = new Set([
   "action",
   "extraction",
   "file_download",
@@ -292,7 +301,7 @@ export const scriptableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set([
 export function isTaskVariantBlock(item: {
   block_type: WorkflowBlockType;
 }): boolean {
-  return scriptableWorkflowBlockTypes.has(item.block_type);
+  return taskVariantWorkflowBlockTypes.has(item.block_type);
 }
 
 export function isNestedLoopWorkflowBlock(
@@ -316,12 +325,23 @@ export const WorkflowEditorParameterTypes = {
 export type WorkflowEditorParameterType =
   (typeof WorkflowEditorParameterTypes)[keyof typeof WorkflowEditorParameterTypes];
 
+// An uploaded image on a block. `placement` names the line it shows under: the above note, the trailing note or the
+// block's own text.
+export type WorkflowBlockImage = {
+  file_id: string;
+  caption: string | null;
+  placement: "above" | "trailing" | "block";
+};
+
 // Text shown in the Doc view. `notes` sits above a block and `trailing_notes` after the last block of a sequence;
-// both are read by the agent at run time. `description` is for people only.
+// both are read by the agent at run time. `description` and `doc_images` are for people only. The Doc carries
+// `prompt_images` through unchanged.
 export type WorkflowBlockDocFields = {
   notes?: string | null;
   trailing_notes?: string | null;
   description?: string | null;
+  doc_images?: WorkflowBlockImage[] | null;
+  prompt_images?: WorkflowBlockImage[] | null;
 };
 
 export type WorkflowBlockBase = WorkflowBlockDocFields & {
@@ -367,6 +387,7 @@ export type ConditionalBlock = WorkflowBlockBase & {
 
 export type TaskBlock = WorkflowBlockBase & {
   block_type: "task";
+  complete_verification?: boolean;
   url: string | null;
   title: string;
   navigation_goal: string | null;
@@ -395,6 +416,7 @@ export type Taskv2Block = WorkflowBlockBase & {
   totp_verification_url: string | null;
   totp_identifier: string | null;
   max_steps: number | null;
+  max_iterations?: number;
   disable_cache: boolean;
 };
 
@@ -437,6 +459,7 @@ export type CodeBlock = WorkflowBlockBase & {
   user_owned_goal?: boolean | null;
   goal_needs_regeneration?: boolean | null;
   code_edited_by_hand?: boolean | null;
+  totp_verification_url?: string | null;
 };
 
 export type TextPromptBlock = WorkflowBlockBase & {
@@ -469,9 +492,13 @@ export type FileUploadBlock = WorkflowBlockBase & {
   aws_secret_access_key: string | null;
   azure_storage_account_name: string | null;
   azure_storage_account_key: string | null;
+  azure_tenant_id: string | null;
+  azure_client_id: string | null;
+  azure_client_secret: string | null;
   azure_blob_container_name: string | null;
   google_credential_id: string | null;
   google_drive_folder_id: string | null;
+  google_drive_save_as_sheet?: boolean;
   sftp_host: string | null;
   sftp_port: number | null;
   sftp_username: string | null;
@@ -483,7 +510,7 @@ export type FileUploadBlock = WorkflowBlockBase & {
 };
 
 export type EmailBodyFormat = "text" | "html";
-export type EmailTransport = "smtp" | "gmail";
+export type EmailTransport = "smtp" | "gmail" | "outlook";
 
 export type SendEmailBlock = WorkflowBlockBase & {
   block_type: "send_email";
@@ -503,8 +530,11 @@ export type SendEmailBlock = WorkflowBlockBase & {
   file_attachments: Array<string>;
   transport?: EmailTransport | null;
   credential_id?: string | null;
+  credential_source?: "native" | "nango";
+  connection_id?: string | null;
   cc?: Array<string>;
   bcc?: Array<string>;
+  reply_to_message_id?: string | null;
 };
 
 export type FileURLParserBlock = WorkflowBlockBase & {
@@ -521,6 +551,8 @@ export type ValidationBlock = WorkflowBlockBase & {
   complete_criterion: string | null;
   terminate_criterion: string | null;
   error_code_mapping: Record<string, string> | null;
+  max_steps_per_run?: number | null;
+  without_page_information?: boolean;
   parameters: Array<WorkflowParameter>;
   disable_cache?: boolean;
   engine: RunEngine | null;
@@ -552,6 +584,8 @@ export type DataExportBlock = WorkflowBlockBase & {
 
 export type ActionBlock = WorkflowBlockBase & {
   block_type: "action";
+  selector?: string | null;
+  ai_fallback?: "fallback" | "proactive";
   url: string | null;
   title: string;
   navigation_goal: string | null;
@@ -570,6 +604,8 @@ export type ActionBlock = WorkflowBlockBase & {
 
 export type NavigationBlock = WorkflowBlockBase & {
   block_type: "navigation";
+  complete_verification?: boolean;
+  complete_criterion_is_untrusted?: boolean;
   url: string | null;
   title: string;
   navigation_goal: string | null;
@@ -587,6 +623,17 @@ export type NavigationBlock = WorkflowBlockBase & {
   engine: RunEngine | null;
   engine_pinned?: boolean;
   include_action_history_in_verification: boolean;
+};
+
+export type ComputerUseBlock = WorkflowBlockBase & {
+  block_type: "computer_use";
+  navigation_goal: string;
+  engine: RunEngine;
+  max_retries?: number;
+  max_steps_per_run?: number | null;
+  parameters: Array<WorkflowParameter>;
+  complete_criterion: string | null;
+  terminate_criterion: string | null;
 };
 
 export type ExtractionBlock = WorkflowBlockBase & {
@@ -609,6 +656,8 @@ export type ExtractionBlock = WorkflowBlockBase & {
 
 export type LoginBlock = WorkflowBlockBase & {
   block_type: "login";
+  complete_verification?: boolean;
+  skip_saved_profile?: boolean;
   url: string | null;
   title: string;
   navigation_goal: string | null;
@@ -637,12 +686,23 @@ export type TerminateBlock = WorkflowBlockBase & {
   error_code?: string | null;
 };
 
+export type AgentStepApprovedDestinations = {
+  url_hosts?: Array<string> | null;
+  recipient_domains?: Array<string> | null;
+  recipient_addresses?: Array<string> | null;
+  attachment_url_hosts?: Array<string> | null;
+  spreadsheet_ids?: Array<string> | null;
+};
+
 export type AgentStepBlock = WorkflowBlockBase & {
   block_type: "agent_step";
   prompt: string;
   data_schema: Record<string, unknown>;
   max_turns: number;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
+  approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
+  allow_open_destinations_after_private_read?: boolean;
   parameters: Array<WorkflowParameter>;
 };
 
@@ -672,6 +732,9 @@ export type FileDownloadBlock = WorkflowBlockBase & {
   aws_secret_access_key: string | null;
   azure_storage_account_name: string | null;
   azure_storage_account_key: string | null;
+  azure_tenant_id: string | null;
+  azure_client_id: string | null;
+  azure_client_secret: string | null;
   azure_blob_container_name: string | null;
   google_credential_id: string | null;
   google_drive_folder_id: string | null;
@@ -724,10 +787,16 @@ export type HttpRequestBlock = WorkflowBlockBase & {
   download_filename: string | null;
   save_response_as_file: boolean;
   secret_response_paths: Array<string> | null;
+  max_retries?: number;
+  retry_delay_seconds?: number;
+  retry_non_idempotent?: boolean;
 };
+
+export type PrintPageCaptureFormat = "pdf" | "png";
 
 export type PrintPageBlock = WorkflowBlockBase & {
   block_type: "print_page";
+  capture_format?: PrintPageCaptureFormat;
   include_timestamp: boolean;
   custom_filename: string | null;
   format: string;
@@ -746,10 +815,14 @@ export type WorkflowTriggerBlock = WorkflowBlockBase & {
   parameters: Array<WorkflowParameter>;
 };
 
+export type EmailOrganizeAction = "label" | "archive" | "move" | "mark_read";
+
 export type EmailInboxBlock = WorkflowBlockBase & {
   block_type: "email_inbox";
   email_client: "gmail" | "outlook";
   credential_id: string | null;
+  credential_source?: "native" | "nango";
+  connection_id?: string | null;
   folder: string;
   prompt: string;
   sender: string | null;
@@ -758,6 +831,18 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   max_results: number;
   include_body: boolean;
   download_attachments: boolean;
+  message_id?: string | null;
+  trigger_email?: boolean;
+  organize_action?: EmailOrganizeAction | null;
+  organize_label?: string | null;
+  unread_only?: boolean;
+  skip_label?: string | null;
+  received_since_run_start?: boolean;
+  received_after?: string | null;
+  max_wait_seconds?: number | null;
+  skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
+  checked_label?: string | null;
   parameters: Array<WorkflowParameter>;
 };
 
@@ -786,6 +871,7 @@ export type GoogleSheetsWriteBlock = WorkflowBlockBase & {
 
 export type PowerBIQueryBlock = WorkflowBlockBase & {
   block_type: "powerbi_query";
+  credential_source?: "native" | "nango";
   connection_id: string;
   dataset_id: string;
   query: string;
@@ -799,6 +885,15 @@ export type PdfFillBlock = WorkflowBlockBase & {
   prompt: string;
   payload: Record<string, unknown> | Array<unknown> | string | null;
   llm_key: string | null;
+  parameters: Array<WorkflowParameter>;
+};
+
+export type IntegrationActionBlock = WorkflowBlockBase & {
+  block_type: "integration_action";
+  integration_id: string;
+  action_id: string;
+  connection_id: string | null;
+  inputs: Record<string, unknown>;
   parameters: Array<WorkflowParameter>;
 };
 
@@ -836,6 +931,8 @@ export type WorkflowDefinition = {
   finally_block_label?: string | null;
   workflow_system_prompt?: string | null;
   error_code_mapping?: Record<string, string> | null;
+  completion_contract?: Record<string, unknown> | null;
+  browser_settings?: Record<string, unknown> | null;
 };
 
 export type WorkflowApiResponse = {
@@ -881,6 +978,8 @@ export type WorkflowApiResponse = {
   import_error: string | null;
   created_by?: string | null;
   edited_by?: string | null;
+  viewer_has_saved?: boolean | null;
+  saved_by_another_person?: boolean | null;
   original_created_by?: string | null;
   original_created_at?: string | null;
   copilot_authored?: boolean | null;

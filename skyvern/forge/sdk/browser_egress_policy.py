@@ -52,6 +52,14 @@ class DestinationBlockedError(ValueError):
     """A destination is malformed or violates browser egress policy."""
 
 
+class InternalDestinationError(DestinationBlockedError):
+    pass
+
+
+class InternalDestinationReason(str):
+    """A block reason that came from an InternalDestinationError."""
+
+
 class DestinationResolutionError(ValueError):
     """A destination cannot be resolved to a usable public peer."""
 
@@ -178,7 +186,7 @@ def _locally_allowed_hosts() -> frozenset[str]:
     return frozenset(host.lower().rstrip(".") for host in settings.ALLOWED_HOSTS if host)
 
 
-def resolve_public_destination(url: str) -> ResolvedDestination | None:
+def resolve_public_destination(url: str, *, allow_local_hosts: bool = True) -> ResolvedDestination | None:
     """Resolve one browser destination and reject every unusable or non-public peer."""
     # urlsplit matches the WHATWG parser's whitespace handling (strips C0/space,
     # drops tab/newline; gh-102153, bpo-43882), so wrapped URLs parse as the
@@ -209,7 +217,7 @@ def resolve_public_destination(url: str) -> ResolvedDestination | None:
     if not host:
         raise DestinationBlockedError(f"blocked egress: URL has no host ({url!r})")
 
-    allowed_locally = host.lower().rstrip(".") in _locally_allowed_hosts()
+    allowed_locally = allow_local_hosts and host.lower().rstrip(".") in _locally_allowed_hosts()
 
     literal_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None
     try:
@@ -218,14 +226,14 @@ def resolve_public_destination(url: str) -> ResolvedDestination | None:
         literal_ip = _parse_whatwg_ipv4(host)
     if literal_ip is not None:
         if not allowed_locally and not _ip_is_public(literal_ip):
-            raise DestinationBlockedError(f"blocked egress to internal address {raw_host}")
+            raise InternalDestinationError(f"blocked egress to internal address {raw_host}")
         return ResolvedDestination(host, port, (str(literal_ip),))
 
     normalized_host = to_ascii_host(host).lower()
     if not allowed_locally and (
         normalized_host in BLOCKED_HOST_NAMES or normalized_host.endswith(BLOCKED_HOST_SUFFIXES)
     ):
-        raise DestinationBlockedError(f"blocked egress to internal hostname {raw_host}")
+        raise InternalDestinationError(f"blocked egress to internal hostname {raw_host}")
 
     try:
         resolved_addresses = resolve_host(normalized_host)
@@ -239,7 +247,7 @@ def resolve_public_destination(url: str) -> ResolvedDestination | None:
         except ValueError:
             continue
         if not allowed_locally and not _ip_is_public(resolved_ip):
-            raise DestinationBlockedError(f"blocked egress to internal hostname {host} (resolved {address})")
+            raise InternalDestinationError(f"blocked egress to internal hostname {host} (resolved {address})")
         numeric_address = str(resolved_ip)
         if numeric_address not in addresses:
             addresses.append(numeric_address)
@@ -249,14 +257,16 @@ def resolve_public_destination(url: str) -> ResolvedDestination | None:
     return ResolvedDestination(normalized_host, port, tuple(addresses))
 
 
-def _resolve_public_destination_with_slot(url: str) -> ResolvedDestination | None:
+def _resolve_public_destination_with_slot(url: str, allow_local_hosts: bool) -> ResolvedDestination | None:
     try:
-        return resolve_public_destination(url)
+        return resolve_public_destination(url, allow_local_hosts=allow_local_hosts)
     finally:
         _DESTINATION_RESOLVER_SLOTS.release()
 
 
-async def resolve_public_destination_async(url: str, *, timeout_seconds: float) -> ResolvedDestination | None:
+async def resolve_public_destination_async(
+    url: str, *, timeout_seconds: float, allow_local_hosts: bool = True
+) -> ResolvedDestination | None:
     """Resolve a direct-proxy destination off-loop with isolated, bounded worker concurrency."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
@@ -273,6 +283,7 @@ async def resolve_public_destination_async(url: str, *, timeout_seconds: float) 
             _DESTINATION_RESOLVER_EXECUTOR,
             _resolve_public_destination_with_slot,
             url,
+            allow_local_hosts,
         )
         return await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
     except TimeoutError as exc:
@@ -287,6 +298,8 @@ def classify_url(url: str) -> str | None:
     """Return a block reason for an internal or unverifiable destination, or None if allowed."""
     try:
         resolve_public_destination(url)
+    except InternalDestinationError as exc:
+        return InternalDestinationReason(exc)
     except DestinationBlockedError as exc:
         return str(exc)
     except DestinationResolutionError:

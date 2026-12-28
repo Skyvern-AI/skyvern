@@ -4,6 +4,7 @@ import type * as Skyvern from "../index.js";
 
 export interface WorkflowRunTimeline {
     type: Skyvern.WorkflowRunTimelineType;
+    attempt?: number;
     block?: Skyvern.WorkflowRunBlock;
     thought?: Skyvern.Thought;
     children?: Skyvern.WorkflowRunTimeline[];

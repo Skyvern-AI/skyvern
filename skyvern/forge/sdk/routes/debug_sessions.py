@@ -1,6 +1,6 @@
 import asyncio
 import hashlib
-import time
+import math
 import typing as t
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -10,10 +10,11 @@ from fastapi import Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import IntegrityError
 
 from skyvern.config import settings
-from skyvern.exceptions import BrowserSessionNotRenewable
+from skyvern.exceptions import BrowserSessionNotRenewable, ProxyPolicyError
 from skyvern.forge import app
-from skyvern.forge.sdk.copilot.active_run_session import get_active_run_session
 from skyvern.forge.sdk.db.exceptions import NotFoundError
+from skyvern.forge.sdk.ember.active_run_session import get_active_run_session
+from skyvern.forge.sdk.routes.pagination import MAX_INT4
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.debug_sessions import (
     PREWARM_BOUND_WORKFLOW_PERMANENT_ID,
@@ -26,8 +27,22 @@ from skyvern.forge.sdk.schemas.debug_sessions import (
     DebugSessionViewerState,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
+from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
+    PersistentBrowserSession,
+    is_external_cdp_session,
+    is_external_cdp_session_expired,
+)
 from skyvern.forge.sdk.services import org_auth_service
+from skyvern.forge.sdk.services.browser_session_artifacts import (
+    browser_session_artifact_read,
+    redact_workflow_run_artifact_rows,
+)
+from skyvern.forge.sdk.services.debug_session_browser import (
+    create_debug_browser_session,
+    debug_browser_supports_live_view,
+    record_debug_session,
+)
+from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.workflow.models.block import LoginBlock
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import (
@@ -36,7 +51,7 @@ from skyvern.forge.sdk.workflow.service import (
 )
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.proxy_location import runtime_proxy_location
-from skyvern.webeye.persistent_session_errors import BrowserSessionCreditAdmissionRefusal
+from skyvern.schemas.runs import GeoTarget, ProxyLocation, ProxyLocationInput
 
 LOG = structlog.get_logger()
 BROWSER_SESSION_PREWARM_FLAG = "BROWSER_SESSION_PREWARM"
@@ -45,6 +60,13 @@ BROWSER_SESSION_PREWARM_FLAG = "BROWSER_SESSION_PREWARM"
 def _prewarm_bound_key(organization_id: str, user_id: str) -> str:
     identity = f"{len(organization_id)}:{organization_id}{len(user_id)}:{user_id}"
     return hashlib.sha256(identity.encode()).hexdigest()
+
+
+async def _hosted_by_machine(browser_session_id: str, organization_id: str) -> bool:
+    session = await app.DATABASE.browser_sessions.get_persistent_browser_session(browser_session_id, organization_id)
+    if not is_external_cdp_session(session):
+        return False
+    return await app.AGENT_FUNCTION.desktop_machine_for_browser_session(organization_id, browser_session_id) is not None
 
 
 async def _hydrate_pbs_browser_profile_id(
@@ -100,7 +122,42 @@ async def _claim_compatible_prewarm(
         workflow_permanent_id=workflow_permanent_id,
         organization_id=organization_id,
     )
-    if browser_session.proxy_location != runtime_proxy_location(workflow.proxy_location):
+    # The prewarm has no workflow target when its browser starts.
+    if await app.AGENT_FUNCTION.should_retire_debug_prewarm(
+        browser_vendor=browser_session.browser_vendor,
+        organization_id=organization_id,
+        workflow_permanent_id=workflow_permanent_id,
+    ):
+        await _retire_prewarm(browser_session, organization_id, bound_key)
+        return None
+    approved_location: ProxyLocationInput = runtime_proxy_location(workflow.proxy_location)
+    if approved_location == ProxyLocation.RESIDENTIAL and (
+        isinstance(browser_session.proxy_location, GeoTarget)
+        or browser_session.proxy_location == ProxyLocation.RESIDENTIAL
+    ):
+        resolved_location = await app.PERSISTENT_SESSIONS_MANAGER.resolve_session_proxy_location(
+            browser_session, approved_location, workflow_permanent_id=workflow_permanent_id
+        )
+        if isinstance(browser_session.proxy_location, GeoTarget) or resolved_location != approved_location:
+            if browser_session.proxy_session_id or browser_session.browser_profile_id != workflow.browser_profile_id:
+                await _retire_prewarm(browser_session, organization_id, bound_key)
+                return None
+            profile = (
+                await app.DATABASE.browser_sessions.get_browser_profile(
+                    browser_session.browser_profile_id, organization_id
+                )
+                if browser_session.browser_profile_id
+                else None
+            )
+            if browser_session.browser_profile_id and (profile is None or profile.proxy_session_id):
+                await _retire_prewarm(browser_session, organization_id, bound_key)
+                return None
+        approved_location = resolved_location
+    # A matching stored location is not proof the browser egresses through it.
+    if browser_session.proxy_location != approved_location or (
+        approved_location not in (None, ProxyLocation.NONE)
+        and not await app.PERSISTENT_SESSIONS_MANAGER.session_records_managed_egress(browser_session)
+    ):
         await _retire_prewarm(browser_session, organization_id, bound_key)
         return None
 
@@ -231,7 +288,7 @@ async def _retire_prewarm(
 async def prewarm_debug_session(
     request: DebugSessionPrewarmRequest,
     current_org: Organization = Depends(org_auth_service.get_current_org),
-    current_user_id: str = Depends(org_auth_service.get_current_user_id),
+    current_user_id: str = Depends(org_auth_service.get_debug_session_owner_id),
 ) -> Response:
     organization_id = current_org.organization_id
     try:
@@ -329,7 +386,7 @@ async def prewarm_debug_session(
 async def get_debug_session_viewer_state(
     workflow_permanent_id: str,
     current_org: Organization = Depends(org_auth_service.get_current_org),
-    current_user_id: str = Depends(org_auth_service.get_current_user_id),
+    current_user_id: str = Depends(org_auth_service.get_debug_session_owner_id),
 ) -> DebugSessionViewerState:
     """Return the active run viewer target without creating or renewing a debug session."""
     debug_session = await app.DATABASE.debug.get_debug_session(
@@ -347,7 +404,7 @@ async def get_debug_session_viewer_state(
         )
     except Exception:
         LOG.warning(
-            "Failed to read active Copilot run session",
+            "Failed to read active Ember run session",
             organization_id=current_org.organization_id,
             workflow_permanent_id=workflow_permanent_id,
             debug_browser_session_id=debug_session.browser_session_id,
@@ -389,7 +446,7 @@ async def get_debug_session_viewer_state(
 async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
     workflow_permanent_id: str,
     current_org: Organization = Depends(org_auth_service.get_current_org),
-    current_user_id: str = Depends(org_auth_service.get_current_user_id),
+    current_user_id: str = Depends(org_auth_service.get_debug_session_owner_id),
 ) -> DebugSession:
     """
     `current_user_id` is a unique identifier for a user, but does not map to an
@@ -398,7 +455,7 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
     If the debug session does not exist, a new one will be created.
 
     In addition, the timeout for the debug session's browser session will be
-    extended to 4 hours from the time of the request. If the browser session
+    extended to DEBUG_SESSION_TIMEOUT_MINUTES (20 minutes) from the time of the request. If the browser session
     cannot be renewed, a new one will be created and assigned to the debug
     session. The browser_session that could not be renewed will be closed.
     """
@@ -418,6 +475,8 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
                 user_id=current_user_id,
             )
             claimed_prewarm = debug_session is not None
+        except ProxyPolicyError:
+            raise
         except Exception:
             LOG.warning(
                 "Failed to claim debug-session prewarm; falling back to cold start",
@@ -438,6 +497,7 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
             workflow_permanent_id,
             current_org,
             current_user_id,
+            desktop_machine_id=None,
         )
 
     if claimed_prewarm:
@@ -463,6 +523,11 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
     # surfaces here intentionally so the renewal block can react.
     if session is not None:
         debug_session.pbs_browser_profile_id = session.browser_profile_id
+    # Only an external CDP session can be hosted by a machine.
+    if is_external_cdp_session(session):
+        debug_session.desktop_machine_id = await app.AGENT_FUNCTION.desktop_machine_for_browser_session(
+            current_org.organization_id, debug_session.browser_session_id
+        )
     if session and session.started_at is None and session.completed_at is None:
         created_at_utc = (
             session.created_at.replace(tzinfo=timezone.utc) if session.created_at.tzinfo is None else session.created_at
@@ -471,6 +536,17 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
         if age_seconds < 120:
             return debug_session
 
+    if debug_session.desktop_machine_id and session is not None and not is_external_cdp_session_expired(session):
+        # The machine's browser keeps the editor's page, so use extends it like a hosted debug browser.
+        started_at = session.started_at or session.created_at
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=timezone.utc)
+        elapsed_minutes = math.ceil((datetime.now(timezone.utc) - started_at).total_seconds() / 60)
+        await app.DATABASE.browser_sessions.update_persistent_browser_session(
+            debug_session.browser_session_id,
+            organization_id=current_org.organization_id,
+            timeout_minutes=elapsed_minutes + settings.DEBUG_SESSION_TIMEOUT_MINUTES,
+        )
     try:
         await app.PERSISTENT_SESSIONS_MANAGER.renew_or_close_session(
             debug_session.browser_session_id,
@@ -488,10 +564,12 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
             user_id=current_user_id,
         )
 
+        # A session on a machine is replaced on the same machine; it never moves to a hosted browser on its own.
         return await new_debug_session(
             workflow_permanent_id,
             current_org,
             current_user_id,
+            desktop_machine_id=debug_session.desktop_machine_id,
         )
 
 
@@ -502,7 +580,8 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
 async def new_debug_session(
     workflow_permanent_id: str,
     current_org: Organization = Depends(org_auth_service.get_current_org),
-    current_user_id: str = Depends(org_auth_service.get_current_user_id),
+    current_user_id: str = Depends(org_auth_service.get_debug_session_owner_id),
+    desktop_machine_id: t.Annotated[str | None, Query(max_length=36)] = None,
 ) -> DebugSession:
     """
     Create a new debug session, along with a new browser session. If any
@@ -516,6 +595,7 @@ async def new_debug_session(
     spamming.
     """
 
+    existing_browser_session_id: str | None = None
     if current_user_id:
         debug_session = await app.DATABASE.debug.get_debug_session(
             organization_id=current_org.organization_id,
@@ -524,13 +604,19 @@ async def new_debug_session(
         )
 
         if debug_session:
+            existing_browser_session_id = debug_session.browser_session_id
             now = datetime.now(timezone.utc)
             created_at_utc = (
                 debug_session.created_at.replace(tzinfo=timezone.utc)
                 if debug_session.created_at.tzinfo is None
                 else debug_session.created_at
             )
-            if now - created_at_utc < timedelta(seconds=30):
+            # A request to move the session onto a machine, or back, is never the browser spam this guards against.
+            if (
+                now - created_at_utc < timedelta(seconds=30)
+                and desktop_machine_id is None
+                and not await _hosted_by_machine(debug_session.browser_session_id, current_org.organization_id)
+            ):
                 LOG.info(
                     "Existing debug session is less than 30s old, returning it",
                     debug_session_id=debug_session.debug_session_id,
@@ -540,6 +626,14 @@ async def new_debug_session(
                     workflow_permanent_id=workflow_permanent_id,
                 )
                 return await _hydrate_pbs_browser_profile_id(debug_session, current_org.organization_id)
+
+    if desktop_machine_id is not None:
+        # A refused move must leave the editor's current browser open.
+        await app.AGENT_FUNCTION.check_desktop_machine_browser_session(
+            organization_id=current_org.organization_id,
+            desktop_machine_id=desktop_machine_id,
+            replacing=existing_browser_session_id,
+        )
 
     completed_debug_sessions = await app.DATABASE.debug.complete_debug_sessions(
         organization_id=current_org.organization_id,
@@ -600,15 +694,27 @@ async def new_debug_session(
                 organization_id=current_org.organization_id,
             )
 
+            close = app.PERSISTENT_SESSIONS_MANAGER.close_session(
+                current_org.organization_id,
+                browser_session.persistent_browser_session_id,
+            )
+            if desktop_machine_id is not None:
+                # The machine stays held until its last session closes, so the new one waits for this close.
+                try:
+                    await close
+                except Exception:
+                    LOG.warning(
+                        "Failed to close browser session before moving the debug session to a machine",
+                        browser_session_id=browser_session.persistent_browser_session_id,
+                        organization_id=current_org.organization_id,
+                        exc_info=True,
+                    )
+                continue
+
             # NOTE(jdo): these may fail to actually close on infra, but the user
             # wants (and should get) a new session regardless - so we will just
             # log the error and continue
-            task = asyncio.create_task(
-                app.PERSISTENT_SESSIONS_MANAGER.close_session(
-                    current_org.organization_id,
-                    browser_session.persistent_browser_session_id,
-                )
-            )
+            task = asyncio.create_task(close)
 
             task.add_done_callback(
                 partial(
@@ -627,75 +733,26 @@ async def new_debug_session(
             workflow_permanent_id=workflow_permanent_id,
         )
 
-    # Look up the workflow's proxy_location so the debug session browser
-    # uses the same proxy region the user configured on the workflow.
-    workflow = await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
-        workflow_permanent_id=workflow_permanent_id,
-        organization_id=current_org.organization_id,
-    )
-    proxy_location = runtime_proxy_location(workflow.proxy_location)
-
-    browser_start_started_at = time.monotonic()
-    try:
-        new_browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
+    if desktop_machine_id is not None:
+        new_browser_session = await app.AGENT_FUNCTION.create_desktop_machine_browser_session(
             organization_id=current_org.organization_id,
+            desktop_machine_id=desktop_machine_id,
             timeout_minutes=settings.DEBUG_SESSION_TIMEOUT_MINUTES,
-            proxy_location=proxy_location,
-            wait_for_startup=settings.ENV != "local",
-            needs_live_view=True,
-            created_by=current_user_id,
-            session_kind=BrowserSessionKind.editor,
         )
-    except BrowserSessionCreditAdmissionRefusal:
-        # Expected: the caller gets the 402 and the org's credits decide the outcome, so there is no defect to page on.
-        LOG.warning(
-            "Debug session browser startup refused: credits exhausted",
+    else:
+        new_browser_session = await create_debug_browser_session(
             organization_id=current_org.organization_id,
+            user_id=current_user_id,
             workflow_permanent_id=workflow_permanent_id,
         )
-        raise
-    except Exception:
-        LOG.exception(
-            "Debug session browser startup failed",
-            organization_id=current_org.organization_id,
-            workflow_permanent_id=workflow_permanent_id,
-        )
-        raise
-    LOG.info(
-        "Debug session browser ready",
-        organization_id=current_org.organization_id,
-        workflow_permanent_id=workflow_permanent_id,
-        browser_session_id=new_browser_session.persistent_browser_session_id,
-        duration_seconds=time.monotonic() - browser_start_started_at,
-    )
-
-    debug_session = await app.DATABASE.debug.create_debug_session(
-        browser_session_id=new_browser_session.persistent_browser_session_id,
+    return await record_debug_session(
+        new_browser_session,
         organization_id=current_org.organization_id,
         user_id=current_user_id,
         workflow_permanent_id=workflow_permanent_id,
-        vnc_streaming_supported=(
-            settings.ENV == "local" or bool(new_browser_session.ip_address or new_browser_session.browser_address)
-        )
-        and await app.AGENT_FUNCTION.supports_live_view(
-            new_browser_session.persistent_browser_session_id,
-            ip_address=new_browser_session.ip_address,
-        ),
+        vnc_streaming_supported=await debug_browser_supports_live_view(new_browser_session),
+        desktop_machine_id=desktop_machine_id,
     )
-
-    LOG.info(
-        "Created new debug session",
-        debug_session_id=debug_session.debug_session_id,
-        browser_session_id=new_browser_session.persistent_browser_session_id,
-        organization_id=current_org.organization_id,
-        user_id=current_user_id,
-        workflow_permanent_id=workflow_permanent_id,
-        proxy_location=str(proxy_location),
-    )
-
-    # The freshly created session row carries the browser_profile_id already.
-    debug_session.pbs_browser_profile_id = new_browser_session.browser_profile_id
-    return debug_session
 
 
 @base_router.get(
@@ -705,16 +762,18 @@ async def new_debug_session(
 )
 async def get_block_outputs_for_debug_session(
     workflow_permanent_id: str,
-    version: int | None = None,
+    version: t.Annotated[int | None, Query(ge=1, le=MAX_INT4)] = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
+    # Must match the user_id run_block writes block_runs under, or the editor reads no outputs.
     current_user_id: str = Depends(org_auth_service.get_current_user_id),
 ) -> dict[str, dict[str, t.Any]]:
-    return await app.WORKFLOW_SERVICE.get_block_outputs_for_debug_session(
-        workflow_permanent_id=workflow_permanent_id,
-        organization_id=current_org.organization_id,
-        user_id=current_user_id,
-        version=version,
-    )
+    with browser_session_artifact_read(get_request_principal()):
+        return await app.WORKFLOW_SERVICE.get_block_outputs_for_debug_session(
+            workflow_permanent_id=workflow_permanent_id,
+            organization_id=current_org.organization_id,
+            user_id=current_user_id,
+            version=version,
+        )
 
 
 @base_router.get(
@@ -726,7 +785,7 @@ async def get_login_block_compatibility(
     workflow_permanent_id: str,
     block_label: str = Query(..., min_length=1),
     current_org: Organization = Depends(org_auth_service.get_current_org),
-    current_user_id: str = Depends(org_auth_service.get_current_user_id),
+    current_user_id: str = Depends(org_auth_service.get_debug_session_owner_id),
 ) -> DebugLoginBlockCompatibility:
     """Backend-authoritative compatibility verdict for one debugger LoginBlock.
 
@@ -812,5 +871,10 @@ async def get_debug_session_runs(
         debug_session_id=debug_session.debug_session_id,
         organization_id=current_org.organization_id,
     )
+    principal = get_request_principal()
+    if not await app.AGENT_FUNCTION.role_allows(principal, "workflow_run.read"):
+        runs = [run.model_copy(update={"failure_reason": None}) for run in runs]
+    with browser_session_artifact_read(principal):
+        runs = await redact_workflow_run_artifact_rows(runs, current_org.organization_id)
 
     return DebugSessionRuns(debug_session=debug_session, runs=runs)

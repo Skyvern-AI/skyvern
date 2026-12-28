@@ -1,21 +1,24 @@
 import base64
 import json
 import os
-import re
 from copy import deepcopy
 from typing import Any, NoReturn
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from skyvern.config import settings
 from skyvern.exceptions import SkyvernHTTPException
+from skyvern.forge.sdk.encrypt.bootstrap import validate_aes_v2_material
 from skyvern.schemas.workflows import BlockType, _has_jinja_syntax
+from skyvern.utils.templating import is_full_template_reference
 
 SENSITIVE_DESTINATION_FIELDS: frozenset[str] = frozenset(
     {
         "aws_secret_access_key",
+        "azure_client_secret",
         "azure_storage_account_key",
         "sftp_password",
         "sftp_private_key",
@@ -25,8 +28,9 @@ SENSITIVE_DESTINATION_FIELDS: frozenset[str] = frozenset(
 SENSITIVE_SEND_EMAIL_FIELDS: frozenset[str] = frozenset({"custom_smtp_password"})
 WORKFLOW_SECRET_MASK = "[REDACTED]"
 ENCRYPTED_SECRET_PREFIX = "skyvern_enc:"
-_METHOD = "aesgcm-v1"
-_SENTINEL_PREFIX = f"{ENCRYPTED_SECRET_PREFIX}{_METHOD}:"
+_WRITE_METHOD = "aesgcm-v1"
+_METHODS = frozenset({_WRITE_METHOD, "aesgcm-v2"})
+_SENTINEL_PREFIX = f"{ENCRYPTED_SECRET_PREFIX}{_WRITE_METHOD}:"
 _NONCE_LEN = 12
 _SENSITIVE_BLOCK_FIELDS = {
     BlockType.FILE_UPLOAD: SENSITIVE_DESTINATION_FIELDS,
@@ -96,6 +100,8 @@ def _secret_binding_signature(block: Any, secret_field: str) -> tuple[BlockType,
         binding_fields = ("s3_bucket", "aws_access_key_id", "region_name", "endpoint_url")
     elif secret_field == "azure_storage_account_key":
         binding_fields = ("azure_storage_account_name",)
+    elif secret_field == "azure_client_secret":
+        binding_fields = ("azure_storage_account_name", "azure_tenant_id", "azure_client_id")
     else:
         return None
 
@@ -111,12 +117,15 @@ def _secret_binding_signature(block: Any, secret_field: str) -> tuple[BlockType,
         "sftp_private_key_passphrase",
     }:
         fields = ("download_target", *fields)
-    values = {field: _value(block, field) for field in fields}
+    # The runtime reads every binding string by truthiness, so '' and None bind the secret to the same place.
+    values = {field: None if _value(block, field) == "" else _value(block, field) for field in fields}
     if "sftp_port" in values and values["sftp_port"] is None:
         values["sftp_port"] = 22
-    if "endpoint_url" in values:
-        values["endpoint_url"] = values["endpoint_url"] or None
     return block_type, json.dumps(values, sort_keys=True, default=str)
+
+
+def _names_azure_service_principal(block: Any) -> bool:
+    return all(_value(block, field) not in (None, "") for field in ("azure_tenant_id", "azure_client_id"))
 
 
 def _secret_field_applies_to_block(block: Any, secret_field: str) -> bool:
@@ -141,7 +150,7 @@ def _secret_field_applies_to_block(block: Any, secret_field: str) -> bool:
 
     if secret_field == "aws_secret_access_key":
         return selector == "s3"
-    if secret_field == "azure_storage_account_key":
+    if secret_field in {"azure_storage_account_key", "azure_client_secret"}:
         return selector == "azure"
     if secret_field in {"sftp_password", "sftp_private_key", "sftp_private_key_passphrase"}:
         return selector == "sftp"
@@ -240,6 +249,9 @@ def preserve_workflow_definition_secrets(
         for field_name in _sensitive_fields(_value(block, "block_type")):
             value = _value(block, field_name)
             omitted = value is None and not _field_was_supplied(source, field_name)
+            if omitted and field_name == "azure_storage_account_key" and _names_azure_service_principal(block):
+                # Leaving the key out while naming a service principal switches auth; a restored key would win.
+                continue
             if not _secret_field_applies_to_block(block, field_name):
                 if value == WORKFLOW_SECRET_MASK:
                     previous_block = previous_by_identity.get(_block_identity(block))
@@ -307,22 +319,6 @@ def is_encrypted_secret(value: str | None) -> bool:
     return isinstance(value, str) and value.startswith(ENCRYPTED_SECRET_PREFIX)
 
 
-# Only a bare parameter reference may skip encryption. Arbitrary Jinja expressions
-# (e.g. "{{ 7*7 }}") are treated as literals: encrypted at rest and never rendered,
-# because rendering would corrupt a password that merely looks like a template.
-_FULL_TEMPLATE_REFERENCE_RE = re.compile(r"\s*\{\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}\}\s*")
-
-
-def is_full_template_reference(value: str | None) -> bool:
-    """True when the whole value is a single parameter reference (e.g. "{{ my_secret_param }}").
-
-    Used for secret fields where only a real parameter reference may skip encryption:
-    a literal password that merely CONTAINS Jinja-looking characters must still be
-    encrypted, and must never be rendered as a template.
-    """
-    return isinstance(value, str) and bool(_FULL_TEMPLATE_REFERENCE_RE.fullmatch(value))
-
-
 def encryption_available() -> bool:
     return (
         bool(settings.ENABLE_ENCRYPTION)
@@ -331,20 +327,38 @@ def encryption_available() -> bool:
     )
 
 
-def _derive_key() -> bytes:
-    salt = settings.ENCRYPTOR_AES_SALT.encode() if settings.ENCRYPTOR_AES_SALT else None
+def _derive_key(method: str, *, v1_secret_key: str | None = None) -> bytes:
+    if method == "aesgcm-v1":
+        secret_key = v1_secret_key if v1_secret_key is not None else settings.ENCRYPTOR_AES_SECRET_KEY
+        salt_value = settings.ENCRYPTOR_AES_SALT
+    elif method == "aesgcm-v2":
+        v2_material = validate_aes_v2_material(
+            secret_key=settings.ENCRYPTOR_AES_SECRET_KEY,
+            salt=settings.ENCRYPTOR_AES_SALT,
+            v2_secret_key=settings.ENCRYPTOR_AES_SECRET_KEY_V2,
+            v2_salt=settings.ENCRYPTOR_AES_SALT_V2,
+        )
+        if v2_material is None:
+            raise ValueError
+        secret_key, salt_value = v2_material
+    else:
+        raise ValueError
+    salt = salt_value.encode() if salt_value else None
     hkdf = HKDF(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        info=b"skyvern-file-destination-secret-aesgcm-v1",
+        info=f"skyvern-file-destination-secret-{method}".encode(),
     )
-    return hkdf.derive(settings.ENCRYPTOR_AES_SECRET_KEY.encode())
+    return hkdf.derive(secret_key.encode())
 
 
 # AAD binds each ciphertext to its org + field so a value moved to another field or org fails to authenticate.
-def _binding_aad(organization_id: str | None, field_name: str) -> bytes:
-    return b"\x00".join((b"skyvern-file-destination-secret-v1", (organization_id or "").encode(), field_name.encode()))
+def _binding_aad(method: str, organization_id: str | None, field_name: str) -> bytes:
+    version = method.removeprefix("aesgcm-")
+    return b"\x00".join(
+        (f"skyvern-file-destination-secret-{version}".encode(), (organization_id or "").encode(), field_name.encode())
+    )
 
 
 async def encrypt_secret_field_value(
@@ -362,22 +376,45 @@ async def encrypt_secret_field_value(
     if template_skips_encryption:
         return value
     nonce = os.urandom(_NONCE_LEN)
-    ciphertext = AESGCM(_derive_key()).encrypt(nonce, value.encode(), _binding_aad(organization_id, field_name))
+    scoped_key = settings.ENCRYPTOR_AES_SCOPED_SECRET_KEY if settings.ENCRYPTOR_AES_WRITE_SCOPED else None
+    if settings.ENCRYPTOR_AES_WRITE_SCOPED and (
+        not scoped_key or scoped_key in {"fillmein", settings.ENCRYPTOR_AES_SECRET_KEY}
+    ):
+        raise RuntimeError("ENCRYPTOR_AES_WRITE_SCOPED requires a distinct ENCRYPTOR_AES_SCOPED_SECRET_KEY")
+    ciphertext = AESGCM(_derive_key(_WRITE_METHOD, v1_secret_key=scoped_key)).encrypt(
+        nonce,
+        value.encode(),
+        _binding_aad(_WRITE_METHOD, organization_id, field_name),
+    )
     return _SENTINEL_PREFIX + base64.b64encode(nonce + ciphertext).decode()
+
+
+# One message for every failure, including non-encrypted input, so callers and logs cannot tell causes apart.
+_DECRYPT_FAILED = "Failed to decrypt or authenticate the encrypted secret"
 
 
 async def decrypt_secret_field_value(value: str, *, organization_id: str | None, field_name: str) -> str:
     if not is_encrypted_secret(value):
-        raise ValueError("Value is not an encrypted secret")
+        raise ValueError(_DECRYPT_FAILED)
     try:
-        raw = base64.b64decode(value[len(_SENTINEL_PREFIX) :], validate=True)
+        method, separator, encoded = value[len(ENCRYPTED_SECRET_PREFIX) :].partition(":")
+        if not separator or method not in _METHODS:
+            raise ValueError
+        raw = base64.b64decode(encoded, validate=True)
         nonce, ciphertext = raw[:_NONCE_LEN], raw[_NONCE_LEN:]
         if len(nonce) != _NONCE_LEN or not ciphertext:
             raise ValueError
-        plaintext = AESGCM(_derive_key()).decrypt(nonce, ciphertext, _binding_aad(organization_id, field_name))
+        aad = _binding_aad(method, organization_id, field_name)
+        try:
+            plaintext = AESGCM(_derive_key(method)).decrypt(nonce, ciphertext, aad)
+        except InvalidTag:
+            scoped_key = settings.ENCRYPTOR_AES_SCOPED_SECRET_KEY
+            if method != "aesgcm-v1" or not scoped_key or scoped_key == "fillmein":
+                raise
+            plaintext = AESGCM(_derive_key(method, v1_secret_key=scoped_key)).decrypt(nonce, ciphertext, aad)
     except Exception:
         # Generic on purpose: never reveal the ciphertext/plaintext or which check failed.
-        raise ValueError("Failed to decrypt or authenticate the encrypted secret") from None
+        raise ValueError(_DECRYPT_FAILED) from None
     return plaintext.decode()
 
 

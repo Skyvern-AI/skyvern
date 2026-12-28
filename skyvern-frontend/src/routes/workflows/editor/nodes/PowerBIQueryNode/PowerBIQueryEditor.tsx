@@ -1,14 +1,16 @@
 import { useEdges, useNodes, useNodesData } from "@xyflow/react";
+import { useState } from "react";
 import { useUpdate } from "../../useUpdate";
 
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { MicrosoftOAuthCredentialSelector } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
-import { MICROSOFT_POWERBI_REQUIRED_SCOPES } from "@/util/microsoftScopes";
+import { PowerBIAccountSelector } from "@/routes/workflows/components/AccountSelectors";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
+import { usePageSlots } from "@/store/PageSlots";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 
 import { type AppNode } from "..";
@@ -46,6 +48,11 @@ function PowerBIQueryEditorBody({
     editable: data.editable,
   });
   const scopeReadOnly = useWorkflowScopeReadOnly();
+  const { powerBIDatasetPicker: DatasetPicker, powerBIDaxAssist: DaxAssist } =
+    usePageSlots();
+  const [showTemplate, setShowTemplate] = useState(
+    () => data.datasetId.includes("{{") || data.datasetId.includes("{%"),
+  );
   const canEdit = data.editable && !scopeReadOnly;
   const availableOutputParameterKeys = getAvailableOutputParameterKeys(
     nodes,
@@ -62,37 +69,78 @@ function PowerBIQueryEditorBody({
       <div className="space-y-2">
         <div className="flex gap-2">
           <Label className="text-xs text-tertiary-foreground">
-            Microsoft Power BI connection
+            Power BI account
           </Label>
-          <HelpTooltip content="Choose an active Microsoft connection with Power BI dataset-read access." />
+          <HelpTooltip content="Choose a connected Power BI account with dataset-read access." />
         </div>
-        <MicrosoftOAuthCredentialSelector
+        <PowerBIAccountSelector
           nodeId={blockId}
-          value={data.connectionId}
-          onChange={(connectionId) => update({ connectionId })}
-          editable={canEdit}
-          integrationName="Power BI"
-          requiredScopes={MICROSOFT_POWERBI_REQUIRED_SCOPES}
+          credentialSource={data.credentialSource ?? "native"}
+          connectionId={data.connectionId}
+          disabled={!canEdit}
+          onChange={(connectionId) =>
+            update({ credentialSource: "native", connectionId })
+          }
         />
       </div>
 
       <div className="space-y-2">
-        <div className="flex gap-2">
-          <Label className="text-xs text-tertiary-foreground">
-            Dataset / model ID
-          </Label>
-          <HelpTooltip content="The Power BI dataset (semantic model) ID. Templates are resolved when the workflow runs; datasets are not discovered in the editor." />
-        </div>
-        <WorkflowBlockInputTextarea
-          name="datasetId:powerbi"
-          nodeId={blockId}
-          value={data.datasetId}
-          onChange={(datasetId) => update({ datasetId })}
-          disabled={!canEdit}
-          placeholder="Dataset ID or {{ dataset_id }}"
-          className="nopan text-xs"
-        />
+        <Label className="text-xs text-tertiary-foreground">
+          Dataset / semantic model
+        </Label>
+        {DatasetPicker ? (
+          <DatasetPicker
+            credentialSource={data.credentialSource}
+            connectionId={
+              data.credentialSource === "nango" ||
+              data.credentialSource === "native"
+                ? data.connectionId
+                : ""
+            }
+            value={data.datasetId}
+            disabled={!canEdit}
+            onChange={(datasetId) => update({ datasetId })}
+          />
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Power BI dataset selection is unavailable.
+            {data.datasetId ? ` Saved dataset: ${data.datasetId}` : ""}
+          </p>
+        )}
+        <Button
+          type="button"
+          variant="link"
+          className="h-auto p-0 text-xs"
+          aria-expanded={showTemplate}
+          onClick={() => setShowTemplate(!showTemplate)}
+        >
+          Use a workflow parameter
+        </Button>
+        {showTemplate ? (
+          <WorkflowBlockInputTextarea
+            aria-label="Dataset workflow parameter"
+            name="datasetId:powerbi"
+            nodeId={blockId}
+            value={data.datasetId}
+            onChange={(datasetId) => update({ datasetId })}
+            disabled={!canEdit}
+            placeholder="{{ dataset_id }}"
+            className="nopan text-xs"
+          />
+        ) : null}
       </div>
+
+      {DaxAssist ? (
+        <DaxAssist
+          credentialSource={data.credentialSource}
+          connectionId={data.connectionId}
+          datasetId={data.datasetId}
+          currentQuery={data.query}
+          maxRows={data.maxRows}
+          disabled={!canEdit}
+          onUse={(query) => update({ query })}
+        />
+      ) : null}
 
       <div className="space-y-2">
         <div className="flex gap-2">

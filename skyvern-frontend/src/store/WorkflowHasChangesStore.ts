@@ -12,26 +12,36 @@ import {
   markWorkflowSavePersisting,
   markWorkflowSaveSettled,
   refuseMutationDuringYamlCommit,
+  EMBER_CHANGE_PENDING_MESSAGE,
   useWorkflowYamlEditorStore,
   type YamlCommitContext,
   type YamlCommitOwner,
 } from "./WorkflowYamlEditorStore";
 import { applyYamlCommitMetadata } from "./WorkflowTitleStore";
 import { AxiosError } from "axios";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
-import { useCopilotProposalStore } from "@/store/CopilotProposalStore";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
+import {
+  type QueryClient,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { stringify as convertToYAML } from "yaml";
 import { usePostHog } from "posthog-js/react";
 
 import { getClient } from "@/api/AxiosClient";
+import { queryClient } from "@/api/QueryClient";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { buildWorkflowSaveRequest } from "@/routes/workflows/editor/workflowYamlDocument";
 import { YamlCommitError } from "@/routes/workflows/editor/workflowVersionFromSaveData";
+import {
+  blankMaskedHeaderValues,
+  SECRET_HEADER_MASK,
+} from "@/util/secretHeaders";
 import {
   type BlockYAML,
   type ParameterYAML,
@@ -40,6 +50,7 @@ import type {
   WorkflowApiResponse,
   WorkflowSettings,
 } from "@/routes/workflows/types/workflowTypes";
+
 type SaveData = {
   parameters: Array<ParameterYAML>;
   blocks: Array<BlockYAML>;
@@ -65,12 +76,17 @@ type WorkflowHasChangesStore = {
   recordPersistedSave: (workflowPermanentId?: string) => void;
   // The server version each workflow's canvas descends from; a save sends it as its precondition.
   baseVersions: Record<string, number>;
+  // That version's CDP headers. The server keeps a hidden value only under its own name.
+  baseCdpHeaders: Record<string, Record<string, string>>;
   // The workflow whose last save the server rejected because a newer version exists.
   saveConflict: string | null;
   recordBaseVersion: (
-    workflow: Pick<WorkflowApiResponse, "workflow_permanent_id" | "version">,
+    workflow: Pick<
+      WorkflowApiResponse,
+      "workflow_permanent_id" | "version" | "cdp_connect_headers"
+    >,
   ) => void;
-  // Why workflow saves are held (an Accept whose server outcome is unconfirmed), or null.
+  // Why workflow saves are held (a locked template, or an Accept whose server outcome is unconfirmed), or null.
   saveBlockedReason: string | null;
   saidOkToCodeCacheDeletion: boolean;
   showConfirmCodeCacheDeletion: boolean;
@@ -79,10 +95,12 @@ type WorkflowHasChangesStore = {
   internalUpdateCount: number;
   // Whether the mounted editor canvas has any block node; null when no editor is mounted.
   editorHasBlocks: boolean | null;
+  // Whether the mounted editor canvas has a computer_use node (nested ones too); null when no editor is mounted.
+  editorHasComputerUseBlock: boolean | null;
   setGetSaveData: (getSaveData: () => SaveData) => void;
   setHasChanges: (
     hasChanges: boolean,
-    options?: { fromYamlCommit?: boolean },
+    options?: { fromYamlCommit?: boolean; fromEditorMount?: boolean },
   ) => void;
   setSaveIsPending: (isPending: boolean) => void;
   setSaveBlockedReason: (reason: string | null) => void;
@@ -96,7 +114,7 @@ interface WorkflowSaveOpts {
   status?: string;
 }
 
-const PROPOSAL_SAVE_MESSAGE = "Resolve the Copilot proposal before saving.";
+const PROPOSAL_SAVE_MESSAGE = "Resolve the Ember proposal before saving.";
 
 function assertWorkflowSaveAllowed(
   yamlCommit?: YamlCommitContext,
@@ -111,8 +129,8 @@ function assertWorkflowSaveAllowed(
     });
     throw new YamlCommitError("workflow", blockedReason);
   }
-  // Every save path lands here, so a staged Copilot proposal can only become durable through Accept.
-  if (useCopilotProposalStore.getState().proposal) {
+  // Every save path lands here, so a staged Ember proposal can only become durable through Accept.
+  if (useEmberProposalStore.getState().proposal) {
     throw new SaveRefusedError(PROPOSAL_SAVE_MESSAGE);
   }
   const state = useWorkflowYamlEditorStore.getState();
@@ -121,7 +139,7 @@ function assertWorkflowSaveAllowed(
   }
   const owner = state.lockKind === "save" ? saveOwner : yamlCommit?.owner;
   if (
-    state.copilotAcceptance ||
+    state.emberAcceptance ||
     (state.commitInProgress && (!owner || !isYamlCommitOwnerCurrent(owner)))
   ) {
     throw new SaveRefusedError(getWorkflowLockMessage());
@@ -151,12 +169,21 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
             : state.saveGenerationsByWorkflow,
         })),
       baseVersions: {},
+      baseCdpHeaders: {},
       saveConflict: null,
-      recordBaseVersion: ({ workflow_permanent_id, version }) =>
+      recordBaseVersion: ({
+        workflow_permanent_id,
+        version,
+        cdp_connect_headers,
+      }) =>
         set((state) => ({
           baseVersions: {
             ...state.baseVersions,
             [workflow_permanent_id]: version,
+          },
+          baseCdpHeaders: {
+            ...state.baseCdpHeaders,
+            [workflow_permanent_id]: cdp_connect_headers ?? {},
           },
           saveConflict:
             state.saveConflict === workflow_permanent_id
@@ -167,6 +194,7 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
       showConfirmCodeCacheDeletion: false,
       internalUpdateCount: 0,
       editorHasBlocks: null,
+      editorHasComputerUseBlock: null,
       getSaveData: () => null,
       hydrateSavedSettings: null,
       setGetSaveData: (getSaveData: () => SaveData) => {
@@ -199,7 +227,11 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
           );
           return;
         }
-        if (!options?.fromYamlCommit && refuseMutationDuringYamlCommit())
+        if (
+          !options?.fromYamlCommit &&
+          !options?.fromEditorMount &&
+          refuseMutationDuringYamlCommit()
+        )
           return;
         cancelInitializationRetry?.();
         cancelInitializationRetry = undefined;
@@ -239,10 +271,25 @@ export class SaveRefusedError extends Error {
   }
 }
 
+class HiddenHeaderValueError extends SaveRefusedError {}
+
 export class SaveStaleError extends Error {
   constructor() {
     super(SAVE_STALE_MESSAGE);
     this.name = "SaveStaleError";
+  }
+}
+
+function refuseHiddenHeaderValues(
+  field: string,
+  headers: Record<string, string> | null | undefined,
+  keepMasked: (name: string) => boolean,
+) {
+  const { blankedNames } = blankMaskedHeaderValues(headers, keepMasked);
+  if (blankedNames.length > 0) {
+    throw new HiddenHeaderValueError(
+      `${field}: enter the real value of ${blankedNames.join(", ")} instead of ***`,
+    );
   }
 }
 
@@ -260,6 +307,19 @@ function getSaveFailureReason(
   if (status === undefined) return "network";
   if (status >= 500 && status < 600) return "server";
   return "other";
+}
+
+// "Make a Copy" copies the gallery list's version, so a saved template loads the list again.
+export function refreshGalleryIfTemplate(
+  queryClient: QueryClient,
+  workflowPermanentId: string,
+) {
+  const templates = queryClient.getQueryData<Array<WorkflowApiResponse>>([
+    "globalWorkflows",
+  ]);
+  if (templates?.some((t) => t.workflow_permanent_id === workflowPermanentId)) {
+    void queryClient.invalidateQueries({ queryKey: ["globalWorkflows"] });
+  }
 }
 
 const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
@@ -307,8 +367,8 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         useWorkflowYamlEditorStore.getState().editorOwner;
       if (!override?.yamlCommit && (!owner || !beginSaveTransaction(owner))) {
         throw new SaveRefusedError(
-          store.copilotAcceptance
-            ? "Wait for the Copilot change to finish"
+          store.emberAcceptance
+            ? EMBER_CHANGE_PENDING_MESSAGE
             : !owner
               ? "The workflow editor is no longer available"
               : undefined,
@@ -358,6 +418,21 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
           explicitDocFields: true,
         });
         const changesState = useWorkflowHasChangesStore.getState();
+        refuseHiddenHeaderValues(
+          "Extra HTTP Headers",
+          requestBody.extra_http_headers,
+          () => true,
+        );
+        // The server keeps a hidden value by its header's name, and drops a CDP header silently when the name is new.
+        const savedCdpHeaders =
+          changesState.baseCdpHeaders[
+            saveData.workflow.workflow_permanent_id
+          ] ?? saveData.workflow.cdp_connect_headers;
+        refuseHiddenHeaderValues(
+          "CDP Connect Headers",
+          requestBody.cdp_connect_headers,
+          (name) => savedCdpHeaders?.[name] === SECRET_HEADER_MASK,
+        );
 
         const yaml = convertToYAML(requestBody);
         const baseVersion =
@@ -427,6 +502,10 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         } finally {
           clearTimeout(noticeTimer);
         }
+        refreshGalleryIfTemplate(
+          queryClient,
+          saveData.workflow.workflow_permanent_id,
+        );
         const cacheSavedWorkflow = () => {
           // Only the detail GET computes effective_default_engine; the PUT omits it.
           queryClient.setQueryData(
@@ -489,6 +568,12 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
               queryKey: ["workflow", base.workflow.workflow_permanent_id],
             });
             void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+            void queryClient.invalidateQueries({
+              queryKey: [
+                "workflowVersions",
+                base.workflow.workflow_permanent_id,
+              ],
+            });
             void queryClient.invalidateQueries({
               queryKey: ["block-scripts", base.workflow.workflow_permanent_id],
             });
@@ -592,18 +677,21 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         return;
       }
       if (
-        error instanceof SaveRefusedError ||
-        error instanceof SaveStaleError
+        error instanceof YamlCommitError ||
+        error instanceof HiddenHeaderValueError
       ) {
-        toast({ title: error.message, variant: "destructive" });
-        return;
-      }
-      if (error instanceof YamlCommitError) {
         toast({
           title: "Failed to save agent",
           description: error.message,
           variant: "destructive",
         });
+        return;
+      }
+      if (
+        error instanceof SaveRefusedError ||
+        error instanceof SaveStaleError
+      ) {
+        toast({ title: error.message, variant: "destructive" });
         return;
       }
       if (
@@ -684,7 +772,7 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
   return saveWorkflowMutation;
 };
 
-function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
+export function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
   const owner = useWorkflowYamlEditorStore.getState().editorOwner;
   const hydrate = useWorkflowHasChangesStore.getState().hydrateSavedSettings;
   if (
@@ -702,7 +790,7 @@ function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
 function hydrateRestoredWorkflowSave(
   workflow: WorkflowApiResponse,
   owner: YamlCommitOwner,
-): void {
+): boolean {
   const state = useWorkflowYamlEditorStore.getState();
   const pending = state.pendingSaves[owner.workflowPermanentId];
   if (
@@ -711,13 +799,14 @@ function hydrateRestoredWorkflowSave(
     workflow.workflow_permanent_id !== owner.workflowPermanentId ||
     state.editorOwner?.workflowPermanentId !== owner.workflowPermanentId
   )
-    return;
-  if (!hydrateWorkflowEditor(workflow)) return;
+    return false;
+  if (!hydrateWorkflowEditor(workflow)) return false;
   useWorkflowHasChangesStore
     .getState()
     .setHasChanges(false, { fromYamlCommit: true });
   markWorkflowSaveSettled(owner);
   finishSaveTransaction(owner);
+  return true;
 }
 
 export function discardRestoredWorkflowSave(
@@ -738,6 +827,8 @@ export function reloadConflictedWorkflow(workflow: WorkflowApiResponse): void {
 export function usePendingWorkflowSaveRecovery(
   workflow: WorkflowApiResponse,
 ): void {
+  const credentialGetter = useCredentialGetter();
+  const [recoveryTick, setRecoveryTick] = useState(0);
   const pending = useWorkflowYamlEditorStore(
     (state) => state.pendingSaves[workflow.workflow_permanent_id],
   );
@@ -746,14 +837,70 @@ export function usePendingWorkflowSaveRecovery(
   );
   useEffect(() => {
     // Only a reload loses the original PUT response. Live requests retain their reservation.
-    if (
-      !pending?.restored ||
-      !hydrate ||
-      !(workflow.version > pending.restored.baseVersion)
-    )
+    if (!pending?.restored || !hydrate) return;
+    if (workflow.version > pending.restored.baseVersion) {
+      hydrateRestoredWorkflowSave(workflow, pending.owner);
       return;
-    hydrateRestoredWorkflowSave(workflow, pending.owner);
-  }, [workflow, pending, hydrate]);
+    }
+    if (workflow.version !== pending.restored.baseVersion) return;
+    const retryIn =
+      WORKFLOW_SAVE_NOTICE_MS - (Date.now() - pending.restored.timestamp);
+    if (retryIn > 0) {
+      const retry = setTimeout(
+        () => setRecoveryTick((tick) => tick + 1),
+        retryIn,
+      );
+      return () => clearTimeout(retry);
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const client = await getClient(credentialGetter);
+        const { data } = await client.get<WorkflowApiResponse>(
+          `/workflows/${pending.owner.workflowPermanentId}`,
+        );
+        if (cancelled) return;
+        const currentPending =
+          useWorkflowYamlEditorStore.getState().pendingSaves[
+            pending.owner.workflowPermanentId
+          ];
+        if (!currentPending?.restored || currentPending.owner !== pending.owner)
+          return;
+        const restored = currentPending.restored;
+        if (data.version > restored.baseVersion) {
+          if (hydrateRestoredWorkflowSave(data, pending.owner)) {
+            queryClient.setQueryData(
+              ["workflow", data.workflow_permanent_id],
+              (prev?: WorkflowApiResponse) => ({
+                ...data,
+                effective_default_engine:
+                  "effective_default_engine" in data
+                    ? data.effective_default_engine
+                    : prev?.effective_default_engine,
+              }),
+            );
+          }
+          return;
+        }
+        if (
+          data.version === restored.baseVersion &&
+          hydrateRestoredWorkflowSave(data, pending.owner)
+        ) {
+          toast({
+            title: "Previous save was not saved",
+            description:
+              "The workflow was reloaded from the server. Your previous changes were not saved.",
+            variant: "destructive",
+          });
+        }
+      } catch {
+        // Keep the restored save locked until the user retries or reloads.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [workflow, pending, hydrate, recoveryTick, credentialGetter]);
 }
 
 export function reflectYamlDraftDirtiness(
@@ -764,7 +911,7 @@ export function reflectYamlDraftDirtiness(
   const hasChanges = entryHadChanges || draftDirty;
   // A dirty draft re-asserts the flag to invalidate an in-flight save; a clean
   // one that already matches has nothing to write, which also keeps opening
-  // YAML during a Copilot turn from tripping its edit lock.
+  // YAML during an Ember turn from tripping its edit lock.
   if (!draftDirty && changes.hasChanges === hasChanges) return;
   changes.setHasChanges(hasChanges);
 }

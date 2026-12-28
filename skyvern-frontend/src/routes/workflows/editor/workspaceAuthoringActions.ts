@@ -1,6 +1,6 @@
 import { toast } from "@/components/ui/use-toast";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
-import type { WorkflowCopilotDemonstrationInsertion } from "@/routes/workflows/copilot/workflowCopilotTypes";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
+import type { EmberDemonstrationInsertion } from "@/routes/workflows/ember/emberTypes";
 
 type InsertionPoint = {
   previous: string | null;
@@ -53,7 +53,7 @@ function blockLabelFor(
 function demonstrationInsertionFromNodes(
   nodes: Array<WorkflowNodeLike>,
   insertionPoint: Pick<InsertionPoint, "previous" | "next" | "parent">,
-): WorkflowCopilotDemonstrationInsertion | null {
+): EmberDemonstrationInsertion | null {
   const insertion = {
     after_label: blockLabelFor(nodes, insertionPoint.previous),
     before_label: blockLabelFor(nodes, insertionPoint.next),
@@ -67,7 +67,7 @@ function demonstrationInsertionFromNodes(
 }
 
 function sopAttachmentDraft(
-  insertion: WorkflowCopilotDemonstrationInsertion | null = null,
+  insertion: EmberDemonstrationInsertion | null = null,
   containerLabel: string | null = null,
 ): string {
   if (insertion?.after_label)
@@ -79,21 +79,30 @@ function sopAttachmentDraft(
   return "Add the steps from the attached SOP to this agent.";
 }
 
+const SOP_EXTENSIONS = [".pdf", ".docx"] as const;
+const SOP_ACCEPT = SOP_EXTENSIONS.join(",");
+const INVALID_SOP_FILE_TOAST = {
+  variant: "destructive",
+  title: "Invalid file type",
+  description: "Please select a PDF or Word (.docx) file",
+} as const;
+
+function isSopFile(file: File): boolean {
+  const name = file.name.toLowerCase();
+  return SOP_EXTENSIONS.some((extension) => name.endsWith(extension));
+}
+
 function stageSopFile(file: File, draft: string) {
-  if (!file.name.toLowerCase().endsWith(".pdf")) {
-    toast({
-      variant: "destructive",
-      title: "Invalid file type",
-      description: "Please select a PDF file",
-    });
+  if (!isSopFile(file)) {
+    toast(INVALID_SOP_FILE_TOAST);
     return;
   }
-  // Read at pick time: Copilot may have asked a question or started finishing a recording while
+  // Read at pick time: Ember may have asked a question or started finishing a recording while
   // the file picker was open.
-  const stage = useCopilotActionStore.getState().stageAttachment;
+  const stage = useEmberActionStore.getState().stageAttachment;
   if (!stage) {
     toast({
-      title: "Copilot can't take a file right now",
+      title: "Ember can't take a file right now",
       description:
         "Answer its question or wait for it to finish, then try again.",
     });
@@ -141,8 +150,11 @@ function resolveWorkspaceAuthoringActionAvailability({
 }
 
 export {
+  INVALID_SOP_FILE_TOAST,
+  SOP_ACCEPT,
   blockLabelFor,
   demonstrationInsertionFromNodes,
+  isSopFile,
   resolveAppendInsertionPoint,
   resolveWorkspaceAuthoringActionAvailability,
   sopAttachmentDraft,

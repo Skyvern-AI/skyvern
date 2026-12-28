@@ -19,6 +19,7 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     PendingAction,
     PlaywrightInputDefaults,
     RecordingPage,
+    recorded_action_class,
     recorded_action_from_payload,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
@@ -26,7 +27,13 @@ from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.action_deadline import cancellation_pending
 from skyvern.webeye.actions.actions import Action, ActionStatus, ActionType
 from skyvern.webeye.browser_diagnostics import schedule_control_endpoint_diagnostics
-from skyvern.webeye.utils.page import ScreenshotMode, SkyvernFrame, screenshot_failure_outcome
+from skyvern.webeye.utils.page import (
+    ScreenshotMode,
+    ScreenshotOutcome,
+    SkyvernFrame,
+    UnansweredRawCapture,
+    screenshot_failure_outcome,
+)
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -91,6 +98,34 @@ def _withhold_values(payload: dict[str, Any]) -> dict[str, Any]:
     return {field: withhold(value) for field, value in payload.items()}
 
 
+def redact_recorded_action_payload(
+    payload: dict[str, Any], workflow_run_context: WorkflowRunContext, redaction_parameters: dict[str, Any]
+) -> dict[str, Any]:
+    masked = workflow_run_context.mask_secrets_in_data([payload])[0]
+    if not isinstance(masked, dict):
+        return _withhold_values(payload)
+    action_class = recorded_action_class(payload.get("action_type"))
+    # The parameter redactor rewrites dict keys, so a value contained in a schema field name would mangle that field.
+    # Declared field names pass as a list beside their values, keeping the redactor's whole-payload size budget.
+    trusted = [key for key in masked if key in action_class.model_fields]
+    extras = {key: value for key, value in masked.items() if key not in action_class.model_fields}
+    redacted = app.AGENT_FUNCTION.redact_codeblock_parameter_values(
+        [trusted, [masked[key] for key in trusted], extras], redaction_parameters
+    )
+    if not (
+        isinstance(redacted, list)
+        and len(redacted) == 3
+        and isinstance(redacted[1], list)
+        and len(redacted[1]) == len(trusted)
+        and isinstance(redacted[2], dict)
+    ):
+        return _withhold_values(payload)
+    rebuilt = {**redacted[2], **dict(zip(trusted, redacted[1]))}
+    # A matching bool/number becomes a string placeholder, which typed Action fields reject.
+    # Null it recursively so subclass defaults cannot silently restore user-controlled values.
+    return _null_redacted_scalars(payload, rebuilt)
+
+
 def _page_closed(page: Page) -> bool | None:
     # Separates "page was already gone" from "page was alive but hung" — a screenshot TimeoutError
     # alone cannot tell them apart. Must not raise: the caller is an except handler whose remaining
@@ -131,6 +166,8 @@ class CodeBlockActionRecording:
         self._step: Step | None = None
         self._workflow_run_block: WorkflowRunBlock | None = None
         self._screenshot_tasks: list[asyncio.Task[None]] = []
+        # Each held capture with the page's main-frame commit count from before it was sent.
+        self._unanswered_captures: list[tuple[UnansweredRawCapture, int | None]] = []
         self._control_endpoint_probes = 0
         self._last_control_endpoint_probe: float | None = None
         self._recorded_action_metadata: dict[int, dict[str, object]] = {}
@@ -254,6 +291,20 @@ class CodeBlockActionRecording:
             # it raises would replace the in-flight one that names the failing tab.
             await self._persist_action(action, metadata)
             return
+        main_frame_commits = self.recording_page._main_frame_commits()
+        if main_frame_commits is not None and any(
+            commits == main_frame_commits and not capture.answered() for capture, commits in self._unanswered_captures
+        ):
+            # The browser has not answered an earlier capture of this document yet, so a new one would likely stall the
+            # same way. A held request can stay unanswered for good once its document is replaced.
+            LOG.info(
+                "Code block screenshot capture skipped",
+                workflow_run_block_id=self._workflow_run_block_id,
+                outcome=ScreenshotOutcome.SKIPPED,
+            )
+            await self._persist_action(action, metadata)
+            return
+        await self._release_unanswered_captures()
         # The capture shares the CDP channel with the user's page calls, so it must run synchronously
         # in the user-await chain (a backgrounded capture races the next action and clips a mid-nav frame);
         # only the page-free S3 upload is deferred off the critical path.
@@ -275,6 +326,7 @@ class CodeBlockActionRecording:
                 engine_selection=self._engine_selection,
                 animations="allow",
                 record_health=False,
+                on_unanswered=lambda capture: self._unanswered_captures.append((capture, main_frame_commits)),
             )
         except Exception as e:
             # A fixed label, never the exception's class name: user code can raise a class named after a parameter.
@@ -318,11 +370,8 @@ class CodeBlockActionRecording:
             return
         try:
             payload = action.model_dump(mode="json", warnings=False)
-            masked = self._workflow_run_context.mask_secrets_in_data([payload])[0]
-            masked = app.AGENT_FUNCTION.redact_codeblock_parameter_values(masked, self._redaction_parameters)
-            # A matching bool/number becomes a string placeholder, which typed Action fields reject.
-            # Null it recursively so subclass defaults cannot silently restore user-controlled values.
-            masked = _null_redacted_scalars(payload, masked) if isinstance(masked, dict) else _withhold_values(payload)
+            payload["action_type"] = metadata["action_type"]
+            masked = redact_recorded_action_payload(payload, self._workflow_run_context, self._redaction_parameters)
             response = masked.get("response")
             if isinstance(response, str):
                 masked["response"] = response[:RECORDED_FAILURE_RESPONSE_MAX_CHARS]
@@ -350,6 +399,17 @@ class CodeBlockActionRecording:
                 action_order=metadata.get("action_order"),
             )
 
+    async def _release_unanswered_captures(self) -> None:
+        captures, self._unanswered_captures = self._unanswered_captures, []
+        cancelled = False
+        for capture, _ in captures:
+            try:
+                await capture.release()
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def _drain_screenshots(self) -> None:
         if self._screenshot_tasks:
             await asyncio.gather(*self._screenshot_tasks, return_exceptions=True)
@@ -357,6 +417,7 @@ class CodeBlockActionRecording:
     async def persist(self, recorded: list[Action]) -> None:
         # Drain first so each action's screenshot_artifact_id is set on the in-memory row before its final
         # upsert backfills the screenshot the streamed write couldn't include.
+        await self._release_unanswered_captures()
         await self._drain_screenshots()
         if not recorded or not self._recording_enabled or self._task is None or self._step is None:
             return
@@ -365,6 +426,12 @@ class CodeBlockActionRecording:
 
     async def finalize(self, success: bool) -> None:
         # Finalize both task and step on every exit path (incl. CancelledError via a finally); idempotent.
+        try:
+            await self._finalize(success)
+        finally:
+            await self._release_unanswered_captures()
+
+    async def _finalize(self, success: bool) -> None:
         self.recording_page._detach_document_observers()
         if self._task is None or self._finalized:
             return
@@ -398,7 +465,12 @@ class CodeBlockActionRecording:
         # Billing counts the action rows persist() wrote, so this must stay after persist on every
         # success path; best-effort like the rest of recording — never change the block outcome.
         try:
-            await app.AGENT_FUNCTION.post_code_block_execution(self._task, self._step)
+            succeeded_labels = self._workflow_run_context.succeeded_code_block_labels
+            is_first_successful_execution = self._code_block.label not in succeeded_labels
+            succeeded_labels.add(self._code_block.label)
+            await app.AGENT_FUNCTION.post_code_block_execution(
+                self._task, self._step, is_first_successful_execution=is_first_successful_execution
+            )
         except Exception:
             LOG.warning(
                 "Code block billing hook failed",

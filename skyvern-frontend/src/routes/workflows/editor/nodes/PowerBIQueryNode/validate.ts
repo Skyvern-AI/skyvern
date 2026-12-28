@@ -6,7 +6,13 @@ export function validatePowerBIQueryNode(
   node: PowerBIQueryNode,
 ): Array<string> {
   const errors: Array<string> = [];
-  const { label, connectionId, datasetId, query, maxRows } = node.data;
+  const { label, credentialSource, connectionId, datasetId, query, maxRows } =
+    node.data;
+
+  // An organization may have no direct account to pick, so a saved old account must not block saving the workflow.
+  if (credentialSource !== "nango" && credentialSource !== "native") {
+    errors.push(`${label}: Select a Power BI connection.`);
+  }
 
   if (missing(connectionId)) {
     errors.push(`${label}: Microsoft Power BI connection is required.`);

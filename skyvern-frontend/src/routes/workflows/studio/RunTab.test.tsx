@@ -12,6 +12,7 @@ import {
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { ProxyLocation, Status } from "@/api/types";
+import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
 import { RunTab } from "./RunTab";
 
 const { runsQueryMock, workflowRunQueryMock } = vi.hoisted(() => ({
@@ -33,6 +34,7 @@ vi.mock("./runview/RunView", () => ({
     onRetry?: () => void;
     milestoneRerun?: Readonly<{ to: string; state?: unknown }>;
     runIdPending?: boolean;
+    mirrorSelectionToUrl?: boolean;
   }) => (
     <div
       data-testid="runview"
@@ -41,6 +43,9 @@ vi.mock("./runview/RunView", () => ({
       data-milestone-rerun-to={props.milestoneRerun?.to}
       data-milestone-rerun-state={String(props.milestoneRerun?.state)}
       data-run-id-pending={props.runIdPending ? "yes" : "no"}
+      data-mirror-selection={
+        props.mirrorSelectionToUrl === false ? "no" : "yes"
+      }
     >
       {props.onRetry ? (
         <button type="button" onClick={props.onRetry}>
@@ -49,7 +54,7 @@ vi.mock("./runview/RunView", () => ({
       ) : null}
       {props.onFix ? (
         <button type="button" onClick={() => props.onFix?.("checkout")}>
-          Fix with Copilot
+          Fix with Ember
         </button>
       ) : null}
     </div>
@@ -162,7 +167,7 @@ describe("RunTab milestone rerun", () => {
 });
 
 describe("RunTab Fix navigation", () => {
-  test("writes the Copilot message and selected block in one navigation", () => {
+  test("writes the Ember message and selected block in one navigation", () => {
     mockWorkflowRun();
     const router = createMemoryRouter(
       [
@@ -183,12 +188,12 @@ describe("RunTab Fix navigation", () => {
     render(<RouterProvider router={router} />);
     writes.length = 0;
     try {
-      fireEvent.click(screen.getByRole("button", { name: "Fix with Copilot" }));
+      fireEvent.click(screen.getByRole("button", { name: "Fix with Ember" }));
 
       expect(writes).toHaveLength(1);
       expect(writes[0]?.search).toBe("?wr=run_1&selected-block=checkout");
-      const action = (writes[0]?.state as { copilotAction?: unknown })
-        ?.copilotAction as Record<string, unknown> | undefined;
+      const action = (writes[0]?.state as { emberAction?: unknown })
+        ?.emberAction as Record<string, unknown> | undefined;
       expect(action?.kind).toBe("diagnose_run");
       expect(action?.workflowRunId).toBe("run_1");
       expect(typeof action?.nonce).toBe("string");
@@ -289,5 +294,44 @@ describe("RunTab run-id resolution", () => {
     expect(
       screen.getByTestId("runview").getAttribute("data-run-id-pending"),
     ).toBe("yes");
+  });
+});
+
+describe("RunTab selection mirroring behind the Doc", () => {
+  afterEach(() => {
+    useWorkflowPresentationStore.setState({
+      enabled: false,
+      presentation: "visual",
+      docMounted: false,
+    });
+  });
+  const mirror = () =>
+    screen.getByTestId("runview").getAttribute("data-mirror-selection");
+
+  test("keeps the closed Run pane's selection out of the URL while the Doc is open", () => {
+    useWorkflowPresentationStore.setState({
+      enabled: true,
+      presentation: "doc",
+      docMounted: true,
+    });
+    renderAt("/workflows/wpid_abc/studio?panes=ember,editor");
+    expect(mirror()).toBe("no");
+  });
+
+  test("mirrors as before when the Run pane is open or the editor is Visual", () => {
+    useWorkflowPresentationStore.setState({
+      enabled: true,
+      presentation: "doc",
+      docMounted: true,
+    });
+    renderAt("/workflows/wpid_abc/studio?panes=overview,editor");
+    expect(mirror()).toBe("yes");
+    cleanup();
+    useWorkflowPresentationStore.setState({
+      presentation: "visual",
+      docMounted: false,
+    });
+    renderAt("/workflows/wpid_abc/studio?panes=ember,editor");
+    expect(mirror()).toBe("yes");
   });
 });

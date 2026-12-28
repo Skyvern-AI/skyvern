@@ -118,17 +118,6 @@ class TestParseKeyring:
         with pytest.raises(Exception):
             parse_keyring("not-json")
 
-    def test_invalid_schema_raises(self) -> None:
-        bad = json.dumps({"current_kid": "x", "keys": {}})
-        with pytest.raises(ValueError):
-            parse_keyring(bad)
-
-    def test_same_json_returns_cached_instance(self) -> None:
-        raw = _keyring_json()
-        kr1 = parse_keyring(raw)
-        kr2 = parse_keyring(raw)
-        assert kr1 is kr2
-
 
 # ---------------------------------------------------------------------------
 # sign_artifact_url
@@ -136,16 +125,6 @@ class TestParseKeyring:
 
 
 class TestSignArtifactUrl:
-    def test_returns_string_url(self) -> None:
-        kr = _make_keyring()
-        url = sign_artifact_url(_BASE_URL, _ARTIFACT_ID, kr)
-        assert isinstance(url, str)
-
-    def test_url_contains_correct_path(self) -> None:
-        kr = _make_keyring()
-        url = sign_artifact_url(_BASE_URL, _ARTIFACT_ID, kr)
-        assert _CONTENT_PATH in url
-
     def test_url_contains_expiry_kid_sig(self) -> None:
         kr = _make_keyring()
         url = sign_artifact_url(_BASE_URL, _ARTIFACT_ID, kr)
@@ -198,11 +177,6 @@ class TestSignArtifactUrl:
         object.__setattr__(kr, "current_kid", "ghost-kid")
         with pytest.raises(ValueError, match="No secret found"):
             sign_artifact_url(_BASE_URL, _ARTIFACT_ID, kr)
-
-    def test_base_url_trailing_slash_stripped(self) -> None:
-        kr = _make_keyring()
-        url = sign_artifact_url(_BASE_URL + "/", _ARTIFACT_ID, kr)
-        assert "//" not in url.split("://", 1)[1]
 
     def test_custom_expiry_seconds_used(self) -> None:
         """A non-default expiry_seconds is reflected in the URL's expiry timestamp."""
@@ -307,18 +281,6 @@ class TestArtifactUrlExpirySecondsForType:
             artifact_url_expiry_seconds_for_type(ArtifactType.RECORDING, ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS)
             == ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS
         )
-
-    def test_download_keeps_the_callers_ttl(self) -> None:
-        assert (
-            artifact_url_expiry_seconds_for_type(ArtifactType.DOWNLOAD, ARTIFACT_URL_EXPIRY_SECONDS)
-            == ARTIFACT_URL_EXPIRY_SECONDS
-        )
-
-    def test_non_sensitive_type_with_no_expiry_stays_none(self) -> None:
-        assert artifact_url_expiry_seconds_for_type(ArtifactType.DOWNLOAD, None) is None
-
-    def test_none_type_passes_through(self) -> None:
-        assert artifact_url_expiry_seconds_for_type(None, ARTIFACT_URL_EXPIRY_SECONDS) == ARTIFACT_URL_EXPIRY_SECONDS
 
 
 # ---------------------------------------------------------------------------

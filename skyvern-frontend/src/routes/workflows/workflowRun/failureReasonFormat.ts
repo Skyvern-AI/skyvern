@@ -1,3 +1,6 @@
+import { isKnownStatus } from "@/routes/runs/statusFilterParam";
+import { statusIsAFailureType } from "@/routes/tasks/types";
+
 export type FormattedFailureReason = {
   headline: string;
   detail: string | null;
@@ -37,6 +40,24 @@ export function formatFailureReason(raw: string): FormattedFailureReason {
   }
 
   return { headline: text, detail: null };
+}
+
+export function neverStartedReason(run: {
+  status: string;
+  started_at: string | null;
+  finished_at: string | null;
+  failure_reason?: string | null;
+}): string | null {
+  if (
+    run.started_at ||
+    !run.finished_at ||
+    !run.failure_reason?.trim() ||
+    !isKnownStatus(run.status) ||
+    !statusIsAFailureType({ status: run.status })
+  ) {
+    return null;
+  }
+  return formatFailureReason(run.failure_reason).headline;
 }
 
 // Gate for the detail's Show more / Show less toggle: only payloads that the

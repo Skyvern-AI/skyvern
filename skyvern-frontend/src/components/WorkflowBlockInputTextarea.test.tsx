@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
+  createEvent,
   fireEvent,
   render,
   renderHook,
@@ -21,8 +22,10 @@ import {
   useDeferredLockedEdit,
 } from "@/hooks/useDeferredLockedEdit";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
+import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 
 import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeContext";
+import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 
 import { WorkflowBlockInputTextarea } from "./WorkflowBlockInputTextarea";
 
@@ -31,7 +34,7 @@ afterEach(() => {
   clearDeferredEdits();
   useWorkflowYamlEditorStore.setState({
     commitInProgress: false,
-    copilotAcceptance: null,
+    emberAcceptance: null,
   });
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -40,23 +43,26 @@ afterEach(() => {
 function renderTextarea(
   readOnly: boolean,
   props: Partial<ComponentProps<typeof WorkflowBlockInputTextarea>> = {},
+  enabled = false,
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <ReactFlowProvider>
-        <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
-          <WorkflowBlockInputTextarea
-            nodeId="n1"
-            value="goal text"
-            aiImprove={{ useCase: "navigation" }}
-            onChange={() => {}}
-            {...props}
-          />
-        </WorkflowScopeContext.Provider>
-      </ReactFlowProvider>
+      <FeatureFlagContext.Provider value={() => enabled}>
+        <ReactFlowProvider>
+          <WorkflowScopeContext.Provider value={{ workflowId: "w", readOnly }}>
+            <WorkflowBlockInputTextarea
+              nodeId="n1"
+              value="goal text"
+              aiImprove={{ useCase: "navigation" }}
+              onChange={() => {}}
+              {...props}
+            />
+          </WorkflowScopeContext.Provider>
+        </ReactFlowProvider>
+      </FeatureFlagContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -67,6 +73,68 @@ describe("WorkflowBlockInputTextarea in a read-only scope", () => {
     const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
     expect(textarea.readOnly).toBe(false);
     expect(screen.queryByTestId("block-textarea-actions")).not.toBeNull();
+    cleanup();
+    const savedValues: string[] = [];
+    const mapped = renderTextarea(
+      false,
+      {
+        name: "url:v2",
+        value: "{{ source_output.id }}",
+        onChange: (value) => savedValues.push(value),
+      },
+      true,
+    );
+    expect(screen.getByText("source › id")).toBeTruthy();
+    fireEvent.click(screen.getByTitle("Edit as text"));
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
+      "{{ source_output.id }}",
+    );
+    fireEvent.blur(screen.getByRole("textbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove this value" }));
+    expect(screen.getByText("Use a value")).toBeTruthy();
+    mapped.unmount();
+    expect(savedValues).toEqual([""]);
+    cleanup();
+    useWorkflowParametersStore.setState({
+      parameters: [
+        {
+          key: "email",
+          parameterType: "workflow",
+          dataType: "json",
+          defaultValue: null,
+        },
+      ],
+    });
+    renderTextarea(false, { value: "{{ source_output.id }}" }, true);
+    fireEvent.click(screen.getByTitle("Edit as text"));
+    const pickerButton = screen.getByRole("button", { name: "Use a value" });
+    const mouseDown = createEvent.mouseDown(pickerButton);
+    fireEvent(pickerButton, mouseDown);
+    expect(mouseDown.defaultPrevented).toBe(true);
+    fireEvent.blur(screen.getByRole("textbox"), {
+      relatedTarget: pickerButton,
+    });
+    fireEvent.click(pickerButton);
+    fireEvent.blur(screen.getByRole("textbox"), { relatedTarget: null });
+    expect(screen.getByText("Add Input")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "email" }));
+    expect(
+      (screen.getByRole("textbox") as HTMLTextAreaElement).value,
+    ).toContain("{{email}}");
+    useWorkflowParametersStore.setState({ parameters: [] });
+    cleanup();
+    renderTextarea(
+      false,
+      { value: "Hello {{ source_output.id }} and {{ source_output.id }}" },
+      true,
+    );
+    expect(screen.getByText("Uses")).toBeTruthy();
+    expect(screen.getAllByText("source › id")).toHaveLength(1);
+    cleanup();
+    renderTextarea(false, { value: "{{ source_output.id }}" });
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
+      "{{ source_output.id }}",
+    );
   });
 
   // Comparison canvases need the prompt readable (still in the a11y tree) but not editable, and no prompt-improve action.
@@ -75,6 +143,15 @@ describe("WorkflowBlockInputTextarea in a read-only scope", () => {
     const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
     expect(textarea.readOnly).toBe(true);
     expect(screen.queryByTestId("block-textarea-actions")).toBeNull();
+    cleanup();
+    renderTextarea(true, { value: "{{ source_output.id }}" }, true);
+    expect(
+      screen.queryByRole("button", { name: "Remove this value" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByTitle("Edit as text"));
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).readOnly).toBe(
+      true,
+    );
   });
 });
 
@@ -91,6 +168,52 @@ describe("WorkflowBlockInputTextarea action visibility", () => {
         useWorkflowYamlEditorStore.setState({ commitInProgress: false }),
       );
       expect(screen.queryByTestId("block-textarea-actions")).toBeNull();
+      cleanup();
+      renderTextarea(
+        false,
+        {
+          id: "mapped-textarea",
+          name: "prompt",
+          "aria-label": "Mapped prompt",
+          "aria-required": true,
+          ...{ "data-testid": "mapped-prompt" },
+          value: "{{ source_output.id }}",
+        },
+        true,
+      );
+      const mappedControl = screen.getByRole("button", {
+        name: "Mapped prompt",
+        description: "source › id Required",
+      });
+      expect(mappedControl.getAttribute("id")).toBe("mapped-textarea");
+      expect(mappedControl.getAttribute("name")).toBe("prompt");
+      expect(mappedControl.getAttribute("aria-required")).toBeNull();
+      expect(mappedControl.getAttribute("data-testid")).toBe("mapped-prompt");
+      cleanup();
+      renderTextarea(
+        false,
+        { ...props, value: "{{ source_output.id }}", className: "w-52" },
+        true,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Remove this value" }),
+      ).toBeNull();
+      expect(
+        screen
+          .getByTitle("Edit as text")
+          .parentElement?.classList.contains("w-52"),
+      ).toBe(true);
+      expect(
+        screen
+          .getByTitle("Edit as text")
+          .parentElement?.classList.contains("w-full"),
+      ).toBe(false);
+      if ("hideActions" in props) {
+        fireEvent.click(screen.getByTitle("Edit as text"));
+        expect(
+          (screen.getByRole("textbox") as HTMLTextAreaElement).readOnly,
+        ).toBe(false);
+      }
     },
   );
 
@@ -142,7 +265,7 @@ describe.each(["save", "copilot"] as const)(
           useWorkflowYamlEditorStore.setState(
             lock === "save"
               ? { commitInProgress: true }
-              : { copilotAcceptance: Symbol("turn") },
+              : { emberAcceptance: Symbol("turn") },
           ),
         );
         expect(screen.getByTestId("block-textarea-actions")).toBe(actions);
@@ -166,7 +289,7 @@ describe.each(["save", "copilot"] as const)(
         act(() =>
           useWorkflowYamlEditorStore.setState({
             commitInProgress: false,
-            copilotAcceptance: null,
+            emberAcceptance: null,
           }),
         );
         expect(trigger.disabled).toBe(false);
@@ -197,7 +320,7 @@ describe.each([undefined, "node-draft:prompt"])(
       act(() => result.current.onChange("buffered"));
       act(() =>
         useWorkflowYamlEditorStore.setState({
-          copilotAcceptance: Symbol("turn"),
+          emberAcceptance: Symbol("turn"),
         }),
       );
       rerender({ value: "draft" });
@@ -206,9 +329,7 @@ describe.each([undefined, "node-draft:prompt"])(
 
       rerender({ value: "original" });
       expect(onChange).not.toHaveBeenCalled();
-      act(() =>
-        useWorkflowYamlEditorStore.setState({ copilotAcceptance: null }),
-      );
+      act(() => useWorkflowYamlEditorStore.setState({ emberAcceptance: null }));
 
       expect(result.current.value).toBe("buffered");
       expect(onChange).toHaveBeenCalledExactlyOnceWith("buffered");
@@ -226,15 +347,13 @@ describe.each([undefined, "node-draft:prompt"])(
       act(() => result.current.onChange("buffered"));
       act(() =>
         useWorkflowYamlEditorStore.setState({
-          copilotAcceptance: Symbol("turn"),
+          emberAcceptance: Symbol("turn"),
         }),
       );
       rerender({ value: "draft" });
       act(() => vi.advanceTimersByTime(300));
       expect(onChange).not.toHaveBeenCalled();
-      act(() =>
-        useWorkflowYamlEditorStore.setState({ copilotAcceptance: null }),
-      );
+      act(() => useWorkflowYamlEditorStore.setState({ emberAcceptance: null }));
 
       expect(result.current.value).toBe("draft");
       act(() => vi.advanceTimersByTime(300));

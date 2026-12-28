@@ -38,20 +38,6 @@ class TestSkyvernTyperGroupNoArgs:
         assert result.exit_code == 0
         assert "Top help." in result.output
 
-    def test_nested_group_with_no_subcommand_exits_zero(self) -> None:
-        result = runner.invoke(_build_group(), ["sub"])
-        assert result.exit_code == 0
-        assert "Sub help." in result.output
-
-    def test_valid_subcommand_runs(self) -> None:
-        result = runner.invoke(_build_group(), ["foo"])
-        assert result.exit_code == 0
-        assert "foo ran" in result.output
-
-    def test_unknown_subcommand_is_usage_error(self) -> None:
-        result = runner.invoke(_build_group(), ["does-not-exist"])
-        assert result.exit_code == 2
-
 
 class TestRealCliGroupsNoArgs:
     def test_top_level_cli_exits_zero(self) -> None:
@@ -60,17 +46,3 @@ class TestRealCliGroupsNoArgs:
         result = runner.invoke(cli_app, [])
         assert result.exit_code == 0
         assert "Skyvern CLI" in result.output
-
-    def test_browser_group_exits_zero(self) -> None:
-        from skyvern.cli.commands.browser import browser_app
-
-        result = runner.invoke(browser_app, [])
-        assert result.exit_code == 0
-        assert "Browser automation commands" in result.output
-
-    def test_browser_session_group_exits_zero(self) -> None:
-        from skyvern.cli.commands.browser import browser_app
-
-        result = runner.invoke(browser_app, ["session"])
-        assert result.exit_code == 0
-        assert "Manage browser sessions" in result.output

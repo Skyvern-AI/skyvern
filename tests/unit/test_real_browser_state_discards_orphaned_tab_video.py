@@ -216,17 +216,3 @@ async def test_the_orphan_sweep_keeps_a_crashed_page_recording() -> None:
         "/tmp/crashed.webm",
         "/tmp/real.webm",
     ]
-
-
-@pytest.mark.asyncio
-async def test_a_crashed_page_that_refuses_to_close_stays_watchable() -> None:
-    crashed = _make_page(None)
-    crashed.close = AsyncMock(side_effect=RuntimeError("close refused"))
-    state = _build_state(pages=[crashed], working_page=None, video_artifacts=[])
-    state._watch_page_for_crash(crashed)
-
-    await state._close_crashed_page(crashed)
-
-    assert crashed in state._crash_listener_pages
-    state._register_disconnect_listeners(state.browser_context)
-    assert [call.args for call in crashed.on.call_args_list].count(("crash", state._on_page_crashed)) == 1

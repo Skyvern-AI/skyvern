@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import os
 import time
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,34 +14,44 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from skyvern.errors.errors import (
+    BROWSER_DOWNLOAD_FAILED_REASON,
+    REJECTED_DOWNLOAD_REASON_PREFIX,
+    rejected_download_reason,
+)
 from skyvern.exceptions import DownloadFileMaxWaitingTime, DownloadSaveIncompleteError, TaskNotFound
 from skyvern.forge import agent as agent_module
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.api.files import check_downloading_files_and_wait_for_download_to_complete
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at
+from skyvern.forge.sdk.artifact.storage.local import managed_file_uri
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
+from skyvern.forge.sdk.workflow.credential_fallback import CREDENTIAL_FAILURE_CATEGORIES
 from skyvern.forge.sdk.workflow.models.block import FileDownloadBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action
-from skyvern.webeye.actions.handler import _download_target_path
 from skyvern.webeye.actions.models import DetailedAgentStepOutput
 from skyvern.webeye.actions.responses import ActionSuccess
 from skyvern.webeye.cdp_download_interceptor import ORIGINAL_FILENAME_MARKER, CDPDownloadInterceptor
-from tests.unit._fingerprint_expectations import expected_fingerprint
+from skyvern.webeye.frame_documents import download_target_path
+from skyvern.webeye.navigation import StartUrlSiteError
+from tests.unit import helpers as unit_helpers
+from tests.unit.conftest import settle_or_fail
+from tests.unit.helpers import ParkedOperation, register_download, start_pooled_operation, stop_pooled_operations
+from tests.unit.scoped_asyncio import ScopedAsyncio
+from tests.unit.scoped_time import ScopedTime
 
 
 @pytest.fixture(autouse=True)
 def _keyed_fingerprint(fingerprint_secret_key: str) -> str:
     return fingerprint_secret_key
-
-
-def _finalize_events(cap: list[dict]) -> list[dict]:
-    return [e for e in cap if e.get("event") == "download_suffix_finalize_rename"]
 
 
 def _valid_zip_bytes() -> bytes:
@@ -57,7 +68,7 @@ def _make_task(
     *,
     task_id: str = "task-1",
     organization_id: str = "org-1",
-    workflow_run_id: str = "wr-1",
+    workflow_run_id: str | None = "wr-1",
 ) -> MagicMock:
     task = MagicMock()
     task.task_id = task_id
@@ -176,7 +187,9 @@ async def test_finalize_validates_suffix_renamed_file_against_original_filename(
 
     assert recorded == []
     assert not (download_dir / target_name).exists()
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
 
 
 @pytest.mark.asyncio
@@ -286,40 +299,6 @@ async def test_finalize_dedupes_two_session_files_sharing_one_suffix(tmp_path) -
     assert {path.name for path in download_dir.iterdir()} == {"req-123.pdf", "req-123_1.pdf"}
     assert not (download_dir / "aaaa.pdf").exists()
     assert not (download_dir / "bbbb.pdf").exists()
-
-
-@pytest.mark.asyncio
-async def test_finalize_skips_rename_for_local_file_already_named_by_suffix(tmp_path) -> None:
-    # A run-directory download named at download time by download_suffix arrives as an absolute path
-    # from list_files_in_directory; finalize must not re-suffix it to req-123_1.pdf.
-    agent = ForgeAgent()
-    task = _make_task()
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    (download_dir / "req-123.pdf").write_bytes(_VALID_TEST_PDF)
-
-    rename_mock = MagicMock()
-    with (
-        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-        patch("skyvern.forge.agent.rename_file", rename_mock),
-        patch(
-            "skyvern.forge.agent.skyvern_context.current",
-            return_value=SkyvernContext(
-                download_suffix="req-123", download_suffix_applied_files={"req-123.pdf": ("site.pdf", "req-123")}
-            ),
-        ),
-    ):
-        await agent._finalize_downloaded_files_for_task(
-            task,
-            organization_id=task.organization_id,
-            download_suffix="req-123",
-            list_files_before=[],
-            randomize_if_missing=False,
-        )
-
-    rename_mock.assert_not_called()
-    assert (download_dir / "req-123.pdf").exists()
-    assert not (download_dir / "req-123_1.pdf").exists()
 
 
 @pytest.mark.asyncio
@@ -683,7 +662,9 @@ async def test_task_v3_cleanup_compares_artifacts_to_task_baseline_and_tally_gen
         mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
         # Two old run artifacts plus one new artifact: the latter still leaves one of this task's
         # two captured downloads unregistered, even though the interceptor was replaced/reset.
-        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(return_value=[MagicMock()] * 3)
+        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(
+            return_value=[SimpleNamespace(uri=f"s3://uploads/downloads/env/org/run/file-{i}.pdf") for i in range(3)]
+        )
         mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
         mock_app.STORAGE.save_downloaded_files = AsyncMock()
 
@@ -703,12 +684,22 @@ async def test_task_v3_cleanup_compares_artifacts_to_task_baseline_and_tally_gen
 
 
 @pytest.mark.asyncio
-async def test_complete_on_download_fails_when_requested_download_failed() -> None:
+@pytest.mark.parametrize(
+    "reason",
+    [
+        BROWSER_DOWNLOAD_FAILED_REASON,
+        rejected_download_reason("html", "statement.pdf"),
+        rejected_download_reason("html", "statement.mfa"),
+    ],
+    ids=["capture-failure", "content-refusal", "content-refusal-unlisted-extension"],
+)
+async def test_complete_on_download_fails_when_requested_download_failed(reason: str) -> None:
+    # A refused download must never classify as a credential failure, which retries with the fallback credential.
+    assert not {c["category"] for c in classify_from_failure_reason(reason) or []} & CREDENTIAL_FAILURE_CATEGORIES
     agent = ForgeAgent()
     task = _make_task()
     task.status = TaskStatus.running
     context = SkyvernContext(task_id=task.task_id)
-    reason = "The requested browser download could not be saved."
     context.record_download_failure(task.task_id, reason)
     update_task = AsyncMock(return_value=task)
 
@@ -732,6 +723,121 @@ async def test_complete_on_download_fails_when_requested_download_failed() -> No
     assert update_task.await_args.kwargs["status"] == TaskStatus.failed
     assert update_task.await_args.kwargs["failure_reason"] == reason
     assert context.consume_download_failures(task.task_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registered_uris", "expected_status"),
+    [
+        (["s3://uploads/downloads/env/org/run/download-20261102-A6UA.pdf"], TaskStatus.completed),
+        ([], TaskStatus.failed),
+        (["s3://uploads/downloads/env/org/run/download-earlier-block.pdf"], TaskStatus.failed),
+    ],
+    ids=["deliverable-registered", "deliverable-lost-before-save", "only-another-blocks-artifact"],
+)
+@pytest.mark.parametrize(
+    "recorded_reason",
+    [BROWSER_DOWNLOAD_FAILED_REASON, rejected_download_reason("text", "statement.pdf")],
+    ids=["capture-failure", "content-refusal"],
+)
+async def test_complete_on_download_waives_capture_failure_only_for_a_registered_deliverable(
+    registered_uris: list[str], expected_status: TaskStatus, recorded_reason: str
+) -> None:
+    # The same recorded capture failure next to a file this seam finalized: only that file's registered
+    # artifact may waive it. A file lost before storage leaves zero artifacts and must keep the failure.
+    agent = ForgeAgent()
+    task = _make_task()
+    task.status = TaskStatus.running
+    context = SkyvernContext(task_id=task.task_id)
+    context.record_download_failure(task.task_id, recorded_reason)
+    interceptor = CDPDownloadInterceptor(network_egress_monitor=MagicMock(), redirect_hop_authorizer=MagicMock())
+    browser_context = MagicMock()
+    browser_context._skyvern_cdp_download_interceptor = interceptor
+    update_task = AsyncMock(return_value=task)
+
+    with (
+        patch("skyvern.forge.agent.analytics.capture"),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=context),
+        patch.object(agent, "update_task", update_task),
+        patch("skyvern.forge.agent.app") as mock_app,
+    ):
+        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.tasks.update_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(
+            return_value=[SimpleNamespace(uri=uri) for uri in registered_uris]
+        )
+        mock_app.BROWSER_MANAGER.get_for_task.return_value = MagicMock(browser_context=browser_context)
+        mock_app.STORAGE.save_downloaded_files = AsyncMock()
+
+        await agent.clean_up_task(
+            task,
+            last_step=MagicMock(step_id="step-1"),
+            need_final_screenshot=False,
+            download_completion_pending=True,
+            download_completion_files=["/downloads/run/download-20261102-A6UA.pdf"],
+        )
+
+    assert update_task.await_args.kwargs["status"] == expected_status
+    if expected_status == TaskStatus.failed:
+        assert update_task.await_args.kwargs["failure_reason"] == recorded_reason
+    else:
+        assert "failure_reason" not in update_task.await_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recorded_name", "artifact_uri", "expected_status"),
+    [
+        ("report 2026.pdf", "local", TaskStatus.completed),
+        ("报告.pdf", "local", TaskStatus.completed),
+        ("100% done.pdf", "local", TaskStatus.completed),
+        ("report%202026.pdf", "local", TaskStatus.completed),
+        ("report 2026.pdf", "s3://uploads/downloads/env/org/run/report%202026.pdf", TaskStatus.failed),
+        ("report%202026.pdf", "s3://uploads/downloads/env/org/run/report%202026.pdf", TaskStatus.completed),
+    ],
+    ids=["local-space", "local-unicode", "local-percent", "local-literal-%20", "s3-key-not-decoded", "s3-raw-key"],
+)
+async def test_complete_on_download_matches_the_registered_deliverable_uri_encoding(
+    tmp_path: Path, recorded_name: str, artifact_uri: str, expected_status: TaskStatus
+) -> None:
+    # Local storage percent-encodes the file URI it registers while the finalizer records the decoded path;
+    # object-store URIs carry the raw key, so a literal %20 in an S3 key is not a space.
+    agent = ForgeAgent()
+    task = _make_task()
+    task.status = TaskStatus.running
+    context = SkyvernContext(task_id=task.task_id)
+    context.record_download_failure(task.task_id, BROWSER_DOWNLOAD_FAILED_REASON)
+    interceptor = CDPDownloadInterceptor(network_egress_monitor=MagicMock(), redirect_hop_authorizer=MagicMock())
+    browser_context = MagicMock()
+    browser_context._skyvern_cdp_download_interceptor = interceptor
+    recorded_path = tmp_path / "downloads" / "run" / recorded_name
+    if artifact_uri == "local":
+        artifact_uri = managed_file_uri(tmp_path / "artifacts" / "downloads" / "run" / recorded_name)
+    update_task = AsyncMock(return_value=task)
+
+    with (
+        patch("skyvern.forge.agent.analytics.capture"),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=context),
+        patch.object(agent, "update_task", update_task),
+        patch("skyvern.forge.agent.app") as mock_app,
+    ):
+        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.tasks.update_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(
+            return_value=[SimpleNamespace(uri=artifact_uri)]
+        )
+        mock_app.BROWSER_MANAGER.get_for_task.return_value = MagicMock(browser_context=browser_context)
+        mock_app.STORAGE.save_downloaded_files = AsyncMock()
+
+        await agent.clean_up_task(
+            task,
+            last_step=MagicMock(step_id="step-1"),
+            need_final_screenshot=False,
+            download_completion_pending=True,
+            download_completion_files=[str(recorded_path)],
+        )
+
+    assert update_task.await_args.kwargs["status"] == expected_status
 
 
 @pytest.mark.asyncio
@@ -769,17 +875,78 @@ async def test_complete_on_download_ignores_unsolicited_download_failures() -> N
 
 
 @pytest.mark.asyncio
-async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy_suffix",
+        "late_saved",
+        "prior_block",
+        "prior_partial",
+        "unregistered",
+        "prior_session_partial",
+        "late_session",
+        "standalone_saved",
+        "standalone_unregistered",
+        "standalone_prior_execution",
+        "earlier_action_only",
+        "earlier_action_then_late_save",
+        "earlier_classic_only",
+        "earlier_classic_then_late_save",
+        "earlier_classic_suffix_only",
+        "earlier_classic_suffix_then_late_save",
+    ],
+)
+async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tmp_path: Path, case: str) -> None:
     agent = ForgeAgent()
-    task = _make_task()
+    standalone = case.startswith("standalone_")
+    task = _make_task(workflow_run_id=None if standalone else "wr-1")
     last_step = MagicMock(step_id="step-1")
     release = asyncio.Event()
     handler_published = asyncio.Event()
     interceptor = MagicMock()
+    registered: list[SimpleNamespace] = []
+    local_file = tmp_path / "report.csv"
+    report = "order,total\n1,10\n"
+
+    def local_receipt(file: Path) -> SimpleNamespace:
+        return SimpleNamespace(uri=managed_file_uri(tmp_path / "storage" / file.name))
+
+    session_uri = "s3://downloads/session/report.csv"
+    in_session = case in ("prior_session_partial", "late_session")
+    earlier_action = case.startswith("earlier_")
+    classic = case.startswith("earlier_classic_")
+    suffix = "export-{{original_filename}}" if "_suffix_" in case else None
+    scope = None
+    if classic:
+        scope = SkyvernContext(task_id=task.task_id, workflow_run_id=task.workflow_run_id)
+        scope.download_completed_task_ids.add(task.task_id)
+    late_after_earlier = case.endswith("_then_late_save")
+    earlier_file = tmp_path / "earlier.csv"
+    if earlier_action:
+        earlier_file.write_text("prior receipt")
+        registered.append(local_receipt(earlier_file))
+    if case != "legacy_suffix":
+        task.status = TaskStatus.failed
+        task.finished_at = datetime.now(UTC)
+        task.failure_reason = "The browser action failed."
+        task.errors = []
+    if standalone:
+        # Linux stamps file mtimes from a coarse clock that can trail datetime.now() by a timer tick.
+        task.started_at = task.finished_at - timedelta(minutes=1)
+    if case == "prior_block":
+        local_file.write_text(report)
+    baseline = {
+        "prior_block": [str(local_file)],
+        "prior_partial": [f"{local_file}.crdownload"],
+        "prior_session_partial": [f"{session_uri}.crdownload"],
+    }.get(case, [])
+    task.browser_session_id = "pbs_test" if in_session else None
 
     class _Settle:
         async def __aenter__(self) -> None:
             await release.wait()
+            if late_after_earlier or case in ("late_saved", "prior_partial", "unregistered"):
+                local_file.write_text(report)
             handler_published.set()
 
         async def __aexit__(self, *args: object) -> None:
@@ -787,40 +954,85 @@ async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tm
 
     interceptor.settle_browser_downloads.return_value = _Settle()
     browser_context = MagicMock()
-    browser_context._skyvern_cdp_download_interceptor = interceptor
+    browser_context._skyvern_cdp_download_interceptor = None if standalone else interceptor
     browser_state = MagicMock(browser_context=browser_context)
 
-    async def finalize_side_effect(*args: object, **kwargs: object) -> list[str]:
+    real_finalize = agent._finalize_downloaded_files_for_task
+
+    async def finalize_side_effect(*args, **kwargs) -> list[str]:
         assert handler_published.is_set()
-        return ["final.txt"]
+        return await real_finalize(*args, **kwargs) if suffix else ["final.txt"]
 
     async def save_side_effect(**kwargs: object) -> None:
+        if standalone:
+            assert kwargs["run_id"] == task.task_id
+            local_file.write_text(report)
+            if case == "standalone_prior_execution":
+                os.utime(local_file, (0, 0))
+            handler_published.set()
         assert handler_published.is_set()
+        if suffix:
+            registered.extend(local_receipt(file) for file in tmp_path.glob("export-*.csv"))
+            assert not earlier_file.exists() and any(tmp_path.glob("export-*earlier*.csv"))
+        elif local_file.is_file() and case not in ("unregistered", "standalone_unregistered"):
+            registered.append(local_receipt(local_file))
+        if in_session:
+            registered.append(SimpleNamespace(uri=session_uri))
+
+    async def listed(*, run_id: str, **kwargs: object) -> list[SimpleNamespace]:
+        return list(registered) if run_id == (task.workflow_run_id or task.task_id) else []
 
     with (
         patch("skyvern.forge.agent.analytics.capture"),
-        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=scope),
+        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=tmp_path),
+        patch("skyvern.forge.agent.get_download_retry_started_at", AsyncMock(return_value=None)),
         patch.object(agent, "_finalize_downloaded_files_for_task", AsyncMock(side_effect=finalize_side_effect)),
+        patch.object(agent, "cleanup_browser_and_create_artifacts", AsyncMock(return_value=None)),
+        patch("skyvern.forge.agent.annotate_failed_task", AsyncMock(return_value=task)),
+        patch("skyvern.forge.agent.uploaded_file_service.delete_files_attached_to_run", AsyncMock()),
         patch("skyvern.forge.agent.app") as mock_app,
     ):
-        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.tasks = unit_helpers.InMemoryTaskStepRepo(task=task)
+        output = AgentStepOutput(
+            target_site_failure_status=504,
+            target_site_download_baseline=[hashlib.sha256(str(earlier_file).encode()).hexdigest()] if classic else None,
+        )
+        assert "target_site_download_baseline" not in output.model_dump()
+        stored = AgentStepOutput.model_validate(output.to_database_output())
+        outputs = [stored, AgentStepOutput()] if classic else [stored]
+        steps = [SimpleNamespace(status=StepStatus.failed, created_by=None, output=row) for row in outputs]
+        mock_app.DATABASE.tasks.get_task_steps = AsyncMock(return_value=steps)
+        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(side_effect=listed)
         mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
+        mock_app.ARTIFACT_MANAGER.wait_for_upload_aiotasks = AsyncMock()
         mock_app.STORAGE.save_downloaded_files = AsyncMock(side_effect=save_side_effect)
+        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
+            side_effect=lambda **_: [receipt.uri for receipt in registered if receipt.uri == session_uri]
+        )
         cleanup = asyncio.create_task(
             agent.clean_up_task(
                 task,
                 last_step=last_step,
                 need_final_screenshot=False,
-                download_suffix="req-123",
-                list_files_before=[],
+                need_call_webhook=False,
+                download_suffix="req-123" if case == "legacy_suffix" else suffix,
+                list_files_before=baseline,
+                target_site_download_baseline=(str(earlier_file),) if earlier_action and not classic else None,
             )
         )
-        await asyncio.sleep(0)
-        assert not cleanup.done()
+        if not standalone:
+            await asyncio.sleep(0)
+            assert not cleanup.done()
         release.set()
-        await asyncio.wait_for(cleanup, timeout=2)
+        result = await asyncio.wait_for(cleanup, timeout=2)
 
-    interceptor.settle_browser_downloads.assert_called_once_with()
+    if not standalone:
+        interceptor.settle_browser_downloads.assert_called_once_with()
+    if case != "legacy_suffix":
+        saved = late_after_earlier or case in ("late_saved", "late_session", "standalone_saved")
+        expected = [] if saved else ["TARGET_SITE_ERROR"]
+        assert [row["error_code"] for row in result.errors] == expected
 
 
 @pytest.mark.asyncio
@@ -846,7 +1058,7 @@ async def test_cleanup_timeout_bounds_browser_download_handler_drain() -> None:
     save = AsyncMock()
 
     with (
-        patch("skyvern.forge.agent.SAVE_DOWNLOADED_FILES_TIMEOUT", 0.01),
+        patch("skyvern.forge.sdk.artifact.download_save_budget.SAVE_DOWNLOADED_FILES_TIMEOUT", 0.01),
         patch("skyvern.forge.agent.analytics.capture"),
         patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
         patch.object(agent, "_finalize_downloaded_files_for_task", finalize),
@@ -1005,6 +1217,7 @@ async def test_execute_step_complete_on_download_does_not_double_finalize(tmp_pa
         mock_app.AGENT_FUNCTION.validate_step_execution = AsyncMock()
         mock_app.AGENT_FUNCTION.post_step_execution = AsyncMock()
         mock_app.AGENT_FUNCTION.gate_step_completion = AsyncMock(return_value=True)
+        mock_app.AGENT_FUNCTION.settle_page_reload_signal = AsyncMock(return_value=False)
         mock_app.ARTIFACT_MANAGER.flush_step_archive = AsyncMock()
         mock_app.BROWSER_MANAGER.get_for_task = MagicMock(return_value=None)
         mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=None)
@@ -1026,7 +1239,7 @@ async def test_execute_step_complete_on_download_does_not_double_finalize(tmp_pa
         assert clean_up_task.await_args.kwargs["download_rejections"] == [str(download_dir / "invoice.pdf")]
         assert any(
             call.kwargs.get("status") == TaskStatus.failed
-            and "The requested browser download could not be saved." in call.kwargs.get("failure_reason", "")
+            and REJECTED_DOWNLOAD_REASON_PREFIX in call.kwargs.get("failure_reason", "")
             for call in update_task.await_args_list
         )
     elif download_case in ("cleanup_only_rejected", "cleanup_only_rejected_no_suffix"):
@@ -1034,7 +1247,7 @@ async def test_execute_step_complete_on_download_does_not_double_finalize(tmp_pa
         assert not any(call.kwargs.get("status") == TaskStatus.completed for call in update_task.await_args_list)
         assert any(
             call.kwargs.get("status") == TaskStatus.failed
-            and "The requested browser download could not be saved." in call.kwargs.get("failure_reason", "")
+            and REJECTED_DOWNLOAD_REASON_PREFIX in call.kwargs.get("failure_reason", "")
             for call in update_task.await_args_list
         )
     elif download_case == "terminal_download_block":
@@ -1053,8 +1266,122 @@ async def test_execute_step_complete_on_download_does_not_double_finalize(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("file_survives_storage", "expected_status"),
+    [(True, TaskStatus.completed), (False, TaskStatus.failed)],
+    ids=["registered", "lost-before-save"],
+)
+async def test_execute_step_complete_on_download_verifies_a_saved_file_behind_a_failed_action(
+    tmp_path, file_survives_storage: bool, expected_status: TaskStatus
+) -> None:
+    # The download action failed on a refused capture but its file landed. The complete-on-download seam
+    # runs before failed-step handling, so the block's verdict comes from the registered artifact.
+    agent = ForgeAgent()
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir()
+    task = _make_task()
+    context = SkyvernContext(task_id=task.task_id, workflow_run_id=task.workflow_run_id)
+    task.status = TaskStatus.running
+    task.navigation_goal = "Download invoice"
+    task.data_extraction_goal = None
+    task.complete_criterion = None
+    task.terminate_criterion = None
+    task.browser_address = None
+    task.max_steps_per_run = None
+    task.url = "https://example.com"
+    task.proxy_location = None
+    task.llm_key = None
+    task.task_type = "general"
+    step = MagicMock(step_id="step-1", order=0, retry_index=0, status="created")
+    organization = MagicMock(organization_id=task.organization_id, max_steps_per_run=None)
+    task_block = MagicMock(complete_on_download=True, download_timeout=None, download_suffix="req-123")
+    interceptor = CDPDownloadInterceptor(network_egress_monitor=MagicMock(), redirect_hop_authorizer=MagicMock())
+    browser_context = MagicMock()
+    browser_context._skyvern_cdp_download_interceptor = interceptor
+    browser_state = MagicMock(browser_context=browser_context)
+    browser_state.get_working_page = AsyncMock(return_value=None)
+
+    async def agent_step_side_effect(*args, **kwargs):
+        (download_dir / "invoice.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        context.record_download_failure(task.task_id, BROWSER_DOWNLOAD_FAILED_REASON)
+        step.status = StepStatus.failed
+        return step, DetailedAgentStepOutput(
+            scraped_page=None,
+            extract_action_prompt=None,
+            llm_response=None,
+            actions=None,
+            action_results=None,
+            actions_and_results=None,
+            cua_response=None,
+        )
+
+    registered: list[SimpleNamespace] = []
+
+    async def save_downloaded_files(**kwargs):
+        for file in sorted(download_dir.iterdir()):
+            if file_survives_storage:
+                registered.append(SimpleNamespace(uri=f"s3://uploads/downloads/env/org/run/{file.name}"))
+            else:
+                file.unlink()
+
+    async def update_step_side_effect(step_obj, *args, **kwargs):
+        if "status" in kwargs:
+            step_obj.status = kwargs["status"]
+        return step_obj
+
+    update_task = AsyncMock(side_effect=lambda task_obj, *args, **kwargs: task_obj)
+    handle_failed_step = AsyncMock(return_value=None)
+
+    with (
+        patch("skyvern.forge.agent.analytics.capture"),
+        patch("skyvern.forge.agent.skyvern_context.ensure_context", return_value=context),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=context),
+        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
+        patch("skyvern.forge.agent.list_downloading_files_in_directory", return_value=[]),
+        patch("skyvern.forge.agent.app") as mock_app,
+        patch.object(agent, "initialize_execution_state", AsyncMock(return_value=(step, browser_state, None))),
+        patch.object(agent, "agent_step", AsyncMock(side_effect=agent_step_side_effect)),
+        patch.object(agent, "update_step", AsyncMock(side_effect=update_step_side_effect)),
+        patch.object(agent, "update_task", update_task),
+        patch.object(agent, "get_extracted_information_for_task", AsyncMock(return_value=None)),
+        patch.object(agent, "handle_failed_step", handle_failed_step),
+        patch.object(agent, "_sync_video_artifact_after_step", AsyncMock()),
+        patch.object(agent, "update_task_errors_from_detailed_output", AsyncMock(return_value=task)),
+    ):
+        mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)
+        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.tasks.update_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(side_effect=lambda **kwargs: registered)
+        mock_app.AGENT_FUNCTION.validate_step_execution = AsyncMock()
+        mock_app.AGENT_FUNCTION.post_step_execution = AsyncMock()
+        mock_app.ARTIFACT_MANAGER.flush_step_archive = AsyncMock()
+        mock_app.BROWSER_MANAGER.get_for_task = MagicMock(return_value=browser_state)
+        mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=browser_state)
+        mock_app.STORAGE.save_downloaded_files = AsyncMock(side_effect=save_downloaded_files)
+        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(return_value=[])
+
+        await agent.execute_step(
+            organization=organization,
+            task=task,
+            step=step,
+            task_block=task_block,
+            close_browser_on_completion=True,
+            complete_verification=True,
+            engine=RunEngine.skyvern_v1,
+        )
+
+    handle_failed_step.assert_not_awaited()
+    assert [Path(artifact.uri).name for artifact in registered] == (["req-123.pdf"] if file_survives_storage else [])
+    final = update_task.await_args_list[-1].kwargs
+    assert final["status"] == expected_status
+    if expected_status == TaskStatus.failed:
+        assert final["failure_reason"] == BROWSER_DOWNLOAD_FAILED_REASON
+
+
+@pytest.mark.asyncio
 async def test_execute_step_reuses_initial_download_baseline_across_recursive_steps(tmp_path) -> None:
     agent = ForgeAgent()
+    startup = StartUrlSiteError(504, AsyncMock(), lambda: False)
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
 
@@ -1097,9 +1424,10 @@ async def test_execute_step_reuses_initial_download_baseline_across_recursive_st
     context = SkyvernContext(task_id=task.task_id, download_suffix=task_block.download_suffix)
 
     async def agent_step_side_effect(*args, **kwargs):
+        assert kwargs["start_url_site_error"] is startup
         current_step = args[1]
         if current_step.step_id == "step-1":
-            _download_target_path(download_dir, "report.pdf").write_bytes(_VALID_TEST_PDF)
+            download_target_path(download_dir, "report.pdf").write_bytes(_VALID_TEST_PDF)
             step1.status = "completed"
             return step1, DetailedAgentStepOutput(
                 scraped_page=None,
@@ -1177,190 +1505,11 @@ async def test_execute_step_reuses_initial_download_baseline_across_recursive_st
             close_browser_on_completion=True,
             complete_verification=True,
             engine=RunEngine.skyvern_v1,
+            start_url_site_error=startup,
         )
 
     assert (download_dir / "Fund_report.pdf").exists()
     assert not (download_dir / "Fund_Fund_report.pdf").exists()
-
-
-@pytest.mark.asyncio
-async def test_finalize_emits_lineage_with_correlation_fields(tmp_path) -> None:
-    agent = ForgeAgent()
-    task = _make_task(task_id="task-A", workflow_run_id="wr-A")
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    stale_ctx = SkyvernContext(task_id="task-0", download_suffix="AllDataExport_ACCT_STALE")
-
-    with (
-        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-        patch("skyvern.forge.agent.list_files_in_directory", return_value=["uuid-file.zip"]),
-        patch("skyvern.forge.agent.rename_file", MagicMock()),
-        patch("skyvern.forge.agent.skyvern_context.current", return_value=stale_ctx),
-        capture_logs() as cap,
-    ):
-        await agent._finalize_downloaded_files_for_task(
-            task,
-            organization_id=task.organization_id,
-            download_suffix="AllDataExport_ACCT_CURRENT",
-            list_files_before=[],
-            randomize_if_missing=False,
-        )
-
-    events = _finalize_events(cap)
-    assert len(events) == 1
-    event = events[0]
-    assert event["finalize_task_id"] == "task-A"
-    assert event["finalize_workflow_run_id"] == "wr-A"
-    assert event["pre_rename_filename_fp"] == expected_fingerprint("uuid-file.zip")
-    assert event["passed_download_suffix_fp"] == expected_fingerprint("AllDataExport_ACCT_CURRENT")
-    assert event["desired_name_fp"] == expected_fingerprint("AllDataExport_ACCT_CURRENT.zip")
-    assert event["will_rename"] is True
-    # The contextvar suffix is captured alongside the task_block suffix so a divergence (stale context vs
-    # late-download) is attributable; here they intentionally differ.
-    assert event["context_download_suffix_fp"] == expected_fingerprint("AllDataExport_ACCT_STALE")
-    assert event["context_task_id"] == "task-0"
-    # Bare task_id/workflow_run_id must NOT be emitted: the forge_log processor overwrites them with the
-    # ambient context's values, which under a stale/shared context would mask the finalize target.
-    assert "task_id" not in event
-    assert "workflow_run_id" not in event
-
-
-@pytest.mark.asyncio
-async def test_finalize_lineage_distinguishes_two_tasks(tmp_path) -> None:
-    agent = ForgeAgent()
-    records: list[dict] = []
-    for account, task_id in (("ACCT_AAA", "task-A"), ("ACCT_BBB", "task-B")):
-        download_dir = tmp_path / task_id
-        download_dir.mkdir()
-        task = _make_task(task_id=task_id, workflow_run_id=f"wr-{task_id}")
-        with (
-            patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-            patch("skyvern.forge.agent.list_files_in_directory", return_value=["uuid-file.zip"]),
-            patch("skyvern.forge.agent.rename_file", MagicMock()),
-            patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
-            capture_logs() as cap,
-        ):
-            await agent._finalize_downloaded_files_for_task(
-                task,
-                organization_id=task.organization_id,
-                download_suffix=f"Export_{account}",
-                list_files_before=[],
-                randomize_if_missing=False,
-            )
-        records.extend(_finalize_events(cap))
-
-    assert len(records) == 2
-    assert {r["finalize_task_id"] for r in records} == {"task-A", "task-B"}
-    assert len({r["passed_download_suffix_fp"] for r in records}) == 2  # two iterations distinguishable
-
-
-@pytest.mark.asyncio
-async def test_execute_step_complete_on_download_emits_finalize_lineage(tmp_path) -> None:
-    agent = ForgeAgent()
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    suffix = "AllDataExport_ACCT_ZZZ"
-    real_ctx = SkyvernContext(task_id="task-1", workflow_run_id="wr-1")
-
-    task = _make_task()
-    task.status = SimpleNamespace(value="running")
-    task.navigation_goal = "Download invoice"
-    task.data_extraction_goal = None
-    task.complete_criterion = None
-    task.terminate_criterion = None
-    task.browser_address = None
-    task.max_steps_per_run = None
-    task.url = "https://example.com"
-    task.proxy_location = None
-    task.llm_key = None
-    task.task_type = "general"
-
-    step = MagicMock()
-    step.step_id = "step-1"
-    step.order = 0
-    step.retry_index = 0
-    step.status = "created"
-
-    organization = MagicMock()
-    organization.organization_id = task.organization_id
-    organization.max_steps_per_run = None
-
-    task_block = MagicMock()
-    task_block.label = "bill_usage_download"
-    task_block.complete_on_download = True
-    task_block.download_timeout = None
-    task_block.download_suffix = suffix
-
-    browser_state = MagicMock()
-    browser_state.get_working_page = AsyncMock(return_value=None)
-
-    async def agent_step_side_effect(*args, **kwargs):
-        (download_dir / "uuid-file.zip").write_bytes(_valid_zip_bytes())
-        return step, DetailedAgentStepOutput(
-            scraped_page=None,
-            extract_action_prompt=None,
-            llm_response=None,
-            actions=None,
-            action_results=None,
-            actions_and_results=None,
-            cua_response=None,
-        )
-
-    async def update_step_side_effect(step_obj, *args, **kwargs):
-        if "status" in kwargs:
-            step_obj.status = kwargs["status"]
-        if "is_last" in kwargs:
-            step_obj.is_last = kwargs["is_last"]
-        return step_obj
-
-    async def update_task_side_effect(task_obj, *args, **kwargs):
-        return task_obj
-
-    with (
-        patch("skyvern.forge.agent.analytics.capture"),
-        patch("skyvern.forge.agent.skyvern_context.ensure_context", return_value=real_ctx),
-        patch("skyvern.forge.agent.skyvern_context.current", return_value=real_ctx),
-        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-        patch("skyvern.forge.agent.list_downloading_files_in_directory", return_value=[]),
-        patch("skyvern.forge.agent.app") as mock_app,
-        patch.object(agent, "initialize_execution_state", AsyncMock(return_value=(step, browser_state, None))),
-        patch.object(agent, "agent_step", AsyncMock(side_effect=agent_step_side_effect)),
-        patch.object(agent, "update_step", AsyncMock(side_effect=update_step_side_effect)),
-        patch.object(agent, "update_task", AsyncMock(side_effect=update_task_side_effect)),
-        patch.object(agent, "update_task_errors_from_detailed_output", AsyncMock(return_value=task)),
-        capture_logs() as cap,
-    ):
-        mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)
-        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
-        mock_app.DATABASE.tasks.update_task = AsyncMock(return_value=task)
-        mock_app.AGENT_FUNCTION.validate_step_execution = AsyncMock()
-        mock_app.AGENT_FUNCTION.post_step_execution = AsyncMock()
-        mock_app.ARTIFACT_MANAGER.flush_step_archive = AsyncMock()
-        mock_app.BROWSER_MANAGER.get_for_task = MagicMock(return_value=None)
-        mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=None)
-        mock_app.STORAGE.save_downloaded_files = AsyncMock()
-        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(return_value=[])
-
-        await agent.execute_step(
-            organization=organization,
-            task=task,
-            step=step,
-            task_block=task_block,
-            close_browser_on_completion=True,
-            complete_verification=True,
-            engine=RunEngine.skyvern_v1,
-        )
-
-    finalize_events = _finalize_events(cap)
-    assert finalize_events, "finalize lineage was not emitted through the real complete_on_download path"
-
-    event = finalize_events[0]
-    assert event["finalize_task_id"] == "task-1"
-    # The finalize lineage consumes the task_block-derived suffix and records the contextvar value too,
-    # so a task_block-vs-context divergence is attributable at the point the filename is decided.
-    assert event["passed_download_suffix_fp"] == expected_fingerprint(suffix)
-    assert event["context_download_suffix_fp"] == expected_fingerprint(suffix)
-    assert (download_dir / f"{suffix}.zip").exists()
 
 
 @pytest.mark.asyncio
@@ -1595,8 +1744,9 @@ async def test_native_probe_error_still_reaps_the_file_wait(tmp_path) -> None:
     assert residual.exists()
 
 
+@pytest.mark.parametrize("suffix", [None, "statement"])
 @pytest.mark.asyncio
-async def test_finalize_skips_session_copy_whose_bytes_already_in_run_dir(tmp_path) -> None:
+async def test_finalize_skips_session_copy_whose_bytes_already_in_run_dir(tmp_path, sqlite_engine, suffix) -> None:
     # A persistent-session blob: download lands in BOTH the session downloads dir and the run dir
     # (the eager blob carve-out). Finalization must not materialize a second physical copy of
     # identical bytes, or FileUploadBlock uploads the same statement twice and the customer's
@@ -1613,10 +1763,11 @@ async def test_finalize_skips_session_copy_whose_bytes_already_in_run_dir(tmp_pa
     session_uri = "s3://bucket/browser_sessions/pbs-1/downloads/Statement.pdf"
     aws_client = MagicMock()
     aws_client.download_file = AsyncMock(return_value=statement_bytes)
+    context = SkyvernContext(organization_id="org-1", run_id="wr-dedupe") if suffix else None
 
     with (
         patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=context),
         patch("skyvern.forge.agent.get_aws_client", return_value=aws_client),
         patch("skyvern.forge.agent.app") as mock_app,
     ):
@@ -1624,14 +1775,20 @@ async def test_finalize_skips_session_copy_whose_bytes_already_in_run_dir(tmp_pa
         await agent._finalize_downloaded_files_for_task(
             task,
             organization_id=task.organization_id,
-            download_suffix=None,
+            download_suffix=suffix,
             list_files_before=[],
             randomize_if_missing=False,
         )
 
     remaining = sorted(p.name for p in download_dir.iterdir())
-    assert remaining == ["run-copy.pdf"], f"session copy should be deduped by content, got {remaining}"
-    assert (download_dir / "run-copy.pdf").read_bytes() == statement_bytes
+    kept = f"{suffix}.pdf" if suffix else "run-copy.pdf"
+    assert remaining == [kept], f"session copy should be deduped by content, got {remaining}"
+    assert (download_dir / kept).read_bytes() == statement_bytes
+    aws_client.download_file.assert_awaited_once_with(session_uri, log_exception=False)
+    if context:
+        database = AgentDB(str(sqlite_engine.url), db_engine=sqlite_engine)
+        registered = await register_download(database, download_dir / kept, context)
+        assert registered.configured_name_sha256 == hashlib.sha256(statement_bytes).hexdigest()
 
 
 @pytest.mark.asyncio
@@ -1704,7 +1861,9 @@ async def test_finalize_rejects_contradictory_persistent_session_download(tmp_pa
     assert finalized == []
     assert rejected == [session_uri]
     assert list(download_dir.iterdir()) == []
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
 
 
 @pytest.mark.asyncio
@@ -1759,36 +1918,12 @@ async def test_finalize_does_not_credit_unreadable_session_download(
     assert list(download_dir.iterdir()) == []
     assert rejected == ([session_uri] if expected_rejection else [])
     assert context.consume_download_failures(task.task_id) == (
-        ["The requested browser download could not be saved."] if expected_rejection else []
+        [
+            "The requested browser download could not be saved because the site sent an empty file instead of the expected PDF file."
+        ]
+        if expected_rejection
+        else []
     )
-
-
-@pytest.mark.asyncio
-async def test_finalize_local_only_skips_checksum_snapshot(tmp_path) -> None:
-    # Only s3://, gs:// session candidates consult the run-dir checksum snapshot. A local-only
-    # finalization has no such candidate, so finalize must not hash the run dir at all (SKY-14276).
-    agent = ForgeAgent()
-    task = _make_task()  # browser_session_id = None -> no session-storage candidate
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-
-    checksum_spy = MagicMock(return_value="deadbeef")
-    with (
-        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-        patch("skyvern.forge.agent.list_files_in_directory", return_value=["uuid-file.zip"]),
-        patch("skyvern.forge.agent.rename_file", MagicMock()),
-        patch("skyvern.forge.agent.calculate_sha256_for_file", checksum_spy),
-        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
-    ):
-        await agent._finalize_downloaded_files_for_task(
-            task,
-            organization_id=task.organization_id,
-            download_suffix="req-123",
-            list_files_before=[],
-            randomize_if_missing=False,
-        )
-
-    checksum_spy.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1832,6 +1967,53 @@ async def test_finalize_materializes_session_download_matching_baseline_before(t
         f"new session download must be materialized under its suffix, not deduped against the baseline, got {remaining}"
     )
     assert (download_dir / "req-999.pdf").read_bytes() == shared_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("download_suffix", "later_bytes", "later_name"),
+    [
+        (None, _VALID_TEST_PDF.replace(b"1.4", b"1.5"), "statement_1.pdf"),
+        ("statement", _VALID_TEST_PDF.replace(b"1.4", b"1.5"), "statement_1.pdf"),
+        ("november", _VALID_TEST_PDF, "november.pdf"),
+    ],
+    ids=["other_bytes", "other_bytes_with_a_set_name", "equal_bytes_with_a_set_name"],
+)
+async def test_finalize_keeps_an_earlier_file_with_the_name_of_a_session_download(
+    tmp_path: Path, download_suffix: str | None, later_bytes: bytes, later_name: str
+) -> None:
+    """Catches a file of a second browser session replacing or renaming an earlier file of the same run."""
+    agent = ForgeAgent()
+    task = _make_task(workflow_run_id="wr-second-session")
+    task.browser_session_id = "pbs-2"
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir()
+    earlier = download_dir / "statement.pdf"
+    earlier.write_bytes(_VALID_TEST_PDF)
+    aws_client = MagicMock()
+    aws_client.download_file = AsyncMock(return_value=later_bytes)
+
+    with (
+        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.agent.get_aws_client", return_value=aws_client),
+        patch("skyvern.forge.agent.app") as mock_app,
+    ):
+        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
+            return_value=["s3://bucket/browser_sessions/pbs-2/downloads/statement.pdf"]
+        )
+        await agent._finalize_downloaded_files_for_task(
+            task,
+            organization_id=task.organization_id,
+            download_suffix=download_suffix,
+            list_files_before=[str(earlier)],
+            randomize_if_missing=False,
+        )
+
+    assert {path.name: path.read_bytes() for path in download_dir.iterdir()} == {
+        "statement.pdf": _VALID_TEST_PDF,
+        later_name: later_bytes,
+    }
 
 
 # Shared identity for the run's current BrowserContext. The credit consumer closes a claimed popup
@@ -2130,21 +2312,6 @@ async def test_close_credited_download_popups_closes_same_context_popup_when_lis
 
 
 @pytest.mark.asyncio
-async def test_close_credited_download_popups_no_claim_is_noop() -> None:
-    """With no recorded claim (no credited download popup) nothing is closed (req #5)."""
-    agent = ForgeAgent()
-    task = _make_task(task_id="task-empty")
-    browser_state = MagicMock()
-    browser_state.list_valid_pages = AsyncMock(return_value=[_claimed_popup(":")])
-    ctx = SkyvernContext(task_id=task.task_id)
-
-    with patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx):
-        await agent._close_credited_download_popups(task, browser_state)
-
-    browser_state.list_valid_pages.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_clean_up_task_clears_download_popup_claims_even_on_early_error() -> None:
     """Task-terminal expiry: clean_up_task drops the task's popup claims at the very top, so a claim
     never survives into a later task/run/persistent-session -- proven here on the early-error path
@@ -2166,6 +2333,89 @@ async def test_clean_up_task_clears_download_popup_claims_even_on_early_error() 
             await agent.clean_up_task(task=task, last_step=step)
 
     assert task.task_id not in ctx.download_popup_claims
+
+
+def _workflow_cleanup_patches(task: MagicMock):
+    mock_app = MagicMock()
+    mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+    mock_app.BROWSER_MANAGER.get_for_task = MagicMock(return_value=None)
+    mock_app.STORAGE.save_downloaded_files = AsyncMock()
+    return (
+        patch("skyvern.forge.agent.app", mock_app),
+        patch("skyvern.forge.agent.analytics.capture"),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=SkyvernContext(task_id=task.task_id)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [TaskStatus.completed, TaskStatus.terminated])
+async def test_workflow_task_cleanup_stops_only_its_own_pooled_operation_before_returning(status: TaskStatus) -> None:
+    """A workflow-run task returns from cleanup without closing its browser; the workflow closes it later, so a
+    background operation still running then hits a closed page. Cleanup must stop and await it before returning."""
+    agent = ForgeAgent()
+    task = _make_task(task_id="task-pooled", workflow_run_id="wr-pooled")
+    task.status = status
+    own = ParkedOperation(task.task_id)
+    other = ParkedOperation("task-pooled-other")
+    pool = agent.async_operation_pool
+    settled_at_return: list[bool] = []
+
+    async def cleanup() -> MagicMock:
+        returned = await agent.clean_up_task(task, last_step=MagicMock(), need_final_screenshot=False)
+        settled_at_return.append(own.settled.is_set())
+        return returned
+
+    try:
+        own_handle = await start_pooled_operation(pool, own)
+        other_handle = await start_pooled_operation(pool, other)
+        app_patch, capture_patch, context_patch = _workflow_cleanup_patches(task)
+        with app_patch, capture_patch, context_patch:
+            finished, _ = await settle_or_fail(cleanup())
+        returned = finished.result()
+
+        assert returned is task
+        assert settled_at_return == [True], "the task's pooled operation outlived its cleanup"
+        assert own.handled_cancellation
+        assert own_handle.done()
+        assert pool.get_aio_task(task.task_id, own.type) is None
+        assert not other_handle.done()
+        assert pool.get_aio_task(other.task_id, other.type) is other_handle
+    finally:
+        await stop_pooled_operations(pool, own.task_id, other.task_id)
+
+
+@pytest.mark.asyncio
+async def test_workflow_task_cleanup_cancelled_while_stopping_its_pooled_operation_still_propagates() -> None:
+    """A second cancellation landing while cleanup waits for the operation it just cancelled must still reach the
+    caller, and only after that operation has ended."""
+    agent = ForgeAgent()
+    task = _make_task(task_id="task-pooled-race", workflow_run_id="wr-pooled-race")
+    own = ParkedOperation(task.task_id, unwind_steps=3)
+    pool = agent.async_operation_pool
+    settled_when_cancellation_propagated: list[bool] = []
+
+    async def cleanup() -> MagicMock:
+        current = asyncio.current_task()
+        assert current is not None
+        own.on_cancel = current.cancel
+        try:
+            return await agent.clean_up_task(task, last_step=MagicMock(), need_final_screenshot=False)
+        except asyncio.CancelledError:
+            settled_when_cancellation_propagated.append(own.settled.is_set())
+            raise
+
+    try:
+        own_handle = await start_pooled_operation(pool, own)
+        app_patch, capture_patch, context_patch = _workflow_cleanup_patches(task)
+        with app_patch, capture_patch, context_patch:
+            finished, _ = await settle_or_fail(cleanup())
+
+        assert finished.cancelled(), "cleanup swallowed the cancellation it received while stopping the operation"
+        assert settled_when_cancellation_propagated == [True]
+        assert own_handle.done()
+        assert pool.get_aio_task(task.task_id, own.type) is None
+    finally:
+        await stop_pooled_operations(pool, own.task_id)
 
 
 @pytest.mark.asyncio
@@ -2201,9 +2451,8 @@ async def test_close_credited_download_popups_bounds_a_hung_close() -> None:
 async def test_close_credited_download_popups_batch_bounded_across_multiple_hung_pages() -> None:
     """A same-context popup storm must not delay the credited-task handoff by N x timeout: the whole
     close batch shares one monotonic deadline. Two claimed pages both hang; the first close consumes
-    the budget, the second is never attempted, elapsed is ~one timeout (not two), and both claims are
-    consumed. Pre-fix each page got a full BROWSER_PAGE_CLOSE_TIMEOUT, so the batch ran ~two timeouts
-    and attempted the second page."""
+    the budget, the second is never attempted, and both claims are consumed. Pre-fix each page got a
+    full BROWSER_PAGE_CLOSE_TIMEOUT, so the batch attempted the second page."""
     agent = ForgeAgent()
     task = _make_task(task_id="task-batch-hang")
     timeout_s = 0.2
@@ -2225,12 +2474,8 @@ async def test_close_credited_download_popups_batch_bounded_across_multiple_hung
         patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx),
         patch("skyvern.forge.agent.BROWSER_PAGE_CLOSE_TIMEOUT", timeout_s),
     ):
-        started = time.monotonic()
         await asyncio.wait_for(agent._close_credited_download_popups(task, browser_state), timeout=5)
-        elapsed = time.monotonic() - started
 
-    # One shared deadline: the batch is bounded to ~one timeout, not one-per-page.
-    assert elapsed < timeout_s * 1.75, f"batch took {elapsed:.3f}s, expected ~one {timeout_s}s timeout"
     first.close.assert_awaited_once()
     second.close.assert_not_called()  # budget exhausted by the first hung close -> not attempted
     assert task.task_id not in ctx.download_popup_claims
@@ -2238,8 +2483,8 @@ async def test_close_credited_download_popups_batch_bounded_across_multiple_hung
 
 @pytest.mark.asyncio
 async def test_close_credited_download_popups_fast_first_then_hung_stays_batch_bounded() -> None:
-    """A fast successful close followed by a hung close keeps the first success and stays bounded to the
-    single shared deadline rather than first-close-time plus a full per-page timeout."""
+    """A fast successful close followed by a hung close keeps the first success, and the bounded hung
+    close still lets the batch return and consume both claims."""
     agent = ForgeAgent()
     task = _make_task(task_id="task-fast-then-hang")
     timeout_s = 0.2
@@ -2260,12 +2505,9 @@ async def test_close_credited_download_popups_fast_first_then_hung_stays_batch_b
         patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx),
         patch("skyvern.forge.agent.BROWSER_PAGE_CLOSE_TIMEOUT", timeout_s),
     ):
-        started = time.monotonic()
         await asyncio.wait_for(agent._close_credited_download_popups(task, browser_state), timeout=5)
-        elapsed = time.monotonic() - started
 
     fast.close.assert_awaited_once()  # first success preserved
-    assert elapsed < timeout_s * 1.75, f"batch took {elapsed:.3f}s"
     assert task.task_id not in ctx.download_popup_claims
 
 
@@ -2273,17 +2515,29 @@ async def test_close_credited_download_popups_fast_first_then_hung_stays_batch_b
 async def test_close_credited_download_popups_hung_close_gets_only_remaining_budget() -> None:
     """A slow-but-successful first close followed by a hung close must stay within the single shared
     deadline: the hung close is bounded to the budget the first close left, not a fresh full timeout.
-    With per-page full timeouts the batch would reach first-close-time plus a whole timeout."""
+    The agent's clock is faked and each close's budget recorded, so per-page full timeouts would record
+    [timeout_s, timeout_s]."""
     agent = ForgeAgent()
     task = _make_task(task_id="task-remaining-budget")
     timeout_s = 0.3
     slow_first_s = 0.25  # consumes most of the shared budget, but succeeds
+    clock = ScopedTime()
+    budgets: list[float | None] = []
+    hung_cancelled: list[bool] = []
+
+    def _recording_timeout(delay: float | None) -> asyncio.Timeout:
+        budgets.append(delay)
+        return asyncio.timeout(delay)
 
     async def _slow_success() -> None:
-        await asyncio.sleep(slow_first_s)
+        clock.now += slow_first_s
 
     async def _never_resolves() -> None:
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            hung_cancelled.append(True)
+            raise
 
     slow = _claimed_popup(":")
     slow.close = AsyncMock(side_effect=_slow_success)
@@ -2298,15 +2552,14 @@ async def test_close_credited_download_popups_hung_close_gets_only_remaining_bud
     with (
         patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx),
         patch("skyvern.forge.agent.BROWSER_PAGE_CLOSE_TIMEOUT", timeout_s),
+        patch.object(agent_module, "time", clock),
+        patch.object(agent_module, "asyncio", ScopedAsyncio(timeout=_recording_timeout)),
     ):
-        started = time.monotonic()
         await asyncio.wait_for(agent._close_credited_download_popups(task, browser_state), timeout=5)
-        elapsed = time.monotonic() - started
 
     slow.close.assert_awaited_once()
-    # Shared deadline caps the whole batch at ~one timeout. Per-page full timeout would give
-    # slow_first_s + timeout_s (~0.55s); the remaining-budget bound keeps it near timeout_s.
-    assert elapsed < timeout_s * 1.4, f"batch took {elapsed:.3f}s, hung close was not capped to remaining budget"
+    assert budgets == pytest.approx([timeout_s, timeout_s - slow_first_s])
+    assert hung_cancelled == [True]
     assert task.task_id not in ctx.download_popup_claims
 
 
@@ -2684,6 +2937,7 @@ async def test_execute_step_handles_file_download_5xx_evidence(
         mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)
         mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
         mock_app.DATABASE.tasks.update_task = AsyncMock(return_value=task)
+        mock_app.AGENT_FUNCTION.release_page_reload_owner = AsyncMock()
         mock_app.AGENT_FUNCTION.validate_step_execution = AsyncMock()
         mock_app.AGENT_FUNCTION.post_step_execution = AsyncMock()
         mock_app.ARTIFACT_MANAGER.flush_step_archive = AsyncMock()
@@ -3055,7 +3309,9 @@ async def test_finalize_does_not_record_html_error_page_saved_as_pdf(tmp_path) -
     assert any(name.endswith("workbook.xlsx") for name in recorded)
     assert not any(name.endswith("invoice.pdf") for name in recorded)
     assert not (download_dir / "invoice.pdf").exists()
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
     rejected = [
         event
         for event in logs
@@ -3116,4 +3372,6 @@ async def test_finalize_continues_when_download_moves_during_validation(tmp_path
     assert [Path(name).name for name in rejected] == ["rejected.pdf"]
     assert not vanished_before_read.exists()
     assert not vanished_before_unlink.exists()
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]

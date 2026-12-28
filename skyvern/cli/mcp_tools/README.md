@@ -96,6 +96,9 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 ### Tabs & Frames
 `skyvern_tab_new`, `skyvern_tab_list`, `skyvern_tab_switch`, `skyvern_tab_close`, `skyvern_tab_wait_for_new`, `skyvern_frame_list`, `skyvern_frame_switch`, `skyvern_frame_main`
 
+In extension mode, `skyvern_tab_close(hand_back=True)` gives the tab back to the user and leaves it open in Chrome.
+The default, `hand_back=False`, asks Chrome to close the tab.
+
 ### Network & Console Inspection
 `skyvern_console_messages`, `skyvern_network_requests`, `skyvern_network_request_detail`, `skyvern_network_route`, `skyvern_network_unroute`, `skyvern_get_errors`, `skyvern_har_start`, `skyvern_har_stop`, `skyvern_handle_dialog`
 
@@ -109,10 +112,13 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 `skyvern_block_schema`, `skyvern_block_validate` -- 23 block types for multi-step automations.
 
 ### Cached Scripts
-`skyvern_script_list_for_workflow`, `skyvern_script_get_code`, `skyvern_script_versions`, `skyvern_script_deploy`, `skyvern_script_fallback_episodes`
+`skyvern_script_list_for_workflow`, `skyvern_script_get_code`, `skyvern_script_versions`, `skyvern_script_fallback_episodes`
 
 ### Organization
 `skyvern_folder_create`, `skyvern_folder_list`, `skyvern_folder_get`, `skyvern_folder_update`, `skyvern_folder_delete`
+
+### Findings
+`skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then mute, unmute, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
 
 ### Feedback
 

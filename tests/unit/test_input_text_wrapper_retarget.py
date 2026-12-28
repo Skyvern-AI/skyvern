@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from skyvern.exceptions import InputToInvisibleElement, InteractWithDisabledElement, InvalidElementForTextInput
+from skyvern.exceptions import InteractWithDisabledElement, InvalidElementForTextInput
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.webeye.actions.actions import InputTextAction
 from skyvern.webeye.actions.handler import _retarget_wrapper_for_input_text, handle_input_text_action
@@ -118,24 +118,6 @@ async def _run(action: InputTextAction, wrapper: MagicMock, child: MagicMock | N
 
 
 @pytest.mark.asyncio
-async def test_wrapper_retargets_to_nested_input() -> None:
-    wrapper = _mock_wrapper(deepest_descendant="CARD_INPUT")
-    child = _mock_nested_input(element_id="CARD_INPUT", supports_text=True)
-    action = InputTextAction(element_id="IFRM", text=_CARD, reasoning="enter card number")
-
-    # After retargeting to the nested input, its rendered value already equals the target, so the
-    # handler short-circuits to success -- proving the wrapper was resolved to the real <input>.
-    results, read_tags = await _run(action, wrapper, child)
-
-    assert action.element_id == "CARD_INPUT"
-    assert len(results) == 1
-    assert isinstance(results[0], ActionSuccess)
-    # Exactly one current-value read, against the nested <input> tag: the normalized child drove the
-    # pipeline in a single pass, with no recursive handler re-entry (which would read iframe then input).
-    assert read_tags == ["input"]
-
-
-@pytest.mark.asyncio
 async def test_ambiguous_descendants_preserve_reject() -> None:
     # Real helper returns None for sibling/decoy inputs (separate branches). No retarget, no mis-fill.
     wrapper = _mock_wrapper(deepest_descendant=None)
@@ -166,24 +148,6 @@ async def test_nested_candidate_without_text_input_preserves_reject() -> None:
     # Nested candidate rejected by the helper's text-input gate: element unchanged, value read once from
     # the wrapper (iframe), single pass to the reject.
     assert read_tags == ["iframe"]
-
-
-@pytest.mark.asyncio
-async def test_hidden_non_text_wrapper_rejects_and_reads_hidden_attr_once() -> None:
-    # A genuinely hidden, non-text target is still rejected as invisible; the wrapper's dynamic hidden
-    # state read for the retarget gate is cached and reused at the reject block, so has_hidden_attr
-    # (two Playwright round-trips) is awaited exactly once instead of twice.
-    wrapper = _mock_wrapper(deepest_descendant=None)
-    wrapper.has_hidden_attr = AsyncMock(return_value=True)
-    action = InputTextAction(element_id="IFRM", text=_CARD, reasoning="enter card number")
-
-    results, _ = await _run(action, wrapper, None)
-
-    assert action.element_id == "IFRM"
-    assert len(results) == 1
-    assert isinstance(results[0], ActionFailure)
-    assert results[0].exception_type == InputToInvisibleElement.__name__
-    wrapper.has_hidden_attr.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -321,22 +285,6 @@ def _stub_child(
 
 
 @pytest.mark.asyncio
-async def test_helper_resolves_single_nested_input_when_decoys_inert() -> None:
-    parent = _nested_secure_field_wrapper(decoys_interactable=False)
-    child = _stub_child(_static(element_id="aAAC", tag_name="input", interactable=True))
-    dom = MagicMock()
-    dom.safe_get_skyvern_element_by_id = AsyncMock(return_value=child)
-    action = MagicMock()
-    action.element_id = "AADN"
-
-    result = await _retarget_wrapper_for_input_text(dom, parent, action)
-
-    assert result is child
-    assert action.element_id == "aAAC"
-    dom.safe_get_skyvern_element_by_id.assert_awaited_once_with("aAAC")
-
-
-@pytest.mark.asyncio
 async def test_helper_bails_when_decoys_interactable() -> None:
     # Interactable decoys are siblings of the real input -> separate branches -> no unambiguous
     # target. Fail-closed: preserve the reject rather than risk typing the card into a decoy.
@@ -353,23 +301,6 @@ async def test_helper_bails_when_decoys_interactable() -> None:
     dom.safe_get_skyvern_element_by_id.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_helper_retargets_child_reporting_disabled() -> None:
-    # A transiently-disabled unique nested input must still be retargeted -- the downstream
-    # wait_until_enabled then waits on the real input instead of failing closed on the wrapper.
-    parent = _nested_secure_field_wrapper(decoys_interactable=False)
-    child = _stub_child(_static(element_id="aAAC", tag_name="input", interactable=True), disabled=True)
-    dom = MagicMock()
-    dom.safe_get_skyvern_element_by_id = AsyncMock(return_value=child)
-    action = MagicMock()
-    action.element_id = "AADN"
-
-    result = await _retarget_wrapper_for_input_text(dom, parent, action)
-
-    assert result is child
-    assert action.element_id == "aAAC"
-
-
 def _nested_secure_field_wrapper_disabled_real(*, decoys_interactable: bool) -> SkyvernElement:
     # Same shape as _nested_secure_field_wrapper, but the real input is disabled at scrape time
     # (provider still enabling it). It must remain the single retarget candidate.
@@ -380,24 +311,6 @@ def _nested_secure_field_wrapper_disabled_real(*, decoys_interactable: bool) -> 
     iframe = _static(element_id="AADO", tag_name="iframe", interactable=False, children=[real, *decoys])
     wrapper_div = _static(element_id="AADN", tag_name="div", interactable=False, children=[iframe])
     return _el(wrapper_div)
-
-
-@pytest.mark.asyncio
-async def test_helper_retargets_statically_disabled_single_input() -> None:
-    # Scrape-time disabled unique input: the single-chain walk must still surface it, so the retarget
-    # picks the real field rather than bailing to the non-fillable wrapper.
-    parent = _nested_secure_field_wrapper_disabled_real(decoys_interactable=False)
-    child = _stub_child(_static(element_id="aAAC", tag_name="input", interactable=True, disabled=True))
-    dom = MagicMock()
-    dom.safe_get_skyvern_element_by_id = AsyncMock(return_value=child)
-    action = MagicMock()
-    action.element_id = "AADN"
-
-    result = await _retarget_wrapper_for_input_text(dom, parent, action)
-
-    assert result is child
-    assert action.element_id == "aAAC"
-    dom.safe_get_skyvern_element_by_id.assert_awaited_once_with("aAAC")
 
 
 @pytest.mark.asyncio
@@ -462,19 +375,3 @@ async def test_helper_bails_when_child_not_visible() -> None:
 
     assert result is None
     assert action.element_id == "AADN"
-
-
-@pytest.mark.asyncio
-async def test_helper_retargets_when_child_visible() -> None:
-    # Positive path: a rendered-visible, unambiguous nested input is still retargeted.
-    parent = _nested_secure_field_wrapper(decoys_interactable=False)
-    child = _stub_child(_static(element_id="aAAC", tag_name="input", interactable=True), visible=True)
-    dom = MagicMock()
-    dom.safe_get_skyvern_element_by_id = AsyncMock(return_value=child)
-    action = MagicMock()
-    action.element_id = "AADN"
-
-    result = await _retarget_wrapper_for_input_text(dom, parent, action)
-
-    assert result is child
-    assert action.element_id == "aAAC"

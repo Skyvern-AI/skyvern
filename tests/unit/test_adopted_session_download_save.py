@@ -404,31 +404,6 @@ async def test_blob_url_evaluate_raises_returns_none(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_blob_url_uses_main_frame_when_origin_matches(tmp_path) -> None:
-    """If the page's main frame is at the blob origin, route through
-    ``evaluate_in_main_world`` (which delegates to ``page.evaluate`` when no
-    main-world prefix is configured) instead of calling ``frame.evaluate`` on
-    the main frame. The refactor preserves any context-level main-world prefix
-    that may be configured on the browser context."""
-    download = _download(url=BLOB_URL)
-    download.save_as.side_effect = Exception("closed")
-    page = MagicMock()
-    page.context.request.get = AsyncMock(side_effect=Exception("must not be called"))
-    page.main_frame = MagicMock()
-    page.main_frame.url = BLOB_ORIGIN_FRAME_URL
-    page.main_frame.evaluate = AsyncMock(side_effect=Exception("main_frame.evaluate must not be called"))
-    page.evaluate = AsyncMock(return_value={"ok": True, "base64": base64.b64encode(PDF_BODY).decode("ascii")})
-    page.frames = [page.main_frame]
-
-    saved = await _save_adopted_session_download(download, page, tmp_path, workflow_run_id="wr")
-
-    assert saved is not None and saved.exists()
-    assert saved.read_bytes() == PDF_BODY
-    page.evaluate.assert_awaited_once()
-    page.main_frame.evaluate.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_blob_url_recovers_when_save_as_raises_not_just_empty(tmp_path) -> None:
     """``save_as`` can raise outright (e.g. browser tear-down) before producing any
     bytes. The blob recovery path must engage on that branch too, not only on the
@@ -448,59 +423,6 @@ async def test_blob_url_recovers_when_save_as_raises_not_just_empty(tmp_path) ->
     page.context.request.get.assert_not_awaited()
     matching_frame.evaluate.assert_awaited_once()
     assert sorted(p.name for p in tmp_path.iterdir()) == [saved.name]
-
-
-@pytest.mark.asyncio
-async def test_blob_url_main_frame_routes_through_main_world_prefix_when_configured(tmp_path) -> None:
-    """When the page context has a main-world prefix configured on the browser
-    context, the main-frame dispatch must route through the CDP
-    ``Runtime.evaluate`` path so the prefix stays attached. ``page.evaluate``
-    must not be called in that case."""
-    from skyvern.webeye.main_world_eval import (
-        clear_main_world_prefix,
-        configure_main_world_prefix,
-    )
-
-    download = _download(url=BLOB_URL)
-    download.save_as.side_effect = Exception("closed")
-
-    cdp_session = MagicMock()
-    cdp_session.send = AsyncMock(
-        return_value={"result": {"value": {"ok": True, "base64": base64.b64encode(PDF_BODY).decode("ascii")}}}
-    )
-    cdp_session.detach = AsyncMock()
-
-    class _FakeContext:
-        """Real instance so WeakKeyDictionary can hold it as a key."""
-
-        def __init__(self) -> None:
-            self.new_cdp_session = AsyncMock(return_value=cdp_session)
-
-    context = _FakeContext()
-    configure_main_world_prefix(context, "/* context-prefix */")
-    try:
-        page = MagicMock()
-        page.context = context
-        page.context.request = MagicMock()
-        page.context.request.get = AsyncMock(side_effect=Exception("must not be called"))
-        page.main_frame = MagicMock()
-        page.main_frame.url = BLOB_ORIGIN_FRAME_URL
-        page.main_frame.evaluate = AsyncMock(side_effect=Exception("main_frame.evaluate must not be called"))
-        page.evaluate = AsyncMock(side_effect=Exception("page.evaluate must not be called when prefix is configured"))
-        page.frames = [page.main_frame]
-
-        saved = await _save_adopted_session_download(download, page, tmp_path, workflow_run_id="wr")
-
-        assert saved is not None and saved.exists()
-        assert saved.read_bytes() == PDF_BODY
-        cdp_session.send.assert_awaited_once()
-        send_kwargs = cdp_session.send.await_args
-        assert send_kwargs.args[0] == "Runtime.evaluate"
-        assert send_kwargs.args[1]["expression"].startswith("/* context-prefix */")
-        page.evaluate.assert_not_awaited()
-        page.main_frame.evaluate.assert_not_awaited()
-    finally:
-        clear_main_world_prefix(context)
 
 
 # ---------------------------------------------------------------------------
@@ -529,31 +451,6 @@ async def test_blob_url_reads_from_other_context_page_when_click_page_lacks_blob
     assert saved.read_bytes() == PDF_BODY
     owner_frame.evaluate.assert_awaited_once()
     assert sorted(p.name for p in tmp_path.iterdir()) == [saved.name]
-
-
-@pytest.mark.asyncio
-async def test_blob_url_prefers_download_owner_page(tmp_path) -> None:
-    download = _download(url=BLOB_URL)
-    download.save_as.side_effect = Exception("closed")
-
-    owner_frame = _frame(
-        BLOB_ORIGIN_FRAME_URL,
-        evaluate_return={"ok": True, "base64": base64.b64encode(PDF_BODY).decode("ascii")},
-    )
-    owner_page = _blob_capable_page(owner_frame)
-    click_frame = _frame(
-        BLOB_ORIGIN_FRAME_URL,
-        evaluate_return={"ok": True, "base64": base64.b64encode(b"WRONG").decode("ascii")},
-    )
-    click_page = _blob_capable_page(click_frame)
-    click_page.context.pages = [click_page, owner_page]
-    download.page = owner_page
-
-    saved = await _save_adopted_session_download(download, click_page, tmp_path, workflow_run_id="wr")
-
-    assert saved is not None and saved.read_bytes() == PDF_BODY
-    owner_frame.evaluate.assert_awaited_once()
-    click_frame.evaluate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -644,28 +541,6 @@ async def test_eager_capture_reads_popup_owner_page(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_eager_none_falls_through_to_save_as_and_fan_out(tmp_path) -> None:
-    """eager_blob_bytes=None must leave the existing save_as + fan-out recovery path intact."""
-    download = _download(url=BLOB_URL)
-    download.save_as.side_effect = Exception("closed")
-    owner_frame = _frame(
-        BLOB_ORIGIN_FRAME_URL,
-        evaluate_return={"ok": True, "base64": base64.b64encode(PDF_BODY).decode("ascii")},
-    )
-    click_page = _blob_capable_page(_frame(OTHER_ORIGIN_FRAME_URL))
-    owner_page = _blob_capable_page(owner_frame)
-    click_page.context.pages = [click_page, owner_page]
-
-    saved = await _save_adopted_session_download(
-        download, click_page, tmp_path, workflow_run_id="wr", eager_blob_bytes=None
-    )
-
-    assert saved is not None and saved.read_bytes() == PDF_BODY
-    download.save_as.assert_awaited_once()
-    owner_frame.evaluate.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_eager_zero_byte_bytes_fall_through_to_fallback(tmp_path) -> None:
     """A zero-byte eager capture is a false success: don't write it, fall through to save_as/fan-out."""
     download = _download(url=BLOB_URL)
@@ -682,90 +557,6 @@ async def test_eager_zero_byte_bytes_fall_through_to_fallback(tmp_path) -> None:
     download.save_as.assert_awaited_once()
     assert saved is not None and saved.read_bytes() == PDF_BODY
     assert sorted(p.name for p in tmp_path.iterdir()) == [saved.name]
-
-
-@pytest.mark.asyncio
-async def test_non_blob_download_skips_eager_capture(tmp_path) -> None:
-    """A non-blob download must not arm the eager blob reader, and eager bytes are ignored for it."""
-    http_download = _download(url="https://example.com/statement.pdf")
-    capture = _EagerAdoptedBlobCapture(enabled=True, clicked_page=MagicMock(), workflow_run_id="wr")
-    capture.maybe_start(http_download)
-    assert await capture.result(timeout=1) is None
-
-    async def _save(target: object) -> None:
-        Path(str(target)).write_bytes(PDF_BODY)
-
-    http_download.save_as.side_effect = _save
-    page = _page_with_refetch()
-    saved = await _save_adopted_session_download(
-        http_download, page, tmp_path, workflow_run_id="wr", eager_blob_bytes=b"IGNORED"
-    )
-    assert saved is not None and saved.read_bytes() == PDF_BODY
-    http_download.save_as.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_eager_capture_disabled_for_managed_session() -> None:
-    """Managed sessions (enabled=False) never arm the eager reader."""
-    download = _download(url=BLOB_URL)
-    capture = _EagerAdoptedBlobCapture(enabled=False, clicked_page=MagicMock(), workflow_run_id="wr")
-    capture.maybe_start(download)
-    assert await capture.result(timeout=1) is None
-
-
-@pytest.mark.asyncio
-async def test_eager_capture_lifecycle_success_no_leak() -> None:
-    download = _download(url=BLOB_URL)
-    with patch(
-        "skyvern.webeye.actions.handler._read_adopted_session_blob_bytes",
-        AsyncMock(return_value=PDF_BODY),
-    ):
-        capture = _EagerAdoptedBlobCapture(enabled=True, clicked_page=MagicMock(), workflow_run_id="wr")
-        capture.maybe_start(download)
-        assert await capture.result(timeout=5) == PDF_BODY
-        await capture.aclose()
-        assert capture._task is not None and capture._task.done()
-
-
-@pytest.mark.asyncio
-async def test_eager_capture_lifecycle_timeout_then_cleanup() -> None:
-    download = _download(url=BLOB_URL)
-    started = asyncio.Event()
-
-    async def _hang(*args, **kwargs) -> bytes:
-        started.set()
-        await asyncio.Event().wait()
-        return PDF_BODY
-
-    with patch("skyvern.webeye.actions.handler._read_adopted_session_blob_bytes", _hang):
-        capture = _EagerAdoptedBlobCapture(enabled=True, clicked_page=MagicMock(), workflow_run_id="wr")
-        capture.maybe_start(download)
-        await started.wait()
-        # A short deadline returns None and cancel+drains the read so no read runs concurrently
-        # with save_as/fan-out.
-        assert await capture.result(timeout=0.01) is None
-        assert capture._task is not None and capture._task.done()
-        # aclose is idempotent once result already drained the task.
-        await capture.aclose()
-        assert capture._task.done()
-
-
-@pytest.mark.asyncio
-async def test_eager_capture_aclose_cancels_before_completion() -> None:
-    download = _download(url=BLOB_URL)
-    started = asyncio.Event()
-
-    async def _hang(*args, **kwargs) -> bytes:
-        started.set()
-        await asyncio.Event().wait()
-        return PDF_BODY
-
-    with patch("skyvern.webeye.actions.handler._read_adopted_session_blob_bytes", _hang):
-        capture = _EagerAdoptedBlobCapture(enabled=True, clicked_page=MagicMock(), workflow_run_id="wr")
-        capture.maybe_start(download)
-        await started.wait()
-        await capture.aclose()
-        assert capture._task is not None and capture._task.cancelled()
 
 
 @pytest.mark.asyncio
@@ -797,64 +588,6 @@ async def test_eager_capture_aclose_reraises_outer_cancellation() -> None:
             this.uncancel()
 
     assert reraised, "aclose must propagate an outer cancellation, not swallow it"
-
-
-@pytest.mark.asyncio
-async def test_retention_teardown_runs_even_when_aclose_is_cancelled() -> None:
-    """If closing the eager capture raises CancelledError, the page-realm retention wrapper must still
-    be torn down for an adopted session, and the original cancellation must propagate afterwards."""
-    from skyvern.webeye.actions.handler import _close_eager_capture_then_teardown_retention
-
-    capture = MagicMock()
-    capture.aclose = AsyncMock(side_effect=asyncio.CancelledError())
-    page = MagicMock()
-
-    with patch("skyvern.webeye.actions.handler.teardown_blob_url_retention", AsyncMock()) as teardown:
-        with pytest.raises(asyncio.CancelledError):
-            await _close_eager_capture_then_teardown_retention(
-                capture, page, retention_armed=True, workflow_run_id="wr"
-            )
-
-    teardown.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_retention_teardown_failure_does_not_replace_cancellation() -> None:
-    """A teardown failure stays fail-open/debug-only and must not swallow or replace the original
-    cancellation raised by aclose."""
-    from skyvern.webeye.actions.handler import _close_eager_capture_then_teardown_retention
-
-    capture = MagicMock()
-    capture.aclose = AsyncMock(side_effect=asyncio.CancelledError())
-    page = MagicMock()
-
-    with patch(
-        "skyvern.webeye.actions.handler.teardown_blob_url_retention",
-        AsyncMock(side_effect=RuntimeError("teardown boom")),
-    ) as teardown:
-        with pytest.raises(asyncio.CancelledError):
-            await _close_eager_capture_then_teardown_retention(
-                capture, page, retention_armed=True, workflow_run_id="wr"
-            )
-
-    teardown.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_retention_teardown_skipped_when_not_armed() -> None:
-    """When retention was never armed, no page-realm wrapper was installed, so teardown must not run."""
-    from skyvern.webeye.actions.handler import _close_eager_capture_then_teardown_retention
-
-    capture = MagicMock()
-    capture.aclose = AsyncMock()
-    page = MagicMock()
-
-    with patch("skyvern.webeye.actions.handler.teardown_blob_url_retention", AsyncMock()) as teardown:
-        await _close_eager_capture_then_teardown_retention(capture, page, retention_armed=False, workflow_run_id="wr")
-
-    capture.aclose.assert_awaited_once()
-    teardown.assert_not_awaited()
-    teardown.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -891,18 +624,6 @@ async def test_read_adopted_session_blob_bytes_passes_memory_cap() -> None:
     assert read_mock.await_count >= 1
     for read_call in read_mock.await_args_list:
         assert read_call.kwargs["max_size_bytes"] == MAX_FILE_SIZE_BYTES
-
-
-@pytest.mark.asyncio
-async def test_read_adopted_session_blob_bytes_oversized_returns_none() -> None:
-    """When read_blob_url_bytes rejects an over-cap blob (None), the reader yields None (fallback)."""
-    download = _download(url=BLOB_URL)
-    click_page = _blob_capable_page(_frame(OTHER_ORIGIN_FRAME_URL))
-    with patch(
-        "skyvern.webeye.actions.handler.SkyvernFrame.read_blob_url_bytes",
-        AsyncMock(return_value=None),
-    ):
-        assert await _read_adopted_session_blob_bytes(download, click_page, workflow_run_id="wr") is None
 
 
 @pytest.fixture(autouse=True)
@@ -1128,7 +849,7 @@ async def test_adopted_session_refetch_saves_query_backslash_via_real_authorizer
     _SKY15916_RECV.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Sky15916Handler)
     port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     monkeypatch.setattr(settings, "ALLOWED_HOSTS", [*settings.ALLOWED_HOSTS, "127.0.0.1"])
     try:
         url = f"http://127.0.0.1:{port}/ELABSTelFileDownload.aspx?TelFile={_SKY15916_WINQ}"

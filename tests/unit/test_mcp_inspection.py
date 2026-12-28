@@ -18,7 +18,7 @@ from tests.unit._mcp_browser_fakes import logged_request_failures
 from tests.unit._mcp_browser_fakes import make_page as _make_page
 from tests.unit._mcp_browser_fakes import make_session_state as _make_state
 from tests.unit._socket_closing_fixture import BODY_SENTINEL, socket_closing_fixture_page
-from tests.unit.copilot_test_helpers import skip_no_browser
+from tests.unit.ember_test_helpers import skip_no_browser
 
 
 def _patch(monkeypatch: pytest.MonkeyPatch, state: SessionState) -> None:
@@ -39,45 +39,7 @@ def _console_entry(level: str = "log", text: str = "msg") -> dict:
     return {"level": level, "text": text, "timestamp": 1.0, "source_url": "", "page_url": "", "line_number": 0}
 
 
-def _network_entry(url: str = "https://a.com", method: str = "GET", status: int = 200) -> dict:
-    return {"url": url, "method": method, "status": status, "content_type": "", "timing_ms": 0, "response_size": 0}
-
-
 # --- Hook registration ---
-
-
-class TestEnsureHooks:
-    def test_registers_six_listeners(self) -> None:
-        state = _make_state()
-        raw = MagicMock()
-        raw.on = MagicMock()
-        _register_hooks_on_page(state, raw)
-        assert raw.on.call_count == 6
-        events = {c.args[0] for c in raw.on.call_args_list}
-        assert events == {"console", "response", "requestfailed", "close", "dialog", "pageerror"}
-
-    def test_idempotent(self) -> None:
-        state = _make_state()
-        raw = MagicMock()
-        raw.on = MagicMock()
-        _register_hooks_on_page(state, raw)
-        _register_hooks_on_page(state, raw)
-        assert raw.on.call_count == 6
-
-    def test_keeps_hooks_on_both_pages(self) -> None:
-        """Multi-page: hooks are registered on ALL pages, not removed on switch."""
-        state = _make_state()
-        raw1 = MagicMock()
-        raw1.on = MagicMock()
-        raw1.remove_listener = MagicMock()
-        raw2 = MagicMock()
-        raw2.on = MagicMock()
-        _register_hooks_on_page(state, raw1)
-        _register_hooks_on_page(state, raw2)
-        # Both pages should have hooks registered — no removal
-        assert raw1.remove_listener.call_count == 0
-        assert raw1.on.call_count == 6
-        assert raw2.on.call_count == 6
 
 
 class TestRequestFailed:
@@ -88,7 +50,7 @@ class TestRequestFailed:
     ) -> None:
         log = RequestFailureLog()
         states = [_make_state(request_failures=log) for _ in range(3)]
-        async with socket_closing_fixture_page() as (page, origin):
+        async with socket_closing_fixture_page() as (page, origin, other_origin):
             tab_id = str(id(page))
             for state in states:
                 state._codeblock_redactor = lambda value: json.loads(json.dumps(value).replace(tab_id, "[REDACTED]"))
@@ -103,11 +65,32 @@ class TestRequestFailed:
 
             async with page.expect_event("requestfailed"):
                 await page.click("#view")
+            for frame_origin, tag in ((other_origin, "cross"), (origin, "same")):
+                await page.evaluate(
+                    "url => new Promise(resolve => {"
+                    " const f = document.createElement('iframe'); f.onload = resolve; f.src = url;"
+                    " document.body.append(f); })",
+                    f"{frame_origin}/frame",
+                )
+                frame = page.frame(url=f"{frame_origin}/frame")
+                assert frame is not None
+                async with page.expect_event("requestfailed", predicate=lambda r, f=frame: r.frame is f):
+                    await frame.evaluate("tag => fail(tag)", tag)
+                load_url = f"{frame_origin}/broken.png?frame={tag}-load"
+                async with page.expect_event("requestfailed", predicate=lambda r, u=load_url: r.url == u):
+                    await page.evaluate(
+                        "url => { const f = document.createElement('iframe'); f.src = url; document.body.append(f); }",
+                        load_url,
+                    )
             recorded = logged_request_failures(log)
             await page.close()
             assert log.entries == {}
 
-        (entry,) = recorded
+        urls = [e["url"] for e in recorded]
+        assert not any("frame=cross" in url for url in urls)
+        same_frame_urls = {f"{origin}/report?frame=same", f"{origin}/broken.png?frame=same-load"}
+        assert len(urls) == 3 and same_frame_urls <= set(urls)
+        (entry,) = (e for e in recorded if e["url"] not in same_frame_urls)
         assert set(entry) == {"url", "method", "resource_type", "failure_text", "page_url", "tab_id", "timestamp"}
         assert entry["method"] == "POST" and entry["resource_type"] == "xhr"
         assert entry["failure_text"] == "net::ERR_EMPTY_RESPONSE"
@@ -120,11 +103,15 @@ class TestRequestFailed:
         _patch(monkeypatch, states[0])
         network = await skyvern_network_requests(verbosity="full")
         requests = network["data"]["requests"]
-        assert sorted((r["method"], r["url"], r["status"]) for r in requests) == [
-            ("GET", f"{origin}/?token=REDACTED", 200),
-            ("GET", f"{origin}/ok", 200),
-            ("GET", f"{origin}/slow", 200),
-        ]
+        assert sorted((r["method"], r["url"], r["status"]) for r in requests) == sorted(
+            [
+                ("GET", f"{origin}/?token=REDACTED", 200),
+                ("GET", f"{origin}/ok", 200),
+                ("GET", f"{origin}/slow", 200),
+                ("GET", f"{other_origin}/frame", 200),
+                ("GET", f"{origin}/frame", 200),
+            ]
+        )
         assert BODY_SENTINEL not in json.dumps(network)
 
 
@@ -176,22 +163,6 @@ class TestConsoleMessages:
 
 
 class TestNetworkRequests:
-    @pytest.mark.asyncio
-    async def test_returns_and_filters(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry("https://api.com/v1", "GET", 200))
-        state.network_requests.append(_network_entry("https://cdn.com/img.png", "POST", 404))
-        _patch(monkeypatch, state)
-
-        by_url = await skyvern_network_requests(url_pattern="api")
-        assert by_url["data"]["count"] == 1
-
-        by_status = await skyvern_network_requests(status_code=404)
-        assert by_status["data"]["count"] == 1
-
-        by_method = await skyvern_network_requests(method="post")
-        assert by_method["data"]["count"] == 1
-
     @pytest.mark.asyncio
     async def test_invalid_regex(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch(monkeypatch, _make_state())

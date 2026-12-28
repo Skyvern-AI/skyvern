@@ -58,7 +58,7 @@ function EditCredentialFolderDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-md:[&_input]:h-11">
         <DialogHeader>
           <DialogTitle>Edit Folder</DialogTitle>
           <DialogDescription>
@@ -66,7 +66,7 @@ function EditCredentialFolderDialog({
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit}>
-          <div className="grid gap-4 py-4">
+          <div className="grid gap-4 py-4 max-md:pt-0">
             <div className="grid gap-2">
               <Label htmlFor="edit-credential-folder-title">Title</Label>
               <Input

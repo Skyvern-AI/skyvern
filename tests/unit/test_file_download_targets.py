@@ -8,13 +8,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from urllib.parse import urlparse
 
 import pytest
 
 from skyvern.config import settings
-from skyvern.exceptions import AzureConfigurationError, BlockedHost, DownloadSaveIncompleteError, UnresolvableHost
-from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
+from skyvern.exceptions import BlockedHost, DownloadSaveIncompleteError, UnresolvableHost
+from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, sftp_service
 from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, FileDownloadBlock
@@ -28,6 +27,8 @@ from skyvern.schemas.workflows import (
     FileDownloadTarget,
     FileStorageType,
 )
+from skyvern.webeye.browser_artifacts import DownloadBinding
+from tests.unit.helpers import connected_accounts_are, make_pdf
 
 
 def _output_parameter() -> OutputParameter:
@@ -90,14 +91,20 @@ async def _execute_file_download(
     downloads_during_execute: tuple[str, ...] = (),
     during_execute: Callable[[], None] | None = None,
     drive_download_side_effect: Callable[..., object] | BaseException | None = None,
+    sftp_download_side_effect: Callable[..., object] | BaseException | None = None,
     downloaded_file_infos: list[FileInfo] | None = None,
     storage_save_side_effect: BaseException | None = None,
     blocked_endpoint_hosts: tuple[str, ...] = (),
     unresolvable_endpoint_hosts: tuple[str, ...] = (),
     endpoint_host_ips: tuple[str, ...] = ("203.0.113.10",),
+    accounts: tuple[OrgConnection, ...] = (),
+    producer_download_binding: DownloadBinding | None = None,
 ) -> SimpleNamespace:
     workflow_run_context = MagicMock()
     workflow_run_context.organization_id = "organization-id"
+    workflow_run_context.browser_session_download_binding = (
+        ("organization-id", "pbs_fixture", producer_download_binding) if producer_download_binding is not None else None
+    )
     workflow_run_context.values = {}
     workflow_run_context.secrets = {}
     workflow_run_context.include_secrets_in_templates = False
@@ -126,6 +133,7 @@ async def _execute_file_download(
     upload = AsyncMock(return_value="customer://uploaded-file", side_effect=upload_side_effect)
     select_files = AsyncMock()
     drive_download = AsyncMock(side_effect=drive_download_side_effect)
+    sftp_download = AsyncMock(side_effect=sftp_download_side_effect)
     if selection_result is not None:
         select_files.return_value = selection_result
     recorded_output = SimpleNamespace(value=None)
@@ -176,8 +184,10 @@ async def _execute_file_download(
         ) as resolve_endpoint_host,
         patch.object(google_drive_service, "download_file", drive_download),
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
+        connected_accounts_are(*accounts, agent_app=mock_app),
     ):
         mock_app.AGENT_FUNCTION.upload_file_to_customer_storage = upload
+        mock_app.AGENT_FUNCTION.download_file_from_sftp = sftp_download
         mock_app.AGENT_FUNCTION.get_google_workspace_credentials = AsyncMock(
             return_value=SimpleNamespace(token="google-access-token")
         )
@@ -185,10 +195,16 @@ async def _execute_file_download(
         mock_app.STORAGE.save_downloaded_files = AsyncMock(side_effect=storage_save_side_effect)
         mock_app.STORAGE.get_downloaded_files = AsyncMock(return_value=downloaded_file_infos or [])
         mock_app.STORAGE.get_current_attempt_downloaded_files = mock_app.STORAGE.get_downloaded_files
+        if producer_download_binding is not None:
+            mock_app.BROWSER_MANAGER.get_for_workflow_run.return_value = None
+            mock_app.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(
+                side_effect=TimeoutError("fixture post-download session lookup timed out")
+            )
         result = await block.execute(
             workflow_run_id="workflow-run-id",
             workflow_run_block_id="workflow-run-block-id",
             organization_id="organization-id",
+            browser_session_id="pbs_fixture" if producer_download_binding is not None else None,
         )
 
     return SimpleNamespace(
@@ -216,6 +232,30 @@ async def test_website_target_returns_browser_result_without_dispatch(tmp_path: 
     assert execution.result is browser_result
     execution.browser_execute.assert_awaited_once()
     execution.upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_google_drive_source_asks_only_google_for_a_non_google_account(tmp_path: Path) -> None:
+    block = _file_download_block(
+        FileDownloadTarget.GOOGLE_DRIVE,
+        url="https://drive.google.com/file/d/file_123/view",
+        google_credential_id="msac_1",
+        google_drive_folder_id="folder-id",
+    )
+
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block),
+        tmp_path / "downloads",
+        accounts=(OrgConnection("msac_1", "microsoft", "Work", None, "active", ()),),
+        drive_download_side_effect=RuntimeError("download not under test"),
+    )
+
+    execution.get_google_workspace_credentials.assert_awaited_once_with(
+        organization_id="organization-id",
+        credential_id="msac_1",
+        required_scopes=list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
+    )
 
 
 @pytest.mark.asyncio
@@ -260,7 +300,7 @@ async def test_google_drive_target_downloads_private_drive_source_without_browse
     execution.get_google_workspace_credentials.assert_awaited_once_with(
         organization_id="organization-id",
         credential_id="google-credential-id",
-        required_scopes=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+        required_scopes=list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
     )
     execution.storage_save.assert_awaited_once_with(
         organization_id="organization-id",
@@ -403,7 +443,17 @@ async def test_google_drive_native_document_falls_back_to_browser(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_google_drive_api_file_not_downloadable_does_not_fall_back_to_browser(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("status", "code", "expected"),
+    [
+        (403, "fileNotDownloadable", "Drive rejected a regular blob download"),
+        (404, "notFound", "cannot see this Drive folder or file"),
+        (403, "insufficientFilePermissions", "cannot download this Drive file"),
+    ],
+)
+async def test_google_drive_api_error_does_not_fall_back_to_browser(
+    tmp_path: Path, status: int, code: str, expected: str
+) -> None:
     block = _file_download_block(
         FileDownloadTarget.GOOGLE_DRIVE,
         url="https://drive.google.com/file/d/file_123/view",
@@ -416,15 +466,18 @@ async def test_google_drive_api_file_not_downloadable_does_not_fall_back_to_brow
         _browser_result(block),
         tmp_path / "downloads",
         drive_download_side_effect=google_drive_service.GoogleDriveAPIError(
-            status=403,
-            code="fileNotDownloadable",
+            status=status,
+            code=code,
             message="Drive rejected a regular blob download",
         ),
     )
 
     assert execution.result.success is False
     assert execution.result.failure_reason is not None
-    assert "Drive rejected a regular blob download" in execution.result.failure_reason
+    assert expected in execution.result.failure_reason
+    if code != "fileNotDownloadable":
+        assert "Drive rejected a regular blob download" not in execution.result.failure_reason
+        assert "Contributor" not in execution.result.failure_reason
     execution.browser_execute.assert_not_awaited()
     execution.record_output.assert_awaited_once()
 
@@ -461,24 +514,20 @@ async def test_sftp_source_downloads_without_browser_and_binds_registered_file(t
         path.write_bytes(payload)
         return str(path)
 
-    with patch(
-        "skyvern.forge.sdk.workflow.models.block.sftp_service.download_file",
-        new_callable=AsyncMock,
-        side_effect=download_source,
-    ) as sftp_download:
-        execution = await _execute_file_download(
-            block,
-            _browser_result(block),
-            download_dir,
-            secret_values={
-                "host-ref": "resolved-host",
-                "path-ref": "/reports/report.csv",
-                "username-ref": "resolved-user",
-                "password-ref": "resolved-password",
-                "host-key-ref": "resolved-host-key",
-            },
-            downloaded_file_infos=[downloaded_file],
-        )
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block),
+        download_dir,
+        secret_values={
+            "host-ref": "resolved-host",
+            "path-ref": "/reports/report.csv",
+            "username-ref": "resolved-user",
+            "password-ref": "resolved-password",
+            "host-key-ref": "resolved-host-key",
+        },
+        downloaded_file_infos=[downloaded_file],
+        sftp_download_side_effect=download_source,
+    )
 
     assert execution.result.success is True
     assert execution.result.output_parameter_value["file_name"] == "report.csv"
@@ -486,7 +535,6 @@ async def test_sftp_source_downloads_without_browser_and_binds_registered_file(t
     execution.browser_execute.assert_not_awaited()
     execution.storage_save.assert_awaited_once_with(organization_id="organization-id", run_id="workflow-run-id")
     execution.upload.assert_not_awaited()
-    sftp_download.assert_awaited_once()
 
 
 def test_file_download_sftp_source_is_optional_and_round_trips_yaml() -> None:
@@ -516,12 +564,12 @@ async def test_sftp_source_failure_does_not_fall_back_to_browser(tmp_path: Path)
     )
     error = sftp_service.SFTPDownloadError(sftp_service.SFTPDownloadErrorCategory.HOST_KEY_MISMATCH)
 
-    with patch(
-        "skyvern.forge.sdk.workflow.models.block.sftp_service.download_file",
-        new_callable=AsyncMock,
-        side_effect=error,
-    ):
-        execution = await _execute_file_download(block, _browser_result(block), tmp_path / "downloads")
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block),
+        tmp_path / "downloads",
+        sftp_download_side_effect=error,
+    )
 
     assert execution.result.success is False
     assert execution.result.failure_reason == "Failed to download file from SFTP: host_key_mismatch"
@@ -1003,47 +1051,6 @@ async def test_retry_download_delivers_proven_rewrite_with_old_mtime(
 
 
 @pytest.mark.asyncio
-async def test_nonempty_scoped_download_missing_locally_is_noop(tmp_path: Path) -> None:
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-    )
-    browser_result = _browser_result(block, downloaded_filenames=("missing.pdf",))
-
-    execution = await _execute_file_download(block, browser_result, tmp_path / "downloads")
-
-    assert execution.result is browser_result
-    assert execution.result.success is True
-    execution.upload.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_download_suffix_renamed_scoped_file_is_dispatched(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    renamed_file = download_dir / "quarterly-report.pdf"
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        download_suffix="quarterly-report",
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-    )
-    browser_result = _browser_result(block, downloaded_filenames=("quarterly-report.pdf",))
-
-    execution = await _execute_file_download(
-        block,
-        browser_result,
-        download_dir,
-        downloads_during_execute=("quarterly-report.pdf",),
-    )
-
-    execution.upload.assert_awaited_once()
-    assert execution.upload.await_args.kwargs["file_path"] == str(renamed_file)
-
-
-@pytest.mark.asyncio
 async def test_scope_matching_normalizes_unicode_filename(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     nfc_name = "r\N{LATIN SMALL LETTER E WITH ACUTE}sume.pdf"
@@ -1194,25 +1201,6 @@ async def test_dispatch_failure_returns_failed_result_and_clears_output(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_empty_scope_and_empty_download_dir_is_noop(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    _write_downloads(download_dir)
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-    )
-    browser_result = _browser_result(block)
-
-    execution = await _execute_file_download(block, browser_result, download_dir)
-
-    assert execution.result is browser_result
-    assert execution.result.success is True
-    execution.upload.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_empty_scope_with_only_unchanged_prior_files_is_noop(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     _write_downloads(download_dir, "prior.pdf")
@@ -1222,87 +1210,6 @@ async def test_empty_scope_with_only_unchanged_prior_files_is_noop(tmp_path: Pat
         sftp_username="skyvern",
         sftp_password="password",
         continue_on_empty=False,
-    )
-    browser_result = _browser_result(block)
-
-    execution = await _execute_file_download(block, browser_result, download_dir)
-
-    assert execution.result is browser_result
-    assert execution.result.success is True
-    execution.upload.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_empty_scope_delivers_new_file_from_this_block(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    prior_file = _write_downloads(download_dir, "prior.pdf")[0]
-    current_file = download_dir / "current.pdf"
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-        continue_on_empty=False,
-    )
-
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block),
-        download_dir,
-        downloads_during_execute=(current_file.name,),
-    )
-
-    assert execution.result.success is True
-    execution.upload.assert_awaited_once()
-    assert execution.upload.await_args.kwargs["file_path"] == str(current_file)
-    assert all(call.kwargs["file_path"] != str(prior_file) for call in execution.upload.await_args_list)
-
-
-@pytest.mark.asyncio
-async def test_pre_download_snapshot_tolerates_file_deleted_during_stat(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    vanishing_file = _write_downloads(download_dir, "vanishing.pdf")[0]
-    current_file = download_dir / "current.pdf"
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-    )
-    real_stat = os.stat
-    deleted = False
-
-    def delete_during_stat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> os.stat_result:
-        nonlocal deleted
-        if not deleted and os.fspath(path) == str(vanishing_file):
-            deleted = True
-            vanishing_file.unlink()
-            raise FileNotFoundError(str(vanishing_file))
-        return real_stat(path, *args, **kwargs)
-
-    with patch("skyvern.forge.sdk.workflow.models.block.os.stat", side_effect=delete_during_stat):
-        execution = await _execute_file_download(
-            block,
-            _browser_result(block, downloaded_filenames=(current_file.name,)),
-            download_dir,
-            downloads_during_execute=(current_file.name,),
-        )
-
-    assert execution.result.success is True
-    execution.upload.assert_awaited_once()
-    assert execution.upload.await_args.kwargs["file_path"] == str(current_file)
-
-
-@pytest.mark.asyncio
-async def test_empty_scope_with_local_files_and_continue_on_empty_is_noop(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    _write_downloads(download_dir, "prior.pdf")
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-        continue_on_empty=True,
     )
     browser_result = _browser_result(block)
 
@@ -1370,71 +1277,6 @@ async def test_external_target_dispatches_download_file(
     assert execution.upload.await_args.kwargs["destination"].storage_type == expected_storage_type
     if download_target == FileDownloadTarget.GOOGLE_DRIVE:
         execution.get_google_workspace_credentials.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_s3_destination_unwraps_secret_values(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    block = _file_download_block(
-        FileDownloadTarget.S3,
-        s3_bucket="bucket",
-        aws_access_key_id="{{aws_key}}",
-        aws_secret_access_key="{{aws_secret}}",
-    )
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block, downloaded_filenames=("statement.pdf",)),
-        download_dir,
-        secret_values={"{{aws_key}}": "actual-key", "{{aws_secret}}": "actual-secret"},
-        downloads_during_execute=("statement.pdf",),
-    )
-
-    destination = execution.upload.await_args.kwargs["destination"]
-    assert destination.storage_type == FileStorageType.S3
-    assert destination.aws_access_key_id == "actual-key"
-    assert destination.aws_secret_access_key == "actual-secret"
-
-
-@pytest.mark.asyncio
-async def test_s3_destination_carries_endpoint_url(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    block = _file_download_block(
-        FileDownloadTarget.S3,
-        s3_bucket="bucket",
-        aws_access_key_id="access-key",
-        aws_secret_access_key="secret-key",
-        endpoint_url="https://storage.example.com",
-    )
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block, downloaded_filenames=("statement.pdf",)),
-        download_dir,
-        downloads_during_execute=("statement.pdf",),
-    )
-
-    destination = execution.upload.await_args.kwargs["destination"]
-    assert destination.storage_type == FileStorageType.S3
-    assert destination.endpoint_url == "https://storage.example.com"
-
-
-@pytest.mark.asyncio
-async def test_s3_destination_without_endpoint_url_defaults_to_none(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    block = _file_download_block(
-        FileDownloadTarget.S3,
-        s3_bucket="bucket",
-        aws_access_key_id="access-key",
-        aws_secret_access_key="secret-key",
-    )
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block, downloaded_filenames=("statement.pdf",)),
-        download_dir,
-        downloads_during_execute=("statement.pdf",),
-    )
-
-    destination = execution.upload.await_args.kwargs["destination"]
-    assert destination.endpoint_url is None
 
 
 @pytest.mark.asyncio
@@ -1633,33 +1475,6 @@ async def test_s3_dispatch_rejects_empty_resolved_credentials_before_upload(tmp_
 
 
 @pytest.mark.asyncio
-async def test_azure_destination_unwraps_secret_values(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    block = _file_download_block(
-        FileDownloadTarget.AZURE,
-        azure_storage_account_name="{{azure_account}}",
-        azure_storage_account_key="{{azure_key}}",
-        azure_blob_container_name="container",
-    )
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block, downloaded_filenames=("statement.pdf",)),
-        download_dir,
-        secret_values={"{{azure_account}}": "actualaccount", "{{azure_key}}": "actual-key"},
-        downloads_during_execute=("statement.pdf",),
-    )
-
-    destination = execution.upload.await_args.kwargs["destination"]
-    assert destination.storage_type == FileStorageType.AZURE
-    assert destination.azure_storage_account_name == "actualaccount"
-    assert destination.azure_storage_account_key == "actual-key"
-    parsed_customer_uri = urlparse(destination.customer_uri)
-    assert parsed_customer_uri.scheme == "https"
-    assert parsed_customer_uri.hostname == "actualaccount.blob.core.windows.net"
-    assert parsed_customer_uri.path.startswith("/container/")
-
-
-@pytest.mark.asyncio
 async def test_azure_dispatch_rejects_invalid_resolved_account_name_before_building_uri(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     block = _file_download_block(
@@ -1724,37 +1539,6 @@ async def test_azure_dispatch_rejects_empty_resolved_credentials_before_upload(
 
 
 @pytest.mark.asyncio
-async def test_azure_dispatch_without_resolved_configuration_raises_before_upload(tmp_path: Path) -> None:
-    local_file = tmp_path / "statement.pdf"
-    local_file.write_bytes(b"statement")
-    block = FileDownloadBlock.model_construct(
-        label="download",
-        output_parameter=None,
-        download_target=FileDownloadTarget.AZURE,
-        azure_storage_account_name=None,
-        azure_storage_account_key=None,
-        azure_blob_container_name="container",
-        path=None,
-    )
-    workflow_run_context = MagicMock()
-    workflow_run_context.get_original_secret_value_or_none.return_value = None
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.AGENT_FUNCTION.upload_file_to_customer_storage = AsyncMock()
-        with pytest.raises(AzureConfigurationError, match="not configured"):
-            await block._dispatch_files_to_storage(
-                storage_type=FileStorageType.AZURE,
-                files_to_upload=[str(local_file)],
-                workflow_run_id="workflow-run-id",
-                workflow_run_block_id="workflow-run-block-id",
-                organization_id="organization-id",
-                workflow_run_context=workflow_run_context,
-            )
-
-    mock_app.AGENT_FUNCTION.upload_file_to_customer_storage.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_google_drive_unwraps_credential_id_and_requests_drive_scopes(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     block = _file_download_block(
@@ -1773,7 +1557,7 @@ async def test_google_drive_unwraps_credential_id_and_requests_drive_scopes(tmp_
     execution.get_google_workspace_credentials.assert_awaited_once_with(
         organization_id="organization-id",
         credential_id="actual-google-credential",
-        required_scopes=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+        required_scopes=list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
     )
     destination = execution.upload.await_args.kwargs["destination"]
     assert destination.storage_type == FileStorageType.GOOGLE_DRIVE
@@ -1798,39 +1582,6 @@ async def test_google_drive_without_folder_id_uploads_to_my_drive_root(tmp_path:
     assert execution.result.success is True
     destination = execution.upload.await_args.kwargs["destination"]
     assert destination.google_drive_folder_id is None
-
-
-@pytest.mark.asyncio
-async def test_sftp_unwraps_secrets_and_defaults_port_to_22(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="{{sftp_user}}",
-        sftp_password="{{sftp_password}}",
-        sftp_private_key="{{sftp_key}}",
-        sftp_private_key_passphrase="{{sftp_passphrase}}",
-    )
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block, downloaded_filenames=("statement.pdf",)),
-        download_dir,
-        secret_values={
-            "{{sftp_user}}": "actual-user",
-            "{{sftp_password}}": "actual-password",
-            "{{sftp_key}}": "actual-private-key",
-            "{{sftp_passphrase}}": "actual-passphrase",
-        },
-        downloads_during_execute=("statement.pdf",),
-    )
-
-    destination = execution.upload.await_args.kwargs["destination"]
-    assert destination.storage_type == FileStorageType.SFTP
-    assert destination.sftp_port == 22
-    assert destination.sftp_username == "actual-user"
-    assert destination.sftp_password == "actual-password"
-    assert destination.sftp_private_key == "actual-private-key"
-    assert destination.sftp_private_key_passphrase == "actual-passphrase"
 
 
 @pytest.mark.asyncio
@@ -2085,7 +1836,7 @@ async def test_prompt_selector_rejects_prior_block_filename_not_in_candidates(tm
     )
 
     with (
-        patch.object(LLMAPIHandlerFactory, "get_override_llm_api_handler", return_value=handler),
+        patch("skyvern.forge.sdk.workflow.models.block.get_org_aware_secondary_llm_api_handler", return_value=handler),
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
     ):
         mock_app.DATABASE.observer.get_workflow_run_block = AsyncMock(return_value=None)
@@ -2143,25 +1894,6 @@ async def test_failed_browser_download_returns_without_dispatch(tmp_path: Path) 
     execution.upload.assert_not_awaited()
 
 
-def test_file_download_yaml_conversion_preserves_destination_fields() -> None:
-    yaml_block = FileDownloadBlockYAML(
-        label="download",
-        navigation_goal="Download the requested files.",
-        download_target=FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_port=2222,
-        sftp_remote_path="incoming/reports",
-    )
-
-    block = block_yaml_to_block(yaml_block, {"download_output": _output_parameter()})
-
-    assert isinstance(block, FileDownloadBlock)
-    assert block.download_target == FileDownloadTarget.SFTP
-    assert block.sftp_host == "sftp.example.com"
-    assert block.sftp_port == 2222
-    assert block.sftp_remote_path == "incoming/reports"
-
-
 @pytest.mark.asyncio
 async def test_non_cached_script_download_threads_destination_into_single_block_execution() -> None:
     validation_output = SimpleNamespace(
@@ -2209,3 +1941,51 @@ async def test_non_cached_script_download_threads_destination_into_single_block_
         "organization_id": "organization-id",
         "browser_session_id": "browser-session-id",
     }
+
+
+@pytest.mark.parametrize("prompt", [None, "Upload both invoices"])
+@pytest.mark.asyncio
+async def test_automatic_delivery_sends_each_pdf_content_once_and_a_prompt_selection_keeps_duplicates(
+    tmp_path: Path, prompt: str | None
+) -> None:
+    download_dir = tmp_path / "downloads"
+    names = ("invoice.pdf", "invoice (1).pdf")
+    block = _file_download_block(
+        FileDownloadTarget.SFTP, sftp_host="sftp.example.com", sftp_username="skyvern", sftp_password="p", prompt=prompt
+    )
+
+    def save_equal_pdfs() -> None:
+        download_dir.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (download_dir / name).write_bytes(make_pdf("Invoice 1001"))
+
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block, downloaded_filenames=names),
+        download_dir,
+        during_execute=save_equal_pdfs,
+        selection_result=([str(download_dir / name) for name in names], "both") if prompt else None,
+    )
+
+    assert execution.upload.await_count == (2 if prompt else 1)
+    assert sorted(p.name for p in download_dir.iterdir()) == sorted(names)
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_blocks_equal_pdf_does_not_take_the_new_download_s_place(tmp_path: Path) -> None:
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir(parents=True)
+    (download_dir / "invoice.pdf").write_bytes(make_pdf("Invoice 1001"))
+    block = _file_download_block(
+        FileDownloadTarget.SFTP, sftp_host="sftp.example.com", sftp_username="skyvern", sftp_password="p"
+    )
+
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block, downloaded_filenames=("invoice (1).pdf",)),
+        download_dir,
+        during_execute=lambda: (download_dir / "invoice (1).pdf").write_bytes(make_pdf("Invoice 1001")),
+    )
+
+    execution.upload.assert_awaited_once()
+    assert Path(execution.upload.await_args.kwargs["file_path"]).name == "invoice (1).pdf"

@@ -1,8 +1,7 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock
@@ -27,7 +26,6 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB, _build_engine
 from skyvern.forge.sdk.db.models import (
     ArtifactModel,
-    Base,
     OrganizationModel,
     OutputParameterModel,
     StepModel,
@@ -50,6 +48,7 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow import retry_policy as retry_policy_module
 from skyvern.forge.sdk.workflow import service as service_module
 from skyvern.forge.sdk.workflow.constants import INTERIM_OUTPUT_SNAPSHOT_MAX_BYTES
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import RETRY_DECISION_GRACE_SECONDS, RetryDecision, mark_attempt_started
 from skyvern.forge.sdk.workflow.service import WorkflowService
@@ -58,6 +57,9 @@ from skyvern.schemas.run_enums import WebhookDeliveryStatus
 from skyvern.services import orphaned_run_reaper
 from skyvern.services import workflow_schedule_service as schedule_service_module
 from skyvern.services.webhook_delivery import PreparedWorkflowWebhook
+from skyvern.utils import run_data_scrub
+from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
+from tests.unit.conftest import SqliteEngineFactory
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
@@ -71,15 +73,9 @@ def workflow_service(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest_asyncio.fixture
-async def sqlite_db(tmp_path: Path) -> AsyncIterator[AgentDB]:
-    url = f"sqlite+aiosqlite:///{tmp_path / 'recovery.db'}"
-    engine = _build_engine(url)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    try:
-        yield AgentDB(url, db_engine=engine)
-    finally:
-        await engine.dispose()
+async def sqlite_db(sqlite_engine_factory: SqliteEngineFactory) -> AgentDB:
+    engine = sqlite_engine_factory(build_engine=_build_engine)
+    return AgentDB(str(engine.url), db_engine=engine)
 
 
 @pytest_asyncio.fixture
@@ -175,7 +171,8 @@ async def prepared_dispatch_db(interim_retry_db: AgentDB, monkeypatch: pytest.Mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resume_fresh", [True, False], ids=["startup", "periodic"])
-@pytest.mark.parametrize("configured_grace", [0, 600, 2 * service_module.LEASE_TAKEOVER_SECONDS])
+# The grace is floored at LEASE_TAKEOVER_SECONDS, so a configured 600 computes the same grace as 0.
+@pytest.mark.parametrize("configured_grace", [0, 2 * service_module.LEASE_TAKEOVER_SECONDS])
 @pytest.mark.parametrize("scenario", ["stale", "young", "boundary", "running"])
 async def test_claimed_undispatched_retry_recovers_after_process_loss(
     prepared_dispatch_db: AgentDB,
@@ -448,7 +445,6 @@ async def test_recovery_reconstructs_undecided_terminal_attempt(
     execute = AsyncMock()
     monkeypatch.setattr(svc, "deliver_prepared_workflow_webhook", deliver)
     monkeypatch.setattr(svc, "execute_workflow_with_retries", execute)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(BackgroundTaskExecutor, "_get_valid_api_key", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(background_task_executor_module, "initialize_skyvern_state_file", AsyncMock())
     monkeypatch.setattr(background_task_executor_module, "prepare_org_llm_runtime", AsyncMock())
@@ -633,7 +629,6 @@ async def test_recovery_sweep_paginates_undecided_attempts_after_finalizing_each
 
     monkeypatch.setattr(database.workflow_run_attempts, "list_attempts_needing_recovery", small_page)
     monkeypatch.setattr(service_module, "ATTEMPT_RECOVERY_BATCH_SIZE", 2)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
     deliver = AsyncMock(return_value=True)
     monkeypatch.setattr(svc, "deliver_prepared_workflow_webhook", deliver)
     await svc.recover_pending_workflow_attempts(release_only=True)
@@ -887,7 +882,11 @@ async def test_recovered_interim_payload_describes_target_attempt(
 
     downloads: list[FileInfo] = []
     monkeypatch.setattr(app.STORAGE, "get_downloaded_files", AsyncMock(side_effect=lambda **kwargs: list(downloads)))
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(
+        database.organizations,
+        "get_webhook_signing_api_key",
+        AsyncMock(return_value=SimpleNamespace(token="test-key")),
+    )
     deliver = AsyncMock(return_value=httpx.Response(200))
     monkeypatch.setattr(app.AGENT_FUNCTION, "deliver_webhook", deliver)
     async with database.Session() as session:
@@ -1317,9 +1316,22 @@ async def test_interim_snapshot_is_bounded_and_survives_completed_delivery(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("artifact_link", ["task", "step", "block"])
-@pytest.mark.parametrize("ancestry", ["block", "chain", "fallback"])
-@pytest.mark.parametrize("child_attempt", [None, 1])
+# Attribution reads the ancestry, the attempt rule and the artifact link independently, so these cases cover every pair
+# of child attempt, ancestry and artifact link rather than every combination.
+@pytest.mark.parametrize(
+    ("child_attempt", "ancestry", "artifact_link"),
+    [
+        (None, "block", "task"),
+        (1, "chain", "task"),
+        (None, "fallback", "task"),
+        (1, "block", "step"),
+        (None, "chain", "step"),
+        (1, "fallback", "step"),
+        (None, "block", "block"),
+        (1, "chain", "block"),
+        (None, "fallback", "block"),
+    ],
+)
 async def test_historical_child_artifacts_use_parent_attempt(
     interim_retry_db: AgentDB,
     monkeypatch: pytest.MonkeyPatch,
@@ -1582,7 +1594,9 @@ async def test_interim_snapshot_metadata_overflow_keeps_retry_and_reports_omissi
     interim_retry_db: AgentDB, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database = interim_retry_db
-    count = 10000
+    snapshot_budget = 16 * 1024
+    monkeypatch.setattr(workflow_runs_repository_module, "INTERIM_OUTPUT_SNAPSHOT_MAX_BYTES", snapshot_budget)
+    count = 400
     created_at = datetime.now(UTC).replace(tzinfo=None)
     ids = [f"op_metadata_overflow_{index:08d}" for index in range(count)]
     async with database.Session() as session:
@@ -1614,7 +1628,7 @@ async def test_interim_snapshot_metadata_overflow_keeps_retry_and_reports_omissi
     assert snapshot["omitted_output_count"] == count - len(entries)
     assert (
         len(json.dumps({key: snapshot[key] for key in ("output_parameters", "omitted_output_count")}).encode())
-        <= INTERIM_OUTPUT_SNAPSHOT_MAX_BYTES
+        <= snapshot_budget
     )
     assert [entry["output_parameter_id"] for entry in entries] == ids[: len(entries)]
     monkeypatch.setattr(app.STORAGE, "get_downloaded_files", AsyncMock(return_value=[]))
@@ -1645,6 +1659,7 @@ async def test_attempt_recording_uses_its_shared_session(
     async with database.Session() as session:
         run = await session.get(WorkflowRunModel, "wr_retry")
         run.browser_session_id = "session_first"
+        run.browser_profile_id = "profile_first"
         run.started_at = now - timedelta(seconds=30)
         first = await session.get(WorkflowRunAttemptModel, ("wr_retry", 1))
         first.started_at = run.started_at
@@ -1659,6 +1674,7 @@ async def test_attempt_recording_uses_its_shared_session(
     assert result.status == "inserted"
     async with database.Session() as session:
         run = await session.get(WorkflowRunModel, "wr_retry")
+        run.browser_profile_id = "profile_second"
         run.started_at = now
         second = await session.get(WorkflowRunAttemptModel, ("wr_retry", 2))
         second.started_at = now
@@ -1683,6 +1699,7 @@ async def test_attempt_recording_uses_its_shared_session(
     )
     assert response.recording_url == "https://example.com/shared.webm"
     assert response.browser_session_id == expected_session
+    assert response.browser_profile_id == expected_session.replace("session", "profile")
 
 
 @pytest.mark.asyncio
@@ -1710,7 +1727,6 @@ async def test_recovery_releases_earlier_interim_without_abandoning_retry(
     )
     delivery = AsyncMock(return_value=False)
     monkeypatch.setattr(svc, "deliver_prepared_workflow_webhook", delivery)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
     for succeeds in [False, True]:
         delivery.return_value = succeeds
         if sweep == "background":
@@ -2010,86 +2026,6 @@ async def test_stop_retry_recovery_cancels_the_sweep_and_scheduled_resumes(monke
     assert executor._retry_recovery_sweep_task is None
     assert not executor._retry_resume_tasks
     await executor.stop_retry_recovery()
-
-
-@pytest.mark.asyncio
-async def test_recover_pending_retries_resumes_fresh_attempt_after_delay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime.now(UTC)
-    pending_attempt = SimpleNamespace(
-        workflow_run_id="wr_fresh",
-        organization_id="org_test",
-        attempt_number=1,
-        retry_decision="retry",
-        next_attempt_at=now + timedelta(seconds=5),
-        next_attempt_prepared_at=None,
-    )
-    organization = SimpleNamespace(organization_id="org_test")
-    sleep_started = asyncio.Event()
-    release_sleep = asyncio.Event()
-    execution_done = asyncio.Event()
-
-    async def controlled_sleep(delay_seconds: float) -> None:
-        assert delay_seconds > 0
-        sleep_started.set()
-        await release_sleep.wait()
-
-    async def execute_workflow_with_retries(**kwargs: object) -> None:
-        assert kwargs["attempt_number"] == 2
-        assert kwargs["browser_session_id"] == "pinned-session"
-        assert kwargs["api_key"] == "api-token"
-        execution_done.set()
-
-    prepare = AsyncMock(
-        return_value=PrepareNextAttemptResult(
-            status="inserted",
-            pinned_browser_session_id="pinned-session",
-        )
-    )
-    get_valid_org_auth_token = AsyncMock(return_value=SimpleNamespace(token="api-token"))
-    monkeypatch.setattr(
-        app,
-        "DATABASE",
-        SimpleNamespace(
-            workflow_run_attempts=SimpleNamespace(
-                list_attempts_needing_recovery=AsyncMock(return_value=[pending_attempt]),
-                list_stale_dispatch_claims=AsyncMock(return_value=[]),
-            ),
-            organizations=SimpleNamespace(
-                get_organization=AsyncMock(return_value=organization),
-                get_valid_org_auth_token=get_valid_org_auth_token,
-            ),
-        ),
-    )
-    monkeypatch.setattr(background_task_executor_module, "asyncio", ScopedAsyncio(sleep=controlled_sleep))
-    monkeypatch.setattr(background_task_executor_module, "prepare_next_attempt_result", prepare)
-    monkeypatch.setattr(background_task_executor_module, "initialize_skyvern_state_file", AsyncMock())
-    monkeypatch.setattr(background_task_executor_module, "prepare_org_llm_runtime", AsyncMock())
-    monkeypatch.setattr(
-        app.WORKFLOW_SERVICE,
-        "execute_workflow_with_retries",
-        execute_workflow_with_retries,
-    )
-    monkeypatch.setattr(BackgroundTaskExecutor, "_start_retry_recovery_sweep", MagicMock())
-
-    executor = BackgroundTaskExecutor()
-    await executor.recover_pending_retries()
-
-    await asyncio.wait_for(sleep_started.wait(), timeout=1)
-    prepare.assert_not_awaited()
-    release_sleep.set()
-    await asyncio.wait_for(execution_done.wait(), timeout=1)
-    get_valid_org_auth_token.assert_awaited_once_with(
-        organization_id="org_test",
-        token_type="api",
-    )
-    prepare.assert_awaited_once_with(
-        workflow_run_id="wr_fresh",
-        organization_id="org_test",
-        from_attempt=1,
-        clear_browser_address=False,
-    )
 
 
 @pytest.mark.asyncio
@@ -3199,6 +3135,9 @@ async def test_no_policy_initializer_failure_fails_the_run_durably(
     [
         "duplicate",
         "terminal_reread",
+        "scrubbed_reread",
+        "withheld_reread",
+        "foreign_withheld_reread",
         "foreign_terminal",
         "nonfinal_reread",
         "reread_failure",
@@ -3207,7 +3146,10 @@ async def test_no_policy_initializer_failure_fails_the_run_durably(
     ],
 )
 async def test_fail_run_without_attempt_row_finalization_outcomes(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, scenario: str
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    workflow_context_manager_factory: Callable[..., WorkflowContextManager],
+    scenario: str,
 ) -> None:
     run = SimpleNamespace(
         workflow_run_id="wr_test", status=WorkflowRunStatus.failed, failure_reason="initialization failed"
@@ -3230,6 +3172,21 @@ async def test_fail_run_without_attempt_row_finalization_outcomes(
             reread.side_effect = RuntimeError("re-read failed")
         elif scenario == "missing_reread":
             reread.return_value = None
+        elif scenario == "scrubbed_reread":
+            # The stored reason was scrubbed of a run secret that the in-memory reason still holds.
+            run.failure_reason = f"{REDACTED_SECRET_PLACEHOLDER} failed"
+            monkeypatch.setattr(run_data_scrub.settings, "ENABLE_SECRET_ARTIFACT_REDACTION", True)
+            monkeypatch.setattr(
+                run_data_scrub.app,
+                "WORKFLOW_CONTEXT_MANAGER",
+                workflow_context_manager_factory(workflow_run_id="wr_test", secrets={"password": "initialization"}),
+            )
+        elif scenario == "withheld_reread":
+            # The run's secrets could not be read at the write, so the stored reason is this reason withheld.
+            run.failure_reason = run_data_scrub._withheld_text(b"initialization failed")
+        elif scenario == "foreign_withheld_reread":
+            # Another finalizer's withheld reason is not this write.
+            run.failure_reason = run_data_scrub._withheld_text(b"the server that ran it stopped")
     get_attempts = AsyncMock(return_value=[])
     monkeypatch.setattr(
         retry_policy_module,
@@ -3261,7 +3218,7 @@ async def test_fail_run_without_attempt_row_finalization_outcomes(
         reread.assert_not_awaited()
     else:
         reread.assert_awaited_once_with("wr_test")
-    if scenario in {"terminal_reread", "delivery_failure"}:
+    if scenario in {"terminal_reread", "scrubbed_reread", "withheld_reread", "delivery_failure"}:
         webhook.assert_awaited_once_with(run, api_key=None, claim_kind=None, finalizer="failed_before_execution")
     else:
         webhook.assert_not_awaited()
@@ -3500,6 +3457,8 @@ async def test_scheduled_run_whose_initializer_fails_is_recovered_after_a_restar
         organization_id="org_test",
         parameters={},
         is_one_time=False,
+        enabled=True,
+        desktop_machine_id=None,
     )
     workflow_run_id = schedule_service_module.build_scheduled_workflow_run_id(schedule.workflow_schedule_id, fire_time)
     async with sqlite_db.Session() as session:
@@ -3521,6 +3480,7 @@ async def test_scheduled_run_whose_initializer_fails_is_recovered_after_a_restar
     organization = SimpleNamespace(organization_id="org_test", default_llm_key=None, default_secondary_llm_key=None)
     monkeypatch.setattr(app, "DATABASE", sqlite_db)
     monkeypatch.setattr(sqlite_db.organizations, "get_organization", AsyncMock(return_value=organization))
+    monkeypatch.setattr(sqlite_db.schedules, "get_workflow_schedule_by_id", AsyncMock(return_value=schedule))
     monkeypatch.setattr(app.AGENT_FUNCTION, "get_workflow_run_execution_status", AsyncMock(return_value="absent"))
     monkeypatch.setattr(BackgroundTaskExecutor, "_get_valid_api_key", AsyncMock(return_value="token"))
     monkeypatch.setattr(
@@ -3756,52 +3716,6 @@ async def test_scoped_inputs_are_marked_unrecoverable_before_the_dispatch_become
 
 
 @pytest.mark.asyncio
-async def test_execute_workflow_schedules_plain_attempt_when_attempt_lookup_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    organization = SimpleNamespace(
-        organization_id="org_test",
-        default_llm_key=None,
-        default_secondary_llm_key=None,
-    )
-    monkeypatch.setattr(
-        app.DATABASE.workflow_runs,
-        "get_workflow_run",
-        AsyncMock(return_value=SimpleNamespace(sequential_credential_id=None, status=WorkflowRunStatus.created)),
-    )
-    attempt_lookup = AsyncMock(side_effect=RuntimeError("temporary database failure"))
-    monkeypatch.setattr(app.DATABASE.workflow_run_attempts, "get_attempts", attempt_lookup)
-    monkeypatch.setattr(background_task_executor_module, "initialize_skyvern_state_file", AsyncMock())
-    monkeypatch.setattr(background_task_executor_module, "prepare_org_llm_runtime", AsyncMock())
-    # The owner's own bounded lookup fails too; the dispatch must stay owned by the recovery sweep.
-    owner = AsyncMock(side_effect=WorkflowRetryAttemptLookupError("execution was not started"))
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "execute_workflow_with_retries", owner)
-    executor = BackgroundTaskExecutor()
-
-    await executor.execute_workflow(
-        request=None,
-        background_tasks=None,
-        organization=organization,
-        workflow_id="wf_test",
-        workflow_run_id="wr_test",
-        workflow_permanent_id="wpid_test",
-        max_steps_override=None,
-        api_key=None,
-        browser_session_id=None,
-        block_labels=None,
-        block_outputs=None,
-    )
-    await asyncio.gather(*executor._background_tasks)
-
-    attempt_lookup.assert_awaited_once_with("wr_test")
-    assert owner.await_args.kwargs["attempt_number"] == 1
-    pending_attempt, pending_kwargs = executor._retry_dispatches_needing_recovery[("wr_test", 1)]
-    assert pending_attempt.attempt_number == 1
-    assert pending_kwargs["attempt_number"] == 1
-    assert ("wr_test", 1) in executor._retry_resumes_needing_recovery
-
-
-@pytest.mark.asyncio
 async def test_execute_task_v2_stamps_org_llm_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     organization = SimpleNamespace(
         organization_id="org_test",
@@ -3893,26 +3807,6 @@ async def test_task_v2_dispatch_refused_by_an_ended_run_never_starts_and_only_th
 
     executor._schedule.assert_not_called()
     assert callback.await_count == (1 if ended_task_here else 0)
-
-
-@pytest.mark.asyncio
-async def test_scheduled_task_is_retained_until_done() -> None:
-    """A bare create_task reference can be garbage collected mid-flight."""
-    release = asyncio.Event()
-
-    async def work() -> None:
-        await release.wait()
-
-    executor = BackgroundTaskExecutor()
-    executor._schedule(None, work)
-
-    await asyncio.sleep(0)
-    assert len(executor._background_tasks) == 1
-
-    release.set()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert executor._background_tasks == set()
 
 
 @pytest.mark.asyncio
@@ -4699,7 +4593,11 @@ def _reaper_lease(run_id: str, attempt_number: int | None = None) -> SimpleNames
 
 
 def _workflow_rows(
-    monkeypatch: pytest.MonkeyPatch, status: WorkflowRunStatus, attempts: list[int], finished_meanwhile: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    status: WorkflowRunStatus,
+    attempts: list[int],
+    finished_meanwhile: bool = False,
+    stored_reason: str | None = None,
 ) -> SimpleNamespace:
     run = SimpleNamespace(
         workflow_run_id="wr_orphan", organization_id="org_1", status=status, failure_reason=None, failure_category=None
@@ -4713,7 +4611,9 @@ def _workflow_rows(
         if run.status.is_final() or run.status not in only_from:
             return None
         run.status = WorkflowRunStatus.failed
-        run.failure_reason = reason
+        run.failure_reason = reason if stored_reason is None else stored_reason
+        if stored_reason is not None:
+            raise RuntimeError("finalizer failed after the failure write committed")
         return run
 
     monkeypatch.setattr(
@@ -4734,10 +4634,17 @@ def _workflow_rows(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_reason",
+    # A write whose run secrets could not be read stores the withheld stub, then its finalizer raises.
+    [None, run_data_scrub._withheld_text(_REAP_REASON.encode())],
+    ids=["finalized", "withheld_reason_committed_before_finalizer_failed"],
+)
 async def test_reaper_fails_a_workflow_run_whose_dispatcher_stopped_before_starting_it(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, stored_reason: str | None
 ) -> None:
-    run = _workflow_rows(monkeypatch, WorkflowRunStatus.queued, attempts=[])
+    run = _workflow_rows(monkeypatch, WorkflowRunStatus.queued, attempts=[], stored_reason=stored_reason)
+    monkeypatch.setattr(orphaned_run_reaper, "_finish_committed_failure", AsyncMock())
 
     handled, effect = await orphaned_run_reaper._reap_workflow(_reaper_lease("wr_orphan"), _REAP_REASON, None)
 

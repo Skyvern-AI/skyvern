@@ -342,14 +342,6 @@ async def test_missing_or_malformed_actions_fail_open_to_replan(
     hpvc.assert_awaited_once()
 
 
-def test_agent_no_longer_imports_credential_candidate_selector() -> None:
-    """The new gate never selects or reads a credential candidate; the agent module must not carry the
-    ``has_credential_totp_candidate`` import that the earlier gate depended on."""
-    import skyvern.forge.agent as agent_module
-
-    assert not hasattr(agent_module, "has_credential_totp_candidate")
-
-
 @pytest.mark.asyncio
 async def test_same_form_multi_field_preserves_exact_first_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     """A same-form ``[six consecutive single-digit INPUT_TEXT, CLICK submit]`` plan backed by the
@@ -637,7 +629,13 @@ async def test_handle_potential_verification_code_uses_resolver_without_db_looku
     agent = ForgeAgent.__new__(ForgeAgent)
     await agent.handle_potential_verification_code(task, step, scraped_page, browser_state, json_response)
 
-    resolver.assert_awaited_once_with(task, expected_otp_type=OTPType.TOTP, allowed_credential_parameter_keys=None)
+    resolver.assert_awaited_once_with(
+        task,
+        expected_otp_type=OTPType.TOTP,
+        allowed_credential_parameter_keys=None,
+        page_url=scraped_page.url,
+        otp_caller="agent_step",
+    )
     db_get.assert_not_awaited()
 
 

@@ -1,7 +1,10 @@
 import type { Edge } from "@xyflow/react";
 import { nanoid } from "nanoid";
 import type { BranchContext } from "@/store/WorkflowPanelStore";
-import type { BranchCondition } from "../../types/workflowTypes";
+import type {
+  BranchCondition,
+  WorkflowBlockImage,
+} from "../../types/workflowTypes";
 import {
   containsJinjaReference,
   objectContainsJinjaReference,
@@ -27,9 +30,18 @@ import {
   removeJinjaReferenceFromNodes,
   removeKeyFromNodesParameterKeys,
   getUpdatedNodesAfterLabelUpdateForParameterKeys,
+  goalTextEditPatch,
+  inferBranchCriteriaTypeFromExpression,
   updateNodeAndDescendantsVisibility,
 } from "../workflowEditorUtils";
-import { getDocProseFields } from "./docStepRegistry";
+import { extractSpreadsheetIdFromUrl } from "@/util/googleSheetsUrl";
+import type { CodeBlockNodeData } from "../nodes/CodeBlockNode/types";
+import { recordListFields, stepResultIsRecord } from "./docProblems";
+import {
+  docMainIsSetting,
+  getDocProseFields,
+  labelStem,
+} from "./docStepRegistry";
 
 export type DocScopeRef = SortableBlockScopeDescriptor;
 export type DocGraph = { nodes: AppNode[]; edges: Edge[] };
@@ -468,7 +480,7 @@ export function insertionPoint(
 
 const outputKey = (label: string) => `${label}_output`;
 
-function textValues(value: unknown, out: string[] = []): string[] {
+export function textValues(value: unknown, out: string[] = []): string[] {
   if (typeof value === "string") out.push(value);
   else if (Array.isArray(value)) value.forEach((v) => textValues(v, out));
   else if (value && typeof value === "object")
@@ -538,7 +550,7 @@ export function contextInputsFedBy(
     .map((p) => p.key);
 }
 
-function countReferences(nodes: AppNode[], key: string): number {
+export function countReferences(nodes: AppNode[], key: string): number {
   const pattern = new RegExp(
     `\\{\\{\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-zA-Z0-9_])`,
     "g",
@@ -587,13 +599,7 @@ export function newStepLabel(
   title: string,
   parameterKeys: readonly string[] = [],
 ): string {
-  const base =
-    title
-      .replace(/ Block$/, "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .replace(/^(?=\d)/, "step_") || "step";
+  const base = labelStem(title);
   const taken = new Set(
     nodes.filter(isWorkflowBlockNode).map((n) => n.data.label),
   );
@@ -826,13 +832,17 @@ const KEPT_ON_TURN_INTO = [
   "notes",
   "trailingNotes",
   "description",
+  "docImages",
+  "promptImages",
   "conditionalNodeId",
   "conditionalBranchId",
   "conditionalLabel",
   "conditionalMergeLabel",
+  "loadedNextLabel",
+  "loadedBranchKey",
 ] as const;
 
-/** Changes a step's type in place, keeping its name, notes and place in a branch. */
+/** Changes a step's type in place, keeping its name, notes, screenshots and place in a branch. */
 export function turnInto(
   graph: DocGraph,
   id: string,
@@ -865,7 +875,14 @@ export function turnInto(
   const mainText = fromKey
     ? node.data[fromKey as keyof typeof node.data]
     : null;
-  if (toKey && typeof mainText === "string" && mainText.trim())
+  // A URL or file is not an instruction, so it does not move between types.
+  if (
+    toKey &&
+    !docMainIsSetting(node) &&
+    !docMainIsSetting(next) &&
+    typeof mainText === "string" &&
+    mainText.trim()
+  )
     kept[toKey] = mainText;
   return {
     nodes: graph.nodes.map((n) =>
@@ -893,10 +910,36 @@ export function setStepField(
     n.id === id
       ? ({
           ...n,
-          data: { ...n.data, [key]: isNote && !value.trim() ? null : value },
+          data: {
+            ...n.data,
+            ...fieldEditPatch(n, key, value),
+          },
         } as AppNode)
       : n,
   );
+  function fieldEditPatch(node: AppNode, field: string, text: string) {
+    const data = node.data as Record<string, unknown>;
+    // Typing in the Doc must leave the same companion fields as the visual editor's input does.
+    if (node.type === "codeBlock" && field === "prompt")
+      return goalTextEditPatch(node.data as CodeBlockNodeData, text) ?? {};
+    if (
+      (node.type === "googleSheetsRead" || node.type === "googleSheetsWrite") &&
+      field === "spreadsheetUrl"
+    ) {
+      const newId = extractSpreadsheetIdFromUrl(text);
+      const switched =
+        newId !== null &&
+        newId !==
+          extractSpreadsheetIdFromUrl(String(data.spreadsheetUrl ?? ""));
+      return switched ? { [field]: text, sheetName: "" } : { [field]: text };
+    }
+    if (node.type === "loop" && field === "whileConditionExpression")
+      return {
+        [field]: text,
+        whileConditionCriteriaType: inferBranchCriteriaTypeFromExpression(text),
+      };
+    return { [field]: isNote && !text.trim() ? null : text };
+  }
 }
 
 /** A new step's default prompt is long; the Doc's title line is that prompt, so start it empty. */
@@ -931,8 +974,9 @@ export function hasSettingsBeyondText(node: AppNode): boolean {
     "notes",
     "trailingNotes",
     "description",
+    // Screenshots move with the text into the note; prompt images are read by the agent and stay a setting.
+    "docImages",
     "review",
-    "showCode",
   ]);
   const defaults = createNode({ id: node.id }, node.type, node.data.label)
     .data as Record<string, unknown>;
@@ -942,18 +986,88 @@ export function hasSettingsBeyondText(node: AppNode): boolean {
       !key.startsWith("_") &&
       // Where the step sits in a conditional is not a setting.
       !key.startsWith("conditional") &&
-      !blank(value) &&
+      // A switch turned off from an on-by-default setting is a choice, not an empty field.
+      (!blank(value) || (value === false && defaults[key] === true)) &&
       JSON.stringify(value) !== JSON.stringify(defaults[key]),
   );
 }
 
+/** A step with nothing written in it yet, like the empty line Enter leaves. */
+export function isBlankStep(node: AppNode): boolean {
+  if (!isWorkflowBlockNode(node) || hasSettingsBeyondText(node)) return false;
+  const data = node.data as Record<string, unknown>;
+  return [
+    ...getDocProseFields(node).map((f) => f.key),
+    "description",
+    "notes",
+    "trailingNotes",
+    "docImages",
+  ].every((key) => blank(data[key]) || String(data[key]).trim() === "");
+}
+
 // The backend's BLOCK_NOTE_MAX_LENGTH: a longer note fails the save.
 export const NOTE_MAX_LENGTH = 2000;
+// The backend's BLOCK_DOC_IMAGES_MAX, counted over the whole step.
+export const DOC_IMAGES_MAX = 10;
+
+export function docImagesOf(node: AppNode | undefined): WorkflowBlockImage[] {
+  const images = (node?.data as { docImages?: unknown } | undefined)?.docImages;
+  return Array.isArray(images) ? (images as WorkflowBlockImage[]) : [];
+}
+
+/** Changes one step's screenshots; none left is stored as null, as a blank note is. */
+export function withDocImages(
+  nodes: AppNode[],
+  id: string,
+  change: (images: WorkflowBlockImage[]) => WorkflowBlockImage[],
+): AppNode[] {
+  return nodes.map((n) => {
+    if (n.id !== id) return n;
+    const next = change(docImagesOf(n));
+    return {
+      ...n,
+      data: { ...n.data, docImages: next.length ? next : null },
+    } as AppNode;
+  });
+}
 
 export type DocNoteRef = {
   ownerNodeId: string;
   placement: "above" | "trailing";
 };
+
+export const DOC_IMAGES_CAP_MESSAGE = `A step holds up to ${DOC_IMAGES_MAX} screenshots. Remove one to add another.`;
+
+// One entry per file: a step duplicated and then merged back into a note would otherwise list a file twice.
+const uniqueImages = (images: WorkflowBlockImage[]) =>
+  images.filter(
+    (image, at) => images.findIndex((i) => i.file_id === image.file_id) === at,
+  );
+
+/**
+ * Moves the screenshots under one line to another line, as the line's text moves. Null when the receiving step
+ * would hold more than DOC_IMAGES_MAX.
+ */
+export function moveDocImages(
+  nodes: AppNode[],
+  from: { ownerNodeId: string; placement: WorkflowBlockImage["placement"] },
+  to: { ownerNodeId: string; placement: WorkflowBlockImage["placement"] },
+  toFront: boolean,
+): AppNode[] | null {
+  const moving = docImagesOf(nodes.find((n) => n.id === from.ownerNodeId))
+    .filter((image) => image.placement === from.placement)
+    .map((image) => ({ ...image, placement: to.placement }));
+  if (!moving.length) return nodes;
+  const without = withDocImages(nodes, from.ownerNodeId, (images) =>
+    images.filter((image) => image.placement !== from.placement),
+  );
+  const held = docImagesOf(without.find((n) => n.id === to.ownerNodeId));
+  const merged = uniqueImages(
+    toFront ? [...moving, ...held] : [...held, ...moving],
+  );
+  if (merged.length > DOC_IMAGES_MAX) return null;
+  return withDocImages(without, to.ownerNodeId, () => merged);
+}
 
 /**
  * Turns a step back into plain text: its text joins the note above the next step, or the trailing note of the
@@ -985,9 +1099,9 @@ export function toNote(
     ...[...proseKeys, "description"].map((k) => data[k]),
     data.trailingNotes,
   );
+  const images = docImagesOf(node);
   const removed = removeBlock(graph, id, finallyId);
   if (!removed) return null;
-  if (!text) return { graph: removed, note: null };
   const next = ids[at + 1];
   const previous = ids[at - 1];
   const note: DocNoteRef | null = next
@@ -995,23 +1109,43 @@ export function toNote(
     : previous
       ? { ownerNodeId: previous, placement: "trailing" }
       : null;
+  // An empty step leaves an empty note where it stood, for the caret to land in.
+  if (!text && !images.length) return { graph: removed, note };
   if (!note) return null;
   const key = note.placement === "above" ? "notes" : "trailingNotes";
+  // The step's screenshots go under the note that takes its text, in the order the step showed them.
+  const moved = images.map((image) => ({
+    ...image,
+    placement: note.placement,
+  }));
   const nodes = removed.nodes.map((n) => {
     if (n.id !== note.ownerNodeId) return n;
     const current = (n.data as Record<string, unknown>)[key];
-    const value =
-      note.placement === "above"
+    const value = !text
+      ? current
+      : note.placement === "above"
         ? joinLines(text, current)
         : joinLines(current, text);
-    return { ...n, data: { ...n.data, [key]: value } } as AppNode;
+    const held = docImagesOf(n);
+    const docImages = moved.length
+      ? uniqueImages(
+          note.placement === "above"
+            ? [...moved, ...held]
+            : [...held, ...moved],
+        )
+      : (n.data as Record<string, unknown>).docImages;
+    return {
+      ...n,
+      data: { ...n.data, [key]: value, docImages },
+    } as AppNode;
   });
   return { graph: { nodes, edges: removed.edges }, note };
 }
 
 export type DocReferenceGroup = {
   name: string;
-  items: Array<{ key: string; hint: string }>;
+  // `label` is shown in place of the key when the key is a path.
+  items: Array<{ key: string; hint: string; label?: string }>;
 };
 
 const ancestorsOf = (byId: Map<string, AppNode>, id: string): AppNode[] => {
@@ -1057,11 +1191,25 @@ export function referencesAt(
     (other) =>
       !ancestorIds.has(other) && !onlySometimesRunsBefore(byId, other, id),
   );
+  const self = byId.get(id);
+  const forEachLoop = self?.type === "loop" && self.data.loopKind !== "while";
   const outputs = earlier.flatMap((other) => {
     const node = byId.get(other);
-    return node && isWorkflowBlockNode(node)
-      ? [{ key: outputKey(node.data.label), hint: "Saved by an earlier step" }]
+    if (!node || !isWorkflowBlockNode(node)) return [];
+    const key = outputKey(node.data.label);
+    // A loop goes through a list, so it also gets the lists inside an earlier result.
+    const lists = forEachLoop
+      ? recordListFields(node).map((name) => ({
+          key: `${key}.extracted_information.${name}`,
+          label: name,
+          hint: `List in ${key}`,
+        }))
       : [];
+    const hint =
+      forEachLoop && stepResultIsRecord(node.type)
+        ? "Whole result, not a list"
+        : "Saved by an earlier step";
+    return [{ key, hint }, ...lists];
   });
   if (outputs.length) groups.push({ name: "Earlier steps", items: outputs });
   return groups;
