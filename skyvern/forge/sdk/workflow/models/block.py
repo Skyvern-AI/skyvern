@@ -2321,7 +2321,7 @@ class Block(BaseModel, abc.ABC):
     def _value_by_name(self, workflow_run_context: WorkflowRunContext, name: str) -> Any:
         """A run value that a field names. An agent step's model picks the name, so a password v3 made stays closed."""
         value = workflow_run_context.get_value(name)
-        return skyvern_context.hide_new_account_passwords(value) if self._agent_smtp_isolation else value
+        return skyvern_context.redact_new_account_passwords(value) if self._agent_smtp_isolation else value
 
     async def _ember_lineage(self, workflow_run_context: WorkflowRunContext) -> bool | None:
         """Whether Copilot wrote any version of this workflow, or None when the lookup failed."""
@@ -13800,7 +13800,7 @@ class TextPromptBlock(Block):
                 workflow_run_id,
                 organization_id,
                 workflow_run_block_id=workflow_run_block_id,
-                data_sanitizer=skyvern_context.hide_new_account_passwords,
+                data_sanitizer=skyvern_context.redact_new_account_passwords,
             )
         except Exception as e:
             try:
@@ -20639,14 +20639,14 @@ class TaskV2Block(Block):
                 inherited_v2_trigger_type = current_context.trigger_type if current_context else None
                 task_v2 = await task_v2_service.initialize_task_v2(
                     organization=organization,
-                    user_prompt=skyvern_context.hide_new_account_passwords(resolved_prompt),
+                    user_prompt=skyvern_context.redact_new_account_passwords(resolved_prompt),
                     user_url=resolved_url,
                     parent_workflow_run_id=workflow_run_id,
                     proxy_location=workflow_run.proxy_location,
                     totp_identifier=resolved_totp_identifier,
                     totp_verification_url=resolved_totp_verification_url,
                     max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
-                    workflow_system_prompt=skyvern_context.hide_new_account_passwords(self.workflow_system_prompt),
+                    workflow_system_prompt=skyvern_context.redact_new_account_passwords(self.workflow_system_prompt),
                     trigger_type=inherited_v2_trigger_type,
                     # Pin the child to the parent's remote browser (CDP address + the
                     # headers its handshake authenticates with) so a cloud-browser run
@@ -23887,7 +23887,7 @@ class ConditionalBlock(Block):
         }
         if evaluation_error is not None:
             branch_metadata["evaluation_error"] = evaluation_error
-        branch_metadata = skyvern_context.note_new_account_passwords(branch_metadata)
+        branch_metadata = skyvern_context.redact_new_account_passwords_as_note(branch_metadata)
 
         status = BlockStatus.completed
         success = True
