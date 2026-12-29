@@ -16,11 +16,10 @@ from structlog.testing import capture_logs
 
 import skyvern.webeye.navigation as navigation_module
 from skyvern.exceptions import (
-    GMAIL_NEEDS_RECONNECT_REASON,
     BlockedHost,
     FailedToGetTOTPVerificationCode,
-    GmailNeedsReconnect,
     InvalidUrl,
+    MailboxNeedsReconnect,
     NoTOTPVerificationCodeFound,
     UnresolvableHost,
 )
@@ -211,7 +210,7 @@ async def test_get_verification_code_polling_budget_bounds_a_never_answering_sou
         "link_unreachable",
         "link_unreachable_while_origin_page_keeps_fetching",
         "webhook_failing_streak",
-        "gmail_needs_reconnect",
+        "mailbox_needs_reconnect",
     ],
 )
 async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
@@ -219,7 +218,7 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
 ) -> None:
     # A link the source never sent, or one the browser could not be sent to, refuses a completed verdict.
     # The code tool's answers never do: it reports, and the model decides with the page in front of it.
-    # Nor does a link that waits in a Gmail that Skyvern can't read: the model may have signed in another way.
+    # Nor does a link that waits in an inbox that Skyvern can't read: the model may have signed in another way.
     monkeypatch.setattr(
         auth_tools,
         "settings",
@@ -246,8 +245,8 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         if case == "no_link_streak":
             monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(return_value=None))
             provider = _provider(_FakePage())
-        elif case == "gmail_needs_reconnect":
-            lost = GmailNeedsReconnect(other_inbox_connected=False)
+        elif case == "mailbox_needs_reconnect":
+            lost = MailboxNeedsReconnect("gmail", other_inbox_connected=False)
             monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(side_effect=lost))
             provider = _provider(_FakePage())
         elif case == "page_unavailable":
@@ -287,7 +286,7 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         "link_unreachable": "nothing was signed in",
         "link_unreachable_while_origin_page_keeps_fetching": "nothing was signed in",
         "webhook_failing_streak": "returned an error (FailedToGetTOTPVerificationCode: HTTP 500)",
-        "gmail_needs_reconnect": GMAIL_NEEDS_RECONNECT_REASON,
+        "mailbox_needs_reconnect": "wait for a person to enter the sign-in link",
     }[case]
 
     assert await state.block_finish("completed") is None
@@ -299,7 +298,7 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         result = await handler({})
         assert result.status == "error"
     assert expected in result.content
-    reports_only = code_tool or case == "gmail_needs_reconnect"
+    reports_only = code_tool or case == "mailbox_needs_reconnect"
     expected_refusal = None if reports_only else auth_tools._COMPLETION_BLOCKED
     assert await state.block_finish("completed") == expected_refusal
 
@@ -333,7 +332,7 @@ _ARMING_CASES: list[tuple[str, str, str, int]] = [
     ("link_unreachable", "link_open_failed", _LINK_TOOL, 1),
     ("link_unreachable_while_origin_page_keeps_fetching", "link_open_failed", _LINK_TOOL, 1),
     ("link_rejected", "link_rejected_by_site", _LINK_TOOL, 1),
-    ("gmail_needs_reconnect", "gmail_needs_reconnect", _CODE, 1),
+    ("mailbox_needs_reconnect", "mailbox_needs_reconnect", _CODE, 1),
 ]
 
 
@@ -375,10 +374,9 @@ def _arming_setup(
         )
     elif case == "lookup_error_streak":
         monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(side_effect=RuntimeError("boom")))
-    elif case == "gmail_needs_reconnect":
-        monkeypatch.setattr(
-            auth_tools, "resolve_otp_value", AsyncMock(side_effect=GmailNeedsReconnect(other_inbox_connected=False))
-        )
+    elif case == "mailbox_needs_reconnect":
+        lost = MailboxNeedsReconnect("outlook", other_inbox_connected=False)
+        monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(side_effect=lost))
     elif case in {"value_not_a_code", "value_not_a_link"}:
         monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(return_value=not_a_known_type))
     else:
@@ -421,7 +419,7 @@ def _arming_setup(
         "no_code_streak",
         "webhook_failing_streak",
         "value_not_a_code",
-        "gmail_needs_reconnect",
+        "mailbox_needs_reconnect",
     }
     handler = handlers["get_verification_code" if code_tool else "open_verification_link"]
     return handler, 2 if case.endswith("_streak") else 1

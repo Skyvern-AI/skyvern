@@ -633,7 +633,7 @@ async def test_cached_download_renders_filename_template_before_substituting_sit
                 label="test_block",
             )
 
-        rename_mock.assert_called_once_with(abs_path, "Fund%20A_Q4 Report.pdf")
+        rename_mock.assert_called_once_with(abs_path, "Fund A_Q4 Report.pdf")
     finally:
         _cleanup(refs)
 

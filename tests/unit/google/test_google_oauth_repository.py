@@ -1,4 +1,5 @@
 import datetime
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -1954,7 +1955,11 @@ async def test_gmail_send_authorization_asks_for_a_reconnect_only_when_reconnect
 
 @pytest.mark.asyncio
 async def test_disconnect_revokes_at_google_only_with_the_last_connection_to_the_account(
-    monkeypatch: pytest.MonkeyPatch, repo: GoogleOAuthRepository, engine: AsyncEngine, gmail_send_oauth: SimpleNamespace
+    monkeypatch: pytest.MonkeyPatch,
+    repo: GoogleOAuthRepository,
+    engine: AsyncEngine,
+    gmail_send_oauth: SimpleNamespace,
+    mock_sheets_transport: Callable[[Callable[[httpx.Request], httpx.Response]], None],
 ) -> None:
     """Disconnecting one connection ended Google's access for every other connection to the same account."""
     connections = GoogleOAuthCredentialModel.__table__
@@ -1971,8 +1976,7 @@ async def test_disconnect_revokes_at_google_only_with_the_last_connection_to_the
         revoked_at_google.extend(parse_qs(request.content.decode())["token"])
         return httpx.Response(200)
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(google))
-    monkeypatch.setattr(google_oauth_service.httpx, "AsyncClient", lambda: client)
+    mock_sheets_transport(google)
     monkeypatch.setattr(google_oauth_service.encryptor.decrypt, "side_effect", lambda ciphertext, _method: ciphertext)
 
     assert await google_oauth_service.revoke_credential("o_test", "goac_drive")

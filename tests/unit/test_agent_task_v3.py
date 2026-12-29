@@ -4450,11 +4450,11 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
 
 
 @pytest.mark.asyncio
-async def test_a_workflow_owned_recovery_gets_the_step_floor_without_an_extension(
+async def test_a_workflow_owned_recovery_gets_the_step_floor_and_may_be_extended(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The code block AI fallback redoes the block's whole job, so a lower limit is raised to the v3 floor. Its
-    # ceiling equals its cap, so the loop never extends it.
+    # The code block AI fallback redoes the block's whole job, so a lower limit is raised to the v3 floor, and no
+    # ceiling keeps the loop from extending it.
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=["click"])
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -4465,7 +4465,7 @@ async def test_a_workflow_owned_recovery_gets_the_step_floor_without_an_extensio
         extracted_information_schema=None,
     )
     assert loop_mock.await_args.kwargs["max_action_steps"] == MIN_ACTION_STEPS
-    assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] == MIN_ACTION_STEPS
+    assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] is None
 
 
 @pytest.mark.asyncio
