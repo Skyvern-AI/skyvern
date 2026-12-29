@@ -474,9 +474,11 @@ Each run, and each AI action of the SDK such as `page.act`, also stores the netw
 `--tunnel` needs an API key from `--api-key`, `SKYVERN_BROWSER_SERVE_API_KEY` or `SKYVERN_API_KEY`, and the CLI refuses to start a tunnel without one: anyone with the tunnel URL would control your browser and every account signed in to it.
 </Warning>
 
-`--use-local-profile` copies the logins from your Chrome's `Default` profile. Two options only work with it: `--chrome-profile-name` copies from another profile, such as `Profile 1`, and `--full-profile-copy` copies the whole Chrome data directory instead of only the sign-in files (Chrome must be closed).
+`--use-local-profile` copies the logins from your Chrome's `Default` profile. Two options only work with it: `--chrome-profile-name` copies from another profile (the name of its folder, such as `Profile 1`, not a path), and `--full-profile-copy` copies the whole Chrome data directory instead of only the sign-in files (Chrome must be closed).
 
-Other options: `--port` (default `9222`), `--profile-dir` (use a separate Chrome data directory instead), `--download-dir` (where the browser saves downloads; default `~/.skyvern/downloads/<browser id>`), `--headless`, `--chrome-path`, and `--json` (print connection details; can't be combined with `--tunnel`).
+Other options: `--port` (default `9222`), `--profile-dir` (use a separate Chrome data directory instead), `--download-dir` (where the browser saves downloads while no run is using it; default `~/.skyvern/downloads/<browser id>`), `--headless`, `--chrome-path`, and `--json` (print connection details; can't be combined with `--tunnel`).
+
+`browser serve` saves the download folder, even the default one, in the settings of the Chrome profile, and it stays there after the browser stops. If you also open the profile in `--profile-dir` yourself, your own downloads go to that folder until you change it in Chrome's settings. If the profile's settings file is broken, Chrome puts it aside and starts with new settings, and the download folder counts from the next time you start `browser serve`.
 
 Without an API key, the browser accepts connections from this machine only, and only under `localhost`, `host.docker.internal` or an IP address. It answers `403` under any other host name, such as that of a tunnel, and when an `Origin` header names another address. With `--api-key`, other machines and host names work too, such as a self-hosted server on another machine or in Docker on Linux. Send the key in `cdp_connect_headers`, as in the request above. If every run on that server uses this browser, you can set `BROWSER_REMOTE_DEBUGGING_CONNECT_HEADERS={"x-api-key":"<your key>"}` in its `.env` instead.
 
