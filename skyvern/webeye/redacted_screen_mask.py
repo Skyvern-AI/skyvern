@@ -11,7 +11,7 @@ import re
 import secrets
 import urllib.parse
 import weakref
-from collections.abc import Hashable, Iterable
+from collections.abc import AsyncIterator, Hashable, Iterable
 from typing import cast
 
 import structlog
@@ -317,8 +317,8 @@ _HOLD_SCRIPT = """
 # as they leave only their host active in the document.
 _ORIGIN_SCRIPT = "() => self.origin"
 _ACTIVE_SCRIPT = """
-() => {
-  let element = document.activeElement;
+function () {
+  let element = (this instanceof ShadowRoot ? this : document).activeElement;
   while (element && element.shadowRoot && element.shadowRoot.activeElement) element = element.shadowRoot.activeElement;
   return element;
 }
@@ -338,18 +338,34 @@ async def _frames(session: CDPSession) -> list[dict]:
 
 
 async def _call(
-    session: CDPSession, frame_id: str, function: str, argument: object = None, by_value: bool = True
+    session: CDPSession,
+    frame_id: str,
+    function: str,
+    argument: object = None,
+    by_value: bool = True,
+    on: dict | None = None,
 ) -> dict:
+    """Call ``function`` in the cover's world of a frame, with the node ``on`` as its ``this`` if there is one."""
     world = await session.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": _WORLD_NAME})
+    where = {"executionContextId": world["executionContextId"]}
+    if on is not None:
+        node = await session.send("DOM.resolveNode", {"backendNodeId": on["backendNodeId"], **where})
+        where = {"objectId": node["object"]["objectId"]}
     return await session.send(
         "Runtime.callFunctionOn",
         {
             "functionDeclaration": function,
-            "executionContextId": world["executionContextId"],
+            **where,
             "arguments": [{"value": argument}],
             "returnByValue": by_value,
         },
     )
+
+
+async def _active_element(session: CDPSession, frame_id: str, closed_root: dict | None) -> str | None:
+    """The id of the element that is active in a frame's document, or inside a closed shadow root in it."""
+    active = await _call(session, frame_id, _ACTIVE_SCRIPT, by_value=False, on=closed_root)
+    return active["result"].get("objectId")
 
 
 async def _origin(session: CDPSession, frame: dict) -> str | None:
@@ -465,54 +481,102 @@ async def mask_redacted_values_on_screen(
         LOG.warning("Failed to cover redacted input values on screen", exc_info=True)
 
 
+@contextlib.asynccontextmanager
+async def _reach(page: Page) -> AsyncIterator[dict[str, tuple[CDPSession, dict]]]:
+    """Each frame of ``page`` by its id, with a session that reaches it. The first one is the page's own."""
+    sessions: list[CDPSession] = []
+
+    async def open_session(target: Page | Frame) -> list[tuple[CDPSession, dict]]:
+        session = await page.context.new_cdp_session(target)
+        sessions.append(session)
+        return [(session, frame) for frame in await _frames(session)]
+
+    try:
+        # Only the page and frames in a process of their own have a session. All at once: one after the other, many
+        # frames on a slow connection would use up the caller's time.
+        children = [child for child in page.frames if child is not page.main_frame]
+        own, *others = await asyncio.gather(*map(open_session, (page, *children)), return_exceptions=True)
+        if isinstance(own, BaseException):
+            raise own
+        found = [own, *(frames for frames in others if not isinstance(frames, BaseException))]
+        yield {frame["id"]: (session, frame) for frames in found for session, frame in frames}
+    finally:
+        await asyncio.gather(*(session.detach() for session in sessions), return_exceptions=True)
+
+
+async def _find_focus(
+    reach: dict[str, tuple[CDPSession, dict]], into_closed: bool = False
+) -> tuple[list[tuple[CDPSession, dict]], str | None] | None:
+    """The frames from the page down to the one the keys will go to, and the id of its active element. None if unclear:
+    a frame cannot be reached, or a closed shadow root can hide one and ``into_closed`` is off."""
+    path = []
+    # A document whose focus is inside one of its frames has that frame's element active, so the chain is
+    # followed down from the top page. hasFocus() is wrong in a frame in another process once another tab has
+    # opened, and a frame in design mode has an editable element active without the focus.
+    frame_id = next(iter(reach))
+    while frame_id in reach:
+        session, frame = reach[frame_id]
+        path.append((session, frame))
+        element = closed_root = None
+        while active := await _active_element(session, frame_id, closed_root):
+            element = active
+            node = (await session.send("DOM.describeNode", {"objectId": element}))["node"]
+            closed_root = next((r for r in node.get("shadowRoots", ()) if r.get("shadowRootType") == "closed"), None)
+            if closed_root is None:
+                break
+            if not into_closed:
+                return None
+        if element is None:
+            return path, None
+        # A document's root element reports that document's own frame, which is not a step down. A page can
+        # make a frame element its root, and the keys then go into that frame, which this cannot name.
+        inner_id = node.get("frameId")
+        if inner_id is None or (inner_id == frame_id and node.get("localName") == "html"):
+            return path, element
+        if inner_id == frame_id:
+            return None
+        frame_id = inner_id
+    return None
+
+
+async def focused_address(page: Page) -> str | None:
+    """The address of the document the keys will go to, or None if the focus is in a frame that cannot be named."""
+    try:
+        async with asyncio.timeout(_INSTALL_TIMEOUT_SECONDS), _reach(page) as reach:
+            if (focus := await _find_focus(reach, into_closed=True)) is None:
+                return None
+            origin = None
+            for session, frame in reversed(focus[0]):
+                origin = await _origin(session, frame)
+                # A sandboxed srcdoc document has no site of its own; the document that holds it wrote it.
+                if _site(origin) or not frame["url"].startswith("about:"):
+                    break
+            return origin or ""
+    except Exception as error:
+        LOG.warning("Could not tell which frame has the focus", error=type(error).__name__)
+        return None
+
+
 async def _cover_focused(page: Page, cover: _Cover, sent: set[tuple[str, str]]) -> None:
     """Give ``sent`` to the site of the frame the keys will go to and mark its focused field; to no site if unclear."""
-    sessions = [await page.context.new_cdp_session(page)]
-    try:
-        # Only the page and frames in a process of their own have a session.
-        for child in page.frames:
-            if child is not page.main_frame:
-                with contextlib.suppress(Exception):
-                    sessions.append(await page.context.new_cdp_session(child))
-        reach = {frame["id"]: (session, frame) for session in sessions for frame in await _frames(session)}
-        # A document whose focus is inside one of its frames has that frame's element active, so the chain is
-        # followed down from the top page. hasFocus() is wrong in a frame in another process once another tab has
-        # opened, and a frame in design mode has an editable element active without the focus.
-        frame_id = next(iter(reach))
-        while frame_id in reach:
-            session, frame = reach[frame_id]
-            active = (await _call(session, frame_id, _ACTIVE_SCRIPT, by_value=False))["result"]
-            if "objectId" not in active:
-                return
-            node = (await session.send("DOM.describeNode", {"objectId": active["objectId"]}))["node"]
-            # A document's root element reports that document's own frame, which is not a step down. A page can
-            # make a frame element its root, and the keys then go into that frame, which this cannot name.
-            if node.get("frameId") != frame_id:
-                frame_id = node.get("frameId")
-            elif node.get("localName") == "html":
-                frame_id = None
-            else:
-                return
-        # A frame that cannot be reached, or an element with a closed shadow root, which can hide a frame that has
-        # the focus.
-        if frame_id or any(root.get("shadowRootType") == "closed" for root in node.get("shadowRoots", ())):
+    async with _reach(page) as reach:
+        focus = await _find_focus(reach)
+        if focus is None or focus[1] is None:
             return
+        path, element = focus
+        session, frame = path[-1]
         if cover.give(await _origin(session, frame), sent):
             await _draw_everywhere(page.context)
         # Hidden before the first key, so the value never shows half typed.
         await session.send(
             "Runtime.callFunctionOn",
             {
-                "objectId": active["objectId"],
+                "objectId": element,
                 "functionDeclaration": _MARK_SCRIPT,
                 "arguments": [{"value": f"data-{cover.name}"}],
             },
         )
         await _draw(session, frame, cover)
-    finally:
-        for session in sessions:
-            with contextlib.suppress(Exception):
-                await session.detach()
 
 
 async def _cover_new_account_password(

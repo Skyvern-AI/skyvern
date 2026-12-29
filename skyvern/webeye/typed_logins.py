@@ -21,12 +21,11 @@ from skyvern.forge.sdk.services.credentials import live_totp_codes, parse_totp_c
 from skyvern.forge.sdk.workflow.models.credential_release import (
     _SECRET_SUBSTRING_MIN_LENGTH,
     CodeBlockCredentialReleaseError,
-    _focused_frame_target,
     _release_target,
     saved_site_urls,
 )
 from skyvern.utils.contained_effects import contained_effect
-from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values, focused_address
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -226,13 +225,12 @@ def record_typed_login(realm: Page | Frame, text: str) -> None:
             )
 
 
-async def _receiving_url(realm: Page | Frame, target: str | Locator | ElementHandle | None) -> str:
-    """The address of the document that gets the text, found as the guard of the saved logins finds it."""
+async def _receiving_url(realm: Page | Frame, target: str | Locator | ElementHandle | None) -> str | None:
+    """The address of the document that gets the text, or None if the focus is in a frame that cannot be named. The
+    frame of a field is found as the guard of the saved logins finds it."""
     if target is None:
-        receiver = await _focused_frame_target(cast(Page, realm))
-        if receiver.url is None:
-            return ""
-    elif isinstance(target, str):
+        return await focused_address(cast(Page, realm))
+    if isinstance(target, str):
         receiver = await _release_target(realm, "page.fill", (target,), {})
     else:
         receiver = await _release_target(target, "locator.fill", (), {})
@@ -260,6 +258,11 @@ async def check_new_account_password_site(
     if not made:
         return
     url = await _receiving_url(realm if realm is not None else cast(Locator, target).page, target)
+    if url is None:
+        raise CodeBlockCredentialReleaseError(
+            f"Refused to type `{made[0]}` here: it can't be told which frame has the focus. Click the field, then "
+            "type it again."
+        )
     origin = _web_origin(url)
     for name in made:
         own = context.new_account_password_sites.get(name)
@@ -272,7 +275,7 @@ async def check_new_account_password_site(
             raise CodeBlockCredentialReleaseError(
                 f"Refused to type `{name}` here: this password was first typed on {own}, and this field is on "
                 f"{origin.canonical if origin else 'a page without a web address'}. To type it on another site, the "
-                "workflow needs a block that explicitly starts there."
+                "workflow needs a Task V3 block that explicitly starts there."
             )
 
 
