@@ -752,6 +752,14 @@ async def test_execute_task_v3_passes_the_workflow_system_prompt_to_a_page_free_
             None,
             True,
         ),
+        # The page's address changed after the task was created: the block is told the one it is on.
+        (
+            ValidationBlock,
+            {"complete_criterion": "The record is open"},
+            "https://portal.example.test/rec?token=1",
+            "https://portal.example.test/rec",
+            True,
+        ),
         # An authored url the block runner already opened, reported back in the browser's normalized form.
         (
             NavigationBlock,
@@ -799,8 +807,10 @@ async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_bl
 
     loop_options = loop_mock.await_args.kwargs
     assert loop_options["starting_url_is_current"] is expected
+    from_page = block_cls is not None and "url" not in block_fields
+    assert loop_options["starting_url"] == ((page_url or task_url) if from_page else task_url)
     # Only the backfilled start was read off the page; an authored url is the caller's own.
-    assert loop_options["starting_url_from_page"] is (expected and "url" not in block_fields)
+    assert loop_options["starting_url_from_page"] is from_page
     assert loop_options["initial_navigation_status"] == (504 if own_start_error else None)
 
 
