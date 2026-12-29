@@ -31,7 +31,7 @@ export function createSafePath(...artifactsRoots) {
     const roots = artifactsRoots.flatMap(existingFolder);
     if (roots.length === 0 && !warnedAboutRoots) {
       console.warn(
-        `No artifacts folder at ${artifactsRoots.join(", ")}. Set ARTIFACT_STORAGE_PATH to the backend's folder.`,
+        `No artifacts folder at ${artifactsRoots.join(", ")}. Set ARTIFACTS_ROOT or ARTIFACT_STORAGE_PATH to the backend's folder.`,
       );
       warnedAboutRoots = true;
     }
@@ -101,13 +101,16 @@ function isSameHost(origin, host) {
 }
 
 export function createApp({
-  artifactsRoot = process.env.ARTIFACTS_ROOT ||
-    process.env.ARTIFACT_STORAGE_PATH,
+  artifactsRoot = process.env.ARTIFACTS_ROOT,
   allowedOrigin = process.env.ARTIFACT_ALLOWED_ORIGIN,
 } = {}) {
   const app = express();
+  const backendRoots = [
+    process.env.ARTIFACT_STORAGE_PATH,
+    ...DEFAULT_ARTIFACTS_ROOTS,
+  ].filter(Boolean);
   const safePath = createSafePath(
-    ...[artifactsRoot, ...DEFAULT_ARTIFACTS_ROOTS].filter(Boolean),
+    ...(artifactsRoot ? [artifactsRoot] : backendRoots),
   );
 
   app.use(
