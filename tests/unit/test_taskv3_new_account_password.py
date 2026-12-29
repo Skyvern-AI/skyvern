@@ -28,7 +28,6 @@ from skyvern.forge.taskv3.engine import run_task_v3_agent_loop
 from skyvern.forge.taskv3.loop import LoopOutcome
 from skyvern.forge.taskv3.new_account_password import (
     NEW_ACCOUNT_PASSWORD_TOOL,
-    build_new_account_password_tool,
     with_new_account_password,
     with_password_record,
 )
@@ -43,7 +42,7 @@ from tests.unit.test_taskv3_tools import _fixed_page_provider, _MaskRecordingPag
 
 _PLACEHOLDER = "new_account_password_cafe0001"
 _PASSWORD = "Rk7!tq2Wz%m9Lx4c"
-_NEW = {"account": "new", "task_on_logins": "", "forbidden": False}
+_NEW = {"account": "new", "task_on_accounts": "", "task_on_passwords": "", "task_says": "nothing"}
 
 
 class _Caller(_ScriptedCaller):
@@ -234,14 +233,31 @@ async def test_a_later_block_types_the_password_that_its_model_never_sees(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "answer", [{"account": "existing"}, {"forbidden": True}, {"forbidden": "no"}, {"length": 4}, {"symbols": "€"}]
+    ("answer", "workflow_rules", "first_result", "made"),
+    [
+        ({"account": "existing"}, "Never guess a password.", "only for a new account", 0),
+        ({"task_says": "only_given"}, "", "the task forbids", 0),
+        ({"task_says": "no"}, "", "none of its values", 0),
+        ({"length": 4}, "", "length must be", 0),
+        ({"symbols": "€"}, "", "symbols must hold", 0),
+        ({}, "Never guess a password.", "Never guess a password.", 1),
+        ({"task_says": "never_invent"}, "Never guess a password.", "Never guess a password.", 0),
+    ],
 )
-async def test_no_password_is_made(answer: dict[str, Any]) -> None:
-    """The run makes up a password for an account that already exists."""
+async def test_no_password_is_made(answer: dict[str, Any], workflow_rules: str, first_result: str, made: int) -> None:
+    """The run makes up a password for an account that already exists, or against a ban in the workflow's own system
+    prompt: the model called twice in one turn and never read it."""
     context = SkyvernContext()
-    result = await build_new_account_password_tool(context).handler({**_NEW, **answer})
-    assert result.status == "error"
-    assert context.new_account_passwords == {}
+    call = (NEW_ACCOUNT_PASSWORD_TOOL, {**_NEW, **answer})
+    outcome, _ = await _run(
+        context,
+        [[call, call], [call], [("finish", {"status": "completed", "reason": "asked for a password"})]],
+        goal="Create an account.",
+        goal_instructions=workflow_rules,
+    )
+    first = next(message["content"] for message in outcome.messages if message["role"] == "tool")
+    assert first_result in first
+    assert len(context.new_account_passwords) == made
 
 
 @pytest.mark.parametrize(
