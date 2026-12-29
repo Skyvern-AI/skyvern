@@ -17920,7 +17920,7 @@ def build_browser_tools(
             resolved = text
         if url_is_target:
             # The address can be any site's, so a password that v3 made stays a placeholder in it.
-            resolved = skyvern_context.hide_new_account_passwords(resolved)
+            resolved = skyvern_context.redact_new_account_passwords(resolved)
         else:
             resolved = skyvern_context.show_new_account_passwords(resolved)
             if page is not None:

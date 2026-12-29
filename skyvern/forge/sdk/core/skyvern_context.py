@@ -1898,7 +1898,7 @@ def holds_new_account_password(text: str | None) -> bool:
     return any(placeholder in text or password in text for placeholder, password in new_account_passwords().items())
 
 
-def hide_new_account_passwords(value: Any) -> Any:
+def redact_new_account_passwords(value: Any) -> Any:
     """``value`` with each password v3 made in this run as its placeholder, for what a model reads or a prompt saves."""
     return _replaced_in_strings(value, {password: name for name, password in new_account_passwords().items()})
 
@@ -1908,7 +1908,7 @@ def show_new_account_passwords(value: Any) -> Any:
     return _replaced_in_strings(value, new_account_passwords())
 
 
-def note_new_account_passwords(value: Any) -> Any:
+def redact_new_account_passwords_as_note(value: Any) -> Any:
     """``value`` with each password and each placeholder as a note, for the run's saved steps and its reason."""
     made = new_account_passwords()
     return _replaced_in_strings(value, dict.fromkeys([*made, *made.values()], NEW_ACCOUNT_PASSWORD_NOTE))
