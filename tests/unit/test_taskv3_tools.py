@@ -5129,6 +5129,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "markers_minted",
         "markers_reused",
         "group_texts_found",
+        "declared_names_found",
         "near_texts_found",
         "a11y_removed_listed",
         "duplicate_digest_lines",
@@ -11351,6 +11352,8 @@ async def test_a_site_that_reloads_every_page_reports_what_is_new_and_which_cont
         for name in ("s1", "s2")
     )
     fields += "<p><button type='button' role='combobox' aria-label='Degree'></button><button>Select</button></p>"
+    editor = "<span contenteditable='true' aria-label='Summary'>Text</span>"
+    fields += f"<p><label>Phone <input></label></p><p>{editor}<button>Select</button></p>"
     # Observe lists a component's controls after the page's own, so the last field listed is not beside this button.
     component = (
         "<div><template shadowrootmode='open'><button>Select</button></template></div><input aria-label='Notes'>"
@@ -11392,23 +11395,23 @@ async def test_a_site_that_reloads_every_page_reports_what_is_new_and_which_cont
 
         opened = await click_nth("Select", 1)
         picked = await click_nth("Select", 1)
-        beside_a_drawn_dropdown = await click_nth("Select", 2)
+        after_a_drawn_dropdown = await click_nth("Select", 2)
         swap = "const t = document.querySelector('tbody'); t.innerHTML = t.rows[1].outerHTML + t.rows[0].outerHTML"
         rebuilt = await click_nth("Select", 1, swap)
-        in_a_component = await click_nth("Select", 4)
-        last = await click_nth("Select", 3)
+        after_an_editor = await click_nth("Select", 3)
+        await page.goto("http://site.test/form")
+        in_a_component = await click_nth("Select", 5)
+        last = await click_nth("Select", 4)
         searches = [await click_nth("Search") for _ in range(3)]
         record.close()
 
-    field = r"\(ref=\d+; at the last observe: after input/text 'School' name='s2' value='Oak'\)"
-    assert re.match(rf"clicked button/submit 'Select' {field} — now at ", opened), opened
-    row = r"\(ref=\d+; at the last observe: in='Elm Select'\)"
-    assert re.match(rf"clicked button/submit 'Select' {row} — now at ", picked), picked
-    assert "at the last observe: after button/button 'Degree')" in beside_a_drawn_dropdown, beside_a_drawn_dropdown
-    # The page swapped its rows after the observe, so the row it showed is not the one clicked.
-    assert re.match(r"clicked button/submit 'Select' \(ref=\d+\) — now at ", rebuilt), rebuilt
-    # No field stands between the last button and the one before it, so naming one would name another button's field.
-    assert all("clicked button/submit 'Select'" in c and "last observe" not in c for c in (in_a_component, last)), last
+    names = ("School", "s2", "Oak", "Elm", "Degree", "Phone", "Summary", "Notes")
+    told = [
+        {name for name in names if name in reply.split("now at")[0]}
+        for reply in (opened, after_a_drawn_dropdown, after_an_editor, picked, rebuilt, in_a_component, last)
+    ]
+    # The rebuilt page swapped its rows after the observe. No field stands directly before the last two buttons.
+    assert told == [{"School", "s2", "Oak"}, {"Degree"}, {"Summary"}, {"Elm"}, set(), set(), set()], told
     assert all('"0 results"' in s and '"The record could not be saved"' in s for s in searches), searches
 
 
@@ -35312,18 +35315,106 @@ async def test_observe_names_a_control_by_a_label_that_wraps_a_slot() -> None:
     lines = _text_input_lines(r.content)
     assert any("Name (Signature Field)" in ln for ln in lines), r.content
     assert not any("'*'" in ln for ln in lines), lines
+    assert not any("Today's date" in ln or "Phone number" in ln for ln in lines), lines
+
+
+_DECLARED_AROUND_COMPONENTS = """<script>
+  const define = (name, html) => customElements.define(name, class extends HTMLElement {
+    connectedCallback() { this.style.display = 'block'; this.attachShadow({mode: 'open'}).innerHTML = html; }
+  });
+  define('ds-parts', '<input aria-label="Month"><input aria-label="Day">');
+  define('ds-button', '<button aria-label="Open calendar"></button>');
+  define('ds-date', '<ds-parts role="group" aria-label="Date field"></ds-parts><ds-button></ds-button>');
+  define('ds-caption', '<div><span>Date</span><input placeholder="MM"></div>');
+  define('ds-legend', '<fieldset><legend><slot></slot></legend><input aria-label="Month"></fieldset>');
+  define('ds-group', '<fieldset><legend><slot name="legend"></slot></legend><slot></slot></fieldset>');
+</script>"""
+_START = "'Earliest start date'"
+_START_DATE_FIELD = "'Earliest start date' > 'Date field'"
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_leaves_a_label_in_an_ancestor_root_unread() -> None:
-    # By decision (SKY-15175): a label[for] or wrapping label in the root that renders the control's
-    # component is not this fix's to read; the control stays unnamed rather than mis-named.
-    async with _content_page(_CROSS_ROOT_LABEL_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "observe").handler({})
-    lines = _text_input_lines(r.content)
-    assert not any("Today's date" in ln or "Phone number" in ln for ln in lines), r.content
+@pytest.mark.parametrize(
+    ("page", "printed"),
+    [
+        (
+            '<span id="q">Earliest start date</span><div aria-labelledby="q">'
+            '<ds-parts role="group" aria-label="Date field"></ds-parts><ds-button></ds-button></div>',
+            [("Month", _START_DATE_FIELD), ("Day", _START_DATE_FIELD), ("Open calendar", "")],
+        ),
+        (
+            '<span id="q">Earliest start date</span><ds-date aria-label="Date" aria-labelledby="q"></ds-date>',
+            [("Month", _START_DATE_FIELD), ("Day", _START_DATE_FIELD), ("Open calendar", "")],
+        ),
+        (
+            '<ds-legend>Earliest start date<i style="visibility:collapse">HIDDEN</i></ds-legend>',
+            [("Month", _START)],
+        ),
+        (
+            '<span id="q">Earliest start date</span><div aria-labelledby="q"><ds-caption></ds-caption></div>',
+            [("MM", f"{_START} > 'Date'")],
+        ),
+        (
+            '<fieldset><legend>Earliest start date</legend><input aria-label="Month"><input aria-label="Day">'
+            '<button>Clear</button></fieldset><input aria-label="Phone">',
+            [("Month", _START), ("Day", _START), ("Clear", ""), ("Phone", "")],
+        ),
+        (
+            '<main aria-label="Careers"><section aria-label="Apply"><form aria-label="Application">'
+            '<ds-parts></ds-parts></form><div role="dialog" aria-label="Edit"><ds-parts></ds-parts></div></section></main>',
+            [("Month", ""), ("Day", ""), ("Month", ""), ("Day", "")],
+        ),
+        ('<div aria-label="Results"><input aria-label="Search"></div>', [("Search", "")]),
+        (
+            '<ds-group><span slot="legend">Earliest start date</span><input aria-label="Month"></ds-group>'
+            '<ds-group><span slot="legend">Earliest start date</span>'
+            '<ds-parts role="group" aria-label="Date field"></ds-parts></ds-group>',
+            [("Month", _START), ("Month", _START_DATE_FIELD), ("Day", _START_DATE_FIELD)],
+        ),
+        (
+            f'<fieldset><legend>{"Long " * 20}</legend><input aria-label="Name" name="a">'
+            '<input aria-label="Name" name="b"></fieldset>',
+            [("Name", f"'{('Long ' * 20).strip()}' name='a'"), ("Name", f"'{('Long ' * 20).strip()}' name='b'")],
+        ),
+        (
+            f"<fieldset><legend>{'Long ' * 45}</legend><textarea></textarea></fieldset>",
+            [("", f"'{'Long ' * 40}' …[+24 chars]")],
+        ),
+        (
+            "".join(
+                f'<fieldset><legend>{i} {"q" * 197}</legend><input aria-label="Field {i}"></fieldset>'
+                for i in range(10, 51)
+            ),
+            [(f"Field {i}", f"'{i} {'q' * 197}'") for i in range(10, 50)]
+            + [("Field 50", "(question left off: the budget for questions ran out)")],
+        ),
+        (f"{'<div>' * 30}<ds-legend>Earliest start date</ds-legend>{'</div>' * 30}", [("Month", _START)]),
+    ],
+    ids=[
+        "around_component",
+        "nested_components",
+        "slotted_legend",
+        "beside_own_caption",
+        "fieldset",
+        "page_areas",
+        "widget_name",
+        "slotted_into_group",
+        "same_labels_in_a_long_group",
+        "long_legend_once",
+        "budget_ran_out",
+        "deeply_nested",
+    ],
+)
+async def test_observe_prints_the_names_declared_around_a_named_field(
+    page: str, printed: list[tuple[str, str]]
+) -> None:
+    """Observe lists a date's parts without the question declared around them, so a birth date goes into a start date."""
+    async with _content_page(f"<!doctype html><html><body>{page}{_DECLARED_AROUND_COMPONENTS}</body></html>") as p:
+        content = (await _tool(build_browser_tools(_fixed_page_provider(p)), "observe").handler({})).content
+    lines = [ln for ln in content.splitlines() if ln.startswith("ref=")]
+    groups = [ln.partition(" group=")[2] for ln in lines]
+    assert [(ln.split("'")[1], group) for ln, group in zip(lines, groups, strict=True)] == printed, content
 
 
 # Every association the chain already resolves, in one fixture: the names it produces must not move
@@ -54866,7 +54957,7 @@ async def _shadow_form_committed(page: Any, question: str) -> list[str]:
 
 
 # The dropdown's question is slotted into its host two shadow roots above the input. Observe prints it as text the
-# component projects through its named slot (near=), not as a bound group, and never reads the host's aria-label.
+# component projects through its named slot (near=), beside the name its host declares (group=).
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_a_dropdown_inside_a_component_is_listed_with_its_own_question() -> None:
@@ -54880,8 +54971,7 @@ async def test_a_dropdown_inside_a_component_is_listed_with_its_own_question() -
         "How many meadows have you mapped?",
     ]
     assert [q for line, q in zip(lines, questions, strict=True) if f"near=[label-content:'{q}']" in line] == questions
-    assert not [line for line in lines if " group=" in line], digest
-    assert "Select Which" not in digest, digest
+    assert [q for line, q in zip(lines, questions, strict=True) if f" group='Select {q}'" in line] == questions, digest
     assert "near=[label-content:'Anything else about the lantern?']" in digest, digest
 
 
