@@ -13,6 +13,7 @@ keywords:
 <div className="cl-page">
   <div className="cl-sidebar">
     <p className="cl-sidebar-title">TIMELINE</p>
+    <a href="#week-dec-28-2026" className="cl-sidebar-link">Week of Dec 28, 2026</a>
     <a href="#week-dec-21-2026" className="cl-sidebar-link">Week of Dec 21, 2026</a>
     <a href="#week-nov-30-2026" className="cl-sidebar-link">Week of Nov 30, 2026</a>
     <a href="#week-oct-26-2026" className="cl-sidebar-link">Week of Oct 26, 2026</a>
@@ -56,6 +57,15 @@ keywords:
   <div className="cl-content">
     <h1 className="cl-title">Changelog</h1>
     <p className="cl-subtitle">New features, improvements, and fixes in Skyvern</p>
+
+<a id="week-dec-28-2026"></a>
+<Update label="Week of December 28, 2026" description="The File Name you set keeps its spaces">
+
+## Improvements
+
+- **The File Name you set keeps its spaces** — With **File Name** (`download_suffix` in the API) set to `November Warehouse`, a downloaded PDF is now saved as `November Warehouse.pdf`, no longer as `November%20Warehouse.pdf`. Letters such as `ü` and signs such as `&` stay too. A character that a file name or its address can't hold becomes `_`: `2026/11 Bill` is saved as `2026_11 Bill.pdf`, and `Invoice #12` as `Invoice _12.pdf`. Files you already have keep their names. If a later step or your own code looks for a new file by a name with `%20`, change it to a space.
+
+</Update>
 
 <a id="week-dec-21-2026"></a>
 <Update label="Week of December 21, 2026" description="Self-hosted: runs no longer generate cached scripts">

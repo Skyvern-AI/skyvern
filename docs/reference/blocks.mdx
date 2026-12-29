@@ -662,7 +662,7 @@ Additional fields in **Advanced Settings:**
 | Field | Type | Description |
 |-------|------|-------------|
 | **SFTP Source Path** | text | Under **Read from SFTP (Optional)**: the path of a file to read from an SFTP server instead of browsing for it. It replaces the URL, Download Goal and Download Timeout, and shows the SFTP connection fields, where **Host Key** is then required. When the target is also SFTP, one connection serves both. |
-| **File Name** | text | Custom filename for the download. Replaces the site's filename and keeps the file's type, also when the name holds a dot: `statement-11.30.2026` is saved as `statement-11.30.2026.pdf`. A name that ends in a file type, such as `data.csv`, is used as is. Reference `{{ original_filename }}` to keep the site's name instead — `{{ fund }}_{{ original_filename }}` prefixes it, which separates documents that several pages name identically. |
+| **File Name** | text | Custom filename for the download. Replaces the site's filename and keeps the file's type, also when the name holds a dot: `statement-11.30.2026` is saved as `statement-11.30.2026.pdf`. A name that ends in a file type, such as `data.csv`, is used as is. Spaces and letters stay, and a character that a file name or its address can't hold becomes `_`: `Invoice #12` is saved as `Invoice _12.pdf`. Reference `{{ original_filename }}` to keep the site's name instead — `{{ fund }}_{{ original_filename }}` prefixes it, which separates documents that several pages name identically. |
 
 *Plus [common browser fields](#common-fields).*
 
@@ -975,7 +975,7 @@ The six actions in the tables above are also [Agent block](#agent) tools, named 
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Use the email that started this agent** | switch | Gmail only, and only with an account connected with **Connect**. On **Read inbox** it fills **Message ID** with `{{ email.id }}`. On an organize action it changes only the email whose [Gmail trigger](/cloud/studio#triggers) delivery started the run, instead of searching the folder. Turning it on clears **From**, **Subject contains** and **Received in the last (days)**, which stay empty while it is on, and hides **Label** except on **Move email**, where the email is changed only if it has that label. In an agent that has a Gmail trigger, adding a Gmail action turns it on. |
+| **Use the email that started this agent** | switch | Only with an account connected with **Connect**. On **Read inbox** it fills **Message ID** with `{{ email.id }}`. On an organize action it changes only the email whose [Gmail trigger](/cloud/studio#triggers) delivery started the run, instead of searching the folder. Turning it on clears **From**, **Subject contains** and **Received in the last (days)**, which stay empty while it is on, and hides **Label** except on **Move email**, where the email is changed only if it has that label. In an agent that has a Gmail trigger, adding a Gmail action turns it on. |
 | **Message ID (optional)** | text | **Read inbox** only. Fetches this one email instead of searching. In an agent started by a [Gmail trigger](/cloud/studio#triggers), use `{{ email.id }}`. Needs an account connected with **Connect**. |
 | **Reply to the email that started this agent** | switch | **Send email** only, under **Optional**. In an agent started by a Gmail trigger, sends the email as a reply in that email's thread. Needs an account connected with **Connect**. |
 | **Reply to (message ID)** | text | Shown when the block replies to a message other than the trigger's email, such as one set in YAML. The Gmail message ID to reply to. |
@@ -1002,6 +1002,8 @@ With `checked_label`, the output list `emails` holds one entry for each email th
 | **Send email** | The fields below |
 
 To change messages, [enable email organization](/cloud/integrations#outlook) on your account. The four organize actions use the Email Inbox filters and add `organize_action` and `organized_count` to the output. The category or folder name cannot come from an earlier block.
+
+Turn on **Use the email that started this agent** on an organize action to change only the email whose [Outlook trigger](/cloud/studio#outlook-trigger) delivery started the run, instead of searching the folder. Turning it on clears **From**, **Subject contains** and **Received in the last (days)**, which stay empty while it is on, and hides **Folder** except on **Move email**. **Archive email** changes the email only while it is still in the folder that the trigger watches. **Move email** does too, unless you type another **Folder**, such as the one that an earlier step moved the email to. A run that no Outlook trigger on the step's account started fails the block and changes nothing. In an agent that has an Outlook trigger, adding one of these actions turns it on. **Read inbox** doesn't have this switch: to give a run the text of the email, turn on **Include email body** in the trigger.
 
 **Move email** can't target Deleted Items, Junk Email, Drafts, Sent Items or Outbox. A destination that starts with one of them, such as `Deleted Items/Old`, fails to save. A destination that sits inside one of them is refused when the block runs, with `Deleted Items, Junk Email, Drafts, Sent Items and Outbox cannot be move targets. Nothing was changed.`
 

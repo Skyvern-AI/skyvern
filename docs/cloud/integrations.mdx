@@ -95,7 +95,7 @@ What each connection asks for, and where you use it:
 | Google Drive | Full Drive access | **Cloud Storage** and **File Download** blocks with **Save files to** set to **Google Drive**; **File Download** for Drive links; the [Google Drive actions](/reference/blocks#google-drive) in the block library's **Apps** group, which list a folder, find a file or folder, create a folder or file, move a file and download Drive files into the run |
 | Google Calendar | Read and write calendar events, read the account's calendar list | The [Google Calendar](#google-calendar) actions in the block library's **Apps** group |
 | Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. **Organize email**: label, archive, move and mark mail read. | The [Gmail block](/reference/blocks#gmail), the **Email Inbox** block, the [Gmail trigger](/cloud/studio#triggers) and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send from** set to the account (send); the Gmail **Label email**, **Archive email**, **Move email** and **Mark email read** actions in the block library's **Apps** group (organize) |
-| Outlook | Read mail (`Mail.Read`). **Enable sending** adds `Mail.Send`. **Enable email organization** adds `Mail.ReadWrite`. | [Outlook actions](/reference/blocks#outlook), **Email Inbox** and email-based 2FA on [credentials](/credentials) |
+| Outlook | Read mail (`Mail.Read`). **Enable sending** adds `Mail.Send`. **Enable email organization** adds `Mail.ReadWrite`. | [Outlook actions](/reference/blocks#outlook), **Email Inbox**, the [Outlook trigger](/cloud/studio#outlook-trigger) and email-based 2FA on [credentials](/credentials) |
 
 Block settings are in the [blocks reference](/reference/blocks).
 
@@ -107,13 +107,13 @@ The organize actions use a personal account only in runs that [act for the perso
 
 ### Email spam filter
 
-The email spam filter archives spam in a Gmail inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app, or on the **Recipes** page.
+The email spam filter archives spam in a Gmail or Outlook inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app, or on the **Recipes** page. This section describes Gmail. For an Outlook inbox, see also [what is different with Outlook](#email-spam-filter-outlook).
 
 **Turn it on**
 
 <Steps>
   <Step>
-    Click **Connect Gmail** and approve the permissions on Google's screen. If a Gmail account is already connected, pick it under **Gmail account** and click **Show me the spam**. With [role-based access control](/cloud/account#roles) on, a role that may not connect Google accounts sees **Connect Gmail** disabled, with **Only an admin of your organization can connect Gmail.** under it.
+    Click **Connect Gmail** and approve the permissions on Google's screen, or click **Connect Outlook** and approve them on Microsoft's. If an account is already connected, pick it under **Email account** and click **Show me the spam**. With [role-based access control](/cloud/account#roles) on, a role that may not connect accounts sees both buttons disabled, with **Only an admin of your organization can connect an email account.** under them.
   </Step>
   <Step>
     Skyvern reads your last 50 emails. This takes about 20 seconds. The page then shows your inbox with the spam in orange.
@@ -194,6 +194,17 @@ The filter also stops checking new email when you [disconnect the Gmail account]
 
 The page says **Skyvern has no access to your Gmail** when Google no longer lets Skyvern read the mailbox. Click **Reconnect Gmail**.
 
+<a id="email-spam-filter-outlook" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
+
+**What is different with Outlook**
+
+- **Clean my inbox** archives new spam from then on. Emails that are already in your inbox stay there, including the spam that the page shows you.
+- If Skyvern can only read the account so far, Microsoft asks you for one more permission when you click **Clean my inbox**.
+- Archived emails are in Outlook's **Archive** folder. Skyvern adds no labels or categories. To get an email back, move it to your inbox in Outlook. The filter doesn't check it again.
+- Skyvern goes by **Your instructions** only. To keep the emails of a sender, name the sender there.
+- The page shows whether the filter is on, and your instructions. It has no lists of archived and kept emails, no daily summary, and no unsubscribing from newsletters.
+- When Skyvern loses access to the mailbox, click **Reconnect Outlook**. The filter goes on from where it stopped.
+
 How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
 
 ### Outlook
@@ -207,7 +218,7 @@ Any run in the organization can read, send and organize mail with a shared accou
 | Run | Message |
 |---|---|
 | Can't use a personal account, such as a run started with an API key | The message says that **this Microsoft account is personal** and how to fix it, and ends with **Nothing was sent.** |
-| An Ember test run | Outlook email cannot be sent from this test run. Nothing was sent. |
+| An Ember test run | Ember test runs can't use this Outlook account, including runs started with Test end-to-end; save the workflow and run it to use this account. Nothing was sent. |
 
 ### Manage a connected account
 
