@@ -48,6 +48,8 @@ _MAX_ATTACHMENT_PAGES = 4
 # Microsoft Graph takes four requests at a time from one app for a mailbox: two leave room for another run.
 _READS_AT_ONCE = 2
 _MAX_FOLDER_SEARCH_DEPTH = 5
+# Exchange Online's own limit.
+_MAX_FOLDER_DEPTH = 300
 _MAX_FOLDER_SEARCH_FOLDERS = 500
 _PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND = "1900-01-01T00:00:00Z"
 _RECONNECT_ERROR_CODES = frozenset(
@@ -593,6 +595,10 @@ async def _search_folder_tree_by_display_name(
     return None
 
 
+def _folder_not_found(folder: str) -> OutlookAPIError:
+    return OutlookAPIError(status=404, code="folder_not_found", message=f"Outlook folder not found: {folder}")
+
+
 async def resolve_folder_id(client: httpx.AsyncClient, access_token: str, folder: str) -> str:
     normalized = folder.strip() or "inbox"
     lower = normalized.lower()
@@ -618,7 +624,7 @@ async def resolve_folder_id(client: httpx.AsyncClient, access_token: str, folder
                 )
             if folder_id:
                 return folder_id
-        raise OutlookAPIError(status=404, code="folder_not_found", message=f"Outlook folder not found: {folder}")
+        raise _folder_not_found(folder)
     folder_id = await _find_folder_id_by_display_name(
         client,
         access_token,
@@ -630,7 +636,7 @@ async def resolve_folder_id(client: httpx.AsyncClient, access_token: str, folder
     folder_id = await _search_folder_tree_by_display_name(client, access_token, normalized)
     if folder_id:
         return folder_id
-    raise OutlookAPIError(status=404, code="folder_not_found", message=f"Outlook folder not found: {folder}")
+    raise _folder_not_found(folder)
 
 
 async def _well_known_move_folder_id(client: httpx.AsyncClient, access_token: str, name: str) -> str | None:
@@ -648,7 +654,8 @@ async def _well_known_move_folder_id(client: httpx.AsyncClient, access_token: st
     return folder_id
 
 
-async def _verified_move_target_id(client: httpx.AsyncClient, access_token: str, target: str, destination: str) -> str:
+async def verified_folder_id(client: httpx.AsyncClient, access_token: str, target: str, destination: str) -> str:
+    """Refuses Sent Items and the like, and every folder in them, whatever the mailbox calls them."""
     root_id, *forbidden_ids = await asyncio.gather(
         _well_known_move_folder_id(client, access_token, "msgfolderroot"),
         *(_well_known_move_folder_id(client, access_token, name) for name in OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS),
@@ -656,11 +663,11 @@ async def _verified_move_target_id(client: httpx.AsyncClient, access_token: str,
     forbidden_name = target.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS
     folder_id = destination
     target_id = destination
-    for depth in range(_MAX_FOLDER_SEARCH_DEPTH + 1):
+    for depth in range(_MAX_FOLDER_DEPTH):
         if forbidden_name or folder_id in forbidden_ids:
             raise OutlookAPIError(
                 status=400,
-                code="organize_failed",
+                code="folder_not_allowed",
                 message=f"{OUTLOOK_ORGANIZE_FORBIDDEN_REASON} Nothing was changed.",
             )
         folder = await _get_json(
@@ -740,11 +747,11 @@ async def organize_messages(
         if action == EmailOrganizeAction.MOVE:
             try:
                 destination = await resolve_folder_id(client, access_token, target)
+                target_id = await verified_folder_id(client, access_token, target, destination)
             except OutlookAPIError as exc:
-                if exc.code == "folder_not_found":
+                if exc.code in ("folder_not_found", "folder_not_allowed"):
                     exc.code = "organize_failed"
                 raise
-            target_id = await _verified_move_target_id(client, access_token, target, destination)
             source = folder.strip().casefold() or "inbox"
             if target.casefold() == source or any(message.parent_folder_id == target_id for message in messages):
                 raise OutlookAPIError(
@@ -1382,33 +1389,39 @@ async def get_message(
     include_body: bool,
     include_attachments: bool,
     source_folder: str | None = None,
+    source_folder_id: str | None = None,
 ) -> EmailMessage | None:
+    """None if the email is not in the folder named `source_folder` or, without a name, in `source_folder_id`."""
     async with httpx.AsyncClient(timeout=20.0, headers=IMMUTABLE_ID_HEADERS) as client:
+        folder_id = await resolve_folder_id(client, access_token, source_folder) if source_folder else source_folder_id
+        if folder_id is not None and folder_id in _WELL_KNOWN_FOLDERS:
+            well_known = folder_id
+            folder_id = await _well_known_move_folder_id(client, access_token, well_known)
+            if not folder_id:
+                raise _folder_not_found(source_folder or well_known)
         try:
-            folder_id = None
-            if source_folder is not None:
-                resolved = await resolve_folder_id(client, access_token, source_folder)
-                folder_id = (
-                    await _well_known_move_folder_id(client, access_token, resolved)
-                    if resolved in _WELL_KNOWN_FOLDERS
-                    else resolved
-                )
-                if not folder_id:
-                    return None
             raw = await _get_json(
                 client,
                 f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}",
                 access_token=access_token,
                 params={"$select": _message_fields(include_body)},
             )
-            if folder_id is not None and raw.get("parentFolderId") != folder_id:
-                return None
+            if folder_id is not None:
+                if raw.get("parentFolderId") != folder_id:
+                    return None
+                # A folder that a person deleted keeps its ID and its emails inside Deleted Items.
+                if folder_id == source_folder_id:
+                    await verified_folder_id(client, access_token, "", folder_id)
             attachments = (
                 await _attachments(client, access_token=access_token, message_id=message_id, raise_errors=True)
                 if include_attachments and raw.get("hasAttachments")
                 else []
             )
         except OutlookAPIError as exc:
+            if exc.code == "folder_not_allowed":
+                raise _folder_not_found(
+                    "the folder where the trigger found this email was deleted, or moved into a folder such as Junk Email."
+                ) from None
             if exc.status == 404:
                 return None
             raise
@@ -1546,6 +1559,12 @@ def _delta_link(value: object) -> str:
     if link is None:
         raise ValueError("invalid_delta_link")
     return link
+
+
+async def check_folder(client: httpx.AsyncClient, *, access_token: str, folder_id: str) -> None:
+    """Raises if the folder cannot be read. Unlike a listing, this is quick however many emails the folder holds."""
+    url = f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}"
+    await _get_json(client, url, access_token=access_token, params={"$select": "id"})
 
 
 async def list_new_messages(

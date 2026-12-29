@@ -508,6 +508,7 @@ class EmailInboxBlock(Block):
         criteria = self.prompt.strip() if self.prompt else ""
 
         delivery = None
+        own_folder = None
         if outlook_organize:
             assert self.credential_id is not None
             # No account gives a run the email that a trigger delivered, so a missing one is the cause it reports.
@@ -523,8 +524,8 @@ class EmailInboxBlock(Block):
                         organization_id=organization_id,
                     )
                 # The editor shows the folder only on a move. The other actions save a default that nobody chose.
-                own_folder = self.folder if self.organize_action == EmailOrganizeAction.MOVE else None
-                folder_used = own_folder or delivery.folder
+                own_folder = (self.folder or None) if self.organize_action == EmailOrganizeAction.MOVE else None
+                folder_used = own_folder or delivery.folder_id
             try:
                 access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
                     organization_id=effective_org_id,
@@ -686,7 +687,8 @@ class EmailInboxBlock(Block):
                     message = await email.outlook.get_message(
                         access_token=access_token,
                         message_id=delivery.message_id,
-                        source_folder=folder_used
+                        source_folder=own_folder,
+                        source_folder_id=delivery.folder_id
                         if self.organize_action in (EmailOrganizeAction.MOVE, EmailOrganizeAction.ARCHIVE)
                         else None,
                         include_body=self.include_body,
@@ -878,7 +880,7 @@ class EmailInboxBlock(Block):
                 )
         output_data: dict[str, Any] = {
             "email_client": self.email_client,
-            "folder": folder_used,
+            "folder": folder_used if delivery is None else own_folder,
             "candidate_count": candidate_count,
             "matched_count": len(matched),
             "emails": emails,

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Sequence, cast
+from urllib.parse import quote
 
 import libcst as cst
 import structlog
@@ -2696,10 +2697,13 @@ async def download(
                     jinja_sandbox_env,
                 )
         cached_download_suffix = (
-            _render_template_with_label(
-                download_suffix,
-                cache_key,
-                extra_template_data={ORIGINAL_FILENAME_TEMPLATE_VARIABLE: ORIGINAL_FILENAME_MARKER},
+            quote(
+                _render_template_with_label(
+                    download_suffix,
+                    cache_key,
+                    extra_template_data={ORIGINAL_FILENAME_TEMPLATE_VARIABLE: ORIGINAL_FILENAME_MARKER},
+                ),
+                safe="",
             )
             if download_suffix
             else None

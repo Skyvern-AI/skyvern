@@ -138,7 +138,6 @@ from skyvern.forge.sdk.api.files import (
     parse_uri_to_path,
     rename_file,
     resolve_run_download_id,
-    sanitize_filename,
     wait_for_download_finished,
     wait_for_pending_renames,
 )
@@ -3019,7 +3018,7 @@ class ForgeAgent:
 
             recorded_path = rename_file(
                 os.path.join(workflow_download_directory, local_file_name),
-                sanitize_filename(final_file_name + file_extension),
+                final_file_name + file_extension,
             )
             if recorded_into is not None:
                 recorded_into.append(recorded_path)
