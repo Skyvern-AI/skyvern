@@ -27,7 +27,7 @@ class FakeWorkflowRunContext:
         self.login_identifier_secret_ids: set[str] = set()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self.include_secrets_in_templates = include_secrets_in_templates
-        self._blocks_metadata: dict[str, dict[str, Any]] = {
+        self.blocks_metadata: dict[str, dict[str, Any]] = {
             label: dict(meta) for label, meta in (block_metadata or {}).items()
         }
 
@@ -55,13 +55,13 @@ class FakeWorkflowRunContext:
     def get_block_metadata(self, label: str | None) -> dict[str, Any]:
         if not label:
             return {}
-        return dict(self._blocks_metadata.get(label, {}))
+        return dict(self.blocks_metadata.get(label, {}))
 
     def update_block_metadata(self, label: str, metadata: dict[str, Any]) -> None:
-        if label in self._blocks_metadata:
-            self._blocks_metadata[label].update(metadata)
+        if label in self.blocks_metadata:
+            self.blocks_metadata[label].update(metadata)
         else:
-            self._blocks_metadata[label] = dict(metadata)
+            self.blocks_metadata[label] = dict(metadata)
 
     def resolve_effective_workflow_system_prompt(self) -> str | None:
         return None
