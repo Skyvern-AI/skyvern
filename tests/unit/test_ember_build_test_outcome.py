@@ -176,6 +176,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
 )
 from skyvern.forge.sdk.workflow.runtime_completion import contract_from_code_artifact_metadata
 from skyvern.schemas.self_heal import HealEpisode, HealSkipReason, HealStatus
+from skyvern.schemas.steps import AgentStepOutput, PageStillLoading
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import workflow_service as workflow_service_module
 from skyvern.utils.secret_scrub import clear_session_scrub_values
@@ -7212,14 +7213,26 @@ async def test_prior_run_hydration_mints_per_block_facts_and_drops_the_urls_for_
         ) -> None:
             _stamp_block_traces(results)
 
+        search = run_result_block_row(
+            "run_search", "completed", "https://fixture.test/results/widget/page-1", task_id="tsk_search"
+        )
+        search.block_type = BlockType.CODE
         ctx = install_get_run_results_harness(
             monkeypatch,
             blocks=[
                 run_result_block_row("select_first_result", "failed", "https://fixture.test/results/widget"),
-                run_result_block_row("run_search", "completed", "https://fixture.test/results/widget/page-1"),
+                search,
             ],
             workflow_parameters=workflow_parameters,
             attach_action_traces=stamp_traces,
+        )
+        still_loading = PageStillLoading(seconds=5, requests=["https://fixture.test/session/abc"])
+        step = SimpleNamespace(task_id="tsk_search", output=AgentStepOutput(page_still_loading=still_loading))
+        monkeypatch.setattr(
+            run_execution_module.app.DATABASE.tasks,
+            "get_steps_by_task_ids",
+            AsyncMock(return_value=[step]),
+            raising=False,
         )
         result = await run_execution_module._get_run_results({"workflow_run_id": "wr-1"}, ctx)
         assert isinstance(result["data"], dict)
@@ -7241,6 +7254,11 @@ async def test_prior_run_hydration_mints_per_block_facts_and_drops_the_urls_for_
     assert credential_bearing["block_fact_omission_notices"] == [OBSERVED_BLOCK_END_URLS_WITHHELD]
     # A withheld end URL is not a missing one.
     assert "current_url_evidence" not in credential_bearing
+    slow_requests = [
+        next(row["page_still_loading"] for row in data["blocks"] if row["label"] == "run_search")
+        for data in (ordinary, credential_bearing)
+    ]
+    assert ["/session/abc" in told for told in slow_requests] == [True, False]
 
 
 @pytest.mark.asyncio

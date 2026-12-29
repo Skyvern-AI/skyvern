@@ -101,6 +101,7 @@ def _code_yaml(
         f"    label: {label}\n"
         f"{prompt_line}"
         f"{owned_lines}"
+        "    waits_for_page: true\n"
         "    code: |\n"
         f"{indented}\n"
     )
