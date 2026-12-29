@@ -600,33 +600,12 @@ skyvern_browser_session_create(local=true, headless=false, timeout=15)
 ```
 Use `local=true` so the browser can reach `localhost`.
 
-#### Option B: Local browser via tunnel
-
-If local session creation fails because the MCP server is remote, the cloud browser cannot reach
-`localhost`. Tell the user to run:
-
-```bash
-# Terminal 1: Launch a local browser with CDP exposed
-skyvern browser serve --port 9222
-
-# Terminal 2: Tunnel it to the internet
-ngrok http 9222
-```
-
-Then connect:
-
-```text
-skyvern_browser_session_connect(cdp_url="wss://<ngrok-subdomain>.ngrok-free.app/devtools/browser/<id>")
-```
-
-The user can get the browser ID from the `skyvern browser serve` output or by calling the
-ngrok URL's `/json` endpoint.
-
-#### Option C: Cloud browser
+#### Option B: Cloud browser
 ```text
 skyvern_browser_session_create(timeout=15)
 ```
-Only works for publicly reachable URLs. `localhost` URLs will not work here.
+Only works for publicly reachable URLs. `localhost` URLs will not work here. If the app runs only on `localhost`
+and the MCP server is remote, ask the user for a public URL, or to run the MCP server on their own machine.
 
 ### Generate frontend/browser test cases
 

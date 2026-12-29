@@ -1247,7 +1247,7 @@ async def _console_messages_pre_hook(params: dict[str, Any], ctx: AgentContext) 
     page = await live_working_page(ctx)
     if page is None:
         return {"ok": False, "error": "The browser has no open page to read."}
-    # Patchright never enables the events that fill this log, so its empty answer would read as "no errors".
+    # This browser driver never enables the events that fill this log, so its empty answer would read as "no errors".
     if type(page).__module__.startswith("patchright."):
         return {"ok": False, "error": "Console output cannot be read in this browser."}
     level = params.get("level") or None

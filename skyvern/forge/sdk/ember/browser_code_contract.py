@@ -15,8 +15,8 @@ DEMONSTRATED_OPERATIONS = frozenset(
     {"click", "dblclick", "tap", "fill", "type", "press", "press_sequentially", "check", "uncheck", "set_checked"}
     | {"select_option"}
 )
-# Page operations whose effect stays on the page until the code session restores it. Keep equal to
-# BLOCK_SCOPED_PAGE_STATE_MUTATORS in codeblock/page_operation_broker.py, which cannot be imported here.
+# Page operations whose effect stays on the page until the code session restores it. Keep equal to the code
+# session's BLOCK_SCOPED_PAGE_STATE_MUTATORS, which cannot be imported here.
 PAGE_STATE_OPERATIONS = frozenset({"set_extra_http_headers", "set_viewport_size"})
 BROWSER_SESSION_UNAVAILABLE_ERROR_CODE = "browser_session_unavailable"
 # A tab the code changed was neither restored nor confirmed closed, so the browser that holds it must be retired.

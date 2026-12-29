@@ -229,6 +229,18 @@ def is_allowed_local_browser_host(host: str) -> bool:
         return normalized in _LOCAL_BROWSER_HOSTNAMES
 
 
+def is_local_name_or_ip(host: str) -> bool:
+    """Whether no public DNS entry can be behind ``host``: one of this machine's own names, or an IP address."""
+    normalized = _normalize_host(host)
+    if normalized in _LOCAL_BROWSER_HOSTNAMES:
+        return True
+    try:
+        ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    return True
+
+
 def is_tls_or_local_browser_address(address: str) -> bool:
     parts = urlsplit(address)
     return parts.scheme in ("https", "wss") or is_allowed_local_browser_host(parts.hostname or "")
