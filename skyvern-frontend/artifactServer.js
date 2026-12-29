@@ -1,4 +1,5 @@
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import fs from "fs";
 import { isIPv4 } from "net";
 import path from "path";
@@ -15,6 +16,8 @@ const DEFAULT_ARTIFACTS_ROOTS = [
   "/data/artifacts",
   "/app/skyvern/artifacts",
 ];
+// Far above what the web app asks for: it reads recordings in 1 MB pieces, and viewers behind one proxy share the count.
+const MAX_REQUESTS_PER_MINUTE = 6000;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export function createSafePath(...artifactsRoots) {
@@ -69,7 +72,8 @@ function insideRoot(root, filePath) {
   // Validation and reading retain a TOCTOU race, accepted because it requires local write access inside the artifacts root.
   try {
     const resolved = fs.realpathSync(path.resolve(filePath));
-    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    // The root itself is a folder, never a file to serve, so the prefix check alone decides.
+    if (!resolved.startsWith(root + path.sep)) {
       return null;
     }
     if (!fs.statSync(resolved).isFile()) {
@@ -110,6 +114,15 @@ export function createApp({
     cors((req, callback) => {
       const { origin, host } = req.headers;
       callback(null, { origin: allowedOrigin || isSameHost(origin, host) });
+    }),
+  );
+  app.use(
+    rateLimit({
+      windowMs: 60_000,
+      limit: MAX_REQUESTS_PER_MINUTE,
+      standardHeaders: "draft-8",
+      legacyHeaders: false,
+      validate: { xForwardedForHeader: false, forwardedHeader: false },
     }),
   );
 
