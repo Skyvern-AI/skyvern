@@ -16,6 +16,7 @@ from urllib.parse import quote
 import pytest
 
 from skyvern.forge import app
+from skyvern.forge.sdk.core.skyvern_context import new_account_password_record
 from skyvern.forge.sdk.ember import mcp_adapter, runtime
 from skyvern.forge.sdk.ember.agent import _MCP_RESULT_SECURITY_BOUNDARY
 from skyvern.forge.sdk.ember.mcp_adapter import PageStateReader, SchemaOverlay, SkyvernOverlayMCPServer
@@ -115,6 +116,10 @@ class TestScrubStructure:
         ctx = _agent_ctx()
         payload = {"data": {"result": f"value {_FAKE_PASSWORD}"}}
         assert scrub_secrets_from_structure(ctx, payload) is payload
+        # Nobody has to register a password that v3 made: the block's saved output records it.
+        payload["output"] = [{"generated_passwords": new_account_password_record([_FAKE_PASSWORD])}]
+        assert _FAKE_PASSWORD not in json.dumps(scrub_secrets_from_structure(ctx, payload))
+        assert _FAKE_PASSWORD not in scrub_secrets_from_text(ctx, f"value {_FAKE_PASSWORD}")
 
     def test_overlapping_values_scrub_longest_first(self) -> None:
         ctx = _agent_ctx()

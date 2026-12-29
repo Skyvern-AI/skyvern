@@ -1538,7 +1538,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
                 fallback_reason=None,
                 cache_path="script",
             )
-            return lookup_result.value
+            return skyvern_context.show_new_account_passwords(lookup_result.value)
         if lookup_result is not None and lookup_result.hit:
             LOG.warning(
                 "ai_extract cache hit returned non-cacheable value type; falling through to LLM",
@@ -1595,7 +1595,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
 
         if context and context.script_mode:
             LOG.debug("Extracted information", **llm_response_log_metadata(result))
-        return result
+        return skyvern_context.show_new_account_passwords(result)
 
     async def ai_validate(
         self,

@@ -12,6 +12,7 @@ from typing import Any
 import structlog
 
 from skyvern.forge import app
+from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
@@ -73,6 +74,8 @@ async def publish_ember_runtime_secret_values(
     }
     # Copilot scrubs the values the API holds at any length, so the ones only the worker holds get no floor either.
     values = collect_secret_values_at_any_length(resolved_secrets, workflow_run_context.runtime_otp_values)
+    # The output names the passwords that v3 made: the customer reads them there, Ember's model must not.
+    values.update(skyvern_context.new_account_passwords().values())
     return await publish_ember_secret_values(
         organization_id=organization_id, workflow_run_id=workflow_run_id, values=values
     )

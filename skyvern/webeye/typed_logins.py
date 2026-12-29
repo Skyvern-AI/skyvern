@@ -18,7 +18,13 @@ from skyvern.forge.sdk.browser_action_policy import BrowserOrigin
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, current
 from skyvern.forge.sdk.credential_site_policy import LoginSite, origin_of
 from skyvern.forge.sdk.services.credentials import live_totp_codes, parse_totp_config
-from skyvern.forge.sdk.workflow.models.credential_release import _SECRET_SUBSTRING_MIN_LENGTH, saved_site_urls
+from skyvern.forge.sdk.workflow.models.credential_release import (
+    _SECRET_SUBSTRING_MIN_LENGTH,
+    CodeBlockCredentialReleaseError,
+    _focused_frame_target,
+    _release_target,
+    saved_site_urls,
+)
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 
@@ -30,6 +36,7 @@ LOG = structlog.get_logger()
 _SITES = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True, cache_dir=None)
 _SIGN_IN_QUERY_NAMES = {"samlrequest", "relaystate", "wtrealm", "wctx", "client_id", "redirect_uri", "response_type"}
 _SIGN_IN_PATH_PARTS = {"saml", "saml2", "oauth", "oauth2", "openid", "openid-connect", "adfs", "idp", "sso", "cas"}
+_NO_ADDRESS_OF_ITS_OWN = ("", "about:blank", "about:srcdoc")
 
 
 class SiteResult(StrEnum):
@@ -52,14 +59,26 @@ class TypingBlock:
     block_type: str | None
     start_url: str | None
     scripted: bool = False
+    # The block's own address, unless a model wrote it.
+    given_url: str | None = None
+    label: str | None = None
     logged: set[int] = field(default_factory=set)
 
 
 def begin_block(
-    context: SkyvernContext, task_id: str, block_type: str | None, start_url: str | None, *, scripted: bool = False
+    context: SkyvernContext,
+    task_id: str,
+    block_type: str | None,
+    start_url: str | None,
+    *,
+    scripted: bool = False,
+    given_url: str | None = None,
+    label: str | None = None,
 ) -> None:
     if not context.typing_block or context.typing_block.task_id != task_id:
-        context.typing_block = TypingBlock(task_id, block_type, start_url)
+        # Task V2 plans its blocks itself, so their addresses are a model's.
+        given_url = None if context.task_v2_id else given_url
+        context.typing_block = TypingBlock(task_id, block_type, start_url, given_url=given_url, label=label)
     context.typing_block.scripted = scripted
 
 
@@ -146,6 +165,16 @@ def _matches(run: WorkflowRunContext, text: str) -> dict[str, dict[str, str]]:
     return matches
 
 
+def _document_url(realm: Page | Frame) -> str:
+    while realm.url in _NO_ADDRESS_OF_ITS_OWN and (parent := getattr(realm, "parent_frame", None)):
+        realm = parent
+    return realm.url.removeprefix("blob:")
+
+
+def _web_origin(url: str) -> BrowserOrigin | None:
+    return origin_of(url) if url.lower().startswith(("https://", "http://")) else None
+
+
 def record_typed_login(realm: Page | Frame, text: str) -> None:
     with contained_effect("typed login record"):
         ctx = current()
@@ -160,10 +189,8 @@ def record_typed_login(realm: Page | Frame, text: str) -> None:
         keys = {key for owners in matches.values() for key in owners}
         sites = {key: _saved_sites(run, key) for key in keys}
 
-        while realm.url in ("about:blank", "about:srcdoc") and (parent := getattr(realm, "parent_frame", None)):
-            realm = parent
-        url = realm.url.removeprefix("blob:")
-        page = origin_of(url) if url.lower().startswith(("https://", "http://")) else None
+        url = _document_url(realm)
+        page = _web_origin(url)
         start = _site(origin) if (origin := origin_of(block.start_url)) else None
         host = page.host if page else None
         results = {key: _classify(saved, page, url, start) for key, saved in sites.items()}
@@ -199,7 +226,58 @@ def record_typed_login(realm: Page | Frame, text: str) -> None:
             )
 
 
+async def _receiving_url(realm: Page | Frame, target: str | Locator | ElementHandle | None) -> str:
+    """The address of the document that gets the text, found as the guard of the saved logins finds it."""
+    if target is None:
+        receiver = await _focused_frame_target(cast(Page, realm))
+        if receiver.url is None:
+            return ""
+    elif isinstance(target, str):
+        receiver = await _release_target(realm, "page.fill", (target,), {})
+    else:
+        receiver = await _release_target(target, "locator.fill", (), {})
+    return _document_url(receiver.frame or realm)
+
+
+def _customer_url(context: SkyvernContext, block: TypingBlock) -> str | None:
+    """The block's address if the customer gave it. A task outside of a workflow comes with its address."""
+    if not block.given_url or not context.workflow_run_id:
+        return block.given_url
+    run = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(context.workflow_run_id)
+    return block.given_url if run and run.customer_gave_address(block.label) else None
+
+
+async def check_new_account_password_site(
+    realm: Page | Frame | None, target: str | Locator | ElementHandle | None, text: str, *, typed: bool = False
+) -> None:
+    """Raise if ``text`` holds a password that v3 made for an account on another site. Its site is the one where it
+    is ``typed`` first; the address that the customer gave the block is allowed too."""
+    context = current()
+    # A customer's own code types without a block, and what it types is up to the customer.
+    if context is None or (block := context.typing_block) is None:
+        return
+    made = [name for name, password in context.new_account_passwords.items() if password in text]
+    if not made:
+        return
+    url = await _receiving_url(realm if realm is not None else cast(Locator, target).page, target)
+    origin = _web_origin(url)
+    for name in made:
+        own = context.new_account_password_sites.get(name)
+        if own is None:
+            if typed and origin:
+                context.new_account_password_sites[name] = origin.canonical
+            continue
+        allowed = [site for site in (own, _customer_url(context, block)) if site]
+        if not any(LoginSite(site, whole_site=True).admits(url, _SITES) for site in allowed):
+            raise CodeBlockCredentialReleaseError(
+                f"Refused to type `{name}` here: this password was first typed on {own}, and this field is on "
+                f"{origin.canonical if origin else 'a page without a web address'}. To type it on another site, the "
+                "workflow needs a block that explicitly starts there."
+            )
+
+
 async def before_typing(realm: Page | Frame | None, target: str | Locator | ElementHandle | None, text: str) -> None:
+    await check_new_account_password_site(realm, target, text, typed=True)
     with contained_effect("typed login record"):
         record_typed_login(realm if realm is not None else cast(Locator, target).page, text)
     await cover_typed_redacted_values(realm, target, text)

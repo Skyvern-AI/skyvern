@@ -141,6 +141,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     render_page_derived,
 )
 from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, unsaved_downloads_failure_reason
+from skyvern.forge.taskv3.new_account_password import with_password_record
 from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.scripts import (
@@ -816,7 +817,7 @@ async def _create_workflow_block_run_and_task(
                 start_url = url
                 if not start_url and (script_run := script_run_context_manager.get_run_context()):
                     start_url = script_run.page.url
-                begin_block(context, task_id, block_type, start_url, scripted=True)
+                begin_block(context, task_id, block_type, start_url, scripted=True, given_url=url, label=label)
         # Set for archive accumulator DB rows. Overwritten at the start of each block,
         # so no explicit clear is needed between sequential blocks.
         context.workflow_run_block_id = workflow_run_block_id
@@ -1079,6 +1080,7 @@ async def _update_workflow_block(
             if updated_task.status == TaskStatus.completed:
                 task_output.limit_reached = context.task_limits_reached.get(task_id)
             final_output = task_output.model_dump()
+            final_output = with_password_record(final_output)
             step_for_billing: Step | None = None
             if step_id:
                 step_for_billing = await app.DATABASE.tasks.get_step(

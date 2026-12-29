@@ -546,6 +546,7 @@ class WebSearchBlock(Block):
                 _block_output(response, status, failure_reason, category, errors, available_keys, render_failure)
             )
 
+        output = skyvern_context.show_new_account_passwords(output)
         if context is None:
             context = self.get_workflow_run_context(workflow_run_id)
         if response.pages:

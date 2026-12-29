@@ -466,14 +466,28 @@ def test_signed_url_in_markdown_code_span_or_uppercase_scheme_is_masked() -> Non
     assert refs.resolve(refs.masked["task_data"]) == prose
 
 
-def test_is_signed_url_true_for_jwt_or_hex_blob_in_path() -> None:
-    assert is_signed_url(JWT_IN_PATH_URL) is True
-    assert is_signed_url(HEX_BLOB_IN_PATH_URL) is True
-
-
-def test_is_signed_url_true_for_signing_shaped_value_under_non_allowlisted_key() -> None:
-    assert is_signed_url(OFF_ALLOWLIST_KEY_BASE64_URL) is True
-    assert is_signed_url(OFF_ALLOWLIST_KEY_HEX_URL) is True
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(JWT_IN_PATH_URL, id="jwt_in_path"),
+        pytest.param(HEX_BLOB_IN_PATH_URL, id="hex_blob_in_path"),
+        pytest.param(OFF_ALLOWLIST_KEY_BASE64_URL, id="off_allowlist_key_base64"),
+        pytest.param(OFF_ALLOWLIST_KEY_HEX_URL, id="off_allowlist_key_hex"),
+        pytest.param(HIGH_ENTROPY_BLOB_IN_PATH_URL, id="high_entropy_blob_in_path"),
+        pytest.param(REALISTIC_SIGNATURE_WITH_SAME_CASE_RUN_URL, id="realistic_signature_with_same_case_run"),
+        pytest.param(PERCENT_ENCODED_SLASH_IN_PATH_BLOB_URL, id="percent_encoded_slash_in_path_blob"),
+        pytest.param(UNENCODED_PLUS_IN_PATH_BLOB_URL, id="unencoded_plus_in_path_blob"),
+        pytest.param(BLOB_AS_BARE_QUERY_KEY_URL, id="blob_as_bare_query_key"),
+        pytest.param(BLOB_AS_QUERY_KEY_WITH_TRIVIAL_VALUE_URL, id="blob_as_query_key_with_trivial_value"),
+        pytest.param(JWT_EMBEDDED_IN_QUERY_VALUE_URL, id="jwt_embedded_in_query_value"),
+        pytest.param(SIGNING_WORD_FUSED_WITH_BLOB_KEY_URL, id="signing_word_fused_with_blob_key"),
+        pytest.param(
+            SIGNING_WORD_FUSED_WITH_BLOB_KEY_TRIVIAL_VALUE_URL, id="signing_word_fused_with_blob_key_trivial_value"
+        ),
+    ],
+)
+def test_is_signed_url_true_for_signing_shapes(url: str) -> None:
+    assert is_signed_url(url) is True
 
 
 def test_is_signed_url_false_for_long_benign_path_and_query_shapes() -> None:
@@ -488,10 +502,6 @@ def test_is_signed_url_false_for_long_numeric_id_in_path() -> None:
     assert is_signed_url(url) is False
 
 
-def test_is_signed_url_true_for_high_entropy_blob_bare_in_path() -> None:
-    assert is_signed_url(HIGH_ENTROPY_BLOB_IN_PATH_URL) is True
-
-
 def test_is_signed_url_false_for_numeric_dot_triplet_or_timestamped_filename() -> None:
     assert is_signed_url(NUMERIC_DOT_TRIPLET_URL) is False
     assert is_signed_url(TIMESTAMPED_FILENAME_URL) is False
@@ -499,32 +509,6 @@ def test_is_signed_url_false_for_numeric_dot_triplet_or_timestamped_filename() -
 
 def test_is_signed_url_false_for_camel_case_business_identifier() -> None:
     assert is_signed_url(CAMEL_CASE_ORDER_REF_URL) is False
-
-
-def test_is_signed_url_true_for_realistic_signature_with_incidental_same_case_run() -> None:
-    assert is_signed_url(REALISTIC_SIGNATURE_WITH_SAME_CASE_RUN_URL) is True
-
-
-def test_is_signed_url_true_for_blob_with_percent_encoded_slash_in_path() -> None:
-    assert is_signed_url(PERCENT_ENCODED_SLASH_IN_PATH_BLOB_URL) is True
-
-
-def test_is_signed_url_true_for_blob_with_unencoded_plus_in_path() -> None:
-    assert is_signed_url(UNENCODED_PLUS_IN_PATH_BLOB_URL) is True
-
-
-def test_is_signed_url_true_for_blob_as_bare_or_trivial_valued_query_key() -> None:
-    assert is_signed_url(BLOB_AS_BARE_QUERY_KEY_URL) is True
-    assert is_signed_url(BLOB_AS_QUERY_KEY_WITH_TRIVIAL_VALUE_URL) is True
-
-
-def test_is_signed_url_true_for_jwt_embedded_in_query_value() -> None:
-    assert is_signed_url(JWT_EMBEDDED_IN_QUERY_VALUE_URL) is True
-
-
-def test_is_signed_url_true_for_signing_word_fused_with_blob_key() -> None:
-    assert is_signed_url(SIGNING_WORD_FUSED_WITH_BLOB_KEY_URL) is True
-    assert is_signed_url(SIGNING_WORD_FUSED_WITH_BLOB_KEY_TRIVIAL_VALUE_URL) is True
 
 
 def test_is_signed_url_does_not_take_quadratic_time_on_repeated_jwt_header_prefix() -> None:

@@ -61,6 +61,7 @@ class _ReleaseTarget(NamedTuple):
     url: str | None
     # Whether the receiving document itself was read; False when ``url`` is only the page it was looked for on.
     observed: bool
+    frame: Frame | None = None
 
 
 async def release_target_url(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
@@ -95,7 +96,7 @@ async def _release_target(target: Any, name: str, args: tuple[Any, ...], kwargs:
             owner = target if name.startswith("page.") else getattr(locator, "page", None)
             return _ReleaseTarget(_string_value(getattr(owner, "url", None)), observed=False)
     frame = await handle.owner_frame() if handle is not None else None
-    return _ReleaseTarget(None, observed=False) if frame is None else _ReleaseTarget(frame.url, observed=True)
+    return _ReleaseTarget(None, observed=False) if frame is None else _ReleaseTarget(frame.url, True, frame)
 
 
 async def _focused_frame_target(page: Page) -> _ReleaseTarget:
@@ -118,7 +119,7 @@ async def _focused_frame_target(page: Page) -> _ReleaseTarget:
             unreadable.append(frame)
             continue
     if focused is not None:
-        return _ReleaseTarget(focused.url, observed=True)
+        return _ReleaseTarget(focused.url, True, focused)
     # Nothing claimed focus, which is ordinary when the window is not focused at all, so it cannot
     # refuse by itself. Only a frame we could not read can be hiding focus somewhere off-site; a
     # readable frame already answered, and third-party frames a login page merely embeds are not

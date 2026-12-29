@@ -617,12 +617,14 @@ def scrub_run_json(
     *,
     withheld_kept_keys: frozenset[str] = frozenset(),
     redacted_inputs: bool = True,
+    kept_values: Collection[str] = (),
 ) -> Any:
     """Scrub the strings inside a JSON column value; the value keeps its shape and is never replaced by a stub.
 
     When the run's settings cannot be read, every string inside is replaced by the placeholder, except under the
-    top-level `withheld_kept_keys`. `redacted_inputs` is off for a value whose stored copy is compared or read back
-    as data: the loose match on redacted inputs can change a URL, a date or a label.
+    top-level `withheld_kept_keys`. `kept_values` are secrets that this value is meant to show. `redacted_inputs` is
+    off for a value whose stored copy is compared or read back as data: the loose match on redacted inputs can change
+    a URL, a date or a label.
     """
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -640,7 +642,9 @@ def scrub_run_json(
         return _withheld_in_shape(json.loads(original), withheld_kept_keys)
     if inputs is not None:
         secret_values, placeholder_ids = inputs
-        scrubbed = redact_secrets_from_json_bytes(data, secret_values, placeholder_ids=placeholder_ids)
+        scrubbed = redact_secrets_from_json_bytes(
+            data, secret_values.difference(kept_values), placeholder_ids=placeholder_ids
+        )
         if scrubbed is None:
             return _withheld_in_shape(json.loads(original), withheld_kept_keys)
         data = scrubbed
@@ -665,7 +669,12 @@ def scrub_run_json(
 def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
     # The script-run path and download-link renewal read the stored output back, and it is the workflow's result.
     return scrub_run_json(
-        output, workflow_run_id, withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS, redacted_inputs=False
+        output,
+        workflow_run_id,
+        withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS,
+        redacted_inputs=False,
+        # The output is the only place where the customer can read a password that the run made.
+        kept_values=skyvern_context.new_account_passwords().values(),
     )
 
 

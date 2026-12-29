@@ -59,6 +59,15 @@ def names_before_goto(code: str, names: Collection[str]) -> bool:
     return False
 
 
+def uses_page(code: str) -> bool:
+    """True when the code names `page` or reads its own namespace dynamically. Code that cannot be read never runs."""
+    try:
+        tree = ast.parse(textwrap.dedent(code))
+    except (SyntaxError, ValueError):
+        return False
+    return bool(_referenced_names(tree) & (_NAMESPACE_READERS | {"page"}))
+
+
 def _referenced_names(node: ast.AST) -> set[str]:
     found: set[str] = set()
     for child in ast.walk(node):

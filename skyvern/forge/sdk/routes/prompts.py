@@ -2,6 +2,8 @@
 Endpoints for prompt management.
 """
 
+import json
+
 import structlog
 from fastapi import Depends, HTTPException, Query, status
 
@@ -15,6 +17,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     USOnlyModelRequiredError,
 )
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
+from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.prompts import (
@@ -198,10 +201,13 @@ async def summarize_output(
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> SummarizeOutputResponse:
     template_name = "summarize-workflow-run-output"
+    run_output = json.loads(request.output_json)
+    noted = skyvern_context.note_recorded_new_account_passwords(run_output, run_output)
+    output_json = request.output_json if noted is run_output else json.dumps(noted)
 
     llm_prompt = prompt_engine.load_prompt(
         template=template_name,
-        output_json=escape_code_fences(request.output_json),
+        output_json=escape_code_fences(output_json),
         workflow_title=escape_code_fences(request.workflow_title),
         block_label=escape_code_fences(request.block_label),
     )

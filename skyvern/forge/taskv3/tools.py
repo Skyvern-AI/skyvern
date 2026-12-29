@@ -229,8 +229,9 @@ from skyvern.webeye.navigation import (
     record_task_nav_error_code,
     redact_url_secrets,
 )
+from skyvern.webeye.redacted_screen_mask import cover_before_picture
 from skyvern.webeye.session_downloads import SessionDownloadWatch
-from skyvern.webeye.typed_logins import before_typing, record_typed_login
+from skyvern.webeye.typed_logins import before_typing, check_new_account_password_site, record_typed_login
 from skyvern.webeye.utils.challenge_signature import (
     CHALLENGE_VENDOR_FRAME_URL,
     CHALLENGE_VENDOR_SIGNATURE,
@@ -17535,6 +17536,7 @@ def _carries_named_secret(text: str, resolved: str) -> bool:
     ctx = skyvern_context.current()
     return ctx is not None and (
         _is_runtime_secret(resolved)
+        or skyvern_context.holds_new_account_password(text)
         or (resolved != text and app.WORKFLOW_CONTEXT_MANAGER.is_secret_text(ctx.workflow_run_id, text))
     )
 
@@ -17729,6 +17731,8 @@ def build_browser_tools(
         ctx = skyvern_context.current()
         if ctx is None:
             return False
+        if skyvern_context.holds_new_account_password(text):
+            return True
         identifiers = app.WORKFLOW_CONTEXT_MANAGER.login_identifier_secret_ids_for_run(ctx.workflow_run_id)
         for token in sorted(identifiers, key=len, reverse=True):
             text = text.replace(token, "")
@@ -17881,17 +17885,24 @@ def build_browser_tools(
         resolve_typed_text = _look_up_for(text, url_is_target)
         # Workflow credential values reach the model only as secret placeholders; resolve them to the
         # real value at fill time (the same boundary the step engine uses). Fail open to the literal.
-        if resolve_typed_text is None:
+        if resolve_typed_text is None and not skyvern_context.new_account_passwords():
             if not url_is_target and page is not None and _may_write_secret(text, text):
                 await _refuse_on_unverified_connection(page)
             return text
         try:
-            resolved = resolve_typed_text(text)
+            resolved = resolve_typed_text(text) if resolve_typed_text is not None else text
         except Exception:
             LOG.warning("taskv3 typed-text resolution failed; judging the literal text", exc_info=True)
             resolved = text
         if not isinstance(resolved, str):
             resolved = text
+        if url_is_target:
+            # The address can be any site's, so a password that v3 made stays a placeholder in it.
+            resolved = skyvern_context.redact_new_account_passwords(resolved)
+        else:
+            resolved = skyvern_context.show_new_account_passwords(resolved)
+            if page is not None:
+                await check_new_account_password_site(page, selector, resolved)
         # Judged by provenance: a TOTP placeholder in the model's text or an exact vault marker. A
         # resolved value (a URL, a password) may merely contain either shape and is not a one-time code.
         totp_like = is_unresolved_totp_placeholder(text) or is_totp_sentinel(resolved)
@@ -29072,6 +29083,7 @@ def build_browser_tools(
             # "a page-only API is reached through _current_page()" true without exception -- and the
             # exception is what a later edit would copy.
             async with asyncio.timeout(OBSERVE_SCREENSHOT_TIMEOUT_SECONDS):
+                await cover_before_picture(_current_page())
                 png = await _current_page().screenshot(timeout=OBSERVE_SCREENSHOT_TIMEOUT_SECONDS * 1000)
         except Exception as exc:
             LOG.warning("taskv3 look screenshot failed", exc_info=True)
@@ -29198,6 +29210,7 @@ def build_browser_tools(
                     # capture keeps the driver busy for 30s and queues every later observe and look behind it.
                     # Hiding the caret, the default, writes a style onto every field.
                     caret = {"caret": "initial"} if _PASSIVE_READ.get() else {}
+                    await cover_before_picture(top)
                     png = await top.screenshot(timeout=OBSERVE_SCREENSHOT_TIMEOUT_SECONDS * 1000, **caret)
                     image, width, height = await asyncio.to_thread(_scaled_viewport, png)
                 line = (
@@ -31458,9 +31471,9 @@ class RequestRecord:
         request = sent.request
         method = request.method if request.method in _REQUEST_METHODS else "OTHER"
         ctx = skyvern_context.current()
-        # Only an opened sign-in link registers model-hidden values. A page can echo any piece of it in any request URL,
-        # which no pattern recognises, so once one is open no address is shown; a number ties a late answer to its line.
-        if ctx is not None and ctx.model_hidden_values:
+        # A page can echo any piece of an opened sign-in link in any request URL, which no pattern recognises, so once
+        # one is open no address is shown; a number ties a late answer to its line.
+        if ctx is not None and ctx.holds_sign_in_link:
             return f"{method} request {sent.number}"
         masked = self._opaque_refs.mask(request.url, cut=True) if self._opaque_refs is not None else request.url
         parsed = urlparse(masked)

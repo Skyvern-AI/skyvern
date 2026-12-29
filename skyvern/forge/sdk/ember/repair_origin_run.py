@@ -38,6 +38,11 @@ from skyvern.forge.failure_classifier import without_output_only_labels
 from skyvern.forge.sdk.api.files import is_uploaded_file_id
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
+from skyvern.forge.sdk.workflow.models.block import (
+    WorkflowTriggerBlock,
+    can_make_new_account_password,
+    get_all_blocks,
+)
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
@@ -458,6 +463,38 @@ def _named_version_refusal(run_workflow: Workflow, run: WorkflowRun) -> OriginOu
         current = workflow_definition_sha256(run_workflow.workflow_definition)
         return None if current == run.workflow_definition_sha256 else OriginOutputRefusal.CHANGED_PRODUCER
     return None if _row_unchanged_since_run(run_workflow, run) else OriginOutputRefusal.OUTPUT_UNAVAILABLE
+
+
+async def origin_run_can_make_password(binding: RepairOriginBinding) -> bool:
+    """Whether the inherited run, or a run that it started, could make a password for a new account. It counts as one
+    that could if it is not over yet, if another run started it, or if the blocks that it executed are not known."""
+    run = binding.run
+    # Until a run is over, its workflow can be saved again with other blocks. A run that another run started shares the
+    # passwords of that run, and its outputs can hold them.
+    if run is None or not binding.finished or run.parent_workflow_run_id is not None:
+        return True
+    try:
+        workflow = await app.DATABASE.workflows.get_workflow_for_workflow_run(
+            workflow_run_id=run.workflow_run_id, organization_id=run.organization_id, filter_deleted=False
+        )
+        if workflow is None or _named_version_refusal(workflow, run) is not None:
+            return True
+    except Exception as exc:
+        # No exc_info: a row that fails to parse is quoted in its own exception message.
+        LOG.warning(
+            "ember_repair_origin_workflow_unavailable",
+            workflow_run_id=run.workflow_run_id,
+            error_type=type(exc).__name__,
+        )
+        return True
+    # Each attempt of a retry policy loads the workflow again. A Task V2 run keeps pointing at its first, empty version.
+    blocks = get_all_blocks(workflow.workflow_definition.blocks)
+    return (
+        workflow.workflow_definition.retry_policy is not None
+        or not blocks
+        or can_make_new_account_password(blocks)
+        or any(isinstance(block, WorkflowTriggerBlock) for block in blocks)
+    )
 
 
 def build_test_preview_run(workflow: Workflow, organization_id: str) -> WorkflowRun:

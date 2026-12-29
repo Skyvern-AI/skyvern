@@ -567,6 +567,7 @@ def _redact_prompt_text(text: str | None, secret_values: set[str], placeholder_i
     if text is None:
         return None
 
+    text = skyvern_context.redact_new_account_passwords(text)
     if not secret_values:
         return text
 
@@ -654,6 +655,7 @@ def _redact_message_text_content(
     secret_values: set[str],
     placeholder_ids: Collection[str] = (),
 ) -> list[dict[str, Any]] | None:
+    messages = skyvern_context.redact_new_account_passwords(messages)
     if messages is None or not secret_values:
         return messages
 

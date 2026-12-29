@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import defer, load_only
 
 from skyvern.config import settings
+from skyvern.forge.sdk.core.skyvern_context import redact_new_account_passwords_as_note
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db._sentinels import _UNSET, _Unset
 from skyvern.forge.sdk.db.base_alchemy_db import _SessionFactory, read_with_disconnect_recovery
@@ -329,7 +330,7 @@ def _dump_attached_files(attached_files: list[EmberAttachedFile] | None) -> list
 
 
 def _action_payload_with_run_text_scrubbed(action: Action) -> dict[str, Any]:
-    payload = action.model_dump()
+    payload = redact_new_account_passwords_as_note(action.model_dump())
     for key in ACTION_JSON_SCRUBBED_KEYS:
         payload[key] = scrub_run_value(payload.get(key), action.workflow_run_id, redacted_inputs=False)
     return payload
@@ -2949,11 +2950,11 @@ class WorkflowParametersRepository(BaseRepository):
                 action_order=action.action_order,
                 status=action.status,
                 reasoning=action_payload["reasoning"],
-                intention=action.intention,
+                intention=action_payload["intention"],
                 response=action_payload["response"],
                 element_id=action.element_id,
                 skyvern_element_hash=action.skyvern_element_hash,
-                skyvern_element_data=action.skyvern_element_data,
+                skyvern_element_data=action_payload["skyvern_element_data"],
                 screenshot_artifact_id=action.screenshot_artifact_id,
                 action_json=action_payload,
                 confidence_float=action.confidence_float,
@@ -2986,11 +2987,11 @@ class WorkflowParametersRepository(BaseRepository):
             "action_order": action.action_order,
             "status": action.status,
             "reasoning": action_payload["reasoning"],
-            "intention": action.intention,
+            "intention": action_payload["intention"],
             "response": action_payload["response"],
             "element_id": action.element_id,
             "skyvern_element_hash": action.skyvern_element_hash,
-            "skyvern_element_data": action.skyvern_element_data,
+            "skyvern_element_data": action_payload["skyvern_element_data"],
             "screenshot_artifact_id": action.screenshot_artifact_id,
             "action_json": action_payload,
             "confidence_float": action.confidence_float,

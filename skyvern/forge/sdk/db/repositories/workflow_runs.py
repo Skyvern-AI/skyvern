@@ -4570,6 +4570,23 @@ class WorkflowRunsRepository(BaseRepository):
                     # A pooled Postgres connection keeps a receive buffer as large as its largest row.
                     await session.invalidate()
 
+    @db_operation("get_workflow_run_outputs_holding")
+    async def get_workflow_run_outputs_holding(
+        self, workflow_run_id: str, text: str, known_versions: Collection[str]
+    ) -> dict[str, Any]:
+        """The outputs written since ``known_versions``, by version: the value if its JSON holds ``text``, else None.
+        The database looks for the text, so a large value without it is never loaded here."""
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            version: ColumnElement[str] = model.output_parameter_id
+            wanted: ColumnElement[bool] = model.workflow_run_id == workflow_run_id
+            if session.bind.dialect.name == "postgresql":
+                # Each write gives a row a new xmin. SQLite has no such mark, so there every output is read each time.
+                version = version + ":" + cast(literal_column("xmin"), Text)
+                wanted = and_(wanted, version.not_in(known_versions))
+            value = case((cast(model.value, Text).contains(text, autoescape=True), model.value))
+            return dict((await session.execute(select(version, value).where(wanted))).tuples().all())
+
     @db_operation("get_workflow_run_output_parameters")
     async def get_workflow_run_output_parameters(
         self, workflow_run_id: str, prefer_capped: bool = False

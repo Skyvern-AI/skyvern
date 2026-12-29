@@ -266,7 +266,10 @@ from skyvern.forge.sdk.ember.screenshot_utils import (
     stored_run_frame_provenance,
 )
 from skyvern.forge.sdk.ember.secret_scrub import (
+    hide_new_account_passwords_before_browser_calls,
     is_registered_scrub_value,
+    register_recorded_new_account_passwords,
+    register_saved_new_account_passwords,
     register_secret_field_value,
     register_secret_scrub_values_from_structure,
     registered_scrub_values,
@@ -330,6 +333,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ConditionalBlock,
     ForLoopBlock,
     WhileLoopBlock,
+    can_make_new_account_password,
     get_all_blocks,
     labels_only_on_untaken_branches,
     read_pdf_text_layer,
@@ -3728,6 +3732,7 @@ async def _bind_origin_run_redaction_registry(
     credential_ids: Sequence[str],
     sensitive_parameter_keys: Sequence[str],
     run_session_id: str | None = None,
+    can_make_password: bool = False,
 ) -> OriginRunRedactionRegistry:
     # The model-disclosure registry is a sensitive-value scrub set, not a copy of the run request.
     # Persisted worker HTML retains the pre-existing, broader all-parameter redaction set without
@@ -3809,7 +3814,8 @@ async def _bind_origin_run_redaction_registry(
         parameters=dict(serialized),
         contains_sensitive_values=bool(sensitive_parameter_keys or credential_ids),
         contains_all_sensitive_values=not awaiting_runtime_secret_values,
-        awaiting_runtime_secret_values=awaiting_runtime_secret_values,
+        # A password that the run makes for a new account is known only from the handoff.
+        awaiting_runtime_secret_values=awaiting_runtime_secret_values or can_make_password,
         artifact_parameters=dict(serialized_artifact_parameters),
         secret_field_values=tuple(dict.fromkeys(secret_field_values)),
         browser_session_id=run_session_id,
@@ -3846,6 +3852,9 @@ async def _complete_origin_run_redaction_registry_from_runtime(
     if runtime_secret_values:
         parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         artifact_parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
+        if registry.browser_session_id:
+            # A run that got no secret carries one all the same once it made a password for a new account.
+            ctx.secret_run_browser_session_ids.add(registry.browser_session_id)
     for value in registry.secret_field_values:
         register_secret_field_value(ctx, value, session_id=registry.browser_session_id)
     # The payload names no fields and repeats values already hidden and pieces derived from them, so a string
@@ -3894,6 +3903,9 @@ def _withhold_browser_until_run_secrets_arrive(
         ctx.awaited_run_secret_handoffs[(session_id, registry.workflow_run_id)] = partial(
             _settle_awaited_run_secrets, ctx, registry, session_id
         )
+    elif session_id and registry.awaiting_runtime_secret_values:
+        # Only a password that the run made can be missing, and its saved outputs name it.
+        hide_new_account_passwords_before_browser_calls(ctx, session_id, registry.workflow_run_id)
 
 
 async def _run_in_a_minted_browser_is_still_live(session_id: str, run_id: str, organization_id: str) -> bool:
@@ -5770,6 +5782,7 @@ async def _run_blocks_with_minted_browser_claim(
             run_session_proxy_location if session_made_hop else runtime_proxy_location(workflow_run.proxy_location)
         )
 
+        register_recorded_new_account_passwords(ctx, block_outputs_to_seed)
         # The ordinary Track-A producer owns this registry at run creation. Keeping the run id and
         # serialized values in one immutable carrier prevents a later context from vouching for it.
         origin_registry = await _bind_origin_run_redaction_registry(
@@ -5779,10 +5792,13 @@ async def _run_blocks_with_minted_browser_claim(
             credential_ids=list(credential_gate.credential_ids),
             sensitive_parameter_keys=_sensitive_parameter_keys_requiring_resolved_values(snapshot.workflow),
             run_session_id=run_session_id,
+            can_make_password=can_make_new_account_password(get_all_blocks(executing_blocks)),
         )
-        if origin_registry.contains_sensitive_values and run_session_id:
-            # A parallel tool call on this browser waits for the run: its one-time codes and
-            # worker-resolved secrets reach the scrubber only when it ends.
+        if run_session_id and (
+            origin_registry.contains_sensitive_values or origin_registry.awaiting_runtime_secret_values
+        ):
+            # A parallel tool call on this browser waits for the run: its one-time codes, worker-resolved
+            # secrets, and passwords for new accounts reach the scrubber only when it ends.
             run_session_lock = browser_session_lock(ctx, session_id=run_session_id)
             await run_session_lock.acquire()
             secret_run_session_lock = run_session_lock
@@ -5809,7 +5825,7 @@ async def _run_blocks_with_minted_browser_claim(
             # snapshot version, so the worker resolves the exact wrapped definition via
             # run.workflow_id — no workflow_override crosses the wire. block_labels/block_outputs
             # and the shared browser session reproduce the frontier re-run on the worker.
-            if secret_run_session_lock is not None and run_session_id:
+            if origin_registry.contains_sensitive_values and run_session_id:
                 ctx.secret_run_browser_session_ids.add(run_session_id)
             run_submission_attempted = True
             with exclude_workflow_block_cost():
@@ -5865,7 +5881,7 @@ async def _run_blocks_with_minted_browser_claim(
                 organization_id=ctx.organization_id,
             )
 
-            if secret_run_session_lock is not None and run_session_id:
+            if origin_registry.contains_sensitive_values and run_session_id:
                 ctx.secret_run_browser_session_ids.add(run_session_id)
             run_submission_attempted = True
             with exclude_workflow_block_cost():
@@ -6146,6 +6162,8 @@ async def _run_blocks_with_minted_browser_claim(
                         )
                         or origin_registry
                     )
+                if origin_registry.awaiting_runtime_secret_values:
+                    await register_saved_new_account_passwords(ctx, run_session_id, workflow_run.workflow_run_id)
                 watchdog_block_rows, watchdog_blocks = await _recorded_watchdog_block_receipts(
                     workflow_run.workflow_run_id,
                     ctx.organization_id,

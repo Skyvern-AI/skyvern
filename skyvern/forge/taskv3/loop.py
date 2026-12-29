@@ -45,7 +45,7 @@ from skyvern.exceptions import (
 from skyvern.forge.sdk.agents.skills import SKILL_TOOL_NAMES
 from skyvern.forge.sdk.api.llm.exceptions import LLMContentFilteredError, USOnlyModelRequiredError
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.core.skyvern_context import NEW_ACCOUNT_PASSWORD_PLACEHOLDER_PREFIX, SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
 from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.taskv3 import press_landing
@@ -2122,16 +2122,19 @@ def _may_submit(tool_name: str, args: dict[str, Any]) -> bool:
     return tool_name in CLICK_TOOL_NAMES | {"drag", CODE_TOOL_NAME} or _is_enter_submit(tool_name, args)
 
 
-# Secret values reach the model only as `placeholder_...` tokens, so the guard below keys on the
-# token the model passed back and never on what it resolves to — it cannot handle a plaintext secret.
-# The prefix covers every registered secret, not only a login: AWS and Azure parameters and card
+# Secret values reach the model only as `placeholder_...` tokens (a password v3 made: `new_account_password_...`),
+# so the guard below keys on the token the model passed back and never on what it resolves to — it cannot handle a
+# plaintext secret.
+# The first prefix covers every registered secret, not only a login: AWS and Azure parameters and card
 # fields are minted the same way, which is why the refusal names a secret value rather than a
 # sign-in. This matches greedily where the registry matches longest-known-key, so it shares
 # find_embedded_placeholder_tokens' boundary limitation and adds one: two tokens concatenated with no
 # separator merge into one, and a token the model reproduces with a different trailing fragment reads
 # as a different key and goes uncounted. Both fail toward under-counting. It cannot call the registry,
 # because loop.py must not import `app`; thread a token callable from agent.py if either is observed.
-_CREDENTIAL_PLACEHOLDER_RE = re.compile(re.escape(RANDOM_SECRET_ID_PREFIX) + r"[A-Za-z0-9_]+")
+_CREDENTIAL_PLACEHOLDER_RE = re.compile(
+    rf"(?:{re.escape(RANDOM_SECRET_ID_PREFIX)}|{NEW_ACCOUNT_PASSWORD_PLACEHOLDER_PREFIX})[A-Za-z0-9_]+"
+)
 # file_upload is excluded: its placeholder names a file, not a credential, and re-attaching a file
 # after a submit is ordinary recovery rather than a second authentication attempt. The code tool is
 # included for the reason _may_submit includes it — its body is opaque, so it is treated as possibly
@@ -4991,6 +4994,9 @@ async def run_agent_tool_loop(
     )
     target_site_document_check = initial_target_document_check if target_site_failure_status is not None else None
     target_site_download_baseline: frozenset[str] | None = None
+    # A password that this block makes sets up an account, and a form can ask for it several times. One from an earlier
+    # block signs in, so only that one counts against CREDENTIAL_SUBMIT_BUDGET.
+    earlier_passwords = frozenset(skyvern_context.new_account_passwords())
     st = LoopState(
         max_turns=max_turns,
         max_tool_calls=max_tool_calls,
@@ -6882,8 +6888,9 @@ async def run_agent_tool_loop(
             # so a type that pressed Enter submits the value it just entered.
             if spec is not None:
                 if tool_name in CREDENTIAL_ENTRY_TOOLS and result.status == "ok":
+                    made_here = skyvern_context.new_account_passwords().keys() - earlier_passwords
                     st.credentials_entered |= (
-                        _credential_placeholders(args) - swapped_literal_tokens - login_budget_exempt_tokens
+                        _credential_placeholders(args) - swapped_literal_tokens - login_budget_exempt_tokens - made_here
                     )
                 if _may_submit(tool_name, args):
                     # Cleared, so a second click on an untouched form is not a second submission of

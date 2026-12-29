@@ -189,7 +189,7 @@ class PdfFillBlock(Block):
             and workflow_run_context.has_parameter(self.file_url)
             and workflow_run_context.has_value(self.file_url)
         ):
-            file_url_parameter_value = workflow_run_context.get_value(self.file_url)
+            file_url_parameter_value = self._value_by_name(workflow_run_context, self.file_url)
             if file_url_parameter_value:
                 self.file_url = extract_file_url_from_block_output(file_url_parameter_value) or file_url_parameter_value
             else:
@@ -442,10 +442,13 @@ class PdfFillBlock(Block):
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
-        return self._parse_llm_json_response(response, expected_key="fields")
+        return self._parse_llm_json_response(response, "fields", keep_placeholders=self._agent_smtp_isolation)
 
     @staticmethod
-    def _parse_llm_json_response(response: Any, expected_key: str) -> dict[str, Any]:
+    def _parse_llm_json_response(response: Any, expected_key: str, keep_placeholders: bool = False) -> dict[str, Any]:
+        # An agent step's model could send the filled PDF to any address, so its PDF gets the placeholder.
+        if not keep_placeholders:
+            response = skyvern_context.show_new_account_passwords(response)
         parsed: Any
         if isinstance(response, str):
             parsed = json.loads(response)
@@ -713,7 +716,7 @@ class PdfFillBlock(Block):
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
-        return self._parse_llm_json_response(response, expected_key="placements")
+        return self._parse_llm_json_response(response, "placements", keep_placeholders=self._agent_smtp_isolation)
 
     @staticmethod
     def _sanitize_placements(

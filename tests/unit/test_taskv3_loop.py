@@ -15665,7 +15665,10 @@ async def test_the_resubmit_refusal_counts_the_charges_whose_call_failed() -> No
 
 
 @pytest.mark.asyncio
-async def test_a_credential_runs_out_of_budget_even_from_a_new_field() -> None:
+@pytest.mark.parametrize(
+    "password", [_PASSWORD, "new_account_password_cafe0001"], ids=["stored", "made-by-an-earlier-block"]
+)
+async def test_a_credential_runs_out_of_budget_even_from_a_new_field(password: str) -> None:
     # The live three-submit signature: the page re-renders after each rejection, so every retry
     # enters the SAME credential at a DIFFERENT ref. A field-keyed rule misses all of them.
     # The budget lets the first retry through and stops the runaway at the third submission.
@@ -15674,18 +15677,18 @@ async def test_a_credential_runs_out_of_budget_even_from_a_new_field() -> None:
     script = [
         [("type", {"selector": "ref=1", "text": _USERNAME})],
         [("click", {"selector": "ref=2"})],
-        [("type", {"selector": "ref=8", "text": _PASSWORD})],
+        [("type", {"selector": "ref=8", "text": password})],
         [("click", {"selector": "ref=10"})],
-        [("type", {"selector": "ref=15", "text": _PASSWORD})],
+        [("type", {"selector": "ref=15", "text": password})],
         [("click", {"selector": "ref=17"})],
-        [("type", {"selector": "ref=22", "text": _PASSWORD})],
+        [("type", {"selector": "ref=22", "text": password})],
         [("click", {"selector": "ref=24"})],
         [("finish", {"status": "failed", "reason": "the site rejected the credential"})],
     ]
     with capture_logs() as logs:
         outcome, caller = await _run(script, tools)
 
-    assert [args.get("text") for name, args in calls if name == "type"] == [_USERNAME, _PASSWORD, _PASSWORD]
+    assert [args.get("text") for name, args in calls if name == "type"] == [_USERNAME, password, password]
     refusals = [e for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT]
     assert [(e["tool"], e["limit"]) for e in refusals] == [("type", 2)]
     refusal = next(

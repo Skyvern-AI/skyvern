@@ -132,7 +132,14 @@ async def test_upload_resolves_before_dispatch_and_reuses_exact_selection(select
 @pytest.mark.asyncio
 @pytest.mark.parametrize("local_path", [False, True], ids=["remote-fetch", "local-path-permission"])
 async def test_upload_fetch_failure_does_not_fall_through_to_click_success(local_path: bool) -> None:
-    file_url = "/outside/example.txt" if local_path else "https://files.example.test/example.txt"
+    made = "new_account_password_cafe0001"
+    file_url = "/outside/example.txt" if local_path else f"https://files.example.test/example.txt?p={made}"
+    fetched: list[str] = []
+
+    async def fetch(url: str, **_: object) -> str:
+        fetched.append(url)
+        raise RuntimeError("fetch failed")
+
     element = MagicMock(
         locator=MagicMock(),
         is_file_input=AsyncMock(return_value=False),
@@ -144,25 +151,22 @@ async def test_upload_fetch_failure_does_not_fall_through_to_click_success(local
     page = MagicMock()
     listener = Mock()
     context = handler_module.skyvern_context.SkyvernContext(
+        new_account_passwords={made: "made-Pw-1"},
         pending_file_chooser=handler_module.skyvern_context.PendingFileChooserListener(
             page=page,
             file_paths="/tmp/previous.txt",
             handler=listener,
-        )
+        ),
     )
 
     with (
         patch.object(handler_module, "DomUtil", return_value=dom),
-        patch.object(handler_module, "get_actual_value_of_parameter_if_secret_with_task", return_value=file_url),
         patch.object(
-            handler_module.handler_utils,
-            "download_file_api",
-            new=AsyncMock(
-                side_effect=AssertionError("local paths must not use the remote fetch")
-                if local_path
-                else RuntimeError("fetch failed")
-            ),
+            handler_module,
+            "get_actual_value_of_parameter_if_secret_with_task",
+            return_value=file_url.replace(made, "made-Pw-1"),
         ),
+        patch.object(handler_module.handler_utils, "download_file_api", new=fetch),
         patch.object(handler_module.handler_utils, "resolve_run_download_id", return_value="wr_test"),
         patch.object(
             handler_module.handler_utils,
@@ -183,6 +187,8 @@ async def test_upload_fetch_failure_does_not_fall_through_to_click_success(local
             MagicMock(),
         )
 
+    # A local path is never fetched, and a password that v3 made stays a placeholder in an address.
+    assert fetched == ([] if local_path else [file_url])
     assert len(results) == 1
     assert isinstance(results[0], ActionFailure)
     assert "Failed to download file" in results[0].exception_message

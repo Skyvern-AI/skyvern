@@ -211,6 +211,7 @@ from skyvern.forge.sdk.ember.recoverable_failure import (
 )
 from skyvern.forge.sdk.ember.repair_origin_run import (
     RepairOriginBinding,
+    origin_run_can_make_password,
     resolve_repair_origin_binding,
     seed_repair_origin_run,
 )
@@ -266,6 +267,7 @@ from skyvern.forge.sdk.ember.runtime_authoring_repair import (
 )
 from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result, run_result_screenshot_provenance
 from skyvern.forge.sdk.ember.secret_scrub import (
+    hide_new_account_passwords_before_browser_calls,
     registered_secret_field_values,
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
@@ -5680,6 +5682,15 @@ async def _run_ember_turn_impl(
     )
     ctx.chat_recorded_test_run_ids = _recorded_run_ids(safe_prior_user_messages)
     repair_origin_binding = await seed_repair_origin_run(ctx, workflow_run_id=last_run_seed_id)
+    if (
+        ctx.last_run_blocks_browser_session_id
+        and ctx.last_run_browser_workflow_run_id
+        and await origin_run_can_make_password(repair_origin_binding)
+    ):
+        # This turn never held that run's registry, so calls on its browser read the passwords from its saved outputs.
+        hide_new_account_passwords_before_browser_calls(
+            ctx, ctx.last_run_blocks_browser_session_id, ctx.last_run_browser_workflow_run_id
+        )
     if (
         ctx.proposal_workflow_run_id is not None
         and associated_run_id == ctx.proposal_workflow_run_id

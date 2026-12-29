@@ -764,6 +764,8 @@ async def run_task_v2(
         request_id=request_id,
         browser_session_id=browser_session_id,
         loop_internal_state=copy.deepcopy(parent_context.loop_internal_state) if parent_context else None,
+        new_account_passwords=parent_context.new_account_passwords if parent_context else {},
+        new_account_password_sites=parent_context.new_account_password_sites if parent_context else {},
         trigger_type=parent_context.trigger_type if parent_context else None,
         use_flex_llm_routing=parent_context.use_flex_llm_routing if parent_context else False,
         consecutive_captcha_timeouts=parent_context.consecutive_captcha_timeouts if parent_context else 0,
@@ -776,6 +778,7 @@ async def run_task_v2(
             parent_context.preserve_transient_ui_capture_resolved if parent_context else False
         ),
     )
+    context.register_new_account_passwords()
     # SKY-7005: scoped() restores the parent context on exit, preserving
     # loop_internal_state so per-iteration download filtering continues to
     # work for subsequent blocks in the same loop iteration.
@@ -1580,7 +1583,8 @@ async def run_task_v2_helper(
                 )
         if extracted_data is not None:
             task_history_record["extracted_data"] = extracted_data
-        task_history.append(task_history_record)
+        # A block's output has the real password, and a compute step saves this history in the workflow's definition.
+        task_history.append(skyvern_context.redact_new_account_passwords(task_history_record))
         # execute the extraction task
         workflow_run = await handle_block_result(
             task_v2_id,
@@ -2089,7 +2093,7 @@ async def _generate_loop_task(
     await app.DATABASE.observer.update_thought(
         thought_id=thought.observer_thought_id,
         organization_id=task_v2.organization_id,
-        output=output_value_obj,
+        output=skyvern_context.redact_new_account_passwords(output_value_obj),
     )
 
     # create ContextParameter for the loop over pointer that ForLoopBlock needs.
@@ -2108,7 +2112,8 @@ async def _generate_loop_task(
     await app.WORKFLOW_CONTEXT_MANAGER.set_parameter_values_for_output_parameter_dependent_blocks(
         workflow_run_id=workflow_run_id,
         output_parameter=loop_value_extraction_output_parameter,
-        value=extraction_output_value,
+        # The loop can open these values as links, and a link can be any site's.
+        value=skyvern_context.redact_new_account_passwords(extraction_output_value),
     )
     url: str | None = None
     task_parameters: list[PARAMETER_TYPE] = []
@@ -3213,7 +3218,10 @@ async def _generate_task_v2_deliverable(
         thought=summary_description,
         output=task_v2_summary_resp,
     )
-    return summary_description, summarized_output
+    return (
+        skyvern_context.redact_new_account_passwords_as_note(summary_description),
+        skyvern_context.show_new_account_passwords(summarized_output),
+    )
 
 
 async def _best_effort_failure_deliverable(

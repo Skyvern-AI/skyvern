@@ -313,6 +313,7 @@ from skyvern.forge.sdk.workflow.code_block_first_navigation import (
     FirstNavigationGate,
     names_before_goto,
     opens_with_navigation,
+    uses_page,
 )
 from skyvern.forge.sdk.workflow.code_block_page_operations import (
     RoutePageMemberReads,
@@ -433,6 +434,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     RUN_OUTPUT_ROOTS,
     PageDerivedCapture,
     PageDerivedRender,
+    classify_roots,
     loop_source_is_page_derived,
     render_page_derived,
 )
@@ -461,6 +463,7 @@ from skyvern.forge.taskv3.goal_composition import (
     StartingPage,
     StartUrlDownload,
 )
+from skyvern.forge.taskv3.new_account_password import with_password_record
 from skyvern.forge.taskv3.recovery_capture_tools import frame_has_no_content, mask_secret_fields
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
@@ -1508,6 +1511,8 @@ class Block(BaseModel, abc.ABC):
     # failure handler tell a value recorded during THIS execution apart from a stale
     # value left by a prior for-loop iteration.
     _output_recorded_this_execution: bool = PrivateAttr(default=False)
+    # Passwords that Task V3 made and typed within a single execute_safe call, over all its tries.
+    _typed_new_account_passwords: list[str] = PrivateAttr(default_factory=list)
     # Fields a model wrote at run time; rendering them as Jinja would let model text read the run's values.
     _prerendered_fields: frozenset[str] = PrivateAttr(default=frozenset())
     # An inline block a cached step's script starts (ai_validate, ai_prompt) reads that step's notes.
@@ -2312,6 +2317,11 @@ class Block(BaseModel, abc.ABC):
     def get_workflow_run_context(workflow_run_id: str) -> WorkflowRunContext:
         return app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
 
+    def _value_by_name(self, workflow_run_context: WorkflowRunContext, name: str) -> Any:
+        """A run value that a field names. An agent step's model picks the name, so a password v3 made stays closed."""
+        value = workflow_run_context.get_value(name)
+        return skyvern_context.redact_new_account_passwords(value) if self._agent_smtp_isolation else value
+
     async def _ember_lineage(self, workflow_run_context: WorkflowRunContext) -> bool | None:
         """Whether Copilot wrote any version of this workflow, or None when the lookup failed."""
         workflow = workflow_run_context.workflow
@@ -2553,6 +2563,7 @@ class Block(BaseModel, abc.ABC):
         # execute_safe raises before any child work.
         otel_trace.get_current_span().set_attribute("block_type", self.block_type.value)
         self._output_recorded_this_execution = False
+        self._typed_new_account_passwords = []
         workflow_run_block_id = None
         engine: RunEngine | None = None
         # Scoped to the whole block so a download its own navigation starts is covered, not just its task loop.
@@ -3008,6 +3019,20 @@ class BaseTaskBlock(Block):
     def page_derived_renders(self) -> dict[str, PageDerivedRender]:
         return self._page_derived_renders
 
+    def customer_gave_address(self, workflow_run_context: WorkflowRunContext) -> bool:
+        """Whether the customer wrote the address or gave its values with the run. A page can choose the address that an
+        earlier block's output, a loop over one, or a parent run passes on."""
+        # A run overwrites ``url`` with the rendered address.
+        template = self._raw_templates.get("url", self.url)
+        if not template:
+            return False
+        names: set[str] = set()
+        if workflow_run_context.has_parameter(template):
+            # The address is the name of a run value, which is a template too.
+            names, template = {template}, str(workflow_run_context.values.get(template))
+        names |= jinja2_meta.find_undeclared_variables(jinja_sandbox_env.parse(template))
+        return not classify_roots(names, workflow_run_context, self.label, jinja_sandbox_env)
+
     def record_page_derived_render(self, field: str, render: PageDerivedRender) -> None:
         self._page_derived_renders[field] = render
 
@@ -3058,7 +3083,8 @@ class BaseTaskBlock(Block):
     _allow_blank_start: bool = PrivateAttr(default=False)
 
     async def task_output_value(self, task_output: TaskOutput, task: Task) -> dict[str, Any]:
-        return task_output.model_dump()
+        # A retry can end before it has an output, for example at the run's step limit.
+        return with_password_record(task_output.model_dump(), self._typed_new_account_passwords)
 
     def resolve_engine(self, workflow_run_id: str | None) -> RunEngine:
         """The engine this block dispatches to, after the per-run A/B.
@@ -3357,9 +3383,11 @@ class BaseTaskBlock(Block):
             source = self._script_login_credential_source or self
             await source.record_login_credentials(workflow_run_context, workflow_run.organization_id)
 
+        if self.url:
+            self._raw_templates.setdefault("url", self.url)
         # if the task url is parameterized, we need to get the value from the workflow run context
         if self.url and workflow_run_context.has_parameter(self.url) and workflow_run_context.has_value(self.url):
-            task_url_parameter_value = workflow_run_context.get_value(self.url)
+            task_url_parameter_value = self._value_by_name(workflow_run_context, self.url)
             if task_url_parameter_value:
                 LOG.info(
                     "Task URL is parameterized, using parameter value",
@@ -3376,7 +3404,7 @@ class BaseTaskBlock(Block):
             if workflow_run_context.has_parameter(self.totp_identifier) and workflow_run_context.has_value(
                 self.totp_identifier
             ):
-                totp_identifier_parameter_value = workflow_run_context.get_value(self.totp_identifier)
+                totp_identifier_parameter_value = self._value_by_name(workflow_run_context, self.totp_identifier)
                 if totp_identifier_parameter_value:
                     self.totp_identifier = totp_identifier_parameter_value
                 else:
@@ -3394,7 +3422,7 @@ class BaseTaskBlock(Block):
                     break
 
         if self.download_suffix and workflow_run_context.has_parameter(self.download_suffix):
-            download_suffix_parameter_value = workflow_run_context.get_value(self.download_suffix)
+            download_suffix_parameter_value = self._value_by_name(workflow_run_context, self.download_suffix)
             if download_suffix_parameter_value:
                 LOG.info(
                     "Download prefix is parameterized, using parameter value",
@@ -8329,6 +8357,11 @@ _LATE_SAFE_GLOBALS = frozenset(
 
 CODE_BLOCK_DIALOG_POLICY_HELPER_NAME = "set_dialog_policy"
 
+_NO_PAGE_AFTER_NEW_ACCOUNT_PASSWORD = (
+    "Code can't use `page`, `globals`, `locals`, or `vars` here, because Skyvern made a password for a new account in "
+    "this run. Use page_goto, page_click, page_fill, and page_extract instead. Code without these names still runs."
+)
+
 # Injected names that act on the run's browser, its page or the block's downloaded files.
 _CODE_BLOCK_BROWSER_GLOBALS = frozenset(
     {
@@ -11689,6 +11722,9 @@ async def wrapper({default_args}):
                 )
                 if errors:
                     raise CodeBlockRunnerSelectionError(str(errors[0]))
+                # A model wrote this code, and models work with the placeholder of such a password only.
+                if self._agent_smtp_isolation and skyvern_context.new_account_passwords() and uses_page(self.code):
+                    raise CodeBlockRunnerSelectionError(_NO_PAGE_AFTER_NEW_ACCOUNT_PASSWORD)
                 use_codeblock_runner = await app.AGENT_FUNCTION.should_use_codeblock_runner(
                     workflow_run_id=workflow_run_id,
                     workflow_run_block_id=workflow_run_block_id,
@@ -13765,6 +13801,7 @@ class TextPromptBlock(Block):
                 workflow_run_id,
                 organization_id,
                 workflow_run_block_id=workflow_run_block_id,
+                data_sanitizer=skyvern_context.redact_new_account_passwords,
             )
         except Exception as e:
             try:
@@ -13796,7 +13833,7 @@ class TextPromptBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
-        response = outcome.response
+        response = skyvern_context.show_new_account_passwords(outcome.response)
 
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, response)
         return await self.build_block_result(
@@ -13879,7 +13916,7 @@ class DownloadToS3Block(Block):
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         # get all parameters into a dictionary
         if self.url and workflow_run_context.has_parameter(self.url) and workflow_run_context.has_value(self.url):
-            task_url_parameter_value = workflow_run_context.get_value(self.url)
+            task_url_parameter_value = self._value_by_name(workflow_run_context, self.url)
             if task_url_parameter_value:
                 LOG.info(
                     "DownloadToS3Block Task URL is parameterized, using parameter value",
@@ -13983,7 +14020,7 @@ class UploadToS3Block(Block):
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         # get all parameters into a dictionary
         if self.path and workflow_run_context.has_parameter(self.path) and workflow_run_context.has_value(self.path):
-            file_path_parameter_value = workflow_run_context.get_value(self.path)
+            file_path_parameter_value = self._value_by_name(workflow_run_context, self.path)
             if file_path_parameter_value:
                 LOG.info(
                     "UploadToS3Block File path is parameterized, using parameter value",
@@ -16023,7 +16060,7 @@ class SendEmailBlock(Block):
                 continue
             # if the file path is a parameter, get the value from the workflow run context first
             if workflow_run_context.has_parameter(path):
-                file_path_parameter_value = workflow_run_context.get_value(path)
+                file_path_parameter_value = self._value_by_name(workflow_run_context, path)
                 # if the file path is a secret, get the original secret value from the workflow run context
                 file_path_parameter_secret_value = workflow_run_context.get_original_secret_value_or_none(
                     file_path_parameter_value
@@ -16057,12 +16094,11 @@ class SendEmailBlock(Block):
 
         return file_paths
 
-    @staticmethod
-    def _resolve_recipient_entries(entries: list[str], workflow_run_context: WorkflowRunContext) -> list[str]:
+    def _resolve_recipient_entries(self, entries: list[str], workflow_run_context: WorkflowRunContext) -> list[str]:
         resolved: list[str] = []
         for recipient in entries:
             if workflow_run_context.has_parameter(recipient):
-                resolved.append(str(workflow_run_context.get_value(recipient)))
+                resolved.append(str(self._value_by_name(workflow_run_context, recipient)))
             else:
                 resolved.append(recipient)
         return email.normalize_recipients(resolved)
@@ -16079,7 +16115,7 @@ class SendEmailBlock(Block):
     def _resolved_body(self, context: WorkflowRunContext) -> str:
         if self.body and context.has_parameter(self.body) and context.has_value(self.body):
             # We're purposely not decrypting the body parameter value here because we don't want to expose secrets
-            return str(context.get_value(self.body))
+            return str(self._value_by_name(context, self.body))
         return self.body
 
     async def _email_inputs(self, context: WorkflowRunContext) -> dict[str, Any]:
@@ -16229,7 +16265,7 @@ class SendEmailBlock(Block):
             if not entry.strip():
                 continue
             if workflow_run_context.has_parameter(entry):
-                value = workflow_run_context.get_value(entry)
+                value = self._value_by_name(workflow_run_context, entry)
                 value = workflow_run_context.get_original_secret_value_or_none(value) or value
                 if not isinstance(value, str):
                     raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID)
@@ -18383,7 +18419,7 @@ class FileParserBlock(Block):
                     content_truncated=telemetry.truncated,
                     **schema_facts,
                 )
-                return llm_response
+                return skyvern_context.show_new_account_passwords(llm_response)
 
             schema_failure_facts = _schema_validation_facts(schema_validation_failure, llm_response, schema_to_use)
             last_failure_class = str(schema_failure_facts["failure_class"])
@@ -18494,7 +18530,7 @@ class FileParserBlock(Block):
             and workflow_run_context.has_parameter(self.file_url)
             and workflow_run_context.has_value(self.file_url)
         ):
-            file_url_parameter_value = workflow_run_context.get_value(self.file_url)
+            file_url_parameter_value = self._value_by_name(workflow_run_context, self.file_url)
             if file_url_parameter_value:
                 extracted_url = self._extract_file_url_from_block_output(file_url_parameter_value)
                 if extracted_url:
@@ -18832,7 +18868,7 @@ class PDFParserBlock(Block):
             and workflow_run_context.has_parameter(self.file_url)
             and workflow_run_context.has_value(self.file_url)
         ):
-            file_url_parameter_value = workflow_run_context.get_value(self.file_url)
+            file_url_parameter_value = self._value_by_name(workflow_run_context, self.file_url)
             if file_url_parameter_value:
                 LOG.info(
                     "PDFParserBlock File URL is parameterized, using parameter value",
@@ -19003,6 +19039,7 @@ class PDFParserBlock(Block):
             )
 
         # Record the parsed data
+        llm_response = skyvern_context.show_new_account_passwords(llm_response)
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, llm_response)
         return await self.build_block_result(
             success=True,
@@ -20496,7 +20533,7 @@ class TaskV2Block(Block):
             )
 
         # Materialize the workflow-level workflow_system_prompt onto this block so
-        # execute() can hand it off to the TaskV2 row verbatim.
+        # execute() can hand it off to the TaskV2 row.
         self._apply_workflow_system_prompt(workflow_run_context)
 
     async def _settle_child_capture(self, task_v2: TaskV2 | None) -> None:
@@ -20589,22 +20626,25 @@ class TaskV2Block(Block):
                 loop_internal_state=copy.deepcopy(loop_internal_state),
                 challenge_solve_attempts=current_context.challenge_solve_attempts if current_context else {},
                 challenge_solve_receipts=current_context.challenge_solve_receipts if current_context else [],
+                new_account_passwords=current_context.new_account_passwords if current_context else {},
+                new_account_password_sites=current_context.new_account_password_sites if current_context else {},
             )
-        ):
+        ) as child_context:
+            child_context.register_new_account_passwords()
             try:
                 # TaskV2Block child runs inherit the parent run's trigger_type so non-UI parents
                 # don't silently drop flex-routing eligibility for their TaskV2 children.
                 inherited_v2_trigger_type = current_context.trigger_type if current_context else None
                 task_v2 = await task_v2_service.initialize_task_v2(
                     organization=organization,
-                    user_prompt=resolved_prompt,
+                    user_prompt=skyvern_context.redact_new_account_passwords(resolved_prompt),
                     user_url=resolved_url,
                     parent_workflow_run_id=workflow_run_id,
                     proxy_location=workflow_run.proxy_location,
                     totp_identifier=resolved_totp_identifier,
                     totp_verification_url=resolved_totp_verification_url,
                     max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
-                    workflow_system_prompt=self.workflow_system_prompt,
+                    workflow_system_prompt=skyvern_context.redact_new_account_passwords(self.workflow_system_prompt),
                     trigger_type=inherited_v2_trigger_type,
                     # Pin the child to the parent's remote browser (CDP address + the
                     # headers its handshake authenticates with) so a cloud-browser run
@@ -20697,6 +20737,9 @@ class TaskV2Block(Block):
                     organization_id=organization_id,
                 )
             finally:
+                if current_context is not None:
+                    # The child may have made a password, and its output with it goes into this run.
+                    current_context.register_new_account_passwords()
                 await self._settle_child_capture(initialized_child)
         result_dict = None
         if task_v2:
@@ -20753,6 +20796,7 @@ class TaskV2Block(Block):
             "task_screenshot_artifact_ids": [a.artifact_id for a in task_screenshot_artifacts],
             "workflow_screenshot_artifact_ids": [a.artifact_id for a in workflow_screenshot_artifacts],
         }
+        task_v2_output = with_password_record(task_v2_output)
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, task_v2_output)
         # An explicit persistent session registers the child's browser under the child run only.
         browser_lost = not success and (
@@ -23841,6 +23885,7 @@ class ConditionalBlock(Block):
         }
         if evaluation_error is not None:
             branch_metadata["evaluation_error"] = evaluation_error
+        branch_metadata = skyvern_context.redact_new_account_passwords_as_note(branch_metadata)
 
         status = BlockStatus.completed
         success = True
@@ -24326,6 +24371,8 @@ class WorkflowTriggerBlock(Block):
                     requested_by=parent_context.requested_by if parent_context else None,
                     copilot_session_id=parent_context.copilot_session_id if parent_context else None,
                     trigger_type=inherited_trigger_type,
+                    new_account_passwords=parent_context.new_account_passwords if parent_context else {},
+                    new_account_password_sites=parent_context.new_account_password_sites if parent_context else {},
                 )
             ):
                 # A self-created fresh session must be closed on every exit from this block —
@@ -24432,6 +24479,9 @@ class WorkflowTriggerBlock(Block):
                         }
                         success = False
                 finally:
+                    if parent_context is not None:
+                        # The child may have made a password, and its output with it goes into this run.
+                        parent_context.register_new_account_passwords()
                     if created_fresh_session and resolved_browser_session_id:
                         try:
                             await app.PERSISTENT_SESSIONS_MANAGER.close_session(
@@ -24728,6 +24778,23 @@ def takes_default_engine(blocks: list[BlockTypeVar]) -> bool | None:
             return True
         has_engine_block = True
     return False if has_engine_block else None
+
+
+def can_make_new_account_password(blocks: list[BlockTypeVar]) -> bool:
+    """Whether a block of the flattened definition can get Task V3's password tool, or waits for a run that can."""
+    return any(
+        block.wait_for_completion
+        if isinstance(block, WorkflowTriggerBlock)
+        # Task V2 gives its steps to blocks that run on the default engine.
+        else isinstance(block, TaskV2Block)
+        or isinstance(block, BaseTaskBlock)
+        and block.engine in (None, RunEngine.skyvern_v1, RunEngine.skyvern_v3)
+        and not _pins_v1(block)
+        and _task_block_supports_v3(block)
+        # They read a page and cannot type on it.
+        and block.block_type not in (BlockType.EXTRACTION, BlockType.VALIDATION)
+        for block in blocks
+    )
 
 
 def run_is_eligible_for_v3_ab(blocks: list[BlockTypeVar]) -> bool:

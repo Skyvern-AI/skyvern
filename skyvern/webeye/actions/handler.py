@@ -177,6 +177,7 @@ from skyvern.forge.sdk.services.credentials import (
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.trace import apply_context_attrs, traced, traced_span
 from skyvern.forge.sdk.workflow.block_goal_wrapping import unwrap_goal_fields
+from skyvern.forge.sdk.workflow.models.credential_release import CodeBlockCredentialReleaseError
 from skyvern.services import service_utils
 from skyvern.services.action_service import get_action_history
 from skyvern.services.run_cancellation import RunCancellation, read_run_cancellation
@@ -291,7 +292,7 @@ from skyvern.webeye.navigation import (
     revalidate_redirect_chain,
 )
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
-from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
+from skyvern.webeye.redacted_screen_mask import cover_before_picture, cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -308,7 +309,7 @@ from skyvern.webeye.scraper.scraper import (
     trim_element_tree,
 )
 from skyvern.webeye.session_downloads import SessionDownloadWatch
-from skyvern.webeye.typed_logins import before_typing, record_typed_login
+from skyvern.webeye.typed_logins import before_typing, check_new_account_password_site, record_typed_login
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.dom import (
     COMMON_INPUT_TAGS,
@@ -2761,12 +2762,14 @@ async def _screenshot_without_cursor(page: Page, **kwargs: Any) -> bytes:
         except Exception:
             pass
         try:
+            await cover_before_picture(page)
             return await page.screenshot(**kwargs)
         finally:
             try:
                 await SkyvernFrame.show_cursor_overlay(page)
             except Exception:
                 pass
+    await cover_before_picture(page)
     return await page.screenshot(**kwargs)
 
 
@@ -10414,6 +10417,12 @@ async def _handle_input_text_action(
                 skyvern_element = retargeted_element
                 can_input_text = True
 
+    try:
+        # Raised further down, a refusal would be taken for an error after the typing and reported as a success.
+        await check_new_account_password_site(skyvern_element.get_frame(), skyvern_element.get_locator(), text)
+    except CodeBlockCredentialReleaseError as refusal:
+        return [ActionFailure(refusal)]
+
     engine_selection = resolve_engine_selection_for_task(task, app.BROWSER_MANAGER)
     action_phase.mark_action_phase(ActionPhase.FRAME_CREATE)
     skyvern_frame = await SkyvernFrame.create_instance(skyvern_element.get_frame(), engine_selection=engine_selection)
@@ -11762,6 +11771,8 @@ async def handle_upload_file_action(
     # In order to make sure we don't log the secret value, we log the action with the original value action.file_url
     # ************************************************************************************************************** #
     file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
+    # The address can be any site's, so a password that v3 made stays a placeholder in it.
+    file_url = skyvern_context.redact_new_account_passwords(file_url)
     decoded_url = urllib.parse.unquote(file_url)
     user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
     if (
@@ -12980,6 +12991,12 @@ async def handle_paste_text_action(
         await handler_utils.keypress(page, ["Escape"])
         await handler_utils.keypress(page, ["ctrl", "Home"])
 
+    try:
+        # Before the text is on the clipboard, which the page can read.
+        await check_new_account_password_site(page, None, paste_text)
+    except CodeBlockCredentialReleaseError as refusal:
+        return [ActionFailure(refusal)]
+
     # Canvas grid editors expose no per-cell DOM, so cell-by-cell typing truncates.
     # Set the clipboard and paste so a tab/newline-separated block fills the grid in one atomic operation.
     # Grant only clipboard write and scope it to this page's origin; skip when no origin can be determined
@@ -13372,7 +13389,7 @@ def get_actual_value_of_parameter_if_secret(workflow_run_id: str, parameter: str
             current_context = skyvern_context.current()
             if current_context is not None:
                 current_context.active_credential_parameter_key = credential_parameter_key
-    return secret_value if secret_value is not None else parameter
+    return secret_value if secret_value is not None else skyvern_context.show_new_account_passwords(parameter)
 
 
 def _find_credential_key_for_embedded_placeholders(workflow_run_context: Any, parameter: str) -> str | None:
