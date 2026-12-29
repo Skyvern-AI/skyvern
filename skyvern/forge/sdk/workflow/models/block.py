@@ -3506,6 +3506,7 @@ class BaseTaskBlock(Block):
             working_page: Page | None = None
             starting_page: StartingPage | None = None
             start_navigated = False
+            dialogs_since = monotonic()
 
             def _before_start_navigation(state: BrowserState) -> None:
                 nonlocal start_navigated
@@ -3809,6 +3810,7 @@ class BaseTaskBlock(Block):
                         start_url_site_error=navigation if isinstance(navigation, StartUrlSiteError) else None,
                         runs_task_v3=runs_task_v3,
                         starting_page=starting_page,
+                        dialogs_since=dialogs_since,
                     )
             except Exception as e:
                 # Make sure the task is marked as failed in the database before raising the exception
@@ -9953,6 +9955,7 @@ async def wrapper({default_args}):
         authored_code: str | None,
         code_failure_reason: str | None,
         capture_publisher: RecoveryCapturePublisher | None = None,
+        dialogs_since: float | None = None,
     ) -> BlockResult | None:
         """Run one bounded agent mini-run on the same workflow-run browser to finish the block's goal
         (narrowed to the failing step when one is confidently matched). Returns a BlockResult when a
@@ -10209,6 +10212,7 @@ async def wrapper({default_args}):
                         redaction_parameters=resolved_redaction_parameters,
                     ),
                     recovery_capture_publisher=capture_publisher,
+                    dialogs_since=dialogs_since,
                 )
             finally:
                 current_context.task_id = previous_task_id
@@ -10932,6 +10936,7 @@ async def wrapper({default_args}):
         failure_kind: CodeBlockFailureKind | None = None,
         code_error_codes: list[str] | None = None,
         is_first_resolution: bool = True,
+        dialogs_since: float | None = None,
     ) -> BlockResult:
         resolved_redaction_parameters = redaction_parameters or {}
         staged_frame: _StagedFrame | None = None
@@ -11305,6 +11310,7 @@ async def wrapper({default_args}):
                 authored_code=authored_code,
                 code_failure_reason=code_failure_reason,
                 capture_publisher=capture_publisher,
+                dialogs_since=dialogs_since,
             )
             # Withdrawn before the failure output is bound, or that binding would list the capture as a run download.
             if not (recovery_result is not None and recovery_result.success):
@@ -11521,6 +11527,7 @@ async def wrapper({default_args}):
             organization_id or workflow_run_context.organization_id, resolved_download_id
         )
         download_dir_before = local_download_dir_file_identities(resolved_download_id)
+        dialogs_since = monotonic()
         # A cold run gets its browser after runner selection, so its code can say where: the secure runner's at its
         # first page operation, inline code's at its first goto. Nothing before selection uses the browser.
         browser_deferred = not browser_session_id and app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id) is None
@@ -12199,6 +12206,7 @@ async def wrapper({default_args}):
                             failed_nav_error_code=recovery_nav_code,
                             sign_in_form_visible=secure_sign_in_form_visible,
                             recorder=recorder,
+                            dialogs_since=dialogs_since,
                             workflow_run_context=workflow_run_context,
                             workflow_run_id=workflow_run_id,
                             workflow_run_block_id=workflow_run_block_id,
@@ -12898,6 +12906,7 @@ async def wrapper({default_args}):
                 failed_nav_error_code=inline_nav_code,
                 sign_in_form_visible=inline_sign_in_form_visible,
                 recorder=recorder,
+                dialogs_since=dialogs_since,
                 workflow_run_context=workflow_run_context,
                 workflow_run_id=workflow_run_id,
                 workflow_run_block_id=workflow_run_block_id,

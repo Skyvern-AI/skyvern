@@ -9,7 +9,7 @@ import asyncio
 import re
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Collection, Iterable, Literal, Sequence
 
 import structlog
@@ -73,11 +73,15 @@ class TrailEntry:
     url_before: str | None = None
     # The key of the address the result reports, comparable with `url_before` where the content hides a query.
     reported_url_key: str | None = None
+    # Browser-dialog lines this call reported, apart from `content` so no cut of a long result drops them.
+    dialogs: list[str] = field(default_factory=list)
 
 
 class ToolTrail:
     def __init__(self, size: int = TRAIL_SIZE) -> None:
         self.entries: deque[TrailEntry] = deque(maxlen=size)
+        # Dialogs reported before any call is on the trail. The first entry takes them.
+        self.early_dialogs: list[str] = []
         self.page_read: TrailEntry | None = None
         self.calls_since_page_read = 0
         self.page_changes_since_page_read = 0
@@ -96,6 +100,8 @@ class ToolTrail:
 
     def record(self, entry: TrailEntry) -> None:
         self.entries.append(entry)
+        entry.dialogs.extend(self.early_dialogs)
+        self.early_dialogs.clear()
         url = _reported_url(entry)
         if entry.page_changing:
             self.last_page_change = entry
@@ -121,6 +127,11 @@ class ToolTrail:
         self.calls_since_page_read += 1
         if entry.page_changing:
             self.page_changes_since_page_read += 1
+
+    def record_dialogs(self, lines: str | None) -> None:
+        """Adds them to the latest call: an entry of their own would count as a tool call and push one off the trail."""
+        if lines:
+            (self.entries[-1].dialogs if self.entries else self.early_dialogs).append(lines)
 
     @property
     def url_changed_after_last_page_change(self) -> bool:
@@ -180,10 +191,17 @@ def _untrusted(text: str) -> str:
 
 def _render_evidence(trail: ToolTrail, redact: Redactor) -> tuple[str, str, str, str, tuple[str, ...]]:
     """The trail block, the page-read age, the page read, the evidence text a quote must come from, and each
-    rendered result recorded after the last page-changing call. Every input is redacted before it is truncated,
-    so a cut cannot split a secret past the redactor."""
+    rendered result, without its dialogs, recorded after the last page-changing call. Every input is redacted before
+    it is truncated, so a cut cannot split a secret past the redactor."""
+
+    def _dialogs(lines: list[str]) -> str:
+        return _untrusted(_truncate_result(redact("\n".join(lines))))
+
     blocks: list[str] = []
     evidence: list[str] = []
+    if trail.early_dialogs:
+        blocks.append(_dialogs(trail.early_dialogs))
+        evidence.append(blocks[0])
     post_action: list[str] = []
     # A change that rolled off the bounded trail precedes every entry still on it.
     after_change = trail.last_page_change is not None and not any(
@@ -197,6 +215,11 @@ def _render_evidence(trail: ToolTrail, redact: Redactor) -> tuple[str, str, str,
             evidence.append(body)
             if after_change:
                 post_action.append(body)
+        if entry.dialogs:
+            dialogs = _dialogs(entry.dialogs)
+            # Not `post_action`: a dialog can repeat an entered value before the site commits the action.
+            evidence.append(dialogs)
+            body += f"\n{dialogs}"
         if entry is trail.last_page_change:
             after_change = True
         blocks.append(f"[{i}] {entry.tool}\n-> status: {entry.status}\n{body}")

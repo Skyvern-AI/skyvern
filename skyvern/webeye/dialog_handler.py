@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import time
 import weakref
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from playwright.async_api import BrowserContext, Dialog, Page
@@ -105,6 +107,23 @@ _dialog_records: weakref.WeakKeyDictionary[BrowserContext, list[dict[str, str]]]
 # started the driver, not the run now on the page, so stale owners are dropped when a run acquires the context.
 _run_dialog_policies: weakref.WeakKeyDictionary[BrowserContext, dict[str, DialogPolicy]] = weakref.WeakKeyDictionary()
 
+MAX_DIALOG_HISTORY = 20
+# Chromium cuts a dialog's text at 10,240 UTF-16 units, so a text within this limit is one it did not cut.
+MAX_DIALOG_HISTORY_MESSAGE_CHARS = 10_000
+
+
+@dataclass(eq=False)
+class DialogHistoryEntry:
+    type: str
+    # None when too long to keep: a stored prefix could end inside a secret, which no later mask would match.
+    message: str | None
+    opened_at: float
+    # None while the answer is still being decided.
+    answer: Literal["accept", "dismiss", "failed"] | None = None
+
+
+_dialog_history: weakref.WeakKeyDictionary[BrowserContext, deque[DialogHistoryEntry]] = weakref.WeakKeyDictionary()
+
 
 def _policy_key(browser_context: BrowserContext) -> BrowserContext | None:
     """None for an object that cannot be weakly referenced, and so can hold no policy."""
@@ -188,6 +207,28 @@ def take_dialog_records(browser_context: BrowserContext) -> list[dict[str, str]]
     return records
 
 
+def dialog_history(browser_context: BrowserContext) -> tuple[DialogHistoryEntry, ...]:
+    """The context's last dialogs except beforeunload, oldest first; reading them drains nothing."""
+    key = _policy_key(browser_context)
+    return tuple(_dialog_history.get(key, ())) if key is not None else ()
+
+
+def _record_dialog(browser_context: BrowserContext | None, dialog_type: str, message: str) -> DialogHistoryEntry:
+    utf16_length = len(message.encode("utf-16-le", "surrogatepass")) // 2
+    entry = DialogHistoryEntry(
+        type=dialog_type,
+        message=message if utf16_length <= MAX_DIALOG_HISTORY_MESSAGE_CHARS else None,
+        opened_at=time.monotonic(),
+    )
+    if browser_context is None or dialog_type == "beforeunload":
+        return entry
+    try:
+        _dialog_history.setdefault(browser_context, deque(maxlen=MAX_DIALOG_HISTORY)).append(entry)
+    except Exception as exc:
+        LOG.warning("Failed to record a dialog in the history", error_type=type(exc).__name__)
+    return entry
+
+
 async def _handle_dialog(dialog: Dialog, page: Page | None = None) -> None:
     """Handle a JavaScript dialog (alert/confirm/prompt/beforeunload) using LLM-based decision making.
 
@@ -225,6 +266,7 @@ async def _handle_dialog(dialog: Dialog, page: Page | None = None) -> None:
         elif run_policies := _run_dialog_policies.get(policy_context):
             policy = next(reversed(run_policies.values()))
             policy_scope = "run"
+    entry = _record_dialog(policy_context, dialog_type, dialog_message)
 
     ctx = skyvern_context.current()
     organization_id = ctx.organization_id if ctx else None
@@ -257,6 +299,8 @@ async def _handle_dialog(dialog: Dialog, page: Page | None = None) -> None:
     # a real-Chromium probe fired an exfil POST specifically on dismiss).
     async def _respond(response: str, prompt_text: str | None = None) -> None:
         preflight_dialog_response(page, dialog_type=dialog_type, response=response, site="dialog_handler")
+        # Before the await: the page resumes, and a tool result can be built, before the call returns here.
+        entry.answer = "dismiss" if response == "dismiss" else "accept"
         if response == "dismiss":
             await dialog.dismiss()
         elif prompt_text is None:
@@ -272,6 +316,7 @@ async def _handle_dialog(dialog: Dialog, page: Page | None = None) -> None:
         # pending navigation, so its acceptance goes through the choke point.
         if dialog_type == "alert":
             log.info("Dialog auto-accepted", dialog_type=dialog_type)
+            entry.answer = "accept"
             await dialog.accept()
             return
         # Ahead of the policy branch: a declared `dismiss` would otherwise cancel the navigation a
@@ -343,6 +388,7 @@ async def _handle_dialog(dialog: Dialog, page: Page | None = None) -> None:
             await _respond("accept", default_value or "")
 
     except Exception as exc:
+        entry.answer = "failed"
         if not _is_dialog_gone_error(exc):
             raise
         log.warning("Dialog was gone before it could be answered", error=str(exc))
