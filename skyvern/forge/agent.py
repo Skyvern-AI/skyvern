@@ -36,6 +36,7 @@ from skyvern.constants import (
     BROWSER_DOWNLOADING_SUFFIX,
     BROWSER_PAGE_CLOSE_TIMEOUT,
     DEFAULT_MAX_SCREENSHOT_SCROLLS,
+    DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION,
     DEFAULT_MAX_TOKENS,
     ERROR_CODE_REASONING_MAX_LENGTH,
     GET_DOWNLOADED_FILES_TIMEOUT,
@@ -3524,7 +3525,7 @@ class ForgeAgent:
         `workflow_owned_recovery` marks a run a workflow drives on its own live browser without a
         block of its own (the code block AI fallback). It gets the block treatment — the v3 step
         floor and its in-loop extension, the workflow-run ceiling, per-call page re-resolution and
-        child-frame reach.
+        child-frame reach — except that a step limit the customer chose holds.
         """
         from skyvern.forge.sdk.api.files import get_download_dir, resolve_run_download_id
         from skyvern.forge.taskv3.auth_tools import VerificationState, build_auth_tools
@@ -4285,6 +4286,14 @@ class ForgeAgent:
                     floored_step_cap=floored_step_cap,
                 )
             step_cap = floored_step_cap
+        customer_step_limit: int | None = None
+        if workflow_owned_recovery:
+            organization_step_limit = organization.max_steps_per_run
+            if organization_step_limit == DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION:
+                organization_step_limit = None
+            customer_step_limit = (context.max_steps_override if context else None) or organization_step_limit
+            if customer_step_limit:
+                step_cap = min(step_cap, customer_step_limit)
         workflow_step_ceiling: int | None = None
         if task_block is not None or workflow_owned_recovery:
             # The org's workflow-run-wide step ceiling binds v3 blocks too: an action round is the
@@ -4320,10 +4329,13 @@ class ForgeAgent:
                 step_cap = min(step_cap, remaining_workflow_steps)
                 workflow_step_ceiling = remaining_workflow_steps
         workflow_pool_ceiling = workflow_step_ceiling
-        if atomic_block_budget:
-            # A block that owns a deliberately small budget (action/validation) keeps it: the
-            # in-loop extension is refused by pinning the hard ceiling to the cap itself.
-            workflow_step_ceiling = step_cap if workflow_step_ceiling is None else min(workflow_step_ceiling, step_cap)
+        # A block that owns a deliberately small budget (action/validation) keeps it, and a recovery stays within
+        # the customer's own limit: the hard ceiling refuses any in-loop extension past that.
+        own_step_ceiling = step_cap if atomic_block_budget else customer_step_limit
+        if own_step_ceiling:
+            workflow_step_ceiling = (
+                own_step_ceiling if workflow_step_ceiling is None else min(workflow_step_ceiling, own_step_ceiling)
+            )
         max_turns, max_tool_calls, max_tokens = taskv3_runaway_backstops(step_cap)
         if max_tokens == MAX_TOKENS_CEILING:
             # A step cap large enough to hit the token ceiling silently re-caps the run's tokens; make

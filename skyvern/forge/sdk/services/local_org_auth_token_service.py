@@ -9,6 +9,7 @@ from jwt.exceptions import PyJWTError
 from pydantic import ValidationError
 
 from skyvern.config import settings
+from skyvern.constants import DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION
 from skyvern.forge import app
 from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -42,7 +43,7 @@ async def ensure_local_org() -> Organization:
     return await app.DATABASE.organizations.create_organization(
         organization_name=SKYVERN_LOCAL_ORG,
         domain=SKYVERN_LOCAL_DOMAIN,
-        max_steps_per_run=10,
+        max_steps_per_run=DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION,
         max_retries_per_step=3,
     )
 
@@ -61,7 +62,7 @@ async def ensure_local_org_with_id(organization_id: str) -> Organization:
         organization_id=organization_id,
         organization_name=SKYVERN_LOCAL_ORG,
         domain=SKYVERN_LOCAL_DOMAIN,
-        max_steps_per_run=10,
+        max_steps_per_run=DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION,
         max_retries_per_step=3,
     )
 

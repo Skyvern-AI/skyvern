@@ -202,6 +202,9 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
     "google_drive__search": DataFlow(
         reads_private=True, account=True, other=("name_contains", "folder_id", "kind", "max_results", "connection_id")
     ),
+    "google_drive__read_file": DataFlow(
+        reads_private=True, account=True, other=("file_id", "offset", "max_chars", "connection_id")
+    ),
     "google_drive__download_from_drive": DataFlow(
         reads_private=True, account=True, other=("items", "recursive", "connection_id")
     ),
