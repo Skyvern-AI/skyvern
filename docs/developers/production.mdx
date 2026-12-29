@@ -456,6 +456,7 @@ Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_cat
 | `NAVIGATION_FAILURE`, `PAGE_LOAD_TIMEOUT`, `WEBSITE_ERROR` | Check the URL, or retry later. |
 | `BROWSER_ERROR`, `INFRASTRUCTURE_ERROR`, `LLM_ERROR` | Retry. These are usually transient. |
 | `BROWSER_SESSION_EXPIRED` | Create a new browser session, or run without one. |
+| `CODE_BLOCK_ERROR` | Open the run to see the error and the line, then fix the block's code. |
 
 The [troubleshooting](/developers/troubleshooting#failure-categories) page lists every category.
 
