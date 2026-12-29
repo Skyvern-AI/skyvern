@@ -5112,6 +5112,8 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
     summary = first.data["summary"]
     assert set(summary) == {
         "text_dropped",
+        "short_texts_listed",
+        "short_text_chars",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -8172,18 +8174,131 @@ async def test_observe_digest_surfaces_status_alert_and_heading_text() -> None:
         assert all(len(t) <= 300 for t in texts)
         # The role=status body and its inner heading must not appear twice (dedupe).
         assert joined.count("Your submission was received") == 1
+        # A heading inside a large container (e.g. h1 over the whole page body) contributes only its own
+        # text; pulling the parent text would re-open the context-growth problem the digest cap exists for.
+        assert any(t == "Software Engineer" for t in texts)
+
+
+_CONFIRMATION = "We have received your request. Your reference is QX-4471."
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_digest_takes_heading_alone_when_parent_is_large() -> None:
-    # A heading inside a large container (e.g. h1 over the whole page body) contributes only its own
-    # text; pulling the parent text would re-open the context-growth problem the digest cap exists for.
-    prose = "word " * 200
-    async with _content_page(_STATUS_PAGE_HTML.format(prose=prose)) as page:
-        data = await _observe_data(page)
-        texts = data.get("text") or []
-        assert any(t == "Software Engineer" for t in texts)  # h1 text alone, not the whole body
+@pytest.mark.parametrize(
+    ("body", "told"),
+    [
+        (f"<div>{_CONFIRMATION}</div>", _CONFIRMATION),
+        (
+            (
+                "<x-note id=note></x-note><script>note.attachShadow({mode: 'open'}).innerHTML = "
+                f"'<p>{_CONFIRMATION}</p>'</script>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            f"<ol><li>Order 0<div style='position:fixed;top:9px;right:9px'>{_CONFIRMATION}</div></li>"
+            + "".join(f"<li>Order {i} <b>{i * 37} units</b></li>" for i in range(1, 60))
+            + "</ol>",
+            _CONFIRMATION,
+        ),
+        (f'<iframe width=600 height=200 srcdoc="<div>{_CONFIRMATION}</div>"></iframe>', _CONFIRMATION),
+        (
+            (
+                f"<button>Check whether {_CONFIRMATION}</button><button aria-label='Open the outbox'>{_CONFIRMATION}"
+                f"</button><div role=button>{_CONFIRMATION}</div><div>{_CONFIRMATION}</div>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            "<table><tr><td>Payment</td><td aria-hidden=true>not</td><td><a href=/x>yet</a></td><td>sent</td></tr></table>",
+            "Payment not yet sent",
+        ),
+        (f"<div style='opacity:0'><p>{_CONFIRMATION}</p></div>", None),
+        (f"<div style='height:0;overflow:hidden'><p>{_CONFIRMATION}</p></div>", None),
+        (f"<div style='position:absolute;left:-9999px'>{_CONFIRMATION}</div>", None),
+        (f"<div style='-webkit-text-security:disc'>{_CONFIRMATION}</div>", None),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><pre>Hn4  Wd8\nBz6</pre><button>Hn4 Wd8 Bz6</button>"
+                "<style>b { margin-left: 9px }</style>"
+                "<p>Code <b>Vk7Rm2</b><b>Xq9Lt4</b><b>Hn4</b><b>Wd8</b><b>Bz6</b></p>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><div>Your code: <b>Vk</b><b>7R</b><b>m2</b></div><div>-</div>"
+                "<iframe width=300 height=60 srcdoc='<div>Xq9Lt4</div>'></iframe>"
+                + "<i style='position:absolute;left:-9999px'>then</i>".join(f"<div>{sign}</div>" for sign in "739-373")
+                + "<table><tr><td>Key</td><td>Hn4</td></tr></table><div style='height:2000px'>Wd8</div><p>Bz6</p>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            f"<div>{_CONFIRMATION}</div><p>Code 739373 key Vk7Rm2</p><p>739373 / 739-373 / 73.93.73</p>",
+            _CONFIRMATION,
+        ),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><p>Part 1: Vk7Rm2</p><p>Part 2: Xq9Lt4</p>"
+                "<p>Hn4Wd is the first half</p><p>The second half is 8Bz6</p>"
+                "<p>Digits 1 and 2: 73</p><p>Digits 3 and 4: 93</p><p>Digits 5 and 6: 73</p>"
+                "<p>It ends in z6 and starts with Hn, then <b>4</b>W and d8B</p>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            (
+                "<style>body { display: block !important } [hidden] > :not(#first) { display: none }</style>"
+                f"<div>{_CONFIRMATION}</div><p id=first>Vk7Rm2 is the first half</p><p>The second half is Xq9Lt4</p>"
+            ),
+            _CONFIRMATION,
+        ),
+        (f"<p>{'a' * 900}</p>", skyvern_context.MODEL_HIDDEN_UNCHECKED_PLACEHOLDER),
+        (
+            "<div>Your request was submitted. Confirmation number 700739</div>",
+            f"Your request was submitted. Confirmation number 700{skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}",
+        ),
+    ],
+    ids=[
+        "plain",
+        "component",
+        "over-a-long-list",
+        "frame",
+        "beside-buttons-with-its-words",
+        "all-words-of-a-row",
+        "transparent",
+        "collapsed",
+        "off-screen",
+        "drawn-as-dots",
+        "beside-hidden-values-with-gaps",
+        "beside-hidden-values-over-several-blocks",
+        "beside-a-hidden-value-spelled-three-ways",
+        "beside-hidden-values-in-labelled-parts",
+        "beside-the-second-half-of-a-hidden-value",
+        "in-a-line-that-takes-too-long-to-check",
+        "with-a-number-that-ends-as-a-hidden-value-begins",
+    ],
+)
+async def test_observe_lists_a_message_that_no_markup_names(body: str, told: str | None) -> None:
+    """Catches observe leaving out a plain confirmation, or printing a hidden value that the page shows in pieces."""
+    context = SkyvernContext()
+    for value in ("Vk7Rm2Xq9Lt4", "Hn4  Wd8\nBz6 ", "739373", "V k 7 R m 2 X", "Zz" + "a" * 300):
+        context.register_secret_value(value, hide_from_model=True)
+    with skyvern_context.scoped(context):
+        async with _content_page(f"<!doctype html><html><body hidden>{body}</body></html>") as page:
+            observe = _tool(build_browser_tools(_fixed_page_provider(page)), "observe")
+            await observe.handler({})
+            await page.evaluate("document.body.hidden = false")
+            result = await observe.handler({})
+    assert result.status == "ok"
+    lines = [line for line in result.content.splitlines() if line.startswith("text:")]
+    if told is None:
+        assert not lines, result.content
+    else:
+        assert lines and lines[0] == f"text: {told!r}" and told not in "".join(lines[1:]), result.content
+    parts = r"Vk7|Rm2|Xq9|Lt4|Hn|4W|d8|z6|\b73\W?9|3\W?73\b|\b[79]3\b|'\d'|aaa"
+    assert not re.search(parts, result.content), result.content
 
 
 @_skip_no_browser
@@ -17426,7 +17541,7 @@ async def test_observe_names_anonymous_shadow_hosted_controls_through_their_host
         assert len(by_label.get("Add", [])) == 2, "sibling instances each get their own selector"
         assert len(set(by_label["Add"])) == 2
         assert "not listed" not in r.content
-        assert "decorative" not in r.content, "a component with no control in it is not surfaced"
+        assert not any("decorative" in label for label in by_label), "a component with no control in it is no control"
         # Every handed-out selector denotes exactly the control it was minted for: the executor's
         # click lands on the native button, whose handler records the caption it was rendered with.
         for caption in ("Next", "Continue"):
@@ -22777,7 +22892,7 @@ async def test_click_acts_on_every_hidden_native_toggle_observe_says_it_acts_on(
         offscreen = "[hidden-native: styled proxy; click tries its label, which is outside the viewport now]"
         assert [sel for sel, line in promised.items() if offscreen in line] == ["#pinned", "#below"], observed
         # Scroll claims no move for a box that stayed, and the note that follows the label across the viewport edge
-        # stays out of the loop's stall digest.
+        # stays out of the loop's stall digest. The text lines tell what is on screen now, so they are left out here.
         scroll = _tool(tools, "scroll").handler
         pinned = (await scroll({"selector": "#pinned"})).content
         assert "into view" not in pinned and "moved from" not in pinned, pinned
@@ -22788,7 +22903,11 @@ async def test_click_acts_on_every_hidden_native_toggle_observe_says_it_acts_on(
         again = await _tool(tools, "observe").handler({})
         assert promise in next(line for line in again.content.splitlines() if "'Call me'" in line), again.content
         digests = {
-            taskv3_loop._canonical_perception_content(r.content, is_observe=True, clip_spans=r.data["clip_spans"])
+            re.sub(
+                r"\ntext: .*",
+                "",
+                taskv3_loop._canonical_perception_content(r.content, is_observe=True, clip_spans=r.data["clip_spans"]),
+            )
             for r in (first, again)
         }
         assert len(digests) == 1, (first.content, again.content)
@@ -25983,8 +26102,9 @@ async def test_heading_digest_is_not_fed_by_a_named_getter_host() -> None:
         )
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
+        # The paragraph is on screen and has its own line. The whole form read as a heading would hold the button too.
         digest = [ln for ln in r.content.splitlines() if ln.startswith("text: ")]
-        assert not any("Account number" in ln for ln in digest), digest
+        assert not any("Account number" in ln and "Submit" in ln for ln in digest), digest
 
 
 @_skip_no_browser

@@ -5856,21 +5856,33 @@ def _store_round(
 
 
 def test_perception_store_elides_superseded_handle_reads_and_names_them() -> None:
-    # A newer observe disposes the refs of the older one, so the older one elides at once; the placeholder
-    # names the read it dropped, and an untracked result is never touched. A second pass changes nothing.
-    from skyvern.forge.taskv3.loop import _PerceptionStore
+    # A newer observe disposes the refs of the older one, so the older one elides at once, its placeholder names the
+    # read, and an untracked result or a second pass changes nothing. The page's texts stay, each once: without them the
+    # agent takes a hint that always stood there for a refusal, and sends a form twice.
+    from skyvern.forge.taskv3.loop import (
+        EARLIER_PAGE_TEXTS_LINE,
+        MORE_PAGE_TEXTS_LINE,
+        PAGE_TEXT_LINE,
+        _PerceptionStore,
+    )
 
     store = _PerceptionStore()
     messages: list[dict[str, Any]] = [{"role": "system", "content": "sys"}, {"role": "user", "content": "goal"}]
-    _store_round(store, messages, 1, [("observe", "{}", "OBSERVE_1 " + "x" * 300)])
+    texts = f"\n{PAGE_TEXT_LINE}'Please fill in every field.'\n{MORE_PAGE_TEXTS_LINE}"
+    first = f"OBSERVE_1 {'x' * 300}{texts}\niframes: none\nref=1 button 'Send'"
+    _store_round(store, messages, 1, [("observe", "{}", first)])
     messages.append(_tool_msg("click", "click", "clicked #x"))
-    _store_round(store, messages, 2, [("observe", "{}", "OBSERVE_2 " + "z" * 300)])
-    _store_round(store, messages, 3, [])
+    sent = f"\n{PAGE_TEXT_LINE}'Sent.'"
+    _store_round(store, messages, 2, [("observe", "{}", f"OBSERVE_2{texts}{sent}")])
+    _store_round(store, messages, 3, [("observe", "{}", "OBSERVE_3 " + "z" * 300)])
+    _store_round(store, messages, 4, [])
     store.compact(messages)
     by_id = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
-    assert by_id["c1_0"] == "[superseded observe output elided to bound context]"
+    elided = "[superseded observe output elided to bound context]"
+    assert by_id["c1_0"] == f"{elided}{texts}"
     assert by_id["click"] == "clicked #x"
-    assert by_id["c2_0"].startswith("OBSERVE_2")
+    assert by_id["c2_0"] == f"{elided}{sent}\n{EARLIER_PAGE_TEXTS_LINE}\n{MORE_PAGE_TEXTS_LINE}"
+    assert by_id["c3_0"].startswith("OBSERVE_3")
 
     snapshot = [m.get("content") for m in messages]
     store.compact(messages)
