@@ -2143,7 +2143,6 @@ def serve(
         raise typer.BadParameter("--tunnel and --json cannot be used together.")
 
     browser_info: LocalBrowserInfo | None = None
-    unified_server: UnifiedServer | None = None
     ngrok_process: subprocess.Popen[bytes] | None = None
     shutdown_requested = False
 
@@ -2156,7 +2155,7 @@ def serve(
     original_sigterm = signal.signal(signal.SIGTERM, signal_handler)
 
     async def run_serve() -> None:
-        nonlocal browser_info, unified_server, shutdown_requested
+        nonlocal browser_info, shutdown_requested
 
         # Launch Chrome on internal port
         browser_info = await launch_chrome_with_cdp(
@@ -2208,8 +2207,8 @@ def serve(
                 api_key_source=tunnel_api_key_source,
             )
 
-        # Keep the event loop running while server is active
-        # This is required because aiohttp's TCPSite needs the event loop to accept connections
+        # aiohttp's TCPSite accepts connections only while this event loop runs. At its end, asyncio.run cancels the
+        # tasks that serve the open ones.
         try:
             while not shutdown_requested:
                 # Check if Chrome process is still alive
@@ -2265,10 +2264,6 @@ def serve(
                 ngrok_process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 ngrok_process.kill()
-
-        # Stop unified server
-        if unified_server is not None:
-            asyncio.run(unified_server.stop())
 
         # Clean up browser
         if browser_info is not None:
@@ -2650,6 +2645,7 @@ def state_load_cmd(
             "session_storage_count": result.session_storage_count,
             "source_url": result.source_url,
             "skipped_cookies": result.skipped_cookies,
+            "skipped_storage_items": result.skipped_storage_items,
         }
 
     try:
