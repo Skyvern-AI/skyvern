@@ -2399,16 +2399,17 @@ class EmailInboxBlockYAML(BlockYAML):
     skip_known_senders: bool = Field(
         default=False,
         title="Leave people you know alone",
-        description="Never change an email from the account's own company domain, from someone this Gmail account has "
+        description="Never change an email from the account's own company domain, from someone this account has "
         "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
-        "Gmail account connected on the Integrations page.",
+        "Gmail or Outlook account connected on the Integrations page.",
     )
     skip_senders: list[Annotated[str, Field(max_length=320)]] = Field(
         default_factory=list,
         max_length=1000,
         title="Senders to leave alone",
         description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
-        "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
+        "domain covers its subdomains. Only for organize steps on a Gmail or Outlook account connected on the "
+        "Integrations page.",
     )
     checked_label: str | None = Field(
         default=None,
@@ -2465,18 +2466,18 @@ class EmailInboxBlockYAML(BlockYAML):
         if (
             self.skip_known_senders
             and not outlook_read
-            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
+            and (self.organize_action is None or self.credential_source != "native")
         ):
             raise ValueError(SKIP_KNOWN_SENDERS_REASON)
         if (
             self.skip_senders
             and not outlook_read
-            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
+            and (self.organize_action is None or self.credential_source != "native")
         ):
             raise ValueError(
                 "This step has a list of senders to leave alone (skip_senders). Only a step that organizes email in a "
-                "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
-                "new step without the list."
+                "Gmail or Outlook account connected on the Integrations page can have one. Choose such an action "
+                "again, or use a new step without the list."
             )
         if self.checked_label is not None and not outlook_read:
             if (
