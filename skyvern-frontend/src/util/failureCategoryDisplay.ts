@@ -104,6 +104,11 @@ const FAILURE_CATEGORY_DISPLAY = {
     description:
       "An internal setup step for this run's parameters failed. Retry, or contact support if it persists.",
   },
+  CODE_BLOCK_ERROR: {
+    label: "Code block error",
+    description:
+      "Open the run to see the error and the line, then fix the block's code. Running it again unchanged will usually fail the same way.",
+  },
   BUSINESS_OUTCOME: {
     label: "Stopped for a business reason",
     description:
