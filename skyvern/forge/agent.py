@@ -913,29 +913,6 @@ _PAGE_FINGERPRINT_PROBE_JS = (
 )
 
 
-# The text the page renders and what its controls hold, never its markup, so a style animation or a re-minted id is no
-# change. A checked state counts even on an unrendered input, since a styled label usually draws it.
-_PAGE_CONTENT_PROBE_JS = (
-    "() => {" + OTP_INPUT_PRIVACY_JS + " let h = 0;"
-    " const mix = (s) => { for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;"
-    " h = (Math.imul(h, 31) + 1) | 0; };"
-    " const shown = (el) => !el || el.checkVisibility({opacityProperty: true, visibilityProperty: true})"
-    " || (getComputedStyle(el).display === 'contents' && shown(el.parentElement || el.getRootNode().host));"
-    " const walk = (root) => { for (const el of root.querySelectorAll('*')) {"
-    " if (/^(script|style|noscript|template)$/i.test(el.tagName)) continue;"
-    " for (const c of el.childNodes)"
-    " if (c.nodeType === 3 && c.nodeValue.trim() && shown(el)) mix(c.nodeValue.trim());"
-    " if (el.matches('input:not([type=hidden]), textarea, select')) {"
-    " const value = el.tagName === 'SELECT' ? Array.from(el.selectedOptions, (o) => o.value).join('|')"
-    " : String(el.value || '');"
-    " mix('=' + (!shown(el) ? '' : isOtpInputValueSecret(el) ? '*' : value) + (el.checked === true ? '!' : '')); }"
-    " for (const a of ['aria-checked', 'aria-selected', 'aria-pressed'])"
-    " if (el.hasAttribute(a) && shown(el)) mix(a + el.getAttribute(a));"
-    " if (el.shadowRoot) walk(el.shadowRoot); } };"
-    " walk(document); return '' + h; }"
-)
-
-
 def _taskv3_action_for_tool_call(tool_name: str, args: dict[str, Any], **fields: Any) -> Action:
     """Build the Action a v3 tool call persists as, carrying the fields its typed subclass requires so
     the row hydrates as that subclass instead of falling back to base Action on every read."""
@@ -4656,13 +4633,11 @@ class ForgeAgent:
             " return window.__skyvern_doc_nonce; }"
         )
 
-        async def _page_fingerprint(
-            mask_ticks: bool = False, action_effect: bool = False, probe_js: str = _PAGE_FINGERPRINT_PROBE_JS
-        ) -> str | None:
+        async def _page_fingerprint(mask_ticks: bool = False, action_effect: bool = False) -> str | None:
             peek = await _fingerprint_page()
             if peek is None:
                 return None
-            own = await peek.evaluate(probe_js, mask_ticks)
+            own = await peek.evaluate(_PAGE_FINGERPRINT_PROBE_JS, mask_ticks)
             # The completion-side settle deferral rides this, and it is a LIVE gate rather than only the
             # shadow stall measurement: a main-frame-only fingerprint reads a page whose child frame is
             # still rendering as settled. When work can happen in a frame, whatever judges that work has
@@ -4686,7 +4661,7 @@ class ForgeAgent:
                     parts.append("detached")
                     continue
                 try:
-                    parts.append(str(await frame.evaluate(probe_js, mask_ticks) or ""))
+                    parts.append(str(await frame.evaluate(_PAGE_FINGERPRINT_PROBE_JS, mask_ticks) or ""))
                 except Exception:
                     if action_effect:
                         return None
@@ -4694,9 +4669,6 @@ class ForgeAgent:
                     # own fingerprint -- the deferral still has the main document to judge.
                     LOG.debug("taskv3 page fingerprint could not read a child frame", exc_info=True)
             return "\n".join(parts)
-
-        async def _page_content() -> str | None:
-            return await _page_fingerprint(probe_js=_PAGE_CONTENT_PROBE_JS)
 
         async def _settle_fingerprint() -> str | None:
             return await _page_fingerprint(mask_ticks=True)
@@ -4706,6 +4678,7 @@ class ForgeAgent:
 
         # Document identity, not content: a failed call's leftover text or open menu changes the DOM
         # without re-mapping other selectors, while a navigation or reload (which does) wipes the nonce.
+        # The loop takes the part after the last "|" as the document's id.
         async def _page_probe() -> str | None:
             peek = await _fingerprint_page()
             if peek is None:
@@ -4914,11 +4887,15 @@ class ForgeAgent:
                 and _task_v3_credential_totp_usable(
                     workflow_run_context, parameters, page_free=page_free_validation, block_type=block_type
                 ),
+                secret_placeholders=app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(
+                    task.workflow_run_id
+                )
+                if resolve_typed_text is not None and not page_free_validation and block_type != BlockType.EXTRACTION
+                else (),
                 page_free=page_free_validation,
                 page_fingerprint=_page_fingerprint,
                 settle_fingerprint=_settle_fingerprint,
                 action_effect_fingerprint=_action_effect_fingerprint,
-                page_content=_page_content,
                 page_probe=_page_probe,
                 document_identity=_document_identity,
                 reload_page=_reload_page,

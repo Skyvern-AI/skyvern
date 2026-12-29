@@ -19114,7 +19114,11 @@ def build_browser_tools(
                     else f" *invalid={_field(e['invalid'], OBSERVE_DISPLAY_WIDTHS['invalid'])}"
                 )
             if e.get("autocomplete"):
-                extra += " [autocomplete→use select_combobox]"
+                extra += (
+                    " [dropdown→select_combobox opens it and picks in one call]"
+                    if e.get("tag") == "button"
+                    else " [autocomplete→use select_combobox]"
+                )
             if e.get("hidden"):
                 if e.get("type") == "file":
                     extra += " [hidden-native: styled proxy; file_upload works on it directly]"
@@ -30411,7 +30415,9 @@ def build_browser_tools(
             "instead of `value` when the widget does not list the option for its full text (e.g. the code of "
             "'City, County, State - 12345'); the option selected must still be exactly `value`. Optional "
             "`press_enter`: for a field that searches only when Enter is pressed (a refusal says when the field "
-            "declares this), press Enter after typing and pick `value` from the search results.",
+            "declares this), press Enter after typing and pick `value` from the search results. Also for a dropdown "
+            "drawn as a button: the call opens its list and picks `value`; when no option matches, the reply lists the "
+            "options and leaves the list open.",
             _obj(
                 {
                     "selector": {"type": "string"},
