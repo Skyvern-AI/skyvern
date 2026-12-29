@@ -36436,7 +36436,7 @@ async def test_observe_marks_button_listbox_anchor_as_combobox() -> None:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
     line = next(ln for ln in r.content.splitlines() if "Select country calling code:" in ln)
-    assert "[autocomplete→use select_combobox]" in line, line
+    assert "select_combobox opens it" in line, line
 
 
 @_skip_no_browser
@@ -46562,7 +46562,7 @@ _DESTINATION_SPLIT_PAGES = [
             for line in (
                 f"span/button 'Edit' in='{name} Edit'",
                 f"input/submit 'Send' value='Send' in='{name} file'",
-                "button/submit 'Any' [autocomplete→use select_combobox]",
+                "button/submit 'Any' [dropdown→select_combobox opens it and picks in one call]",
             )
         ],
         6,

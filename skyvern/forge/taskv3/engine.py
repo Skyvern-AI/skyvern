@@ -423,11 +423,11 @@ async def run_task_v3_agent_loop(
     credential_release_guard: CredentialReleaseGuard | None = None,
     resolve_totp_placeholder: TotpPlaceholderResolver | None = None,
     credential_totp_usable: bool = False,
+    secret_placeholders: Collection[str] = (),
     page_free: bool = False,
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     action_effect_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
-    page_content: Callable[[], Awaitable[str | None]] | None = None,
     max_settle_deferrals: int = DEFAULT_MAX_SETTLE_DEFERRALS,
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
@@ -1058,6 +1058,7 @@ async def run_task_v3_agent_loop(
                 starting_url_is_current=starting_url_is_current,
                 starting_url_withheld=starting_url_withheld,
                 credential_totp_usable=credential_totp_usable,
+                secret_placeholders=secret_placeholders,
                 starting_page_fact=starting_page_fact,
             )
             + f"\n\n{defaults_text}"
@@ -1079,6 +1080,7 @@ async def run_task_v3_agent_loop(
         starting_url_is_current=starting_url_is_current,
         starting_url_withheld=starting_url_withheld,
         credential_totp_usable=credential_totp_usable,
+        secret_placeholders=secret_placeholders,
         starting_page_fact=starting_page_fact,
     )
     # After the data, never in the system prompt: the data and the task's own instructions outrank the default.
@@ -1140,7 +1142,6 @@ async def run_task_v3_agent_loop(
             page_probe=None if page_free else page_probe,
             page_fingerprint=None if page_free else page_fingerprint,
             action_effect_fingerprint=None if page_free else action_effect_fingerprint,
-            page_content=None if page_free else page_content,
             reload_page=None if page_free else reload_page,
             settle_reload_signal=None if page_free else settle_reload_signal,
             submission_evidence=_submission_news,

@@ -78,7 +78,6 @@ from skyvern.forge.taskv3.loop import (
     FAILURE_EVIDENCE_MIN_TURNS,
     FINAL_TURN_GRANTED_EVENT,
     FINAL_TURN_RELEASED_EVENT,
-    MORE_STEPS_TOOL,
     NO_TOOL_CALL_NUDGE,
     PAGE_REFRESH_EXHAUSTED_GUARD,
     PAGE_STATE_STALL_GUARD,
@@ -92,6 +91,7 @@ from skyvern.forge.taskv3.loop import (
     PERCEPTION_STALL_SHADOW_EVENT,
     PERCEPTION_STALL_SUPPRESSED_EVENT,
     PERCEPTION_STALL_TERMINATE_AFTER,
+    PICKED_OPTION_DATA_KEY,
     PROGRESS_LEDGER_SHADOW_EVENT,
     PROGRESS_LEDGER_WINDOW,
     REQUEST_RECORD_DATA_KEY,
@@ -3897,75 +3897,121 @@ async def test_action_step_budget_extends_once_for_a_progressing_run() -> None:
 
 
 @pytest.mark.asyncio
-async def test_action_step_budget_no_extension_without_page_change_evidence() -> None:
+@pytest.mark.parametrize(
+    "tool_name, calls, cap",
+    [
+        pytest.param("click", [{"selector": f"#{i}"} for i in range(4)], 2, id="clicks"),
+        pytest.param("type", [{"selector": "#q", "text": f"try {i}"} for i in range(13)], 11, id="one_field_retried"),
+        pytest.param(
+            "click",
+            [{"selector": f"text=Option {i}" if i % 2 else "#q"} for i in range(13)],
+            11,
+            id="one_dropdown_repicked_by_text",
+        ),
+    ],
+)
+async def test_action_step_budget_no_extension_without_page_change_evidence(
+    tool_name: str, calls: list[dict[str, Any]], cap: int
+) -> None:
     # Absence of stall warnings is NOT progress: a run with no evidence the page ever changed is
     # refused at the original cap exactly as before, and the refusal is a queryable event.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    click = _recording_tool("click", clicks, billable=True)
-    script = [
-        [("click", {"selector": "#a"})],
-        [("click", {"selector": "#b"})],
-        [("click", {"selector": "#c"})],
-        # Deliberate contract change: the #c block above grants one final observed turn; retrying
-        # the same over-cap click on it hits the gate again (still no evidence) and ends the run.
-        [("click", {"selector": "#c"})],
-    ]
+    actions: list[tuple[str, dict[str, Any]]] = []
+    # Deliberate contract change: the first over-cap call grants one final observed turn; the call
+    # on it hits the gate again (still no evidence) and ends the run.
+    script = [[(tool_name, args)] for args in calls]
+
+    async def handler(args: dict[str, Any]) -> ToolResult:
+        actions.append((tool_name, args))
+        picked = args["selector"].startswith("text=")
+        return ToolResult.ok("done", data={PICKED_OPTION_DATA_KEY: args["selector"]} if picked else None)
+
+    async def page_probe() -> str:
+        return f"https://page.test/?q=try|{len(actions)}|document-1"
+
+    tool = ToolSpec(tool_name, tool_name, {"type": "object", "properties": {}}, handler, billable=True)
     with capture_logs() as logs:
-        outcome, _ = await _run(script, [click, make_finish_tool()], max_action_steps=2, max_turns=20)
+        outcome, _ = await _run(
+            script,
+            [tool, make_finish_tool()],
+            max_action_steps=cap,
+            max_turns=20,
+            page_probe=page_probe,
+        )
     assert outcome.status == "budget_exhausted"
-    assert "maximum steps (2)" not in outcome.reason
-    assert outcome.cap_trip == "Reached the maximum steps (2)"
-    assert len(clicks) == 2
+    assert f"maximum steps ({cap})" not in outcome.reason
+    assert outcome.cap_trip == f"Reached the maximum steps ({cap})"
+    assert len(actions) == cap
     refused = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT]
     assert len(refused) == 2 and all(r["gate_reason"] == "no_recent_page_change_evidence" for r in refused)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_asks", [False, True], ids=["page_evidence", "model_request"])
+@pytest.mark.parametrize(
+    "progress", ["page_read", "typed_fields", "same_ids_on_new_pages", "dropdown_picks", "dropdown_picks_by_text"]
+)
 async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple_of_the_original_cap(
-    model_asks: bool,
+    progress: str,
 ) -> None:
     # A long form does not stop being long after one extension, so the grant repeats under the same
     # evidence predicate — but it is not unbounded. Each grant is half the ORIGINAL cap (linear, so
     # a run that has already spent 1.5x its budget draws the same size handout as one at first
     # exhaustion, never a compounding one), and growth stops dead at the limit multiple.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    click = _recording_tool("click", clicks, billable=True)
+    actions: list[tuple[str, dict[str, Any]]] = []
+    option = "text=No" if progress == "dropdown_picks_by_text" else "[data-tv3-menu='2']"
+
+    async def click_handler(args: dict[str, Any]) -> ToolResult:
+        actions.append(("click", args))
+        picked = args["selector"] == option
+        return ToolResult.ok("clicked", data={PICKED_OPTION_DATA_KEY: "No"} if picked else {"menu_note": "listed"})
+
+    click = ToolSpec("click", "click", {"type": "object", "properties": {}}, click_handler, billable=True)
+    type_text = _recording_tool("type", actions, billable=True)
+
+    async def no_match_handler(args: dict[str, Any]) -> ToolResult:
+        actions.append(("select_combobox", args))
+        return ToolResult.error("no option matches; the list is open", error_class="list_no_match")
+
+    combobox = ToolSpec(
+        "select_combobox", "pick", {"type": "object", "properties": {}}, no_match_handler, billable=True
+    )
     observe = _perception_tool("observe", [f"page {i}" for i in range(1, 20)])
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(14):
-        next_click = ("click", {"selector": f"#a{i}"})
-        if not model_asks:
-            script.append([("observe", {})])
-        elif i in (4, 6, 8, 10, 12):
-            script.append([next_click])  # stopped by the limit
-            # Either order in one turn: the request is honored before the action it is for.
-            script.append([(MORE_STEPS_TOOL, {}), next_click] if i % 4 else [next_click, (MORE_STEPS_TOOL, {})])
-            continue
-        script.append([next_click])
+        if progress == "page_read":
+            script += [[("observe", {})], [("click", {"selector": f"#a{i}"})]]
+        elif progress == "typed_fields":
+            script.append([("type", {"selector": f"#a{i}", "text": "x"})])
+        elif progress == "same_ids_on_new_pages":
+            script.append([("type", {"selector": "#a", "text": "x"})])
+        else:
+            opener = "click" if i % 2 else "select_combobox"
+            script += [[(opener, {"selector": f"#a{i}"})], [("click", {"selector": option})]]
+    documents = itertools.count()
+
+    async def page_probe() -> str:
+        return f"https://page.test/|{next(documents) if progress == 'same_ids_on_new_pages' else 0}"
+
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
-            [observe, click, make_finish_tool()],
+            [observe, click, type_text, combobox, make_finish_tool()],
             max_action_steps=4,
             max_turns=80,
             max_tool_calls=200,
-            backstops_for_cap=taskv3_runaway_backstops,
+            action_nudge_after=ACTION_LOOP_NUDGE_AFTER,
+            page_probe=page_probe,
         )
     assert outcome.status == "budget_exhausted"
     # 4 -> 6 -> 8 -> 10 -> 12, then the limit (4 * ACTION_BUDGET_EXTENSION_MAX_FACTOR) stops it.
     granted = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENDED_EVENT]
     assert [entry["original_cap"] for entry in granted] == [4, 6, 8, 10]
     assert {entry["extension"] for entry in granted} == {2}, "every grant is half the ORIGINAL cap"
+    assert {entry["evidence"] for entry in granted} == {"page_change" if progress == "page_read" else "field_filled"}
     assert [entry["extensions_granted"] for entry in granted] == [1, 2, 3, 4]
-    assert len(clicks) == 4 * ACTION_BUDGET_EXTENSION_MAX_FACTOR
+    assert len(actions) == 4 * ACTION_BUDGET_EXTENSION_MAX_FACTOR
     assert outcome.cap_trip == "Reached the maximum steps (12)"
-    assert {entry["requested"] for entry in granted} == {model_asks}
-    refused = [
-        entry
-        for entry in logs
-        if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT and entry["max_action_steps"] == 12
-    ]
+    assert _REPEAT_NUDGE not in str(outcome.messages), "one answer picked in six lists is six answers"
+    refused = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT]
     assert refused and all(entry["gate_reason"] == "extension_limit_reached" for entry in refused)
 
 
@@ -4234,8 +4280,7 @@ async def test_action_step_budget_extension_respects_workflow_run_ceiling() -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_asks", [False, True], ids=["page_evidence", "model_request"])
-async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling(model_asks: bool) -> None:
+async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling() -> None:
     # A pool remainder above the cap but below cap+extension truncates the grant to what the pool
     # can fund, rather than refusing outright or breaching it.
     clicks: list[tuple[str, dict[str, Any]]] = []
@@ -4254,9 +4299,6 @@ async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling(mo
         [("click", {"selector": "#e"})],  # extension would be 2; ceiling 5 truncates to 1
         [("finish", {"status": "completed", "reason": "done"})],
     ]
-    if model_asks:
-        script = [turn for turn in script if turn[0][0] != "observe"]
-        script.insert(5, [(MORE_STEPS_TOOL, {}), ("click", {"selector": "#e"})])
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
@@ -4264,7 +4306,6 @@ async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling(mo
             max_action_steps=4,
             max_action_steps_ceiling=5,
             max_turns=40,
-            backstops_for_cap=taskv3_runaway_backstops,
         )
     assert outcome.status == "completed"
     assert outcome.action_steps == 5
@@ -5395,11 +5436,13 @@ async def test_a_token_trip_on_a_stalled_form_is_not_extended_despite_fresh_cont
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("max_action_steps", "turn_tokens", "reserve", "backstops", "expected_caps", "stop_reason"),
+    ("max_action_steps", "turn_tokens", "reserve", "backstops", "expected_caps", "stop_reason", "fills_only"),
     [
         # Each grant funds half the ORIGINAL step cap's worth of tokens, and growth stops where the
         # step path's would: at ACTION_BUDGET_EXTENSION_MAX_FACTOR times the original cap.
-        (20, 15, 0, lambda cap: (1000, 1000, cap * 5), [150, 200, 250, 300], "extension_limit_reached"),
+        (20, 15, 0, lambda cap: (1000, 1000, cap * 5), [150, 200, 250, 300], "extension_limit_reached", False),
+        # Newly filled fields earn it without a page read, within the same bound.
+        (20, 20, 0, lambda cap: (1000, 1000, cap * 5), [150, 200, 250, 300], "extension_limit_reached", True),
         # The real sizing policy clamps at MAX_TOKENS_CEILING, and a grant with nothing left to buy stops.
         (
             64,
@@ -5408,6 +5451,7 @@ async def test_a_token_trip_on_a_stalled_form_is_not_extended_despite_fresh_cont
             taskv3_runaway_backstops,
             [MAX_TOKENS_CEILING],
             "token_ceiling_reached",
+            False,
         ),
     ],
 )
@@ -5418,18 +5462,21 @@ async def test_token_budget_extension_repeats_but_stops_at_its_bounds(
     backstops: Callable[[int], tuple[int, int, int]],
     expected_caps: list[int],
     stop_reason: str,
+    fills_only: bool,
 ) -> None:
     observe = _perception_tool("observe", [f"page {i}" for i in range(1, 60)])
-    clicks: list[tuple[str, dict[str, Any]]] = []
+    actions: list[tuple[str, dict[str, Any]]] = []
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(30):
-        script.append([("observe", {})])
-        script.append([("click", {"selector": f"#a{i}"})])
+        if fills_only:
+            script.append([("type", {"selector": f"#a{i}", "text": "x"})])
+        else:
+            script += [[("observe", {})], [("click", {"selector": f"#a{i}"})]]
     initial_max_tokens = backstops(max_action_steps)[2]
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
-            [observe, _recording_tool("click", clicks, billable=True)],
+            [observe, *(_recording_tool(name, actions, billable=True) for name in ("click", "type"))],
             max_action_steps=max_action_steps,
             max_turns=1000,
             max_tool_calls=1000,
@@ -5446,7 +5493,7 @@ async def test_token_budget_extension_repeats_but_stops_at_its_bounds(
     refused = [entry for entry in logs if entry["event"] == TOKEN_BUDGET_EXTENSION_REFUSED_EVENT]
     assert [entry["gate_reason"] for entry in refused] == [stop_reason]
     assert outcome.cap_trip == f"max_tokens ({expected_caps[-1]}) reached"
-    assert len(clicks) < max_action_steps, "the step budget was never the binding cap"
+    assert len(actions) < max_action_steps, "the step budget was never the binding cap"
 
 
 def _prefix_usage(prefix: int, growth: int = 1_000) -> Callable[[int], dict[str, int]]:

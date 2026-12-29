@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
-import functools
 import hashlib
 import json
 import re
@@ -1374,10 +1373,10 @@ ACTION_LOOP_GUARD = "action_loop"
 
 # Progress-gated action-step budget extension (SKY-15264): a run that hits its action-step cap while
 # the page is still demonstrably changing (a repeated probe returned fresh content, a navigation or
-# download landed) earns an extension of half the original cap — the observed failure population is
-# genuinely long multi-page forms dying mid-progress, while a stalled run must be refused exactly as
-# before. Evidence must be at most this many action rounds old: staler change evidence says nothing
-# about the run's current state.
+# download landed, a first value landed in a field) earns an extension of half the original cap — the
+# observed failure population is genuinely long multi-page forms dying mid-progress, while a stalled
+# run must be refused exactly as before. Evidence must be at most this many action rounds old: staler
+# change evidence says nothing about the run's current state.
 ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW = 8
 # A long form does not stop being long because one extension already fired: 41.4% of long-block
 # step-cap deaths die at the ALREADY-EXTENDED cap (SKY-15666). So the grant repeats under the same
@@ -1387,8 +1386,6 @@ ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW = 8
 # Total growth stops at this multiple of the original cap. The wall clock — the one cap that is not
 # a function of the action-step budget — is the outer runaway stop and is never re-derived.
 ACTION_BUDGET_EXTENSION_MAX_FACTOR = 3
-# How the model asks for that same grant when the page gave no evidence our code can read, such as a rising count.
-MORE_STEPS_TOOL = "request_more_steps"
 # Refusals left uncharged in a row before a refusal is charged like any failed call. The repeat guard cannot
 # bound them (a stale address resets it), so this does.
 UNCHARGED_REFUSAL_GRACE = ACTION_LOOP_NUDGE_AFTER
@@ -1418,8 +1415,7 @@ ACTION_BUDGET_EXTENSION_REFUSED_EVENT = "taskv3 loop action budget extension ref
 # What binds is page-change evidence after a never-made billable action, plus the 3x/pool/ceiling bound.
 TOKEN_BUDGET_EXTENDED_EVENT = "taskv3 loop token budget extended"
 TOKEN_BUDGET_EXTENSION_REFUSED_EVENT = "taskv3 loop token budget extension refused"
-# What a run stopped by a limit other than its steps must be able to fund for an extension.
-EXTENSION_FUNDED_ROUNDS = 2
+TOKEN_EXTENSION_FUNDED_ROUNDS = 2
 BATCH_SKIP_TOGGLE_EXEMPT_EVENT = "taskv3 loop batch skip exempted toggle click"
 CREDENTIAL_RESUBMIT_REFUSED_EVENT = "taskv3 loop credential resubmit refused"
 EXTRACTION_ENTRY_REFUSED_EVENT = "taskv3 loop extraction entry refused"
@@ -1427,6 +1423,7 @@ VALIDATION_NAVIGATION_REFUSED_EVENT = "taskv3 loop validation navigation refused
 # Every tool that authors input on the page. Defined here rather than in tools.py because tools.py imports
 # this module; the extraction-block refusal and tools.py's frame-work ledger both read this one set.
 FILL_TOOLS = frozenset({"type", "select_option", "select_combobox", "file_upload"})
+TOGGLE_KINDS = frozenset({"checkbox", "radio", "switch"})
 URL_CHANGING_TOOLS = frozenset({"navigate", "open_verification_link"})
 # The arguments that carry what a fill tool typed or chose, per the tool schemas in tools.py. Selectors and
 # refs are excluded: they name a field, and a field's label on the page is not a value the block entered.
@@ -2462,8 +2459,7 @@ def _cap_trip_relieved(
     The action-step trip is excluded on purpose and IS reachable — a refusal can latch the wrap-up
     turn and the next turn's refreshed evidence can then earn a grant, which the spent-grant exit
     discards. That wastes an earned extension and is worth revisiting, but releasing on it is a
-    behaviour change beyond raising the guards and is deliberately not made here. A grant the model
-    requested releases that latch at its own call site."""
+    behaviour change beyond raising the guards and is deliberately not made here."""
     if limit is None:
         return False
     if limit.name == "max_tokens":
@@ -2485,19 +2481,16 @@ def _budget_extension_gate(
     extension: int,
     seconds_per_step: float | None = None,
     headroom_gain: tuple[int, int, int] = (0, 0, 0),
-    requested: bool = False,
 ) -> tuple[bool, str]:
     """Whether an exhausted action-step budget may be extended, and the deciding reason.
 
-    A `requested` extension is the model's own judgment that work remains, so only the headroom checks apply to it.
-
     Progress is the property, not its absence-of-stall proxy: the gate requires POSITIVE recent
-    evidence the page changed (a repeated probe returning fresh content, a navigation or download —
-    the same events that clear the action-retry ledger), then vetoes on any live stall signal, and
-    finally requires the turn/token/deadline headroom to actually fund the extension — granting
-    budget the runaway guards would immediately revoke converts an honest exhaustion into a worse
-    one. `headroom_gain` is the extra (turns, tool calls, tokens) that granting would itself create
-    by re-deriving the runaway backstops from the extended cap, and is added to what the run has
+    evidence the page changed (a repeated probe returning fresh content, a navigation, a download or
+    a first value landing in a field — the same events that clear the action-retry ledger), then
+    vetoes on any live stall signal, and finally requires the turn/token/deadline headroom to actually
+    fund the extension — granting budget the runaway guards would immediately revoke converts an honest
+    exhaustion into a worse one. `headroom_gain` is the extra (turns, tool calls, tokens) that granting
+    would itself create by re-deriving the runaway backstops from the extended cap, and is added to what the run has
     left: the question is whether the extension is fundable AFTER the grant, so judging it on
     pre-grant headroom would refuse extensions the grant pays for.
 
@@ -2514,16 +2507,15 @@ def _budget_extension_gate(
     last turn's tokens), not a guarantee the extension completes — the facetable grant/refusal
     events measure that on the canary."""
     extra_turns, extra_tool_calls, extra_tokens = headroom_gain
-    if not requested:
-        if (
-            last_change_evidence_step is None
-            or action_steps - last_change_evidence_step > ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW
-        ):
-            return False, "no_recent_page_change_evidence"
-        if action_warned:
-            return False, "warned_action_retry_streak"
-        if progress_stalled:
-            return False, "no_net_progress_window"
+    if (
+        last_change_evidence_step is None
+        or action_steps - last_change_evidence_step > ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW
+    ):
+        return False, "no_recent_page_change_evidence"
+    if action_warned:
+        return False, "warned_action_retry_streak"
+    if progress_stalled:
+        return False, "no_net_progress_window"
     if activity is not None and activity.turns_remaining is not None:
         turns_remaining = activity.turns_remaining + extra_turns
         # Fractional comparison (cross-multiplied): floor division would read 1.9 observed
@@ -2541,7 +2533,7 @@ def _budget_extension_gate(
         and activity.tokens_remaining + extra_tokens < extension * max(activity.last_turn_tokens, 1)
     ):
         return False, "insufficient_token_headroom"
-    if not requested and activity is not None and activity.perception_stall_imminent:
+    if activity is not None and activity.perception_stall_imminent:
         return False, "perception_stall_imminent"
     if deadline_at is not None:
         # Fund the extension in wall-clock at the run's own observed pace, never below the flat
@@ -2551,21 +2543,7 @@ def _budget_extension_gate(
             required = max(required, extension * seconds_per_step)
         if deadline_at - time.monotonic() < required:
             return False, "insufficient_deadline_headroom"
-    return True, "requested" if requested else "recent_page_change_evidence"
-
-
-class _StepGrant(NamedTuple):
-    """One extension of the action-step budget, with the runaway guards re-derived from the cap it produces."""
-
-    extension: int
-    max_turns: int
-    max_tool_calls: int
-    max_tokens: int | None
-    # The step cap `max_tokens` is sized for.
-    token_basis: int
-    token_clamped: bool
-    allowed: bool
-    reason: str
+    return True, "recent_page_change_evidence"
 
 
 @dataclass
@@ -2771,10 +2749,10 @@ def _budget_extended_observation(cap: str, recency: ActivityRecency | None) -> s
     )
 
 
-def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None, grant: _StepGrant | None = None) -> str:
+def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None) -> str:
     """A typed, model-facing fact (not an instruction) that this is the run's last granted turn.
     Deliberately silent on what to do next -- finishing with a partial result, retrying, or reporting
-    failure are all legitimate depending on what the model has. `grant` is what a request for more steps would get."""
+    failure are all legitimate depending on what the model has."""
     payload = {
         "budget_exhausted": True,
         "cap": cap,
@@ -2784,12 +2762,7 @@ def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None, gra
         },
     }
     json_line = json.dumps(payload, separators=(",", ":"))
-    note = f"{json_line}\nThe run's budget cap has tripped; this is the final turn before the run ends"
-    if grant is None:
-        return f"{note}."
-    if not grant.allowed:
-        return f"{note}. {MORE_STEPS_TOOL} cannot add steps now ({grant.reason})."
-    return f"{note}, unless you call {MORE_STEPS_TOOL}, which can add {grant.extension} action steps now."
+    return f"{json_line}\nThe run's budget cap has tripped; this is the final turn before the run ends."
 
 
 def _guard_verdict(guard: str, reason: str, *, status: Literal["failed", "terminated"] = "terminated") -> LoopOutcome:
@@ -4710,11 +4683,10 @@ class LoopState:
     # The action round of the latest positive page-change evidence (SKY-15264, SKY-15666); the
     # budget-extension gate reads it, so what counts as evidence is load-bearing, not cosmetic.
     last_change_evidence_step: int | None = None
-    page_content: str | None = None
-    # Whether the page's text or control values differ from the round before, for the latest action rounds.
-    page_content_changes: deque[bool] = field(
-        default_factory=lambda: deque(maxlen=ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW)
-    )
+    last_change_evidence: str | None = None
+    # Fields that took a value, by document and address, and the control whose list a picked row belongs to.
+    filled_fields: set[tuple[str | None, str]] = field(default_factory=set)
+    last_opener: str | None = None
     # Budget caps. The four are re-derived and applied ATOMICALLY on a step-budget grant: a partial
     # update converts a step-cap death into a token-cap death, so they move together or not at all.
     max_turns: int
@@ -4973,9 +4945,6 @@ async def run_agent_tool_loop(
     # Tick-masked page fingerprint sampled around a single-action block's billable non-entry calls, None when any
     # frame cannot be read: evidence the action did something, for the step-cap completion offer.
     action_effect_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
-    # A hash of the page's text and control values, frames included. The model is told how often it changed when the
-    # step limit stops an action.
-    page_content: Callable[[], Awaitable[str | None]] | None = None,
     unseen_text: UnseenPageText | None = None,
     anthropic_cache_markers: bool = False,
     initial_messages: list[dict[str, Any]] | None = None,
@@ -5188,8 +5157,9 @@ async def run_agent_tool_loop(
             remaining = min(remaining, raw_left * activity.last_turn_tokens // st.last_turn_raw_tokens)
         return remaining
 
-    def _note_page_change_evidence() -> None:
+    def _note_page_change_evidence(kind: str = "page_change") -> None:
         st.last_change_evidence_step = st.action_steps
+        st.last_change_evidence = kind
         st.token_extension_evidence_spent = False
         st.event_seq += 1
         st.last_change_evidence_seq = st.event_seq
@@ -5375,6 +5345,33 @@ async def run_agent_tool_loop(
                 turn=st.turns,
                 **attribution,
             )
+
+    def _note_field_filled(tool_name: str, args: dict[str, Any], result: ToolResult, document_key: str | None) -> None:
+        """The first value that lands in a field is progress that no page read has to confirm. A later one is not: a run
+        that keeps refilling the same fields is stuck."""
+        data = result.data or {}
+        selector = args.get("selector")
+        clicked = tool_name in CLICK_TOOL_NAMES
+        picked = clicked and bool(data.get(PICKED_OPTION_DATA_KEY))
+        # A picked row belongs to the control that opened its list: neither the row, however the click named it, nor a
+        # search typed inside the list replaces that control.
+        opened = clicked or result.error_class in OPENED_LIST_ERROR_CLASSES
+        if opened and not picked and selector and "data-tv3-menu=" not in selector:
+            st.last_opener = selector
+        filled = st.last_opener if picked else selector
+        entered = tool_name in FILL_TOOLS and args.get("text") != ""
+        toggled = clicked and data.get(TARGET_KIND_DATA_KEY) in TOGGLE_KINDS
+        if result.status != "ok" or result.entry_unconfirmed or not (picked or entered or toggled):
+            return
+        # Our element numbers start again in each document, so an address alone does not name a field.
+        if not filled or (document_key, filled) in st.filled_fields:
+            return
+        st.filled_fields.add((document_key, filled))
+        # Picking "No" in five lists in a row is five answers, not one action repeated.
+        _clear_action_state()
+        if st.progress is not None:
+            st.progress.actions_since_progress = 0
+        _note_page_change_evidence("field_filled")
 
     def _absorb_result_data(tool_name: str, spec: ToolSpec | None, result_data: dict[str, Any]) -> bool:
         """Absorbs a download/page-change signal in a tool's result.data (staged_downloads,
@@ -5607,13 +5604,11 @@ async def run_agent_tool_loop(
         )
         return granted
 
-    def _extension_gate(
-        extension: int, headroom_gain: tuple[int, int, int], requested: bool = False
-    ) -> tuple[bool, str]:
+    def _extension_gate(extension: int, headroom_gain: tuple[int, int, int]) -> tuple[bool, str]:
         refresh_ctx = skyvern_context.current()
-        if not requested and refresh_ctx is not None and refresh_ctx.refresh_working_page:
-            # A pending refresh voids the next action and re-baselines the page: a grant on page evidence must
-            # not race it and spend the extension on the page before the reload. A request uses no evidence.
+        if refresh_ctx is not None and refresh_ctx.refresh_working_page:
+            # A pending refresh voids the next action and re-baselines the page: a grant must not race
+            # it and spend the extension on pre-reload evidence.
             return False, "refresh_pending"
         return _budget_extension_gate(
             st.action_steps,
@@ -5631,223 +5626,7 @@ async def run_agent_tool_loop(
             extension,
             seconds_per_step=(time.monotonic() - started_at) / max(st.action_steps, 1),
             headroom_gain=headroom_gain,
-            requested=requested,
         )
-
-    def _size_step_grant(requested: bool = False) -> _StepGrant:
-        assert st.max_action_steps is not None
-        base_cap = st.original_action_steps or st.max_action_steps
-        raw_extension = base_cap // 2
-        extension_limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
-        extension = min(raw_extension, max(0, extension_limit - st.max_action_steps))
-        if max_action_steps_ceiling is not None:
-            # The org's workflow-run-wide step pool is a HARD ceiling the extension must
-            # never breach: truncate the grant to what the pool can fund.
-            extension = min(extension, max_action_steps_ceiling - st.max_action_steps)
-        # Re-derive the runaway guards from the cap this grant would produce, and never
-        # below their live values. This is the whole difference between converting a
-        # step-cap death into a completion and merely relocating it onto the token guard:
-        # the guards were sized as functions of the action-step budget, so moving that
-        # budget without moving them leaves the extension running on leftovers.
-        turns, calls, tokens = st.max_turns, st.max_tool_calls, st.max_tokens
-        token_basis = st.max_action_steps + extension
-        token_clamped = False
-        if backstops_for_cap is not None and extension > 0:
-            next_turns, next_tool_calls, next_tokens = backstops_for_cap(token_basis)
-            if requested and st.token_extension_basis > st.max_action_steps:
-                # An automatic token grant already sized the tokens for steps past the cap, so add to that.
-                token_basis = min(st.token_extension_basis + extension, extension_limit)
-                if max_action_steps_ceiling is not None:
-                    token_basis = min(token_basis, max_action_steps_ceiling)
-                next_tokens = backstops_for_cap(token_basis)[2]
-            turns = max(st.max_turns, next_turns)
-            calls = max(st.max_tool_calls, next_tool_calls)
-            if st.max_tokens is not None:
-                tokens = max(st.max_tokens, next_tokens)
-            # Turns still scale with the cap but tokens do not: the token guard is at its
-            # ceiling, and a cap raised past that point silently stops buying tokens.
-            # Judged on the sizing function, not the live guard: a token-only grant may already have
-            # raised max_tokens to this cap's value, which is no ceiling.
-            token_clamped = (
-                st.max_tokens is not None
-                and next_tokens <= backstops_for_cap(st.max_action_steps)[2]
-                and turns > st.max_turns
-            )
-        if st.max_action_steps - st.target_action_rounds_granted >= extension_limit:
-            allowed, reason = False, "extension_limit_reached"
-        elif raw_extension <= 0:
-            allowed, reason = False, "cap_too_small"
-        elif extension <= 0:
-            allowed, reason = False, "hard_step_ceiling"
-        else:
-            gain = (turns - st.max_turns, calls - st.max_tool_calls, (tokens or 0) - (st.max_tokens or 0))
-            # A run that another limit stopped used more than its share of that limit per step. Asking it to fund every
-            # added step at that pace would refuse it.
-            stopped_by = st.limit_pending.name if requested and st.limit_pending is not None else "max_steps"
-            funded_rounds = extension if stopped_by == "max_steps" else EXTENSION_FUNDED_ROUNDS
-            allowed, reason = _extension_gate(funded_rounds, gain, requested)
-        return _StepGrant(extension, turns, calls, tokens, token_basis, token_clamped, allowed, reason)
-
-    def _final_turn_relieved(max_turns_now: int, max_calls_now: int, max_tokens_now: int | None) -> bool:
-        return _cap_trip_relieved(
-            st.limit_pending,
-            max_tokens_now,
-            st.total_tokens,
-            final_turn_token_reserve,
-            max_turns_now,
-            st.turns,
-            max_calls_now,
-            st.total_tool_calls,
-        )
-
-    def _apply_step_grant(grant: _StepGrant, tool_name: str, requested: bool = False) -> str | None:
-        """Raise the caps. Returns the cap whose final-turn notice no longer applies, if one was standing."""
-        assert st.max_action_steps is not None
-        original_cap = st.max_action_steps
-        st.budget_extensions_granted += 1
-        st.max_action_steps += grant.extension
-        st.max_turns, st.max_tool_calls, st.max_tokens = grant.max_turns, grant.max_tool_calls, grant.max_tokens
-        st.token_extension_basis = max(st.token_extension_basis, grant.token_basis)
-        if activity is not None:
-            # The guards moved mid-turn; the failure-evidence gates read these same
-            # fields later in this turn and would otherwise judge the run on the
-            # headroom it had before the grant.
-            activity.turns_remaining = st.max_turns - st.turns
-            activity.tool_calls_remaining = st.max_tool_calls - st.total_tool_calls
-            activity.tokens_remaining = _tokens_remaining()
-            activity.action_steps_remaining = st.max_action_steps - st.action_steps
-        if grant.token_clamped and not st.token_clamp_reported:
-            st.token_clamp_reported = True
-            LOG.info(
-                "task_v3 token backstop clamped at its ceiling",
-                log_code="taskv3_token_backstop_clamped",
-                step_cap=st.max_action_steps,
-                max_tokens=st.max_tokens,
-                extensions_granted=st.budget_extensions_granted,
-            )
-        released_cap: str | None = None
-        if (
-            st.final_turn_granted
-            and st.limit_pending is not None
-            and (requested or _final_turn_relieved(st.max_turns, st.max_tool_calls, st.max_tokens))
-        ):
-            # This run was granted its single wrap-up turn by a guard the grant above just
-            # raised past the trip. Before SKY-15666 no cap could be relieved mid-run, so
-            # the latch was permanent and reporting the remembered cap was honest; now it
-            # would end the run naming a budget it is nowhere near, with the extension it
-            # just earned unspent. Release it and let the top-of-turn checks resume.
-            released_cap = _cap_trip_text(st.limit_pending)
-            LOG.info(
-                FINAL_TURN_RELEASED_EVENT,
-                cap=released_cap,
-                turn=st.turns,
-                extensions_granted=st.budget_extensions_granted,
-            )
-            st.final_turn_granted = False
-            st.final_turn_started = False
-            st.limit_pending = None
-            # Staged under a latch that no longer holds: leaving it would stamp a stale
-            # extraction onto a terminal produced by some LATER cap trip.
-            st.final_turn_staged_output = None
-            if activity is not None:
-                activity.final_turn_active = False
-        LOG.info(
-            ACTION_BUDGET_EXTENDED_EVENT,
-            requested=requested,
-            original_cap=original_cap,
-            extension=grant.extension,
-            extensions_granted=st.budget_extensions_granted,
-            base_cap=st.original_action_steps or original_cap,
-            max_turns=st.max_turns,
-            max_tool_calls=st.max_tool_calls,
-            max_tokens=st.max_tokens,
-            action_steps=st.action_steps,
-            turn=st.turns,
-            tool=tool_name,
-        )
-        return released_cap
-
-    def _requestable_grant() -> _StepGrant | None:
-        """What a request for more steps would get now; None when the run does not offer the tool."""
-        if MORE_STEPS_TOOL not in tool_by_name:
-            return None
-        grant = _size_step_grant(requested=True)
-        limit = st.limit_pending
-        if (
-            grant.allowed
-            and limit is not None
-            and limit.name != "max_steps"
-            and not _final_turn_relieved(grant.max_turns, grant.max_tool_calls, grant.max_tokens)
-        ):
-            return grant._replace(allowed=False, reason=f"{limit.name}_not_extendable")
-        return grant
-
-    def _at_step_limit() -> bool:
-        return st.max_action_steps is not None and st.action_steps >= st.max_action_steps
-
-    async def _request_more_steps(_args: dict[str, Any]) -> ToolResult:
-        grant = _requestable_grant()
-        assert grant is not None and st.max_action_steps is not None
-        if not st.final_turn_granted and not _at_step_limit():
-            return ToolResult.ok(
-                f"No steps added: {st.max_action_steps - st.action_steps} action steps are left. More can be added "
-                "once a limit is reached."
-            )
-        if not grant.allowed:
-            LOG.info(
-                ACTION_BUDGET_EXTENSION_REFUSED_EVENT,
-                gate_reason=grant.reason,
-                requested=True,
-                max_action_steps=st.max_action_steps,
-                extensions_granted=st.budget_extensions_granted,
-                base_cap=st.original_action_steps or st.max_action_steps,
-                action_steps=st.action_steps,
-                turn=st.turns,
-                tool=MORE_STEPS_TOOL,
-            )
-            # Not an error result: a failed call can skip the finish queued behind it.
-            return ToolResult.ok(f"No steps added: {grant.reason}.")
-        _apply_step_grant(grant, MORE_STEPS_TOOL, requested=True)
-        return ToolResult.ok(
-            f"{grant.extension} action steps added; {st.max_action_steps - st.action_steps} are left. The run "
-            "continues, and any final-turn notice no longer applies."
-        )
-
-    async def _page_facts_at_limit() -> str:
-        """What the page did, for the reply to the action the limit stopped: text can render after an action returns."""
-        facts = ""
-        if st.page_content_changes:
-            facts += (
-                f". The page's text or control values changed in {sum(st.page_content_changes)} of the last "
-                f"{len(st.page_content_changes)} action rounds"
-            )
-        if unseen_text is not None and unseen_text.since_last_call is not None:
-            unreported = functools.partial(unseen_text.since_last_call, ())
-            facts += await _sample_probe(unreported, deadline_at=deadline_at) or ""
-        ctx = skyvern_context.current()
-        return ctx.hide_from_model(facts) if ctx is not None else facts
-
-    if (
-        max_action_steps is not None
-        and max_action_steps >= 2
-        and (max_action_steps_ceiling is None or max_action_steps_ceiling > max_action_steps)
-        and backstops_for_cap is not None
-        and any(tool.billable for tool in tools)
-    ):
-        most = max_action_steps * ACTION_BUDGET_EXTENSION_MAX_FACTOR
-        if max_action_steps_ceiling is not None:
-            most = min(most, max_action_steps_ceiling)
-        more_steps = ToolSpec(
-            name=MORE_STEPS_TOOL,
-            description=(
-                f"Continue a run that reached a limit: adds up to {max_action_steps // 2} action steps, and the turns "
-                f"and tokens to use them. The run starts with {max_action_steps} action steps and can reach {most}."
-            ),
-            parameters={"type": "object", "properties": {}},
-            handler=_request_more_steps,
-        )
-        tool_by_name[MORE_STEPS_TOOL] = more_steps
-        openai_tools.append(more_steps.to_openai_tool())
 
     def _token_budget_extended() -> bool:
         if (
@@ -5881,7 +5660,9 @@ async def run_agent_tool_loop(
         else:
             # Funding 2 rounds at the last turn's cost rarely binds here; the checks above and the gate's evidence
             # check refuse a spiral, and its stall vetoes bind only on a form page or identical re-reads.
-            allowed, gate_reason = _extension_gate(EXTENSION_FUNDED_ROUNDS, (0, 0, grant_max_tokens - st.max_tokens))
+            allowed, gate_reason = _extension_gate(
+                TOKEN_EXTENSION_FUNDED_ROUNDS, (0, 0, grant_max_tokens - st.max_tokens)
+            )
         if not allowed:
             LOG.info(
                 TOKEN_BUDGET_EXTENSION_REFUSED_EVENT,
@@ -5994,9 +5775,7 @@ async def run_agent_tool_loop(
                 tool_calls_remaining=None if activity is None else activity.tool_calls_remaining,
                 tokens_remaining=None if activity is None else activity.tokens_remaining,
             )
-            st.messages.append(
-                {"role": "user", "content": _budget_exhausted_observation(cap_text, activity, _requestable_grant())}
-            )
+            st.messages.append({"role": "user", "content": _budget_exhausted_observation(cap_text, activity)})
         if st.final_turn_granted:
             st.final_turn_started = True
             if activity is not None:
@@ -6145,8 +5924,6 @@ async def run_agent_tool_loop(
         text = _extract_text(response)
         reasoning_summary = _extract_reasoning_summary(response)
         tool_calls = _extract_tool_calls(response)
-        # Behind the action it is for, a request would come after the limit had already ended the run.
-        tool_calls.sort(key=lambda call: call[1] != MORE_STEPS_TOOL)
         open_turn.requested = [
             (name, tool_by_name[name].billable) if name in tool_by_name else ("unknown_tool", False)
             for _, name, _ in tool_calls
@@ -6248,13 +6025,6 @@ async def run_agent_tool_loop(
                 # dispatch and extension decisions must not read them. Canonical-only — the
                 # incumbent stall counters keep their end-of-batch turn_dispatched_billable gate.
                 st.canonical.progress(_ProgressEvidence.CROSS_BATCH_MOVEMENT)
-            # After a failed fingerprint the page is likely hung, so a second probe would only cost another timeout.
-            if page_content is not None and batch_fp_before is not None:
-                content = await _sample_probe(page_content, deadline_at=deadline_at)
-                if content is not None:
-                    if st.page_content is not None:
-                        st.page_content_changes.append(content != st.page_content)
-                    st.page_content = content
         batch_fp_after: str | None = None
         for idx, (tool_call_id, tool_name, args) in enumerate(tool_calls):
             # Publish the previous call's action before this one runs, while the page still holds
@@ -6280,9 +6050,7 @@ async def run_agent_tool_loop(
                     tokens_remaining=None if activity is None else activity.tokens_remaining,
                 )
                 _append_skipped_tool_results(st.messages, tool_calls[idx:], "tool-call budget reached")
-                st.messages.append(
-                    {"role": "user", "content": _budget_exhausted_observation(cap_text, activity, _requestable_grant())}
-                )
+                st.messages.append({"role": "user", "content": _budget_exhausted_observation(cap_text, activity)})
                 break
             if should_cancel is not None and await should_cancel():
                 st.outcome = LoopOutcome("canceled", "run canceled")
@@ -6449,9 +6217,55 @@ async def run_agent_tool_loop(
                 and st.action_steps >= st.max_action_steps
                 and not await _reserve_target_action_round(tool_name)
             ):
-                base_cap = st.original_action_steps or st.max_action_steps
-                grant = _size_step_grant()
-                allowed, gate_reason = grant.allowed, grant.reason
+                base_cap = st.original_action_steps if st.original_action_steps else st.max_action_steps
+                raw_extension = base_cap // 2
+                extension_limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
+                extension = min(raw_extension, max(0, extension_limit - st.max_action_steps))
+                if max_action_steps_ceiling is not None:
+                    # The org's workflow-run-wide step pool is a HARD ceiling the extension must
+                    # never breach: truncate the grant to what the pool can fund.
+                    extension = min(extension, max_action_steps_ceiling - st.max_action_steps)
+                # Re-derive the runaway guards from the cap this grant would produce, and never
+                # below their live values. This is the whole difference between converting a
+                # step-cap death into a completion and merely relocating it onto the token guard:
+                # the guards were sized as functions of the action-step budget, so moving that
+                # budget without moving them leaves the extension running on leftovers.
+                grant_max_turns, grant_max_tool_calls, grant_max_tokens = st.max_turns, st.max_tool_calls, st.max_tokens
+                headroom_gain = (0, 0, 0)
+                token_clamped = False
+                if backstops_for_cap is not None and extension > 0:
+                    next_turns, next_tool_calls, next_tokens = backstops_for_cap(st.max_action_steps + extension)
+                    grant_max_turns = max(st.max_turns, next_turns)
+                    grant_max_tool_calls = max(st.max_tool_calls, next_tool_calls)
+                    token_gain = 0
+                    if st.max_tokens is not None:
+                        grant_max_tokens = max(st.max_tokens, next_tokens)
+                        token_gain = grant_max_tokens - st.max_tokens
+                    headroom_gain = (
+                        grant_max_turns - st.max_turns,
+                        grant_max_tool_calls - st.max_tool_calls,
+                        token_gain,
+                    )
+                    # Turns still scale with the cap but tokens do not: the token guard is at its
+                    # ceiling, and a cap raised past that point silently stops buying tokens.
+                    # Reported from the grant branch below, never here — a refused extension leaves
+                    # the cap where it was, so reporting on it would name a cap never in effect and
+                    # would spend the once-per-run latch on a non-event.
+                    # Judged on the sizing function, not the live guard: a token-only grant may already have
+                    # raised max_tokens to this cap's value, which is no ceiling.
+                    token_clamped = (
+                        st.max_tokens is not None
+                        and next_tokens <= backstops_for_cap(st.max_action_steps)[2]
+                        and grant_max_turns > st.max_turns
+                    )
+                if st.max_action_steps - st.target_action_rounds_granted >= extension_limit:
+                    allowed, gate_reason = False, "extension_limit_reached"
+                elif raw_extension <= 0:
+                    allowed, gate_reason = False, "cap_too_small"
+                elif extension <= 0:
+                    allowed, gate_reason = False, "hard_step_ceiling"
+                else:
+                    allowed, gate_reason = _extension_gate(extension, headroom_gain)
                 # This read cannot see unabsorbed in-batch movement: action_steps is frozen during
                 # a batch, so the cap check trips on the batch's FIRST billable call — before any
                 # page action dispatches — and between-batch movement was absorbed when
@@ -6465,16 +6279,87 @@ async def run_agent_tool_loop(
                     would_block_extension=bool(allowed and looping_now),
                 )
                 if allowed:
-                    if released_cap := _apply_step_grant(grant, tool_name):
+                    original_cap = st.max_action_steps
+                    st.budget_extensions_granted += 1
+                    st.max_action_steps += extension
+                    st.max_turns, st.max_tool_calls, st.max_tokens = (
+                        grant_max_turns,
+                        grant_max_tool_calls,
+                        grant_max_tokens,
+                    )
+                    if activity is not None:
+                        # The guards moved mid-turn; the failure-evidence gates read these same
+                        # fields later in this turn and would otherwise judge the run on the
+                        # headroom it had before the grant.
+                        activity.turns_remaining = st.max_turns - st.turns
+                        activity.tool_calls_remaining = st.max_tool_calls - st.total_tool_calls
+                        activity.tokens_remaining = _tokens_remaining()
+                    if token_clamped and not st.token_clamp_reported:
+                        st.token_clamp_reported = True
+                        LOG.info(
+                            "task_v3 token backstop clamped at its ceiling",
+                            log_code="taskv3_token_backstop_clamped",
+                            step_cap=st.max_action_steps,
+                            max_tokens=st.max_tokens,
+                            extensions_granted=st.budget_extensions_granted,
+                        )
+                    if (
+                        st.final_turn_granted
+                        and st.limit_pending is not None
+                        and _cap_trip_relieved(
+                            st.limit_pending,
+                            st.max_tokens,
+                            st.total_tokens,
+                            final_turn_token_reserve,
+                            st.max_turns,
+                            st.turns,
+                            st.max_tool_calls,
+                            st.total_tool_calls,
+                        )
+                    ):
+                        # This run was granted its single wrap-up turn by a guard the grant above just
+                        # raised past the trip. Before SKY-15666 no cap could be relieved mid-run, so
+                        # the latch was permanent and reporting the remembered cap was honest; now it
+                        # would end the run naming a budget it is nowhere near, with the extension it
+                        # just earned unspent. Release it and let the top-of-turn checks resume.
+                        released_cap = _cap_trip_text(st.limit_pending)
+                        LOG.info(
+                            FINAL_TURN_RELEASED_EVENT,
+                            cap=released_cap,
+                            turn=st.turns,
+                            extensions_granted=st.budget_extensions_granted,
+                        )
+                        st.final_turn_granted = False
+                        st.final_turn_started = False
+                        st.limit_pending = None
+                        # Staged under a latch that no longer holds: leaving it would stamp a stale
+                        # extraction onto a terminal produced by some LATER cap trip.
+                        st.final_turn_staged_output = None
+                        if activity is not None:
+                            activity.final_turn_active = False
                         # Staged, not appended: a user message may not sit between an assistant
                         # turn's tool calls and their results, and this fires mid-batch. It rides
                         # out with the other end-of-batch notes.
                         st.budget_extended_notice = _budget_extended_observation(released_cap, activity)
+                    LOG.info(
+                        ACTION_BUDGET_EXTENDED_EVENT,
+                        evidence=st.last_change_evidence,
+                        original_cap=original_cap,
+                        extension=extension,
+                        extensions_granted=st.budget_extensions_granted,
+                        base_cap=base_cap,
+                        max_turns=st.max_turns,
+                        max_tool_calls=st.max_tool_calls,
+                        max_tokens=st.max_tokens,
+                        action_steps=st.action_steps,
+                        turn=st.turns,
+                        tool=tool_name,
+                    )
                 else:
                     LOG.info(
                         ACTION_BUDGET_EXTENSION_REFUSED_EVENT,
                         gate_reason=gate_reason,
-                        requested=False,
+                        evidence=st.last_change_evidence,
                         max_action_steps=st.max_action_steps,
                         extensions_granted=st.budget_extensions_granted,
                         base_cap=base_cap,
@@ -6483,10 +6368,7 @@ async def run_agent_tool_loop(
                         tool=tool_name,
                     )
                     step_cap_trip = LimitReached(name="max_steps", value=st.max_action_steps)
-                    stopped = "action-step budget reached"
-                    page_facts = "" if st.final_turn_granted else await _page_facts_at_limit()
-                    _append_skipped_tool_results(st.messages, tool_calls[idx : idx + 1], stopped + page_facts)
-                    _append_skipped_tool_results(st.messages, tool_calls[idx + 1 :], stopped)
+                    _append_skipped_tool_results(st.messages, tool_calls[idx:], "action-step budget reached")
                     finish_spec = tool_by_name.get("finish")
                     block_refusal: str | None = None
                     if (
@@ -6595,7 +6477,7 @@ async def run_agent_tool_loop(
                             tool_calls_remaining=None if activity is None else activity.tool_calls_remaining,
                             tokens_remaining=None if activity is None else activity.tokens_remaining,
                         )
-                        observation = _budget_exhausted_observation(cap_text, activity, _requestable_grant())
+                        observation = _budget_exhausted_observation(cap_text, activity)
                         if block_refusal:
                             observation += f"\n\nThe block's completion was not accepted: {block_refusal}"
                         st.messages.append({"role": "user", "content": observation})
@@ -6606,10 +6488,7 @@ async def run_agent_tool_loop(
             # Consumed before the side-effecting pre-submit capture, so a call chosen on a page that is
             # gone leaves no artifacts; the recheck right before the handler covers the awaits below.
             hook_ctx = skyvern_context.current()
-            # A request for steps reads no page, and voiding it would end a run on its final turn. The refresh is
-            # consumed right after it instead.
-            requests_steps = tool_name == MORE_STEPS_TOOL
-            if hook_ctx is not None and hook_ctx.refresh_working_page and not requests_steps:
+            if hook_ctx is not None and hook_ctx.refresh_working_page:
                 refresh_action = await _consume_refresh_signal(
                     hook_ctx,
                     tool_name,
@@ -6691,7 +6570,7 @@ async def run_agent_tool_loop(
             # during the pre-dispatch probes above) is honored right before this call runs, as the
             # legacy per-action check does; the model chose it on a page that is gone.
             pre_ctx = skyvern_context.current()
-            if pre_ctx is not None and pre_ctx.refresh_working_page and not requests_steps:
+            if pre_ctx is not None and pre_ctx.refresh_working_page:
                 refresh_action = await _consume_refresh_signal(
                     pre_ctx,
                     tool_name,
@@ -7224,6 +7103,9 @@ async def run_agent_tool_loop(
                     "this mark no longer works"
                 )
                 st.canonical.invalidate_marks()
+            if spec is not None and spec.billable:
+                # The probe reads `url|document id`, and a page can write the typed value into its URL.
+                _note_field_filled(tool_name, args, result, probe_before and probe_before.rpartition("|")[2])
             _progress_observe_shadow(observe_summary, tool_name, attribution, shadow_baseline_before)
             if content_digest is not None:
                 stall_outcome, nudges_due = _perception_stall_check(

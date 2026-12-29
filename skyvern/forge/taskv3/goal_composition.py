@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from skyvern.forge.sdk.schemas.tasks import TaskType
+from skyvern.forge.sdk.services.credentials import is_unresolved_totp_placeholder
 from skyvern.forge.sdk.workflow.page_derived_templates import (
     NO_RENDER_RECORD,
     UNVERIFIED_ROOT_CLASSES,
@@ -471,6 +474,16 @@ CREDENTIAL_TOTP_FACT = (
 )
 
 
+# Names each one, since the data may also hold ordinary text such as `placeholder_label`. Without what the note says
+# about the value, the model edits the name or makes a new password when a page rejects it.
+SECRET_PLACEHOLDER_FACT = (
+    "These `placeholder_...` entries above each stand for a saved value that is hidden from you: {names}. Typing or "
+    "selecting the entry exactly as written enters that value. What a page says about that field is about the hidden "
+    "value, not about the entry's text. These values were set before this task. Unless the task gives another "
+    "value for such a field, the customer has only the saved one, and nothing in this task can change it."
+)
+
+
 def build_user_prompt(
     goal: str,
     parameters: dict[str, Any] | None,
@@ -479,6 +492,7 @@ def build_user_prompt(
     starting_url_is_current: bool = False,
     starting_url_withheld: bool = False,
     credential_totp_usable: bool = False,
+    secret_placeholders: Collection[str] = (),
     starting_page_fact: str | None = None,
 ) -> str:
     parts = [goal.strip()]
@@ -493,6 +507,14 @@ def build_user_prompt(
         parts.append(starting_page_fact)
     if parameters:
         parts.append("\nData provided for this task:\n" + json.dumps(parameters, indent=2, default=str))
-        if credential_totp_usable:
-            parts.append(CREDENTIAL_TOTP_FACT)
+    shown = "\n".join(parts)
+    # Longest first: one placeholder can be the start of another.
+    longest_first = sorted(secret_placeholders, key=len, reverse=True)
+    if longest_first and (found := re.findall("|".join(map(re.escape, longest_first)), shown)):
+        # A one-time-code entry stands for a code that changes, so the fact is not true of it.
+        saved = [name for name in dict.fromkeys(found) if not is_unresolved_totp_placeholder(name)]
+        if saved:
+            parts.append(SECRET_PLACEHOLDER_FACT.format(names=", ".join(f"`{name}`" for name in saved)))
+    if parameters and credential_totp_usable:
+        parts.append(CREDENTIAL_TOTP_FACT)
     return "\n".join(parts)
