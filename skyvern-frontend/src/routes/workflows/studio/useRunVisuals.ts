@@ -28,10 +28,15 @@ import { getRecordingUrls } from "../workflowRun/recordingUrls";
 import {
   filterTimelineToAttempt,
   findActiveItem,
+  findBlockSurroundingAction,
   findTimelineBlock,
   resolveScreenshotBlockId,
 } from "../workflowRun/workflowTimelineUtils";
+import type { BlockInPane } from "./runview/BlockResultViews";
+import { paneOf } from "./runview/blockViews";
 import { type HeroSelection } from "./runview/HeroScreenshot";
+import { definitionOf, useBlockView } from "./runview/useBlockView";
+import { useFilePages } from "./runview/useFilePages";
 import { useHeroScreenshot } from "./runview/useHeroScreenshot";
 import {
   buildFilmstrip,
@@ -56,6 +61,8 @@ export type RunVisuals = {
   // ?active= pins a specific step (anything but the live-edge "stream" pin).
   scrubbing: boolean;
   heroSelection: HeroSelection | null;
+  // What the selected block read or made, where that stands in place of its screenshot.
+  blockResult: BlockInPane | null;
 };
 
 function hasActionScreenshot(selection: HeroSelection | null): boolean {
@@ -74,7 +81,11 @@ function hasActionScreenshot(selection: HeroSelection | null): boolean {
  * and screenshots resolve per element kind (action → own artifact, container
  * block → leaf block, thought → LLM screenshot).
  */
-export function useRunVisuals(workflowRunId: string | undefined): RunVisuals {
+export function useRunVisuals(
+  workflowRunId: string | undefined,
+  // Only a pane that inspects the run shows a block's result, so nothing is loaded for one elsewhere.
+  withBlockResult = false,
+): RunVisuals {
   const queryOptions = { workflowRunId };
   const { data: workflowRun } = useWorkflowRunWithWorkflowQuery(queryOptions);
   const {
@@ -208,17 +219,89 @@ export function useRunVisuals(workflowRunId: string | undefined): RunVisuals {
       ),
     [frames],
   );
+  const selectedBlock = useMemo(() => {
+    if (!withBlockResult) return null;
+    if (isWorkflowRunBlock(activeItem)) return activeItem;
+    if (!isAction(activeItem)) return null;
+    // The error in the code of a block without a browser is listed as an action, and has no screenshot.
+    const block = findBlockSurroundingAction(
+      timeline ?? [],
+      activeItem.action_id,
+    );
+    return block && paneOf(block, definitionOf(block, workflowRun)) === "result"
+      ? block
+      : null;
+  }, [activeItem, timeline, withBlockResult, workflowRun]);
+  const pane =
+    selectedBlock &&
+    paneOf(selectedBlock, definitionOf(selectedBlock, workflowRun));
   // A selected block or thought offers Screenshots only once its artifacts resolve
   // to one (the same lookup the hero renders); otherwise the pill opens nothing.
   const { screenshot: selectionScreenshot, isLoading: selectionLoading } =
     useHeroScreenshot(
-      heroSelection?.kind === "action" ? null : heroSelection,
+      heroSelection?.kind === "action" ||
+        (pane === "result" && activeIteration === null)
+        ? null
+        : heroSelection,
       executing,
     );
+  const hasSelectionScreenshot = Boolean(
+    selectionScreenshot && !selectionScreenshot.archived,
+  );
+
+  const blockView = useBlockView(selectedBlock, timeline, workflowRun);
+  const firstFile = blockView?.pages[0]?.path ?? null;
+  const { data: filePages, isPending: filePagesPending } =
+    useFilePages(firstFile);
+  const blockResult = useMemo<BlockInPane | null>(() => {
+    if (!selectedBlock) return null;
+    const pages = !firstFile
+      ? "none"
+      : filePagesPending
+        ? "loading"
+        : filePages?.pages[0]?.pages.length
+          ? "drawn"
+          : "none";
+    // A pinned iteration of a loop shows the page that this iteration ended on.
+    const showsBrowser =
+      pane === "browser" ||
+      (pane === "pages" && pages === "none") ||
+      activeIteration !== null;
+    const hasRecording = recordingUrls.length > 0;
+    // A sentence alone says less than the recording that the pane shows without a screenshot.
+    const onlySentence =
+      blockView !== null &&
+      blockView.given.length + blockView.made.length === 0;
+    if (
+      showsBrowser &&
+      (selectionLoading ||
+        hasSelectionScreenshot ||
+        (hasRecording && onlySentence))
+    ) {
+      return null;
+    }
+    return blockView || pane === "result"
+      ? { block: selectedBlock, view: blockView, pages, runOver: finalized }
+      : null;
+  }, [
+    activeIteration,
+    blockView,
+    filePages,
+    filePagesPending,
+    finalized,
+    firstFile,
+    hasSelectionScreenshot,
+    pane,
+    recordingUrls,
+    selectedBlock,
+    selectionLoading,
+  ]);
+
   const hasScreenshots =
-    heroSelection?.kind === "block" || heroSelection?.kind === "thought"
-      ? Boolean(selectionScreenshot && !selectionScreenshot.archived)
-      : hasScreenshotFrame || hasActionScreenshot(heroSelection);
+    blockResult !== null ||
+    (heroSelection?.kind === "block" || heroSelection?.kind === "thought"
+      ? hasSelectionScreenshot
+      : hasScreenshotFrame || hasActionScreenshot(heroSelection));
   const screenshotsPending =
     !hasScreenshots &&
     (selectionLoading || (timelineFetching && timeline === undefined));
@@ -238,5 +321,6 @@ export function useRunVisuals(workflowRunId: string | undefined): RunVisuals {
     screenshotsPending,
     scrubbing,
     heroSelection,
+    blockResult,
   };
 }

@@ -32,11 +32,16 @@ import {
   type WorkflowRunMilestoneCardProps,
   usePageSlots,
 } from "@/store/PageSlots";
-import { isRecord } from "@/util/utils";
+import {
+  HAR_ANTI_BOT_DIAGNOSTIC,
+  needsGmailReconnect,
+} from "@/util/failureCategoryDisplay";
+import { cn, isRecord } from "@/util/utils";
 import {
   FirstRunRecoveryGuidance,
   shouldShowRecoveryGuidance,
 } from "@/components/onboarding/FirstRunRecoveryGuidance";
+import { useCanReconnectGmail } from "@/hooks/useCanReconnectGmail";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import {
@@ -80,6 +85,9 @@ import {
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
 } from "../panes";
+import { useStudioShellContext } from "../StudioShellContext";
+import { useBrowserPaneView } from "../useBrowserPaneView";
+import { useScrollEdges } from "../useScrollEdges";
 import { useStudioPanes } from "../useStudioPanes";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
 import { matchFailureTips } from "./failureTips";
@@ -113,6 +121,7 @@ import {
   RunFailureLine,
 } from "./RunFailurePresentation";
 import { resolveEditorSelectionPin } from "./editorSelectionPin";
+import { useBlockView } from "./useBlockView";
 import { resolveTimelineBlockJumpNodeId } from "./timelineBlockJump";
 
 const RECOVERY_GUIDANCE_TREATMENT_SURFACE_FLAG =
@@ -236,7 +245,7 @@ export function RunView({
   const autoPinFrame = useRunViewStore((s) => s.autoPinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
   const resetRunView = useRunViewStore((s) => s.reset);
-  const { panes: studioPanes, preserveNextEntry } = useStudioPanes();
+  const { panes: studioPanes, openPane, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
   const docOnScreen = useDocOnScreen();
   const navigate = useNavigate();
@@ -262,9 +271,7 @@ export function RunView({
   );
   const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
   const [focusedValue, setFocusedValue] = useState<PillTarget | null>(null);
-  const [summaryClosedBlockId, setSummaryClosedBlockId] = useState<
-    string | null
-  >(null);
+  const [closedBlockId, setClosedBlockId] = useState<string | null>(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
     scope: string;
@@ -332,7 +339,11 @@ export function RunView({
         experimentVersion: recoveryGuidanceAssignment.experiment_version,
         arm: recoveryGuidanceAssignment.arm,
         eligibleRunId: recoveryGuidanceAssignment.eligible_run_id,
-        failureCategory: workflowRun.failure_category?.[0]?.category ?? null,
+        failureCategory:
+          workflowRun.failure_category?.[0]?.reason_code ===
+          HAR_ANTI_BOT_DIAGNOSTIC
+            ? null
+            : (workflowRun.failure_category?.[0]?.category ?? null),
       };
     }, [recoveryGuidanceAssignment, workflowRun]);
   const showFirstFailedRunRecovery = shouldShowRecoveryGuidance({
@@ -567,14 +578,25 @@ export function RunView({
     () => resolveLandingSelectionId(frames, currentTimeline, finalized),
     [frames, currentTimeline, finalized],
   );
+  const gmailNeedsReconnect = needsGmailReconnect(
+    workflowRun?.failure_category,
+  );
+  const canReconnectGmail = useCanReconnectGmail(failed && gmailNeedsReconnect);
   const codeFailure = useMemo(
     () =>
-      findRunCodeBlockFailure(
-        workflowRun?.failure_reason,
-        currentTimeline,
-        finallyBlockLabel,
-      ),
-    [workflowRun?.failure_reason, currentTimeline, finallyBlockLabel],
+      gmailNeedsReconnect
+        ? null
+        : findRunCodeBlockFailure(
+            workflowRun?.failure_reason,
+            currentTimeline,
+            finallyBlockLabel,
+          ),
+    [
+      gmailNeedsReconnect,
+      workflowRun?.failure_reason,
+      currentTimeline,
+      finallyBlockLabel,
+    ],
   );
   const failedBlock = useMemo(
     () => failingBlock(currentTimeline, finallyBlockLabel),
@@ -686,15 +708,39 @@ export function RunView({
       ),
     [timeline, currentTimeline, selectedId, finalized, finallyBlockLabel],
   );
-  const cardBlockId =
-    resolveCardSelection(activeItem, cardTimeline)?.block
-      .workflow_run_block_id ?? null;
+  const cardBlock =
+    resolveCardSelection(activeItem, cardTimeline)?.block ?? null;
+  const cardBlockId = cardBlock?.workflow_run_block_id ?? null;
+  const cardView = useBlockView(cardBlock, cardTimeline, workflowRun);
+  const {
+    blockResult,
+    setView: setBrowserView,
+    visuals,
+  } = useBrowserPaneView();
+  const { isPaneOnScreen } = useStudioShellContext();
+  const inPane =
+    blockResult &&
+    blockResult.block.workflow_run_block_id === cardBlockId &&
+    isPaneOnScreen?.("browser")
+      ? blockResult.pages === "none"
+        ? "result"
+        : "pages"
+      : null;
+  const pagesOutOfSight =
+    inPane === null &&
+    visuals.blockResult?.pages === "drawn" &&
+    visuals.blockResult.block.workflow_run_block_id === cardBlockId;
+  const showPages = () => {
+    openPane("browser");
+    setBrowserView("screenshots");
+  };
+  const { ref: scrollRef, edges } = useScrollEdges(view);
   if (
-    summaryClosedBlockId !== null &&
+    closedBlockId !== null &&
     cardBlockId !== null &&
-    cardBlockId !== summaryClosedBlockId
+    cardBlockId !== closedBlockId
   ) {
-    setSummaryClosedBlockId(null);
+    setClosedBlockId(null);
   }
 
   // Selecting a block on the editor canvas moves the run selection onto it, so
@@ -1048,20 +1094,28 @@ export function RunView({
   const failureHeadline = codeFailure
     ? codeFailure.title
     : failureReason.headline;
+  const reasonInPane =
+    inPane === "result" &&
+    cardBlock?.failure_reason &&
+    workflowRun.failure_reason?.includes(cardBlock.failure_reason);
   const failureDetail = failureReason.detail;
+  const adviceInPane = inPane === "result" && cardBlockId === failureBlockId;
   const failureTips = [
-    ...(codeFailure ? [codeFailure.guidance] : []),
+    ...(codeFailure && !adviceInPane ? [codeFailure.guidance] : []),
     ...matchFailureTips(workflowRun.failure_reason ?? null),
   ];
-  // Editing code cannot reach a sandbox that was never available, so a fault the
-  // block did not cause offers a retry alone rather than an Ember session that
-  // would rewrite working code.
-  const showFix = codeFailure === null || codeFailure.recovery !== "retry";
+  // Editing code cannot reach a sandbox that was never available, or a Gmail that
+  // Skyvern can't read, so a fault the block did not cause offers no Ember session
+  // that would rewrite working code.
+  const showFix =
+    !gmailNeedsReconnect &&
+    (codeFailure === null || codeFailure.recovery !== "retry");
   const hasFixAction = Boolean(onFix && showFix);
   const recovery =
     failed && !embedded ? (
       <>
         <FailureRecoveryActions
+          reconnectGmail={canReconnectGmail}
           onFix={
             onFix && hasFixAction
               ? () => onFix(failedBlock?.label ?? null)
@@ -1093,7 +1147,14 @@ export function RunView({
     ) : null;
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overflow-x-hidden p-2">
+    <div
+      ref={scrollRef}
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overflow-x-hidden p-2",
+        edges.bottom &&
+          "max-md:[mask-image:linear-gradient(to_bottom,#000_calc(100%-2.5rem),transparent)]",
+      )}
+    >
       {runPrompts}
       {embedded ||
       !(
@@ -1154,7 +1215,7 @@ export function RunView({
               <RunFailureLine
                 workflowRun={workflowRun}
                 errorCodes={failureErrorCodes}
-                headline={failureHeadline}
+                headline={reasonInPane ? null : failureHeadline}
                 detail={failureDetail}
                 tips={failureTips}
               >
@@ -1223,8 +1284,15 @@ export function RunView({
               runFinalized={finalized}
               definitionBlocks={workflow?.workflow_definition?.blocks}
               runParameters={runInputs.parameters}
-              summaryClosedBlockId={summaryClosedBlockId}
-              onSummaryClosedBlockIdChange={setSummaryClosedBlockId}
+              view={cardView}
+              inPane={inPane}
+              errorShown={
+                inPane === "result" ||
+                (failed && cardBlockId === failureBlockId)
+              }
+              onShowPages={pagesOutOfSight ? showPages : undefined}
+              closedBlockId={closedBlockId}
+              onClosedBlockIdChange={setClosedBlockId}
             />
           </RunValueSourcesContext.Provider>
         </div>

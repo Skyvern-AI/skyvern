@@ -6,6 +6,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { cn } from "@/util/utils";
 
+import { humanizeKey } from "../../editor/panels/workflowReviewDiff";
 import { isEmptyRunValue, runValueText } from "../runProjections";
 
 export type RunDataMode = "table" | "json";
@@ -86,34 +87,52 @@ export function RunDataRow({
   label,
   copyValue,
   focused = false,
+  stacked = false,
   children,
 }: {
   label: string;
   copyValue?: string | null;
   focused?: boolean;
+  // The label stands above the value, for a narrow place.
+  stacked?: boolean;
   children: ReactNode;
 }) {
   return (
     <div
       data-focused={focused || undefined}
       className={cn(
-        "flex items-start gap-3 py-2",
+        "flex items-start gap-3",
+        stacked ? "py-3" : "py-2",
         focused && RUN_DATA_FOCUS_CLASS,
       )}
     >
-      <span
-        className="w-36 shrink-0 truncate pt-0.5 font-mono text-xs text-muted-foreground"
-        title={label}
-      >
-        {label}
-      </span>
+      {stacked ? null : (
+        <span
+          className="w-36 shrink-0 truncate pt-0.5 font-mono text-xs text-muted-foreground"
+          title={label}
+        >
+          {label}
+        </span>
+      )}
       <div className="min-w-0 flex-1 break-words text-sm text-foreground">
+        {stacked ? (
+          <div
+            className="mb-1 truncate text-xs text-muted-foreground max-md:text-[13px]"
+            title={label}
+          >
+            {humanizeKey(label)}
+          </div>
+        ) : null}
         {children}
       </div>
       {copyValue ? (
         <CopyButton
           value={copyValue}
-          className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+          className={cn(
+            "h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground",
+            stacked &&
+              "max-md:relative max-md:after:absolute max-md:after:-inset-2",
+          )}
         />
       ) : (
         <span aria-hidden className="w-6 shrink-0" />
@@ -122,19 +141,24 @@ export function RunDataRow({
   );
 }
 
-export function RunDataValue({ value }: { value: unknown }) {
+export function RunDataValue({
+  value,
+  whole = false,
+}: {
+  value: unknown;
+  whole?: boolean;
+}) {
   const text = runValueText(value);
   if (text === null) {
     return <span className="text-muted-foreground">—</span>;
   }
   return (
     <span
-      className={
-        typeof value === "object"
-          ? "line-clamp-3 font-mono text-xs"
-          : "line-clamp-3 whitespace-pre-wrap"
-      }
-      title={text}
+      className={cn(
+        !whole && "line-clamp-3",
+        typeof value === "object" ? "font-mono text-xs" : "whitespace-pre-wrap",
+      )}
+      title={whole ? undefined : text}
     >
       {text}
     </span>
@@ -173,10 +197,12 @@ export function RunDataEntry({
   label,
   value,
   focusPath = null,
+  stacked = false,
 }: {
   label: string;
   value: unknown;
   focusPath?: RunDataFocusPath | null;
+  stacked?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const children = childEntries(value);
@@ -195,8 +221,9 @@ export function RunDataEntry({
         label={label}
         copyValue={runValueText(value)}
         focused={focused}
+        stacked={stacked}
       >
-        <RunDataValue value={value} />
+        <RunDataValue value={value} whole={stacked} />
       </RunDataRow>
     );
   }
@@ -207,13 +234,17 @@ export function RunDataEntry({
         label={label}
         copyValue={runValueText(value)}
         focused={focused}
+        stacked={stacked}
       >
         <button
           type="button"
           aria-expanded={expanded}
           aria-label={`${expanded ? "Collapse" : "Expand"} ${label}`}
           onClick={() => setOpen((current) => !current)}
-          className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            stacked && "max-md:min-h-10 max-md:text-[13px]",
+          )}
         >
           <ChevronRightIcon
             className={cn(
@@ -234,6 +265,7 @@ export function RunDataEntry({
               label={key}
               value={child}
               focusPath={key === focusedChild ? rest : null}
+              stacked={stacked}
             />
           ))}
         </div>

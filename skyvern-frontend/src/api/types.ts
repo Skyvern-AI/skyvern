@@ -27,6 +27,7 @@ export const ArtifactType = {
   SkyvernLog: "skyvern_log",
   SkyvernLogRaw: "skyvern_log_raw",
   PDF: "pdf",
+  BlockInputs: "block_inputs",
 } as const;
 
 export type ArtifactType = (typeof ArtifactType)[keyof typeof ArtifactType];
@@ -41,6 +42,7 @@ export const TriggerType = {
   JobRecipeExtract: "job_recipe_extract",
   JobRecipeApply: "job_recipe_apply",
   SeoRecipeSubmit: "seo_recipe_submit",
+  IntegrationAction: "integration_action",
 } as const;
 
 export type TriggerType = (typeof TriggerType)[keyof typeof TriggerType];
@@ -1484,6 +1486,12 @@ export type TestLoginResponse = {
   status: string;
 };
 
+export type AccountToReconnect = {
+  provider: "gmail";
+  connection_id: string;
+  email_address: string;
+};
+
 export type TestCredentialStatusResponse = {
   credential_id: string;
   workflow_run_id: string;
@@ -1500,4 +1508,5 @@ export type TestCredentialStatusResponse = {
   browser_profile_id?: string | null;
   tested_url?: string | null;
   browser_profile_failure_reason?: string | null;
+  account_to_reconnect?: AccountToReconnect | null;
 };

@@ -145,15 +145,15 @@ const ACRONYMS = new Set([
   "url",
 ]);
 
-const FIELD_LABEL_OVERRIDES: Record<string, string> = {
-  wait_sec: "Wait (seconds)",
-  loop_variable_reference: "Loop over",
-  max_steps_per_run: "Max steps",
-  block_type: "Block type",
-};
+const FIELD_LABEL_OVERRIDES = new Map([
+  ["wait_sec", "Wait (seconds)"],
+  ["loop_variable_reference", "Loop over"],
+  ["max_steps_per_run", "Max steps"],
+  ["block_type", "Block type"],
+]);
 
 function humanizeKey(key: string): string {
-  const override = FIELD_LABEL_OVERRIDES[key];
+  const override = FIELD_LABEL_OVERRIDES.get(key);
   if (override) return override;
   const words = key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -970,7 +970,10 @@ function diffInputs(
 
 // Labels match the workflow settings editor, so a change reads the way the
 // setting is named where the user would edit it.
-const SETTING_LABELS: Record<keyof WorkflowSettings, string> = {
+const SETTING_LABELS: Record<
+  Exclude<keyof WorkflowSettings, "unshown">,
+  string
+> = {
   model: "Model",
   workflowSystemPrompt: "Agent system prompt",
   webhookCallbackUrl: "Webhook callback URL",
@@ -1046,7 +1049,7 @@ function diffSettings(
   const afterSettings = comparableSettings(after);
   return [
     ...metadata,
-    ...(Object.keys(SETTING_LABELS) as Array<keyof WorkflowSettings>)
+    ...(Object.keys(SETTING_LABELS) as Array<keyof typeof SETTING_LABELS>)
       .filter(
         (key) => !areValuesEquivalent(beforeSettings[key], afterSettings[key]),
       )

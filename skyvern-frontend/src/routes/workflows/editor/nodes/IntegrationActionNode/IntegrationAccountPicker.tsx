@@ -32,10 +32,10 @@ import {
   useOAuthConnections,
 } from "@/hooks/useOAuthConnections";
 import {
-  getMicrosoftOAuthCredentialScopesGranted,
   getMicrosoftOAuthCredentialScopesRequested,
+  hasMicrosoftOAuthCredentialScopes,
   isMicrosoftOAuthCredentialActive,
-  normalizeMicrosoftScopeSegment,
+  matchesMicrosoftOAuthIntegrationScopes,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
 import { useHasCapability } from "@/store/PageSlots";
@@ -48,11 +48,7 @@ import {
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
 import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
-import {
-  GOOGLE_GMAIL_REQUIRED_SCOPES,
-  isNarrowDriveGrant,
-} from "@/util/googleScopes";
-import { MICROSOFT_POWERBI_REQUIRED_SCOPES } from "@/util/microsoftScopes";
+import { isNarrowDriveGrant } from "@/util/googleScopes";
 import { cn } from "@/util/utils";
 import { stripBidiIsolates } from "@/util/bidiText";
 import { ExclamationTriangleIcon } from "@radix-ui/react-icons";
@@ -89,12 +85,16 @@ const OUTLOOK_ORGANIZE_ACTIONS = new Set(
 );
 const RECONNECT_PREFIX = "__reconnect__:";
 
-// Google/Microsoft fit comes from the server's account_fit; shared-route providers have one fixed scope set.
+// Google/Microsoft fit comes from the server's account_fit, or in a trigger's form from the scopes the trigger needs;
+// shared-route providers have one fixed scope set.
 function useOAuthAccounts(
-  provider: IntegrationCatalogEntryWithActions["oauthProvider"],
+  {
+    oauthProvider: provider,
+    requiredScopes = [],
+  }: IntegrationCatalogEntryWithActions,
   actionKey: string,
   updatesEnabled: boolean,
-  triggerForm: boolean,
+  triggerNeeds: readonly string[] | undefined,
 ): {
   accounts: PickerAccount[];
   isLoading: boolean;
@@ -147,15 +147,12 @@ function useOAuthAccounts(
           id: credential.id,
           label: oauthAccountLabel(credential, appNames),
           active: isGoogleOAuthCredentialActive(credential),
-          fit:
-            unavailable ||
-            (triggerForm &&
-              credential.action_fit?.[actionKey] !== "yes" &&
-              !hasGoogleOAuthCredentialScopes(
-                credential,
-                GOOGLE_GMAIL_REQUIRED_SCOPES,
-              ))
-              ? "no"
+          fit: unavailable
+            ? "no"
+            : triggerNeeds
+              ? hasGoogleOAuthCredentialScopes(credential, triggerNeeds)
+                ? "yes"
+                : "no"
               : (credential.action_fit?.[actionKey] ?? "unknown"),
           accountRecorded: credential.account_recorded,
           organizeUnavailable: unavailable,
@@ -172,44 +169,44 @@ function useOAuthAccounts(
       }),
     };
   }
+  // An account with no record of what it asked for could be any product's, so it stays in the list.
+  const belongsToOtherProduct = (credential: MicrosoftOAuthCredential) =>
+    getMicrosoftOAuthCredentialScopesRequested(credential).length > 0 &&
+    !matchesMicrosoftOAuthIntegrationScopes(credential, requiredScopes);
   return {
     isLoading: microsoft.isLoading,
     isFetching: microsoft.isFetching,
     isError: Boolean(microsoft.error),
     accounts: microsoft.credentials
-      .filter(
-        (credential) =>
-          !updatesEnabled ||
-          !actionKey.startsWith("outlook.") ||
-          ![
-            ...getMicrosoftOAuthCredentialScopesRequested(credential),
-            ...getMicrosoftOAuthCredentialScopesGranted(credential),
-          ].some(
-            (scope) =>
-              normalizeMicrosoftScopeSegment(scope) ===
-              MICROSOFT_POWERBI_REQUIRED_SCOPES[0],
-          ),
-      )
+      .filter((credential) => !belongsToOtherProduct(credential))
       .map((credential) => ({
         id: credential.id,
         label: oauthAccountLabel(credential, appNames),
         active: isMicrosoftOAuthCredentialActive(credential),
-        fit: updatesEnabled
-          ? (credential.action_fit?.[actionKey] ?? "unknown")
-          : "unknown",
+        fit: triggerNeeds
+          ? hasMicrosoftOAuthCredentialScopes(credential, triggerNeeds)
+            ? "yes"
+            : "no"
+          : updatesEnabled
+            ? (credential.action_fit?.[actionKey] ?? "unknown")
+            : "unknown",
         microsoft: credential,
       })),
   };
 }
 
-function accountHint(account: PickerAccount, actionKey: string): string | null {
+function accountHint(
+  account: PickerAccount,
+  actionKey: string,
+  triggerForm: boolean,
+): string | null {
   if (!account.active) return "Needs reconnect";
   if (account.fit === "no") {
     if (account.providerHint) return account.providerHint;
     if (GMAIL_ORGANIZE_ACTIONS.has(actionKey)) {
       return "Reconnect this Gmail account and allow email organization on Integrations.";
     }
-    return "Missing permission for this action. Reconnect it on Integrations.";
+    return `Missing permission for this ${triggerForm ? "trigger" : "action"}. Reconnect it on Integrations.`;
   }
   if (account.fit === "unknown" && !account.providerHint)
     return "Permissions unknown";
@@ -224,6 +221,8 @@ type Props = {
   value: string;
   onChange: (connectionId: string) => void;
   disabled?: boolean;
+  // The scopes a trigger needs. Set only in a trigger's form, where a pick changes no step of the agent.
+  triggerNeeds?: readonly string[];
 };
 
 function ConnectionIdField({
@@ -259,10 +258,9 @@ function OAuthAccountPicker({
   value,
   onChange,
   disabled,
-  triggerForm = false,
-}: Props & {
-  triggerForm?: boolean;
-}) {
+  triggerNeeds,
+}: Props) {
+  const triggerForm = triggerNeeds !== undefined;
   const requiredAria = useRequiredFieldAria();
   const updatesEnabled =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true ||
@@ -282,6 +280,7 @@ function OAuthAccountPicker({
     orgId: typeof activeOrgId;
     nodeId: string;
   } | null>(null);
+  const appliedAccount = useRef<typeof pendingAccount>(null);
   const valueAtConnect = useRef(value);
   const orgAtConnect = useRef(activeOrgId);
   const nodeAtConnect = useRef(nodeId);
@@ -325,6 +324,9 @@ function OAuthAccountPicker({
       return;
     }
     if (!triggerForm && (mutationLocked || isEditorMutationLocked())) return;
+    // The stores below render the editor at once, before React has cleared pendingAccount.
+    if (appliedAccount.current === pendingAccount) return;
+    appliedAccount.current = pendingAccount;
     setPendingAccount(null);
     if (!triggerForm) useWorkflowSnapshotStore.getState().markUserEdit();
     onChange(pendingAccount.id);
@@ -341,10 +343,10 @@ function OAuthAccountPicker({
     onChange,
   ]);
   const oauth = useOAuthAccounts(
-    entry.oauthProvider,
+    entry,
     actionKey,
     updatesEnabled,
-    triggerForm,
+    triggerNeeds,
   );
   const { accounts } = oauth;
   const firstUsableId = accounts.find(
@@ -362,19 +364,19 @@ function OAuthAccountPicker({
   });
   if (oauth.isLoading) return <Skeleton className="h-9 w-full" />;
   const saved = accounts.find((account) => account.id === value);
-  const savedHint = saved ? accountHint(saved, actionKey) : null;
+  const savedHint = saved ? accountHint(saved, actionKey, triggerForm) : null;
   const actionName = entry.actions
     ?.find((item) => `${entry.id}.${item.id}` === actionKey)
     ?.name.toLowerCase();
-  const outlookProfile =
+  const microsoftProfile =
     actionKey === "outlook.send_email"
       ? "outlook_mail_send"
       : OUTLOOK_ORGANIZE_ACTIONS.has(actionKey)
         ? "outlook_mail_organize"
-        : "outlook_mail";
+        : (entry.oauthScopeProfile ?? entry.id);
   const reconnectBlocked = (account: PickerAccount) => {
-    if (entry.id !== "outlook" || !account.microsoft) return null;
-    const policy = reconnectPolicy(account.microsoft, outlookProfile);
+    if (!account.microsoft) return null;
+    const policy = reconnectPolicy(account.microsoft, microsoftProfile);
     if (policy === "not_yours")
       return "Only the person who connected this account can reconnect it.";
     if (policy === "personal_first")
@@ -391,28 +393,28 @@ function OAuthAccountPicker({
           : account.fit === "no"
             ? actionName
               ? `Missing permission to ${actionName}`
-              : "Missing permission for this action"
+              : `Missing permission for this ${triggerForm ? "trigger" : "action"}`
             : null;
-  const currentProblem =
-    saved && (problem(saved) ?? accountHint(saved, actionKey));
+  const currentProblem = saved && (problem(saved) ?? savedHint);
   const connect = (credentialId?: string, setAccount = false) => {
-    if (entry.oauthProvider === "microsoft" && entry.id === "outlook") {
+    if (entry.oauthProvider === "microsoft") {
       setPendingAccount(null);
       valueAtConnect.current = value;
       orgAtConnect.current = activeOrgId;
       nodeAtConnect.current = nodeId;
       void microsoftConnect.connect(
         accounts.find((item) => item.id === credentialId)?.microsoft,
-        outlookProfile,
+        microsoftProfile,
+        entry.requiredScopes,
       );
       return;
     }
     if (entry.oauthProvider !== "google") {
-      const page =
-        entry.oauthProvider === "microsoft"
-          ? "/integrations"
-          : `/integrations/${encodeURIComponent(entry.id)}`;
-      window.open(page, "_blank", "noopener,noreferrer");
+      window.open(
+        `/integrations/${encodeURIComponent(entry.id)}`,
+        "_blank",
+        "noopener,noreferrer",
+      );
       return;
     }
     const account = accounts.find((item) => item.id === credentialId);
@@ -427,15 +429,13 @@ function OAuthAccountPicker({
     void googleConnect.connect({
       integrationId: entry.id,
       scopeProfile:
-        entry.id === "google_drive"
-          ? "google_drive"
-          : entry.id === "gmail"
-            ? GMAIL_ORGANIZE_ACTIONS.has(actionKey)
-              ? "gmail_organize"
-              : actionKey.includes("send")
-                ? "gmail_send"
-                : "gmail"
-            : "google_sheets",
+        entry.id === "gmail"
+          ? GMAIL_ORGANIZE_ACTIONS.has(actionKey)
+            ? "gmail_organize"
+            : actionKey.includes("send")
+              ? "gmail_send"
+              : "gmail"
+          : (entry.oauthScopeProfile ?? entry.id),
       credentialId,
       setAccount,
     });
@@ -515,7 +515,7 @@ function OAuthAccountPicker({
         </SelectTrigger>
         <SelectContent>
           {accounts.map((account) => {
-            const hint = accountHint(account, actionKey);
+            const hint = accountHint(account, actionKey, triggerForm);
             const accountProblem = problem(account);
             const detail = updatesEnabled
               ? (accountProblem ?? hint ?? account.providerHint)
@@ -533,7 +533,8 @@ function OAuthAccountPicker({
                     blocked !== null ||
                     (entry.oauthProvider === "google"
                       ? !canAuthorize
-                      : entry.id === "outlook" && !canAuthorizeMicrosoft)
+                      : entry.oauthProvider === "microsoft" &&
+                        !canAuthorizeMicrosoft)
                   }
                   textValue={account.label}
                 >
@@ -555,7 +556,7 @@ function OAuthAccountPicker({
                       {needsNewAccount.has(account.id)
                         ? "Connect a new account"
                         : entry.oauthProvider === "google" ||
-                            entry.id === "outlook"
+                            entry.oauthProvider === "microsoft"
                           ? "Reconnect"
                           : "Reconnect on Integrations"}
                     </span>
@@ -589,7 +590,7 @@ function OAuthAccountPicker({
               updatesEnabled &&
               (entry.oauthProvider === "google"
                 ? !canAuthorize
-                : entry.id === "outlook" && !canAuthorizeMicrosoft)
+                : entry.oauthProvider === "microsoft" && !canAuthorizeMicrosoft)
             }
           >
             {updatesEnabled
@@ -623,14 +624,4 @@ function IntegrationAccountPicker(props: Props) {
   return <ConnectionIdField {...props} />;
 }
 
-const GMAIL_TRIGGER_ENTRY: IntegrationCatalogEntryWithActions = {
-  id: "gmail",
-  name: "Gmail",
-  status: "live",
-  oauthProvider: "google",
-  actions: [
-    { id: "read_inbox", name: "Read inbox", description: "", inputs: {} },
-  ],
-};
-
-export { IntegrationAccountPicker, OAuthAccountPicker, GMAIL_TRIGGER_ENTRY };
+export { IntegrationAccountPicker, OAuthAccountPicker };

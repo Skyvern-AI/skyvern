@@ -18,6 +18,9 @@ export type BrowserPaneViewIntent =
 type StudioBrowserState = {
   streamUrl: string | null;
   debugStream: { browserSessionId: string | null; state: StreamState } | null;
+  // The debug stream lost its connection before showing a frame and is dialling again.
+  debugReconnecting: boolean;
+  setDebugReconnecting: (reconnecting: boolean) => void;
   // The latest run's own stream, when it runs outside the debug session. Not
   // cleared by reset(): that follows the debug session, and a live run stream
   // doesn't re-emit.
@@ -78,6 +81,8 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
   setStreamUrl: (streamUrl) => set({ streamUrl }),
   setDebugStreamState: (state, browserSessionId) =>
     set({ debugStream: { browserSessionId, state } }),
+  debugReconnecting: false,
+  setDebugReconnecting: (debugReconnecting) => set({ debugReconnecting }),
   setRunStreamState: (state, workflowRunId) =>
     set({ runStream: { workflowRunId, state } }),
   markActivity: () =>
@@ -105,6 +110,7 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
     set({
       streamUrl: null,
       debugStream: null,
+      debugReconnecting: false,
       hasUnseenActivity: false,
       view: "auto",
       adoptingHandedOffBrowser: false,

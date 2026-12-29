@@ -13,7 +13,7 @@ import { ControlTooltip } from "./ControlTooltip";
 import { PastRunsList } from "./PastRunsList";
 import { paneMeta, railLabel } from "./paneMeta";
 import { WORKFLOW_AUTHORING_PANES, type StudioPaneId } from "./panes";
-import { useStudioPaneIds, useStudioPanes } from "./useStudioPanes";
+import { useStudioAvailablePaneIds, useStudioPanes } from "./useStudioPanes";
 import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
 
 /**
@@ -24,7 +24,7 @@ import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
  */
 export function StudioStageLauncher() {
   const { openPane } = useStudioPanes();
-  const paneIds = useStudioPaneIds();
+  const paneIds = useStudioAvailablePaneIds();
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
   const clearBrowserActivity = useStudioBrowserStore((s) => s.clearActivity);
   const computer = useStudioBrowserStore((s) => s.showsComputer);

@@ -3,7 +3,11 @@ import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import { convertToParametersYAML } from "./utils";
 import { buildWorkflowSaveRequest } from "./workflowYamlDocument";
 import { normalizeRetryPolicy } from "./nodes/StartNode/retryPolicyUtils";
-import { apiWorkflowToSettings } from "./apiWorkflowToSettings";
+import {
+  loadedSettingsOf,
+  restoreLoadedSettings,
+  withLeftOutSettings,
+} from "./loadedSettings";
 import Dagre from "@dagrejs/dagre";
 import type { QueryClient } from "@tanstack/react-query";
 import { queryClient as appQueryClient } from "@/api/QueryClient";
@@ -155,6 +159,7 @@ import {
 import { actionNodeDefaultData, isActionNode } from "./nodes/ActionNode/types";
 import {
   isNavigationNode,
+  isSavedAsTaskV2,
   navigationNodeDefaultData,
   MAX_STEPS_DEFAULT,
 } from "./nodes/NavigationNode/types";
@@ -249,12 +254,13 @@ import {
 import { validateSplitPdfNode } from "./nodes/SplitPdfNode/validate";
 import {
   blockDeleteTarget,
+  changeUnshownInputTexts,
   containsJinjaReference,
   descendants,
   getAffectedBlocks,
   removeJinjaReferenceFromNodes,
   replaceJinjaReference,
-  SKIP_KEYS_FOR_JINJA_CHECK,
+  SKIP_KEYS_FOR_JINJA_RENAME,
   stripPythonComments,
   transformStringFieldsInObject,
   type AffectedBlock,
@@ -769,6 +775,26 @@ export function splitEmailList(value: string): Array<string> {
     .filter(Boolean);
 }
 
+/** One line of text for the form. An address with a comma of its own stands in quotes, so that it stays one file. */
+export function attachmentsToText(files: Array<string>): string {
+  const hasOwnComma = (file: string) =>
+    file.replace(/\{\{.*?\}\}|\{%.*?%\}/gs, "").includes(",");
+  return files
+    .map((file) =>
+      hasOwnComma(file) && !file.includes('"') ? `"${file}"` : file,
+    )
+    .join(", ");
+}
+
+const ATTACHMENT_ENTRY =
+  /\s*"[^"]*"\s*(?=,|$)|(?:\{\{.*?\}\}|\{%.*?%\}|[^,])+/gs;
+
+export function attachmentsFromText(text: string): Array<string> {
+  return (text.match(ATTACHMENT_ENTRY) ?? [])
+    .map((entry) => entry.trim().replace(/^"([^"]*,[^"]*)"$/, "$1"))
+    .filter(Boolean);
+}
+
 // Keep this sentinel aligned with skyvern/forge/sdk/workflow/models/parameter.py.
 const UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY = "UNUSED_CUSTOM_SMTP_PLACEHOLDER";
 
@@ -840,13 +866,9 @@ function blockEngineNodeData(
   };
 }
 
-// The marker is written only beside skyvern-1.0, and only when set, so an unmarked block's YAML is unchanged.
+// The marker is written only when set, so an unmarked block's YAML is unchanged.
 function engineYAML(engine: RunEngine | null, enginePinned?: boolean) {
-  return {
-    engine,
-    ...(enginePinned &&
-      engine === RunEngine.SkyvernV1 && { engine_pinned: true }),
-  };
+  return { engine, ...(enginePinned && { engine_pinned: true }) };
 }
 
 function blockEngineYAML(
@@ -1037,12 +1059,13 @@ function convertToNode(
           completeVerification: block.complete_verification,
           completeCriterionIsUntrusted: block.complete_criterion_is_untrusted,
           legacyV2Available: isV2Engine,
+          storedAsNavigation: isV2Engine,
           includeActionHistoryInVerification:
             block.include_action_history_in_verification ?? false,
           // When engine is SkyvernV2, use navigation_goal as the prompt
           prompt: isV2Engine ? (block.navigation_goal ?? "") : "",
           maxSteps: isV2Engine
-            ? (block.max_steps_per_run ?? MAX_STEPS_DEFAULT)
+            ? (block.max_steps_per_run ?? null)
             : MAX_STEPS_DEFAULT,
         },
       };
@@ -1273,7 +1296,7 @@ function convertToNode(
           ...commonData,
           body: block.body,
           bodyFormat: block.body_format ?? "text",
-          fileAttachments: block.file_attachments.join(", "),
+          fileAttachments: attachmentsToText(block.file_attachments),
           recipients: block.recipients.join(", "),
           subject: block.subject,
           sender: block.sender,
@@ -2625,12 +2648,16 @@ function getElements(
   settings: WorkflowSettings,
   editable: boolean,
   effectiveDefaultEngine?: RunEngine | null,
-  options?: { emailProviderCatalog?: IntegrationCatalogEntryWithActions[] },
+  options?: {
+    emailProviderCatalog?: IntegrationCatalogEntryWithActions[];
+    startNodeId?: string;
+  },
 ): {
   nodes: Array<AppNode>;
   edges: Array<Edge>;
   validationError: WorkflowValidationError | null;
 } {
+  const storedBlocks = blocks;
   blocks = applySequentialDefaulting(
     blocks,
     settings.finallyBlockLabel ?? null,
@@ -2681,7 +2708,7 @@ function getElements(
   const blocksForRootDiscovery =
     nonFinallyBlocks.length > 0 ? nonFinallyBlocks : blocks;
 
-  const startNodeId = nanoid();
+  const startNodeId = options?.startNodeId ?? nanoid();
   nodes.push(
     startNode(startNodeId, {
       withWorkflowSettings: true,
@@ -2715,6 +2742,7 @@ function getElements(
       workflowSystemPrompt: settings.workflowSystemPrompt ?? null,
       errorCodeMapping: settings.errorCodeMapping ?? null,
       retryPolicy: normalizeRetryPolicy(settings.retryPolicy),
+      unshown: settings.unshown,
     }),
   );
 
@@ -3014,15 +3042,46 @@ function getElements(
     edge.hidden = branchHidden || nodeHidden;
   });
 
+  const loadedNodes = options?.emailProviderCatalog
+    ? nodes.map((node) =>
+        providerBlockFromStoredEmail(node, options.emailProviderCatalog),
+      )
+    : nodes;
   return {
-    nodes: options?.emailProviderCatalog
-      ? nodes.map((node) =>
-          providerBlockFromStoredEmail(node, options.emailProviderCatalog),
-        )
-      : nodes,
+    // Read-only steps carry them too: the owner of a gallery template can start to edit the open canvas.
+    nodes: withLoadedSettings(
+      loadedNodes,
+      edges,
+      storedBlocks,
+      settings.unshown?.version,
+    ),
     edges,
     validationError,
   };
+}
+
+function withLoadedSettings(
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+  storedBlocks: Array<WorkflowBlock>,
+  storedVersion: number | null | undefined,
+): Array<AppNode> {
+  const stored = blocksByLabel(storedBlocks);
+  const written = blocksByLabel(getWorkflowBlocks(nodes, edges));
+  return nodes.map((node) => {
+    if (!isWorkflowBlockNode(node)) return node;
+    const saved = { ...stored.get(node.data.label) };
+    // Version 1 runs its steps in list order. The save makes it version 2, where a branch without a target can end
+    // the run, so its branches go out with the targets that the canvas shows.
+    if ((storedVersion ?? 1) < 2) delete saved.branch_conditions;
+    const loadedSettings = loadedSettingsOf(
+      saved,
+      written.get(node.data.label) ?? {},
+    );
+    return loadedSettings
+      ? ({ ...node, data: { ...node.data, loadedSettings } } as AppNode)
+      : node;
+  });
 }
 
 function createNode(
@@ -3921,8 +3980,8 @@ function getWorkflowBlock(
       };
     }
     case "navigation": {
-      // If engine is SkyvernV2, convert to task_v2 block
-      if (node.data.engine === RunEngine.SkyvernV2) {
+      const isV2Mode = node.data.engine === RunEngine.SkyvernV2;
+      if (isSavedAsTaskV2(node.data)) {
         return {
           ...base,
           block_type: "task_v2",
@@ -3939,7 +3998,7 @@ function getWorkflowBlock(
         ...base,
         block_type: "navigation",
         title: node.data.label,
-        navigation_goal: node.data.navigationGoal,
+        navigation_goal: isV2Mode ? node.data.prompt : node.data.navigationGoal,
         error_code_mapping: JSONParseSafe(node.data.errorCodeMapping) as Record<
           string,
           string
@@ -3948,7 +4007,9 @@ function getWorkflowBlock(
         ...(node.data.maxRetries !== null && {
           max_retries: node.data.maxRetries,
         }),
-        max_steps_per_run: node.data.maxStepsOverride,
+        max_steps_per_run: isV2Mode
+          ? node.data.maxSteps
+          : node.data.maxStepsOverride,
         complete_on_download: node.data.allowDownloads,
         download_suffix: node.data.downloadSuffix,
         parameter_keys: node.data.parameterKeys,
@@ -4176,7 +4237,7 @@ function getWorkflowBlock(
           subject: node.data.subject,
           body: node.data.body,
           body_format: node.data.bodyFormat,
-          file_attachments: splitEmailList(node.data.fileAttachments),
+          file_attachments: attachmentsFromText(node.data.fileAttachments),
           ...(node.data.transport === "gmail" &&
             node.data.replyToMessageId &&
             node.data.credentialSource !== "nango" && {
@@ -4189,7 +4250,7 @@ function getWorkflowBlock(
         block_type: "send_email",
         body: node.data.body,
         body_format: node.data.bodyFormat,
-        file_attachments: splitEmailList(node.data.fileAttachments),
+        file_attachments: attachmentsFromText(node.data.fileAttachments),
         recipients: node.data.recipients
           .split(",")
           .map((recipient) => recipient.trim()),
@@ -4303,7 +4364,6 @@ function getWorkflowBlock(
       return {
         ...base,
         block_type: "text_prompt",
-        llm_key: "",
         prompt: node.data.prompt,
         json_schema: JSONParseSafe(node.data.jsonSchema),
         parameter_keys: node.data.parameterKeys,
@@ -4795,102 +4855,28 @@ function blocksByLabel<T extends { label: string }>(
   return out;
 }
 
-// Every save regenerates branch ids, and the branches editor adds a default branch on render when the saved
-// list has none; one that routes where the block itself routes is a no-op, so neither counts as an edit.
-function comparableField(
-  block: Record<string, unknown>,
-  key: string,
-  savedHasDefault: boolean,
-): string {
-  const value = block[key];
-  if (key !== "branch_conditions" || !Array.isArray(value)) {
-    return JSON.stringify(value);
-  }
-  return JSON.stringify(
-    (value as Array<BranchCondition>)
-      .filter(
-        (branch) =>
-          savedHasDefault ||
-          !branch.is_default ||
-          (branch.next_block_label != null &&
-            branch.next_block_label !== block.next_block_label),
-      )
-      .map((branch) => ({ ...branch, id: undefined })),
-  );
-}
-
-// Fields the save rewrites on purpose: web search folds legacy error codes into the new ones, and a Gmail
-// send drops download-directory attachments. A new save-time migration must add its fields here too.
-const SAVE_MIGRATED_FIELDS: Record<string, Array<string>> = {
-  web_search: [
-    "error_code_mapping",
-    "no_results_error_code",
-    "no_match_error_code",
-  ],
-  send_email: ["file_attachments"],
-};
-
-const loadedBlockBaselines = new WeakMap<
-  Array<WorkflowBlock>,
-  Map<string, Record<string, unknown>>
->();
-
-// Loading a block normalizes fields the editor has no control for (title becomes the label, null becomes "",
-// defaults get filled in), so a field still in that form was not edited and keeps its saved value.
+// A step's settings go out as they were loaded, except what somebody changed on the canvas since.
 function keepUneditedBlockFields(
   blocks: Array<BlockYAML>,
-  workflow: WorkflowApiResponse,
+  nodes: Array<AppNode>,
+  storedBlocks: Array<WorkflowBlock>,
 ): Array<BlockYAML> {
-  const savedBlocks = workflow.workflow_definition.blocks;
-  let loaded = loadedBlockBaselines.get(savedBlocks);
-  if (!loaded) {
-    const { nodes, edges } = getElements(
-      savedBlocks,
-      apiWorkflowToSettings(workflow),
-      true,
-      workflowEffectiveDefaultEngine(workflow, appQueryClient),
-    );
-    loaded = blocksByLabel(getWorkflowBlocks(nodes, edges));
-    loadedBlockBaselines.set(savedBlocks, loaded);
-  }
-  const saved = blocksByLabel(savedBlocks);
-  // Routing, block_type and model always save as built: a v1 definition links blocks by list order and the save
-  // upgrades it to v2, where a null next_block_label ends the run; an empty model is dropped on purpose.
-  const kept = new Set(["block_type", "next_block_label", "model"]);
-  if ((workflow.workflow_definition.version ?? 1) < 2) {
-    kept.add("branch_conditions");
-  }
+  const loaded = new Map(
+    nodes
+      .filter(isWorkflowBlockNode)
+      .map((node) => [node.data.label, node.data.loadedSettings]),
+  );
+  const stored = blocksByLabel(storedBlocks);
   const restore = (current: Array<BlockYAML>): Array<BlockYAML> =>
     current.map((block) => {
-      const built = block as Record<string, unknown>;
-      const before = loaded.get(block.label);
-      // A label now on a block of another type (a type switch or a reused label) has nothing to restore.
-      const savedBlock = saved.get(block.label);
-      const original =
-        savedBlock?.block_type === block.block_type ? savedBlock : undefined;
-      const savedHasDefault =
-        Array.isArray(original?.branch_conditions) &&
-        (original.branch_conditions as Array<BranchCondition>).some(
-          (branch) => branch.is_default,
-        );
-      // Export needs a schema, so the default one the editor shows is kept once export is on.
-      const exportNeedsSchema = built.export_enabled === true;
-      const fields = Object.entries(built).map(([key, value]) => {
-        if (key === "loop_blocks" && Array.isArray(value)) {
-          return [key, restore(value)];
-        }
-        const unedited =
-          before &&
-          original &&
-          !kept.has(key) &&
-          !SAVE_MIGRATED_FIELDS[block.block_type]?.includes(key) &&
-          !(key === "export_data_schema" && exportNeedsSchema) &&
-          key in original &&
-          comparableField(built, key, savedHasDefault) ===
-            comparableField(before, key, savedHasDefault);
-        return [key, unedited ? original[key] : value];
-      });
-      return Object.fromEntries(fields) as BlockYAML;
+      const restored = restoreLoadedSettings(
+        block,
+        loaded.get(block.label),
+        stored.get(block.label),
+      );
+      return "loop_blocks" in restored
+        ? { ...restored, loop_blocks: restore(restored.loop_blocks) }
+        : restored;
     });
   return restore(blocks);
 }
@@ -4969,6 +4955,7 @@ function getWorkflowSettings(nodes: Array<AppNode>): WorkflowSettings {
       workflowSystemPrompt: data.workflowSystemPrompt ?? null,
       errorCodeMapping: data.errorCodeMapping ?? null,
       retryPolicy: normalizeRetryPolicy(data.retryPolicy),
+      unshown: data.unshown,
     };
   }
   return defaultSettings;
@@ -4987,20 +4974,6 @@ function generateNodeLabel(
       return label;
     }
   }
-}
-
-function convertEchoParameters(
-  parameters: Array<Parameter>,
-): Array<ParameterYAML> {
-  // Output parameters are generated from block labels; the API rejects them in YAML requests.
-  return parameters
-    .filter((parameter) => parameter.parameter_type === "aws_secret")
-    .map((parameter) => ({
-      key: parameter.key,
-      description: parameter.description,
-      parameter_type: parameter.parameter_type,
-      aws_key: parameter.aws_key,
-    }));
 }
 
 function getOutputParameterKey(label: string) {
@@ -5046,7 +5019,7 @@ function replaceJinjaReferenceInNodes<T extends Node>(
       data: transformStringFieldsInObject(
         node.data,
         (text) => replaceJinjaReference(text, oldKey, newKey),
-        SKIP_KEYS_FOR_JINJA_CHECK,
+        SKIP_KEYS_FOR_JINJA_RENAME,
       ),
     };
   });
@@ -5236,7 +5209,7 @@ function getUpdatedParametersAfterLabelUpdateForSourceParameterKey(
   const oldLabel = node.data.label as string;
   const oldOutputParameterKey = getOutputParameterKey(oldLabel);
   const newOutputParameterKey = getOutputParameterKey(newLabel);
-  return parameters.map((parameter) => {
+  const updated = parameters.map((parameter) => {
     if (
       parameter.parameterType === "context" &&
       parameter.sourceParameterKey === oldOutputParameterKey
@@ -5248,6 +5221,9 @@ function getUpdatedParametersAfterLabelUpdateForSourceParameterKey(
     }
     return parameter;
   });
+  return changeUnshownInputTexts(updated, (text) =>
+    replaceJinjaReference(text, oldOutputParameterKey, newOutputParameterKey),
+  );
 }
 
 function getLabelOutputParameterKeyCollision(
@@ -5405,7 +5381,7 @@ function leavesBrowserState(node: AppNode, nodes: Array<AppNode>): boolean {
         urlMayBeGoogleDrive(node.data.url)
       );
     case "navigation":
-      return node.data.engine !== RunEngine.SkyvernV2;
+      return !isSavedAsTaskV2(node.data);
     case "loop":
       // A container itself navigates nothing; its children do. A loop that runs zero times opens nothing
       // either; counting it anyway is a deliberate approximation that can only hide this warning.
@@ -5728,7 +5704,7 @@ function convertBlocksToBlockYAML(
   blocks: Array<WorkflowBlock>,
   effectiveDefaultEngine?: RunEngine | null,
 ): Array<BlockYAML> {
-  return blocks.map((block) => {
+  const written: Array<BlockYAML> = blocks.map((block) => {
     const base = {
       label: block.label,
       continue_on_failure: block.continue_on_failure,
@@ -6415,6 +6391,12 @@ function convertBlocksToBlockYAML(
       }
     }
   });
+  return written.map((block, index) =>
+    // A download step leaves out what is stored for its other targets.
+    block.block_type === "file_download"
+      ? block
+      : withLeftOutSettings(block, blocks[index]),
+  );
 }
 
 function convert(
@@ -7214,7 +7196,6 @@ function buildWorkflowSaveData({
   nodes,
   edges,
   parameters,
-  parameterBaseline,
   title,
   description,
   workflow,
@@ -7222,25 +7203,29 @@ function buildWorkflowSaveData({
   nodes: Array<AppNode>;
   edges: Array<Edge>;
   parameters: ParametersState;
-  parameterBaseline: Array<Parameter>;
   title: string;
   description: string | null;
   workflow: WorkflowApiResponse;
 }): WorkflowSaveData {
+  const settings = getWorkflowSettings(nodes);
   const { blocks, version } = upgradeWorkflowDefinitionToVersionTwo(
-    keepUneditedBlockFields(getWorkflowBlocks(nodes, edges), workflow),
-    workflow.workflow_definition.version,
+    keepUneditedBlockFields(
+      getWorkflowBlocks(nodes, edges),
+      nodes,
+      workflow.workflow_definition.blocks,
+    ),
+    settings.unshown?.version ?? workflow.workflow_definition.version,
   );
   return {
     parameters: [
-      ...convertEchoParameters(parameterBaseline),
+      ...(settings.unshown?.parameters ?? []),
       ...convertToParametersYAML(parameters),
     ],
     blocks,
     workflowDefinitionVersion: version,
     title,
     description,
-    settings: getWorkflowSettings(nodes),
+    settings,
     workflow,
   };
 }
@@ -7252,7 +7237,6 @@ export {
   buildWorkflowSaveData,
   containsJinjaReference,
   convert,
-  convertEchoParameters,
   descendants,
   convertToNode,
   createNode,
@@ -7280,6 +7264,7 @@ export {
   getUpdatedNodesAfterLabelUpdateForParameterKeys,
   getUpdatedParametersAfterLabelUpdateForSourceParameterKey,
   getWorkflowBlocks,
+  blocksByLabel,
   keepUneditedBlockFields,
   goalChangeIsPending,
   goalTextEditPatch,

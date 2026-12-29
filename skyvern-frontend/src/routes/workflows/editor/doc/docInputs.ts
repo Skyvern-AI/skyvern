@@ -4,9 +4,11 @@ import {
   WorkflowParameterValueType,
   type WorkflowParameterValueType as ValueType,
 } from "../../types/workflowTypes";
+import { removeJinjaReferenceFromNodes } from "../jinjaReferences";
 import type { ParametersState } from "../types";
 import {
   RESERVED_PARAMETER_KEYS,
+  removeParameter,
   renameParameterInNodes,
   replaceParameter,
   validateParameterKey,
@@ -199,10 +201,29 @@ export function removeDocInput(
       refused: `The input ${fed.map((p) => p.key).join(", ")} takes its value from ${key}. Change that input first.`,
     };
   return {
-    parameters: parameters.filter((p) => p.key !== key),
+    parameters: removeParameter(parameters, key),
     nodes: (nodes) =>
-      clearDerivedLoopSources(removeKeyFromNodesParameterKeys(nodes, key), key),
+      removeUnseenMentions(
+        clearDerivedLoopSources(
+          removeKeyFromNodesParameterKeys(nodes, key),
+          key,
+        ),
+        key,
+      ),
   };
+}
+
+// The Doc can't show a mention in a setting without a field as missing.
+function removeUnseenMentions<T extends Node>(nodes: T[], key: string): T[] {
+  return nodes.map((node) => {
+    const { loadedSettings } = node.data;
+    if (!loadedSettings) return node;
+    const [cleaned] = removeJinjaReferenceFromNodes(
+      [{ ...node, data: { loadedSettings } }],
+      [key],
+    );
+    return { ...node, data: { ...node.data, ...cleaned!.data } };
+  });
 }
 
 // removeKeyFromNodesParameterKeys clears a loop source only when it equals the key; `key.items` and `key["items"]` go too.

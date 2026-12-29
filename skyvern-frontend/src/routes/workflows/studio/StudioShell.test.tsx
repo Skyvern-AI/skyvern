@@ -103,6 +103,12 @@ vi.mock("./StudioWorkflowPanels", () => ({ StudioWorkflowPanels: () => null }));
 vi.mock("./useBrowserPaneShowsComputer", () => ({
   usePublishBrowserPaneShowsComputer: () => undefined,
 }));
+vi.mock("./useBrowserPaneView", () => ({
+  useBrowserPaneView: () => ({
+    blockResult: null,
+    visuals: { blockResult: null },
+  }),
+}));
 
 vi.mock("./useRunVisuals", () => ({
   useRunVisuals: () => ({

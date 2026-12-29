@@ -291,6 +291,12 @@ function LocationProbe() {
 
 const STUDIO_PATH = "/workflows/wpid_test/studio?panes=ember,browser";
 
+function selectBrowserTab(tab: string | HTMLElement) {
+  fireEvent.click(
+    typeof tab === "string" ? screen.getByRole("tab", { name: tab }) : tab,
+  );
+}
+
 beforeEach(() => {
   useStudioBrowserStore.setState(initialBrowserState, true);
   useRunViewStore.setState(initialRunViewState, true);
@@ -320,19 +326,19 @@ describe("BrowserTab view machine", () => {
     await waitFor(() => {
       expect(
         screen
-          .getByRole("button", { name: "Recording" })
-          .getAttribute("aria-pressed"),
+          .getByRole("tab", { name: "Recording" })
+          .getAttribute("aria-selected"),
       ).toBe("true");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
+    selectBrowserTab("Screenshots");
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).not.toContain(
         "view=recording",
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Recording" }));
+    selectBrowserTab("Recording");
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toContain(
         "view=recording",
@@ -352,8 +358,8 @@ describe("BrowserTab view machine", () => {
     await waitFor(() => {
       expect(
         screen
-          .getByRole("button", { name: "Recording" })
-          .getAttribute("aria-pressed"),
+          .getByRole("tab", { name: "Recording" })
+          .getAttribute("aria-selected"),
       ).toBe("true");
     });
 
@@ -362,8 +368,8 @@ describe("BrowserTab view machine", () => {
     await waitFor(() => {
       expect(
         screen
-          .getByRole("button", { name: "Recording" })
-          .getAttribute("aria-pressed"),
+          .getByRole("tab", { name: "Recording" })
+          .getAttribute("aria-selected"),
       ).toBe("true");
     });
   });
@@ -380,9 +386,7 @@ describe("BrowserTab view machine", () => {
     );
     const expectLive = () =>
       expect(
-        screen
-          .getByRole("button", { name: "Live" })
-          .getAttribute("aria-pressed"),
+        screen.getByRole("tab", { name: "Live" }).getAttribute("aria-selected"),
       ).toBe("true");
     const expectArtifactPolling = (interval: number | false) => {
       const queries = queryClient
@@ -416,9 +420,9 @@ describe("BrowserTab view machine", () => {
       ),
     ).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
+    selectBrowserTab("Screenshots");
     expectArtifactPolling(false);
-    fireEvent.click(screen.getByRole("button", { name: "Live" }));
+    selectBrowserTab("Live");
 
     mocks.workflowRun = Object.assign({}, mocks.workflowRun, {
       status: Status.Running,
@@ -429,7 +433,7 @@ describe("BrowserTab view machine", () => {
     rerenderPane();
     expectLive();
     expect(screen.getByTestId("run-live-stream")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
+    selectBrowserTab("Screenshots");
     expectArtifactPolling(5000);
   });
 
@@ -468,15 +472,15 @@ describe("BrowserTab view machine", () => {
       blockType: "task",
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Recording" }));
+    selectBrowserTab("Recording");
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
     expect(screen.queryByText(retryMessage)).toBeNull();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Screenshots" }));
+    selectBrowserTab(await screen.findByRole("tab", { name: "Screenshots" }));
     expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
     expect(screen.queryByText(retryMessage)).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Live" }));
+    selectBrowserTab("Live");
     expect(screen.getByText(retryMessage)).toBeTruthy();
     expect(screen.queryByTestId("run-live-stream")).toBeNull();
   });
@@ -488,8 +492,8 @@ describe("BrowserTab view machine", () => {
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
     // No run open: Recording/Screenshots would replay nothing, so the whole
     // view switcher is gone rather than disabled.
-    expect(screen.queryByRole("group", { name: "Browser view" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Screenshots" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Browser view" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Screenshots" })).toBeNull();
   });
 
   it("never strands a zero-run workflow on the screenshots empty state", () => {
@@ -503,29 +507,24 @@ describe("BrowserTab view machine", () => {
     );
   });
 
-  it("identifies the inspected run without repeating its timestamp in the Browser header", () => {
+  it("leaves the inspected run's id out of the Browser header", () => {
     seedRun({ status: Status.Completed });
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
-    expect(screen.getByTestId("browser-pane-run-cue").textContent).toBe(
-      "Run wr_1",
-    );
-    expect(screen.getByRole("button", { name: "Screenshots" })).toBeTruthy();
+    expect(screen.queryByTestId("browser-pane-run-cue")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Screenshots" })).toBeTruthy();
   });
 
-  it("keeps the inspected run cue in place across every view so the pills never shift", () => {
+  it("selects each view from the Browser header's tabs", () => {
     seedRun({ status: Status.Completed, recordingUrl: "https://r.test/1.mp4" });
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
-    const cue = screen.getByTestId("browser-pane-run-cue");
-    for (const name of ["Debug browser", "Recording", "Debug browser"]) {
-      const pill = screen.getByRole("button", { name });
-      fireEvent.click(pill);
-      expect(pill.getAttribute("aria-pressed")).toBe("true");
-      // Same node, same text: the row before the pills does not re-lay out.
-      expect(screen.getByTestId("browser-pane-run-cue")).toBe(cue);
-      expect(cue.textContent).toBe("Run wr_1");
+    for (const name of ["Screenshots", "Recording", "Screenshots"]) {
+      selectBrowserTab(name);
+      expect(
+        screen.getByRole("tab", { name }).getAttribute("aria-selected"),
+      ).toBe("true");
     }
   });
 
@@ -555,7 +554,7 @@ describe("BrowserTab view machine", () => {
     expect(screen.getByTestId("stream-status").textContent).toContain(
       "Warming up your browser",
     );
-    expect(screen.queryByRole("button", { name: "Recording" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Recording" })).toBeNull();
   });
 
   it("prefers the live debug browser over an old run's replay when idle", () => {
@@ -627,8 +626,8 @@ describe("BrowserTab view machine", () => {
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
     expect(
       screen
-        .getByRole("button", { name: "Ember browser" })
-        .getAttribute("aria-pressed"),
+        .getByRole("tab", { name: "Ember browser" })
+        .getAttribute("aria-selected"),
     ).toBe("true");
   });
 
@@ -675,8 +674,8 @@ describe("BrowserTab view machine", () => {
     expect(screen.queryByTestId("browser-pane-stream-slot")).toBeNull();
     expect(
       screen
-        .getByRole("button", { name: "Run browser" })
-        .getAttribute("aria-pressed"),
+        .getByRole("tab", { name: "Live browser" })
+        .getAttribute("aria-selected"),
     ).toBe("true");
   });
 
@@ -793,18 +792,22 @@ describe("BrowserTab view machine", () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(STUDIO_PATH);
 
-    const status = screen.getByTestId("browser-pane-live-status");
-    expect(status.textContent).toBe("Starting browser…");
+    expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
+      "Starting browser…",
+    );
     expect(screen.getByTestId("browser-pane-run-cue").textContent).toBe(
       "Run browser",
     );
-    expect(screen.queryByRole("button", { name: "Screenshots" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Screenshots" })).toBeNull();
 
+    // A browser that is up shows its picture; the header adds no Live badge.
     fireEvent.click(screen.getByRole("button", { name: "emit run live" }));
-    expect(status.textContent).toBe("Live");
+    expect(screen.queryByTestId("browser-pane-live-status")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "emit run stopped" }));
-    expect(status.textContent).toBe("Browser stopped");
+    expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
+      "Browser stopped",
+    );
   });
 
   it("does not call a run on a registered external browser stopped", () => {
@@ -865,15 +868,18 @@ describe("BrowserTab view machine", () => {
     expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
       "Starting browser…",
     );
+    act(() => useStudioBrowserStore.getState().setDebugReconnecting(true));
+    expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
+      "Reconnecting…",
+    );
+    act(() => useStudioBrowserStore.getState().setDebugReconnecting(false));
 
     act(() =>
       useStudioBrowserStore.getState().setDebugStreamState("live", "pbs_test"),
     );
-    expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
-      "Live",
-    );
+    expect(screen.queryByTestId("browser-pane-live-status")).toBeNull();
     expect(screen.queryByTestId("browser-pane-run-cue")).toBeNull();
-    expect(screen.queryByRole("group", { name: "Browser view" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Browser view" })).toBeNull();
   });
 
   it("says the editing browser stopped once its stream gives up", () => {
@@ -986,15 +992,15 @@ describe("BrowserTab view machine", () => {
       `${STUDIO_PATH}&wr=wr_1&view=recording`,
     );
     // Nothing captured yet: a running run offers no replay pills either.
-    expect(screen.queryByRole("button", { name: "Recording" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Screenshots" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Recording" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Screenshots" })).toBeNull();
 
     mocks.workflowRun = Object.assign({}, mocks.workflowRun, {
       status: Status.Completed,
     });
     rerenderPane();
-    expect(screen.queryByRole("button", { name: "Recording" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Screenshots" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Recording" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Screenshots" })).toBeNull();
     expect(screen.queryByText("No recording for this run")).toBeNull();
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
 
@@ -1004,7 +1010,7 @@ describe("BrowserTab view machine", () => {
     });
     rerenderPane();
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Screenshots" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Screenshots" })).toBeNull();
   });
 
   it.each([
@@ -1049,7 +1055,7 @@ describe("BrowserTab view machine", () => {
       // Let any artifact lookups settle, so a pill kept only while loading fails.
       await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
 
-      expect(screen.getByRole("button", { name: "Screenshots" })).toBeTruthy();
+      expect(screen.getByRole("tab", { name: "Screenshots" })).toBeTruthy();
     },
   );
 
@@ -1075,14 +1081,20 @@ describe("BrowserTab view machine", () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
     await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
-    expect(screen.queryByRole("button", { name: "Screenshots" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Screenshots" })).toBeNull();
     expect(screen.queryByText("Screenshot unavailable.")).toBeNull();
+
+    cleanup();
+    mocks.timeline = [];
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
+    // With nothing to replay, the debug browser stays reachable.
+    expect(screen.getByRole("tab", { name: "Debug browser" })).toBeTruthy();
 
     cleanup();
     mocks.timeline = timeline();
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&active=wrb_A`);
     expect(
-      await screen.findByRole("button", { name: "Screenshots" }),
+      await screen.findByRole("tab", { name: "Screenshots" }),
     ).toBeTruthy();
   });
 
@@ -1090,13 +1102,13 @@ describe("BrowserTab view machine", () => {
     seedRun({ status: Status.Running, browserSessionId: "pbs_run" });
     mocks.timeline = [];
     const { rerenderPane } = renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
-    fireEvent.click(screen.getByRole("button", { name: "Live" }));
+    selectBrowserTab("Live");
 
     mocks.workflowRun = Object.assign({}, mocks.workflowRun, {
       status: Status.Completed,
     });
     rerenderPane();
-    expect(screen.queryByRole("button", { name: "Debug browser" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Debug browser" })).toBeNull();
     expect(screen.queryByText("Warming up your browser")).toBeNull();
     expect(screen.getByText("No screenshots for this run")).toBeTruthy();
   });
@@ -1106,7 +1118,7 @@ describe("BrowserTab view machine", () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&view=recording`);
 
-    expect(screen.queryByRole("button", { name: "Recording" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Recording" })).toBeNull();
     expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
   });
 
@@ -1117,9 +1129,9 @@ describe("BrowserTab view machine", () => {
     });
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
-    const pill = screen.getByRole("button", { name: "Recording" });
-    expect((pill as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(pill);
+    const tab = screen.getByRole("tab", { name: "Recording" });
+    expect((tab as HTMLButtonElement).disabled).toBe(false);
+    selectBrowserTab("Recording");
     expect(screen.getByText("Recording archived")).toBeTruthy();
   });
 
@@ -1157,41 +1169,38 @@ describe("BrowserTab pills and selection sync", () => {
 
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
+    selectBrowserTab("Screenshots");
     expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Recording" }));
+    selectBrowserTab("Recording");
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Run browser" }));
+    selectBrowserTab("Live browser");
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
   });
 
-  it("switches views from the header pills", () => {
+  it("switches views from the header tabs", () => {
     seedRun({ status: Status.Completed, recordingUrl: "https://r.test/1.mp4" });
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Debug browser" }));
-    expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Screenshots" }));
+    selectBrowserTab("Screenshots");
     expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Recording" }));
+    selectBrowserTab("Recording");
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
   });
 
   it("returns to the selected step when the timeline re-pins it", () => {
-    seedRun({ status: Status.Completed });
+    seedRun({ status: Status.Completed, browserSessionId: "pbs_test" });
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&active=act_1`);
 
     expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Debug browser" }));
+    selectBrowserTab("Live browser");
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
 
     // A timeline click pins the frame (even the already-selected one); the
@@ -1252,33 +1261,35 @@ describe("BrowserTab pills and selection sync", () => {
     });
   });
 
-  it("marks the resolved view's pill as pressed", () => {
+  it("marks the resolved view's tab as selected", () => {
     seedRun({ status: Status.Completed, recordingUrl: "https://r.test/1.mp4" });
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
     expect(
       screen
-        .getByRole("button", { name: "Recording" })
-        .getAttribute("aria-pressed"),
+        .getByRole("tab", { name: "Recording" })
+        .getAttribute("aria-selected"),
     ).toBe("true");
     expect(
       screen
-        .getByRole("button", { name: "Debug browser" })
-        .getAttribute("aria-pressed"),
+        .getByRole("tab", { name: "Screenshots" })
+        .getAttribute("aria-selected"),
     ).toBe("false");
   });
 
-  it("never offers a finished run a Live pill", () => {
+  it("offers a finished run that ran in its own browser only its replays", () => {
     seedRun({ status: Status.Completed, recordingUrl: "https://r.test/1.mp4" });
     mocks.debugSession = { browser_session_id: "pbs_test" };
+    useStudioBrowserStore.setState({ view: "live" });
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
-    // Beside the run's own Recording/Screenshots pills, a pulsing "Live" reads
-    // as the run's status — but this view is the debug browser the run left.
-    expect(screen.queryByRole("button", { name: "Live" })).toBeNull();
-    const pill = screen.getByRole("button", { name: "Debug browser" });
-    expect(pill.querySelector(".animate-pulse")).toBeNull();
+    // The debug browser is a different page from the one this run used.
+    expect(
+      screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label")),
+    ).toEqual(["Recording", "Screenshots"]);
+    expect(screen.getByTestId("hero-recording")).toBeTruthy();
+    expect(screen.queryByTestId("browser-pane-stream-slot")).toBeNull();
   });
 
   it("keeps the Live pill while the inspected run is still running", () => {
@@ -1286,8 +1297,8 @@ describe("BrowserTab pills and selection sync", () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1`);
 
-    expect(screen.getByRole("button", { name: "Live" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Debug browser" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Live" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "Debug browser" })).toBeNull();
   });
 });
 

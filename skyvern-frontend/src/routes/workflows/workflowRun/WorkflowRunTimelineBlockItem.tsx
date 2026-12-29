@@ -2,6 +2,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CrossCircledIcon,
+  ExclamationTriangleIcon,
 } from "@radix-ui/react-icons";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
@@ -21,6 +22,7 @@ import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { ToolCallIcon } from "../editor/nodes/AgentStepNode/ToolCallIcon";
+import { blockTag } from "../studio/runview/blockViews";
 import {
   type AgentStepTrailEntry,
   agentStepCallActions,
@@ -35,6 +37,7 @@ import {
 } from "../studio/useAgentStepTrail";
 import { actionTypeIcons as timelineActionIcons } from "../components/actionTypeIcons";
 import { getActionDisplayStatus } from "../components/actionStatus";
+import { getConditionLabel } from "../editor/nodes/ConditionalNode/branchDisplayUtils";
 import {
   isAction,
   isBlockItem,
@@ -61,8 +64,11 @@ import {
 import { ThoughtCard } from "./ThoughtCard";
 import {
   aggregateIterationStatus,
+  getLoopIterationGroups,
   getConditionalEvaluationError,
+  getLimitNote,
   type SkippedBranchMetadata,
+  type LoopIterationGroup,
   type UnexecutedDefinedBlock,
 } from "./workflowTimelineUtils";
 import { WorkflowRunTimelineUnexecutedBlockItem } from "./WorkflowRunTimelineUnexecutedBlockItem";
@@ -104,11 +110,6 @@ type Props = {
   hideActionIndex?: boolean;
   // The agent step call that ran this block: the row selects that call and carries its title.
   agentStepCall?: { title: string; select: () => void };
-};
-
-type LoopIterationGroup = {
-  index: number | null;
-  items: Array<WorkflowRunTimelineItem>;
 };
 
 const INDENT_PX = 14;
@@ -273,60 +274,6 @@ function getCodeActionRowPresentation(
     tone: isCodeError ? "error" : "default",
     wrap: fullFailureReason !== null,
   };
-}
-
-function getLoopIterationGroups(
-  items: Array<WorkflowRunTimelineItem>,
-): Array<LoopIterationGroup> {
-  const groupsByKey = new Map<string, LoopIterationGroup>();
-  const unknownItems: Array<WorkflowRunTimelineItem> = [];
-
-  items.forEach((item) => {
-    const currentIndex = isBlockItem(item) ? item.block.current_index : null;
-
-    if (currentIndex === null) {
-      unknownItems.push(item);
-      return;
-    }
-
-    const groupKey = `index-${currentIndex}`;
-    if (!groupsByKey.has(groupKey)) {
-      groupsByKey.set(groupKey, {
-        index: currentIndex,
-        items: [],
-      });
-    }
-    const group = groupsByKey.get(groupKey)!;
-    group.items.push(item);
-  });
-
-  if (unknownItems.length > 0) {
-    if (groupsByKey.size > 0) {
-      let maxIndex = -1;
-      let maxGroup: LoopIterationGroup | null = null;
-      for (const group of groupsByKey.values()) {
-        if (group.index !== null && group.index > maxIndex) {
-          maxIndex = group.index;
-          maxGroup = group;
-        }
-      }
-      if (maxGroup) {
-        unknownItems.forEach((item) => maxGroup!.items.push(item));
-      }
-    } else {
-      groupsByKey.set("index-0", {
-        index: 0,
-        items: unknownItems,
-      });
-    }
-  }
-
-  return Array.from(groupsByKey.values()).sort((left, right) => {
-    if (left.index === null && right.index === null) return 0;
-    if (left.index === null) return -1;
-    if (right.index === null) return 1;
-    return left.index - right.index;
-  });
 }
 
 function getActiveElementKey(
@@ -937,31 +884,15 @@ function getSkippedBranchLabel(branch: SkippedBranchMetadata): string {
     : `Target ${branch.nextBlockLabel}`;
 }
 
-function getExcelStyleLetter(index: number): string {
-  let result = "";
-  let num = index;
-
-  while (num >= 0) {
-    result = String.fromCharCode(65 + (num % 26)) + result;
-    num = Math.floor(num / 26) - 1;
-  }
-
-  return result;
-}
-
 function getSkippedBranchMarker(branch: SkippedBranchMetadata): string {
   if (branch.branchIndex === null) {
     return branch.isDefault ? "Else" : "Branch";
   }
 
-  const letter = getExcelStyleLetter(branch.branchIndex);
-  if (branch.isDefault) {
-    return `${letter} • Else`;
-  }
-  if (branch.branchIndex === 0) {
-    return `${letter} • If`;
-  }
-  return `${letter} • Else If`;
+  return getConditionLabel(
+    { is_default: branch.isDefault },
+    branch.branchIndex,
+  );
 }
 
 function getSkippedBranchReason(branch: SkippedBranchMetadata): string {
@@ -1129,6 +1060,7 @@ function WorkflowRunTimelineBlockItem({
   const actionCount = actions.length;
 
   const hasActions = actionCount > 0;
+  const resultTag = useMemo(() => blockTag(block), [block]);
   const isCodeBlock = block.block_type === WorkflowBlockTypes.Code;
   const definitionCodeSteps = isCodeBlock
     ? (codeStepsByLabel?.get(block.label ?? "") ?? [])
@@ -1137,6 +1069,7 @@ function WorkflowRunTimelineBlockItem({
     agentStepCall?.title ??
     (block.label?.trim() ? block.label : blockTypeTitle);
   const evaluationError = getConditionalEvaluationError(block);
+  const limitNote = getLimitNote(block);
   const showsActionRows = hasActions;
   // Code blocks without recorded actions fall back to their definition step
   // outline so the timeline still reflects what the block was meant to do.
@@ -1428,7 +1361,12 @@ function WorkflowRunTimelineBlockItem({
                 #{blockIndex}
               </span>
             )}
-            <span className="min-w-0 flex-1 truncate text-foreground dark:text-slate-200">
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-foreground dark:text-slate-200",
+                resultTag && "min-w-12",
+              )}
+            >
               {blockName}
             </span>
             {evaluationError && (
@@ -1439,6 +1377,16 @@ function WorkflowRunTimelineBlockItem({
                 evaluation error
               </span>
             )}
+            {limitNote && (
+              <span
+                title={limitNote}
+                role="img"
+                aria-label={limitNote}
+                className="shrink-0 text-warning-text"
+              >
+                <ExclamationTriangleIcon className="size-3.5" />
+              </span>
+            )}
             {isFinallyBlock && (
               <span className="shrink-0 rounded bg-amber-500/80 px-1 text-[9px] font-medium text-black">
                 finally
@@ -1447,6 +1395,11 @@ function WorkflowRunTimelineBlockItem({
             {hasActions && (
               <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
                 {actionCount} {actionCount === 1 ? "action" : "actions"}
+              </span>
+            )}
+            {resultTag && (
+              <span className="min-w-0 truncate rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                {resultTag}
               </span>
             )}
             {loopCounter && !hasNoLoopIterations && (

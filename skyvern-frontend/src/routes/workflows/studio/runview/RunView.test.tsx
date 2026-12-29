@@ -1474,8 +1474,8 @@ describe("RunView failed blocks of a run that continued", () => {
       within(container).getByRole("region", { name: "Selected block" }),
     );
     expect(card.getByText("fill_policy_dates")).not.toBeNull();
-    // The card never shows a block's failure reason or a Fix.
-    expect(card.queryByText("missing.")).toBeNull();
+    // Outputs names the block's error; a Fix stands only on the failure line.
+    expect(card.getByText("missing.")).not.toBeNull();
     expect(card.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
     expect(card.queryByRole("tab")).toBeNull();
   });

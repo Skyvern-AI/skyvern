@@ -6,7 +6,7 @@ import type { BranchContext } from "@/store/WorkflowPanelStore";
 import { replaceJinjaReference } from "./jinjaReferences";
 import type { AppNode, WorkflowBlockNode } from "./nodes";
 import {
-  MAX_STEPS_DEFAULT,
+  leaveV2Engine,
   type NavigationNodeData,
 } from "./nodes/NavigationNode/types";
 import type { NodeBaseData } from "./nodes/types";
@@ -359,10 +359,7 @@ export function duplicateBlockBelow({
         engineData.engine === RunEngine.SkyvernV2
       ) {
         const navigation = clonedData as NavigationNodeData;
-        navigation.navigationGoal =
-          navigation.prompt || navigation.navigationGoal;
-        navigation.prompt = "";
-        navigation.maxSteps = MAX_STEPS_DEFAULT;
+        Object.assign(navigation, leaveV2Engine(navigation));
       }
       engineData.engine = null;
       engineData.enginePinned = false;

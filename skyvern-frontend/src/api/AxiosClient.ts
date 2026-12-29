@@ -266,6 +266,7 @@ async function requestUiSession(bypassCache = false): Promise<boolean> {
           useAuthIssueStore.getState().reportUiSessionFailure({
             statusCode: response.status,
             detail: failure.detail,
+            reason: failure.reason,
           });
         }
       }

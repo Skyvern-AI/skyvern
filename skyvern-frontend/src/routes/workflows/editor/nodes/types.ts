@@ -3,6 +3,7 @@ import {
   type WorkflowBlockImage,
   type WorkflowModel,
 } from "../../types/workflowTypes";
+import type { LoadedSettings } from "../loadedSettings";
 import type {
   BlockReviewAnnotation,
   FoldReviewAnnotation,
@@ -35,6 +36,7 @@ export type NodeBaseData = {
   // The block's next_block_label as loaded. An explicit next equal to an enclosing merge is kept on save.
   loadedNextLabel?: string | null;
   loadedBranchKey?: string | null;
+  loadedSettings?: LoadedSettings;
 };
 
 export const errorMappingExampleValue = {

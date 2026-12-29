@@ -235,6 +235,8 @@ export interface EmberQuestionResolved {
   type: "question_resolved";
   interaction: QuestionInteraction;
   continued: boolean;
+  // Set when the answer saved a draft; an older API leaves it out.
+  saved_workflow?: WorkflowApiResponse | null;
 }
 
 export interface ConnectedAccountChoice {

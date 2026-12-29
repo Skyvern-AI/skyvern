@@ -270,13 +270,19 @@ export function objectContainsJinjaReference(
 }
 
 // Keys never searched or rewritten for jinja references.
-export const SKIP_KEYS_FOR_JINJA_CHECK = new Set([
+export const SKIP_KEYS_FOR_JINJA_RENAME = new Set([
   "label",
   "key",
   "type",
   "id",
   "nodeId",
   "parameterKeys",
+]);
+
+// These repeat what the step shows, so they follow a rename but never count as a use.
+export const SKIP_KEYS_FOR_JINJA_CHECK = new Set([
+  ...SKIP_KEYS_FOR_JINJA_RENAME,
+  "rewrittenSettings",
 ]);
 
 const MAX_TRANSFORM_DEPTH = 50;
@@ -312,6 +318,23 @@ export function transformStringFieldsInObject<T>(
   }
 
   return obj;
+}
+
+/** The settings that an input carries unseen follow a rename or a deletion, as the ones of a step do. */
+export function changeUnshownInputTexts(
+  parameters: ParametersState,
+  change: (text: string) => string,
+): ParametersState {
+  return parameters.map((parameter) => {
+    const { loadedSettings } = parameter;
+    if (!loadedSettings) return parameter;
+    const unshown = transformStringFieldsInObject(
+      loadedSettings.unshown,
+      change,
+      SKIP_KEYS_FOR_JINJA_RENAME,
+    );
+    return { ...parameter, loadedSettings: { ...loadedSettings, unshown } };
+  });
 }
 
 // A delete never edits code, and the backend rebuilds steps from code on save, so both are left.

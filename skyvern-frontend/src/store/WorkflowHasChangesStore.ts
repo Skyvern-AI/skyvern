@@ -27,7 +27,6 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { stringify as convertToYAML } from "yaml";
 import { usePostHog } from "posthog-js/react";
 
 import { getClient } from "@/api/AxiosClient";
@@ -36,6 +35,7 @@ import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
+import { toBackendYaml } from "@/util/backendYaml";
 import { buildWorkflowSaveRequest } from "@/routes/workflows/editor/workflowYamlDocument";
 import { YamlCommitError } from "@/routes/workflows/editor/workflowVersionFromSaveData";
 import {
@@ -66,7 +66,7 @@ type WorkflowHasChangesStore = {
   hydrateSavedSettings:
     | ((
         workflow: WorkflowApiResponse,
-        options?: { hydrateGraph?: boolean },
+        options?: { hydrateGraph?: boolean; keepStartNode?: boolean },
       ) => void)
     | null;
   hasChanges: boolean;
@@ -434,7 +434,7 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
           (name) => savedCdpHeaders?.[name] === SECRET_HEADER_MASK,
         );
 
-        const yaml = convertToYAML(requestBody);
+        const yaml = toBackendYaml(requestBody);
         const baseVersion =
           changesState.baseVersions[saveData.workflow.workflow_permanent_id] ??
           saveData.workflow.version;
@@ -772,7 +772,12 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
   return saveWorkflowMutation;
 };
 
-export function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
+// A rebuilt canvas gets a new Start node, whose settings fields copy their values once. A save made from a form that
+// the Start node shows keeps the node instead, or the form would close.
+export function hydrateWorkflowEditor(
+  workflow: WorkflowApiResponse,
+  options?: { keepStartNode?: boolean },
+): boolean {
   const owner = useWorkflowYamlEditorStore.getState().editorOwner;
   const hydrate = useWorkflowHasChangesStore.getState().hydrateSavedSettings;
   if (
@@ -781,7 +786,7 @@ export function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
     !hydrate
   )
     return false;
-  hydrate(workflow, { hydrateGraph: true });
+  hydrate(workflow, { hydrateGraph: true, ...options });
   useWorkflowHasChangesStore.getState().recordBaseVersion(workflow);
   applyYamlCommitMetadata(workflow, {}, true);
   return true;

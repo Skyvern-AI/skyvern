@@ -45,7 +45,8 @@ function isTerminalStreamStatus(status: string) {
 /**
  * The backend's `_send_status` frame carries a status and nothing else, and it only
  * sends one when it is about to stop streaming. Frames always carry pixels, so a bare
- * status is the stream signing off rather than a mid-stream update.
+ * status is the stream signing off rather than a mid-stream update. The one exception is
+ * `unreachable`: after it, the server goes on trying to reach the browser.
  */
 function isStreamStatusOnlyMessage(message: StreamStatusMessage): boolean {
   return (

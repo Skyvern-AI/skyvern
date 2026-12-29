@@ -270,7 +270,6 @@ type Props = {
   onEdgesChange: (changes: Array<EdgeChange>) => void;
   initialTitle: string;
   workflow: WorkflowApiResponse;
-  parameterBaseline?: WorkflowApiResponse["workflow_definition"]["parameters"];
   onDebuggableBlockCountChange?: (count: number) => void;
   onMouseDownCapture?: () => void;
   zIndex?: number;
@@ -332,7 +331,6 @@ function FlowRenderer({
   onEdgesChange,
   initialTitle,
   workflow,
-  parameterBaseline = workflow.workflow_definition.parameters,
   onDebuggableBlockCountChange,
   onMouseDownCapture,
   zIndex,
@@ -1097,12 +1095,11 @@ function FlowRenderer({
         nodes,
         edges,
         parameters,
-        parameterBaseline,
         title,
         description,
         workflow,
       }),
-    [nodes, edges, parameters, parameterBaseline, title, description, workflow],
+    [nodes, edges, parameters, title, description, workflow],
   );
 
   // Studio unsaved-changes baseline: freeze a clean snapshot at the

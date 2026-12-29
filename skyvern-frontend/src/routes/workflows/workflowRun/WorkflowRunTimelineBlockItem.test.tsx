@@ -324,7 +324,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
     expect(screen.queryByText("0 actions")).toBeNull();
   });
 
-  it("flags a completed conditional that routed on an evaluation error, and only that one", () => {
+  it("flags evaluation errors and limits on the completed blocks that report them", () => {
     const error =
       "Workflow branch evaluation context is too large to process safely. Reduce the workflow input or prior block output size, then retry.";
     const promptBranch = {
@@ -380,8 +380,24 @@ describe("WorkflowRunTimelineBlockItem", () => {
       />
     );
 
+    const limitMark = () => screen.queryByRole("img", { name: / limit\. / });
+
     const { rerender } = render(renderRow(evaluated));
     expect(screen.queryByText("evaluation error")).toBeNull();
+    expect(limitMark()).toBeNull();
+
+    const task = buildBlock({
+      block_type: "navigation",
+      output: { limit_reached: { name: "max_tool_calls", value: 1250 } },
+    });
+    rerender(renderRow(task));
+    expect(limitMark()?.title).toBe(
+      "Hit the 1.25K-tool-call limit. The result may be incomplete.",
+    );
+    rerender(renderRow({ ...task, status: Status.Failed }));
+    expect(limitMark()).toBeNull();
+    rerender(renderRow({ ...task, block_type: "code" }));
+    expect(limitMark()).toBeNull();
 
     rerender(renderRow(errored));
     const flag = screen.getByText("evaluation error");
@@ -1157,7 +1173,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
       block_type: "google_sheets_read",
       label: "read_sheet",
       description: "googlesheets: read rows range 'Sheet1'",
-      output: { range: "Sheet1!A1:B2" },
+      output: { range: "Sheet1!A1:B2", values: [["a", "b"]] },
     }),
     buildBlock({
       block_type: "google_sheets_write",
@@ -1185,19 +1201,27 @@ describe("WorkflowRunTimelineBlockItem", () => {
         provider_message_id: "message-1",
       },
     }),
-  ])("shows only the label on a $block_type block row", (block) => {
-    render(
-      <WorkflowRunTimelineBlockItem
-        activeItem={block}
-        block={block}
-        subItems={[]}
-        onActionClick={noop}
-        onBlockItemClick={noop}
-      />,
-    );
+  ])(
+    "shows only the label and the result on a $block_type block row",
+    (block) => {
+      render(
+        <WorkflowRunTimelineBlockItem
+          activeItem={block}
+          block={block}
+          subItems={[]}
+          onActionClick={noop}
+          onBlockItemClick={noop}
+        />,
+      );
 
-    expectRowLabelOnly(block.label ?? "");
-  });
+      const results: Record<string, string> = {
+        google_sheets_read: "1 row",
+        google_sheets_write: "3 rows",
+        send_email: "Sent",
+      };
+      expectRowLabelOnly(`${block.label}${results[block.block_type] ?? ""}`);
+    },
+  );
 
   it("uses the code fallback instead of the container task URL", () => {
     const containerTaskUrl = "https://example.com/current-page";

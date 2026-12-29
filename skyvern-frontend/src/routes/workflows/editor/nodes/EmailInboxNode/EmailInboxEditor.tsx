@@ -521,6 +521,7 @@ function EmailInboxEditorBody({
         checkedLabel: null,
       }),
       ...leaveNativeGmail,
+      loadedSettings: undefined,
     });
   };
 

@@ -25,7 +25,7 @@ import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
 import { useStudioRunSignals } from "./useStudioRunSignals";
 import { StudioPaneDefaultsProvider } from "./StudioPaneDefaults";
-import { useStudioPanes } from "./useStudioPanes";
+import { useAgentsWithRunsStore, useStudioPanes } from "./useStudioPanes";
 import { StudioPaneToggles } from "./StudioPaneToggles";
 import { type StudioPaneId } from "./panes";
 import { StudioShellContext } from "./StudioShellContext";
@@ -177,6 +177,7 @@ beforeEach(() => {
   localStorage.clear();
   window.history.replaceState(null, "", "/");
   useStudioBrowserStore.setState(initialBrowserState, true);
+  useAgentsWithRunsStore.setState({}, true);
   runsQueryMock.mockReturnValue({ data: [] });
   runWithWorkflowMock.mockReturnValue({ data: undefined });
   infiniteRunsMock.mockReturnValue(infiniteRuns([]));
@@ -184,6 +185,7 @@ beforeEach(() => {
 
 describe("StudioPaneToggles structure", () => {
   test("renders the four peer tabs with icon + label", () => {
+    runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
     renderAt();
     for (const label of ["Ember", "Editor", "Browser", "Past Runs"]) {
       expect(tab(new RegExp(`^${label}`))).toBeTruthy();
@@ -204,7 +206,8 @@ describe("StudioPaneToggles structure", () => {
     expect(tab(/^Browser/).getAttribute("aria-expanded")).toBe("false");
   });
 
-  test("the empty Past Runs control exposes its popover state and target", () => {
+  test("the Past Runs control exposes its popover state and target", () => {
+    runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
     renderAt();
     const trigger = tab(/^Past Runs/);
 
@@ -325,19 +328,21 @@ describe("StudioPaneToggles run tab label", () => {
     });
   });
 
-  test("reads 'Past Runs' while no run exists to inspect", () => {
+  test("hides Past Runs while the agent has never run", () => {
     renderAt();
-    expect(tab(/^Past Runs/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Past Runs/ })).toBeNull();
   });
 });
 
 describe("StudioPaneToggles run selector", () => {
-  test("the Past Runs tab is enabled even with no runs", () => {
+  test("the Past Runs tab shows, enabled, when the runs check fails", () => {
+    runsQueryMock.mockReturnValue({ data: undefined, isError: true });
     renderAt();
     expect(runsTab().disabled).toBe(false);
   });
 
   test("clicking the Past Runs tab opens the selector without toggling the pane", async () => {
+    runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
     renderAt("/workflows/wpid_abc/studio?panes=ember");
     fireEvent.click(runsTab());
     // The selector popover opens (its "Past runs" header renders)...
@@ -756,6 +761,7 @@ describe("StudioPaneToggles keyboard navigation", () => {
   });
 
   test("ArrowRight moves across all four tabs and wraps", () => {
+    runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
     renderAt();
     tab(/^Ember/).focus();
     fireEvent.keyDown(tab(/^Ember/), { key: "ArrowRight" });
@@ -783,6 +789,7 @@ describe("StudioPaneToggles keyboard navigation", () => {
   });
 
   test("ArrowLeft wraps to the last tab and Home returns to the first", () => {
+    runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
     renderAt();
     tab(/^Ember/).focus();
     fireEvent.keyDown(tab(/^Ember/), { key: "ArrowLeft" });
