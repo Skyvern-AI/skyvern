@@ -4351,12 +4351,23 @@ function withoutShownElse(
     !isStoredWithoutElse(step.data.loadedSettings)
   )
     return step;
-  const branches = step.data.branches.filter(
+  const shownElse = step.data.branches.find(
     ({ id, is_default }) =>
-      !is_default ||
-      getConditionalBranchNodeSequence(step.id, id, nodes, edges).length > 0,
+      is_default &&
+      getConditionalBranchNodeSequence(step.id, id, nodes, edges).length === 0,
   );
-  return { ...step, data: { ...step.data, branches } };
+  if (!shownElse) return step;
+  return {
+    ...step,
+    data: {
+      ...step.data,
+      branches: step.data.branches.filter((branch) => branch !== shownElse),
+      // Nobody removed it, so its link isn't missing.
+      loadedLinks: step.data.loadedLinks?.filter(
+        ({ from }) => from !== shownElse.id,
+      ),
+    },
+  };
 }
 
 function writeSteps(

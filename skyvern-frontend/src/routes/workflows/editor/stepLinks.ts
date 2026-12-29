@@ -254,14 +254,15 @@ export function savedLinks(
 function linksFor(list: StepList, picture: Picture): Links | null {
   const { shown } = picture;
   const lines = linesOf(list, picture);
-  const loaded = list.steps
-    .flatMap((step) => step.data.loadedLinks ?? [])
-    .filter(
-      ({ from, drawn, stored }) =>
-        lines.get(from) === drawn && (!stored || lines.has(stored)),
-    );
+  const before = list.steps.flatMap((step) => step.data.loadedLinks ?? []);
+  const loaded = before.filter(
+    ({ from, drawn, stored }) =>
+      lines.get(from) === drawn && (!stored || lines.has(stored)),
+  );
   const unedited = new Set(loaded.map(({ from }) => from));
-  const isUntouched = unedited.size === lines.size;
+  // A removed branch has no line any more, only the link that it was loaded with.
+  const isUntouched =
+    unedited.size === lines.size && loaded.length === before.length;
   const isHidden = ({ runs }: LoadedLink) => runs !== undefined;
   const stepIds = new Set(list.steps.map(({ id }) => id));
   const openEnds = [...lines.keys()].filter(
