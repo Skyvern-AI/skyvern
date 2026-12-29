@@ -70,14 +70,16 @@ function resolvePostHogRuntimeConfig(env = process.env) {
   };
 }
 
-// Same values as Vite's server.allowedHosts: `.example.com` also covers its subdomains.
+// Same values as Vite's server.allowedHosts: `.example.com` also covers its subdomains. An address counts as its host.
 // A name that doesn't parse stays in the list, so a mistyped setting never counts as "not set".
 function resolveAllowedHosts(env = process.env) {
   return (env.VITE_ALLOWED_HOSTS ?? "")
     .split(",")
     .map((name) => name.trim())
     .filter(Boolean)
-    .map((name) => parseHost(name)?.hostname ?? name);
+    .map(
+      (name) => parseHost(name.replace(/^https?:\/\//i, ""))?.hostname ?? name,
+    );
 }
 
 function isLoopbackUrl(value) {
@@ -210,12 +212,18 @@ function createUiSessionNonceManager(secret) {
   };
 }
 
-function issueUiSessionNonceCookie(request, response, nonceManager) {
+function issueUiSessionNonceCookie(
+  request,
+  response,
+  nonceManager,
+  acceptsHost = () => true,
+) {
   if (
     request.method !== "GET" ||
     !request.headers.accept
       ?.split(",")
-      .some((value) => value.trim().toLowerCase().startsWith("text/html"))
+      .some((value) => value.trim().toLowerCase().startsWith("text/html")) ||
+    !acceptsHost(request)
   ) {
     return;
   }
@@ -559,7 +567,7 @@ function createLocalServer({
       return;
     }
 
-    issueUiSessionNonceCookie(request, response, nonceManager);
+    issueUiSessionNonceCookie(request, response, nonceManager, acceptsHost);
     await handler(request, response, {
       public: "dist",
       rewrites: [
