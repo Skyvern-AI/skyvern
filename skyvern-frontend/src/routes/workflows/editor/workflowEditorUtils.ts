@@ -4258,7 +4258,6 @@ function getWorkflowBlock(node: WorkflowBlockNode): BlockYAML {
         }),
         ...(node.data.skipKnownSenders &&
           node.data.organizeAction != null &&
-          node.data.emailClient === "gmail" &&
           node.data.credentialSource !== "nango" && {
             skip_known_senders: true,
           }),
