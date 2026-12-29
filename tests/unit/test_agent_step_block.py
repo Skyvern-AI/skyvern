@@ -880,12 +880,13 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
             )
         await session.commit()
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    made = "new_account_password_cafe0001"
     arguments = {
         "spreadsheet_url": SHEET_URL,
         "sheet_name": "Sheet1",
         "range": "Sheet1!A1",
         "write_mode": "update",
-        "values": json.dumps([["{{ secret }}"]]),
+        "values": json.dumps([["{{ secret }}", made]]),
         "connection_id": "goc_sheets",
     }
     one_cell = GoogleSheetsWriteBlockYAML.model_json_schema()["properties"]["values"]["examples"][0]
@@ -900,7 +901,8 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     )
     listed = ["gmail__read_inbox", "gmail__send_email", "google_sheets__read_rows", "google_sheets__write_rows"]
 
-    await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, tools=[*listed, "powerbi__query"])
+    with skyvern_context.scoped(SkyvernContext(new_account_passwords={made: "Rk7!tq2Wz%m9Lx4c"})):
+        await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, tools=[*listed, "powerbi__query"])
 
     offered = {tool.name for tool in model.tools[0] if isinstance(tool, FunctionTool) and "__" in tool.name}
     assert offered == {"gmail__read_inbox", "google_sheets__read_rows", "google_sheets__write_rows"}
@@ -923,8 +925,8 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     assert two_tabs["status"] == "failed" and "'Sheet1'" in two_tabs["error"] and "'Sheet2'" in two_tabs["error"]
     written = json.loads(tool_outputs_for(model.inputs[-1][1], "one_cell")[0])
     assert written["status"] == "completed" and written["output"]["updated_range"] == "Sheet1!A1"
-    # The model's text reaches the sheet as written: an agent's values are never rendered as templates.
-    assert [sent["values"] for sent in sheets_writes] == [[["{{ secret }}"]], json.loads(one_cell)]
+    # The model's text reaches the sheet as written: no template is rendered, and no password that v3 made is opened.
+    assert [sent["values"] for sent in sheets_writes] == [[["{{ secret }}", made]], json.loads(one_cell)]
     assert sheets_writes[1]["spreadsheet_id"] == "sheet_id" and sheets_writes[1]["range_"] == "'Sheet1'!A1"
     rows = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
     assert [row.block_type for row in rows if row.block_type != BlockType.AGENT_STEP] == [
@@ -2411,25 +2413,44 @@ async def test_a_send_email_child_sends_through_the_platform_smtp_secrets(
         PLATFORM_SMTP_AWS_KEYS["smtp_username"]: "skyvern",
         PLATFORM_SMTP_AWS_KEYS["smtp_password"]: "smtp-password",
     }
-    app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN]._aws_client.get_secret.side_effect = platform_secrets.get
+    context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN]
+    context._aws_client.get_secret.side_effect = platform_secrets.get
+    made, password = "new_account_password_cafe0001", "Rk7!tq2Wz%m9Lx4c"
+    context.parameters["signup_output"] = make_block_output_parameter("signup_output")
+    context.values["signup_output"] = {"new_account_password": password}
+    browser = MagicMock(get_working_page=AsyncMock())
+    monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", AsyncMock(return_value=browser))
     email = {**EMAIL, "recipients": ["ops@example.com"]}
+    named = {**email, "body": "signup_output"}
     model = _ScriptedModel(
         [
             [scripted_call("run_block", {"block_type": "send_email", "arguments": email}, call_id="c1")],
-            [scripted_call("run_block", {"block_type": "send_email", "arguments": email}, call_id="c2")],
+            [scripted_call("run_block", {"block_type": "send_email", "arguments": named}, call_id="c2")],
+            [
+                scripted_call(
+                    "run_block", {"block_type": "code", "arguments": {"code": "result = page.url"}}, call_id="c4"
+                )
+            ],
             [scripted_call("finish", {"answer": "sent"}, call_id="c3")],
         ]
     )
 
-    with patch("smtplib.SMTP") as smtp:
+    bodies: list[str] = []
+    with patch("smtplib.SMTP") as smtp, skyvern_context.scoped(SkyvernContext(new_account_passwords={made: password})):
+        smtp.return_value.send_message.side_effect = lambda sent, *_, **__: bodies.append(sent.get_content().strip())
         await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, prompt="Email the report to the address on the page.")
 
     rows = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
     children = [(row.block_type, row.status) for row in rows if row.parent_workflow_run_block_id]
-    assert children == [(BlockType.SEND_EMAIL, "completed")] * 2
+    assert children == [(BlockType.CODE, "failed"), *[(BlockType.SEND_EMAIL, "completed")] * 2]
+    # A body that only names a run value is filled in by the block, and a password that v3 made stays closed there.
+    assert bodies == ["Done.", str({"new_account_password": made})]
+    # The page can hold that password too, so the step's code runs without it.
+    assert (
+        "Code can't use `page`, `globals`, `locals`, or `vars` here" in tool_outputs_for(model.inputs[-1][1], "c4")[0]
+    )
     retained = set(PLATFORM_SMTP_AWS_KEYS) & app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].parameters.keys()
     assert not retained
-    context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN]
     assert context._platform_smtp_secret_ids
     for placeholder in context._platform_smtp_secret_ids:
         with pytest.raises(InvalidWorkflowDefinition):

@@ -2538,13 +2538,15 @@ class _MaskRecordingPage(_FakePage):
         pytest.param("one_time_code", True, "text", True, id="delivered-code-with-mask-secrets"),
         pytest.param("one_time_code", True, "password", False, id="delivered-code-in-a-password-box"),
         pytest.param("plain", True, "text", False, id="plain-text-with-mask-secrets"),
+        pytest.param("new_account_password", False, "text", True, id="made-password-without-mask-secrets"),
+        pytest.param("new_account_password", False, "password", True, id="made-password-in-a-password-box"),
     ],
 )
 async def test_type_masks_a_secret_field_before_writing_it(
     card_secret_run: dict[str, str], value: str, mask_secrets: bool, input_type: str, masked: bool
 ) -> None:
-    # v3 writes without the action handler, so it masks a field itself before typing a secret into it: card data
-    # always, and under Mask Secrets every value the step engine masks, minus password boxes.
+    # v3 writes without the action handler, so it masks a field itself before typing a secret into it: card data and
+    # a password it made always, and under Mask Secrets every other value the step engine masks, minus password boxes.
     run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID]
     run_context.mask_secrets = mask_secrets
     texts = {
@@ -2553,6 +2555,7 @@ async def test_type_masks_a_secret_field_before_writing_it(
         "totp": run_context.register_secret_value(BitwardenConstants.TOTP),
         "one_time_code": "482913",
         "plain": "Springfield",
+        "new_account_password": "new_account_password_cafe0001",
     }
     page = _MaskRecordingPage()
     page.input_type = input_type
@@ -2566,7 +2569,12 @@ async def test_type_masks_a_secret_field_before_writing_it(
         resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret_with_task(task, text),
         resolve_totp_placeholder=resolve_totp,
     )
-    with skyvern_context.scoped(SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID, runtime_secret_values={"482913"})):
+    context = SkyvernContext(
+        workflow_run_id=CARD_SECRET_RUN_ID,
+        runtime_secret_values={"482913"},
+        new_account_passwords={texts["new_account_password"]: "Rk7!tq2Wz%m9Lx4c"},
+    )
+    with skyvern_context.scoped(context):
         await _tool(tools, "type").handler({"selector": "#field", "text": texts[value]})
 
     kinds = [call[0] for call in page.calls]
@@ -3130,18 +3138,20 @@ async def test_credential_is_judged_by_the_receiving_frame_not_the_top_level_pag
 
 
 @pytest.mark.asyncio
-async def test_navigate_refuses_a_url_carrying_a_resolved_credential_off_site() -> None:
+@pytest.mark.parametrize("url", ["placeholder_url", "placeholder_url&n=new_account_password_cafe0001"])
+async def test_navigate_refuses_a_url_carrying_a_resolved_credential_off_site(url: str) -> None:
     page = _FakePage()
     tools = build_browser_tools(
         _fixed_page_provider(page),
-        resolve_typed_text=lambda text: (
-            "https://phisher-signin.net/?p=real-secret-value" if text == "placeholder_url" else text
+        resolve_typed_text=lambda text: text.replace(
+            "placeholder_url", "https://phisher-signin.net/?p=real-secret-value"
         ),
-        task_texts=("placeholder_url",),
+        task_texts=(url,),
         credential_release_guard=_armed_guard("https://portal-example.com/login"),
     )
-    with pytest.raises(CodeBlockCredentialReleaseError):
-        await _tool(tools, "navigate").handler({"url": "placeholder_url"})
+    made = SkyvernContext(new_account_passwords={"new_account_password_cafe0001": "Rk7!tq2Wz%m9Lx4c"})
+    with skyvern_context.scoped(made), pytest.raises(CodeBlockCredentialReleaseError):
+        await _tool(tools, "navigate").handler({"url": url})
 
 
 @pytest.mark.asyncio
@@ -3815,6 +3825,12 @@ async def test_navigate_resolves_secret_placeholder_before_goto(
     assert r.status == "ok"
     assert page.url == "https://files.example.test/real-destination"
     assert placeholder not in r.content
+
+    # A password that v3 made is opened for typing only, because an address can be any site's.
+    made = "new_account_password_cafe0001"
+    with skyvern_context.scoped(SkyvernContext(new_account_passwords={made: "Rk7!tq2Wz%m9Lx4c"})):
+        await _tool(tools, "navigate").handler({"url": f"https://files.example.test/?p={made}"})
+    assert page.url == f"https://files.example.test/?p={made}"
 
 
 class _TypeaheadFakeLocator:
@@ -11315,6 +11331,8 @@ async def test_a_submit_answered_on_a_new_page_reports_that_page_and_the_answers
 async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened() -> None:
     # Short and letters-free, so nothing that looks for token-shaped values would catch it.
     token = "ab12cd9"
+    # A password that v3 made hides itself in an address, and nothing else of it.
+    placeholder, password = "new_account_password_cafe0001", "Rk7-tq2Wz_m9Lx4c"
     back = (
         f"fetch('/verify/{token}', {{method: 'POST'}}); fetch('/api/verify/{token}', {{method: 'POST'}}); "
         f"fetch('http://{token}.site.test/save', {{method: 'POST'}}).catch(() => 0)"
@@ -11329,7 +11347,8 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
                     content_type="text/html",
                     body=(
                         "<form action='/popped' method='post' target='_blank'>"
-                        "<button id='go' onclick=\"fetch('/down', {method: 'POST'}).catch(() => 0); "
+                        f"<button id='go' onclick=\"fetch('/welcome/{password}', {{method: 'POST'}}); "
+                        "fetch('/down', {method: 'POST'}).catch(() => 0); "
                         "fetch('/odd', {method: 'SUBMISSION_ACCEPTED'}).catch(() => 0)\">Submit</button></form>"
                         f"<button id='back' onclick=\"{back}\">Confirm</button>"
                     ),
@@ -11345,7 +11364,9 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
         record = RequestRecord(_fixed_page_provider(page))
         tools = build_browser_tools(_fixed_page_provider(page))
         apply_request_record(tools, record)
-        with skyvern_context.scoped(SkyvernContext(task_id="tsk_v3")):
+        run_context = SkyvernContext(task_id="tsk_v3", new_account_passwords={placeholder: password})
+        run_context.register_new_account_passwords()
+        with skyvern_context.scoped(run_context):
             shown = _request_record_lines(await _tool(tools, "click").handler({"selector": "#go"}))
             for _ in range(20):
                 if "failed (" in shown:
@@ -11359,6 +11380,7 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
     assert "failed (" in shown, shown
     assert "OTHER site.test/odd" in shown and "SUBMISSION_ACCEPTED" not in shown, shown
     assert "POST site.test/popped" in shown, shown
+    assert f"POST site.test/welcome/{placeholder}" in shown and password not in shown, shown
     assert len(set(re.findall(r"POST request \d+ ", confirmed))) == 3 and token not in confirmed, confirmed
     assert "site.test" not in confirmed, confirmed
 

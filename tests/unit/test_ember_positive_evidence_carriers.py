@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.ember import tools as tools_module
 from skyvern.forge.sdk.ember.agent_context import (
     OriginRunRedactionRegistry,
@@ -1029,9 +1031,12 @@ async def test_track_a_registry_admits_complete_run_bound_static_credential_valu
         parameter_values={"login_credential": "cred_origin"},
         credential_ids=["cred_origin"],
         sensitive_parameter_keys=[],
+        can_make_password=True,
     )
 
     assert registry.contains_all_sensitive_values is True
+    # A password that the run makes is known only when it ends.
+    assert registry.awaiting_runtime_secret_values is True
     assert "cred_origin" not in registry.parameters.values()
     assert "cred_origin" not in ctx.secret_scrub_values
     assert registry.parameters["copilot_run_credential_0"]["username"] == "private-user"
@@ -1193,18 +1198,20 @@ async def test_runtime_secret_bridge_round_trips_exact_values_through_local_cach
         runtime_otp_values={"654321"},
     )
 
-    published = await runtime_secret_bridge.publish_ember_runtime_secret_values(
-        organization_id="o_1",
-        workflow_run_id="wr_origin",
-        workflow_run_context=workflow_run_context,
-    )
+    made = {"new_account_password_cafe0001": "Rk7!tq2Wz%m9Lx4c"}
+    with skyvern_context.scoped(SkyvernContext(new_account_passwords=made)):
+        published = await runtime_secret_bridge.publish_ember_runtime_secret_values(
+            organization_id="o_1",
+            workflow_run_id="wr_origin",
+            workflow_run_context=workflow_run_context,
+        )
     consumed = await runtime_secret_bridge.consume_ember_runtime_secret_values(
         organization_id="o_1",
         workflow_run_id="wr_origin",
     )
 
     assert published is True
-    assert consumed == {"654321"}
+    assert consumed == {"654321", "Rk7!tq2Wz%m9Lx4c"}
 
 
 @pytest.mark.asyncio

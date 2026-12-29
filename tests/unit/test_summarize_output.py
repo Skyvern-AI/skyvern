@@ -1,5 +1,6 @@
 """Tests for the summarize-output endpoint and helpers."""
 
+import json
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
@@ -16,6 +17,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     InvalidLLMResponseType,
     LLMProviderError,
 )
+from skyvern.forge.sdk.core.skyvern_context import new_account_password_record
 from skyvern.forge.sdk.routes.prompts import summarize_output
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.prompts import (
@@ -106,11 +108,20 @@ def _patch_llm_handler(handler: AsyncMock) -> Iterator[None]:
 @pytest.mark.asyncio
 class TestSummarizeOutputRoute:
     async def test_success_returns_stripped_summary(self) -> None:
-        with _patch_llm_handler(AsyncMock(return_value={"summary": "  a summary  "})):
+        made = "Rk7!tq2Wz%m9Lx4c"
+        output = {"note": f"sam / {made}", "generated_passwords": new_account_password_record([made])}
+        sent: list[str] = []
+
+        async def model(*, prompt: str, **_: object) -> dict[str, str]:
+            sent.append(prompt)
+            return {"summary": "  a summary  "}
+
+        with _patch_llm_handler(AsyncMock(side_effect=model)):
             result = await summarize_output(
-                request=SummarizeOutputRequest(output_json='{"a": 1}'),
+                request=SummarizeOutputRequest(output_json=json.dumps(output)),
                 current_org=_fake_org(),
             )
+        assert "sam / [password made by Skyvern" in sent[0] and made not in sent[0]
         assert isinstance(result, SummarizeOutputResponse)
         assert result.summary == "a summary"
         assert result.error is None
