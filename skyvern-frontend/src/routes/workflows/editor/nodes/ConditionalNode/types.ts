@@ -11,8 +11,6 @@ import { NodeBaseData } from "../types";
 export type ConditionalNodeData = NodeBaseData & {
   branches: Array<BranchCondition>;
   activeBranchId: string | null;
-  mergeLabel: string | null;
-  inferredMergeLabel?: string | null;
   _headerHeight?: number; // internal: measured header card height for layout
 };
 
@@ -56,7 +54,6 @@ export const conditionalNodeDefaultData: ConditionalNodeData = {
   model: null,
   branches: initialBranches,
   activeBranchId: initialBranches[0]!.id,
-  mergeLabel: null,
 };
 
 export function isConditionalNode(node: Node): node is ConditionalNode {

@@ -4,10 +4,20 @@ import { convertToParametersYAML } from "./utils";
 import { buildWorkflowSaveRequest } from "./workflowYamlDocument";
 import { normalizeRetryPolicy } from "./nodes/StartNode/retryPolicyUtils";
 import {
+  isStoredWithoutElse,
   loadedSettingsOf,
   restoreLoadedSettings,
   withLeftOutSettings,
 } from "./loadedSettings";
+import {
+  branchesOf,
+  loadedLinksOf,
+  pictureOf,
+  savedLinks,
+  type Links,
+  type LoadedLink,
+  type StepList,
+} from "./stepLinks";
 import Dagre from "@dagrejs/dagre";
 import type { QueryClient } from "@tanstack/react-query";
 import { queryClient as appQueryClient } from "@/api/QueryClient";
@@ -123,6 +133,7 @@ import {
 } from "./nodes/FileParserNode/types";
 import {
   cloneBranchConditions,
+  createBranchCondition,
   conditionalNodeDefaultData,
   createDefaultBranchConditions,
   ConditionalNode,
@@ -330,7 +341,6 @@ function buildWhileLoopBlockYAML(args: {
   label: string;
   continue_on_failure: boolean;
   next_loop_on_failure: boolean;
-  next_block_label: string | null;
   ignore_workflow_system_prompt: boolean;
   loop_blocks: Array<BlockYAML>;
   criteria_type: BranchCriteriaType;
@@ -342,7 +352,6 @@ function buildWhileLoopBlockYAML(args: {
     label: args.label,
     continue_on_failure: args.continue_on_failure,
     next_loop_on_failure: args.next_loop_on_failure,
-    next_block_label: args.next_block_label,
     ignore_workflow_system_prompt: args.ignore_workflow_system_prompt,
     loop_blocks: args.loop_blocks,
     condition: {
@@ -357,14 +366,12 @@ function buildWhileLoopBlockYAML(args: {
 function serializeLoopNodeWhileBranchToYAML(
   node: LoopNode,
   loopChildren: Array<BlockYAML>,
-  nextBlockLabel: string | null,
 ): WhileLoopBlockYAML {
   return buildWhileLoopBlockYAML({
     docFields: docFieldsFromNodeData(node.data),
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
     next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
-    next_block_label: nextBlockLabel,
     ignore_workflow_system_prompt:
       node.data.ignoreWorkflowSystemPrompt ?? false,
     loop_blocks: loopChildren,
@@ -912,6 +919,9 @@ function convertToNode(
         block.branch_conditions && block.branch_conditions.length > 0
           ? cloneBranchConditions(block.branch_conditions)
           : createDefaultBranchConditions();
+      if (editable && !branches.some((branch) => branch.is_default)) {
+        branches.push(createBranchCondition({ is_default: true }));
+      }
       const defaultBranch =
         branches.find((branch) => branch.is_default) ?? null;
       // Prefer the first branch for initial selection to display the first condition
@@ -925,7 +935,6 @@ function convertToNode(
           ...commonData,
           branches,
           activeBranchId,
-          mergeLabel: block.next_block_label ?? null,
         },
       };
     }
@@ -1734,58 +1743,16 @@ function isTargetlessElse(branch: BranchCondition): boolean {
 
 function serializeConditionalBlock(
   node: ConditionalNode,
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
 ): ConditionalBlockYAML {
-  const mergeLabel = findConditionalMergeLabel(node, nodes, edges) ?? null;
-  const mergeIsInferred =
-    mergeLabel !== null && mergeLabel === node.data.inferredMergeLabel;
-
-  const branchConditions = node.data.branches.map((branch) => {
-    const orderedNodes = getConditionalBranchNodeSequence(
-      node.id,
-      branch.id,
-      nodes,
-      edges,
-    );
-    // A branch that owns no blocks keeps the target it was loaded with when
-    // another branch of this same conditional owns that block (for example a
-    // shared first block), so the target can never point outside this subtree.
-    const loadedTarget =
-      branch.next_block_label &&
-      nodes.some(
-        (n) =>
-          isWorkflowBlockNode(n) &&
-          n.data.label === branch.next_block_label &&
-          n.data.conditionalNodeId === node.id,
-      )
-        ? branch.next_block_label
-        : null;
-    const nextBlockLabel =
-      orderedNodes[0]?.data.label ??
-      loadedTarget ??
-      (mergeIsInferred && isTargetlessElse(branch) ? null : mergeLabel);
-
-    return {
-      ...branch,
-      next_block_label: nextBlockLabel,
-      criteria: branch.criteria
-        ? {
-            ...branch.criteria,
-          }
-        : null,
-    };
-  });
-
   return {
     block_type: "conditional",
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
     next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
-    // An inferred merge point is not written back: the backend routes to the
-    // conditional's own next_block_label when no branch target applies.
-    next_block_label: mergeIsInferred ? null : mergeLabel,
-    branch_conditions: branchConditions,
+    branch_conditions: node.data.branches.map((branch) => ({
+      ...branch,
+      criteria: branch.criteria ? { ...branch.criteria } : null,
+    })),
     ...docFieldsFromNodeData(node.data),
   };
 }
@@ -2282,7 +2249,6 @@ function reconstructConditionalStructure(
       node.data.conditionalBranchId = node.data.conditionalBranchId ?? null;
       node.data.conditionalLabel = node.data.conditionalLabel ?? null;
       node.data.conditionalNodeId = node.data.conditionalNodeId ?? null;
-      node.data.conditionalMergeLabel = node.data.conditionalMergeLabel ?? null;
     }
   });
 
@@ -2313,7 +2279,7 @@ function reconstructConditionalStructure(
     }
 
     const conditionalNode = labelToNodeMap.get(block.label);
-    if (!conditionalNode) {
+    if (!conditionalNode || !isConditionalNode(conditionalNode)) {
       return;
     }
 
@@ -2342,7 +2308,7 @@ function reconstructConditionalStructure(
     conditionalAdderNodeIds.set(conditionalNode.id, adderNodeId);
 
     // Process each branch
-    block.branch_conditions.forEach((branch) => {
+    conditionalNode.data.branches.forEach((branch) => {
       // Collect all block labels in this branch by following next_block_label chain
       const labels = collectLabelsForBranch(
         branch.next_block_label,
@@ -2361,9 +2327,6 @@ function reconstructConditionalStructure(
             conditionalBranchId: branch.id,
             conditionalLabel: block.label,
             conditionalNodeId: conditionalNode.id,
-            conditionalMergeLabel: block.next_block_label ?? null,
-            loadedNextLabel: blocksByLabel.get(label)?.next_block_label ?? null,
-            loadedBranchKey: branchKey(conditionalNode.id, branch.id),
           };
           targetNode.parentId = conditionalNode.id;
         }
@@ -2555,33 +2518,6 @@ function findConditionalMergeTargetId(
   return null;
 }
 
-function findConditionalMergeLabel(
-  conditionalNode: ConditionalNode,
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
-): string | null {
-  const mergeTargetId = findConditionalMergeTargetId(
-    conditionalNode.id,
-    nodes,
-    edges,
-  );
-  if (!mergeTargetId) {
-    // A conditional ending an enclosing branch keeps its loaded merge when
-    // that is where the enclosing branch continues.
-    const parentId = conditionalNode.data.conditionalNodeId;
-    const loadedMerge = conditionalNode.data.mergeLabel;
-    return loadedMerge &&
-      parentId &&
-      findNextBlockLabel(parentId, nodes, edges) === loadedMerge
-      ? loadedMerge
-      : null;
-  }
-  const targetNode = nodes.find(
-    (node) => node.id === mergeTargetId && isWorkflowBlockNode(node),
-  ) as WorkflowBlockNode | undefined;
-  return targetNode?.data.label ?? null;
-}
-
 export function defaultEdge(source: string, target: string): Edge {
   return {
     id: nanoid(),
@@ -2666,6 +2602,8 @@ function getElements(
     blocks,
     settings.finallyBlockLabel ?? null,
   );
+
+  const sequencedBlocks = blocks;
 
   // In editor / debugger contexts, surface the same shape errors the backend
   // raises at execute-time. Comparison/visualization views (editable=false)
@@ -2763,10 +2701,6 @@ function getElements(
       editable,
       effectiveDefaultEngine,
     );
-    if (isConditionalNode(node)) {
-      node.data.inferredMergeLabel =
-        inferredMergeLabels.get(node.data.label) ?? null;
-    }
     nodes.push(node);
     if (isWorkflowBlockNode(node)) {
       labelToNode.set(node.data.label, node);
@@ -2947,7 +2881,7 @@ function getElements(
     // The finally block always renders last in the main chain. When no real
     // edge reaches it, chain the main-chain tail into it with a synthetic
     // edge so it never renders detached; `synthetic` keeps it out of
-    // serialization (findNextBlockLabel), so saves stay byte-equivalent.
+    // serialization (pictureOf), so saves stay byte-equivalent.
     const finallyNodeId = findFinallyBlockNodeId(
       nodes,
       settings.finallyBlockLabel ?? null,
@@ -3054,32 +2988,98 @@ function getElements(
   return {
     // Read-only steps carry them too: the owner of a gallery template can start to edit the open canvas.
     nodes: withLoadedSettings(
-      loadedNodes,
+      withLoadedLinks(loadedNodes, edges, sequencedBlocks, settings),
       edges,
       storedBlocks,
-      settings.unshown?.version,
     ),
     edges,
     validationError,
   };
 }
 
+/** The loop that a step is in, also as a step of a branch. */
+function loopIdOf(
+  node: AppNode,
+  nodesById: Map<string, AppNode>,
+): string | null {
+  const parent = nodesById.get(node.parentId ?? "");
+  if (!parent) return null;
+  return parent.type === "loop" ? parent.id : loopIdOf(parent, nodesById);
+}
+
+// The canvas can't draw every link, for example one from a branch to a step of another branch.
+function withLoadedLinks(
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+  storedBlocks: Array<WorkflowBlock>,
+  { unshown, finallyBlockLabel }: WorkflowSettings,
+): Array<AppNode> {
+  const nodesById = new Map(nodes.map((node) => [node.id, node]));
+
+  const linksOf = (
+    blocks: Array<WorkflowBlock>,
+    loop: WorkflowBlockNode | null,
+  ): Array<LoadedLink> => {
+    const stepOf = new Map(
+      nodes
+        .filter(isWorkflowBlockNode)
+        .filter((step) => loopIdOf(step, nodesById) === (loop?.id ?? null))
+        .map((step) => [step.data.label, step]),
+    );
+    const idOf = (label: string | null | undefined) =>
+      label ? (stepOf.get(label)?.id ?? null) : (label ?? null);
+    const links: Links = new Map();
+    const inside: Array<LoadedLink> = [];
+    const steps = blocks.flatMap((block) => {
+      const step = stepOf.get(block.label);
+      if (!step) return [];
+      links.set(step.id, idOf(block.next_block_label));
+      if (block.block_type === "conditional") {
+        branchesOf(step).forEach(({ id }, index) =>
+          links.set(id, idOf(block.branch_conditions[index]?.next_block_label)),
+        );
+      }
+      if (isNestedLoopWorkflowBlock(block)) {
+        inside.push(...linksOf(block.loop_blocks, step));
+      }
+      return [step];
+    });
+    const list: StepList = {
+      steps,
+      loop: loop?.data.label ?? null,
+      finalId: loop ? null : idOf(finallyBlockLabel),
+    };
+    // Version 1 runs its top level in list order, and the save makes it version 2.
+    if (!loop && (unshown?.version ?? 1) < 2) return inside;
+    return [
+      ...loadedLinksOf(list, links, pictureOf(steps, nodes, edges)),
+      ...inside,
+    ];
+  };
+
+  const loaded = new Map(
+    linksOf(storedBlocks, null).map((link) => [link.from, link]),
+  );
+  return nodes.map((node) => {
+    if (!isWorkflowBlockNode(node)) return node;
+    const loadedLinks = [node, ...branchesOf(node)].flatMap(
+      ({ id }) => loaded.get(id) ?? [],
+    );
+    return { ...node, data: { ...node.data, loadedLinks } } as AppNode;
+  });
+}
+
 function withLoadedSettings(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
   storedBlocks: Array<WorkflowBlock>,
-  storedVersion: number | null | undefined,
 ): Array<AppNode> {
   const stored = blocksByLabel(storedBlocks);
   const written = blocksByLabel(getWorkflowBlocks(nodes, edges));
   return nodes.map((node) => {
     if (!isWorkflowBlockNode(node)) return node;
-    const saved = { ...stored.get(node.data.label) };
-    // Version 1 runs its steps in list order. The save makes it version 2, where a branch without a target can end
-    // the run, so its branches go out with the targets that the canvas shows.
-    if ((storedVersion ?? 1) < 2) delete saved.branch_conditions;
     const loadedSettings = loadedSettingsOf(
-      saved,
+      { ...stored.get(node.data.label) },
       written.get(node.data.label) ?? {},
     );
     return loadedSettings
@@ -3539,21 +3539,15 @@ function JSONSafeOrStringAllowArrays(
 function serializeLoopNodeToYAML(
   node: LoopNode,
   loopChildren: Array<BlockYAML>,
-  nextBlockLabel: string | null,
 ): ForLoopBlockYAML | WhileLoopBlockYAML {
   const loopKind = node.data.loopKind;
   if (loopKind === "while") {
-    return serializeLoopNodeWhileBranchToYAML(
-      node,
-      loopChildren,
-      nextBlockLabel,
-    );
+    return serializeLoopNodeWhileBranchToYAML(node, loopChildren);
   }
   return {
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
     next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
-    next_block_label: nextBlockLabel,
     ignore_workflow_system_prompt:
       node.data.ignoreWorkflowSystemPrompt ?? false,
     loop_blocks: loopChildren,
@@ -3566,287 +3560,14 @@ function serializeLoopNodeToYAML(
   };
 }
 
-// A branch's last block in `visiting` has its inherited merge decided further
-// up the call stack, so it counts as having none. `decided` reuses a merge only
-// while none of the blocks it consulted is in `visiting`.
-type InheritedMergeWalk = {
-  visiting: Set<string>;
-  consulted: Set<string>;
-  decided: Map<string, { label: string | null; consulted: Set<string> }>;
-  index?: GraphIndex;
-};
-
-type GraphIndex = {
-  nodes: Array<AppNode>;
-  edges: Array<Edge>;
-  byId: Map<string, AppNode>;
-  byLabel: Map<string, AppNode>;
-  outgoing: Map<string, Array<Edge>>;
-  branchHeads: Map<string, string | null>;
-};
-
-function newInheritedMergeWalk(): InheritedMergeWalk {
-  return { visiting: new Set(), consulted: new Set(), decided: new Map() };
-}
-
-// The index keeps reach checks from rescanning nodes and edges at every step,
-// which would make saving a long chain of conditionals cubic.
-function graphIndex(
-  walk: InheritedMergeWalk,
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
-): GraphIndex {
-  if (walk.index?.nodes === nodes && walk.index.edges === edges) {
-    return walk.index;
-  }
-  const byLabel = new Map<string, AppNode>();
-  for (const n of nodes) {
-    if (isWorkflowBlockNode(n) && !byLabel.has(n.data.label)) {
-      byLabel.set(n.data.label, n);
-    }
-  }
-  const outgoing = new Map<string, Array<Edge>>();
-  for (const e of edges) {
-    const list = outgoing.get(e.source);
-    if (list) {
-      list.push(e);
-    } else {
-      outgoing.set(e.source, [e]);
-    }
-  }
-  walk.index = {
-    nodes,
-    edges,
-    byId: new Map(nodes.map((n) => [n.id, n])),
-    byLabel,
-    outgoing,
-    branchHeads: new Map(),
-  };
-  return walk.index;
-}
-
-// Follows the links the backend follows when deciding to skip a merge link:
-// each block's next, including the merge a branch's last block inherits, and a
-// conditional's branch heads but not its own next.
-function labelReachesNode(
-  startLabel: string,
-  nodeId: string,
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
-  walk: InheritedMergeWalk,
-): boolean {
-  const index = graphIndex(walk, nodes, edges);
-  const seen = new Set<string>();
-  const pending: Array<string | null> = [startLabel];
-  while (pending.length > 0) {
-    const label = pending.pop();
-    const node = label == null ? undefined : index.byLabel.get(label);
-    if (!node || seen.has(node.id)) {
-      continue;
-    }
-    if (node.id === nodeId) {
-      return true;
-    }
-    seen.add(node.id);
-    if (node.type === "conditional") {
-      for (const branch of (node as ConditionalNode).data.branches) {
-        const key = branchKey(node.id, branch.id);
-        if (!index.branchHeads.has(key)) {
-          index.branchHeads.set(
-            key,
-            getConditionalBranchNodeSequence(
-              node.id,
-              branch.id,
-              nodes,
-              edges,
-            )[0]?.data.label ?? null,
-          );
-        }
-        pending.push(index.branchHeads.get(key) ?? null);
-      }
-      continue;
-    }
-    pending.push(
-      findNextBlockLabel(node.id, nodes, edges, walk, {
-        followInheritedMerge: true,
-      }),
-    );
-  }
-  return false;
-}
-
-function branchKey(conditionalNodeId: string, branchId: string): string {
-  return `${conditionalNodeId}\u0000${branchId}`;
-}
-
-export function findNextBlockLabel(
-  nodeId: string,
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
-  walk: InheritedMergeWalk = newInheritedMergeWalk(),
-  { followInheritedMerge = false }: { followInheritedMerge?: boolean } = {},
-): string | null {
-  const index = graphIndex(walk, nodes, edges);
-  const currentNode = index.byId.get(nodeId);
-
-  // Helper: get conditional node's merge label
-  const getConditionalMergeLabel = (): string | null => {
-    if (!currentNode || !isWorkflowBlockNode(currentNode)) {
-      return null;
-    }
-    // A loaded null that still ends its branch saves as null. Null and the merge label run the same unless the runtime
-    // skips the link because the merge already reaches this block, and then null keeps the run ending where it did.
-    const { conditionalNodeId: ownerId, conditionalBranchId } =
-      currentNode.data;
-    if (
-      !followInheritedMerge &&
-      currentNode.type !== "conditional" &&
-      ownerId &&
-      conditionalBranchId &&
-      currentNode.data.loadedNextLabel === null &&
-      currentNode.data.loadedBranchKey ===
-        branchKey(ownerId, conditionalBranchId)
-    ) {
-      return null;
-    }
-
-    // If this node itself is a conditional, compute merge label from edges
-    // (not node.data.mergeLabel which may be stale from deserialization)
-    if (currentNode.type === "conditional") {
-      return findConditionalMergeLabel(
-        currentNode as ConditionalNode,
-        nodes,
-        edges,
-      );
-    }
-
-    const conditionalNodeId = currentNode.data.conditionalNodeId;
-    if (!conditionalNodeId) {
-      return null;
-    }
-    walk.consulted.add(nodeId);
-    if (walk.visiting.has(nodeId)) {
-      return null;
-    }
-    const cached = walk.decided.get(nodeId);
-    if (cached && ![...cached.consulted].some((id) => walk.visiting.has(id))) {
-      cached.consulted.forEach((id) => walk.consulted.add(id));
-      return cached.label;
-    }
-
-    // A merge point that already reaches this block would close a loop, so
-    // fall back to the merge of the conditional enclosing that one.
-    const outerConsulted = walk.consulted;
-    walk.consulted = new Set();
-    let label: string | null = null;
-    let enclosingId: string | null | undefined = conditionalNodeId;
-    while (enclosingId) {
-      const conditionalNode = index.byId.get(enclosingId);
-      if (!conditionalNode || !isWorkflowBlockNode(conditionalNode)) {
-        break;
-      }
-      const mergeLabel = findNextBlockLabel(enclosingId, nodes, edges, walk);
-      if (!mergeLabel) {
-        break;
-      }
-      // The backend never skips an explicit next, so an authored link to this merge stays even if it loops.
-      if (mergeLabel === currentNode.data.loadedNextLabel) {
-        label = mergeLabel;
-        break;
-      }
-      walk.visiting.add(nodeId);
-      const reaches = labelReachesNode(mergeLabel, nodeId, nodes, edges, walk);
-      walk.visiting.delete(nodeId);
-      if (!reaches) {
-        label = mergeLabel;
-        break;
-      }
-      enclosingId = conditionalNode.data.conditionalNodeId;
-    }
-    const consulted = walk.consulted;
-    walk.consulted = outerConsulted;
-    consulted.forEach((id) => outerConsulted.add(id));
-    if (![...consulted].some((id) => walk.visiting.has(id))) {
-      walk.decided.set(nodeId, { label, consulted });
-    }
-    return label;
-  };
-
-  // Find the outgoing edge from this node. Synthetic edges are display-only
-  // (see the finally-block chaining in getElements) and must never become a
-  // real next_block_label.
-  const outgoingEdge = index.outgoing
-    .get(nodeId)
-    ?.find((edge) => !isSyntheticEdge(edge));
-
-  if (!outgoingEdge) {
-    // No outgoing edge - check if this node is inside a conditional branch
-    // If so, it should merge to the conditional's merge point
-    return getConditionalMergeLabel();
-  }
-
-  // Follow edges until we find a workflow block (skip NodeAdder, Start nodes)
-  let currentTargetId = outgoingEdge.target;
-  const visited = new Set<string>();
-  const maxIterations = 100; // Prevent infinite loops
-  let iterations = 0;
-
-  while (currentTargetId && iterations < maxIterations) {
-    if (visited.has(currentTargetId)) {
-      // Cycle detected
-      return null;
-    }
-    visited.add(currentTargetId);
-    iterations++;
-
-    const targetNode = index.byId.get(currentTargetId);
-
-    if (!targetNode) {
-      return null;
-    }
-
-    // If we found a workflow block node, return its label
-    if (isWorkflowBlockNode(targetNode)) {
-      return targetNode.data.label;
-    }
-
-    // If it's a utility node (NodeAdder, Start), keep following edges
-    if (targetNode.type === "nodeAdder" || targetNode.type === "start") {
-      const nextEdge = index.outgoing.get(currentTargetId)?.[0];
-      if (!nextEdge) {
-        // Reached end of edges at a utility node
-        // If the original node is inside a conditional branch, look up the conditional's merge point
-        return getConditionalMergeLabel();
-      }
-      currentTargetId = nextEdge.target;
-      continue;
-    }
-
-    // Unknown node type
-    return null;
-  }
-
-  return null;
-}
-
-// A kept null branch end runs on to its conditional's merge, so it ends the workflow only when there is no merge.
+// The last step of a branch runs on after its conditional, so it ends the workflow only when nothing follows there.
 export function terminalBlockLabels(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
 ): Array<string> {
-  const walk = newInheritedMergeWalk();
-  const { byLabel } = graphIndex(walk, nodes, edges);
-  return getWorkflowBlocks(nodes, edges)
-    .map((block) => block.label)
-    .filter((label) => {
-      const node = byLabel.get(label);
-      return (
-        node !== undefined &&
-        findNextBlockLabel(node.id, nodes, edges, walk, {
-          followInheritedMerge: true,
-        }) === null
-      );
-    });
+  const steps = getTopLevelSteps(nodes, edges);
+  const { shown } = pictureOf(steps, nodes, edges);
+  return steps.filter(({ id }) => !shown.get(id)).map(({ data }) => data.label);
 }
 
 // Navigation blocks used to default to `{ model_name: "" }`, which is not an override.
@@ -3856,23 +3577,15 @@ function blockModelOverride(
   return model?.model_name ? model : null;
 }
 
-function getWorkflowBlock(
-  node: WorkflowBlockNode,
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
-  walk: InheritedMergeWalk,
-): BlockYAML {
+/** One step without its links, which `writeSteps` adds. */
+function getWorkflowBlock(node: WorkflowBlockNode): BlockYAML {
   const storedEmail = storedEmailNodeFor(node);
-  if (storedEmail) return getWorkflowBlock(storedEmail, nodes, edges, walk);
-  // Compute next_block_label from edges/graph structure
-  const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges, walk);
-
+  if (storedEmail) return getWorkflowBlock(storedEmail);
   const base = {
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
     next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
     model: blockModelOverride(node.data.model),
-    next_block_label: nextBlockLabel,
     ignore_workflow_system_prompt:
       node.data.ignoreWorkflowSystemPrompt ?? false,
     ...docFieldsFromNodeData(node.data),
@@ -4618,7 +4331,7 @@ function getWorkflowBlock(
       };
     }
     case "conditional": {
-      return serializeConditionalBlock(node as ConditionalNode, nodes, edges);
+      return serializeConditionalBlock(node as ConditionalNode);
     }
     default: {
       throw new Error(
@@ -4626,6 +4339,63 @@ function getWorkflowBlock(
       );
     }
   }
+}
+
+// Without an Else, a run fails when no condition matches. One that is only shown is written once it has steps.
+function withoutShownElse(
+  step: WorkflowBlockNode,
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+): WorkflowBlockNode {
+  if (
+    !isConditionalNode(step) ||
+    !isStoredWithoutElse(step.data.loadedSettings)
+  )
+    return step;
+  const branches = step.data.branches.filter(
+    ({ id, is_default }) =>
+      !is_default ||
+      getConditionalBranchNodeSequence(step.id, id, nodes, edges).length > 0,
+  );
+  return { ...step, data: { ...step.data, branches } };
+}
+
+function writeSteps(
+  shown: StepList,
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+): Array<BlockYAML> {
+  const list = {
+    ...shown,
+    steps: shown.steps.map((step) => withoutShownElse(step, nodes, edges)),
+  };
+  const links = savedLinks(list, nodes, edges);
+  const labels = new Map(list.steps.map(({ id, data }) => [id, data.label]));
+  const next = (from: string) => {
+    const to = links.get(from) ?? null;
+    return to ? labels.get(to)! : to;
+  };
+  return list.steps.map((step) => {
+    const block =
+      step.type === "loop"
+        ? serializeLoopNodeToYAML(
+            step,
+            getOrderedChildrenBlocks(nodes, edges, step.id),
+          )
+        : getWorkflowBlock(step);
+    const next_block_label = next(step.id);
+    if (block.block_type !== "conditional") {
+      return { ...block, next_block_label };
+    }
+    return {
+      ...block,
+      next_block_label,
+      branch_conditions: block.branch_conditions.map((branch) => ({
+        ...branch,
+        next_block_label: next(branch.id),
+      })),
+    };
+  });
 }
 
 // Branch children follow their conditional in branch order, so blocks[] does
@@ -4650,7 +4420,6 @@ function getOrderedChildrenBlocks(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
   parentId: string,
-  walk: InheritedMergeWalk = newInheritedMergeWalk(),
 ): Array<BlockYAML> {
   const nodesById = new Map(nodes.map((n) => [n.id, n]));
   const includedIds = new Set<string>();
@@ -4697,20 +4466,10 @@ function getOrderedChildrenBlocks(
     return [];
   }
 
-  const children: Array<BlockYAML> = [];
+  const steps: Array<WorkflowBlockNode> = [];
   const pushChild = (node: WorkflowBlockNode) => {
     includedIds.add(node.id);
-    if (node.type === "loop") {
-      children.push(
-        serializeLoopNodeToYAML(
-          node as LoopNode,
-          getOrderedChildrenBlocks(nodes, edges, node.id, walk),
-          findNextBlockLabel(node.id, nodes, edges, walk),
-        ),
-      );
-    } else {
-      children.push(getWorkflowBlock(node, nodes, edges, walk));
-    }
+    steps.push(node);
   };
   let currentNode: WorkflowBlockNode | undefined = firstChild;
   while (currentNode) {
@@ -4742,15 +4501,15 @@ function getOrderedChildrenBlocks(
     pushChild(node);
   });
 
-  return children;
+  const loop = isWorkflowBlockNode(parentNode) ? parentNode.data.label : "";
+  return writeSteps({ steps, loop, finalId: null }, nodes, edges);
 }
 
-function getWorkflowBlocksUtil(
+function getTopLevelSteps(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
-): Array<BlockYAML> {
+): Array<WorkflowBlockNode> {
   const nodesById = new Map(nodes.map((n) => [n.id, n]));
-  const walk = newInheritedMergeWalk();
 
   const isInsideLoop = (nodeId: string): boolean => {
     let current = nodesById.get(nodeId);
@@ -4764,22 +4523,7 @@ function getWorkflowBlocksUtil(
     return false;
   };
 
-  const emit = (node: AppNode): BlockYAML | null => {
-    if (node.type === "loop") {
-      const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges, walk);
-      return serializeLoopNodeToYAML(
-        node as LoopNode,
-        getOrderedChildrenBlocks(nodes, edges, node.id, walk),
-        nextBlockLabel,
-      );
-    }
-    if (isWorkflowBlockNode(node)) {
-      return getWorkflowBlock(node as WorkflowBlockNode, nodes, edges, walk);
-    }
-    return null;
-  };
-
-  const result: Array<BlockYAML> = [];
+  const steps: Array<WorkflowBlockNode> = [];
   const includedIds = new Set<string>();
 
   // Phase 1: walk the top-level chain from the workflow start node via
@@ -4804,9 +4548,8 @@ function getWorkflowBlocksUtil(
         cursorNode,
         ...conditionalBranchChildren(cursorNode, nodes, edges),
       ]) {
-        const emitted = includedIds.has(node.id) ? null : emit(node);
-        if (emitted) {
-          result.push(emitted);
+        if (isWorkflowBlockNode(node) && !includedIds.has(node.id)) {
+          steps.push(node);
           includedIds.add(node.id);
         }
       }
@@ -4822,27 +4565,28 @@ function getWorkflowBlocksUtil(
   // rather than array order.
   nodes.forEach((node) => {
     if (includedIds.has(node.id)) return;
-    if (node.type === "start" || node.type === "nodeAdder") return;
+    if (!isWorkflowBlockNode(node)) return;
     if (isInsideLoop(node.id)) return;
+    if (node.parentId && !node.data.conditionalNodeId) return;
 
-    const isConditionalBranchNode =
-      isWorkflowBlockNode(node) && Boolean(node.data.conditionalNodeId);
-    if (node.parentId && !isConditionalBranchNode) return;
-
-    const emitted = emit(node);
-    if (emitted) {
-      result.push(emitted);
-    }
+    steps.push(node);
   });
 
-  return result;
+  return steps;
 }
 
 function getWorkflowBlocks(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
 ): Array<BlockYAML> {
-  return getWorkflowBlocksUtil(nodes, edges);
+  const steps = getTopLevelSteps(nodes, edges);
+  const { finallyBlockLabel } = getWorkflowSettings(nodes);
+  const final = steps.find(({ data }) => data.label === finallyBlockLabel);
+  return writeSteps(
+    { steps, loop: null, finalId: final?.id ?? null },
+    nodes,
+    edges,
+  );
 }
 
 function blocksByLabel<T extends { label: string }>(
@@ -5172,25 +4916,6 @@ function getUpdatedNodesAfterLabelUpdateForParameterKeys(
         // Update parameterKeys if present
         ...(parameterKeys !== undefined && {
           parameterKeys: updatedParameterKeys,
-        }),
-        // Save reads a conditional's loaded branch targets and merge labels,
-        // so they must follow renames.
-        ...(node.type === "conditional" && {
-          branches: (node.data.branches as Array<BranchCondition>).map(
-            (branch) =>
-              branch.next_block_label === oldLabel
-                ? { ...branch, next_block_label: newLabel }
-                : branch,
-          ),
-          mergeLabel:
-            node.data.mergeLabel === oldLabel ? newLabel : node.data.mergeLabel,
-          inferredMergeLabel:
-            node.data.inferredMergeLabel === oldLabel
-              ? newLabel
-              : node.data.inferredMergeLabel,
-        }),
-        ...(node.data.loadedNextLabel === oldLabel && {
-          loadedNextLabel: newLabel,
         }),
         // Update the label for the node being renamed
         label: node.id === id ? newLabel : node.data.label,

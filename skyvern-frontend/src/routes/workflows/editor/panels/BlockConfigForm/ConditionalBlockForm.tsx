@@ -37,13 +37,8 @@ function ConditionalBlockFormBody({
   blockId: string;
   data: ConditionalNodeData;
 }) {
-  const {
-    branches,
-    activeBranchId,
-    mergeLabel,
-    continueOnFailure,
-    nextLoopOnFailure,
-  } = data;
+  const { branches, activeBranchId, continueOnFailure, nextLoopOnFailure } =
+    data;
   const orderedBranches = useMemo(
     () => orderBranchesWithDefaultsLast(branches),
     [branches],
@@ -57,17 +52,10 @@ function ConditionalBlockFormBody({
     () => ({
       branches,
       activeBranchId,
-      mergeLabel,
       continueOnFailure,
       nextLoopOnFailure,
     }),
-    [
-      branches,
-      activeBranchId,
-      mergeLabel,
-      continueOnFailure,
-      nextLoopOnFailure,
-    ],
+    [branches, activeBranchId, continueOnFailure, nextLoopOnFailure],
   );
   const { commit } = useDebouncedSidebarSave<typeof value>({
     blockId,

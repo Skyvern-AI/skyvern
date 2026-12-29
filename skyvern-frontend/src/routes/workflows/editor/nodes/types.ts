@@ -4,6 +4,7 @@ import {
   type WorkflowModel,
 } from "../../types/workflowTypes";
 import type { LoadedSettings } from "../loadedSettings";
+import type { LoadedLink } from "../stepLinks";
 import type {
   BlockReviewAnnotation,
   FoldReviewAnnotation,
@@ -32,11 +33,8 @@ export type NodeBaseData = {
   conditionalBranchId?: string | null;
   conditionalLabel?: string | null;
   conditionalNodeId?: string | null;
-  conditionalMergeLabel?: string | null;
-  // The block's next_block_label as loaded. An explicit next equal to an enclosing merge is kept on save.
-  loadedNextLabel?: string | null;
-  loadedBranchKey?: string | null;
   loadedSettings?: LoadedSettings;
+  loadedLinks?: Array<LoadedLink>;
 };
 
 export const errorMappingExampleValue = {

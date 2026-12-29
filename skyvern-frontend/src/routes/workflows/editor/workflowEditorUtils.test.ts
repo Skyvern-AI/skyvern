@@ -1032,7 +1032,6 @@ describe("editor save keeps unedited block fields", () => {
           ...node.data,
           ...data,
           conditionalLabel: branch.conditionalLabel,
-          conditionalMergeLabel: branch.mergeLabel ?? null,
         };
       }
       return {
