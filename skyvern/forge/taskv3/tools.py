@@ -9917,6 +9917,29 @@ _CARET_AFTER_WRITTEN_JS = """(el, prefix) => {
   }
 }"""
 
+# Set before `text` is typed. A field that reformats itself can put its caret back inside the text typed so far, so that
+# the next key lands before earlier ones; as each key arrives, this moves such a caret to the end of that text.
+_KEEP_KEYS_IN_ORDER_JS = r"""(el, text) => {
+  el.__tv3_keys?.abort();
+  if (typeof el.value !== 'string') return;
+  const typing = (el.__tv3_keys = new AbortController());
+  let sent = 0;
+  el.addEventListener('keydown', (e) => {
+    const key = e.key === 'Enter' ? '\n' : e.key;
+    const at = key.length === 1 ? text.indexOf(key, sent) : -1;
+    if (at < 0) return typing.abort();
+    sent = at + 1;
+    if (sent === text.length) typing.abort();
+    const held = [...el.value.toLowerCase()];
+    let end = 0;
+    for (const c of text.slice(0, at).toLowerCase().match(/[\p{L}\p{N}]/gu) || []) {
+      end = held.indexOf(c, end) + 1;
+      if (!end) return;
+    }
+    if (el.selectionStart !== null && el.selectionStart < end) el.setSelectionRange(end, end);
+  }, { capture: true, signal: typing.signal });
+}"""
+
 # Puts the caret at the end of the focused input or textarea only when it holds exactly the given text.
 _FOCUSED_HOLDING_CARET_TO_END_JS = """(text) => {
   let el = document.activeElement;
@@ -23798,6 +23821,8 @@ def build_browser_tools(
         # last chip, and a widget can re-mount its input on the key.
         if clear:
             await input_dispatch.clear(page, selector, timeout=_ACTION_TIMEOUT_MS)
+        with contextlib.suppress(Exception):
+            await page.eval_on_selector(selector, _KEEP_KEYS_IN_ORDER_JS, typed)
         await input_dispatch.type_keys(page, selector, typed, delay=15, timeout=_typing_timeout_ms(typed))
 
     async def _follow_replaced_field(page: Any, selector: str) -> bool:
