@@ -2005,7 +2005,8 @@ def _record_popup_navigation_headers(ctx: AgentContext, response: Response) -> N
     nothing and, unlike `document.contentType`, cannot be shadowed by page script.
     """
     try:
-        if ctx.pending_scout_popup_content_type is None and response.request.is_navigation_request():
+        is_document = response.request.is_navigation_request() and not 300 <= response.status < 400
+        if ctx.pending_scout_popup_content_type is None and is_document:
             ctx.pending_scout_popup_content_type = str(response.headers.get("content-type", ""))
     except Exception:
         LOG.debug("ember_popup_navigation_headers_unreadable", exc_info=True)
