@@ -2,6 +2,8 @@
 
 ## REMINDER: It is not recommended to deploy Skyvern on the Internet without using some form of authentication! It is recommended to use this deployment for network without exposure to the Internet. 
 
+If you put a login in front of the web app, it must cover `/artifact` too. The web app loads screenshots and recordings from that path.
+
 ## General 
 This README has the purpose to explain the way Skyvern is deployed using Kubernetes.
 
@@ -23,6 +25,8 @@ rm -rf /app/ /data/
 ## Environment variables
 
 Environment variables must be set before running. So, before this type of deployment, the user is recommended to do the initial Skyvern setup to generate the backend's `.env` file, then copy the values from it to `backend-secrets.yaml` and add or either removed unused variables. You also have to replace the values in the `frontend-secrets.yaml` where needed
+
+Set `VITE_ARTIFACT_API_BASE_URL` to your host name with no path, such as `http://skyvern.example.com`. The web app adds `/artifact/...` itself, and the ingress sends `/artifact` to port 9090 of the frontend. This needs `skyvern-ui` 1.0.60 or later.
 
 For the SKYVERN_API_KEY, run initially without setting any value, then copy the correct value from the `application frontend > settings > copy API key` and add it to the secrets files. Then, run `./k8s-deploy` again. If changes don't apply, delete the pods using:
 

@@ -9,8 +9,8 @@ spec:
     - name: http
       port: 8080
       targetPort: 8080
-    - name: artifact
+    - name: artifact-files
       port: 9090
-      targetPort: 9090
+      targetPort: artifact-files
   selector:
     app: skyvern-frontend
