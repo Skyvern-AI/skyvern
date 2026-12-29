@@ -21057,6 +21057,11 @@ class WorkflowService:
                     claim_kind=claim_kind,
                 )
 
+    async def _get_step_for_run_files(self, task_id: str, organization_id: str | None) -> Step | None:
+        latest_step = await app.DATABASE.tasks.get_latest_step(task_id=task_id, organization_id=organization_id)
+        # get_latest_step leaves out canceled steps, so it finds none if the task was stopped during its only step.
+        return latest_step or await app.DATABASE.tasks.get_first_step(task_id=task_id, organization_id=organization_id)
+
     async def persist_video_data(
         self,
         browser_state: BrowserState,
@@ -21134,9 +21139,7 @@ class WorkflowService:
                 last_step_resolved = True
                 tasks = await app.DATABASE.tasks.get_tasks_by_workflow_run_id(workflow_run.workflow_run_id)
                 if tasks:
-                    last_step = await app.DATABASE.tasks.get_latest_step(
-                        task_id=tasks[-1].task_id, organization_id=workflow_run.organization_id
-                    )
+                    last_step = await self._get_step_for_run_files(tasks[-1].task_id, workflow_run.organization_id)
             if last_step is None:
                 LOG.warning(
                     "Cannot persist recording: no latest step for workflow run",
@@ -21195,9 +21198,7 @@ class WorkflowService:
         browser_session_id: str | None = None,
         attempt_number: int | None = None,
     ) -> HarEvidence:
-        last_step = await app.DATABASE.tasks.get_latest_step(
-            task_id=last_task.task_id, organization_id=last_task.organization_id
-        )
+        last_step = await self._get_step_for_run_files(last_task.task_id, last_task.organization_id)
         if not last_step:
             return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
 

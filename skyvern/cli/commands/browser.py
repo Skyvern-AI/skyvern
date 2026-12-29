@@ -1975,12 +1975,14 @@ def serve(
     profile_dir: str | None = typer.Option(
         None,
         "--profile-dir",
-        help="Chrome user data directory. Uses existing cookies/auth if specified.",
+        help="Chrome user data directory, with its cookies and logins. Your own Chrome's directory doesn't work, "
+        "because Google Chrome 136 and later opens no debugging port there: use --use-local-profile instead.",
     ),
     use_local_profile: bool = typer.Option(
         False,
         "--use-local-profile",
-        help="Copy cookies/logins from your local Chrome profile so Skyvern can reuse existing sessions.",
+        help="Copy cookies/logins from your local Chrome profile so Skyvern can reuse existing sessions. "
+        "Replaces the profile of earlier starts, ~/.skyvern/chrome-profile.",
     ),
     chrome_profile_name: str = typer.Option(
         "Default",
@@ -2239,7 +2241,9 @@ def serve(
     except TimeoutError as e:
         output_error(
             str(e),
-            hint="Chrome may have failed to start. Check if the port is available.",
+            hint="Chrome may have failed to start. Check if the port is available. Google Chrome 136 and later opens "
+            "no debugging port in your own Chrome's directory. If that is your --profile-dir, use --use-local-profile "
+            "instead: it copies your logins, and replaces the profile of earlier starts, ~/.skyvern/chrome-profile.",
             json_mode=json_output,
             exc=e,
         )

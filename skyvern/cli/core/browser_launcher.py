@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import platform
 import shutil
@@ -229,6 +230,10 @@ def _read_chrome_json(path: Path) -> dict[str, Any]:
 
 def _set_download_dir(user_data_dir: Path, profile_name: str | None, download_dir: Path) -> None:
     """Chrome has no command-line switch for its download folder, only this setting of the profile that it opens."""
+    with contextlib.suppress(OSError):  # one of the two doesn't exist
+        if user_data_dir.samefile(get_local_chrome_profile_dir()):
+            # Google Chrome 136 and later opens no debugging port here: the start fails, but the setting would stay.
+            return
     try:
         last_used = _read_chrome_json(user_data_dir / "Local State").get("profile", {}).get("last_used")
         preferences_path = user_data_dir / (profile_name or last_used or "Default") / "Preferences"
