@@ -21466,15 +21466,59 @@ def _field_in_hidden_scroller_html(*, cover: bool = False, scale: bool = False) 
     )
 
 
+def _field_in_panel_above_a_bar_html(top: int, *, bar: str = "", extra: str = "") -> str:
+    return (
+        '<div style="position:relative;width:900px;height:600px;display:flex;flex-direction:column">'
+        '<form style="flex:1;overflow-y:auto;position:relative"><div style="height:1100px">'
+        '<input id="first" value="keep">'
+        f'<input id="note" style="position:absolute;top:{top}px;left:20px;width:400px;height:30px">{extra}</div></form>'
+        f'<div style="height:60px;background:#ddd;{bar}"><button type="button">Save Draft</button>'
+        '<button type="button">Next Step</button></div></div>'
+    )
+
+
+# The first field's open list lies over the next one, and its page closes it on any scroll.
+_ANOTHER_FIELDS_LIST_HTML = """
+<div role="listbox" id="list" style="position:absolute;z-index:9;top:300px;left:0;width:500px;height:200px;background:#eee">
+  <div role="option" style="height:150px" onclick="first.value = 'changed'">One</div>
+</div>
+<script>addEventListener("scroll", () => list.remove(), true)</script>
+"""
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scale", [False, True], ids=["plain", "scaled"])
-async def test_type_scrolls_a_field_its_hidden_scroller_can_reach_instead_of_refusing_it(scale: bool) -> None:
-    async with _content_page(_field_in_hidden_scroller_html(scale=scale)) as page:
+@pytest.mark.parametrize(
+    ("html", "closes"),
+    [
+        pytest.param(_field_in_hidden_scroller_html(), False, id="plain"),
+        pytest.param(_field_in_hidden_scroller_html(scale=True), False, id="scaled"),
+        pytest.param(_field_in_panel_above_a_bar_html(530), False, id="bar_over_the_field"),
+        pytest.param(
+            _field_in_panel_above_a_bar_html(640, bar="position:sticky;bottom:0"), False, id="past_a_sticky_bar"
+        ),
+        pytest.param(
+            _field_in_panel_above_a_bar_html(400, extra=_ANOTHER_FIELDS_LIST_HTML), True, id="another_fields_list"
+        ),
+        pytest.param(
+            '<div role="dialog">'
+            + _field_in_panel_above_a_bar_html(400, extra=_ANOTHER_FIELDS_LIST_HTML.replace('role="listbox"', ""))
+            + "</div>",
+            True,
+            id="undeclared_list_in_the_fields_dialog",
+        ),
+    ],
+)
+async def test_type_scrolls_a_field_its_hidden_scroller_can_reach_instead_of_refusing_it(
+    html: str, closes: bool
+) -> None:
+    async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "type").handler({"selector": "#note", "text": "checked"})
         assert r.status == "ok", r.content
         assert await page.eval_on_selector("#note", "el => el.value") == "checked"
+        assert ("what was open over it closed" in r.content) == closes, r.content
+        assert set(await page.eval_on_selector_all("#first", "els => els.map((el) => el.value)")) <= {"keep"}
         assert taskv3_loop._TYPE_REACH.get() == {
             "acted_in_frame": False,
             "probe_scrolled": True,
@@ -21484,10 +21528,15 @@ async def test_type_scrolls_a_field_its_hidden_scroller_can_reach_instead_of_ref
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_still_refuses_a_field_covered_after_its_scroller_brings_it_in() -> None:
+@pytest.mark.parametrize("after_layer_check", [False, True])
+async def test_type_still_refuses_a_field_covered_after_its_scroller_brings_it_in(after_layer_check: bool) -> None:
     async with _content_page(_field_in_hidden_scroller_html(cover=True)) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#note", "text": "checked"})
+        type_tool = _tool(build_browser_tools(_fixed_page_provider(page)), "type")
+        args = {"selector": "#note", "text": "checked"}
+        if after_layer_check:
+            assert type_tool.layer_probe is not None
+            await type_tool.layer_probe(dict(args), taskv3_loop.BlockingLayer(token="t", state="s"))
+        r = await type_tool.handler(args)
         assert r.status == "error" and r.error_class == "covered", r.content
         assert await page.eval_on_selector("#note", "el => el.value") == ""
         # The scroll happened and the cover still refused: the record says so, which is the read's guard.
@@ -21497,7 +21546,7 @@ async def test_type_still_refuses_a_field_covered_after_its_scroller_brings_it_i
 def test_the_typing_probe_differs_from_the_click_probe_only_at_its_two_flags() -> None:
     # The typing probe is derived by string replaces; rewording a flag line would silently make it the click probe.
     flags = [
-        ("const RETEST_SCROLLABLE_CLIP = false;", "const RETEST_SCROLLABLE_CLIP = true;"),
+        ("const CENTRE_IF_COVERED = false;", "const CENTRE_IF_COVERED = true;"),
         ("const LAYER_IDENTITY = false;", "const LAYER_IDENTITY = true;"),
     ]
     reverted = _TYPING_REACH_PROBE_JS
@@ -21523,10 +21572,10 @@ async def test_the_click_probe_does_not_retest_a_field_in_a_hidden_scroller() ->
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_a_covered_type_whose_hit_lands_on_the_page_root_says_so() -> None:
-    # A field parked below its overflow:hidden scroller's visible area, with nothing but the page under its centre:
+    # A field cut off by an overflow:clip box, which no scroll can rescue, with nothing but the page under its centre:
     # the hit lands on the document root, the shape the probe's naming walk skips.
     html = (
-        '<div style="overflow:hidden;height:100px;width:220px"><div style="height:300px"></div>'
+        '<div style="overflow:clip;height:100px;width:220px"><div style="height:300px"></div>'
         '<input id="note" type="text" style="width:200px;height:30px"><div style="height:300px"></div></div>'
     )
     async with _content_page(html) as page:
@@ -30182,6 +30231,7 @@ async def test_type_under_a_fixed_bar_inside_an_open_accordion_still_scrolls_cle
       <div style="height:3000px"></div>
       <input id="f" type="text" style="width:200px;height:30px">
       <div style="height:1500px"></div>
+      <input id="end" type="text" style="width:200px;height:30px">
       <div style="position:fixed;left:0;bottom:0;width:100%;height:80px;background:#222;color:#fff">
         Apply<button type="button">Apply Now</button>
       </div>
@@ -30189,6 +30239,8 @@ async def test_type_under_a_fixed_bar_inside_an_open_accordion_still_scrolls_cle
     """
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
+        stuck = await _tool(tools, "type").handler({"selector": "#end", "text": "hello"})
+        lease = (stuck.data or {}).get(taskv3_loop.BLOCKING_LAYER_DATA_KEY)
         await page.evaluate(
             """() => {
               const el = document.getElementById('f');
@@ -30196,27 +30248,62 @@ async def test_type_under_a_fixed_bar_inside_an_open_accordion_still_scrolls_cle
               window.scrollTo(0, absoluteTop - (window.innerHeight - 50));
             }"""
         )
+        # The bar holds the field at the page's end; it must not hold back one that scrolls clear of it.
+        layer_probe = _tool(tools, "type").layer_probe
+        assert lease is not None and layer_probe is not None, stuck.content
+        assert (await layer_probe({"selector": "#f", "text": "hello"}, lease))[0] is taskv3_loop.LayerCheck.REACHABLE
         r = await _tool(tools, "type").handler({"selector": "#f", "text": "hello"})
         assert r.status == "ok", r.content
         assert await page.eval_on_selector("#f", "el => el.value") == "hello"
 
 
+def _field_under_a_static_layer_html(attrs: str = "", on_scroll: str = "") -> str:
+    return f"""
+    <div style="height:3000px"><input value="keep">
+      <input id="f" {attrs} style="position:absolute;top:500px;left:40px;width:200px;height:30px">
+      <div style="position:absolute;top:450px;left:0;width:700px;height:150px;background:#fdd">Loading</div>
+    </div>
+    <script>window.scrolls = 0; addEventListener("scroll", () => {{ window.scrolls++; {on_scroll} }}, true)</script>
+    """
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_under_a_fixed_bar_at_the_page_end_is_still_covered() -> None:
-    # A cover that survives centring: a fixed, view-sized layer stays over the field wherever it
-    # scrolls to, so this must still be reported as occluded rather than force-cleared.
-    html = """
-    <input id="f" type="text" style="width:200px;height:30px">
-    <div style="position:fixed;left:0;top:0;width:100%;height:100%;background:#fff">Apply</div>
-    """
+@pytest.mark.parametrize(
+    ("html", "named", "scrolls"),
+    [
+        # A fixed, view-sized layer stays over the field wherever it scrolls to.
+        pytest.param(
+            """
+            <input id="f" type="text" style="width:200px;height:30px">
+            <div style="position:fixed;left:0;top:0;width:100%;height:100%;background:#fff">Apply</div>
+            """,
+            "Apply",
+            None,
+            id="fixed_view_sized",
+        ),
+        pytest.param(_field_under_a_static_layer_html(), "Loading", 1, id="static_layer"),
+        pytest.param(
+            _field_under_a_static_layer_html('role="combobox" aria-expanded="true"'), "Loading", 0, id="own_list_open"
+        ),
+        pytest.param(_field_under_a_static_layer_html(on_scroll="f.remove()"), None, 1, id="field_removed_by_scroll"),
+        pytest.param(
+            _field_under_a_static_layer_html().replace("background:#fdd", "opacity:0"), None, 1, id="transparent_layer"
+        ),
+    ],
+)
+async def test_type_under_a_fixed_bar_at_the_page_end_is_still_covered(
+    html: str, named: str | None, scrolls: int | None
+) -> None:
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "type").handler({"selector": "#f", "text": "hello"})
-        assert r.status == "error", r.content
-        assert "covered by" in r.content, r.content
-        assert "Apply" in r.content, r.content
-        assert await page.eval_on_selector("#f", "el => el.value") == ""
+        assert (r.status, r.error_class) == ("error", "covered"), r.content
+        assert "what was open over it closed" not in r.content, r.content
+        if named is not None:
+            assert "covered by" in r.content and named in r.content, r.content
+        assert set(await page.eval_on_selector_all("#f", "els => els.map((el) => el.value)")) <= {""}
+        assert await page.evaluate("window.scrolls ?? null") == scrolls
 
 
 @_skip_no_browser
