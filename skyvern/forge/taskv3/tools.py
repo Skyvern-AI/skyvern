@@ -6614,7 +6614,7 @@ _RENDERS_JS = r"""(() => {
     try {
       let e = n;
       for (let i = 0; e; i++) {
-        if (i >= 24) return true;
+        if (i >= 256) return true;
         const st = styleOf(e);
         if (st && st.opacity === '0') return true;
         let next = null;
@@ -6652,7 +6652,7 @@ _RENDERS_JS = r"""(() => {
 # goes through the flat tree; every other label keeps innerText, so a name the chain already produced
 # does not move. The flat read has no shortcut: every element on the way is screened by its own
 # style, and only a text node that paints with area is emitted. Labels in an ANCESTOR root are not
-# read here (SKY-15175).
+# read here.
 _LABEL_TEXT_JS = (
     r"""(() => {
   const renders = """
@@ -6673,7 +6673,7 @@ _LABEL_TEXT_JS = (
     let budget = 600;
     const hidden = (n) => {
       const st = styleOf(n);
-      return !st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0';
+      return !st || st.display === 'none' || st.visibility !== 'visible' || st.opacity === '0';
     };
     // Only a text node that paints with area is emitted: a zero-area container, a scaled-away
     // box, a hidden ancestor and an overflowing caption are all decided by the text's own rect.
@@ -12023,6 +12023,10 @@ def _disambiguate_digest_bodies(
 
 
 OBSERVE_GROUP_TEXT_TOTAL_CAP = 4000
+# What the names declared around fields may take on one reading, repeats included. Repeats are cut to the second width
+# only when the full names don't fit, as a cut can drop the words that tell two questions apart.
+OBSERVE_AROUND_TEXT_TOTAL_CAP = 8000
+OBSERVE_AROUND_REPEAT_WIDTH = 60
 # Points at a read, never at a position: the text beside an unbound group is often a hint, an error or another
 # question.
 _NO_QUESTION_MARKER = "(no question found; read the question in get_html before answering)"
@@ -12080,6 +12084,15 @@ def _near_suffix(near: object, field: Callable[[str, int], str]) -> str:
         if isinstance(n, dict) and n.get("text")
     ]
     return f" near=[{', '.join(entries)}]" if entries else ""
+
+
+def _names_not_shown(e: dict[str, Any]) -> tuple[str, ...]:
+    # Both are compared as the line shows them: a name past a clip still prints, and a long one is not printed twice.
+    shown = [
+        f" {' '.join(str(e.get(key) or '').split())[: OBSERVE_DISPLAY_WIDTHS[key]]} " for key in ("label", "group")
+    ]
+    width = OBSERVE_DISPLAY_WIDTHS["group"]
+    return tuple(name for name in e.get("around") or () if not any(f" {name[:width]} " in text for text in shown))
 
 
 def _observe_line_identity(line: str) -> str:
@@ -13268,23 +13281,43 @@ async (__tv3TextArgs) => {
   });
   // An id carried by several elements is undeclared: getElementById returns the first, which in a
   // templated form is another group's question.
-  const _groupElName = (grp) => {
-    let t = _normText(grp.getAttribute('aria-label'));
+  const _refName = _memo((grp) => {
     const ids = _normText(grp.getAttribute('aria-labelledby'));
     const root = Node.prototype.getRootNode.call(grp);
-    if (!t && ids && root && root.getElementById && root.querySelectorAll) {
-      const counts = _idCounts(root);
-      t = _normText(ids.split(' ').slice(0, 20).map((id) => {
-        const n = counts.get(id) === 1 ? root.getElementById(id) : null;
-        return n ? _labelText(n) : '';
-      }).join(' ').slice(0, 2000));
-    }
-    if (!t && _tagNameOf.call(grp) === 'FIELDSET') {
-      const legend = _qs.call(grp, ':scope > legend');
-      if (legend) t = _normText(_innerTextOf.call(legend));
-    }
-    return t;
-  };
+    if (!ids || !root || !root.getElementById || !root.querySelectorAll) return '';
+    const counts = _idCounts(root);
+    return _normText(ids.split(' ').slice(0, 20).map((id) => {
+      const n = counts.get(id) === 1 ? root.getElementById(id) : null;
+      return n ? _labelText(n, true) || _labelText(n) : '';
+    }).join(' ').slice(0, 2000));
+  });
+  const _legendName = _memo((grp) => {
+    const legend = _tagNameOf.call(grp) === 'FIELDSET' ? _qs.call(grp, ':scope > legend') : null;
+    return legend ? _normText(_labelText(legend, true) || _labelText(legend)) : '';
+  });
+  const _groupElName = (grp) => _normText(grp.getAttribute('aria-label')) || _refName(grp) || _legendName(grp);
+  // The names the page declares around a control, outermost first, up to a page area, with none picked: a date component
+  // can call itself 'Date field' inside the element that names its question. Only a component's host and what is around
+  // it can name a control without being a declared group; elsewhere such a name is a widget's or a section's.
+  const _AREA_SEL = 'form,dialog,main,nav,aside,search,article,body,section[aria-label],section[aria-labelledby],'
+    + ['form', 'dialog', 'alertdialog', 'main', 'navigation', 'complementary', 'banner', 'contentinfo', 'search', 'region',
+      'article', 'application', 'document', 'tabpanel'].map((r) => `[role~=${r}]`).join(',');
+  const _VALUE_ROLE_SEL = '[role=textbox],[role=searchbox],[role=combobox],[role=listbox],[role=spinbutton],[role=slider]';
+  // The trees that hold a shadow root's host, its host's host and so on.
+  const _hostRoots = _memo((root) => {
+    if (_nodeTypeOf.call(root) !== 11 || !root.host) return [];
+    const outer = _rootOfNode.call(root.host);
+    return [outer, ..._hostRoots(outer)];
+  });
+  const _declaredAround = _memo((n, ownRoot) => {
+    if (!n || _matches.call(n, _AREA_SEL)) return [];
+    const names = _declaredAround(_assignedSlotOf.call(n) || _composedParent(n), ownRoot);
+    const aroundHost = _hostRoots(ownRoot).includes(_rootOfNode.call(n));
+    if (_matches.call(n, aroundHost ? 'header,footer' : `:not(${_GROUP_ROLE_SEL})`)) return names;
+    // aria-labelledby outranks aria-label in accessible-name computation.
+    const name = _refName(n) || _normText(n.getAttribute('aria-label')) || _legendName(n);
+    return !name || names.includes(name) ? names : [...names, name];
+  });
   const _composedContains = (outer, n) => {
     for (let d = 0; n && d < 64; d++, n = _composedParent(n)) { if (n === outer) return true; }
     return false;
@@ -14844,6 +14877,13 @@ async (__tv3TextArgs) => {
         // number too, so the render can drop the earlier marker.
         if (ownGroup && rec.group && entry.missing) rec.group_missing = entry.missing;
       }
+    }
+    if (!pointerRoot && !isChoice && !isToggle
+        && (rec.autocomplete === true || _isFieldControl(el) || _matches.call(el, _VALUE_ROLE_SEL))) {
+      try {
+        const names = _declaredAround(_assignedSlotOf.call(el) || _composedParent(el), _rootOfNode.call(el));
+        if (names.length) rec.around = names.map((name) => name.slice(0, _RETAIN_WIDTH));
+      } catch (e) { /* fail open: the line keeps what it has */ }
     }
     const toggle = _toggleState(el);
     if ('pressed' in toggle) rec.pressed = toggle.pressed;
@@ -19141,6 +19181,19 @@ def build_browser_tools(
             if el.get("group") and el.get("group_missing")
         }
 
+        arounds = [_names_not_shown(e) for e in elements]
+        full_names = sum(min(len(name), OBSERVE_DISPLAY_WIDTHS["group"]) for around in arounds for name in around)
+        around_repeat_width = (
+            OBSERVE_DISPLAY_WIDTHS["group"]
+            if full_names <= OBSERVE_AROUND_TEXT_TOTAL_CAP
+            else OBSERVE_AROUND_REPEAT_WIDTH
+        )
+        # Where each line's names go. They are put in after the qualifiers are chosen, so none is lost to a name that is
+        # cut or left off on one of two like lines.
+        declared_parts: dict[int, tuple[int, str]] = {}
+        around_left = OBSERVE_AROUND_TEXT_TOTAL_CAP
+        around_shown: set[tuple[str, ...]] = set()
+        around_omitted: set[tuple[str, ...]] = set()
         shows_left = SHOWN_TEXT_TOTAL_CAP
         shows_omitted = 0
         shows_parts: dict[int, str] = {}
@@ -19253,6 +19306,19 @@ def build_browser_tools(
                     # Wrapped like a clip count: a page that redraws the element renumbers it.
                     extra += f"\x00 [at ref={e['drawnRef']}]\x00"
             missing_key = (_realm_of(_render_idx), e.get("group_missing"))
+            around, declared = arounds[_render_idx], ""
+            if around:
+                # Every field carries the names, as one printed on its neighbour only reads as that neighbour's.
+                width = around_repeat_width if around in around_shown else OBSERVE_DISPLAY_WIDTHS["group"]
+                cost = sum(min(len(name), width) for name in around)
+                if cost <= around_left:
+                    around_left -= cost
+                    around_shown.add(around)
+                    declared = " > ".join(_field(name, width) for name in around)
+                elif around not in around_omitted:
+                    around_omitted.add(around)
+                    declared = _QUESTION_LEFT_OFF
+            declared_at = len(extra)
             if e.get("group"):
                 extra += f" group={_field(e['group'], OBSERVE_DISPLAY_WIDTHS['group'])}"
             elif e.get("group_missing") and missing_key not in missing_groups_shown:
@@ -19279,6 +19345,11 @@ def build_browser_tools(
             kind = _observe_kind(e)
             caption = _field(e.get("label", ""), OBSERVE_DISPLAY_WIDTHS["label"])
             bodies.append(f"{kind} {caption}{lead}{to_shown}{extra}")
+            if declared:
+                at = len(bodies[-1]) - len(extra) + declared_at
+                declared_parts[_render_idx] = (
+                    (at + len(" group="), f"{declared} > ") if e.get("group") else (at, f" group={declared}")
+                )
             # A text-less link keeps its to= in the keys: with no caption, its destination is what names it.
             called = f"a {e.get('role') or 'link'}" if e["tag"] == "a" else "button"
             named = f"{called} {caption}" if e.get("label") else bodies[-1]
@@ -19315,6 +19386,8 @@ def build_browser_tools(
                 "told_apart": _observe_render_clips(body[len(bare) :]),
                 "value": _observe_render_clips(held),
             }
+        for index, (at, names) in declared_parts.items():
+            bodies[index] = bodies[index][:at] + names + bodies[index][at:]
         still_identical = sum(
             n
             for n in Counter(
@@ -19368,6 +19441,7 @@ def build_browser_tools(
             "markers_minted": data.get("markersMinted") or 0,
             "markers_reused": data.get("markersReused") or 0,
             "group_texts_found": sum(1 for e in elements if e.get("group")),
+            "declared_names_found": sum(1 for around in arounds if around),
             "near_texts_found": sum(1 for e in elements if e.get("near")),
             "a11y_removed_listed": sum(1 for e in elements if e.get("a11yRemoved")),
             # Every line but pointer roots', as before those were listed; theirs ride pointer_* below. Icons count:
@@ -30909,6 +30983,8 @@ def _look_text(text: str, width: int) -> str:
 
 def _holds_a_value(e: dict[str, Any]) -> bool:
     if e.get("role") in ("textbox", "combobox", "searchbox", "spinbutton") or e["tag"] in ("select", "textarea"):
+        return True
+    if e.get("type") == "contenteditable":
         return True
     return e["tag"] == "input" and e.get("type") not in ("button", "submit", "reset", "image", "checkbox", "radio")
 
