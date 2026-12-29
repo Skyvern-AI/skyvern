@@ -31,6 +31,7 @@ def _block_result(
         output_parameter_value=None,
         sign_in_form_visible=False,
         failure_category=None,
+        codeblock_failure_kind=None,
     )
 
 
