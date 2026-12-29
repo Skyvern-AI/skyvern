@@ -484,8 +484,8 @@ OLLAMA_SUPPORTS_VISION=false
 ### Setup steps
 
 1. [Install Ollama](https://ollama.ai/download)
-2. Pull a model: `ollama pull gemma4`
-3. Start Ollama: `ollama serve`
+2. Start Ollama with a larger context than its default: `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`. If Ollama already runs, stop it first. [Why](/developers/self-hosted/overview#use-a-local-model)
+3. In another terminal, pull a model: `ollama pull gemma4`
 4. Configure Skyvern to connect
 
 <Warning>

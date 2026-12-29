@@ -945,7 +945,7 @@ async def run_task_v3_agent_loop(
         and not (page_free or refuse_input_entry or refuse_navigation)
     ):
         hand_over_before_typing(browser_tools, ctx, on_new_account_password)
-        password_tools = [build_new_account_password_tool(ctx)]
+        password_tools = [build_new_account_password_tool(ctx, goal_instructions)]
     tools = (
         browser_tools
         + (extra_tools or [])
