@@ -9,6 +9,8 @@ from urllib.parse import quote, unquote
 
 import structlog
 from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as ConnectionPoolTimeoutError
 
 from skyvern.forge import app
 from skyvern.forge.request_logging import (
@@ -17,6 +19,7 @@ from skyvern.forge.request_logging import (
     set_request_auth_failure_reason,
     set_request_principal,
 )
+from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthTokenType
 
 LOG = structlog.get_logger()
@@ -224,8 +227,13 @@ def reject_non_admin_api_key_secret_access(principal: RequestPrincipal | None) -
 async def resolve_api_key_profile_identity(organization_id: str, token_id: str) -> APIKeyAuthProfile:
     try:
         profile = await app.AGENT_FUNCTION.resolve_api_key_profile(organization_id, token_id)
-    except Exception:
+    except Exception as exc:
         LOG.warning("Failed to resolve API key profile", exc_info=True)
+        if isinstance(exc, (OperationalError, ConnectionPoolTimeoutError, DatabaseConnectionUnavailableError)):
+            # The database gave no answer, so the key may be good. Clients retry a 503 but give up on a 401.
+            raise HTTPException(
+                status_code=503, detail="API key validation temporarily unavailable", headers={"Retry-After": "1"}
+            ) from None
         set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials") from None
     if profile is None:

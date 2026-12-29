@@ -512,7 +512,7 @@ from skyvern.webeye.scraper.scraper import (
     page_is_http_survivor,
     redact_input_values_in_element_trees,
 )
-from skyvern.webeye.session_downloads import SessionDownload, SessionDownloadWatch
+from skyvern.webeye.session_downloads import SessionDownload, SessionDownloadWatch, deciding_downloads
 from skyvern.webeye.typed_logins import begin_block
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.page import (
@@ -9674,7 +9674,9 @@ class ForgeAgent:
             # Failure counts are per browser context: another download failing must not end this one's wait.
             if download_failures and not (tally is not None and tally.pending):
                 return True
-            if session_downloads is not None and any(d.refusal for d in await session_downloads.read()):
+            if session_downloads is not None and any(
+                download.refusal for download in deciding_downloads(await session_downloads.read())
+            ):
                 return True
             return await self._task_run_stopped(task)
 
@@ -9701,9 +9703,10 @@ class ForgeAgent:
                         url=navigation_error.url,
                         error_message=f"The start URL began a file download that was not saved: {reasons}",
                     ) from None
-                for download in await session_downloads.read() if session_downloads is not None else ():
-                    if sentence := download.refusal or (download.unfinished_reason if download.growing else None):
-                        raise StartUrlDownloadFailed(url=navigation_error.url, error_message=sentence) from None
+                for download in deciding_downloads(await session_downloads.read()) if session_downloads else ():
+                    raise StartUrlDownloadFailed(
+                        url=navigation_error.url, error_message=download.refusal or download.unfinished_reason
+                    ) from None
                 raise navigation_error
             try:
                 await app.AGENT_FUNCTION.validate_step_execution(task, step)

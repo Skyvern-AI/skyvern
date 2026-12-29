@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import structlog
 
-from skyvern.exceptions import SessionDownloadNotSaved, SessionDownloadRefused
+from skyvern.exceptions import SessionDownloadNotSaved, SessionDownloadRefused, SessionDownloadUnfinished
 from skyvern.forge import app
 
 LOG = structlog.get_logger()
@@ -25,11 +26,13 @@ class SessionDownload:
     refusal_repeats: bool = False
     # How much of an unfinished file has arrived, such as "3.2 GB"; None when unknown.
     received: str | None = None
+    # The download ended before it was complete; the session did not refuse the file.
+    cut_short: bool = False
 
     @property
-    def refusal_error(self) -> SessionDownloadRefused | SessionDownloadNotSaved | None:
+    def error(self) -> SessionDownloadRefused | SessionDownloadNotSaved | SessionDownloadUnfinished:
         if self.refusal is None:
-            return None
+            return SessionDownloadUnfinished(self.unfinished_reason)
         return (SessionDownloadRefused if self.refusal_repeats else SessionDownloadNotSaved)(self.refusal)
 
     @property
@@ -39,6 +42,15 @@ class SessionDownload:
             f"The file {self.filename} was still being downloaded or saved after {self.seconds} seconds{received}, so it "
             "is not available yet. A higher download timeout on this step gives the file more time."
         )
+
+
+def deciding_downloads(downloads: Sequence[SessionDownload]) -> list[SessionDownload]:
+    """The downloads that say whether a wait goes on, and why there is no file. The first one decides: a refusal ends the
+    wait, and a growing file continues it. A page can cancel one download and start another, so one that was cut short
+    counts only when none is growing."""
+    refused = [download for download in downloads if download.refusal and not download.cut_short]
+    growing = [download for download in downloads if download.growing]
+    return refused + (growing or [download for download in downloads if download.cut_short])
 
 
 class SessionDownloadWatch:
