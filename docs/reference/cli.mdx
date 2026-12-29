@@ -141,8 +141,8 @@ skyvern browser frame main                  # Back to the main frame
 # Sign-in state, storage and clipboard
 skyvern browser state save auth.json        # Cookies, plus this page's localStorage and sessionStorage
 # auth.json can sign in as you. Keep it out of version control.
-# state load writes storage to the open page and doesn't check its origin,
-# so first open a page with the saved page's scheme, host and port.
+# state load skips the storage unless the open page has the saved page's scheme, host and port,
+# so open that site first.
 skyvern browser state load auth.json
 skyvern browser storage get-session         # Prints keys and values, which can hold session data. Name keys to limit it
 skyvern browser storage set-session theme dark

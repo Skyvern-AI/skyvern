@@ -111,7 +111,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_scroll": "a0869aaec726312b99cd0dc720ea6e3948ce70e0ff8a82082ef6a4c02625963c",
     "skyvern_select_option": "40fe9f92c652fb90252f8d48928e259fe10a813226433e12ebb31224cfa20b41",
     "skyvern_set_session_storage": "1cdfee7cdab1cae10099634f8888b834d73e2d37e251eb78079337c3d91d092d",
-    "skyvern_state_load": "0a0e90bab93ce9c33d61cd1e5f9965bf34a516a03936f6ff3e99b8d28fe15dbe",
+    # Re-frozen for SKY-24255: the description says that storage from another origin is skipped. Description text only.
+    "skyvern_state_load": "d6854726b51b425f58507f4ffb610dd78ff1784c5b93a8050ad6c0877d8e91c6",
     "skyvern_state_save": "59ec8d8dddef8e351e3cd786ae4fb5d205dee4c45187ec7fe8d48d3a60429a2f",
     # Re-frozen for the optional extension-only hand_back parameter.
     "skyvern_tab_close": "1e1e02b67f22c0060db1f762785699db047287e5d88566538e123c026e9e07d8",
