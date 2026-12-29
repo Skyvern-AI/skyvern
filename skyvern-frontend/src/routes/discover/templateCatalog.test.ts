@@ -5,10 +5,13 @@ describe("templateCatalog", () => {
   it.each([
     ["Invoice Downloading", "finance"],
     [
-      "California Secretary of State - Statement of Information CA and Out-of-State Filing",
+      "California Secretary of State - Fill in the Statement of Information Form",
       "gov",
     ],
-    ["California Employment Development Department (EDD) - DE1 Filing", "gov"],
+    [
+      "California Employment Development Department (EDD) - Fill in Form DE 1",
+      "gov",
+    ],
     ["Delaware Division of Corporations - Entity Lookup", "lookup"],
     ["Behavior Analyst Certification Board (BACB) - Name Lookup", "lookup"],
     ["Purchasing", "purchasing"],

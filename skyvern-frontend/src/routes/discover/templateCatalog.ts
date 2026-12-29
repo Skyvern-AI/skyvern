@@ -5,8 +5,8 @@ const TEMPLATE_CATEGORIES: Record<
   { label: string; filterLabel: string; stage: string; ink: string }
 > = {
   gov: {
-    label: "Government filing",
-    filterLabel: "Government filings",
+    label: "Government form",
+    filterLabel: "Government forms",
     stage: "bg-indigo-50 dark:bg-indigo-400/15",
     ink: "text-indigo-700 dark:text-indigo-300",
   },
@@ -58,7 +58,11 @@ function categorizeTemplate(title: string): TemplateCategory | null {
   if (/\binvoices?\b/i.test(title)) return "finance";
   if (/\b(purchas\w*|checkout|orders?)\b/i.test(title)) return "purchasing";
   if (/\b(look\s?-?up|search|verif\w*)\b/i.test(title)) return "lookup";
-  if (/\b(filings?|registration|annual report|renewal)\b/i.test(title))
+  if (
+    /\b(filings?|registration|annual report|renewal|form DE 1|statement of information)\b/i.test(
+      title,
+    )
+  )
     return "gov";
   if (/\b(application|contact|forms?)\b/i.test(title)) return "forms";
   return null;

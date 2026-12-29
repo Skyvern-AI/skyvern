@@ -96,9 +96,7 @@ describe("WorkflowTemplates", () => {
     expect(screen.getAllByText("Most used")).toHaveLength(1);
     expect(screen.getAllByRole("link")[0]?.textContent).toContain("Most used");
 
-    fireEvent.click(
-      screen.getByRole("button", { name: /Government filings 2/ }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: /Government forms 2/ }));
 
     expect(cardTitles()).toEqual([
       "State Agency - Annual Report Filing",
