@@ -104,7 +104,7 @@ Leave `DATABASE_STRING` in `docker-compose.yml`. The value in `.env.example` poi
 
 If you have the CLI installed, `skyvern quickstart --docker-compose` from the repo folder creates the env files, asks for your LLM key, and runs `docker compose up -d` for you.
 
-To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. Set `VITE_ALLOWED_HOSTS` to the host names under which people open the web app, separated by commas, and the UI server starts no session under any other name. If your proxy replaces the `Host` header, list the name it sends. `localhost` and IP addresses always work. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
+To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. Set `VITE_ALLOWED_HOSTS` to the host names under which people open the web app, separated by commas, and the UI server starts no session under any other name. Until you set it, every name works, and the server logs one line that names the setting when someone first uses a name other than `localhost`. `.example.com` covers `example.com` and all its subdomains. If your proxy replaces the `Host` header, list the name it sends. `localhost` and IP addresses always work. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
 
 The web app loads screenshots and recordings from the artifact server on port 9090. Docker Compose opens that port on the server itself only, which is enough for a proxy that runs directly on the server. If browsers on other machines or a proxy in another container open port 9090, set `ARTIFACT_BIND_ADDRESS=0.0.0.0` in `.env` and run `docker compose up -d`. If people open the web app under a domain name or through a proxy, set `ARTIFACT_ALLOWED_ORIGIN` in `skyvern-frontend/.env` to its address, such as `https://skyvern.example.com`. Without it, logs don't load. If you run the web app from a source checkout, export these two variables in the shell that starts it.
 
@@ -189,6 +189,14 @@ OLLAMA_SUPPORTS_VISION=true
 ```
 
 Set `OLLAMA_SUPPORTS_VISION=true` only for a model that reads images. Without it, Skyvern sends the model no screenshots and works from the page's elements alone, so a vision model gives better results on complex pages.
+
+Start Ollama with a larger context than its default. If Ollama already runs, stop it first:
+
+```bash
+OLLAMA_CONTEXT_LENGTH=64000 ollama serve
+```
+
+A Skyvern request often has 8,000 tokens or more. On a machine with less than 24 GiB of graphics memory, Ollama's default is 4,000, and it cuts or refuses a longer request. See [Ollama's page on context length](https://docs.ollama.com/context-length).
 
 **Any OpenAI-compatible endpoint** (LiteLLM, vLLM, LM Studio):
 
@@ -409,6 +417,8 @@ API paths start with `/v1/`. The older `/api/v1/` prefix serves only some endpoi
 
 ## Upgrade
 
+Back up the database before upgrading. Release notes are in the [changelog](/changelog).
+
 **Docker Compose:** the server runs database migrations on start.
 
 ```bash
@@ -417,7 +427,7 @@ docker compose pull
 docker compose up -d
 ```
 
-**pip:**
+**pip:** `skyvern init` runs the database migrations.
 
 ```bash
 pip install --upgrade "skyvern[server]"
@@ -425,9 +435,21 @@ skyvern init
 skyvern run server
 ```
 
-`skyvern init` runs the database migrations. Back up the database before upgrading. Release notes are in the [changelog](/changelog).
-
 If the API server and the web UI are separate deployments, as on Kubernetes, upgrade the API with or before the UI. A newer UI can call API paths that an older server does not serve.
+
+### Go back to an older version
+
+An older server doesn't know the newest database migrations, so it has to skip them.
+
+**Docker Compose:**
+
+1. In `docker-compose.yml`, set the tag of both Skyvern images to the older version, for example `v1.0.59`, and run `docker compose up -d`.
+2. If the server doesn't start, `docker compose logs skyvern` shows `Can't locate revision identified by '<version>'`. Add `ALLOWED_SKIP_DB_MIGRATION_VERSION=<version>` with that value to `.env`, and run `docker compose up -d` again.
+3. Before your next upgrade, remove that line and set both tags back to `latest`.
+
+**pip:** install the older version, for example `pip install "skyvern[server]==1.0.59"`, and start it with `skyvern run server`. Don't run `skyvern init`: with PostgreSQL, it stops at the newer database.
+
+If the older version doesn't work with the newer database, restore your backup from before the upgrade.
 
 ### Older database containers
 
