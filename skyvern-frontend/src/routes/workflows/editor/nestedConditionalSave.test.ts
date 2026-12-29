@@ -20,7 +20,7 @@ import {
 import { isConditionalNode } from "./nodes/ConditionalNode/types";
 import { rewireBlockDropInScope } from "./sortable/rewire";
 import { duplicateBlockBelow } from "./workflowDuplicate";
-import { moveBlock, removeBlock } from "./doc/docGraphEdits";
+import { moveBlock, removeBlock, removeBranch } from "./doc/docGraphEdits";
 import { forgetSavedEdits } from "./loadedSettings";
 import { TOP_LEVEL_SCOPE } from "./sortable/scope";
 import {
@@ -1237,6 +1237,15 @@ describe("conditional without a merge label", () => {
     (canvas: Canvas): Canvas =>
       removeBlock(canvas, getNodeByLabel(canvas.nodes, label).id)!;
 
+  const removesFirstBranch =
+    (label: string) =>
+    (canvas: Canvas): Canvas => {
+      const step = canvas.nodes
+        .filter(isConditionalNode)
+        .find((node) => node.data.label === label)!;
+      return removeBranch(canvas, step.id, step.data.branches[0]!.id)!;
+    };
+
   const branchEndsRound = [
     forLoop("each", [
       conditional("check", "work", [
@@ -1312,6 +1321,19 @@ describe("conditional without a merge label", () => {
     code("wait", null),
     code("finish", null),
     code("other", null),
+  ];
+
+  const firstBranchLeadsOn = [
+    conditional("check", "again", [
+      { id: "b1", next: null },
+      { id: "b2", next: "finish" },
+      { id: "b3", next: "finish", isDefault: true },
+    ]),
+    conditional("again", null, [
+      { id: "a1", next: "finish" },
+      { id: "a2", next: "finish", isDefault: true },
+    ]),
+    code("finish", null),
   ];
 
   // Catches a save that leads a branch to another step, that the server refuses, or that makes runs go in a circle.
@@ -1397,6 +1419,16 @@ describe("conditional without a merge label", () => {
         inner: ["finish", "work", "wait"],
         work: ["finish"],
         wait: [null],
+        finish: [null],
+      },
+    ],
+    [
+      "removing the only branch that leads to a step",
+      firstBranchLeadsOn,
+      removesFirstBranch("check"),
+      {
+        check: ["again", "finish", "finish"],
+        again: [null, null, null],
         finish: [null],
       },
     ],
