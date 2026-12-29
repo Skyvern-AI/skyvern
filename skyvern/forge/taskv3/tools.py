@@ -378,10 +378,9 @@ def _rendered_text_cut(next_offset: int, total: int, *, scoped: bool) -> str:
 
 
 def _past_end_error(total: int) -> ToolResult:
-    """A read that starts past the content. An ERROR, not an empty ok result, for two reasons: the
-    empty string is what an empty page legitimately returns, and an ok result carrying a constant
-    string would let a run page past the end forever — identical content under a fresh (tool, args)
-    key every call, which is the one shape the perception-stall guard cannot witness."""
+    """A read that starts past the content. An ERROR, not an empty ok result: the empty
+    string is what an empty page legitimately returns, and an ok result carrying a constant string
+    would read as page content, so a run could page past the end without being told."""
     return ToolResult.error(
         f"offset is past the end of this read, which is {total} chars - pass an offset below that",
         error_class="offset_past_end",
@@ -492,7 +491,7 @@ def _read_offset(args: dict[str, Any]) -> int | str:
 
     The accepted value is written back over `args`, and an offset of 0 is removed outright. `args` is
     what the loop hashes into this call's identity, which decides both what supersedes what in the
-    transcript and what counts as the same probe to the stall guard. Without this, `{}`,
+    transcript and what counts as the same probe when a read shows new content. Without this, `{}`,
     `{offset: 0}` and `{offset: "0"}` are three identities for one read of the same bytes.
 
     MUST run outside `_with_selector_guard`, which hands the handler a COPY of `args` whenever a
@@ -13713,7 +13712,7 @@ async (__tv3TextArgs) => {
   // a selector we could not check. resolvesTo therefore still refuses. What that used to cost was
   // the whole page: every element fell through to mintOn, whose reuse check runs through here too,
   // so a fresh marker was minted on every observe -- and a payload that churns each turn silently
-  // disables the loop's perception-stall terminator. mintOn reuses an existing marker instead when
+  // disables the loop's unchanged-page warning. mintOn reuses an existing marker instead when
   // this is set, which keeps the payload byte-stable.
   // A NEW marker minted while this is set is itself unverified -- takenMarkers skipped the throwing
   // root, so a decoy planted in there can collide. Accepted deliberately: refusing to mint costs
@@ -13941,7 +13940,7 @@ async (__tv3TextArgs) => {
   // and unlike the pre-snapshot the marker cannot move off-DOM, because the marker IS the handle we
   // hand out. Each fresh observe would mint another and the click would fail again, forever.
   // Of the markers this call hands out, those it wrote versus those it found already on the page:
-  // the split is what says whether markers churn between observes, which the stall terminator's
+  // the split is what says whether markers churn between observes, which the unchanged-page warning's
   // digest comparison depends on. Both count the handing out, and an entry the post-walk check
   // strips is uncounted again.
   let markersWritten = 0;
@@ -17607,8 +17606,9 @@ async def _refuse_on_unverified_connection(page: Any) -> None:
 TotpCodeAuthorizer = Callable[[str, str], Awaitable[None]]
 TotpPlaceholderResolver = Callable[[str, TotpCodeAuthorizer], Awaitable[str]]
 
-# The credential release refusal that ends the run; refusals count per engine run of one task. It stays below
-# ACTION_LOOP_TERMINATE_AFTER, so a model that repeats one refused call is ended by this verdict, which names the check.
+# The credential release refusal that ends a confined run; refusals count per engine run of one task. It bounds
+# how often such a run may try to put a saved secret on a page outside the login's websites, and its verdict names the
+# check.
 CREDENTIAL_RELEASE_MAX_REFUSALS = 6
 CREDENTIAL_RELEASE_BOUND_REASON = (
     f"Stopped: the saved-login check refused {CREDENTIAL_RELEASE_MAX_REFUSALS} attempts to enter a saved login's "
@@ -17701,7 +17701,7 @@ def build_browser_tools(
 
     def _refuse_release(refusal: CodeBlockCredentialReleaseError) -> NoReturn:
         # Each refusal reaches the model as this tool's error, for it to decide on. On a confined run the bound-th ends
-        # the run with a verdict that names the guard, so a stuck run does not end as a loop or a spent budget.
+        # the run with a verdict that names the guard, so a stuck run does not end as a spent budget.
         if not _confines_secrets():
             raise refusal
         release_refusals[0] += 1
@@ -22093,7 +22093,7 @@ def build_browser_tools(
         # Read off the TAB, never the acted realm. The ledger's question is whether the RUN moved, and a
         # frame-scoped answer corrupts it in both directions: an embedded widget navigating inside its own
         # frame would report hard progress the run never made -- manufacturing exactly the false progress
-        # the stall and revisit guards exist to refuse -- while a real page navigation that detaches the
+        # the ledger exists to refuse -- while a real page navigation that detaches the
         # acted frame leaves _url(frame) throwing, which _url turns into "", reporting no transition for
         # the clearest transition there is.
         page_url_after = click_urls[1] if click_urls is not None else await _url(_current_page())
@@ -28658,7 +28658,7 @@ def build_browser_tools(
         # Reported, never adjudicated: the tool says which lifecycle level the document reached and how
         # long it waited, and the model decides whether to observe, wait, or move on.
         readiness = _readiness_note(reached, readiness_seconds)
-        # page_state_changed tells the loop's action-loop guard the world moved: a re-attempt after
+        # page_state_changed tells the loop's repeat count the world moved: a re-attempt after
         # a navigation is a fresh attempt, not a repeat against unchanged state. A same-URL reload is
         # flagged separately: it resets state rather than progressing it, and the loop's budget
         # extension must not read it as page-change evidence. `same_page` is the pre-navigation
@@ -29518,7 +29518,7 @@ def build_browser_tools(
                 if mark_error is not None:
                     raise ToolRefusal.of(mark_error)
                 # In place rather than into a copy: everything downstream reads this dict AFTER dispatch
-                # -- the persisted action's element_id, the submit watch, the repeat guard's key and the
+                # -- the persisted action's element_id, the submit watch, the repeat warning's key and the
                 # nudge's target -- and a copy leaves every one of them seeing only `mark`.
                 args["selector"] = selector
                 if (_look_manifest.get(mark_int) or {}).get("handle") is not None:
@@ -30006,7 +30006,7 @@ def build_browser_tools(
                     raise ToolRefusal.of(ref_error)
                 _owner = (_observe_manifest.get(ref) or {}).get("owner")
                 # In place, for the same reason act-by-mark does it: the persisted action's element_id,
-                # the submit watch, the repeat guard's key and the nudge all read this dict AFTER dispatch.
+                # the submit watch, the repeat warning's key and the nudge all read this dict AFTER dispatch.
                 args["selector"] = resolved
                 _entry = _observe_manifest.get(ref) or {}
                 # A handle-only ref hands back its child-position path; nothing that reads it acts on it.
@@ -30333,7 +30333,7 @@ def build_browser_tools(
             return LayerCheck.OTHER, None
         centred_by_check.pop(checked, None)
         # A held call stands in for the full one, so it leaves the address the way the full path's ref and mark
-        # wrappers leave it: the loop's repeat guard keys the call on these args after dispatch.
+        # wrappers leave it: the loop's repeat warning keys the call on these args after dispatch.
         for key in ("selector", "mark"):
             if key in resolved:
                 args[key] = resolved[key]
@@ -32321,7 +32321,7 @@ def _apply_download_signal(
         if overflow > 0:
             capped = capped + [f"+{overflow} more files downloaded"]
         pending[:] = deliver if compactable else []
-        # The flag lets the action-loop guard count the download as progress without parsing the content. `replace`,
+        # The flag lets the loop's repeat count treat the download as progress without parsing the content. `replace`,
         # not a positional rebuild, so the fields inner wrappers set (screenshots included) survive.
         return dataclasses.replace(
             result,

@@ -823,8 +823,6 @@ V3_BLANK_PAGE_REASON_CODE = "blank_page"
 # output, which the workflow run, templates and Ember read, carries the reason's classification in its place.
 V3_STOP_CATEGORIES: dict[str, FailureCategory] = {
     V3_MODEL_VERDICT_REASON_CODE: FailureCategory.UNKNOWN,
-    "perception_stall": FailureCategory.UNKNOWN,
-    "action_loop": FailureCategory.UNKNOWN,
     "page_refresh_exhausted": FailureCategory.UNKNOWN,
     "answer_basis_hold_bound": FailureCategory.UNKNOWN,
     "no_outcome": FailureCategory.UNKNOWN,

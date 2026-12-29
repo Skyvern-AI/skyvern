@@ -283,6 +283,10 @@ def typed_value_rows(values: tuple[CodeTypedValue, ...], token_budget: int) -> l
     return [*rows, f"- {withheld} more typed values not listed"] if withheld else rows
 
 
+# Each customer description is cut here; `finish`'s enum always carries every code.
+_ERROR_CODE_DESCRIPTION_MAX_CHARS = 1000
+
+
 @dataclass(frozen=True)
 class GoalDirectives:
     """Everything that shapes a Task V3 block's goal beyond the navigation goal itself.
@@ -301,6 +305,9 @@ class GoalDirectives:
     # all, so "which wins" is not the difference there and a rule written for one population would be
     # shipping ahead of its evidence.
     criteria_precedence: bool = False
+    # The codes `finish` offers. Customers write in a description when to stop, so the model has to read it
+    # before it picks a status.
+    error_codes: dict[str, str] | None = None
     framing: str = ""
     code_progress: CodeProgressRecord | None = None
 
@@ -309,8 +316,8 @@ def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
     """Build the goal the model is given, appending each directive in a fixed order.
 
     Order is part of the contract: the model reads the extraction instruction before the schema it
-    must conform to, and the framing and code-outline sections land last so run-shaped context
-    never separates a criterion from the goal it qualifies.
+    must conform to, the error codes follow the criteria, and the framing and code-outline sections
+    land last so run-shaped context never separates a criterion from the goal it qualifies.
     """
     goal = navigation_goal
     if directives.data_extraction_goal:
@@ -358,6 +365,12 @@ def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
             f"{goal}\n\nIf the completion criterion and the termination criterion both hold at once, "
             "the completion criterion wins: finish with status=completed."
         ).strip()
+    if directives.error_codes:
+        codes = "\n".join(
+            f"- {code}: {str(description)[:_ERROR_CODE_DESCRIPTION_MAX_CHARS]}"
+            for code, description in sorted(directives.error_codes.items())
+        )
+        goal = f"{goal}\n\nThe task's error codes:\n{codes}".strip()
     if directives.framing:
         goal = f"{goal}\n\n{directives.framing}".strip()
     if directives.code_progress is not None:

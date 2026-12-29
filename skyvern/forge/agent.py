@@ -308,6 +308,7 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     UntoldDownloads,
     dialogs_across_contexts,
+    offered_error_codes,
     submissions_across_contexts,
 )
 from skyvern.forge.taskv3.new_account_password import with_new_account_password, with_password_record
@@ -731,12 +732,10 @@ def _store_look_screenshots(step: Step, screenshots: list[bytes]) -> None:
     )
 
 
-def _taskv3_label_secret_values(task: Task, secret_values: Collection[str] = ()) -> set[str]:
+def _taskv3_label_secret_values(task: Task, secret_values: Collection[str]) -> set[str]:
     """Drop-only: the set that decides whether a page-supplied element name is dropped from text that
     leaves the run. Unfloored and blind to the mask-secrets opt-in on purpose -- it reaches no redaction
-    path, and a matching name is dropped whole rather than scrubbed, so a 3-char PIN must still match.
-    Both frames that print a page-supplied name (the timeline label below, the loop's action-loop
-    verdict) check against this one set, so a label dropped from the row cannot survive in the verdict."""
+    path, and a matching name is dropped whole rather than scrubbed, so a 3-char PIN must still match."""
     return (
         set(secret_values)
         | app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(
@@ -3756,20 +3755,22 @@ class ForgeAgent:
             "terminate_criterion": task.terminate_criterion,
         }
 
-        goal = compose_goal(
-            goal_fields["navigation_goal"] or "",
-            GoalDirectives(
-                data_extraction_goal=goal_fields["data_extraction_goal"],
-                extracted_information_schema=task.extracted_information_schema,
-                complete_criterion=goal_fields["complete_criterion"],
-                terminate_criterion=goal_fields["terminate_criterion"],
-                # Validation only: that is the task type whose criteria a decision-maker weighs against
-                # each other in both engines, and the only one this was measured on (SKY-16193).
-                criteria_precedence=task.task_type == TaskType.validation,
-                framing=framing,
-                code_progress=recovery_code_progress,
-            ),
+        directives = GoalDirectives(
+            data_extraction_goal=goal_fields["data_extraction_goal"],
+            extracted_information_schema=task.extracted_information_schema,
+            complete_criterion=goal_fields["complete_criterion"],
+            terminate_criterion=goal_fields["terminate_criterion"],
+            # Validation only: that is the task type whose criteria a decision-maker weighs against
+            # each other in both engines, and the only one this was measured on (SKY-16193).
+            criteria_precedence=task.task_type == TaskType.validation,
+            error_codes=offered_error_codes(task.error_code_mapping),
+            framing=framing,
+            code_progress=recovery_code_progress,
         )
+        goal = compose_goal(goal_fields["navigation_goal"] or "", directives)
+        # The codes say how the run may end, never what to answer, and nothing records whether a description's template
+        # read a page. The answer audit takes this goal as the owner's instructions, so no check reads the codes.
+        checks_goal = compose_goal(goal_fields["navigation_goal"] or "", replace(directives, error_codes=None))
         block_renders = task_block.page_derived_renders if task_block is not None else {}
         page_derived_renders = {
             # Hidden as in the task row, which a render has to match to be trusted.
@@ -3788,8 +3789,8 @@ class ForgeAgent:
             if workflow_run_context is not None and task.workflow_system_prompt
             else {}
         )
-        # Only the answer audit reads the goal by author; the acting model, the task row, the completion judge and
-        # the re-ask keep the raw goal.
+        # Only the answer audit reads the goal by author. The acting model and the task row keep the raw goal; the
+        # completion judge and the re-ask read `checks_goal`.
         audit_goal_sources = goal_sources(goal_fields, presented_fields) if presented_fields else None
         if presented_fields or system_prompt_page_roots:
             withheld = {
@@ -3821,11 +3822,6 @@ class ForgeAgent:
                 span_count=sum(shown.spans for shown in presented_fields.values()),
                 withheld_reasons=withheld,
             )
-
-        def _label_secret_values() -> Collection[str]:
-            # Read per verdict, not once here: a run resolves credentials and codes as it goes, and a
-            # verdict composed late must check the page's name against the registry as it stands then.
-            return _taskv3_label_secret_values(task)
 
         def _login_identifier_tokens() -> Collection[str]:
             return app.WORKFLOW_CONTEXT_MANAGER.login_identifier_secret_ids_for_run(task.workflow_run_id)
@@ -4949,6 +4945,7 @@ class ForgeAgent:
                 ),
                 unlisted_reask_instructions_untrusted=bool(system_prompt_page_roots),
                 goal_sources=audit_goal_sources,
+                checks_goal=checks_goal,
                 terminate_premise_check=not is_custom_llm_key(llm_caller.original_llm_key),
                 # Unfenced across both populations, unlike the settle probe above: that fence exists
                 # to keep a RENDERING wait off the bare arm, and this asks a different question. The
@@ -5028,7 +5025,6 @@ class ForgeAgent:
                 ),
                 initial_target_document_check=start_url_site_error.is_current if start_url_site_error else None,
                 starting_page=starting_page,
-                label_secret_values=_label_secret_values,
                 login_identifier_tokens=_login_identifier_tokens,
                 swapped_literal_tokens=swapped_literal_tokens,
                 login_budget_exempt_tokens=login_budget_exempt_tokens,
