@@ -1599,7 +1599,7 @@ async def test_navigate_and_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     tools = build_browser_tools(_fixed_page_provider(page))
     r = await _tool(tools, "navigate").handler({"url": "https://jobs.example.test/acme/123"})
     assert r.status == "ok" and page.url.endswith("/acme/123")
-    # The loop's action-loop guard reads this flag as "the world moved": a retry after navigation
+    # The loop's repeat count reads this flag as "the world moved": a retry after navigation
     # is a fresh attempt.
     assert (r.data or {}).get("page_state_changed") is True
     r2 = await _tool(tools, "wait").handler({"selector": "#next", "state": "visible"})
@@ -3259,7 +3259,7 @@ async def test_off_site_credential_refusals_reach_the_model_until_the_runs_bound
     # End-to-end through the REAL type handler and the REAL loop: a refusal must reach the model as
     # this tool's error so it can continue on the credential's own site, not kill the run or, worse,
     # be swallowed into typing the placeholder. On a confined run the bound-th refusal ends it with the guard's verdict,
-    # also when the model repeats one refused call, which the repeated-action guard would otherwise end unexplained.
+    # also when the model repeats one refused call.
     from skyvern.forge.taskv3.loop import CREDENTIAL_RELEASE_BOUND_GUARD, make_finish_tool, run_agent_tool_loop
 
     page = _FakePage()
@@ -8673,7 +8673,7 @@ async def test_observe_digest_states_a_floor_only_when_the_page_script_cut_first
 
 @pytest.mark.asyncio
 async def test_observe_clip_count_alone_does_not_read_as_a_page_change() -> None:
-    # The stall guard fingerprints observe's content. A tail that grows past the display width changes
+    # The unchanged-page warning fingerprints observe's content. A tail that grows past the display width changes
     # only the count, which shows the model nothing new; changed visible text, or a field that stops being
     # clipped, still has to register.
     # The minted URL in the title, ahead of every count, shrinks only in the final whole-result mask, so
@@ -11666,7 +11666,7 @@ async def test_download_signal_reports_completed_download_then_is_absent(tmp_pat
     r = await _tool(tools, "click").handler({"selector": "#dl"})
     assert r.status == "ok"
     assert "Downloaded: report.pdf (500 B)" in r.content
-    # The structured flag is the loop's action-loop-guard contract — the notice lines alone are not
+    # The structured flag is the loop's repeat-count contract — the notice lines alone are not
     # machine-readable evidence of progress.
     assert (r.data or {}).get("download_notice") is True
 
@@ -22609,7 +22609,7 @@ async def test_a_root_cannot_disguise_itself_as_our_own_malformed_selector() -> 
     # We distinguish "our candidate did not parse" from "this root cannot be read", and a page owns
     # the error it throws. Naming it SyntaxError must not buy it the quiet path: that would suppress
     # the disclosure, misclassify the counters, and re-mint a fresh marker on every observe — and a
-    # payload that changes every turn is what disables the loop's perception-stall terminator.
+    # payload that changes every turn is what disables the loop's unchanged-page warning.
     def page_html(err: str) -> str:
         return (
             """<button id="go" style="display:block;width:80px;height:20px">Go</button>
@@ -25132,7 +25132,7 @@ async def test_a_tag_name_holding_a_line_separator_never_reaches_the_selector() 
 async def test_observe_selector_for_shadow_element_round_trips_and_is_stable() -> None:
     # The selector observe emits is the only handle the model gets, so it has to resolve through an
     # action tool, and it must denote the same element on a later observe. Byte-stability matters
-    # beyond convenience: the loop's perception-stall terminator compares whole payloads, so a
+    # beyond convenience: the loop's unchanged-page warning compares whole payloads, so a
     # selector that churns each turn silently disables it.
     async with _shadow_page() as page:
         tools = build_browser_tools(_fixed_page_provider(page))
@@ -25999,7 +25999,7 @@ async def test_observe_lists_a_component_control_no_selector_names_by_its_handle
         assert not any(e["selector"].startswith('[data-tv3="') for e in (await _observe_data(page))["elements"]), (
             "no marker may be written inside a component"
         )
-        # Byte-identical across turns: the loop's perception-stall terminator compares whole
+        # Byte-identical across turns: the loop's unchanged-page warning compares whole
         # payloads, and a churning marker is what previously disabled it on exactly this page.
         again = await _tool(tools, "observe").handler({})
         assert first.content == again.content
@@ -26566,7 +26566,7 @@ async def test_one_unreadable_root_does_not_cost_every_selector_on_the_page() ->
     # whole loop, a single root whose querySelectorAll throws made EVERY natural selector fail
     # verification, so every element fell through to a minted marker — and `mintOn`'s own reuse check
     # runs through the same function, so the marker churned on each observe. That churn is what
-    # silently disables the loop's perception-stall terminator, on a page needing no markers at all.
+    # silently disables the loop's unchanged-page warning, on a page needing no markers at all.
     async with _live_page(
         """<input id="email"><button id="real">Real</button>
         <x-poison id="p"></x-poison>
@@ -26581,7 +26581,7 @@ async def test_one_unreadable_root_does_not_cost_every_selector_on_the_page() ->
         again = await _tool(tools, "observe").handler({})
         # Verification is genuinely impossible while a root throws — Playwright pierces via CDP and
         # would still see a collision in there — so falling back to markers is correct. What must NOT
-        # happen is a fresh marker every turn, which is what disables the stall terminator.
+        # happen is a fresh marker every turn, which is what disables the unchanged-page warning.
         assert first.content == again.content, f"payload churned:\n{first.content}\n---\n{again.content}"
         # "falls back to a minted marker" is a property of the internal selector mint, no longer
         # anything the digest shows the model; read the raw per-element selectors.
@@ -27470,7 +27470,7 @@ async def test_the_address_observe_prints_is_byte_identical_to_the_argument_the_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_root", [False, True], ids=["named", "handle_only"])
 async def test_a_control_replaced_by_the_act_leaves_bookkeeping_an_address_that_re_resolves(in_root: bool) -> None:
-    # The submit watch's in-flight probe, the repeat guard's key and the nudge all read the caller's
+    # The submit watch's in-flight probe, the repeat warning's key and the nudge all read the caller's
     # args AFTER dispatch, and turns later. The act token is a stamp on ONE node, so a control the
     # page replaces as it acts -- a submit button swapped for its "Submitting" version -- carries it
     # away; the probe fails open on a selector that resolves to nothing, which is exactly how a
@@ -34455,7 +34455,7 @@ async def test_look_marks_main_s_controls_before_role_links() -> None:
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_act_by_mark_carries_its_resolved_selector_back_to_the_caller() -> None:
-    # The loop keys the repeat guard, names the repeat nudge's target, and records the submit watch
+    # The loop keys the repeat count, names the repeat nudge's target, and records the submit watch
     # from the SAME dict it dispatched -- it reads `args` after `spec.handler(args)` returns -- so a
     # mark act that resolves into a private copy leaves all three blind to what it acted on. The tag
     # has to outlive the call for the same reason: the submit watch re-resolves that selector against
@@ -34562,7 +34562,7 @@ async def test_repeating_a_mark_act_leaves_the_page_fingerprint_untouched() -> N
     # carries attributes (agent.py's _PAGE_FINGERPRINT_PROBE_JS). It is sampled before a batch and
     # again after it, so a tag whose VALUE moved on every act would make a motionless page read as
     # changed on every turn and silently disarm the page-state stall detector -- on exactly the
-    # repeated-identical-action case that detector exists to terminate. The token is per look
+    # repeated-identical-action case that detector exists to warn about. The token is per look
     # generation for this reason: the same mark keeps the same tag until look renumbers.
     async with _content_page('<button id="go" type="button">Go</button><input id="x">') as page:
         tools = build_browser_tools(_fixed_page_provider(page))
@@ -34600,8 +34600,8 @@ async def test_acting_on_a_second_mark_does_not_strip_the_first_marks_tag() -> N
 async def test_the_same_control_keeps_its_selector_across_a_fresh_look() -> None:
     # action_key is computed from the dispatched args AFTER the selector is written into them, so a
     # token that turned over on every look() made look -> click(mark=N) -> look -> click(mark=N) on
-    # ONE element mint a different key each time and never accumulate a repeat streak -- defeating
-    # the repeat-action guard on exactly the act-by-mark stuck loop it exists to terminate.
+    # ONE element mint a different key each time and never accumulate a repeat streak -- so
+    # an act-by-mark stuck loop would never draw the repeat warning.
     async with _content_page('<button id="go" type="button">Go</button>') as page:
         tools = build_browser_tools(_fixed_page_provider(page))
 
@@ -49196,10 +49196,7 @@ async def test_get_html_offset_is_declared_so_the_model_can_use_it() -> None:
 @pytest.mark.asyncio
 async def test_get_html_offset_past_the_end_errors_rather_than_reading_as_empty() -> None:
     # An empty string is what an empty page returns, so a read that ran off the end must not be one.
-    # It is an ERROR and not an ok result for a second reason: an ok result carrying a constant
-    # string would let a run page past the end forever under a fresh (tool, args) key every call —
-    # identical content the perception-stall guard cannot witness, because `live` takes the MINIMUM
-    # of the per-tool and per-probe counters and the per-probe one never leaves zero.
+    # An ok result carrying a constant string would read as page content, so it is an ERROR.
     tools = _past_cap_tools()
     r = await _tool(tools, "get_html").handler({"format": "text", "offset": 10 * len(_PAST_CAP_TEXT)})
     assert r.status == "error"
@@ -49210,7 +49207,7 @@ async def test_get_html_offset_past_the_end_errors_rather_than_reading_as_empty(
 @pytest.mark.asyncio
 async def test_get_html_normalizes_offset_so_one_read_has_one_identity() -> None:
     # `args` is what the loop hashes into the call's identity, which decides what supersedes what in
-    # the transcript AND what counts as the same probe to the stall guard. Three spellings of a read
+    # the transcript AND what counts as the same probe when a read shows new content. Three spellings of a read
     # of the same bytes must not be three identities.
     tools = _past_cap_tools()
     handler = _tool(tools, "get_html").handler
@@ -49691,11 +49688,9 @@ def test_neither_the_page_nor_the_server_can_author_text_that_steals_the_notice_
 
 
 def test_a_marker_cut_anywhere_inside_its_attribute_is_reported() -> None:
-    # A window boundary can land inside the attribute's own NAME, not just inside its value — a
-    # window beginning `a-tv3="t123"`. A search bounded at the boundary misses those, the marker
-    # value then goes unfolded, and an unchanged window gets a fresh digest every time a remount
-    # re-mints it: that is how a frozen page evades the perception-stall guard rather than tripping
-    # it. Swept across every position, because the earlier version was right for most of them.
+    # A window boundary can land inside the attribute's own NAME (`a-tv3="t123"`), not just its value. A missed one
+    # leaves the marker value unfolded, so a remount gives an unchanged window a fresh digest and hides a frozen page
+    # from the unchanged-page warning.
     doc = '<p>x</p><input data-tv3="t123" id=y><span>tail</span>'
     opener = doc.index('data-tv3="')
     closing = doc.index('"', opener + len('data-tv3="'))
@@ -49714,13 +49709,9 @@ def test_a_marker_cut_anywhere_inside_its_attribute_is_reported() -> None:
 
 
 def test_only_an_engine_minted_marker_value_is_folded_at_a_window_head() -> None:
-    # A page can author `data-tv3` itself — it is an ordinary attribute — so matching the opener and
-    # the closing quote is not enough. Folding a page-authored value that is genuinely changing makes
-    # the window read as frozen, and the perception-stall guard TERMINATES on that.
-    #
-    # This is not the shape-matching a FRAGMENT forbids: by the time the closing quote is found the
-    # whole value is in hand, and a complete value is unambiguous where a prefix is not. It is the
-    # same test `MINTED_MARKER_RE` applies in the observe JS before trusting one as a selector.
+    # A page can author `data-tv3` itself, and folding a page-authored value that is genuinely changing tells a
+    # progressing run its page is unchanged. Unlike a fragment, a complete value is unambiguous, so it gets the test
+    # `MINTED_MARKER_RE` applies in the observe JS.
     minted = ("t123", "t0", "t123-4")
     foreign = ("balance-100", "", "t1a", "T123", "t", "123", "t123 ", "t-1", "t 1")
 

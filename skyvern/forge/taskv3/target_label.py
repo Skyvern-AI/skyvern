@@ -223,12 +223,9 @@ _FAILED_TARGET_VERBS = {
 
 
 def describe_target(tool: str, name: Any, kind: Any, secret_values: Collection[str], shown: str | None = None) -> str:
-    """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor
-    (`a button`) when the page's own name cannot be shown. `kind` is only a lookup key, so the floor
-    never contains page text, and `name` enriches it only after passing the shape filter and the secret
-    matcher -- shared by the timeline label below and the loop's action-loop verdict, so a control
-    reads the same way in both. `shown` is the visible text of a control whose bound name does not
-    contain it; it leads, so the label matches the screenshot, and the bound name follows it."""
+    """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor (`a button`, never page
+    text) when no name passes the shape filter and the secret matcher. `shown` is the visible text of a control whose
+    bound name does not contain it; it leads, so the label matches the screenshot."""
     resolved_kind = kind if isinstance(kind, str) and kind in _KIND_NOUNS else _DEFAULT_KIND_BY_TOOL.get(tool)
     floor_phrase, named_noun = _GENERIC_KIND_NOUNS if resolved_kind is None else _KIND_NOUNS[resolved_kind]
     display = _enrichable_name(name, secret_values)

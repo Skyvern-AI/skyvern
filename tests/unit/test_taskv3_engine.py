@@ -2373,7 +2373,8 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
         await run_task_v3_agent_loop(
             page_provider=_fixed_page_provider(_FakePage()),
             llm_caller=callers[-1],
-            goal=f"Apply with the file {signed}",
+            goal=f"Apply with the file {signed}\n\nThe task's error codes:\n- NOTE: Answer U.S. citizen.",
+            checks_goal=f"Apply with the file {signed}",
             goal_instructions="Answer citizenship from the resume.",
             parameters={"resume": "text", "file": signed},
             page_free=page_free,
@@ -2388,6 +2389,8 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     assert hook_calls[0]["parameters"] == masked and "goal_sources" not in hook_calls[0]
     assert "eyJhbGci" not in str(hook_calls[0]) and "text" in str(hook_calls[0]["parameters"])
     assert "Answer citizenship from the resume." in hook_calls[0]["goal"]
+    assert "Apply with the file" in hook_calls[0]["goal"] and "U.S. citizen" not in str(hook_calls)
+    assert all("U.S. citizen" in str(caller.message_history[:2]) for caller in callers)
     assert "click" in applied[0][0] and applied[0][1] is audit
     assert applied[1][1] is None
     # A system prompt that read a page-derived value, and a goal part copied from a page, reach the judge apart from
@@ -2508,7 +2511,6 @@ async def test_terminal_log_merges_a_fully_populated_telemetry_without_colliding
             would_fire=True,
         ),
         peak_page_state_stall_rounds=6,
-        peak_probe_revisits=7,
         semantic_commit=stats,
     )
 
@@ -3246,7 +3248,8 @@ async def test_a_terminated_finish_is_reasked_on_the_runs_own_model_without_a_go
     outcome = await run_task_v3_agent_loop(
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=caller,
-        goal="Create the account.",
+        goal="Create the account.\n\nThe task's error codes:\n- NO_PIN: The site sent no PIN.",
+        checks_goal="Create the account.",
         unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
         **scope,
     )
@@ -3261,6 +3264,7 @@ async def test_a_terminated_finish_is_reasked_on_the_runs_own_model_without_a_go
     assert reask["use_message_history"] is False
     assert "a PIN screen is shown" in reask["prompt"]
     assert "No PIN screen was shown." in reask["prompt"]
+    assert "Create the account." in reask["prompt"] and "NO_PIN" not in reask["prompt"]
     assert outcome.unlisted_reask is not None
     assert outcome.unlisted_reask["asked"] is True
     assert outcome.unlisted_reask["verdict"] == "not_completed"

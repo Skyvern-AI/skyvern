@@ -449,7 +449,6 @@ async def run_task_v3_agent_loop(
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
     starting_page: StartingPage | None = None,
-    label_secret_values: Callable[[], Collection[str]] | None = None,
     login_identifier_tokens: Callable[[], Collection[str]] | None = None,
     swapped_literal_tokens: frozenset[str] = frozenset(),
     login_budget_exempt_tokens: frozenset[str] = frozenset(),
@@ -481,6 +480,8 @@ async def run_task_v3_agent_loop(
     unlisted_reask_instructions_untrusted: bool = False,
     # The goal by author, for the answer audit, when a goal field read a page-derived value.
     goal_sources: GoalSources | None = None,
+    # The goal as every check of the run reads it; None means `goal`.
+    checks_goal: str | None = None,
     # Off on a customer's own model key: the check is only our measurement, so it must not bill theirs.
     terminate_premise_check: bool = True,
     single_action_block: bool = False,
@@ -522,9 +523,11 @@ async def run_task_v3_agent_loop(
     if page_free:
         refs = OpaqueUrlRefs(masked=parameters, refs={})
         model_goal = goal
+        judged_goal = model_goal if checks_goal is None else checks_goal
     else:
         refs = mask_opaque_urls(parameters)
         model_goal = refs.mint_in_text(goal)
+        judged_goal = model_goal if checks_goal is None else refs.mint_in_text(checks_goal)
         extra_system_guidance = refs.mint_in_text(extra_system_guidance)
         goal_instructions = refs.mint_in_text(goal_instructions)
         if skills:
@@ -763,7 +766,7 @@ async def run_task_v3_agent_loop(
             verdict = GoalVerdict("achieved", "", "", "instructions_too_long", 0.0)
         else:
             verdict = await run_goal_check(
-                goal=model_goal,
+                goal=judged_goal,
                 trail=tool_trail,
                 judge=judge,
                 timeout_seconds=timeout,
@@ -824,8 +827,8 @@ async def run_task_v3_agent_loop(
                 excluded={otp.value for otp in iter_totp_from_navigation_inputs(parameters)} if parameters else (),
             )
             result = await run_unlisted_reask(
-                # The goal as the loop's model read it, minus code-typed rows; the re-ask fences it whole.
-                goal=model_goal,
+                # The goal as the loop's model read it, minus error codes and typed rows; the re-ask fences it whole.
+                goal=judged_goal,
                 complete_criterion=unlisted_reask_criteria[0],
                 terminate_criterion=unlisted_reask_criteria[1],
                 status=status,
@@ -858,7 +861,7 @@ async def run_task_v3_agent_loop(
                 result = TerminatePremise(skipped_reason=skip)
             else:
                 result = await run_terminate_premise(
-                    goal=model_goal,
+                    goal=judged_goal,
                     complete_criterion=unlisted_reask_criteria[0],
                     terminate_criterion=unlisted_reask_criteria[1],
                     reason=reason,
@@ -999,7 +1002,7 @@ async def run_task_v3_agent_loop(
         owner = (
             {name: [refs.mint_in_text(part) for part in parts] for name, parts in goal_sources.owner.items()}
             if goal_sources is not None
-            else {"goal": [model_goal]}
+            else {"goal": [judged_goal]}
         )
         page = (
             {name: [refs.mint_in_text(part) for part in parts] for name, parts in goal_sources.page.items()}
@@ -1027,7 +1030,7 @@ async def run_task_v3_agent_loop(
             refs.masked,
             goal="\n\n".join(
                 part
-                for part in (model_goal, "" if unlisted_reask_instructions_untrusted else goal_instructions)
+                for part in (judged_goal, "" if unlisted_reask_instructions_untrusted else goal_instructions)
                 if part
             ),
             organization_id=organization_id,
@@ -1050,8 +1053,8 @@ async def run_task_v3_agent_loop(
         # After the wrappers above: a skill call touches no page, and the request record would stop at it.
         tools += skills.tools
         defaults_text = "\n\n".join(text for text in (defaults_text, skills.list_text) if text)
-    # Only the acting model gets typed rows: the judge and re-ask read `model_goal` on their own model, and an oversized
-    # judge prompt fails open. Rows stay unminted because resolve_typed_text was chained to refs above.
+    # Only the acting model gets typed rows: the judge and re-ask read `judged_goal` on their own model, and an
+    # oversized judge prompt fails open. Rows stay unminted because resolve_typed_text was chained to refs above.
     prompt_goal = model_goal
     if code_typed_values:
         # The goal is message 1 of every turn and an over-limit request is refused without retry, so typed rows get
@@ -1142,7 +1145,6 @@ async def run_task_v3_agent_loop(
             passive_reader=functools.partial(_passive_page_read, observe_tool),
             initial_navigation_status=initial_navigation_status,
             initial_target_document_check=initial_target_document_check,
-            label_secret_values=label_secret_values,
             login_identifier_tokens=login_identifier_tokens,
             swapped_literal_tokens=swapped_literal_tokens,
             login_budget_exempt_tokens=login_budget_exempt_tokens,
