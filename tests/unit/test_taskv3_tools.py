@@ -156,6 +156,7 @@ from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_
 from skyvern.webeye.browser_factory import set_download_file_listener
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
+from skyvern.webeye.internal_address_rules import RefusedNavigation
 from skyvern.webeye.native_downloads import record_named_download
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
@@ -2045,6 +2046,17 @@ async def test_navigate_that_never_commits_is_an_error_naming_the_url(monkeypatc
     assert secret.status == "error", secret.content
     assert secret.content.count("SUPERSECRET123") == 1  # the argument echo, and nothing the driver said
     assert "net::ERR_CONNECTION_CLOSED at https://app.example.test/<redacted>" in secret.content
+
+    # A refusal by Skyvern's own check is told only for the load that it ended, and never with the whole address.
+    refused = RefusedNavigation(1.0, "http://10.0.0.5/admin?k=SUPERSECRET123")
+    monkeypatch.setattr(navigation_module, "refused_navigation", lambda *_args, **_kwargs: refused)
+    link = "https://app.example.test/go"
+    for code, is_told in (("net::ERR_CONNECTION_CLOSED", False), ("net::ERR_BLOCKED_BY_CLIENT", True)):
+        secret_page.goto = AsyncMock(side_effect=_PlaywrightError(f"Page.goto: {code} at {link}"))
+        ended = await _tool(secret_tools, "navigate").handler({"url": link})
+        told = "led to http://10.0.0.5/<redacted>, which Skyvern's address check refused" in ended.content
+        assert told is is_told, ended.content
+        assert "SUPERSECRET123" not in ended.content
 
 
 @pytest.mark.asyncio
