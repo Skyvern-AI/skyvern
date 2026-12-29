@@ -827,7 +827,16 @@ URL validation is off by default, so Skyvern can open, fetch and call internal h
 
 When it is on, Skyvern refuses a URL if its host is `localhost`, a name ending in `.local`, `.localhost`, `.internal`, `.svc` or `.cluster.local`, or an address in a loopback, private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`, which includes the cloud metadata address), shared (`100.64.0.0/10`), reserved, multicast or unspecified range. Names are checked after DNS resolution, so a public name that resolves to a private address is refused too. The check covers the URLs a run or workflow gives Skyvern: page navigation and link clicks, downloads, webhooks, 2FA callbacks, and SFTP, SMTP and S3-compatible endpoints. It also covers a browser address (`cdp_url`) that a call to the MCP tools names, and the WebSocket address that it leads to. Redirects of such an address are not followed. The browser in `BROWSER_REMOTE_DEBUGGING_URL` is not checked. SFTP, SMTP and S3 targets also have their own `ALLOW_SFTP_INTERNAL_HOSTS`, `ALLOW_SMTP_INTERNAL_HOSTS` and `ALLOW_S3_ENDPOINT_INTERNAL_HOSTS` switches (the S3 one also allows plain `http://` endpoints). The Python SDK's `page.goto()` is checked as well: to open a page on your own machine with it, add the host, such as `localhost`, to `ALLOWED_HOSTS`.
 
-With validation on, list the hosts you want to keep reachable in `ALLOWED_HOSTS`, a JSON list of exact host names or IP addresses such as `ALLOWED_HOSTS=["intranet.example.com"]`. `BLOCKED_HOSTS` adds hosts to refuse.
+A browser that Skyvern starts also checks what a page does by itself and what a code block opens. It refuses an internal address before the request goes out: after a redirect, when a page moves to another address, and for the frames, scripts, images and background requests of a page. Any name without a dot, such as `intranet`, counts as internal here. The server log names each refused host once, up to 50 for each browser.
+
+These browser checks don't cover:
+
+- **Names that lead to a private address**, such as `nas.lan` or `redis.default`. The browser reads the address as written, so a redirect, a frame or a script can still reach such a host. To refuse it, add it to `BLOCKED_HOSTS`.
+- **Requests that a code block sends without a page**, such as `page.context.request.get(url)`.
+- **Your own machine in a local browser.** A browser that the SDK (`launch_local_browser`), the CLI or the MCP server starts can open `localhost`, `127.0.0.1`, `0.0.0.0` and `::1`.
+- **A browser that Skyvern connects to** (`BROWSER_TYPE=cdp-connect`). Skyvern looks at a redirect there only after the page opens.
+
+With validation on, list the hosts you want to keep reachable in `ALLOWED_HOSTS`, a JSON list of exact host names or IP addresses such as `ALLOWED_HOSTS=["intranet.example.com"]`. Include every internal host that your pages load files or data from, not only the ones you open. `BLOCKED_HOSTS` adds hosts to refuse.
 
 <Warning>
 Whoever can start a task chooses the URLs Skyvern fetches. With validation off, they can point Skyvern at anything your server can reach. Turn it on before you share a server with people you don't trust.

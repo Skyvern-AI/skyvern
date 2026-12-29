@@ -74,7 +74,7 @@ Rotate the key if it may have leaked or someone who had it leaves.
 
 The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation.
 
-The new key becomes the default and signs your webhooks right away, so update the server that verifies them too, and accept both keys for 15 minutes. To give your server the new key before the signature changes, [change the default key](#change-the-default-key) instead.
+The new key becomes the default and signs your webhooks right away, so update the server that verifies them too, and accept both keys for 15 minutes. To keep both keys working while you switch, [replace the key without downtime](#replace-a-key-without-downtime) instead.
 
 ### Create a key
 
@@ -109,6 +109,15 @@ What changes:
 An expired default key keeps signing webhooks, though it no longer authenticates requests. [Rotate it](#rotate-your-key) or make another key the default.
 
 If the default key is revoked for security reasons, your newest `Full org` key becomes the default and signs your webhooks, and **Settings → API keys** shows a warning. If there is no such key either, a run you cancel or a webhook you replay through the API is signed with the key that sent that request. Skyvern doesn't send a webhook that no key can sign.
+
+### Replace a key without downtime
+
+Use these steps when a key is about to expire or stop working. **Rotate** is quicker, but it stops the old key immediately.
+
+1. [Create a key](#create-a-key) and copy it.
+2. Put the new key everywhere you use the old one: scripts, SDKs, MCP clients, and connections in tools such as n8n, Zapier and Make. Both keys work until you revoke the old one or it expires.
+3. If the old key is the default key, [make the new key the default](#change-the-default-key). If your server verifies webhook signatures, have it accept both keys first, and stop accepting the old one 15 minutes after the change.
+4. Wait until **Last used** on the old key's row stops changing, for at least as long as your least frequent job takes to run again. Then [revoke it](#revoke-a-key).
 
 ### Revoke a key
 
