@@ -594,10 +594,17 @@ async def update_browser_profile(
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Browser Profiles"],
     summary="Delete browser profile",
-    description="Delete a browser profile (soft delete)",
+    description=(
+        "Delete a browser profile (soft delete by default). Pass `permanent=true` to permanently "
+        "remove the stored browser data and database row, including for profiles that are already "
+        "soft-deleted; if storage removal fails, the request fails without removing the row so it "
+        "can be retried. On versioned object storage buckets, permanent delete removes the current "
+        "object while prior versions remain governed by bucket lifecycle rules."
+    ),
     responses={
         204: {"description": "Successfully deleted browser profile"},
         404: {"description": "Browser profile not found"},
+        500: {"description": "Failed to delete stored browser profile data during permanent delete"},
     },
     openapi_extra={
         "x-fern-sdk-method-name": "delete_browser_profile",
@@ -622,6 +629,13 @@ async def delete_browser_profile(
         description="The ID of the browser profile to delete. browser_profile_id starts with `bp_`",
         examples=["bp_123456"],
     ),
+    permanent: bool = Query(
+        default=False,
+        description=(
+            "Permanently delete both stored browser data and the profile row (also works on already "
+            "soft-deleted profiles). Fails without deleting the row if storage removal fails."
+        ),
+    ),
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> None:
     """Delete a browser profile for the current organization."""
@@ -630,7 +644,58 @@ async def delete_browser_profile(
         "Deleting browser profile",
         organization_id=organization_id,
         browser_profile_id=profile_id,
+        permanent=permanent,
     )
+
+    if permanent:
+        existing = await app.DATABASE.browser_sessions.get_browser_profile(
+            profile_id=profile_id,
+            organization_id=organization_id,
+            include_deleted=True,
+        )
+        if existing is None:
+            LOG.warning(
+                "Browser profile not found for permanent deletion",
+                organization_id=organization_id,
+                browser_profile_id=profile_id,
+            )
+            raise BrowserProfileNotFound(profile_id=profile_id, organization_id=organization_id)
+
+        try:
+            await app.STORAGE.delete_browser_profile(
+                organization_id=organization_id,
+                profile_id=profile_id,
+                hard_delete=True,
+            )
+        except Exception as exc:
+            LOG.exception(
+                "Failed to delete browser profile blob during permanent delete",
+                organization_id=organization_id,
+                browser_profile_id=profile_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to delete stored browser profile data for {profile_id}",
+            ) from exc
+
+        cleared_credential_ids = await app.DATABASE.browser_sessions.hard_delete_browser_profile(
+            profile_id=profile_id,
+            organization_id=organization_id,
+        )
+        if cleared_credential_ids:
+            LOG.info(
+                "Detached credentials from permanently deleted browser profile",
+                organization_id=organization_id,
+                browser_profile_id=profile_id,
+                credential_ids=cleared_credential_ids,
+            )
+
+        LOG.info(
+            "Permanently deleted browser profile",
+            organization_id=organization_id,
+            browser_profile_id=profile_id,
+        )
+        return
 
     try:
         # Soft-delete and credential-detach happen in one transaction (see the repo method), so a dangling
