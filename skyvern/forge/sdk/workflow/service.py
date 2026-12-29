@@ -4625,7 +4625,7 @@ class WorkflowService:
                     continue
                 url_map[artifact.artifact_id] = url
                 if artifact.artifact_id in download_id_set:
-                    filename = artifact.download_filename or artifact_filename_from_uri(artifact.uri)
+                    filename = artifact_filename_from_uri(artifact.uri)
                     fileinfo_map[artifact.artifact_id] = FileInfo(
                         url=url,
                         checksum=artifact.checksum,

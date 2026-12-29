@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "http";
+import { isIP } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 import handler from "serve-handler";
@@ -69,6 +70,16 @@ function resolvePostHogRuntimeConfig(env = process.env) {
   };
 }
 
+// Same values as Vite's server.allowedHosts: `.example.com` also covers its subdomains.
+// A name that doesn't parse stays in the list, so a mistyped setting never counts as "not set".
+function resolveAllowedHosts(env = process.env) {
+  return (env.VITE_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean)
+    .map((name) => parseHost(name)?.hostname ?? name);
+}
+
 function isLoopbackUrl(value) {
   try {
     return LOOPBACK_HOSTNAMES.has(new URL(value).hostname);
@@ -135,6 +146,7 @@ function resolveLocalServerConfiguration({
     organizationApiKey: resolveOrganizationApiKey(env),
     oidcConfig: resolveOidcRuntimeConfig(env),
     postHogConfig: resolvePostHogRuntimeConfig(env),
+    allowedHosts: resolveAllowedHosts(env),
   };
 }
 
@@ -223,22 +235,55 @@ function getCookie(request, name) {
   return null;
 }
 
-function getRequestHost(request) {
-  const host = request.headers.host;
+function parseHost(host) {
   if (!host) {
     return null;
   }
   try {
-    return new URL(`http://${host}`).host;
+    return new URL(`http://${host}`);
   } catch {
     return null;
   }
 }
 
+// localhost and an IP address can only mean this server. A name can also belong to another website.
+function isAllowedHostname(hostname, allowedHosts) {
+  return (
+    isIP(hostname.replace(/^\[|\]$/g, "")) !== 0 ||
+    [".localhost", ...allowedHosts].some((allowed) =>
+      allowed.startsWith(".")
+        ? `.${hostname}`.endsWith(allowed)
+        : hostname === allowed,
+    )
+  );
+}
+
+// Until VITE_ALLOWED_HOSTS is set, every name works, so an existing install keeps its own name after an update.
+function createHostCheck({ allowedHosts, logger }) {
+  let hasWarned = false;
+  return (request) => {
+    const hostname = parseHost(request.headers.host)?.hostname;
+    if (hostname && isAllowedHostname(hostname, allowedHosts)) {
+      return true;
+    }
+    if (allowedHosts.length > 0) {
+      return false;
+    }
+    if (hostname && !hasWarned) {
+      hasWarned = true;
+      logger.warn(
+        `A browser opened this server as ${hostname}. Set VITE_ALLOWED_HOSTS to the names you use, ` +
+          "separated by commas, and the server starts UI sessions under no other name.",
+      );
+    }
+    return true;
+  };
+}
+
 // Hosts, not full origins: a TLS-terminating proxy that forwards plain HTTP without
 // x-forwarded-proto makes every same-origin request look like a scheme mismatch.
 function hasCrossSiteSignal(request) {
-  const requestHost = getRequestHost(request);
+  const requestHost = parseHost(request.headers.host)?.host;
   for (const header of [request.headers.origin, request.headers.referer]) {
     if (!header) {
       continue;
@@ -474,6 +519,7 @@ function createLocalServer({
   organizationApiKey = resolveOrganizationApiKey(env),
   oidcConfig = resolveOidcRuntimeConfig(env),
   postHogConfig = resolvePostHogRuntimeConfig(env),
+  allowedHosts = resolveAllowedHosts(env),
   fetchImpl = fetch,
   logger = console,
   requestTimeoutMs = UI_SESSION_REQUEST_TIMEOUT_MS,
@@ -490,6 +536,7 @@ function createLocalServer({
   });
   const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
   const servePostHogRuntimeConfig = createRuntimeConfigHandler(postHogConfig);
+  const acceptsHost = createHostCheck({ allowedHosts, logger });
 
   return createServer(async (request, response) => {
     const requestUrl = new URL(request.url || "/", "http://localhost");
@@ -502,6 +549,12 @@ function createLocalServer({
       return;
     }
     if (requestUrl.pathname === "/ui-session") {
+      if (!acceptsHost(request)) {
+        sendJson(response, 403, {
+          detail: `The UI server does not accept the host name ${request.headers.host}. Add it to VITE_ALLOWED_HOSTS on the UI server.`,
+        });
+        return;
+      }
       await serveUiSession(request, response);
       return;
     }
@@ -520,8 +573,13 @@ function createLocalServer({
 }
 
 function startLocalServer() {
-  const { apiBaseUrl, organizationApiKey, oidcConfig, postHogConfig } =
-    resolveLocalServerConfiguration();
+  const {
+    apiBaseUrl,
+    organizationApiKey,
+    oidcConfig,
+    postHogConfig,
+    allowedHosts,
+  } = resolveLocalServerConfiguration();
   if (organizationApiKey) {
     console.log("UI session minting is configured");
   } else {
@@ -532,6 +590,7 @@ function startLocalServer() {
     organizationApiKey,
     oidcConfig,
     postHogConfig,
+    allowedHosts,
   });
   server.listen(8080, async () => {
     console.log("Running at http://localhost:8080");
@@ -557,6 +616,7 @@ export {
   createUiSessionHandler,
   createUiSessionNonceManager,
   issueUiSessionNonceCookie,
+  resolveAllowedHosts,
   resolveLocalServerConfiguration,
   resolveOidcRuntimeConfig,
   resolvePostHogRuntimeConfig,

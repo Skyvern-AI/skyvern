@@ -321,7 +321,7 @@ Only organization admins can add an Outlook trigger.
 |---|---|
 | **Name** | Optional |
 | **Connected account** | The connected Outlook account to watch |
-| **Folder** | The Outlook folder to watch, by its name or its path, such as `Inbox/Invoices`. Left blank, it is the inbox. Drafts, Outbox, Sent Items, Deleted Items and Junk Email can't be watched. |
+| **Folder** | The Outlook folder to watch, by its name or its path, such as `Inbox/Invoices`. Left blank, it is the inbox. Drafts, Outbox, Sent Items, Deleted Items, Junk Email and the folders in them can't be watched. |
 | **From contains**, **Subject contains** | Only emails whose sender or subject contains this text, ignoring case. It is one piece of text, not a list: to watch several senders, add a trigger for each. |
 | **Only emails with attachments**, **Unread only** | Off by default |
 | **Skip category** | Emails that have this Outlook category start no run |
@@ -335,6 +335,7 @@ The trigger fills an input named `email` with the whole email. Blocks read its f
 - An email that a Skyvern **Send email** step sent from the watched mailbox is skipped, so an agent that emails its own inbox doesn't start itself again. To have one agent start another, use an **Agent Trigger** block.
 - Turning it off and on again skips the email that arrived while it was off. After you reconnect an account that lost its access, the trigger goes on from where it stopped, so the email of that time still starts its runs.
 - If you delete the watched folder and make a new one with the same name, turn the trigger off and on again.
+- If you rename the watched folder, the trigger goes on. To change the trigger or turn it on again after that, delete it and add it again with the new name.
 - The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
 - With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
 

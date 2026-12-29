@@ -104,7 +104,7 @@ Leave `DATABASE_STRING` in `docker-compose.yml`. The value in `.env.example` poi
 
 If you have the CLI installed, `skyvern quickstart --docker-compose` from the repo folder creates the env files, asks for your LLM key, and runs `docker compose up -d` for you.
 
-To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
+To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. Set `VITE_ALLOWED_HOSTS` to the host names under which people open the web app, separated by commas, and the UI server starts no session under any other name. If your proxy replaces the `Host` header, list the name it sends. `localhost` and IP addresses always work. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
 
 The web app loads screenshots and recordings from the artifact server on port 9090. Docker Compose opens that port on the server itself only, which is enough for a proxy that runs directly on the server. If browsers on other machines or a proxy in another container open port 9090, set `ARTIFACT_BIND_ADDRESS=0.0.0.0` in `.env` and run `docker compose up -d`. If people open the web app under a domain name or through a proxy, set `ARTIFACT_ALLOWED_ORIGIN` in `skyvern-frontend/.env` to its address, such as `https://skyvern.example.com`. Without it, logs don't load. If you run the web app from a source checkout, export these two variables in the shell that starts it.
 
@@ -150,6 +150,8 @@ VITE_ARTIFACT_API_BASE_URL=https://skyvern.example.com
 # The UI server calls the API directly, because it can't pass the proxy's login.
 # On Kubernetes, use http://skyvern-backend:8000/api/v1
 SKYVERN_API_BASE_URL=http://skyvern:8000/api/v1
+# The host names under which people open the web app, separated by commas
+VITE_ALLOWED_HOSTS=skyvern.example.com
 ```
 
 Scripts and SDK clients send the API key in the `x-api-key` header and can't complete a login page. Let them reach port 8000 directly, over your private network only.

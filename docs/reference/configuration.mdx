@@ -990,7 +990,7 @@ The manifests in [`kubernetes-deployment/`](https://github.com/Skyvern-AI/skyver
 | File | Set |
 |---|---|
 | `backend/backend-secrets.yaml` | The same variables as `.env`: LLM provider, `DATABASE_STRING`, `BROWSER_TYPE` |
-| `frontend/frontend-secrets.yaml` | `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, `VITE_ARTIFACT_API_BASE_URL`, `VITE_SKYVERN_API_KEY` (empty on first deploy), `VITE_ENABLE_LOG_ARTIFACTS`, `VITE_ENABLE_CODE_BLOCK` |
+| `frontend/frontend-secrets.yaml` | `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, `VITE_ARTIFACT_API_BASE_URL`, `VITE_ALLOWED_HOSTS` (your host name), `VITE_SKYVERN_API_KEY` (empty on first deploy), `VITE_ENABLE_LOG_ARTIFACTS`, `VITE_ENABLE_CODE_BLOCK` |
 | `ingress.yaml` | Your host name and TLS |
 
 After `./k8s-deploy.sh`, wait for the backend pod to show `1/1` (migrations take 1–2 minutes), then read the API key and give it to the UI:

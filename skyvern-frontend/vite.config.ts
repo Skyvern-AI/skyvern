@@ -9,6 +9,7 @@ import {
   createUiSessionHandler,
   createUiSessionNonceManager,
   issueUiSessionNonceCookie,
+  resolveAllowedHosts,
   resolveOidcRuntimeConfig,
   resolveOrganizationApiKey,
   resolvePostHogRuntimeConfig,
@@ -113,9 +114,7 @@ export default defineConfig(({ mode }) => {
 
     server: {
       port: devPort,
-      allowedHosts: process.env.VITE_ALLOWED_HOSTS
-        ? process.env.VITE_ALLOWED_HOSTS.split(",")
-        : [],
+      allowedHosts: resolveAllowedHosts(env),
     },
 
     preview: {

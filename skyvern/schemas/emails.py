@@ -14,7 +14,8 @@ OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "outlook_trigger_email_unavailabl
 
 class OutlookTriggerEmail(NamedTuple):
     message_id: str
-    folder: str
+    # The ID of the folder in which the trigger found the email, or a well-known name such as `inbox`.
+    folder_id: str
     counts_only: bool
 
 
