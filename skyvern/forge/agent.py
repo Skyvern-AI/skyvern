@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Concatenate, Literal, NamedTuple, ParamSpec, Sequence, Tuple, cast
+from urllib.parse import urlparse
 
 import pyotp
 import structlog
@@ -3576,13 +3577,22 @@ class ForgeAgent:
             start_tab_closed = start_page is None and get_browser_connection_loss(browser_state) is None
         if start_page is None and not start_tab_closed:
             start_page = await browser_state.must_get_working_page()
-        # A block's url is either backfilled from this page or one its runner already opened. A bare
-        # task's start URL is what its caller asked for, so it stays a destination.
+        # For a block without a url, task.url is the page's address when the task was created. It can change before the
+        # block starts, such as when a bot check drops its token, and an outdated address reads as somewhere to go.
+        starting_url = task.url
+        if (
+            task_block is not None
+            and not task_block.url
+            and start_page is not None
+            and urlparse(start_page.url).scheme in ("http", "https")
+        ):
+            starting_url = start_page.url
+        # A bare task's start URL is what its caller asked for, so it stays a destination.
         starting_url_is_current = (
             task_block is not None
-            and task.url is not None
+            and starting_url is not None
             and start_page is not None
-            and canonical_url(start_page.url) == canonical_url(task.url)
+            and canonical_url(start_page.url) == canonical_url(starting_url)
         )
 
         async def _page_provider() -> Any:
@@ -4947,7 +4957,7 @@ class ForgeAgent:
                 llm_caller=llm_caller,
                 goal=goal,
                 parameters=parameters,
-                starting_url=task.url,
+                starting_url=starting_url,
                 starting_url_is_current=starting_url_is_current,
                 starting_url_from_page=starting_url_is_current and task_block is not None and not task_block.url,
                 starting_url_given=task_block is None or bool(task_block.url),
