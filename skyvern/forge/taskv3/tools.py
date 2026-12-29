@@ -221,6 +221,7 @@ from skyvern.webeye.frame_documents import (
     ensure_frame_document_recorder,
     save_frame_document,
 )
+from skyvern.webeye.internal_address_rules import RefusedNavigation, refused_navigation
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.native_downloads import (
     NativeDownloadAttempt,
@@ -235,6 +236,7 @@ from skyvern.webeye.navigation import (
     read_download_navigation_target,
     record_task_nav_error_code,
     redact_url_secrets,
+    refusal_that_ended,
 )
 from skyvern.webeye.redacted_screen_mask import cover_before_picture
 from skyvern.webeye.session_downloads import SessionDownloadWatch
@@ -18085,8 +18087,8 @@ def build_browser_tools(
     _call_page: list[Any] = []
     _call_tabs: list[Any] = []
     _told_tabs: list[Any] = []
-    # The refused certificates a result has named to the model.
-    _told_refusals: list[certificate_retry.Refusal] = []
+    # The refused certificates and addresses a result has named to the model.
+    _told_refusals: list[certificate_retry.Refusal | RefusedNavigation] = []
     # Original selector -> the one a handler actually acts on, recorded only where a handler rewrites
     # it: a bare `#id` that names a shadow HOST resolves to the mirrored control inside the root, and
     # the driver then waits on THAT element. The guard only sees the original, so without this the
@@ -19891,9 +19893,16 @@ def build_browser_tools(
 
     async def _load_refused_page_again(page: Any, result: ToolResult, whose: str) -> ToolResult:
         """Load a page that the browser refused for its certificate once more through another exit, and say so in
-        `result`."""
+        `result`. For a page whose address Skyvern's own check refused, only say so."""
         if _page_is_closed(page) or _PASSIVE_READ.get():
             return result
+        if page.url.startswith("chrome-error:") and (refused := refused_navigation(page)) is not None:
+            if refused in _told_refusals:
+                return result
+            _told_refusals.append(refused)
+            line = f"Skyvern's address check refused {whose} address, {driver_error_detail(refused.address, None)}: "
+            line += "this server does not allow it."
+            return dataclasses.replace(result, content=f"{result.content}\n{line}")
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
         refusal = await certificate_retry.reload_refused_page(page, place="agent_page", timeout=commit_timeout_ms)
         if refusal is None or refusal in _told_refusals:
@@ -28597,6 +28606,7 @@ def build_browser_tools(
         # one wait_until="load" attempt spends the whole ceiling and reports nothing about the page;
         # here the wait is bounded by the readiness budget and what it reached is reported either way.
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
+        began = time.monotonic()
         try:
             response = await certificate_retry.goto(
                 page, url, place="agent_navigate", timeout=commit_timeout_ms, wait_until="commit"
@@ -28621,6 +28631,13 @@ def build_browser_tools(
             # that was never a ref is reduced to scheme and host instead — the driver names it whole,
             # query string included, and the model's own argument is already echoed above.
             detail = driver_error_detail(str(exc), requested if from_ref else None)
+            if refused := refusal_that_ended(exc, page, began):
+                _told_refusals.append(refused)
+                refused_address = driver_error_detail(refused.address, requested if from_ref else None)
+                detail = (
+                    f"{detail.rstrip()}\nThe navigation led to {refused_address}, which Skyvern's address check refused: "
+                    "this server does not allow that address."
+                )
             failure: dict[str, Any] = {}
             if nav_error_code is not None:
                 failure["nav_error_code"] = nav_error_code

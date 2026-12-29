@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -39,6 +39,7 @@ from skyvern.utils.url_validators import (
     classify_host,
     host_has_no_address_record,
 )
+from skyvern.webeye.internal_address_rules import RefusedNavigation, refused_navigation
 from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 
 if TYPE_CHECKING:
@@ -55,6 +56,7 @@ PROXY_POLICY_REFUSAL_MESSAGE = (
     "The proxy provider refused this domain. The run could not reach it through the selected proxy."
 )
 
+_LoadT = TypeVar("_LoadT")
 NavigateFunc = Callable[[str], Awaitable[object]]
 SettleFunc = Callable[[], Awaitable[None]]
 SleepFunc = Callable[[float], Awaitable[None]]
@@ -66,6 +68,9 @@ _NON_NAVIGATIONAL_TARGETS = frozenset({"", "about:blank"})
 # Defensive bound on the redirect walk. Browsers cap redirect chains well below this, so it
 # only guards against a pathological/cyclic ``redirected_from`` link, not real navigation.
 _MAX_REDIRECT_HOPS = 100
+
+_INTERRUPTED_RETRY_SECONDS = 5.0
+_INTERRUPTED_PAUSE_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -726,6 +731,46 @@ async def revalidate_redirect_chain(
         raise
 
 
+def refusal_that_ended(error: Exception, opener: Page | Frame | None, since: float) -> RefusedNavigation | None:
+    """How Skyvern's own rules ended the load of ``opener`` that began at ``since`` and raised ``error``. None when
+    something else ended it. An ad blocker gives the same code."""
+    if driver_nav_error_code(str(error)) != "net::ERR_BLOCKED_BY_CLIENT":
+        return None
+    return refused_navigation(opener, since)
+
+
+async def explain_refused_redirect(
+    load: Awaitable[_LoadT], validate: Callable[[str], object], opener: Page | Frame | None
+) -> _LoadT:
+    """Await ``load``, a navigation of ``opener``. When the browser itself refused a redirect in it, raise what
+    ``validate`` raises for that address, as ``revalidate_redirect_chain`` does after a load, instead of the driver's
+    bare error code."""
+    began = time.monotonic()
+    try:
+        return await load
+    except Exception as error:
+        refused = refusal_that_ended(error, opener, began)
+        if refused is not None:
+            await asyncio.to_thread(validate, refused.address)
+        raise
+
+
+async def goto_despite_interruption(
+    page: Page, url: str, *, timeout: float, is_wanted: Callable[[], bool] = lambda: True
+) -> Response | None:
+    """``page.goto`` that starts over while another navigation cuts in. Chrome's own error page does that right after a
+    load that failed. ``is_wanted`` is False once the caller no longer needs the move."""
+    give_up_at = time.monotonic() + _INTERRUPTED_RETRY_SECONDS
+    while is_wanted():
+        try:
+            return await page.goto(url, timeout=timeout)
+        except Exception as error:
+            if "interrupted by another navigation" not in str(error) or time.monotonic() >= give_up_at:
+                raise
+            await asyncio.sleep(_INTERRUPTED_PAUSE_SECONDS)
+    return None
+
+
 async def _revalidate_navigation_response(response: object) -> None:
     await revalidate_redirect_chain(response, validate_navigation_destination)
 
@@ -951,7 +996,7 @@ async def navigate_with_retry(
     log_url: str | None = None,
     stop_retrying: Callable[[], bool] | None = None,
     download_started: Callable[[], bool] | None = None,
-    browser_context: BrowserContext | None = None,
+    page: Page | None = None,
 ) -> int | None:
     # Returns the final navigation response's HTTP status, or None when the navigation produced no
     # response object. Task V3 reports it to the model as a starting-page fact.
@@ -994,7 +1039,7 @@ async def navigate_with_retry(
         try:
             start_wall = time.time()
             start_time = time.monotonic()
-            response = await navigate(strategy)
+            response = await explain_refused_redirect(navigate(strategy), validate_navigation_destination, page)
             # Revalidate the followed redirect chain: page.goto follows redirects at the network
             # layer, so a public entry point can still land on an internal host (SKY-13112).
             await _revalidate_navigation_response(response)
@@ -1066,7 +1111,7 @@ async def navigate_with_retry(
                         nav_error_code=driver_nav_error_code(error_str),
                     ) from (None if redacting else error)
 
-                if await _proxy_policy_refused_navigation(url, error_str, start_wall, browser_context):
+                if await _proxy_policy_refused_navigation(url, error_str, start_wall, getattr(page, "context", None)):
                     raise FailedToNavigateToUrl(
                         url="<redacted>",
                         error_message=f"{PROXY_POLICY_REFUSAL_MESSAGE} net::ERR_TUNNEL_CONNECTION_FAILED",

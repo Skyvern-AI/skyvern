@@ -22,6 +22,7 @@ from playwright.async_api import (
 from skyvern.config import settings
 from skyvern.constants import SKYVERN_ID_ATTR
 from skyvern.exceptions import (
+    BlockedHost,
     ElementIsNotLabel,
     ElementOutOfCurrentViewport,
     FailToOpenLink,
@@ -56,7 +57,7 @@ from skyvern.webeye.dom_inspection import (
     read_resolved_anchor_href,
     read_whether_link_or_button,
 )
-from skyvern.webeye.navigation import revalidate_redirect_chain
+from skyvern.webeye.navigation import explain_refused_redirect, revalidate_redirect_chain
 from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import IncrementalScrapePage, trim_element
@@ -835,7 +836,11 @@ class SkyvernElement:
             element_id=self.get_id(),
         )
         try:
-            response = await frame.goto(resolved, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+            response = await explain_refused_redirect(
+                frame.goto(resolved, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, frame
+            )
+        except BlockedHost:
+            raise
         except Exception as e:
             error = str(e)
             # Same exceptions ``navigate_to_a_href`` treats as effective
@@ -1733,7 +1738,11 @@ class SkyvernElement:
             current_url=origin_url,
         )
         try:
-            response = await page.goto(href, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+            response = await explain_refused_redirect(
+                page.goto(href, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+            )
+        except BlockedHost:
+            raise
         except Exception as e:
             # some cases use this method to download a file. but it will be redirected away soon
             # and agent will run into ABORTED error.

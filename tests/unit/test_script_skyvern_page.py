@@ -3412,7 +3412,7 @@ class TestScriptSkyvernPageMagicLink:
         original_navigate = module.navigate_with_retry
 
         async def capture_navigation(**kwargs: Any) -> Any:
-            browser_contexts.append(kwargs["browser_context"])
+            browser_contexts.append(kwargs["page"].context)
             return await original_navigate(**kwargs)
 
         monkeypatch.setattr(module, "navigate_with_retry", capture_navigation)

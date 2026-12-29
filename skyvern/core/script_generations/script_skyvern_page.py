@@ -86,6 +86,7 @@ from skyvern.webeye.browser_state import BrowserState, get_browser_connection_lo
 from skyvern.webeye.native_downloads import new_downloads
 from skyvern.webeye.navigation import (
     default_navigation_settle,
+    explain_refused_redirect,
     navigate_with_retry,
     redact_url_secrets,
     revalidate_redirect_chain,
@@ -1198,7 +1199,11 @@ class ScriptSkyvernPage(SkyvernPage):
                 )
                 break
             try:
-                response = await certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs)
+                response = await explain_refused_redirect(
+                    certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs),
+                    validate_fetch_url,
+                    self.page,
+                )
                 if settings.ENABLE_URL_VALIDATION:
                     await revalidate_redirect_chain(response, validate_fetch_url, self.page.goto)
                 await _get_scraped_page(self)._browser_state.record_navigation_result(None, url=url)
@@ -1287,7 +1292,7 @@ class ScriptSkyvernPage(SkyvernPage):
             settle=default_navigation_settle,
             log_url=redact_url_secrets(polled.value),
             stop_retrying=lambda: get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None,
-            browser_context=getattr(self.page, "context", None),
+            page=self.page,
         )
 
     @action_wrap(ActionType.SOLVE_CAPTCHA)

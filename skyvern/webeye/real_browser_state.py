@@ -1321,7 +1321,7 @@ class RealBrowserState(BrowserState):
                 download_started=lambda: _navigation_started_download(
                     browser_context, page, downloads_before, navigation_urls
                 ),
-                browser_context=page.context,
+                page=page,
             )
         except NavigationStartedDownload:
             # The server answered with a file, so the address and proxy worked.

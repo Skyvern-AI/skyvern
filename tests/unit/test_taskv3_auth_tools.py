@@ -671,7 +671,7 @@ async def test_lookup_error_streak_resets_on_a_usable_answer_that_is_not_a_deliv
     with capture_logs() as logs:
         assert "lookup failed" in (await handlers["get_verification_code"]({})).content
         assert (await handlers["get_verification_code"]({})).content == auth_tools._MAGIC_LINK_REDIRECT
-        assert "failed to open" in (await handlers["open_verification_link"]({})).content
+        assert "did not finish opening" in (await handlers["open_verification_link"]({})).content
         assert "lookup failed" in (await handlers["get_verification_code"]({})).content
     assert [e for e in logs if e.get("event") == "task_v3 verification source failed"] == []
     assert await state.block_finish("completed") is None
@@ -692,8 +692,9 @@ async def test_open_verification_link_failure_after_a_possible_sign_in_keeps_com
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     # A goto that raised after a cookie landed (a load timeout, a download-triggering landing, a later
-    # hop refused) may already have signed in; the model is told to observe, so the gate must not
-    # pre-empt the completed verdict it may find. An unreadable jar fails open the same way.
+    # hop refused) may already have signed in; the model is told what is left of the sign-in, never to
+    # give up, so the gate must not pre-empt the completed verdict it may find. An unreadable jar fails
+    # open the same way.
     monkeypatch.setattr(
         auth_tools,
         "settings",
@@ -705,36 +706,38 @@ async def test_open_verification_link_failure_after_a_possible_sign_in_keeps_com
     if failure == "goto_error_after_cookie":
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=RuntimeError("Download is starting"), cookie_on_goto_error=True)
-        expected = "if it did not sign in"
+        expected = ["opening: RuntimeError.", '"sess"']
     elif failure == "url_moved_no_cookie":
         # A fragment-token SPA sign-in keeps its session in storage, not a cookie.
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=TimeoutError("load"), url_after_goto_error="https://app.test/home#token=abc")
-        expected = "if it did not sign in"
+        expected = ["opening: TimeoutError.", "No cookie is new or changed"]
     elif failure == "response_seen_same_url":
         # The link redirected back to the page it came from and refreshed the existing server session.
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=TimeoutError("load"))
         page.response_on_goto_error = True
-        expected = "if it did not sign in"
+        expected = ["opening: TimeoutError.", "No cookie is new or changed"]
     elif failure == "cookies_unreadable":
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=RuntimeError("net::ERR_CONNECTION_REFUSED"))
         page.context = SimpleNamespace(cookies=AsyncMock(side_effect=RuntimeError("page closed")))
-        expected = "if it did not sign in"
+        expected = ["opening: net::ERR_CONNECTION_REFUSED.", "cookies could not be read"]
     else:
         monkeypatch.setattr(
-            auth_tools, "revalidate_redirect_chain", AsyncMock(side_effect=BlockedHost("tracker.example"))
+            auth_tools, "revalidate_redirect_chain", AsyncMock(side_effect=[BlockedHost("tracker.example"), None])
         )
         page = _FakePage()
-        expected = auth_tools._LATER_HOP_REFUSED
+        expected = ["opening: it led to an address that is not allowed here.", '"sess"']
     task = _task(totp_verification_url="https://totp.example")
     state = auth_tools.VerificationState(task=task)
     tools, _ = auth_tools.build_auth_tools(task, _provider(page), state=state)
     handler = {t.name: t.handler for t in tools}["open_verification_link"]
 
     result = await handler({})
-    assert result.status == "error" and expected in result.content
+    assert result.status == "error" and "may have signed in" in result.content
+    assert all(part in result.content for part in [*expected, "the tab is now at https://app.test/login."])
+    assert "failed" not in result.content and "abc" not in result.content
     assert await state.block_finish("completed") is None
 
 
@@ -1404,7 +1407,7 @@ async def test_open_verification_link_navigation_failure_restores_the_page_and_s
             retry = await handlers["open_verification_link"]({})
     finally:
         skyvern_context.reset()
-    assert result.status == "error" and "failed to open the sign-in link" in result.content
+    assert result.status == "error" and "did not finish opening: net::ERR_FAILED." in result.content
     assert result.data == {"page_state_changed": True}
     assert page.goto_calls[:2] == [_LINK, "https://app.test/login"]
     assert retry.status == "ok"
@@ -1475,8 +1478,9 @@ async def test_open_verification_link_refuses_a_redirect_hop_that_lands_on_a_blo
     # The real helper resets the tab to about:blank before re-raising, so the run is left staring at a
     # blank page unless the tool puts it back.
     async def _refuse_chain(*_a: Any, **_k: Any) -> None:
-        page.url = "about:blank"
-        raise BlockedHost(host="internal.example.test")
+        if page.url == _LINK:
+            page.url = "about:blank"
+            raise BlockedHost(host="internal.example.test")
 
     monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", _refuse_chain)
     page = _FakePage()
@@ -1486,7 +1490,8 @@ async def test_open_verification_link_refuses_a_redirect_hop_that_lands_on_a_blo
             result = await _link_tools(page)["open_verification_link"]({})
     finally:
         skyvern_context.reset()
-    assert result.status == "error" and "refused" in result.content
+    assert result.status == "error" and "not allowed here" in result.content
+    assert "the tab is now at https://app.test/login." in result.content
     assert result.data == {"page_state_changed": True}
     assert page.goto_calls == [_LINK, "https://app.test/login"]
     for leak in (_LINK, _LINK_TOKEN, "example.test"):
