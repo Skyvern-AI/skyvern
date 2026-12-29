@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1704,6 +1705,7 @@ async def _fallback_to_ai_run(
     workflow_run_block_id: str | None = None,
     login_label: str | None = None,
     script_render: ScriptRender | None = None,
+    dialogs_since: float | None = None,
 ) -> BlockStatus | None:
     context = skyvern_context.current()
     if not (
@@ -1936,6 +1938,7 @@ async def _fallback_to_ai_run(
             # The dispatch gate reads the engine PARAM, not task_block.engine — without this the
             # inherited engine is inert and every fallback runs the default.
             engine=engine,
+            dialogs_since=dialogs_since,
         )
 
         # update workflow run to indicate that there's a script run
@@ -2442,6 +2445,7 @@ async def run_task(
     context: skyvern_context.SkyvernContext | None = None
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
+        dialogs_since = time.monotonic()
         # Auto-create workflow block run and task if workflow_run_id is available.
         # Use `label` (the workflow block label) for the block run so the
         # framework can match it, and `cache_key` to look up the cached function.
@@ -2490,6 +2494,7 @@ async def run_task(
         except Exception as e:
             LOG.warning("Failed to run task block. Falling back to AI run.", exc_info=True)
             fallback_status = await _fallback_to_ai_run(
+                dialogs_since=dialogs_since,
                 script_render=script_render,
                 block_type=BlockType.NAVIGATION,
                 cache_key=cache_key,
@@ -2666,6 +2671,7 @@ async def download(
     context: skyvern_context.SkyvernContext | None
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
+        dialogs_since = time.monotonic()
         # Auto-create workflow block run and task if workflow_run_id is available
         workflow_run_block_id, task_id, step_id = await _create_workflow_block_run_and_task(
             block_type=BlockType.FILE_DOWNLOAD,
@@ -3135,6 +3141,7 @@ async def download(
                     continue
                 fallback_file_signatures_before[file_path] = (file_stat.st_mtime_ns, file_stat.st_size)
             fallback_status = await _fallback_to_ai_run(
+                dialogs_since=dialogs_since,
                 script_render=script_render,
                 block_type=BlockType.FILE_DOWNLOAD,
                 cache_key=cache_key,
@@ -3257,6 +3264,7 @@ async def action(
     cached_fn = script_run_context_manager.get_cached_fn(cache_key)
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
+        dialogs_since = time.monotonic()
         # Auto-create workflow block run and task if workflow_run_id is available
         workflow_run_block_id, task_id, step_id = await _create_workflow_block_run_and_task(
             block_type=BlockType.ACTION,
@@ -3294,6 +3302,7 @@ async def action(
         except Exception as e:
             LOG.warning("Failed to run action block. Falling back to AI run.", exc_info=True)
             fallback_status = await _fallback_to_ai_run(
+                dialogs_since=dialogs_since,
                 script_render=script_render,
                 block_type=BlockType.ACTION,
                 cache_key=cache_key,
@@ -3359,6 +3368,7 @@ async def login(
     authored_label = label if label is not None else cache_key
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
+        dialogs_since = time.monotonic()
         # Auto-create workflow block run and task if workflow_run_id is available
         # render template with label
         prompt, script_render = _render_once_for_script(prompt, cache_key) if prompt else (prompt, None)
@@ -3404,6 +3414,7 @@ async def login(
         except Exception as e:
             LOG.exception("Failed to run login block")
             fallback_status = await _fallback_to_ai_run(
+                dialogs_since=dialogs_since,
                 script_render=script_render,
                 block_type=BlockType.LOGIN,
                 cache_key=cache_key,

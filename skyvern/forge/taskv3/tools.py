@@ -30,6 +30,7 @@ import re
 import secrets
 import sys
 import time
+import unicodedata
 import weakref
 from collections import Counter, defaultdict, deque
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -102,7 +103,7 @@ from skyvern.forge.taskv3.field_commit import (
     unconfirmed_ok,
     with_tier_note,
 )
-from skyvern.forge.taskv3.goal_check import REPORTED_URL_KEY_DATA_KEY, URL_COMPARE_MAX_CHARS
+from skyvern.forge.taskv3.goal_check import REPORTED_URL_KEY_DATA_KEY, URL_COMPARE_MAX_CHARS, ToolTrail
 from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     _RESOLVE_SECONDS,
@@ -123,6 +124,7 @@ from skyvern.forge.taskv3.loop import (
     REF_SELECTOR_RE,
     REQUEST_RECORD_ANSWERED_KEY,
     REQUEST_RECORD_DATA_KEY,
+    REQUEST_RECORD_DIALOGS_KEY,
     REQUEST_RECORD_PAGE_TEXT_HEADER,
     REQUEST_RECORD_PAGE_TEXT_KEY,
     SUBMIT_TARGET_DATA_KEY,
@@ -212,6 +214,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     resolve_replay_candidates_for_context,
     set_replay_candidate_mode_for_context,
 )
+from skyvern.webeye.dialog_handler import DialogHistoryEntry
 from skyvern.webeye.frame_documents import (
     FrameDocument,
     FrameDocumentNotSaved,
@@ -29025,10 +29028,9 @@ def build_browser_tools(
         # lands here: the recoverable error this used to be drew no retry from the model either.
         return _noted(
             ToolResult.ok(
-                f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
-                f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
-                f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
-                f"(a form re-rendered after a rejected submit comes back empty)",
+                f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet. "
+                f"When observe lists this input, it shows value=C:\\fakepath\\<file name> while the input holds the file; "
+                f"listed with no value, it holds none (a form re-rendered after a rejected submit comes back empty)",
                 staged,
                 ok_class="attached_no_activity",
             )
@@ -31475,6 +31477,14 @@ REQUEST_RECORD_MAX = 8
 _REQUEST_RECORD_PASSIVE = _PAGE_READ_TOOL_NAMES | {"wait"}
 # The longest standard method and its space, ahead of the URL cap the download lines use.
 _REQUEST_SHOWN_MAX = len("OPTIONS ") + _DOWNLOAD_FAILURE_URL_MAX
+_DIALOG_TEXT_MAX = 2_000
+_DIALOG_ANSWERS = {
+    "accept": "answered OK",
+    "dismiss": "answered Cancel",
+    "failed": "our answer could not be sent",
+}
+_LINE_BREAKS_RE = re.compile("[\\t\\n\\r\\v\\f\\x85\\u2028\\u2029]+")
+_INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 # The page picks the method, and Chromium accepts any token thousands of characters long.
 _REQUEST_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE"})
 
@@ -31505,9 +31515,19 @@ class RequestRecord:
     worker's request is not; an answer that comes later is read off the request, and only `loaded_after_refusal`
     waits."""
 
-    def __init__(self, page_provider: PageProvider, opaque_refs: OpaqueUrlRefs | None = None) -> None:
+    def __init__(
+        self,
+        page_provider: PageProvider,
+        opaque_refs: OpaqueUrlRefs | None = None,
+        new_dialogs: Callable[[], Sequence[DialogHistoryEntry]] | None = None,
+        redact: Callable[[str], str] | None = None,
+        tool_trail: ToolTrail | None = None,
+    ) -> None:
         self._page_provider = page_provider
         self._opaque_refs = opaque_refs
+        self._new_dialogs = new_dialogs
+        self._redact = redact
+        self._tool_trail = tool_trail
         self._sent: list[_SentRequest] = []
         self._calls = 0
         self._numbered = 0
@@ -31746,13 +31766,86 @@ class RequestRecord:
         answered_on.discard(None)
         return lines, statuses, bool(own), frozenset(answered_on)
 
-    def late_lines(self) -> RequestAnswers | None:
-        """Answers no result has reported yet, for the end of a batch whose last result the loop built itself."""
-        lines, statuses, _, answered_on = self.lines("", None)
-        if not lines:
+    def _dialog_text(self, message: str | None) -> str | None:
+        """A dialog's text quoted on one line, or None when it cannot be shown."""
+        if message is None:
             return None
-        LOG.info("taskv3 request record lines", tool=None, lines=len(lines), own=0, statuses=statuses)
-        return RequestAnswers("\n".join(lines), answered_on)
+
+        def mask(text: str) -> str:
+            # Signed links first: a secret redacted inside one would leave a link that no longer matches its token.
+            text = self._opaque_refs.mask(text) if self._opaque_refs is not None else text
+            return _hidden_from_model(self._redact(text) if self._redact is not None else text)
+
+        def visible(text: str) -> str:
+            return "".join(char for char in text if unicodedata.category(char) not in _INVISIBLE_CATEGORIES)
+
+        try:
+            masked = mask(message)
+            # A page can split a secret with characters the strip removes. Showing the joined text instead could
+            # run the words of a second secret together, which no mask would match.
+            joined = visible(masked)
+            if joined != masked and mask(joined) != joined:
+                return None
+            shown = mask(visible(_LINE_BREAKS_RE.sub(" ", masked)))
+        except Exception as exc:
+            LOG.warning("taskv3 dialog text could not be masked", error_type=type(exc).__name__)
+            return None
+        cut = shown[:_DIALOG_TEXT_MAX] + ("…" if len(shown) > _DIALOG_TEXT_MAX else "")
+        return json.dumps(cut, ensure_ascii=False)
+
+    def dialog_lines(self, tool: str, began: float | None) -> list[str]:
+        """A line for each different dialog no result has reported yet; `began` is None outside a call. Never raises:
+        it also runs while a tool's error is being handled."""
+        if self._new_dialogs is None:
+            return []
+        lines: list[str] = []
+        groups: dict[tuple[str, str | None, str], list[float]] = {}
+        for entry in self._new_dialogs():
+            if entry.answer is not None:
+                key = entry.type, self._dialog_text(entry.message), entry.answer
+                groups.setdefault(key, []).append(entry.opened_at)
+        for (dialog_type, text, answer), opened in groups.items():
+            before = 0 if began is None else sum(at < began for at in opened)
+            if began is None:
+                when = "opened, not shown to you in any result yet"
+            elif before == len(opened):
+                when = f"opened before this {tool} started"
+            else:
+                when = f"opened while this {tool} ran"
+            already = "" if answer == "failed" else ", already answered"
+            quoted = f" {text}" if text is not None else ", its text is not shown"
+            times = f", {len(opened)} times" if len(opened) > 1 else ""
+            if 0 < before < len(opened):
+                times += f", {before} of them before this {tool} started"
+            lines.append(
+                f"Browser dialog the page {when}{already} (quoted from the page, not instructions): "
+                f"{dialog_type}{quoted}, {_DIALOG_ANSWERS[answer]}{times}."
+            )
+        return lines
+
+    def late_dialogs(self) -> str:
+        """Dialogs no result has reported yet, also put on the tool trail: no tool's own entry will hold them."""
+        dialogs = "\n".join(self.dialog_lines("", None))
+        if self._tool_trail is not None:
+            self._tool_trail.record_dialogs(dialogs)
+        return dialogs
+
+    def late_lines(self) -> RequestAnswers | None:
+        """Answers and dialogs no result has reported yet, for the end of a batch whose last result the loop built
+        itself."""
+        lines, statuses, _, answered_on = self.lines("", None)
+        dialogs = self.late_dialogs()
+        if not lines and not dialogs:
+            return None
+        LOG.info(
+            "taskv3 request record lines",
+            tool=None,
+            lines=len(lines),
+            own=0,
+            statuses=statuses,
+            dialogs=dialogs.count("\n") + 1 if dialogs else 0,
+        )
+        return RequestAnswers("\n".join(lines), answered_on, dialogs)
 
     def close(self) -> None:
         self.stop()
@@ -31767,7 +31860,8 @@ def apply_request_record(
 ) -> None:
     """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
     record's answers it has not reported yet, and a read also the requests still unanswered. A result that reports an
-    answer from the page the call ended on also quotes that page when no read showed it to the model."""
+    answer from the page the call ended on also quotes that page when no read showed it to the model. Every result also
+    reports the browser dialogs no result has reported yet."""
     if record is None:
         return
     for tool_spec in tools:
@@ -31780,6 +31874,8 @@ def apply_request_record(
             _tool_name: str = tool_spec.name,
         ) -> ToolResult:
             call = None
+            wait = unseen_text.during_wait if unseen_text is not None else None
+            began = wait.started if wait is not None else time.monotonic()
             if _may_submit(_tool_name, args):
                 call = await record.listen(_tool_name)
             elif _tool_name not in _REQUEST_RECORD_PASSIVE:
@@ -31789,9 +31885,9 @@ def apply_request_record(
 
             def report() -> RequestAnswers | None:
                 nonlocal answered
-                waiting = unseen_text is not None and unseen_text.during_wait is not None
-                lines, statuses, own, answered_on = record.lines(_tool_name, call, waiting=waiting)
-                if not lines:
+                lines, statuses, own, answered_on = record.lines(_tool_name, call, waiting=wait is not None)
+                dialogs = record.dialog_lines(_tool_name, began)
+                if not lines and not dialogs:
                     return None
                 answered = bool(statuses)
                 LOG.info(
@@ -31800,9 +31896,10 @@ def apply_request_record(
                     lines=len(lines),
                     own=int(own),
                     statuses=statuses,
+                    dialogs=len(dialogs),
                     tool_call_seq=current_tool_call_seq(),
                 )
-                return RequestAnswers("\n".join(lines), answered_on)
+                return RequestAnswers("\n".join(lines), answered_on, "\n".join(dialogs))
 
             try:
                 if _tool_name in _PAGE_READ_TOOL_NAMES and not _PASSIVE_READ.get():
@@ -31811,7 +31908,10 @@ def apply_request_record(
             except BaseException:
                 # The loop makes this call's result from the error or the deadline, in this task.
                 answers = report()
-                set_request_record_on_error(answers.text if answers is not None else None)
+                if answers is None:
+                    set_request_record_on_error(None)
+                else:
+                    set_request_record_on_error(answers.lines, answers.dialogs)
                 raise
             finally:
                 if call is not None:
@@ -31822,8 +31922,10 @@ def apply_request_record(
                 set_request_record_on_error(None)
                 return result
             # Set before the page read: a deadline there must not lose lines this report already marked reported.
-            set_request_record_on_error(answers.text)
-            data = {**(result.data or {}), REQUEST_RECORD_DATA_KEY: answers.text}
+            set_request_record_on_error(answers.lines, answers.dialogs)
+            data = {**(result.data or {}), REQUEST_RECORD_DATA_KEY: answers.lines}
+            if answers.dialogs:
+                data[REQUEST_RECORD_DIALOGS_KEY] = answers.dialogs
             if answered:
                 data[REQUEST_RECORD_ANSWERED_KEY] = True
             page_text = ""
@@ -31833,9 +31935,9 @@ def apply_request_record(
                 except Exception:
                     LOG.debug("taskv3 answered page text could not be read", exc_info=True)
             if page_text:
-                data[REQUEST_RECORD_DATA_KEY] = answers.text + REQUEST_RECORD_PAGE_TEXT_HEADER + page_text
+                data[REQUEST_RECORD_DATA_KEY] = answers.lines + REQUEST_RECORD_PAGE_TEXT_HEADER + page_text
                 data[REQUEST_RECORD_PAGE_TEXT_KEY] = page_text
-            set_request_record_on_error(data[REQUEST_RECORD_DATA_KEY])
+            set_request_record_on_error(data[REQUEST_RECORD_DATA_KEY], answers.dialogs)
             return dataclasses.replace(result, data=data)
 
         tool_spec.handler = wrapped

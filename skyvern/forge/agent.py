@@ -117,7 +117,7 @@ from skyvern.experimentation.wait_utils import get_or_create_wait_config, get_wa
 from skyvern.forge import app
 from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.async_operations import AgentPhase, AsyncOperationPool
-from skyvern.forge.computer_use_agent import execute_computer_use_agent
+from skyvern.forge.computer_use_agent import execute_computer_use_agent, redact_for_run
 from skyvern.forge.failure_classifier import (
     V3_BLANK_PAGE_REASON_CODE,
     V3_BROWSER_CONNECTION_LOST_REASON_CODE,
@@ -307,6 +307,7 @@ from skyvern.forge.taskv3.loop import (
     TurnRecord,
     UnsavedDownloads,
     UntoldDownloads,
+    dialogs_across_contexts,
     submissions_across_contexts,
 )
 from skyvern.forge.taskv3.new_account_password import with_new_account_password, with_password_record
@@ -499,6 +500,7 @@ from skyvern.webeye.computer_surface import (
     ComputerSurfaceError,
     SurfaceBrowserState,
 )
+from skyvern.webeye.dialog_handler import dialog_history
 from skyvern.webeye.dom_inspection import read_current_url
 from skyvern.webeye.native_downloads import NativeDownloadAttempt, NativeDownloads, download_identities, new_downloads
 from skyvern.webeye.navigation import StartUrlSiteError, record_task_nav_error_code
@@ -3516,6 +3518,7 @@ class ForgeAgent:
         start_url_download: StartUrlDownload | None = None,
         start_url_site_error: StartUrlSiteError | None = None,
         starting_page: StartingPage | None = None,
+        dialogs_since: float,
     ) -> tuple[Step, Task]:
         """Run a whole task via the native Task V3 tool-loop (one persistent conversation).
 
@@ -4901,6 +4904,10 @@ class ForgeAgent:
                 intercepted_submissions=submissions_across_contexts(
                     app.AGENT_FUNCTION.task_v3_intercepted_submissions, lambda: browser_state.browser_context
                 ),
+                new_dialogs=dialogs_across_contexts(
+                    dialog_history, lambda: browser_state.browser_context, dialogs_since
+                ),
+                redact_dialog_text=functools.partial(redact_for_run, task),
                 resolve_typed_text=resolve_typed_text,
                 credential_release_guard=release_guard,
                 resolve_totp_placeholder=verification_state.resolve_totp_placeholder,
@@ -5648,7 +5655,11 @@ class ForgeAgent:
         start_url_site_error: StartUrlSiteError | None = None,
         runs_task_v3: bool | None = None,
         starting_page: StartingPage | None = None,
+        # When the caller already opened the start URL, a `time.monotonic()` from before it did.
+        dialogs_since: float | None = None,
     ) -> Tuple[Step, DetailedAgentStepOutput | None, Step | None]:
+        if dialogs_since is None:
+            dialogs_since = time.monotonic()
         # set the step_id and task_id in the context
         context = skyvern_context.ensure_context()
         context.step_id = step.step_id
@@ -5889,6 +5900,7 @@ class ForgeAgent:
                         start_url_download=start_url_download,
                         start_url_site_error=start_url_site_error,
                         starting_page=starting_page,
+                        dialogs_since=dialogs_since,
                     )
                 finally:
                     # The block's turn steps share its ZIP: one storage PUT per block rather than one per turn.

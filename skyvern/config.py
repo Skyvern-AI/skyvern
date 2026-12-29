@@ -783,7 +783,7 @@ class Settings(BaseSettings):
     # On: such verdicts stand, the failed or terminated ones without settling the block's downloads.
     DISABLE_TASK_V3_FILE_LANDED_HOLD: bool = False
     # Kill switch for the hand-back of a failed or terminated Task V3 verdict made before the model was shown a
-    # request's answer. On: such verdicts stand.
+    # request's answer, and of any verdict made before it was shown a browser dialog. On: such verdicts stand.
     DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD: bool = False
     # Which browser surface the v3 loop offers: today's action tools ("off"), those plus a code
     # tool ("add"), or the code tool instead of them ("replace"). Three states rather than a boolean

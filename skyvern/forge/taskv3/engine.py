@@ -137,6 +137,7 @@ from skyvern.services.otp_service import iter_totp_from_navigation_inputs
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import approx_count_tokens, count_tokens
 from skyvern.webeye.cdp_download_interceptor import DownloadTally
+from skyvern.webeye.dialog_handler import DialogHistoryEntry
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
 from skyvern.webeye.session_downloads import SessionDownloadWatch
 
@@ -492,6 +493,9 @@ async def run_task_v3_agent_loop(
     anthropic_cache_markers: bool = False,
     # The submissions a page-level interceptor held for the run's browser context; a local read, never a page call.
     intercepted_submissions: Callable[[], Sequence[InterceptedSubmission]] | None = None,
+    # The native dialogs the block's pages opened and how they were answered, each returned once.
+    new_dialogs: Callable[[], Sequence[DialogHistoryEntry]] | None = None,
+    redact_dialog_text: Redactor | None = None,
 ) -> LoopOutcome:
     """Run one Task V3 task to completion against `page`, returning the loop outcome.
 
@@ -885,7 +889,9 @@ async def run_task_v3_agent_loop(
                 LOG.warning("taskv3 terminate premise archive flush failed", exc_info=True)
 
     loop_ended = False
-    request_record = None if page_free else RequestRecord(page_provider, refs)
+    request_record = (
+        None if page_free else RequestRecord(page_provider, refs, new_dialogs, redact_dialog_text, tool_trail)
+    )
     answers_hold = request_record is not None and await _hold_enabled(
         UNSEEN_ANSWERS_HOLD_KILL_SWITCH,
         forced_off=settings.DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD,
@@ -896,6 +902,7 @@ async def run_task_v3_agent_loop(
     finish_tool = make_finish_tool(
         unseen_text=unseen_text,
         late_request_lines=request_record.late_lines if request_record is not None and answers_hold else None,
+        late_dialogs=request_record.late_dialogs if request_record is not None and answers_hold else None,
         page_fingerprint=None if page_free else (settle_fingerprint or page_fingerprint),
         max_settle_deferrals=max_settle_deferrals,
         pending_marker=None if page_free else pending_marker,
