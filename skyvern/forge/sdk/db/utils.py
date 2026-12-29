@@ -451,10 +451,17 @@ def convert_to_task(
     return task
 
 
+def _unless_removed(address: str | None) -> str | None:
+    """A clean-up writes SCRUBBED_VALUE over an address too, and the schemas refuse that as a URL."""
+    return None if address == SCRUBBED_VALUE else address
+
+
 def convert_to_task_v2(task_v2_model: TaskV2Model, debug_enabled: bool = False) -> TaskV2:
     if debug_enabled:
         LOG.debug("Converting TaskV2Model to TaskV2", observer_cruise_id=task_v2_model.observer_cruise_id)
     task_v2_data = {column.name: getattr(task_v2_model, column.name) for column in TaskV2Model.__table__.columns}
+    task_v2_data["url"] = _unless_removed(task_v2_model.url)
+    task_v2_data["webhook_callback_url"] = _unless_removed(task_v2_model.webhook_callback_url)
     #  Deserialize proxy_location FIRST (string → GeoTarget), otherwise model_validate will fail for city/state proxy selections
     task_v2_data["proxy_location"] = deserialize_proxy_location(task_v2_model.proxy_location)
     return TaskV2.model_validate(task_v2_data)
@@ -885,7 +892,7 @@ def convert_to_workflow_run(
         retried_from_workflow_run_id=workflow_run_model.retried_from_workflow_run_id,
         fallback_attempt=workflow_run_model.fallback_attempt,
         proxy_location=deserialize_proxy_location(workflow_run_model.proxy_location),
-        webhook_callback_url=workflow_run_model.webhook_callback_url,
+        webhook_callback_url=_unless_removed(workflow_run_model.webhook_callback_url),
         webhook_failure_reason=workflow_run_model.webhook_failure_reason,
         totp_verification_url=workflow_run_model.totp_verification_url,
         totp_identifier=workflow_run_model.totp_identifier,

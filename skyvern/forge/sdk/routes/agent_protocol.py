@@ -39,7 +39,7 @@ from skyvern import analytics
 from skyvern._version import __version__
 from skyvern.analytics import get_oss_version
 from skyvern.config import settings
-from skyvern.constants import EMBER_RUN_CREATOR
+from skyvern.constants import EMBER_RUN_CREATOR, SCRUBBED_VALUE
 from skyvern.exceptions import (
     DisabledBlockExecutionError,
     MissingBrowserAddressError,
@@ -5203,6 +5203,11 @@ async def retry_workflow_run(
         workflow_parameter.key: workflow_run_parameter.value
         for workflow_parameter, workflow_run_parameter in original_workflow_run_parameter_tuples
     }
+    if SCRUBBED_VALUE in original_workflow_run_parameters.values():
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="The inputs of this run have been removed, so it can't be retried. Start a new run instead.",
+        )
     original_run_metadata = None
     try:
         original_run_metadata = _user_writable_run_metadata(
