@@ -1575,6 +1575,7 @@ async def test_execute_workflow_persists_profile_when_only_finally_block_fails(
                     output_parameter_value=None,
                     sign_in_form_visible=False,
                     failure_category=None,
+                    codeblock_failure_kind=None,
                 ),
             )
         ),

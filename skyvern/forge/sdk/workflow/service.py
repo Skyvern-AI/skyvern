@@ -109,6 +109,7 @@ from skyvern.forge.failure_classifier import (
     customer_failure_category,
     derive_failure_attribution,
     is_internal_outcome,
+    with_code_block_failure,
     with_mailbox_needs_reconnect,
     with_saved_profile_signed_out,
     with_sign_in_form_visible,
@@ -349,6 +350,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     WhileLoopBlock,
     WorkflowTriggerBlock,
     _pins_v1,
+    codeblock_lost_browser,
     compute_conditional_scopes,
     get_all_blocks,
     labels_only_on_untaken_branches,
@@ -13925,6 +13927,17 @@ class WorkflowService:
                 failure_category = with_sign_in_form_visible(failure_category)
             if lost_provider:
                 failure_category = with_mailbox_needs_reconnect(failure_category, lost_provider)
+        if target_status == WorkflowRunStatus.failed and block_result.codeblock_failure_kind in (
+            CodeBlockFailureKind.user_exception,
+            CodeBlockFailureKind.runner_error,
+        ):
+            if failure_category is None:
+                failure_category = WorkflowService._classify_workflow_terminal_failure(target_status, failure_reason)
+            failure_category = with_code_block_failure(
+                failure_category,
+                block_result.codeblock_failure_kind,
+                lost_browser=codeblock_lost_browser(block_result),
+            )
         return target_status, failure_reason, failure_category
 
     @staticmethod

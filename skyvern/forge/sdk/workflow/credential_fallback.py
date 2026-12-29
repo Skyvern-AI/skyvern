@@ -9,7 +9,9 @@ from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE, WorkflowNotFo
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import (
     CLASSIFIER_LABEL_REASON_CODES,
+    CODE_BLOCK_RECORD_REASON_CODES,
     classify_from_failure_reason,
+    has_reason_code,
 )
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -71,12 +73,12 @@ async def _retry_enabled_for_organization(organization_id: str, workflow_run: Wo
 
 
 def _failure_category_names(workflow_run: WorkflowRun) -> set[str]:
-    # The model classifier's entry is a label only (ADR 0028): dropped before the empty check, so the fallback reads the
-    # list it read before that entry existed, including the reclassification of a list that was empty.
+    # A model classifier's entry and a code block's record are labels only (ADR 0028): dropped before the empty check, so
+    # the fallback reads the list it read before they existed, including the reclassification of a list that was empty.
     categories: list[dict[str, Any]] | None = [
         entry
         for entry in without_final_har_user_match(workflow_run.failure_category) or []
-        if not (isinstance(entry, dict) and entry.get("reason_code") in CLASSIFIER_LABEL_REASON_CODES)
+        if not has_reason_code(entry, CLASSIFIER_LABEL_REASON_CODES | CODE_BLOCK_RECORD_REASON_CODES)
     ]
     if not categories:
         categories = classify_from_failure_reason(workflow_run.failure_reason)
