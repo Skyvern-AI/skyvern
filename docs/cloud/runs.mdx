@@ -65,7 +65,7 @@ The **Browser** pane shows the browser the agent drives. Its header switches bet
 
 - **Live**: the browser right now, while the run is in progress.
 - **Recording**: the video of the run, available once it has recorded.
-- **Screenshots**: the screenshots Skyvern took at each step.
+- **Screenshots**: the screenshots Skyvern took at each step. For a finished block that doesn't use the browser, such as **File Parser**, **Google Sheets Read** or **Send Email**, this view is **Outputs**: the pages of the PDF, the rows of the sheet, the email, or the block's error.
 
 When a block that `failed`, `terminated` or `timed_out` is selected, the pane shows that block's newest screenshot, so you see the page as it was at the failure rather than before the block's first action.
 
@@ -85,7 +85,7 @@ The **Run** pane header has four tabs:
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | The run's timeline: each block in order with its status, and the actions inside it. Rows start collapsed; a run that ended in `failed`, `terminated` or `timed_out` opens the block it stopped on. Click a block to see its details. |
+| **Overview** | The run's timeline: each block in order with its status, and the actions inside it. Rows start collapsed; a run that ended in `failed`, `terminated` or `timed_out` opens the block it stopped on. Click a block to see its details. Its **Outputs** tab shows what the block read or made. |
 | **Inputs** | The input values and settings this run used, such as the webhook URL, proxy, browser session and browser profile |
 | **Outputs** | **Extracted information**, **Run outputs**, **Errors**, **Webhook failure reason** and **Downloaded files** |
 | **API & webhooks** | **Re-run via API** copies this run as a cURL or PowerShell command. **Test webhook** resends the run's payload to a URL once the run has finished. While the run is in progress, **Notifications** lets you pick statuses to be notified about. |
@@ -260,7 +260,7 @@ If you submitted before, click **New submission** first.
     On **Listing**, check the listing and edit what is wrong. Fill in each detail that the page marks "Every directory needs it." For other missing details, the page says how many directories need them. Click **Continue**.
   </Step>
   <Step title="Connect Gmail">
-    On **Email**, click **Connect Gmail** or **Continue without email**. Some directories send a code or a link by email. Skyvern looks for that email in every Gmail and Outlook account that is shared with your organization. See [What Skyvern reads in your mailbox](#what-skyvern-reads-in-your-mailbox).
+    On **Email**, click **Connect Gmail** or **Continue without email**. Some directories send a code or a link by email. Skyvern looks for that email in every Gmail and Outlook account that is shared with your organization. With an account connected, it also reads the directories' answers, once a day for 90 days. See [What Skyvern reads in your mailbox](#what-skyvern-reads-in-your-mailbox).
 
     If no Gmail account is connected yet, the Gmail page of **Integrations** opens in a new tab. Click **Connect** there, leave **Read inbox** selected, and click **Continue to Google**. Approve the permissions on Google's screen. Then return to this tab and click **Connect Gmail** again. If the page lists several accounts, click the address that you want. When the page shows "Gmail connected:" and your address, click **Pick directories**.
   </Step>
@@ -305,14 +305,25 @@ In an Outlook account, the search uses the permission to read mail (`Mail.Read`)
 
 ### What Skyvern reads in your mailbox
 
-- A submission reads email only for a directory marked **Email code**.
+While a submission runs, Skyvern looks for a code or a link:
+
+- It reads email only for a directory marked **Email code**.
 - It reads a Gmail or Outlook account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts, or it is an Outlook account first connected with permission to send or organize mail. To share a personal account, the person who connected it opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
 - With an account that is not shared, Skyvern leaves out the directories that confirm by email.
 - The search covers every Gmail and Outlook account that is shared with your organization, not only the account that you picked.
 - The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory.code@yourcompany.com`. Skyvern reads each of these emails, in any language.
 - Skyvern's language model providers may process this content only to find the code or the link and to use it on the directory's page. Skyvern does not use Gmail data to develop, improve or train AI models.
 - Skyvern saves the code or the link that it finds.
-- It does not send, change or delete email.
+
+After a submission, Skyvern looks for the directory's answer and for your listing:
+
+- It looks once a day for 90 days, and stops when the listing is live or the directory rejects it.
+- It reads only emails that were sent to the tagged address of that submission, and only in the account that this address belongs to. The account must be shared with your organization.
+- The person who started the submission must still be a member who can run agents. Skyvern does none of this for a submission without a connected account, or for one started with an API key.
+- Fixed rules sort these emails. No language model reads them. Skyvern saves the result and its date, not the email.
+- Skyvern also opens the listing's public page. A listing is **Live** only when that page shows your product.
+
+Skyvern does not send, change or delete email in your account.
 
 How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
 
@@ -333,16 +344,16 @@ To sign in yourself, use that address and the directory's own sign-in or passwor
 
 ### After you submit
 
-The page shows the count, for example "6 of 30 submitted". Once every directory has finished and at least one listing went in, the heading names your site instead, as in "example.com is submitted to 6 directories". Under the heading, one square stands for each directory, with a legend that counts the squares in each state, such as **submitted**, **running**, **may have started** or **needs you**. Skyvern continues after you close the page.
+The page shows the count, for example "6 of 30 submitted". Once every directory has finished and at least one listing went in, the heading names your site instead, as in "example.com is submitted to 6 directories", or "example.com is live in 2 directories" once listings are live. Under the heading, one square stands for each directory, with a legend that counts the squares in each state, such as **live**, **submitted**, **waiting**, **running** or **needs you**. Skyvern continues after you close the page.
 
 - **Needs you** lists the directories that need an action from you. Each row says what to do.
 - When a product detail is missing, click **Start a new submission** on the row.
 - A directory that has left Skyvern's list says "This directory is no longer on our list." and offers no new submission. That happens when it still needs a product detail, a mailbox or your acceptance of new terms, or when it left before its run started. A directory where you already have a listing keeps its link and status.
 - When the directory did not clearly confirm your listing, check the directory. Then click **Mark submitted** or **Mark not submitted**.
-- When no submission is running, **Links** lists the submitted directories that gave a link. A link opens your listing or the directory's page about your submission. **Copy N links** copies the links.
+- When no submission is running, **Links** lists the submitted directories that gave a link. A link opens your listing or the directory's page about your submission. When every listing in it is live, this list is called **Live**. **Copy N links** copies the links.
 - A submitted directory that still asks for its badge on your homepage stands under **Needs you**, not under **Links**. Its link still counts in **Copy N links**.
 - The rest stand under **Other directories**, or under **All directories** when no directory needs you and none has a link yet.
-- Each directory decides if and when it shows your listing.
+- Each directory decides if and when it shows your listing. When its page shows your product, the row changes to **Live** and links to that page. When it answers by email, the row changes to **Rejected** or **Needs you**, or says that the directory approved your listing.
 - Some directories take only one kind of product, such as AI tools. Skyvern checks this before it starts a submission. When the check finds that your product is another kind, the row shows **Not submitted** and says that this directory does not fit your product: nothing was sent and nothing was charged.
 
 ### If you don't have enough credits

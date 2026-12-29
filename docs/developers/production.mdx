@@ -122,6 +122,21 @@ The body is the run object that `get_run` returns. Agent-run webhooks also carry
 
 Agent runs also carry `failure_category`, described in [Error handling](#error-handling). The full schema is in the [API reference](/api-reference).
 
+A browser block that runs on Skyvern 3.0 has limits: 30 minutes, its step budget, and caps on the AI's turns, tool calls, and tokens. When it reaches one, the AI gets one last turn to answer. If it answers that the goal is done, the block stays `completed`, and `limit_reached` in the block's output names the limit:
+
+```json
+{
+  "output": {
+    "collect_invoices_output": {
+      "status": "completed",
+      "limit_reached": { "name": "max_seconds", "value": 1800 }
+    }
+  }
+}
+```
+
+`name` is `max_seconds`, `max_steps`, `max_turns`, `max_tool_calls`, `max_tokens`, or `max_raw_tokens`. Only a `completed` block names a limit. Every other browser block has `null` there, even one that failed at a limit. Older runs don't have the field.
+
 Skyvern hides saved header values. `extra_http_headers` and `cdp_connect_headers` read back with each value as `***`, in webhook payloads and in API responses alike. A value left blank reads back blank, and an `extra_http_headers` value that is a single input reference, such as `{{ token }}`, reads back as written. Send `***` for a key to keep its stored value when you update an agent or start one of its runs. An `extra_http_headers` key sent as `***` with nothing stored is rejected with `422`. A `cdp_connect_headers` key sent as `***` with nothing stored is dropped.
 
 ### Verify the signature
@@ -203,7 +218,7 @@ If Skyvern cannot read the saved headers, run webhooks fail and `GET /v1/webhook
 
 **Limits**
 
-- You can save up to 10 headers and 10 origins. Include at least one origin when you set headers.
+- Include at least one origin when you set headers.
 - The origins, header names, and values must fit in 1,800 bytes, including JSON formatting.
 - Use one or more printable ASCII characters per value. Leave out leading and trailing spaces.
 - Use unique HTTP header names. Skyvern ignores case when it checks for duplicates and reserved names.
@@ -306,7 +321,7 @@ curl -X POST "https://api.skyvern.com/v1/runs/tsk_v2_123/retry_webhook" \
 ```
 </CodeGroup>
 
-A replay makes one attempt and waits up to 60 seconds; a resend after a `413` on an agent run shares those 60 seconds. The response reports `status_code`, `latency_ms`, and `error`, which describe the last request sent. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry otherwise, so check `status_code` and call again if needed. A replay is signed with the API key you call it with, unless you chose a [webhook signing key](/cloud/account#choose-the-key-that-signs-webhooks) on Skyvern Cloud.
+A replay makes one attempt and waits up to 60 seconds; a resend after a `413` on an agent run shares those 60 seconds. The response reports `status_code`, `latency_ms`, and `error`, which describe the last request sent. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry otherwise, so check `status_code` and call again if needed. On Skyvern Cloud, a replay is signed with your organization's [default key](/cloud/account#change-the-default-key). On a self-hosted server, it is signed with the API key you call it with.
 
 ### Retry an agent run automatically
 
@@ -352,7 +367,7 @@ Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. E
 |---|---|---|
 | `completed` | Finished. Check `output`. | No need |
 | `failed` | Something broke: browser, network, or the run used all its steps (`failure_reason` starts with "Reached the maximum steps"). | Often helps |
-| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule, and so does a code block that raises an `ErrorCode` listed in its Error Messages. | No. Change the input first. |
+| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule, and so does a code block that raises an `ErrorCode` listed in its Error Messages. | Usually not. Change the input first. If a CAPTCHA or bot protection stopped the run, you can retry later with the same input. |
 | `timed_out` | The run passed its time limit. | After simplifying the goal |
 | `canceled` | Stopped by you or a teammate. | Only if you meant it to run |
 
@@ -428,7 +443,7 @@ An error from a failed block also names it: `workflow_run_block_id`, `block_labe
 
 ### Failure categories
 
-Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_category` list, sent in webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) but not returned by `get_run`. Each entry has a `category`, a `confidence_float`, and `reasoning`. The first entry is the most likely cause. The app shows it as a badge on the run.
+Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_category` list, sent in webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) but not returned by `get_run`. Each entry has a `category`, a `confidence_float`, and `reasoning`. The first entry is the most likely cause, unless its `reason_code` is `har_anti_bot_diagnostic`: that entry is extra evidence, not the cause. The app shows the cause as a badge on the run. `failure_category` can be null, and it can change after the webhook is sent.
 
 | `category` | Usual next step |
 |---|---|
@@ -460,7 +475,7 @@ When a site still blocks runs, work down this list:
 
 <img src="/images/cloud/run-take-control.png" alt="Live browser view with the Take control button over the stream" />
 
-To count blocked runs, look for `ANTI_BOT_DETECTION` in `failure_category`.
+To count blocked runs, check whether the first `failure_category` entry is `ANTI_BOT_DETECTION`. Skip it if its `reason_code` is `har_anti_bot_diagnostic`.
 
 <Note>
 Self-hosted Skyvern does not solve CAPTCHAs. When the agent sees one, it waits 30 seconds so you can solve it in the browser window, then continues. Self-hosted servers can load Chrome extensions with the `EXTENSIONS` and `EXTENSIONS_BASE_PATH` settings. See [browser settings](/reference/configuration#browser-settings).

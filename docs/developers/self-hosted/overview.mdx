@@ -272,7 +272,7 @@ Skyvern refuses some page operations in a Code block, but that doesn't make it a
 
 ### Calls that are not supported
 
-A Code block that uses one of these calls fails with an error that says what is not supported.
+From the release after v1.0.59, a Code block that uses one of these calls fails with an error that says what is not supported.
 
 | Instead of | Use |
 |---|---|
@@ -282,7 +282,6 @@ A Code block that uses one of these calls fails with an error that says what is 
 | `path=` in `screenshot`, `pdf` or `storage_state` | The same call without `path`, which returns the content. |
 | `path=` in `add_script_tag`, `add_style_tag`, `add_init_script`, `route.fulfill` or `page.screencast.start` | The content itself, with `content=`, `script=` or `body=`. For `screencast.start`, leave `path` out. |
 | A file path in `page.context.set_storage_state` | The data itself: `{"cookies": [...], "origins": [...]}`. |
-| `page.context.request.post`, `put`, `patch`, `delete`, `head`, `fetch`, and `route.fetch` | An [HTTP Request](/reference/blocks#http-request) block, or `fetch()` in `page.evaluate`. `page.context.request.get(url)` works. |
 | `page.context.browser` | `page` or `page.context`. |
 | `page.context.new_cdp_session(page)` | `page.evaluate(...)`. |
 | `route_from_har(...)` | `page.route(...)` with `route.fulfill(body=...)`. |

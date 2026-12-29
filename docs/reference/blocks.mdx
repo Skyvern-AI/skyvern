@@ -32,7 +32,7 @@ Agents are built from blocks. Each block performs one specific operation: naviga
 
 If you're writing automations in code instead, the equivalent operations are Page and Agent methods. See the [actions reference](/reference/actions) for the code-first counterparts to these blocks.
 
-<Frame caption="To add a block in your agent, click the **+** button, click on Add block, then select the block type from the menu.">
+<Frame caption="To add a block in your agent, click the **+** button, click **Add Block**, then select the block type from the menu.">
 <img src="/images/cloud/add-block-ui.png" alt="how to add a block to an agent in Skyvern" />
 </Frame>
 
@@ -45,7 +45,7 @@ If you're writing automations in code instead, the equivalent operations are Pag
 | [Control Flow](#control-flow) | Loop, Conditional, AI Validation, Code, Agent, Agent Trigger, Wait, Terminate |
 | [Files](#files) | File Download, Cloud Storage, PDF Fill, Split PDF |
 | [Communication](#communication) | Send Email, HTTP Request, Human Interaction, Email Inbox |
-| [Apps](#apps) | Google Drive, Gmail and Outlook actions |
+| [Apps](#apps) | Google Sheets, Google Drive, Google Calendar, Gmail, Outlook and Asana actions |
 
 ---
 
@@ -59,17 +59,19 @@ These fields appear on most blocks:
 | **Continue on Failure** | Allow the agent to continue if this block fails |
 | **On block failure** | Only inside loops, where it replaces **Continue on Failure**. Choose **Stop the loop**, **Continue to next block in this iteration** or **Skip to next iteration**. |
 | **Model** | Override the default LLM model for this block (Advanced Settings on most blocks) |
+| **Inputs** | Inputs and earlier block outputs this block uses (Advanced Settings on most blocks) |
+| **Ignore System Prompt** | Skip the agent-level system prompt for this block (Advanced Settings on most AI blocks). It matters only when the agent has one. |
 
 Browser-based blocks (Browser Task, Browser Action, Extraction, Login, File Download) add some of these fields:
 
 | Field | Shown on | Description |
 |-------|----------|-------------|
-| **URL** | All except Extraction | Starting URL. Leave blank to continue from the previous block's page. |
-| **Engine** | All five | AI engine for this block. On Skyvern Cloud, **Default** runs on Skyvern 3.0 in agents created since October 1, 2026. The selector labels Skyvern 3.0 **Recommended** and Skyvern 1.0 and 2.0 **Legacy**. See [Choose an engine per block](/cloud/studio#choose-an-engine-per-block). |
+| **URL** | All except Extraction | Starting URL. Leave blank to continue from the previous block's page. The first block that opens a page needs one, or the browser starts on a blank page. |
+| **Engine** | All five | AI engine for this block. Leave **Default** unless a block needs a specific engine. See [Choose an engine per block](/cloud/studio#choose-an-engine-per-block). |
 | **Max Steps Override** | All except Browser Action | Cap the number of AI reasoning steps |
 | **2FA Identifier** | All except Extraction | ID that links 2FA codes to this block. When empty, the block uses the selected credential's identifier, if it has one. |
 | **2FA Verification URL** | All except Extraction | Endpoint this block polls when it needs a 2FA code |
-| **Error Messages** | All except Extraction | Map error conditions to custom error codes (JSON) |
+| **Error Messages** | All except Extraction and Skyvern 2.0 Browser Task | Map error conditions to custom error codes (JSON) |
 
 <Note>
 Set **2FA Verification URL** on the block that may encounter 2FA. A `totp_url` set on the run does not fill empty block fields.
@@ -98,7 +100,7 @@ The block shows the same fields for every engine except Skyvern 2.0. Skyvern 2.0
 |-------|------|-------------|
 | **URL** | text | Starting URL (optional) |
 | **Prompt** | text | Natural language instructions for the AI |
-| **Max Steps** | number | Maximum AI steps |
+| **Max Steps** | number | Maximum AI steps. In **Advanced Settings**. |
 
 Additional fields in **Advanced Settings** (not on Skyvern 2.0 blocks):
 
@@ -151,8 +153,10 @@ Turn on **Export as Parquet** in the **Export** section to also write the extrac
 | Field | Type | Description |
 |-------|------|-------------|
 | **Data Schema** | JSON | Schema of the exported records. Starts from the extraction's Data Schema when it can be derived. |
-| **Filename (optional)** | text | Name of the Parquet file. Leave it empty to use the block's label. Inside a loop, each iteration's file ends in its number, such as `-0001`. |
+| **Filename (optional)** | text | Name of the Parquet file. Leave it empty to use the block's label. Skyvern adds `.parquet` unless the name already ends in it, so `report.csv` is saved as `report.csv.parquet` and holds Parquet, not CSV. Inside a loop, each iteration's file ends in its number, such as `-0001`. |
 | **Records (optional)** | text | What to export. Defaults to this block's extracted data; use `{{ parameter_name }}` to export something else. |
+
+An agent built before this option can still hold a separate Data Export block. It keeps working, but the block library no longer offers it.
 
 *Plus [common browser fields](#common-fields).*
 
@@ -170,11 +174,14 @@ Authenticate to a website using stored credentials. Pre-filled with a default lo
 | **Login Goal** | text | Login instructions (pre-filled with a comprehensive default) |
 | **Credential** | selector | Select stored credentials for authentication |
 
+**2FA Identifier** and **2FA Verification URL** stay hidden until you click **Add two-factor authentication**, or **Override** when the credential already has a 2FA identifier. A [rotating credential](/cloud/studio#rotate-between-several-accounts) shows no 2FA fields unless the block already has values: each account uses its own 2FA settings.
+
 Additional fields in **Advanced Settings:**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | **Complete if...** | text | How to know login succeeded |
+| **Include Action History** | switch | Include prior actions when verifying completion |
 
 *Plus [common browser fields](#common-fields).*
 
@@ -259,15 +266,13 @@ The output always includes:
 - `shopping_results`: Google's product listings, objects with `title`, `source`, `price`, and `link`. `link` is null when the listing has no direct web link.
 - `prompt_output`: null, text, or the JSON value defined by Data Schema.
 
-`local_results`, `knowledge_graph` and `shopping_results` come from Google's first results page. A value the page lacks is null. They are empty lists and null for Exa and for a query the block filters to a single site, as described above. The provider's full responses, with credentials removed, are stored as the block run's `search_response` artifact, not in the output. Storing the artifact is best-effort: if it fails, the block's status and output do not change.
+`local_results`, `knowledge_graph` and `shopping_results` come from Google's first results page. A list the page lacks is empty, and a missing knowledge panel, or a field missing from a listing, panel or product, is null. They are empty lists and null for Exa and for a query the block filters to a single site, as described above. The provider's full responses, with credentials removed, are stored as the block run's `search_response` artifact, not in the output. Storing the artifact is best-effort: if it fails, the block's status and output do not change.
 
 With Exa, a result's `snippet` is empty when Exa has no cached copy of the page or when the request for page highlights fails.
 
 For example, use `{{ web_search_1_output.results }}` in a downstream block. A later page failure keeps validated partial results and completes the search. A Prompt failure keeps those results but fails the block.
 
-Failed and terminated outputs also include `status`, `failure_reason`, and `errors`. They carry a `failure_category`. For execution denials, such as insufficient credits, its value is `null`. Detected codes appear in the run's `errors` list with their explanations. Enable **Continue on Failure** to let the next block inspect the output. The Search failure category applies to the run only when the block ends it.
-
-A terminated Search block shows its failure reason in the timeline instead of the result count.
+Failed, timed-out and terminated outputs also include `status`, `failure_reason`, and `errors`. They carry a `failure_category`. For execution denials, such as insufficient credits, its value is `null`. Detected codes appear in the run's `errors` list with their explanations. Enable **Continue on Failure** to let the next block inspect the output. The block's failure category applies to the run only when the block ends it.
 
 ```yaml
 block_type: web_search
@@ -313,7 +318,7 @@ Skyvern reads large scanned pages in overlapping parts, so text near an edge can
 | Field | Type | Description |
 |-------|------|-------------|
 | **File URL** | text | URL or parameter reference to the file |
-| **File Type** | select | **Auto detect**, **CSV**, **Excel**, **PDF**, **Image**, **DOCX** or **ZIP**. Auto detect reads the type from the URL's extension when it can. |
+| **File Type** | select | **Auto detect**, **CSV**, **Excel**, **PDF**, **Image**, **DOCX** or **ZIP**. Auto detect reads the type from the URL's extension; without a known extension it reads the downloaded file's contents, and treats a file it can't identify as CSV. A legacy `.doc` file fails; convert it to `.docx`. |
 | **Worksheet** | text | Excel only: the exact name of the worksheet to read. Leave it empty to read the first worksheet. The run fails if the workbook has no worksheet with that name. |
 | **Data Schema** | JSON | Schema for the extracted output. Enable the checkbox to reveal the editor. |
 | **Model** | selector | Which LLM model to use. Scanned pages and images need a model that can read pictures. |
@@ -337,7 +342,7 @@ Read cells from a Google Sheet. Connect a Google account with Google Sheets acce
 | **Google Account** | selector | The connected account used to open the spreadsheet |
 | **Spreadsheet** | selector | Search your spreadsheets or paste a spreadsheet URL |
 | **Sheet Name** | text | The tab to read, e.g. `Sheet1` |
-| **Range** | text | Optional. An A1 range such as `A1:D10`, or a named range. Leave it empty to read all rows. |
+| **Range** | text | Optional. An A1 range such as `A1:D10`, or a named range. It may carry its own tab, such as `Sheet1!A1:D10`; the block fails if that tab differs from **Sheet Name**. Leave it empty to read all rows. |
 | **Has Header Row** | switch | Use the first row as column names (default: on) |
 
 The output holds `values`, a list of rows with one list of cell values each. With **Has Header Row** on, `rows` holds one object per remaining row, keyed by the header; with it off, `rows` is `null`. The output also includes `spreadsheet_id`, `range`, `sheet_title`, `cells` and `merges`.
@@ -352,9 +357,9 @@ Write rows to a Google Sheet, through the same Google Sheets connection as Googl
 | **Spreadsheet** | selector | Search your spreadsheets or paste a spreadsheet URL |
 | **Write Mode** | select | `Append rows` (default) adds rows below the existing data. `Update range` overwrites the cells in **Range**. |
 | **Sheet Name** | text | The tab to write to |
-| **Range** | text | With `Update range`, the cells to overwrite in A1 notation (e.g. `A2:D5`) or a named range; the data must match its shape. With `Append rows`, an optional start column such as `D:D`. |
-| **Values** | text | A JSON array, or a reference that resolves to one, such as an earlier block's output. A list of lists writes each inner list left to right as one row. |
-| **Column Mapping** | mapping | Required when **Values** holds objects. Maps each field to a column letter (`A`, `B`) or to a header name. |
+| **Range** | text | With `Update range`, the cells to overwrite in A1 notation (e.g. `A2:D5`) or a named range; the data must match its shape. With `Append rows`, an optional start column such as `D:D`. It may carry its own tab, such as `Sheet1!A1:D10`; the block fails if that tab differs from **Sheet Name**. |
+| **Values** | text | A JSON array, or a reference that resolves to one, such as an earlier block's output. A list of lists writes each inner list left to right as one row. An object with a `values` or `rows` list writes that list, and any other object writes one row. A whole Google Sheets Read output also copies its cells' formatting, and with `Update range` its merged cells. |
+| **Column Mapping** | mapping | Required when **Values** holds objects. Maps each field to a column letter (`A`, `B`). In the editor you can also pick a column by its header name; it is saved as that column's letter. |
 
 Turn on **Create sheet if missing** in **Advanced Settings** to create the tab before writing. You need it when the sheet name changes per iteration, such as `sheet_{{ current_index }}`.
 
@@ -435,7 +440,7 @@ Branch the agent based on conditions. The UI shows branches as tabs (A, B, C, et
 
 ### AI Validation
 
-Assert conditions using AI and halt the agent on failure. Useful for checking that a previous block produced expected results before continuing.
+Assert conditions using AI and halt the agent on failure. Useful for checking that a previous block produced expected results before continuing. It can't be the first block in an agent.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -448,6 +453,7 @@ Additional fields in **Advanced Settings:**
 |-------|------|-------------|
 | **Error Messages** | JSON | Custom error codes for failure reasons |
 | **Inputs** | select | Parameters to evaluate |
+| **Engine** | select | AI engine for this block. See [Choose an engine per block](/cloud/studio#choose-an-engine-per-block). |
 
 <Frame>
 <img width="400" src="/images/cloud/ai_val_block.png" alt="AI Validation block configuration with Complete if and Terminate if fields" />
@@ -463,12 +469,12 @@ Execute custom Python code. The block's inputs are available as global variables
 | **Goal** | text | What the block does, in plain language. On Skyvern Cloud, when a browser action fails and the code doesn't catch the error, AI fallback takes over the page and tries to finish the Goal. It doesn't start in a block without a Goal, in a test from **Run this block** or Ember, or when `ai_fallback` is false. **Generate** (**Regenerate** once the block has code) has Ember write the code and steps from the Goal, and opens the Ember pane. |
 | **Returned data schema** | read-only | In **Plain**, when the block has one. The fields of the block's output, shown as a list or as JSON. |
 | **Steps** | list | A plain-language outline of the code, rebuilt from the code on save. In **Code**, click a step to highlight its lines. |
-| **Inputs** | select | In **Code**. Inputs available as globals in the code |
-| **Code Input** | code editor | In **Code**. Python code to execute |
+| **Inputs** | select | In **Code**. Inputs available as globals in the code. |
+| **Code Input** | code editor | In **Code**. Python code to execute. |
 | **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A listed code ends the block as terminated, and the run too unless the block continues on failure, with the code as the failure reason. A code that isn't listed fails the block. AI fallback never starts for an error the code raises. |
 | **2FA Verification URL** | text | Endpoint Skyvern asks for a code, ahead of email and SMS sources, when the code calls `await login_credential.otp()` and the credential has no authenticator secret. A poll whose request to it fails skips the email and SMS sources for that poll. Each call waits up to 120 seconds. The request carries no `task_id`. Code in the block may be able to read this address. |
 
-Adding a Goal to a block that already has code leaves the code as it is. After you change a Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
+Adding a Goal to a block that already has code leaves the code as it is. After you change a Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, **Keep my code** (shown when you also edited the code by hand) keeps the code with the new Goal, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**. **Update Goal** shows a suggested Goal next to the old one; click **Accept** to use it.
 
 Code can import `asyncio`, `datetime`, `html`, `json` and `re`. Each one binds the
 sandbox's own version of the module, which carries part of the standard library and
@@ -503,10 +509,12 @@ creating or updating an agent lists it under `code_block_warnings`. The notice
 never stops a save or a run. It reads the code's text, so code can be written to
 avoid it: review code you did not write before you save or run it.
 
-Skyvern refuses some page operations in a Code block. On Skyvern Cloud and on a
-self-hosted server alike, code can't open another browser, start a CDP session,
-or read or write a file by its path. The block fails with an error that says
-what is not supported. This table shows what to use instead.
+Skyvern Cloud refuses some page operations in a Code block: code can't open
+another browser, start a CDP session, or read or write a file by its path. The block fails with an error that says
+what is not supported. This table shows what to use instead. A self-hosted server
+refuses the same calls from the release after v1.0.59, except for requests with
+`page.context.request`; see
+[Calls that are not supported](/developers/self-hosted/overview#calls-that-are-not-supported).
 
 | Instead of | Use |
 |---|---|
@@ -520,8 +528,17 @@ On Skyvern Cloud, `locator.drop` and `page.context.set_storage_state` are
 refused even when you pass the content instead of a file path. For a file input
 behind a drop area, use `await attach_authorized_file(page, file, selector)`.
 
-The full list for a self-hosted server is in
-[Calls that are not supported](/developers/self-hosted/overview#calls-that-are-not-supported).
+A Code block on Skyvern Cloud can capture the page at another size:
+`await page.screenshot(width=390, height=844)` returns an image exactly that size and
+puts the page back to its own size before anything else uses it. `width` and
+`height` go together, each a whole number of CSS pixels from 1 to 4096, and only
+`page.screenshot` on the page the code runs on takes them, not a locator or
+another tab. They can't be combined with `full_page`, `clip` or a `scale` other
+than `"css"`. `timeout` defaults to 30 seconds and is capped there. The page gets
+a resize event for the change and another for the restore. When Skyvern can't
+tell that the size can be put back, it refuses the capture and leaves the page as
+it was. When the page can't be confirmed back at its own size after the capture,
+Skyvern closes the tab and the block fails, even if the code caught the error.
 
 Use inputs as variables in the code. A `{{ }}` reference in the code can fill in a
 plain value only, such as text or a number. The block fails before it runs when the
@@ -609,7 +626,7 @@ End the run as `terminated` with a reason you write. Put one on a Conditional br
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Reason** | text | Required. Why the run stops here. Becomes the run's `failure_reason`. Supports [parameter references](/cloud/studio#inputs), for example `No account matches {{ account_number }}`. |
+| **Reason** | text | Required. Why the run stops here. The run's `failure_reason` reads `terminate block terminated. Reason: ` followed by it. Supports [parameter references](/cloud/studio#inputs), for example `No account matches {{ account_number }}`. |
 | **Error Code (Optional)** | text | A code added to the run's `errors`, so a retry rule, the run list filter, or a webhook can tell this stop apart. At most 128 characters of ASCII letters, digits, underscores, periods, colons, and hyphens. Supports parameter references. |
 
 Neither field can reference a credential or a secret. A template that references one is dropped, and the run still stops with a reason that names the block. **Continue on Failure** does not apply: the run always ends here.
@@ -635,7 +652,7 @@ When **URL** points straight at a file, the browser starts a download instead of
 |-------|------|-------------|
 | **URL** | text | Starting URL (optional). Not needed when the block reads from SFTP. |
 | **Download Goal** | text | Instructions for finding and downloading the file. Hidden when the block reads from SFTP. |
-| **Download Timeout (sec)** | number | Seconds to wait for the download to complete. Defaults to 120 when empty. Hidden when the block reads from SFTP. |
+| **Download Timeout (sec)** | number | Seconds to wait for the download to start and complete. When empty, the wait is 600 seconds, although the field shows 120. Hidden when the block reads from SFTP. |
 | **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block, except **Save as Google Sheet**. |
 | **Files to Send (Optional)** | text | Shown when **Save files to** is not **Keep in Skyvern**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
 | **Google Drive Source Account (Optional)** | selector | Shown when the URL is a Google Drive link and the target is AWS S3, Azure Blob Storage or SFTP. For a private Drive link, the file is fetched through this connected account instead of the browser. |
@@ -645,7 +662,7 @@ Additional fields in **Advanced Settings:**
 | Field | Type | Description |
 |-------|------|-------------|
 | **SFTP Source Path** | text | Under **Read from SFTP (Optional)**: the path of a file to read from an SFTP server instead of browsing for it. It replaces the URL, Download Goal and Download Timeout, and shows the SFTP connection fields, where **Host Key** is then required. When the target is also SFTP, one connection serves both. |
-| **File Name** | text | Custom filename for the download. Replaces the site's filename, keeping the extension. Reference `{{ original_filename }}` to keep the site's name instead — `{{ fund }}_{{ original_filename }}` prefixes it, which separates documents that several pages name identically. |
+| **File Name** | text | Custom filename for the download. Replaces the site's filename and keeps the file's type, also when the name holds a dot: `statement-11.30.2026` is saved as `statement-11.30.2026.pdf`. A name that ends in a file type, such as `data.csv`, is used as is. Reference `{{ original_filename }}` to keep the site's name instead — `{{ fund }}_{{ original_filename }}` prefixes it, which separates documents that several pages name identically. |
 
 *Plus [common browser fields](#common-fields).*
 
@@ -686,7 +703,7 @@ The other fields depend on where files are saved. For S3 and Azure, **Folder Pat
 | **Storage Account Key** | Only with **Account key**. The storage account's access key. |
 | **Tenant ID** | Only with **Service principal (Entra ID)**. The Directory (tenant) ID of the app registration. |
 | **Client ID** | Only with **Service principal (Entra ID)**. The Application (client) ID of the app registration. |
-| **Client Secret** | Only with **Service principal (Entra ID)**. A client secret of the app registration. Reference a secret input instead of typing it. |
+| **Client Secret** | Only with **Service principal (Entra ID)**. A client secret of the app registration. Reference a [credential input](/cloud/studio#credential-inputs) instead of typing it. |
 | **Blob Container Name** | Container name |
 | **(Optional) Folder Path** | Upload path/prefix |
 
@@ -711,7 +728,7 @@ Use a service principal when the storage account has shared-key access disabled.
 | **SFTP Host** | The server to upload to |
 | **Port** | A number; template values are not supported. Defaults to 22 when blank. |
 | **Username** | SFTP username |
-| **Password** | Leave it blank when you use a private key. Reference a secret parameter instead of typing the password. |
+| **Password** | Leave it blank when you use a private key. Reference a [credential input](/cloud/studio#credential-inputs) instead of typing the password. |
 | **Private Key** | Key for key-based authentication |
 | **Private Key Passphrase (Optional)** | Passphrase for the private key |
 | **(Optional) Remote Directory** | Directory to upload to |
@@ -764,6 +781,7 @@ Send an email notification, optionally with file attachments from previous block
 |-------|------|-------------|
 | **Send from** | select | `Skyvern or your SMTP server` (default) sends through Skyvern's sender or your own SMTP server. `Gmail account` sends from a Gmail account connected on [Integrations](/cloud/integrations) with **Send email** turned on. |
 | **Gmail account** | selector | Only when **Send from** is `Gmail account`. The account the email is sent from. |
+| **Reply to the email that started this agent** | switch | Only when **Send from** is `Gmail account`, with an account connected with **Connect**. In an agent started by a Gmail trigger, sends the email as a reply in that email's thread. |
 | **To** | text | Comma-separated email addresses. |
 | **Cc** | text | Only when **Send from** is `Gmail account`. Comma-separated email addresses. |
 | **Bcc** | text | Only when **Send from** is `Gmail account`. Comma-separated email addresses. A Gmail send needs at least one address in To, Cc or Bcc. |
@@ -783,7 +801,7 @@ Fields in **Advanced Settings** (SMTP only):
 | **SMTP host** | text | Your SMTP server. Leave blank to use Skyvern's default sender. |
 | **SMTP port** | number | Defaults to 587. Port 465 uses implicit TLS; other ports use STARTTLS. |
 | **SMTP username** | text | Login for your SMTP server |
-| **SMTP password** | password | Password for your SMTP server, or a secret input reference. For Gmail over SMTP, use an App Password. |
+| **SMTP password** | password | Password for your SMTP server, or a [credential input](/cloud/studio#credential-inputs) reference. For Gmail over SMTP, use an App Password. |
 
 <Frame>
 <img width="400" src="/images/cloud/email_block.png" alt="Send Email block configuration with Recipients, Subject, Body, and File Attachments fields" />
@@ -805,7 +823,7 @@ Additional fields in **Advanced Settings:**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Timeout** | number | Request timeout in seconds (1–300, default: 30) |
+| **Timeout** | number | Request timeout in seconds (at least 1, default: 30) |
 | **Follow Redirects** | boolean | Automatically follow HTTP redirects (default: true) |
 | **Continue on Failure** | boolean | Continue agent if the request fails |
 | **Retries** | number | How many times to send the request again before the block fails (0–10, default: 0). Failures to connect and 429 answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, unless **Also Retry POST and PATCH** is on. Other 4xx answers never retry. |
@@ -813,7 +831,9 @@ Additional fields in **Advanced Settings:**
 | **Also Retry POST and PATCH** | boolean | Also retry POST and PATCH requests after a timeout or 5xx answer (default: off). The server may already have acted on the first request, so turn this on only when sending it twice is safe. Disabled while **Retries** is 0. |
 | **Save Response as File** | boolean | Save the response body as a downloadable file |
 | **Download Filename** | text | Filename for the saved response (shown when Save Response as File is enabled) |
-| **Secret Response Paths** | text | One dot-path per line into the JSON response body, such as `data.ssn`. Matching values are stored as secrets: hidden from outputs, logs and the AI, and usable in later blocks like credentials. A path that does not resolve to a non-empty string fails the block, and the response body is left out of its output. You cannot combine it with **Save Response as File**: the editor lets you turn on both, but saving the agent fails. |
+| **Secret Response Paths** | text | One dot-path per line into the JSON response body, such as `data.ssn`. Matching values are stored as secrets: hidden from outputs, logs and the AI, and usable in later blocks like credentials. A path that does not resolve to a non-empty string fails the block, and the output's `body` and `response_body` hold a placeholder instead of the response. You cannot combine it with **Save Response as File**: the editor lets you turn on both, but saving the agent fails. |
+
+The output holds `status_code`, `headers`, `body` and `url`, and the request that was sent as `request_method`, `request_url`, `request_headers` and `request_body`. `response_headers` and `response_body` repeat `headers` and `body`.
 
 When **Retries** is above 0, the block's output carries an `attempts` count. A download that fails for exceeding the file size limit does not include it.
 
@@ -846,7 +866,7 @@ Additional fields in **Advanced Settings:**
 | **Positive Button Label** | text | Label for the approval action (default: "Approve") |
 | **Negative Button Label** | text | Label for the rejection action (default: "Reject") |
 
-With no recipient the block sends no email and the run still pauses until someone approves or rejects it on the run page, or the timeout ends. Studio requires **Recipients**, so this happens when a run comes from the API with an empty list, or when a reference such as `{{ reviewer_email }}` resolves to nothing. With a recipient, an email that fails to send still fails the block.
+With no recipient the block sends no email and the run still pauses until someone approves or rejects it on the run page, or the timeout ends. Studio requires **Recipients**, so this happens when the agent was saved through the API with an empty list, or when a reference such as `{{ reviewer_email }}` resolves to nothing. With a recipient, an email that fails to send still fails the block.
 
 The wait also ends before the timeout when the run itself stops. Canceling the run marks the block canceled, and closing the run's [browser session](/browsers) fails the block with "Browser session was closed while waiting for human interaction".
 
@@ -864,6 +884,8 @@ Read messages from a connected Gmail or Outlook account and keep the ones a prom
 | **Gmail account** / **Outlook account** | selector | The connected account to read from. The label follows the **Inbox** choice. |
 | **Label** / **Folder** | text or list | Where to look: a Gmail label or an Outlook folder. For Gmail, pick a label from the list or type its name. For Outlook, type the folder name. Both can use an [input or earlier output](/cloud/studio#inputs). Outlook subfolders are written `Inbox/Receipts`. Empty means the inbox. |
 | **Keep only emails that match (AI check)** | text | An AI model reads each email the filters find and keeps it if it fits. It adds time and cost and can be wrong; an email it cannot check is left out. Empty keeps all. |
+
+With **Inbox** set to `Gmail` and an account connected with **Connect**, the block also shows **Use the email that started this agent** and **Message ID (optional)**, described under [Gmail](#gmail). With **Inbox** set to `Outlook`, an **Action** menu also offers the [Outlook](#outlook) organize actions.
 
 Fields under **Optional Filters:**
 
@@ -885,7 +907,7 @@ Label or Folder, the AI check, From, Subject contains, Skip emails with this lab
 
 To skip emails a previous run handled, turn on **Unread only** with **Mark email read**. Or set the skip filter to the Gmail label or Outlook category the step adds.
 
-The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`.
+The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`. A Gmail email too large to read in full is left out and listed in `skipped_messages`, with its `id` and the reason `message_too_large`.
 
 Turn on **Save attachments as files** to pass files from matched emails to later blocks. Skyvern saves each matched email's attachments as run downloads and adds `downloaded_files` and `downloaded_file_urls` to the output. A saved attachment also carries its `file_name`, `file_path` and `url` in `emails`. Inline images are skipped. Attachments count toward the same per-file size, per-run size and file-count limits as browser downloads; an attachment that exceeds a limit or cannot be saved carries a `download_error` instead of failing the block.
 
@@ -896,6 +918,8 @@ Turn on **Save attachments as files** to pass files from matched emails to later
 The block library ends with **Apps**, one row per app. Click an app, then an action, to add it as a block. Each action needs an account connected on [Integrations](/cloud/integrations). Gmail and Outlook each have one block: choose what it does from its **Action** menu. Google Drive's actions are grouped under **Folders**, **Files** and **Find** in the same menu.
 
 Actions that run a block documented above use that block's fields. Text fields accept [parameter references](/cloud/studio#inputs) unless a row says otherwise.
+
+Google Sheets' **Read rows** and **Write rows** add the [Google Sheets Read](#google-sheets-read) and [Google Sheets Write](#google-sheets-write) blocks. The [Google Calendar](/cloud/integrations#google-calendar) and [Asana](/cloud/integrations#asana) actions are described on Integrations; Asana is listed only where it is turned on.
 
 ### Google Drive
 
@@ -952,7 +976,7 @@ The six actions in the tables above are also [Agent block](#agent) tools, named 
 | Field | Type | Description |
 |-------|------|-------------|
 | **Use the email that started this agent** | switch | Gmail only, and only with an account connected with **Connect**. On **Read inbox** it fills **Message ID** with `{{ email.id }}`. On an organize action it changes only the email whose [Gmail trigger](/cloud/studio#triggers) delivery started the run, instead of searching the folder. Turning it on clears **From**, **Subject contains** and **Received in the last (days)**, which stay empty while it is on, and hides **Label** except on **Move email**, where the email is changed only if it has that label. In an agent that has a Gmail trigger, adding a Gmail action turns it on. |
-| **Message ID** | text | **Read inbox** only. Fetches this one email instead of searching. In an agent started by a [Gmail trigger](/cloud/studio#triggers), use `{{ email.id }}`. Needs an account connected with **Connect**. |
+| **Message ID (optional)** | text | **Read inbox** only. Fetches this one email instead of searching. In an agent started by a [Gmail trigger](/cloud/studio#triggers), use `{{ email.id }}`. Needs an account connected with **Connect**. |
 | **Reply to the email that started this agent** | switch | **Send email** only, under **Optional**. In an agent started by a Gmail trigger, sends the email as a reply in that email's thread. Needs an account connected with **Connect**. |
 | **Reply to (message ID)** | text | Shown when the block replies to a message other than the trigger's email, such as one set in YAML. The Gmail message ID to reply to. |
 | **Label to add** / **Move to label** | text or list | **Label email** and **Move email** only. Pick a Gmail label that already exists, or type its name. |

@@ -180,6 +180,9 @@ await browser.close();
 
 Validate the current page state using AI.
 
+Through the SDK, the call raises an error when the check can't run or doesn't finish. `False` means that
+the check finished and the answer is no.
+
 <CodeGroup>
 ```python Python
 await page.validate(prompt: str, model: dict[str, Any] | str | None = None) -> bool

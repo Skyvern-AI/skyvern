@@ -49,6 +49,8 @@ When an Admin or a Member signs in, the token the client stores is a key bound t
 
 Skyvern asks you to approve every connection. The page names the app and its client ID, the organization the connection acts in, the access it grants and where it sends you back to. The app's name is the one the app chose, which Skyvern has not verified, so approve only a connection you started yourself. If your account has more than one organization, pick one under **Organization** first. Click **Approve** to finish, or **Deny** to send the client back with `access_denied`.
 
+The organization needs a card or a plan. Without one, **Approve** doesn't connect the app: the page reads **Start your free 14-day trial to connect** that app and offers **Add card**, or **Choose a plan** once the trial has ended or its credits are used up. A refused approval uses the connection request up, so add the card or pick the plan, then go back to the app and connect Skyvern again. A role that can't connect apps reads **Your role in this organization can't connect apps. Ask an organization admin for access.**
+
 <Tabs>
 <Tab title="Claude Code">
 
@@ -432,7 +434,7 @@ To run what you ask, Skyvern processes your prompts, URLs, page content, screens
 
 <CardGroup cols={3}>
   <Card title="Credentials and 2FA" icon="key" href="/credentials">
-    Store logins so your assistant never handles passwords.
+    Save a login once, so you never paste a password into the chat.
   </Card>
   <Card title="Browser automation" icon="browser" href="/developers/browser-automation">
     Write the same automations as SDK code.

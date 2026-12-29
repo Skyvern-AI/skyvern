@@ -50,19 +50,19 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
     Go to **Settings → API keys**. The sidebar shortcut **Integrations → API keys** opens the same page.
   </Step>
   <Step title="Reveal or copy the key">
-    **Default key** sits above the list, masked. It reads **Default key · signs webhooks** unless you [chose another key](#choose-the-key-that-signs-webhooks) to sign them. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
+    **Default key · signs webhooks** sits above the list, with the key masked. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
   </Step>
 </Steps>
 
-<img src="/images/get-api-key.png" alt="Settings, API keys page with the masked key, the reveal and copy buttons, and the Rotate API Key button" />
+<img src="/images/get-api-key.png" alt="Settings, API keys page with the masked default key, its reveal and copy buttons, the Change default key button and the list of keys" />
 
 <Warning>
 Anyone with the key has full access to your organization: they can start runs, read results and stored credentials, and edit agents. Keep it in a secrets manager or an environment variable. Never commit it or ship it to a browser or mobile app.
 </Warning>
 
-Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The key that signs your webhooks carries a **Signs webhooks** badge. The default key is the only row with **Rotate**; every other row has **Revoke**.
+Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The default key carries a **Default · signs webhooks** badge, and it is the only row with **Rotate**.
 
-The default key works for 730 days (two years) if it was issued after 00:45 UTC on December 3, 2026. A default key issued before then keeps the much longer lifetime it was issued with. A key you make with **Create API key** lasts until the expiry you pick, a year at most. Once a key expires, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. [Rotate the default key](#rotate-your-key) to get a new one, which starts its own two years.
+The default key Skyvern creates for you works for 730 days (two years) if it was issued after 00:45 UTC on December 3, 2026. One issued before then keeps the much longer lifetime it was issued with. A key you make with **Create API key** lasts until the expiry you pick, a year at most, and [making it the default](#change-the-default-key) doesn't extend that. Once a key expires, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. [Rotate the default key](#rotate-your-key) to get a new one, which starts a new lifetime as long as the old key's, two years at most.
 
 ### Rotate your key
 
@@ -74,41 +74,45 @@ Rotate the key if it may have leaked or someone who had it leaves.
 
 The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation.
 
-If the default key signs your webhooks, the new key signs them after the rotation, so update the server that verifies them too. Accept both keys until the runs in progress finish. To keep the signature the same when you rotate, [choose another key](#choose-the-key-that-signs-webhooks) to sign webhooks.
+The new key becomes the default and signs your webhooks right away, so update the server that verifies them too, and accept both keys for 15 minutes. To give your server the new key before the signature changes, [change the default key](#change-the-default-key) instead.
 
 ### Create a key
 
 Give each integration its own key, so you can revoke one without breaking the others.
 
 1. Click **Create API key**.
-2. Type a **Name**, up to 120 characters. `Full org` is reserved for the default key.
+2. Type a **Name**, up to 120 characters. `Full org` is reserved for the keys Skyvern creates.
 3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
 4. Click **Create key**, then copy the key. It is shown once.
 
 Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
 
-### Choose the key that signs webhooks
+### Change the default key
 
-Skyvern signs every webhook and one-time-code request with one of your API keys, so your server can [check that it came from Skyvern](/developers/production#verify-the-signature). Until you choose a key, the default key signs them, except that a webhook you replay or a run you cancel through the API can be signed with the key that sent that request. This setting is on Skyvern Cloud only; a self-hosted server [picks the key itself](/developers/production#verify-the-signature). You need the same permission as for rotating the default key.
+Your organization has one default key. It is the key Skyvern shows in **Settings → API keys**, and it signs every webhook and one-time-code request, so your server can [check that it came from Skyvern](/developers/production#verify-the-signature). You can make another key the default at any time, which also changes the signature. This is on Skyvern Cloud only; a self-hosted server [picks the signing key itself](/developers/production#verify-the-signature). You need the same permission as for rotating the default key, and an API key can't make the change.
 
-1. Give your server the value of the key you plan to choose, and have it accept both the old and the new key. Skyvern shows a created key only once, so [create a key](#create-a-key) if you don't have the value.
-2. In **Settings → API keys**, click **Change signing key**.
-3. Pick **Default key** or any key made with **Create API key** that hasn't expired, then click **Change signing key**.
+1. Give your server the value of the key you plan to use, and have it accept both the old and the new key. Skyvern shows a created key only once, so [create a key](#create-a-key) if you don't have the value.
+2. In **Settings → API keys**, click **Change default key**.
+3. Pick a key, then click **Change default key**. The list has every key with full access that hasn't expired. The dialog says when the key you picked expires.
 4. After 15 minutes, stop accepting the old key.
+
+<img src="/images/change-default-api-key.png" alt="Change default key dialog with a key picked and a warning to update your server first" />
 
 What changes:
 
-- **New webhooks** use the new key right away, including those from runs already in progress.
+- **New webhooks** use the new key right away, including those from runs already in progress, runs you cancel and webhooks you replay.
 - **A webhook being retried** keeps the signature it was first sent with. So does a one-time-code request Skyvern is already polling, for up to 15 minutes.
-- **Cancels and replays** through the API are signed with the key you chose, not with the key that sent the request.
-- **Rotating the default key** changes the signature only if you picked **Default key**.
-- **An expired key** keeps signing webhooks until you choose another, though it no longer authenticates requests.
+- **The new default key's value** can be revealed and copied in Settings by your organization's admins.
+- **The previous default key** keeps working as an ordinary key, and you can revoke it.
+- **MCP clients** stay signed in while the key they signed in with is valid, even if it is no longer the default.
 
-If the key you chose is revoked for security reasons, the default key signs your webhooks from then on, and **Settings → API keys** shows a warning. If the organization has no default key either, Skyvern doesn't send the webhook, because it never sends one unsigned.
+An expired default key keeps signing webhooks, though it no longer authenticates requests. [Rotate it](#rotate-your-key) or make another key the default.
+
+If the default key is revoked for security reasons, your newest `Full org` key becomes the default and signs your webhooks, and **Settings → API keys** shows a warning. If there is no such key either, a run you cancel or a webhook you replay through the API is signed with the key that sent that request. Skyvern doesn't send a webhook that no key can sign.
 
 ### Revoke a key
 
-Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**; rotate it instead. The key you chose to sign webhooks can't be revoked until you choose another one.
+Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key can't be revoked: [make another key the default](#change-the-default-key) first.
 
 ## API access
 
@@ -311,10 +315,12 @@ One credit is $0.001. Credits are charged for what the browser and the AI do:
 
 | Usage | Credits |
 |---|---|
-| Action (a click, a keystroke, an extraction), including one replayed from cached code | 15 ($0.015) |
-| Browser uptime | 180 per hour ($0.18) |
+| Action, such as a click or a filled-in field, including one replayed from cached code | 15 ($0.015) |
+| Browser uptime: a cloud browser session, for the time it is open | 180 per hour ($0.18) |
 | Agent block tool call, including reads of the run's data (not counting `finish`) | 15 ($0.015) |
 | Text Prompt or PDF Fill block | 15 ($0.015) per block |
+
+A run pays for browser uptime only when it uses a browser session: one you give it, **Reuse browser session**, a Human Interaction block, or an Agent Trigger that waits for an agent in a new browser. Ember uses one for some tests. The Studio browser is free.
 
 A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
 
@@ -355,7 +361,9 @@ Trial credits don't reset and end with the trial. To start a plan, pick a size u
 
 ### Extra credits and payment
 
-On a paid plan, **Looking to top up?** under the size list opens a one-time purchase of extra credits (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. The bottom of the page shows your card, with **Payment methods**, **Billing details** and **View invoices**. Each opens the billing portal. In the portal's billing profile you can change your name, email, phone, billing address and **Tax ID**. During a trial, **Payment Method** shows your saved card and a **Manage Payment Methods** button, which opens the same portal. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
+On a paid plan, **Looking to top up?** under the size list opens a one-time purchase of extra credits (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. The bottom of the page shows your card, with **Payment methods**, **Billing details** and **View invoices**. Each opens the billing portal. In the portal's billing profile you can change your name, email, phone, billing address and **Tax ID**. During a trial, **Payment Method** shows your saved card and a **Manage Payment Methods** button, which opens the same portal. In a trial, a line under the card reads **To remove your card, cancel your trial first.** while Settings → Billing says that you move to a plan on a date, and **You won't be charged. When the trial ends, you pick a plan.** while nothing is left to charge. Once you cancel the trial, neither line shows. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
+
+A payment by bank transfer takes up to 4 business days to clear. While it clears, the page shows no failed payment, and picking another size under **Monthly credits** answers `409` with `Your last payment is still processing. Bank payments can take up to 4 business days to clear, and you can change plans once it does.` (`add credits` in place of `change plans` when the size is on the plan you already have). A one-time purchase from **Looking to top up?** still works while the payment clears.
 
 ### Runs refused for credits
 
@@ -368,6 +376,12 @@ Skyvern checks credits before it starts a run and returns `402` if they don't co
 | `Not enough credit balance.` | The balance is too low at run start, at a Code block, at a cached action, at an AI step, or on an SDK browser action | Buy extra credits or upgrade |
 
 The Studio's own browser is refused the same way. Instead of waiting on a spinner, the **Browser** pane and the Ember pane read `Your organization is out of credits, so the browser can't start; go to Billing to continue.` and offer **Go to Billing** and **Retry**.
+
+### Enterprise contracts
+
+On an Enterprise contract, **Settings → Billing** shows **Subscription** and **Usage** instead of credits. **Current Plan** reads **Enterprise**, **Active** and **Custom billing**, with **Manage Subscription** when your organization has a subscription on file. There is no renewal date: Skyvern invoices contracts itself.
+
+**Usage** shows one number in whatever your contract bills, such as workflow runs, actions, tasks or steps, from the 1st of the month (UTC) through today. Switch to **Last month** for the previous calendar month. A line under the number names what doesn't count, such as failed runs. On a contract billed by task, the tasks of **Code** and **Go to URL** blocks don't count; on a contract billed by step, their steps do. Below it are the five agents with the most usage, with **Show all** for the rest, and **Download CSV** for the runs in the dates shown. When the count can't be loaded, the page reads **We couldn't load your usage.** and offers **Try again**, rather than showing a zero. A contract whose usage Skyvern doesn't count, such as one billed by browser hour, one with its own counting rule or one with a mix of billing methods, shows **Subscription** only, with no **Usage** section.
 
 ## Members
 

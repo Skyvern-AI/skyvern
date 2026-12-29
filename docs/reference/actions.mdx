@@ -99,7 +99,7 @@ await page.act("Select 'Annual' in the billing period dropdown")
 | `skip_refresh` | `bool` | No | Skip page refresh before acting. Not forwarded by the SDK, so it has no effect here |
 | `use_economy_tree` | `bool` | No | Use a smaller DOM tree for faster processing. Not forwarded by the SDK, so it has no effect here |
 
-`act` doesn't support other actions, such as scrolling. If it can't match your prompt to a supported action, it returns without acting and raises no error.
+`act` doesn't support other actions, such as scrolling. If your prompt matches no supported action, or nothing on the page matches it, no action runs and the call raises [`UnprocessableEntityError`](/sdk-reference/error-handling) (HTTP 422). In TypeScript, it's `SkyvernApi.UnprocessableEntityError`.
 
 **Returns:** `None`
 

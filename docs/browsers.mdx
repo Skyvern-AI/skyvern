@@ -137,12 +137,15 @@ Use a session when you need a browser right now. Use a profile when you want to 
     |---|---|
     | `timeout` | Minutes, 5 to 240. Default 60. Larger values are capped at 240. |
     | `proxy_location` | A country, such as `RESIDENTIAL` (US). See [Proxies and geo-targeting](/developers/production#proxies-and-geo-targeting) for the list. |
+    | `egress_route_id` | Leave through a proxy of your own that Skyvern enrolled for your organization, instead of a Skyvern region (Skyvern Cloud only). Can't be combined with `proxy_location` or `proxy_session_id`. |
     | `browser_type` | `chrome`, `msedge` or `stealth-chromium`. If you omit it, Skyvern picks a managed default that may not be Chrome. |
     | `extensions` | `ad-blocker`, `captcha-solver` (Skyvern Cloud only; the app marks it **Enterprise**) |
     | `browser_profile_id` | Start from a saved [profile](#browser-profiles) |
     | `generate_browser_profile` | Save this session's state when it closes, so you can turn it into a profile |
 
     A session's `status` is `created` while it starts, `running` while it is usable, then `completed` (closed), `timeout` (ran out) or `failed`.
+
+    **Leaving through your own proxy.** Some organizations must browse from an IP address they control. Contact support to enroll that proxy for your organization. Once your admin approves it, support gives you the route's ID to pass as `egress_route_id` instead of `proxy_location`. A session that names a route it can't use is refused with an `egress_route_*` `error_code`, and never starts on another exit.
 
     **Creating many sessions at once.** Each organization has a limit on how many of its sessions can be starting at the same time. A create past that limit returns `429` at once, with `error_code` `too_many_starting_browser_sessions` and a `Retry-After` header giving the number of seconds to wait. Honor `Retry-After`: wait that long, then send the create again. The Python SDK waits and retries for you when you pass `request_options={"max_retries": 3}` to `create_browser_session`.
 
@@ -428,7 +431,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
 
     Manage profiles with `list_browser_profiles`, `get_browser_profile`, `update_browser_profile` and `delete_browser_profile`.
 
-    **Pin an IP.** Create a profile with `proxy_location="RESIDENTIAL_ISP"` and every run that uses it browses from the same residential IP. If that IP gets flagged, call `update_browser_profile(profile_id, rotate_proxy_session_id=True)` for a new one, or send `"proxy_location": null` in a `PATCH /v1/browser_profiles/{id}` to remove the pin. `proxy_session_id` goes with `RESIDENTIAL_ISP`: sent without a `proxy_location`, it sets `RESIDENTIAL_ISP`. Creating a session with `proxy_session_id` and any other location returns `400`, and changing a profile's `proxy_location` to anything else clears its `proxy_session_id`.
+    **Pin an IP.** Create a profile with `proxy_location="RESIDENTIAL_ISP"` and every run that uses it browses from the same residential IP. If that IP gets flagged, call `update_browser_profile(profile_id, rotate_proxy_session_id=True)` for a new one, or send `"proxy_location": null` in a `PATCH /v1/browser_profiles/{id}` to remove the pin. `proxy_session_id` goes with `RESIDENTIAL_ISP`: sent without a `proxy_location`, it sets `RESIDENTIAL_ISP`. Creating a session with `proxy_session_id` and any other location returns `400`, and changing a profile's `proxy_location` to anything else clears its `proxy_session_id`. A session created with that `browser_profile_id` browses from the pinned IP too, unless the request sends its own `proxy_session_id`, an `egress_route_id`, or a `proxy_location` other than `RESIDENTIAL_ISP`. Sending `"proxy_location": null` counts as not sending it, so a client that always sends the field still gets the profile's IP.
   </Tab>
 </Tabs>
 
@@ -464,6 +467,8 @@ curl -X POST "https://api.skyvern.com/v1/run/tasks" \
 ```
 
 When you run a saved agent, you can keep the header on it instead: add it under **CDP Connect Headers** in **Agent Settings**, and runs that leave out `cdp_connect_headers` use it.
+
+Each run, and each AI action of the SDK such as `page.act`, also stores the network traffic of every tab in this Chrome while it runs: addresses, page titles, headers, form fields and times, but not the pages themselves. To keep your own browsing out of it, use this Chrome only for Skyvern.
 
 <Warning>
 `--tunnel` needs an API key from `--api-key`, `SKYVERN_BROWSER_SERVE_API_KEY` or `SKYVERN_API_KEY`, and the CLI refuses to start a tunnel without one: anyone with the tunnel URL would control your browser and every account signed in to it.
