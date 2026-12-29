@@ -150,6 +150,7 @@ from .inspection import (
     skyvern_page,
 )
 from .instructions import DEFAULT_INSTRUCTIONS
+from .integration import skyvern_integration
 from .org import (
     skyvern_org_get,
     skyvern_org_update,
@@ -591,6 +592,8 @@ mcp.tool(tags={"finding"}, annotations=_mut("Update Finding"))(size_capped(skyve
 mcp.tool(tags={"finding"}, annotations=_dest("Apply Finding Fix"))(size_capped(skyvern_finding_apply_fix))
 mcp.tool(tags={"finding"}, annotations=_dest("Automatic Changes"))(size_capped(skyvern_finding_automatic_changes))
 
+mcp.tool(tags={"integration"}, annotations=_web_dest("Use Connected Apps"))(size_capped(skyvern_integration))
+
 # -- Feedback --
 mcp.tool(tags={"feedback"}, annotations=_mut("Send Feedback to Skyvern"))(skyvern_feedback)
 
@@ -749,6 +752,7 @@ __all__ = [
     "skyvern_finding_update",
     "skyvern_finding_apply_fix",
     "skyvern_finding_automatic_changes",
+    "skyvern_integration",
     # Feedback
     "skyvern_feedback",
 ]

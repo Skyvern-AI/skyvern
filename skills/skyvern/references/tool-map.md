@@ -76,6 +76,21 @@ with its own browser. Use these only when the user names Ember or Copilot.
 | `skyvern_ember_answer` | Pass the user's answer to an Ember question, or their thumbs rating of a turn |
 | `skyvern_ember_decide` | Pass the user's choice on an approval, deletion, login card or proposal; never choose for them |
 
+## Act on Findings
+
+| Tool | Purpose |
+|------|---------|
+| `skyvern_finding_list` | List the Findings Skyvern wrote about agents, with each one's revision and any prepared fix, or read one by `finding_id` |
+| `skyvern_finding_update` | Mark Got it, mute for a week, 30 days or until unmuted, unmute, resolve or reopen a Finding, passing the revision the list returned |
+| `skyvern_finding_apply_fix` | Apply a Finding's prepared fix to its agent, passing both revisions; this changes the agent |
+| `skyvern_finding_automatic_changes` | Read or set whether Skyvern applies its fixes to an agent, or to every agent, itself; turn it on only when the user asks |
+
+## Use a connected app
+
+| Tool | Purpose |
+|------|---------|
+| `skyvern_integration` | List the connected apps with their actions and accounts, describe one action, or run it; no browser needed. Run a write only when the user asked for it |
+
 ## Workflow blocks
 
 | Tool | Purpose |

@@ -41,7 +41,7 @@ from mcp.types import TextContent
 from skyvern.cli.core.result import ErrorCode, make_error, make_result
 
 LOG = structlog.get_logger(__name__)
-_VALUE_SAFE_TOOLS = frozenset({"skyvern_feedback"})
+_VALUE_SAFE_TOOLS = frozenset({"skyvern_feedback", "skyvern_integration"})
 _MAX_REPAIR_STRING_LENGTH = 50_000
 _MAX_REPAIR_LIST_ITEMS = 100
 # Repair only production-observed fields whose comma-delimited meaning is known;
@@ -51,6 +51,8 @@ _MILLISECOND_FLOOR = 1000
 # Same policy for production-observed fields documented as a JSON string that callers send as
 # the object that string is supposed to encode.
 _JSON_STRING_OBJECT_ARGUMENTS = frozenset({("skyvern_workflow_run", "parameters")})
+# The reverse: some clients send an optional object as the JSON string of that object.
+_OBJECT_ARGUMENTS = frozenset({("skyvern_integration", "inputs")})
 
 
 def _schema_accepts_type(schema: Any, json_type: str) -> bool:
@@ -173,6 +175,16 @@ def _encode_json_object(value: Any) -> Any:
     return encoded if len(encoded) <= _MAX_REPAIR_STRING_LENGTH else value
 
 
+def _decode_json_object(value: Any) -> Any:
+    if not isinstance(value, str) or len(value) > _MAX_REPAIR_STRING_LENGTH:
+        return value
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        return value
+    return decoded if isinstance(decoded, dict) else value
+
+
 def _repair_argument_types(tool_name: str, tool: Any, arguments: dict[str, Any]) -> tuple[str, str] | None:
     if tool_name == "skyvern_browser_session_create" and arguments.get("generate_browser_profile") is None:
         arguments.pop("generate_browser_profile", None)
@@ -194,6 +206,8 @@ def _repair_argument_types(tool_name: str, tool: Any, arguments: dict[str, Any])
             and not _schema_accepts_type(schema, "object")
         ):
             arguments[name] = _encode_json_object(value)
+        elif (tool_name, name) in _OBJECT_ARGUMENTS and _schema_accepts_type(schema, "object"):
+            arguments[name] = _decode_json_object(value)
         else:
             unit_error = _millisecond_input_error(name, schema, value)
             if unit_error is not None:
@@ -307,6 +321,8 @@ def _value_safe_argument_rule(schema: dict[str, Any], value: Any) -> str | None:
     nullable = any(option.get("type") == "null" for option in options)
     if value is None and nullable:
         return None
+    if _schema_accepts_type(schema, "object"):
+        return None if isinstance(value, dict) else "must be an object"
     if not isinstance(value, str):
         return "must be a string or null" if nullable else "must be a string"
     for option in options:

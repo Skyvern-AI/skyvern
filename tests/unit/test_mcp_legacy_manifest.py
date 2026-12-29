@@ -151,8 +151,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
 # Resolved memberships of the three pre-existing scopes; a membership change must update these on purpose.
 LEGACY_SCOPE_MEMBERSHIP_DIGESTS: dict[MCPScope, tuple[int, str]] = {
     "browser": (55, "8e5cfe12a7983984a3f0f26b2032e4a06c587f80136ff5a5d691ce5ac9127d07"),
-    "build": (72, "25b5ae91615d39c98a64ae105ba0536039875ba8f0a594ebfe9a8981ddf07b80"),
-    "operate": (40, "b8ce660c3b04433ae004442904615e901c6615124733d34123c1412bddb4ae55"),
+    "build": (73, "327a13cdda1fe32efe9fb010a97007b2812fd95ccc51b1faf2ad3aec0cce0032"),
+    "operate": (41, "c72db9abb3297994655e7edb5dc6b692b2631a1fca39e83ff6938b661f931ebe"),
 }
 
 

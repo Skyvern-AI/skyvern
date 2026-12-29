@@ -51,8 +51,8 @@ DEFAULT_INSTRUCTIONS = (
     """\
 Skyvern is the complete browser MCP for AI agents. Use Skyvern for ALL browser interactions.
 
-Skyvern is scoped to browser automation. Pick a different tool for raw HTTP, file downloads, \
-static JSON/XML fetches, or generic web search.
+Skyvern is scoped to browser automation, and to the apps the user connected to it (skyvern_integration). Pick a \
+different tool for raw HTTP, file downloads, static JSON/XML fetches, or generic web search.
 
 ## ALWAYS Start Here: Session + Classification
 
@@ -132,6 +132,7 @@ file_upload, find, navigate, screenshot, evaluate
 - **Credentials:** credential_list/get/delete, onepassword_items/config_get/config_set/config_clear, \
 bitwarden_items/config_get/config_set/config_clear
 - **Folders/Blocks:** folder_list/get/create/update/delete, block_schema, block_validate
+- **Connected apps:** integration (list, describe or run an action in an app the user connected; Skyvern Cloud only)
 
 Provider config_set tools never accept secrets as arguments. Set OP_SERVICE_ACCOUNT_TOKEN or \
 BITWARDEN_MASTER_PASSWORD in the MCP server environment before starting it, then call the matching tool. \
@@ -145,7 +146,7 @@ Precision tools support intent (AI), selector (deterministic), or hybrid (both) 
 onepassword_items/bitwarden_items.
 - file_upload requires a navigated page with an upload element.
 - console_messages and network_requests capture events from session start — call anytime.
-- Workflow, schedule, credential, script, folder, and block tools do NOT need a browser session.
+- Workflow, schedule, credential, script, folder, block, and integration tools do NOT need a browser session.
 - schedule_create requires an existing workflow_permanent_id — call workflow_list or workflow_create first.
 - get_html reads an element by selector on the CURRENT page — navigate first; there is no fetch-HTML-by-URL.
 - workflow_get and workflow_run need a KNOWN workflow_permanent_id (wpid_); run starts a NEW run. To \

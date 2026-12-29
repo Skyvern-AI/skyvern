@@ -9,7 +9,7 @@ MCPScope = Literal["all", "operate", "build", "browser", "lean"]
 
 # `operate` opens no MCP-side browser (`ember` fits because Ember drives its own server-side browser).
 # `state` lives with `build` because its Save/Load *Browser* State tools need a live page and are dead surface here.
-OPERATE_SCOPE = {"workflow", "schedule", "folder", "script", "feedback", "ember", "finding"}
+OPERATE_SCOPE = {"workflow", "schedule", "folder", "script", "feedback", "ember", "finding", "integration"}
 SCOPES: dict[MCPScope, set[str]] = {
     "operate": OPERATE_SCOPE,
     # `session` is required, not cosmetic: without it build's inspection and state tools have no
