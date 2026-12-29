@@ -78,7 +78,10 @@ function linkBranchTails(
   return skipped;
 }
 
-function hasLoop(graph: MergeGraph, nextMap: Map<string, string | null>) {
+export function hasLoop(
+  graph: MergeGraph,
+  nextMap: Map<string, string | null>,
+) {
   const successors = (label: string) =>
     (graph.branches.get(label) ?? [nextMap.get(label)]).filter(
       (target): target is string => !!target && graph.labels.has(target),

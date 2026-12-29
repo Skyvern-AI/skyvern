@@ -147,7 +147,6 @@ describe("duplicateBlockBelow", () => {
             },
           ],
           activeBranchId: "branch-a",
-          mergeLabel: null,
         },
       }),
       block("a", "block_2", {
@@ -160,7 +159,6 @@ describe("duplicateBlockBelow", () => {
           model: null,
           conditionalBranchId: "branch-a",
           conditionalLabel: "block_1",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
         },
       }),
@@ -251,7 +249,6 @@ describe("duplicateBlockBelow", () => {
             },
           ],
           activeBranchId: "branch-a",
-          mergeLabel: null,
         },
       }),
       {
@@ -277,7 +274,6 @@ describe("duplicateBlockBelow", () => {
           model: null,
           conditionalBranchId: "branch-a",
           conditionalLabel: "block_1",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
           navigationGoal: "Use {{ block_1_output }}",
           parameterKeys: ["block_1_output"],
@@ -390,7 +386,6 @@ describe("duplicateBlockBelow", () => {
             },
           ],
           activeBranchId: "branch-a",
-          mergeLabel: null,
         },
       }),
       block("dependency", "block_2", {
@@ -403,7 +398,6 @@ describe("duplicateBlockBelow", () => {
           model: null,
           conditionalBranchId: "branch-a",
           conditionalLabel: "block_1",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
         },
       }),
@@ -418,7 +412,6 @@ describe("duplicateBlockBelow", () => {
           model: null,
           conditionalBranchId: "branch-a",
           conditionalLabel: "block_1",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
           code:
             "result = block_2_output\n" +
@@ -486,7 +479,6 @@ describe("duplicateBlockBelow", () => {
             },
           ],
           activeBranchId: "branch-a",
-          mergeLabel: null,
         },
       }),
       block("active-child", "block_2", {
@@ -500,7 +492,6 @@ describe("duplicateBlockBelow", () => {
           model: null,
           conditionalBranchId: "branch-a",
           conditionalLabel: "block_1",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
         },
       }),
@@ -515,7 +506,6 @@ describe("duplicateBlockBelow", () => {
           model: null,
           conditionalBranchId: "branch-b",
           conditionalLabel: "block_1",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
         },
       }),

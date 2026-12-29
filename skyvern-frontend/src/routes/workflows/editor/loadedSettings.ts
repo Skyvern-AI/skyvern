@@ -8,8 +8,6 @@ type Settings = Record<string, unknown>;
 
 /** The settings of a step or an input that the editor does not write as they were loaded. */
 export type LoadedSettings = {
-  /** The name that the step was loaded with. */
-  label: unknown;
   /** The type, and for an email step also its mailbox and action. Another kind takes none of these settings. */
   kind: Settings;
   /** What an input points at in its vault. */
@@ -65,6 +63,12 @@ const hasDefaultBranch = (branches: unknown) =>
   Array.isArray(branches) &&
   branches.some((branch: BranchCondition) => branch.is_default);
 
+/** Whether a step is stored without an Else. The editor shows one there all the same. */
+export const isStoredWithoutElse = (loaded: LoadedSettings | undefined) => {
+  const branches = loaded?.rewrittenSettings.saved.branch_conditions;
+  return branches !== undefined && !hasDefaultBranch(branches);
+};
+
 // A title has no field: the one that the editor writes is the label.
 const isShown = (written: Settings, key: string) =>
   written[key] !== undefined && key !== "title";
@@ -114,8 +118,7 @@ function comparable(settings: Settings, key: string, saved: Settings): unknown {
     // The server refuses an export without a schema, so the default one the editor shows stays once export is on.
     case "export_data_schema":
       return settings.export_enabled ? undefined : value;
-    // Every save makes new branch ids, and the branches editor adds a default branch on display when the
-    // loaded list has none; one that routes where the block itself routes is a no-op.
+    // Every save makes new branch ids, and an Else that only the editor shows is no edit.
     case "branch_conditions":
       return (value as Array<BranchCondition> | undefined)
         ?.filter(
@@ -125,7 +128,11 @@ function comparable(settings: Settings, key: string, saved: Settings): unknown {
             (branch.next_block_label != null &&
               branch.next_block_label !== settings.next_block_label),
         )
-        .map((branch) => ({ ...branch, id: undefined }));
+        .map((branch) => ({
+          ...branch,
+          id: undefined,
+          next_block_label: undefined,
+        }));
     default:
       return value;
   }
@@ -163,7 +170,6 @@ export function loadedSettingsOf(
   if (keys.length === 0) return undefined;
   const rewritten = keys.filter((key) => isShown(written, key));
   return {
-    label: saved.label,
     kind: kindOf(written),
     vaultItem: vaultItemOf(written),
     unshown: pick(
@@ -215,11 +221,21 @@ export function restoreLoadedSettings<T extends Settings>(
           settings.block_type === stored?.block_type)) &&
       // The panel of an input does not show its address for one-time codes, and another vault item has another one.
       (key !== "totp_identifier" ||
-        isSame(vaultItemOf(settings), loaded.vaultItem)) &&
-      // The loaded branches of a copy or a renamed step can lead to a name that is gone, and the canvas hides that.
-      (key !== "branch_conditions" || settings.label === loaded.label),
+        isSame(vaultItemOf(settings), loaded.vaultItem)),
   );
-  return { ...built, ...Object.fromEntries(unedited) };
+  const restored: Settings = { ...built, ...Object.fromEntries(unedited) };
+  const branches = settings.branch_conditions as
+    | Array<BranchCondition>
+    | undefined;
+  if (branches) {
+    restored.branch_conditions = (
+      restored.branch_conditions as Array<BranchCondition>
+    ).map((branch, index) => ({
+      ...branch,
+      next_block_label: branches[index]!.next_block_label,
+    }));
+  }
+  return restored as T;
 }
 
 /**
@@ -236,19 +252,29 @@ export function forgetSavedEdits<T extends { loadedSettings?: LoadedSettings }>(
   const kept = Object.keys(saved).filter((key) =>
     isSame(comparable(stored, key, saved), comparable(saved, key, saved)),
   );
+  const rewrittenSettings = {
+    saved: pick(saved, kept),
+    written: pick(written, kept),
+  };
+  // With another condition, an Else that only the editor shows still isn't stored.
+  const key = "branch_conditions";
+  if (
+    isStoredWithoutElse(loaded) &&
+    !kept.includes(key) &&
+    !hasDefaultBranch(stored[key])
+  ) {
+    rewrittenSettings.saved[key] = stored[key];
+    rewrittenSettings.written[key] = comparable(stored, key, stored);
+  }
   const loadedSettings: LoadedSettings = {
     ...loaded,
-    label: stored.label,
     unshown: pick(
       loaded.unshown,
       Object.keys(loaded.unshown).filter((key) =>
         isSame(stored[key], loaded.unshown[key]),
       ),
     ),
-    rewrittenSettings: {
-      saved: pick(saved, kept),
-      written: pick(written, kept),
-    },
+    rewrittenSettings,
   };
   return isSame(loadedSettings, loaded) ? data : { ...data, loadedSettings };
 }

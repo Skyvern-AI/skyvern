@@ -175,7 +175,6 @@ function branchContext(
     conditionalNodeId: conditional.id,
     conditionalLabel: conditional.data.label,
     branchId: scope.conditionalBranchId,
-    mergeLabel: conditional.data.mergeLabel ?? null,
   };
 }
 
@@ -398,7 +397,6 @@ export function moveBlock(
         conditionalNodeId: branch?.conditionalNodeId ?? null,
         conditionalBranchId: branch?.branchId ?? null,
         conditionalLabel: branch?.conditionalLabel ?? null,
-        conditionalMergeLabel: branch?.mergeLabel ?? null,
       },
     } as AppNode;
     if (dest.parentId) moved.parentId = dest.parentId;
@@ -416,31 +414,6 @@ export function moveBlock(
       id,
       scopeHidden(nodes, dest),
     );
-    // A branch keeps its loaded target while that step is still in the same conditional, so the
-    // branch the step left must point at its new first step, or the merge step when it is empty.
-    const left = branchContext(nodes, source);
-    if (left) {
-      const firstLeft = sourceIds[0] ? byId.get(sourceIds[0]) : undefined;
-      const firstLabel =
-        firstLeft && isWorkflowBlockNode(firstLeft)
-          ? firstLeft.data.label
-          : null;
-      nodes = nodes.map((n) =>
-        n.id === left.conditionalNodeId && n.type === "conditional"
-          ? ({
-              ...n,
-              data: {
-                ...n.data,
-                branches: n.data.branches.map((b) =>
-                  b.id === left.branchId
-                    ? { ...b, next_block_label: firstLabel }
-                    : b,
-                ),
-              },
-            } as AppNode)
-          : n,
-      );
-    }
   }
   const next = { nodes, edges };
   const movedIds = [id, ...descendants(graph.nodes, id).map((n) => n.id)];
@@ -840,9 +813,7 @@ const KEPT_ON_TURN_INTO = [
   "conditionalNodeId",
   "conditionalBranchId",
   "conditionalLabel",
-  "conditionalMergeLabel",
-  "loadedNextLabel",
-  "loadedBranchKey",
+  "loadedLinks",
 ] as const;
 
 /** Changes a step's type in place, keeping its name, notes, screenshots and place in a branch. */
@@ -987,6 +958,7 @@ export function hasSettingsBeyondText(node: AppNode): boolean {
     "docImages",
     "review",
     "loadedSettings",
+    "loadedLinks",
   ]);
   const defaults = createNode({ id: node.id }, node.type, node.data.label)
     .data as Record<string, unknown>;

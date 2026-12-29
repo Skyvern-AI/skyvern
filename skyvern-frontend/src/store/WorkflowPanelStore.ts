@@ -6,7 +6,6 @@ export type BranchContext = {
   conditionalNodeId: string;
   conditionalLabel: string;
   branchId: string;
-  mergeLabel: string | null;
 };
 
 type WorkflowPanelState = {

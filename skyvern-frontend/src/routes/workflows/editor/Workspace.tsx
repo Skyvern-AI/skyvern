@@ -1752,7 +1752,6 @@ function Workspace({
         conditionalBranchId: branch.branchId,
         conditionalLabel: branch.conditionalLabel,
         conditionalNodeId: branch.conditionalNodeId,
-        conditionalMergeLabel: branch.mergeLabel ?? null,
       };
     }
     newNodes.push(node);

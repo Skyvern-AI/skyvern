@@ -228,14 +228,8 @@ function withNamesForIds(snapshot: WorkflowSnapshot): WorkflowSnapshot {
     const place = [source, target, data?.conditionalBranchId];
     names.set(id, place.map((part) => names.get(part)).join(" "));
   }
-  // `loadedBranchKey` holds two ids with this separator between them.
-  const rename = (text: string) =>
-    text
-      .split("\u0000")
-      .map((part) => names.get(part) ?? part)
-      .join("\u0000");
   return JSON.parse(JSON.stringify(snapshot), (_key, value: unknown) =>
-    typeof value === "string" ? rename(value) : value,
+    typeof value === "string" ? (names.get(value) ?? value) : value,
   );
 }
 
