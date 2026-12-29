@@ -22370,6 +22370,10 @@ def build_browser_tools(
     # Fields the layer check centred before the typing call, each with whether that closed what was over it.
     centred_by_check: dict[str, bool] = {}
 
+    def _saying_it_closed(result: ToolResult, selector: str) -> ToolResult:
+        line = f"The page scrolled to {selector}, and what was open over it closed."
+        return dataclasses.replace(result, content=f"{result.content}\n{line}")
+
     async def _reachable_for_typing(page: Any, selector: str) -> tuple[bool, bool, dict[str, Any] | None]:
         """(reachable, occluded, occluder). Raises when the field cannot accept typed text at all. Shared
         by both typing paths: fill() does no hit-testing, so without this a covered password or email
@@ -25379,10 +25383,7 @@ def build_browser_tools(
         closed_by_scroll.clear()
         try:
             result = await _type_text(args, write)
-            if closed_by_scroll:
-                line = f"The page scrolled to {closed_by_scroll[0]}, and what was open over it closed."
-                return dataclasses.replace(result, content=f"{result.content}\n{line}")
-            return result
+            return _saying_it_closed(result, closed_by_scroll[0]) if closed_by_scroll else result
         finally:
             centred_by_check.clear()
             if write:
@@ -30331,7 +30332,8 @@ def build_browser_tools(
         refusal = _covered_error(checked, occluder)
         if (refusal.data or {}).get(BLOCKING_LAYER_DATA_KEY) != lease:
             return LayerCheck.OTHER, None
-        centred_by_check.pop(checked, None)
+        if centred_by_check.pop(checked, None):
+            refusal = _saying_it_closed(refusal, checked)
         # A held call stands in for the full one, so it leaves the address the way the full path's ref and mark
         # wrappers leave it: the loop's repeat warning keys the call on these args after dispatch.
         for key in ("selector", "mark"):
