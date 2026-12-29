@@ -1,9 +1,11 @@
+import asyncio
 import os
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 from urllib.parse import unquote, urlsplit
 
@@ -13,7 +15,11 @@ from skyvern.constants import BROWSER_CELL_DOWNLOAD_CDP_PATH, BROWSER_DOWNLOADIN
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.signing import SENSITIVE_ARTIFACT_TYPES, SENSITIVE_ARTIFACT_URL_EXPIRY_SECONDS
-from skyvern.forge.sdk.artifact.utils import is_browser_cell_download_artifact, is_browser_cell_download_uri
+from skyvern.forge.sdk.artifact.utils import (
+    is_browser_cell_download_artifact,
+    is_browser_cell_download_uri,
+    local_disk_errors,
+)
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
@@ -465,6 +471,7 @@ FILE_EXTENTSION_MAP: dict[ArtifactType, str] = {
     ArtifactType.STEP_ARCHIVE: "zip",
     ArtifactType.TASK_ARCHIVE: "zip",
     ArtifactType.SEARCH_RESPONSE: "json",
+    ArtifactType.BLOCK_INPUTS: "json",
 }
 
 
@@ -473,6 +480,15 @@ class StoredObjectVersion:
     size: int
     # Pins a later ranged read to the version this size was taken from.
     etag: str | None
+
+
+@dataclass(frozen=True)
+class DownloadParts:
+    """A download too large for memory. parts must raise, not end, when the bytes do not match size and checksum."""
+
+    size: int
+    checksum: str
+    parts: AsyncGenerator[bytes]
 
 
 class BrowserSessionArtifactLookup(Protocol):
@@ -600,6 +616,15 @@ class BaseStorage(ABC):
     @abstractmethod
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
         pass
+
+    async def retrieve_artifact_to_path(self, artifact: Artifact, path: Path) -> bool:
+        """Write the stored bytes to ``path``; False when they cannot be read. Backends that can stream override this."""
+        data = await self.retrieve_artifact(artifact)
+        if data is None:
+            return False
+        with local_disk_errors(Path(artifact.uri).name):
+            await asyncio.to_thread(path.write_bytes, data)
+        return True
 
     async def check_archived_uris(self, uris: list[str]) -> dict[str, bool]:
         """Check whether each URI points to an archived (non-retrievable) S3 object.

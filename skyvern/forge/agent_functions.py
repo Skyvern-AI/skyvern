@@ -142,7 +142,11 @@ from skyvern.webeye.scraper.scraped_page import (
     ScrapedPage,
     json_to_html,
 )
-from skyvern.webeye.utils.challenge_signature import ChallengeVendor, SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import (
+    ChallengeVendor,
+    SolverExtensionCheck,
+    SolverTimeLimit,
+)
 from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import SkyvernFrame, take_element_screenshot
@@ -198,6 +202,7 @@ if TYPE_CHECKING:
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
     from skyvern.webeye.browser_state import BrowserState
     from skyvern.webeye.computer_surface import ComputerSurface
+    from skyvern.webeye.session_downloads import SessionDownload
 
 LOG = structlog.get_logger()
 _T = TypeVar("_T")
@@ -1391,7 +1396,7 @@ class AgentFunction:
         return True
 
     def platform_email_sender(self, requested_sender: str) -> PlatformEmailSender:
-        return PlatformEmailSender(address=requested_sender, record_copy=True)
+        return PlatformEmailSender.for_address(requested_sender)
 
     async def accessible_workflow_folder_ids(self, principal: RequestPrincipal | None) -> set[str] | None:
         """Return visible folder IDs for Cloud request lists; OSS keeps organization-wide visibility."""
@@ -1737,8 +1742,21 @@ class AgentFunction:
         return None
 
     async def authorize_ui_session_mint(self, organization_id: str, bearer_token: str | None) -> None:
-        """Raising refuses the mint; OSS has no user identity provider, so the organization key alone suffices."""
-        return None
+        """Raising refuses the mint; OSS has no user identity provider, so it refuses any bearer it is given."""
+        if bearer_token is None:
+            return
+        LOG.warning(
+            "UI session refused: sign-in is configured on the UI server, but this API build cannot verify it. "
+            "Unset OIDC_ISSUER_URL on the UI server and put your own authentication in front of it, "
+            "or run an API build that verifies sign-in.",
+            organization_id=organization_id,
+        )
+        raise SkyvernHTTPException(
+            "Sign-in is turned on for this UI, but the Skyvern API it connects to cannot verify sign-ins. "
+            "Signing in again will not help. Contact the person who runs this Skyvern server.",
+            status_code=401,
+            error_code="sign_in_not_supported",
+        )
 
     async def enforce_request_role(
         self,
@@ -2366,7 +2384,7 @@ class AgentFunction:
         return ()
 
     async def agent_skills(
-        self, *, organization_id: str, workflow_permanent_id: str | None, agent: str
+        self, *, organization_id: str, workflow_permanent_id: str | None, agent: str, run_id: str | None = None
     ) -> list[AvailableSkill]:
         return []
 
@@ -2438,7 +2456,7 @@ class AgentFunction:
         del organization_id
         return None
 
-    def ember_trigger_sources(self) -> list[EmberTriggerSource]:
+    async def ember_trigger_sources(self, organization_id: str) -> list[EmberTriggerSource]:
         return []
 
     async def create_ember_trigger(
@@ -2690,6 +2708,9 @@ class AgentFunction:
         """Raise HTTPException when the organization may not be handed an API key."""
         return None
 
+    async def user_display_name(self, user_id: str) -> str | None:
+        return None
+
     async def resolve_member_api_key_user_id(self, organization_id: str, token_id: str) -> str | None:
         return None
 
@@ -2814,8 +2835,8 @@ class AgentFunction:
     def on_browser_context_abandoned(self, browser_context: BrowserContext) -> None:
         """Creation failed after this context was created, so no run ever acquired it. OSS no-op."""
 
-    def on_raw_har_read(self, path: str, driver: Playwright | None) -> None:
-        """Nothing reads the unmasked HAR file after this, but the driver that wrote it may still be running after a
+    def on_raw_har_read(self, path: str, writer: Playwright | BrowserContext | None) -> None:
+        """Nothing reads the unmasked HAR file after this, but the driver of ``writer`` may still write it after a
         cancelled close. Self-hosted installations keep the file."""
 
     async def on_run_har_captured(
@@ -3241,7 +3262,8 @@ class AgentFunction:
 
         Called once the parallel verifier has produced a CompleteAction, before the step
         and task are marked completed. Return True to accept; False to reject, which makes
-        the agent keep going and fail safe at max steps rather than falsely completing.
+        the agent keep going and fail safe at max steps rather than falsely completing. Task V3
+        takes one rejection per run: a completed verdict its model sends after that stands.
         OSS accepts everything; a deployment may override to hold specific blocks (e.g. a
         submit block whose AI fallback would otherwise complete without a deterministic
         confirmation check) to a stricter gate. Raising CompletionGateTerminationError ends the
@@ -3411,9 +3433,17 @@ class AgentFunction:
         Cloud override provides actual solving; OSS base is a no-op."""
         return False
 
-    async def solver_extension_check(self, page: Page) -> SolverExtensionCheck | None:
+    async def solver_extension_check(
+        self, page: Page, *, time_limit: SolverTimeLimit | None = None
+    ) -> SolverExtensionCheck | None:
         """What the solver extension found and did on this page, or None when the deployment has none. Exceptions
-        reach the caller."""
+        reach the caller. ``time_limit`` is the caller's own, which a check may extend."""
+        return None
+
+    async def page_after_challenge(self, page: Page) -> SolverExtensionCheck | None:
+        """What is on the page now, after a look at its challenge that did not finish: the challenge (``found``), the
+        page without it (``landed_on``), or neither when the page could not be read. None when the deployment does not
+        read it."""
         return None
 
     async def solve_recaptcha_token(
@@ -3493,6 +3523,10 @@ class AgentFunction:
         A deployment schedules its solve-ledger writes here without awaiting them; the scope must never alter the
         call's result or exception. OSS records nothing."""
         return nullcontext(ChallengeSolveRecord())
+
+    def is_custom_hosted_hcaptcha_frame_url(self, url: str) -> bool:
+        """Whether a deployment recognizes this widget frame for failure reporting."""
+        return False
 
     def resolve_captcha_solver_extension_timeout(self, page: Page | RecordingPage, default_timeout: float) -> float:
         """The wait budget for the direct ladder's solver-extension arm, resolved inside the solver scope.
@@ -3785,6 +3819,7 @@ class AgentFunction:
         organization_id: str,
         credential_id: str,
         required_scopes: list[str] | None = None,
+        rejected_token: str | None = None,
     ) -> Credentials | None:
         result = await google_tokens.resolve_google_credentials(
             organization_id,
@@ -4240,6 +4275,12 @@ class AgentFunction:
 
         Script generation moved to block-level via _generate_pending_script_for_block() in service.py.
         """
+
+    async def session_downloads(
+        self, *, organization_id: str, browser_session_id: str, run_id: str
+    ) -> list[SessionDownload]:
+        """The run's downloads that the browser session has begun and not stored, or has refused."""
+        return []
 
     async def post_action_execution(self, action: Action) -> None:
         pass

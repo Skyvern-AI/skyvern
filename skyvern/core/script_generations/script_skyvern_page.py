@@ -42,6 +42,7 @@ from skyvern.forge.sdk.api.files import (
     get_path_for_workflow_download_directory,
     list_files_in_directory,
     resolve_run_download_id,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -82,6 +83,7 @@ from skyvern.webeye.actions.responses import ActionFailure, ActionResult, Action
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
+from skyvern.webeye.native_downloads import new_downloads
 from skyvern.webeye.navigation import (
     default_navigation_settle,
     navigate_with_retry,
@@ -452,6 +454,7 @@ class ScriptSkyvernPage(SkyvernPage):
                             browser_session_id=context.browser_session_id,
                             attempt_started_at=attempt_started_at,
                         )
+                        await wait_for_pending_renames(download_dir)
                         files_after = (
                             list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                             if local_files_before is not None
@@ -462,8 +465,8 @@ class ScriptSkyvernPage(SkyvernPage):
                         )
                         files_after += session_files_after or []
 
-                        new_file_paths = set(files_after) - set(
-                            (local_files_before or []) + (session_files_before or [])
+                        new_file_paths = new_downloads(
+                            files_after, (local_files_before or []) + (session_files_before or [])
                         )
                         if new_file_paths:
                             download_triggered = True

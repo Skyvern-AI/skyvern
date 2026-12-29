@@ -43,6 +43,7 @@ ArtifactType = typing.Union[
         "step_archive",
         "task_archive",
         "search_response",
+        "block_inputs",
         "download",
         "unknown",
     ],

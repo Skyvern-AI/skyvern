@@ -341,6 +341,13 @@ async def google_oauth_callback(
         raise HTTPException(status_code=400, detail=str(exc))
     except google_oauth_service.EncryptionNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+    LOG.info(
+        "Promoted pending Google OAuth credential",
+        credential_id=credential.id,
+        organization_id=current_org.organization_id,
+        is_reconnect=is_reconnect,
+        refresh_token_expires_in=token_data.get("refresh_token_expires_in"),
+    )
 
     if is_reconnect:
         await record_request_audit_event(

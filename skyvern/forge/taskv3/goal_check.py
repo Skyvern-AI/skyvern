@@ -225,7 +225,7 @@ def render_goal_check_prompt(
     prompt = prompt_engine.load_prompt(
         GOAL_CHECK_PROMPT_NAME,
         goal=redact(goal),
-        instructions=_head(redact(instructions), INSTRUCTIONS_MAX_CHARS),
+        instructions=redact(instructions),
         n_calls=len(trail.entries),
         tool_trail=tool_trail,
         page_read_age=page_read_age,
@@ -263,7 +263,7 @@ def render_unlisted_reask_prompt(
         complete_criterion=criterion(redact(complete_criterion)),
         terminate_criterion=criterion(redact(terminate_criterion or "")),
         criteria_untrusted=criteria_untrusted,
-        instructions=instruction(_head(redact(instructions), INSTRUCTIONS_MAX_CHARS)),
+        instructions=instruction(redact(instructions)),
         instructions_untrusted=instructions_untrusted,
         status=status,
         reason=_untrusted(_head(redact(reason), REASON_MAX_CHARS)),

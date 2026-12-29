@@ -21,6 +21,8 @@ from skyvern.forge import app
 from skyvern.forge.sdk.ember.browser_code_contract import (
     DEMONSTRATED_OPERATIONS,
     DENIED_WHILE_TAINTED,
+    PAGE_STATE_OPERATIONS,
+    PAGE_STATE_RESTORE_FAILED_ERROR_CODE,
     BrowserCodeCellResult,
     BrowserCodeHost,
     BrowserCodeOperation,
@@ -58,10 +60,13 @@ from skyvern.forge.sdk.ember.runtime import (
     EmberBrowserSessionUnavailable,
     bound_call_browser_session,
     browser_evidence_commit_lock,
+    browser_session_lock,
     browser_session_recovery,
     browser_session_turn,
+    close_browser_session_quietly,
     effective_browser_session_id,
     mcp_browser_context,
+    refuse_browser_session,
 )
 from skyvern.forge.sdk.ember.screenshot_utils import capturing_tool_call_id, withdraw_frame_captured_before
 from skyvern.forge.sdk.workflow.reached_download_target import DownloadClaimHelperContract
@@ -320,6 +325,8 @@ def _operation_fact(operation: BrowserCodeOperation) -> dict[str, Any]:
         fact["selector"] = operation.selector
     if operation.error:
         fact["error"] = operation.error
+    if operation.challenge:
+        fact["challenge"] = operation.challenge
     return fact
 
 
@@ -389,6 +396,12 @@ def _take_interruption_note(host: BrowserCodeHost) -> dict[str, Any]:
                 if key in payload
             },
         }
+    if host.page_state_restored_for_run:
+        host.page_state_restored_for_run = False
+        notes["page_state_undone"] = (
+            "the headers and viewport size that earlier calls set were undone for a test run in this browser; page, "
+            "locator, and frame objects from those calls no longer work, other values are kept"
+        )
     if not host.interrupted:
         return notes
     operation = host.interrupted_operation
@@ -421,6 +434,27 @@ async def _discard_session(host: BrowserCodeHost) -> None:
         )
     if host.session is session:
         host.session = None
+        host.page_state_changed = False
+
+
+def _tab_is_gone(page: Page) -> bool:
+    """A dropped connection makes a page read closed too, but then no page in its context reads open."""
+    return page.is_closed() and any(not other.is_closed() for other in page.context.pages)
+
+
+async def _discard_after_failed_restore(ember_ctx: AgentContext, page: Page, failure: Exception) -> bool:
+    """Drop the session, and its browser when ``page`` may still have the headers or size that code set.
+    Returns whether the browser was retired."""
+    host = ember_ctx.browser_code_host
+    changed, browser_session_id = host.page_state_changed, host.browser_session_id
+    await _discard_session(host)
+    if not changed or browser_session_id is None:
+        return False
+    if getattr(failure, "error_code", None) == PAGE_STATE_RESTORE_FAILED_ERROR_CODE or _tab_is_gone(page):
+        return False
+    refuse_browser_session(browser_session_id)
+    await close_browser_session_quietly(ember_ctx.organization_id, browser_session_id)
+    return True
 
 
 async def _session_for_page(
@@ -442,11 +476,13 @@ async def _session_for_page(
         session.page is not page
         or (host.browser_session_id, host.browser_session_generation) != (browser_session_id, generation)
     ):
+        previous_page = session.page
         try:
             await session.rebind(page)
-        except BrowserCodeSessionUnavailableError:
-            await _discard_session(host)
+        except BrowserCodeSessionUnavailableError as exc:
+            await _discard_after_failed_restore(ember_ctx, previous_page, exc)
             raise
+        host.page_state_changed = False
         notes["handles_invalidated"] = (
             "the browser tab or session changed; page, locator, and frame objects from earlier calls no longer "
             "work, other values are kept"
@@ -654,15 +690,22 @@ async def _run_bound_cell(
                         host.interrupted_operation = None
                         await asyncio.shield(_discard_session(host))
                         raise
-                    except BrowserCodeSessionUnavailableError:
-                        await _discard_session(host)
+                    except BrowserCodeSessionUnavailableError as exc:
+                        if exc.error_code == "session_lost":
+                            await _discard_after_failed_restore(ember_ctx, session.page, exc)
+                        else:
+                            # The worker answered, so the page was restored or its browser is already retired.
+                            await _discard_session(host)
                         raise
+                    host.page_state_changed = False
                 if fresh_namespace:
                     notes["fresh_namespace"] = "this call started a new interpreter; earlier Python values are absent"
                 # Scrubbing works on values returned to the model; a screenshot, script or fetch can carry
                 # what a secret-carrying run left on the page somewhere else, so code cannot use those here.
                 pixels_denied = browser_session_id in ember_ctx.secret_run_browser_session_ids
                 cell = await _run_cell(host, session, code, timeout, deny_pixels=pixels_denied)
+                if cell.operations_omitted or any(op.operation in PAGE_STATE_OPERATIONS for op in cell.operations):
+                    host.page_state_changed = True
         except BrowserCodeSessionUnavailableError as exc:
             if exc.session_ended:
                 if entered_browser:
@@ -839,6 +882,43 @@ async def _stage_cell_frame(
                 withdrawn_capture_id=withdrawn.capture_id if withdrawn else None,
                 capture_ms=round((time.monotonic() - started) * 1000),
             )
+
+
+async def restore_page_state_before_run(ember_ctx: AgentContext, browser_session_id: str | None) -> str | None:
+    """Undo the headers and viewport size that code set, so a run in the same browser starts from the page's own.
+    Returns why the run must not start when they could not be undone."""
+    host = ember_ctx.browser_code_host
+    if browser_session_id is None or host.session is None:
+        return None
+    async with browser_session_lock(ember_ctx, session_id=browser_session_id):
+        session = host.session
+        if session is None or not host.page_state_changed or host.browser_session_id != browser_session_id:
+            return None
+        page = session.page
+        if _tab_is_gone(page):
+            return None
+        try:
+            await session.rebind(page)
+        except Exception as exc:
+            browser_retired = await _discard_after_failed_restore(ember_ctx, page, exc)
+            LOG.warning(
+                "Browser code page state was not restored before a run, so the run was refused",
+                browser_session_id=browser_session_id,
+                browser_retired=browser_retired,
+                exc_info=True,
+            )
+            return (
+                "The test was not started: code that ran earlier in this browser had changed the page's headers or "
+                "viewport size, and they could not be put back. "
+                + (
+                    "That browser is no longer used."
+                    if browser_retired
+                    else "That tab was closed; its browser is still open."
+                )
+            )
+        host.page_state_changed = False
+        host.page_state_restored_for_run = True
+        return None
 
 
 async def close_browser_code_session(ember_ctx: AgentContext) -> None:

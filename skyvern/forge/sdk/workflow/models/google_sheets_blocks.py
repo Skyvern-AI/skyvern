@@ -13,6 +13,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
 from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
 from skyvern.forge.sdk.services import google_oauth_service
+from skyvern.forge.sdk.workflow.block_inputs import store_block_inputs
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models._jinja import (
     jinja_json_finalize_required_binding_env,
@@ -38,6 +39,10 @@ from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
 LOG = structlog.get_logger()
 
 _SHEETS_WRITE_SEQ = count()
+
+
+def _shown_value(cell: dict[str, Any]) -> Any:
+    return cell.get("formattedValue") or next(iter((cell.get("userEnteredValue") or {}).values()), "")
 
 
 def _occupancy_marker(cell: dict[str, Any]) -> dict[str, Any]:
@@ -235,7 +240,17 @@ class GoogleSheetsReadBlock(Block):
                 organization_id=organization_id,
             )
 
-        a1 = build_a1(self.sheet_name, self.range)
+        try:
+            a1 = build_a1(self.sheet_name, self.range)
+        except ValueError as e:
+            return await self.build_block_result(
+                success=False,
+                failure_reason=f"{e} Nothing was sent to Google Sheets.",
+                output_parameter_value=None,
+                status=BlockStatus.failed,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
         if not a1:
             return await self.build_block_result(
                 success=False,
@@ -729,7 +744,17 @@ class GoogleSheetsWriteBlock(Block):
                 organization_id=organization_id,
             )
 
-        a1 = build_a1(self.sheet_name, self.range)
+        try:
+            a1 = build_a1(self.sheet_name, self.range)
+        except ValueError as e:
+            return await self.build_block_result(
+                success=False,
+                failure_reason=f"{e} Nothing was sent to Google Sheets.",
+                output_parameter_value=None,
+                status=BlockStatus.failed,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
         if not a1:
             return await self.build_block_result(
                 success=False,
@@ -841,6 +866,7 @@ class GoogleSheetsWriteBlock(Block):
                 organization_id=organization_id,
             )
 
+        await store_block_inputs(workflow_run_block_id, organization_id, {"rows": rows}, workflow_run_context)
         range_sent = a1
         start_letters = destination_start_column(self.range)
         destination_snapshot: dict[str, Any] | None = None
@@ -1048,6 +1074,7 @@ class GoogleSheetsWriteBlock(Block):
         known_sheet_id: int | None = None,
     ) -> BlockResult:
         sheet_id: int | None = known_sheet_id
+        tab_in_both_fields = bool(self.sheet_name) and "!" in (self.range or "")
         try:
             if sheet_id is None and self.sheet_name:
                 sheet_id = await self._resolve_sheet_id(
@@ -1065,7 +1092,7 @@ class GoogleSheetsWriteBlock(Block):
                         access_token=access_token,
                         sheet_title=a1_prefix,
                     )
-            if sheet_id is None and rich.sheet_title:
+            if sheet_id is None and rich.sheet_title and not tab_in_both_fields:
                 # rich.sheet_id is local to the source spreadsheet; resolve by title against the destination.
                 sheet_id = await self._resolve_sheet_id(
                     spreadsheet_id=spreadsheet_id,
@@ -1088,7 +1115,9 @@ class GoogleSheetsWriteBlock(Block):
             return await self.build_block_result(
                 success=False,
                 failure_reason=(
-                    "Could not resolve sheet_id for batchUpdate; "
+                    f"The spreadsheet has no tab titled exactly {self.sheet_name!r}; nothing was written."
+                    if tab_in_both_fields
+                    else "Could not resolve sheet_id for batchUpdate; "
                     "set sheet_name on the Write block or include sheet_title in the input"
                 ),
                 output_parameter_value=None,
@@ -1097,6 +1126,12 @@ class GoogleSheetsWriteBlock(Block):
                 organization_id=organization_id,
             )
 
+        await store_block_inputs(
+            workflow_run_block_id,
+            organization_id,
+            lambda: {"rows": [[_shown_value(cell) for cell in row] for row in rich.cells]},
+            workflow_run_context,
+        )
         fields_mask = "userEnteredValue,userEnteredFormat,note,hyperlink"
         requests: list[dict[str, Any]] = []
         required_width = 0
@@ -1105,7 +1140,8 @@ class GoogleSheetsWriteBlock(Block):
         if self.write_mode == "append":
             append_col_offset = leading_column_offset(a1)
             padded_cells: list[list[dict[str, Any]]]
-            if append_col_offset:
+            # A named range can read as a column millions wide; the width check below refuses it without padding.
+            if 0 < append_col_offset <= MAX_COLUMN_INDEX:
                 padded_cells = [[{}] * append_col_offset + row for row in rich.cells]
             else:
                 padded_cells = list(rich.cells)
@@ -1122,7 +1158,7 @@ class GoogleSheetsWriteBlock(Block):
             merge_origin_row: int | None = None
             merge_origin_col = append_col_offset
             if padded_cells:
-                required_width = max(len(row) for row in padded_cells)
+                required_width = append_col_offset + max(len(row) for row in rich.cells)
         else:
             rows_payload = [{"values": row} for row in rich.cells]
             try:

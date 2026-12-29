@@ -84,10 +84,13 @@ class IntegrationAction(BaseModel):
     needs: list[str] = Field(default_factory=list)
     acts: bool = False
     # "block:<BlockType value>", the existing block that runs the action, or "runner:<name>", our own code in
-    # action_runners.ACTION_RUNNERS or a runner that cloud code supplies. Only the integration_action block calls one.
+    # action_runners.ACTION_RUNNERS or a runner that cloud code supplies.
     runs_via: str
     agent_step: Literal["tool", "saved_block_only"] = "tool"
     requires_workflow_integration_updates_enabled: bool = Field(default=False, exclude=True)
+    # How a caller with no workflow of its own runs the action. "needs_run": our own code that keeps files on a run, as
+    # every block does. "never": it needs what earlier steps left on the run, a signed-in person, or a saved workflow.
+    standalone: Literal["needs_run", "never"] | None = Field(default=None, exclude=True)
 
 
 class TriggerEventField(BaseModel):
@@ -136,6 +139,8 @@ class IntegrationEntry(BaseModel):
     credential_form_id: str | None = None
     learn_more_url: str | None = None
     to: str | None = None
+    # The page numbers these sentences and shows text between backticks as code.
+    setup_steps: list[str] = Field(default_factory=list, exclude_if=lambda steps: not steps)
     # The page groups entries by kind and keeps this order inside each group.
     position: int = Field(exclude=True)
     actions: list[IntegrationAction] = Field(default_factory=list)
@@ -187,6 +192,7 @@ def ember_payload(entry: IntegrationEntry, *, schemas: bool = True) -> dict[str,
         "accounts": True,
         "keywords": True,
         "logo": True,
+        "setup_steps": True,
         "triggers": {"__all__": {"secrets_schema", "event_fields", "summary"}},
     }
     data = entry.model_dump(exclude_none=True, exclude=excluded if schemas else excluded | _SCHEMA_FIELDS)
@@ -338,6 +344,7 @@ def _organize_action(
         acts=True,
         runs_via=_block(BlockType.EMAIL_INBOX),
         agent_step="saved_block_only",
+        standalone="never",
     )
 
 
@@ -620,11 +627,12 @@ def _calendar_action(
     acts: bool,
     outputs: dict[str, Any],
 ) -> IntegrationAction:
+    calendar = {**_CALENDAR_FIELD, "x-option-kind": "writable_calendars"} if acts else _CALENDAR_FIELD
     return IntegrationAction(
         id=action_id,
         name=name,
         description=description,
-        inputs={"type": "object", "properties": {"calendar_id": _CALENDAR_FIELD, **properties}, "required": required},
+        inputs={"type": "object", "properties": {"calendar_id": calendar, **properties}, "required": required},
         outputs=outputs,
         needs=list(_CALENDAR_NEEDS),
         acts=acts,
@@ -725,6 +733,174 @@ CALENDAR_ACTIONS: tuple[IntegrationAction, ...] = (
                 "added": {"type": "array", "title": "Guests added", "items": {"type": "string"}},
             },
         },
+    ),
+)
+
+_ONEDRIVE_ENTRY_ID = "onedrive"
+_ONEDRIVE_NEEDS = ["Files.ReadWrite.All"]
+_ONEDRIVE_FOLDER_FIELD: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        "Open the folder in OneDrive or SharePoint, choose Copy link, and paste the link, or pick a folder"
+    ),
+    "format": "connection_option",
+    "x-option-kind": "folders",
+}
+_ONEDRIVE_ITEM_PROPERTIES: dict[str, Any] = {
+    "id": {
+        "type": "string",
+        "title": "ID",
+        "description": "A folder's ID can be used as the folder of another OneDrive and SharePoint step.",
+    },
+    "name": {"type": ["string", "null"], "title": "Name"},
+    "web_url": {"type": ["string", "null"], "title": "Link"},
+}
+_ONEDRIVE_FILE_SIZE: dict[str, Any] = {"type": ["integer", "null"], "title": "Size in bytes"}
+
+
+def _onedrive_action(
+    action_id: str,
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str],
+    *,
+    acts: bool,
+    outputs: dict[str, Any],
+    standalone: Literal["needs_run", "never"] | None = None,
+) -> IntegrationAction:
+    return IntegrationAction(
+        id=action_id,
+        name=name,
+        description=description,
+        inputs={"type": "object", "properties": properties, "required": required},
+        outputs={"type": "object", "properties": outputs},
+        needs=list(_ONEDRIVE_NEEDS),
+        acts=acts,
+        runs_via=f"runner:{_ONEDRIVE_ENTRY_ID}",
+        agent_step="saved_block_only",
+        standalone=standalone,
+    )
+
+
+ONEDRIVE_ACTIONS: tuple[IntegrationAction, ...] = (
+    _onedrive_action(
+        "upload_files",
+        "Upload files",
+        "Upload this run's files to a OneDrive or SharePoint folder. A file already there with the same name is kept.",
+        {
+            "folder": {**_ONEDRIVE_FOLDER_FIELD, "title": "Folder"},
+            "file_names": {
+                "type": "array",
+                "items": {"type": "string"},
+                "title": "File names",
+                "description": (
+                    'Names of this run\'s files to upload, as a list, for example ["report.pdf"]. '
+                    "Leave empty to upload every file this run downloaded."
+                ),
+            },
+        },
+        ["folder"],
+        acts=True,
+        outputs={
+            "files": {
+                "type": "array",
+                "title": "Files",
+                "items": {
+                    "type": "object",
+                    "properties": {**_ONEDRIVE_ITEM_PROPERTIES, "size": _ONEDRIVE_FILE_SIZE},
+                },
+            },
+            "count": {"type": "integer", "title": "Count"},
+        },
+        standalone="never",
+    ),
+    _onedrive_action(
+        "list_folder",
+        "List folder",
+        "List the files and folders in a OneDrive or SharePoint folder.",
+        {
+            "folder": {**_ONEDRIVE_FOLDER_FIELD, "title": "Folder"},
+            "max_results": {"type": "integer", "title": "Max results", "minimum": 1, "maximum": 1000, "default": 100},
+        },
+        ["folder"],
+        acts=False,
+        outputs={
+            "files": {
+                "type": "array",
+                "title": "Files and folders",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        **_ONEDRIVE_ITEM_PROPERTIES,
+                        "size": _ONEDRIVE_FILE_SIZE,
+                        "is_folder": {"type": "boolean", "title": "Is a folder"},
+                        "modified_at": {"type": ["string", "null"], "title": "Modified"},
+                    },
+                },
+            },
+            "count": {"type": "integer", "title": "Count"},
+            "has_more": {"type": "boolean", "title": "More items"},
+        },
+    ),
+    _onedrive_action(
+        "create_folder",
+        "Create folder",
+        "Create a folder in a OneDrive or SharePoint folder. If the name is taken, the new folder gets another name.",
+        {
+            "parent_folder": {**_ONEDRIVE_FOLDER_FIELD, "title": "Parent folder"},
+            "folder_name": {"type": "string", "title": "Folder name", "pattern": r"\S"},
+        },
+        ["parent_folder", "folder_name"],
+        acts=True,
+        outputs=_ONEDRIVE_ITEM_PROPERTIES,
+    ),
+    _onedrive_action(
+        "download_files",
+        "Download files",
+        "Download files from OneDrive or SharePoint into this run, so later steps can read, upload or email them.",
+        {
+            "items": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "title": "Files and folders",
+                "description": (
+                    "Links to files or folders, as a list. In OneDrive or SharePoint, choose Copy link on each one. "
+                    "An ID from List folder works too. A folder gives the files directly in it, not its subfolders."
+                ),
+                "minItems": 1,
+                "maxItems": 1000,
+            },
+        },
+        ["items"],
+        acts=False,
+        outputs={
+            "files": {
+                "type": "array",
+                "title": "Files",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "title": "ID"},
+                        "filename": {"type": "string", "title": "File name in this run"},
+                        "url": {"type": "string", "title": "Link"},
+                    },
+                },
+            },
+            "downloaded_file_urls": {"type": "array", "title": "File links", "items": {"type": "string"}},
+            "errors": {
+                "type": "array",
+                "title": "Errors",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "item": {"type": "string", "title": "Item"},
+                        "error": {"type": "string", "title": "Reason"},
+                    },
+                },
+            },
+        },
+        standalone="needs_run",
     ),
 )
 
@@ -1066,6 +1242,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=True,
                 runs_via=_block(BlockType.FILE_UPLOAD),
+                standalone="never",
             ),
             IntegrationAction(
                 id="download_files",
@@ -1138,6 +1315,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=False,
                 runs_via="runner:google_drive_download",
+                standalone="needs_run",
             ),
         ],
     ),
@@ -1156,6 +1334,21 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
         capability_scopes=list(_CALENDAR_NEEDS),
         position=7,
         actions=list(CALENDAR_ACTIONS),
+    ),
+    IntegrationEntry(
+        id=_ONEDRIVE_ENTRY_ID,
+        name="OneDrive and SharePoint",
+        category="Workspace",
+        description="Upload files to and download files from OneDrive and SharePoint, and list and create folders.",
+        keywords=["microsoft 365", "office 365", "files", "folder", "upload", "download", "document library"],
+        status="comingSoon",
+        kind="oauth",
+        logo="onedrive",
+        oauth_provider="microsoft",
+        oauth_scope_profile=microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES,
+        required_scopes=list(_ONEDRIVE_NEEDS),
+        position=7,
+        actions=list(ONEDRIVE_ACTIONS),
     ),
     IntegrationEntry(
         id="mcp",
@@ -1238,6 +1431,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 inputs=block_inputs(PowerBIQueryBlockYAML, ("dataset_id", "query", "max_rows")),
                 runs_via=_block(BlockType.POWERBI_QUERY),
                 agent_step="saved_block_only",
+                standalone="never",
             ),
         ],
     ),
@@ -1339,7 +1533,7 @@ def connect_via(entry: IntegrationEntry) -> Literal["native"] | None:
     return None if entry.oauth_provider is None else "native"
 
 
-def _account_state(entry: IntegrationEntry, account: IntegrationAccount) -> str:
+def account_state(entry: IntegrationEntry, account: IntegrationAccount) -> str:
     # A native Google grant missing this app's scopes is active but cannot serve it, as the page's partial-grant check.
     if account.provider != "google" or account.state != google_oauth_service.STATE_ACTIVE:
         return account.state
@@ -1358,7 +1552,7 @@ def integration_state(entry: IntegrationEntry) -> IntegrationState | None:
     """One answer for the page: None when the entry has nothing to connect in this org."""
     if entry.unavailable_reason is not None:
         return "unavailable"
-    states = {_account_state(entry, account) for account in entry.accounts or []}
+    states = {account_state(entry, account) for account in entry.accounts or []}
     if google_oauth_service.STATE_ACTIVE in states:
         return "connected"
     if entry.accounts_unavailable == "read_failed":
@@ -1382,7 +1576,7 @@ def status_payload(entry: IntegrationEntry) -> dict[str, Any] | None:
         "connectVia": connect_via(entry),
         # States only: the route shares the catalog's read permission, which does not cover account names or emails.
         "accounts": [
-            {"state": _account_state(entry, account)}
+            {"state": account_state(entry, account)}
             for account in entry.accounts or []
             if account.state != google_oauth_service.STATE_REVOKED
         ],
@@ -1644,7 +1838,7 @@ async def integration_entries_for_org(
         unavailable=await _unavailable_reasons(organization_id) if include_unavailable else None,
     )
     # Neither the page nor Copilot's integration list has a use for an entry with nothing to connect yet;
-    # Copilot reads every trigger through its trigger tools.
+    # Copilot reads the triggers that the organization can see through its trigger tools.
     return [entry for entry in entries if include_trigger_only or entry.kind != "trigger"]
 
 

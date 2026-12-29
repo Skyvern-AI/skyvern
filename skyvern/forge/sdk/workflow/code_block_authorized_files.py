@@ -32,12 +32,14 @@ from skyvern.webeye.browser_factory import resolve_artifact_path
 from skyvern.webeye.browser_object_predicates import DownloadLike, is_download_like
 from skyvern.webeye.cdp_download_interceptor import (
     DownloadTally,
+    browser_saved_download_name,
     download_tally_for_context,
     is_monitoring_browser_downloads_for_context,
     monitor_saved_download_name,
     normalize_download_filename,
     settle_browser_downloads_for_context,
 )
+from skyvern.webeye.native_downloads import listener_names_download, listener_saved_download
 
 AUTHORIZED_FILE_UNAVAILABLE_ERROR = (
     "The declared file input could not be materialized. Check that the file_url is available and retry."
@@ -354,9 +356,7 @@ def read_authorized_file(
 
 
 def _download_disk_name(download: DownloadLike) -> str:
-    # Chrome writes the suggested name literally, so a real "%20" stays "%20" on disk; escaping "%"
-    # keeps the upload-name sanitizer's URL-decoding out of the disk match.
-    return normalize_download_filename((download.suggested_filename or "").replace("%", "%25"))
+    return browser_saved_download_name(download.suggested_filename or "")
 
 
 def _download_name_spellings(download: DownloadLike) -> tuple[str, ...]:
@@ -370,9 +370,8 @@ def _download_name_spellings(download: DownloadLike) -> tuple[str, ...]:
 class BlockDownloadLog:
     """Every download a block's pages start, in start order, and which of them have finished.
 
-    Under the run-scoped binding Chrome overwrites a same-name download in place, and the file ends up
-    holding whichever finished last. Two same-name downloads in flight together therefore leave a file no
-    claim can prove is its own; one started after another has finished simply replaces it.
+    In a browser we only attached to, Chrome overwrites a same-name file with whichever download
+    finished last. If two overlap, neither claim can prove it owns the file.
     """
 
     def __init__(self, context: Any) -> None:
@@ -547,7 +546,7 @@ def run_directory_entry_identities(download_root: str | Path, run_id: str) -> fr
 
 def _collision_pattern(filename: str) -> re.Pattern[str]:
     name = PurePath(filename)
-    # Some bindings uniquify a collision as "name (1).ext"; the run-scoped one overwrites instead.
+    # The listener adds " (1)" to a taken name. Chrome overwrites it in an attached browser.
     return re.compile(rf"^{re.escape(name.stem)}( \(\d+\))?{re.escape(name.suffix)}$")
 
 
@@ -740,25 +739,35 @@ async def capture_claimed_download(
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR) from None
     # The on-disk name is a GUID, or a collision-suffixed copy of the suggested one.
     filename = normalize_download_filename(download.suggested_filename or "")
-    path_of = download.path if download_log is None else download_log.path_of(download)
-    playwright_path = await _playwright_download_path(path_of, deadline)
-    settled = playwright_path if playwright_path is not None and playwright_path.is_file() else None
+    monitoring = is_monitoring_browser_downloads_for_context(context)
+    listener_named = not monitoring and listener_names_download(download, context)
+    listener_save = None
+    playwright_path = None
+    if listener_named:
+        decision["listener_named"] = listener_named
+        if download_log is None or download_log.started(download):
+            listener_save = await listener_saved_download(download, deadline - asyncio.get_running_loop().time())
+        settled = listener_save.path if listener_save is not None else None
+    else:
+        path_of = download.path if download_log is None else download_log.path_of(download)
+        playwright_path = await _playwright_download_path(path_of, deadline)
+        settled = playwright_path if playwright_path is not None and playwright_path.is_file() else None
     if settled is not None and _entry_identity(settled) in inherited_files:
         decide("refused_inherited_file")
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
     decision["suggested_name_fp"] = diagnostic_fingerprint(filename)
-    decision["playwright_directory"] = None if playwright_path is None else str(playwright_path.parent)
-    decision["playwright_path_is_file"] = settled is not None
+    if not listener_named:
+        decision["playwright_directory"] = None if playwright_path is None else str(playwright_path.parent)
+        decision["playwright_path_is_file"] = settled is not None
     from_registered_artifact = False
     if settled is not None:
         filename = filename or settled.name
     else:
-        # Under the run-scoped setDownloadBehavior binding Chrome writes the file itself and Playwright's
-        # own path never exists; the monitor-owned binding saves under names no Download can derive.
-        monitoring = is_monitoring_browser_downloads_for_context(context)
+        # In a browser we only attached to, Chrome writes the file outside Playwright's path.
+        # The monitor saves under names no Download can derive.
         decision["monitor_owns_binding"] = monitoring
         decision["registered_source"] = registered is not None
-        if (monitoring and registered is None) or not filename:
+        if not listener_named and ((monitoring and registered is None) or not filename):
             decide("refused_no_suggested_name" if not filename else "refused_monitor_owned_binding")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         # The monitor denies the browser's own transfer and fetches the file itself, so Playwright reports
@@ -767,6 +776,9 @@ async def capture_claimed_download(
         decision["browser_failure"] = failure
         if failure is not None and not (monitoring and failure == "canceled"):
             decide("refused_browser_reported_failure")
+            raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
+        if listener_named:
+            decide("refused_no_listener_file")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         if download_log is not None and download_log.superseded(download):
             decide("refused_superseded_same_name_download")
@@ -822,9 +834,17 @@ async def capture_claimed_download(
         except AuthorizedFileAccessError:
             decide("refused_capture")
             raise
-        # Checked again once the bytes are captured: a same-name download that started during the scan could
-        # have overwritten the file first. One that starts later is caught when the captured hash is re-verified.
-        if download_log is not None and download_log.superseded(download):
+        if listener_save is not None and listener_save.identity != (
+            materialized.device,
+            materialized.inode,
+            materialized.size,
+            materialized.mtime_ns,
+        ):
+            decide("refused_replaced_after_save")
+            raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
+        # In a browser we only attached to, a same-name download could overwrite the file during capture.
+        # Re-verifying the hash catches later changes.
+        if not listener_named and download_log is not None and download_log.superseded(download):
             decide("refused_superseded_during_capture")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         # A registered row is matched by collision-equivalent name, which supersession compares exactly, so a

@@ -47,7 +47,6 @@ from skyvern.forge.sdk.api.files import (
     check_downloading_files_and_wait_for_download_to_complete,
     get_path_for_workflow_download_directory,
     list_files_in_directory,
-    recover_download_extension,
     rename_file,
     resolve_run_download_id,
     wait_for_pending_renames,
@@ -165,6 +164,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     ORIGINAL_FILENAME_MARKER,
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
     download_filename_from_suffix,
+    real_download_extension,
 )
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat
 from skyvern.webeye.typed_logins import begin_block
@@ -1076,6 +1076,8 @@ async def _update_workflow_block(
             task_output.failure_category = task_block_failure_category(
                 task_output.failure_category, updated_task.status, updated_task.failure_reason
             )
+            if updated_task.status == TaskStatus.completed:
+                task_output.limit_reached = context.task_limits_reached.get(task_id)
             final_output = task_output.model_dump()
             step_for_billing: Step | None = None
             if step_id:
@@ -2811,6 +2813,7 @@ async def download(
 
             # Track local files before download for renaming with download_suffix
             local_download_dir = get_path_for_workflow_download_directory(download_run_id)
+            await wait_for_pending_renames(local_download_dir)
             local_files_before = current_attempt_local_files(local_download_dir)
             local_file_signatures_before: dict[str, tuple[int, int]] = {}
             for file_path in local_files_before:
@@ -2952,15 +2955,7 @@ async def download(
                     if Path(local_basename).suffix == BROWSER_DOWNLOADING_SUFFIX:
                         continue
                     applied_download = context.download_suffix_applied_files.get(local_basename)
-                    file_extension = Path(applied_download[0] if applied_download else local_basename).suffix
-                    if not file_extension:
-                        file_extension = recover_download_extension(file_path, cached_download_suffix)
-                        if file_extension:
-                            LOG.info(
-                                "Recovered missing download file extension from file content",
-                                file=file_path,
-                                extension=file_extension,
-                            )
+                    original_filename = applied_download[0] if applied_download else local_basename
                     existing_names = {
                         Path(f).name
                         for f in list_files_in_directory(local_download_dir)
@@ -2968,9 +2963,9 @@ async def download(
                     }
                     desired_name = download_filename_from_suffix(
                         cached_download_suffix,
-                        file_extension,
+                        real_download_extension(original_filename, file_path),
                         existing_names,
-                        original_filename=applied_download[0] if applied_download else local_basename,
+                        original_filename=original_filename,
                     )
                     # context suffix fields are omitted: cached-script mode bakes the suffix into the
                     # generated script (no per-step contextvar stamping), so there is no task_block-vs-
@@ -3128,6 +3123,7 @@ async def download(
 
             LOG.warning("Failed to run download block. Falling back to AI run.", exc_info=True)
             fallback_download_dir = get_path_for_workflow_download_directory(download_run_id)
+            await wait_for_pending_renames(fallback_download_dir)
             fallback_files_before = current_attempt_local_files(fallback_download_dir)
             fallback_file_signatures_before: dict[str, tuple[int, int]] = {}
             for file_path in fallback_files_before:

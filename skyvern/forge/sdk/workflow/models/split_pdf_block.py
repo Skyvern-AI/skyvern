@@ -12,7 +12,7 @@ import structlog
 from pypdf import PdfReader, PdfWriter
 
 from skyvern.config import settings
-from skyvern.constants import MAX_FILE_PARSE_INPUT_TOKENS
+from skyvern.constants import MAX_FILE_PARSE_INPUT_TOKENS, MAX_IN_MEMORY_FILE_MB
 from skyvern.exceptions import PDFParsingError, SplitPdfTooManyPages
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
@@ -154,7 +154,13 @@ class SplitPdfBlock(Block):
                 parse_uri_to_path(self.file_url)
             )
             return resolved, is_temp
-        return await download_file(self.file_url, organization_id=organization_id), True
+        path = await download_file(
+            self.file_url,
+            max_size_mb=MAX_IN_MEMORY_FILE_MB,
+            organization_id=organization_id,
+            limit_managed_file_size=True,
+        )
+        return path, True
 
     @staticmethod
     def _parse_llm_json_response(response: Any, expected_key: str) -> dict[str, Any]:

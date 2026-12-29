@@ -5,8 +5,16 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+RECONNECT_REQUIRED_CODE = "reconnect_required"
+RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+# These fail before any byte of the request leaves, so a write is known not to have been sent.
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
 
 class ProviderAPIError(RuntimeError):
+    # A sentence for the user on what the step had already finished; a runner adds it to the failure reason.
+    finished_before = ""
+
     def __init__(self, *, status: int, code: str | None, message: str) -> None:
         super().__init__(message)
         self.status = status
@@ -55,7 +63,8 @@ async def send_with_retry(
     factor: float,
     max_seconds: float | None = None,
 ) -> httpx.Response:
-    """Return the last response or raise the last transport error; any other exception propagates unretried."""
+    """Return the last response or raise the last transport error; any other exception propagates unretried. A response
+    that asks for a longer pause than ``max_seconds`` is returned at once."""
     for attempt in range(1, max_attempts):
         try:
             response = await send()
@@ -67,6 +76,8 @@ async def send_with_retry(
             if not is_retryable(response):
                 return response
             retry_after = response.headers.get("Retry-After")
+            if max_seconds is not None and (retry_after_seconds(retry_after) or 0) > max_seconds:
+                return response
         await asyncio.sleep(
             compute_backoff(attempt, retry_after, base_seconds=base_seconds, factor=factor, max_seconds=max_seconds)
         )

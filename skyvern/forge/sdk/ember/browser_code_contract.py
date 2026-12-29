@@ -15,9 +15,14 @@ DEMONSTRATED_OPERATIONS = frozenset(
     {"click", "dblclick", "tap", "fill", "type", "press", "press_sequentially", "check", "uncheck", "set_checked"}
     | {"select_option"}
 )
+# Page operations whose effect stays on the page until the code session restores it. Keep equal to
+# BLOCK_SCOPED_PAGE_STATE_MUTATORS in codeblock/page_operation_broker.py, which cannot be imported here.
+PAGE_STATE_OPERATIONS = frozenset({"set_extra_http_headers", "set_viewport_size"})
 BROWSER_SESSION_UNAVAILABLE_ERROR_CODE = "browser_session_unavailable"
 # A tab the code changed was neither restored nor confirmed closed, so the browser that holds it must be retired.
 PAGE_STATE_UNCONFIRMED_ERROR_CODE = "page_state_unconfirmed"
+# A tab the code changed was not restored, and was closed instead.
+PAGE_STATE_RESTORE_FAILED_ERROR_CODE = "page_state_restore_failed"
 # Page operations refused on a page a secret-carrying test ran in, because each can return a transformation of a
 # secret that value-matching scrubbing cannot catch; text reads stay allowed since scrubbing covers them.
 DENIED_WHILE_TAINTED = frozenset(
@@ -82,6 +87,8 @@ class BrowserCodeOperation:
     result_url: str | None = None
     # The URL a goto was asked to open; a failed goto's result_url is the browser's error page instead.
     target_url: str | None = None
+    # The solver's receipt for a solve_captcha call.
+    challenge: dict[str, str | None] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -93,6 +100,7 @@ class BrowserCodeOperation:
             "source_url": self.source_url,
             "result_url": self.result_url,
             "target_url": self.target_url,
+            "challenge": self.challenge,
         }
 
     @classmethod
@@ -106,6 +114,7 @@ class BrowserCodeOperation:
             source_url=payload.get("source_url"),
             result_url=payload.get("result_url"),
             target_url=payload.get("target_url"),
+            challenge=payload.get("challenge"),
         )
 
 
@@ -242,6 +251,8 @@ class BrowserCodeHost:
     browser_session_id: str | None = None
     browser_session_generation: int = 0
     sessions_opened: int = 0
+    page_state_changed: bool = False
+    page_state_restored_for_run: bool = False
     interrupted: bool = False
     interrupted_operation: BrowserCodeOperation | None = None
     # A cell that finished but whose call was cancelled before its result was returned.

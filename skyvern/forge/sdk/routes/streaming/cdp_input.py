@@ -46,6 +46,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
     release_browser_state,
     wait_for_browser_state,
+    wait_for_lost_connection,
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
@@ -103,6 +104,7 @@ _MAX_DELTA = 10000
 _MAX_KEY_LEN = 32
 _MAX_CODE_LEN = 32
 _MODIFIER_MASK = 0xF
+_SHIFT_MODIFIER = 8
 # Left, right and middle, as Input.dispatchMouseEvent numbers them.
 _MOUSE_BUTTONS_MASK = 0b111
 _MAX_VK_CODE = 0xFE
@@ -453,6 +455,10 @@ def _validate_key_event(msg: dict) -> dict | None:
     if isinstance(text, str) and len(text) == 1 and text.isprintable() and event_type == "keyDown":
         result["text"] = text
 
+    # Chrome sends a form, starts a new line and presses a button on the character that Enter types.
+    if key == "Enter" and event_type != "keyUp" and result["modifiers"] in (0, _SHIFT_MODIFIER):
+        result.update(type="keyDown", text="\r")
+
     # Forward `windowsVirtualKeyCode` so CDP can resolve non-printable keys
     # (Backspace, Enter, Arrow*, etc.) to actual editing actions.
     vk = msg.get("windowsVirtualKeyCode")
@@ -676,6 +682,12 @@ async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") ->
         await websocket.close(code=code, reason=reason)
     except Exception:
         pass
+
+
+async def _close_on_lost_connection(websocket: WebSocket, browser_state: BrowserState, browser_session_id: str) -> None:
+    await wait_for_lost_connection(browser_state, browser_session_id)
+    # Not a final code: the viewer redials, and its new channel gets a new browser connection.
+    await _close_ws_safely(websocket, 1011, "browser-connection-lost")
 
 
 async def _stream_reauthorization_applies(principal: RequestPrincipal | None, organization_id: str) -> bool:
@@ -1903,7 +1915,7 @@ async def cdp_input_browser_session_stream(
 
     input_session: ActivePageCdpInputSession | None = None
     browser_state: BrowserState | None = None
-    reauthorization_task: asyncio.Task[None] | None = None
+    side_tasks: list[asyncio.Task[None]] = []
     remove_browsing_guard: t.Callable[[], t.Awaitable[None]] | None = None
     try:
         if reauthorization_required or monitor_required:
@@ -1918,12 +1930,14 @@ async def cdp_input_browser_session_stream(
                     principal, organization_id
                 )
 
-            reauthorization_task = asyncio.create_task(
-                _reauthorize_stream_periodically(
-                    websocket,
-                    reauthorize_current_session,
-                    {"browser_session_id": browser_session_id},
-                    should_reauthorize=should_reauthorize if monitor_required else None,
+            side_tasks.append(
+                asyncio.create_task(
+                    _reauthorize_stream_periodically(
+                        websocket,
+                        reauthorize_current_session,
+                        {"browser_session_id": browser_session_id},
+                        should_reauthorize=should_reauthorize if monitor_required else None,
+                    )
                 )
             )
 
@@ -1949,6 +1963,7 @@ async def cdp_input_browser_session_stream(
             LOG.warning("CDP input: timed out waiting for browser state", browser_session_id=browser_session_id)
             await websocket.close(code=4408, reason="browser_state_timeout")
             return
+        side_tasks.append(asyncio.create_task(_close_on_lost_connection(websocket, browser_state, browser_session_id)))
 
         input_session = ActivePageCdpInputSession(
             browser_state, browser_session_id, "browser_session", organization_id=organization_id
@@ -2008,13 +2023,12 @@ async def cdp_input_browser_session_stream(
         LOG.warning("CDP input: unexpected error", browser_session_id=browser_session_id, exc_info=True)
     finally:
         try:
-            if reauthorization_task is not None:
-                reauthorization_task.cancel()
+            for task in side_tasks:
+                task.cancel()
             if remove_browsing_guard is not None:
                 # Shielded: the guard covers the whole browser context, so a cancelled handler must not leave it installed.
                 await asyncio.shield(remove_browsing_guard())
-            if reauthorization_task is not None:
-                await asyncio.gather(reauthorization_task, return_exceptions=True)
+            await asyncio.gather(*side_tasks, return_exceptions=True)
         finally:
             await _close_input_session_and_release_browser_state(
                 input_session, browser_state, "browser_session", browser_session_id

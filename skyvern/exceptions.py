@@ -1325,6 +1325,18 @@ class DownloadFileMaxWaitingTime(SkyvernException):
         super().__init__(f"Long-time downloading files [{downloading_files}].")
 
 
+class SessionDownloadRefused(SkyvernException):
+    """The browser session refused a download over a limit that a second attempt at the same file passes too."""
+
+
+class SessionDownloadNotSaved(SkyvernException):
+    """The browser session refused a download over a limit that a second attempt may not pass, or over an unknown one."""
+
+
+class SessionDownloadUnfinished(SkyvernException):
+    """A download was still arriving, or being saved, when the step's download wait ended."""
+
+
 class NoFileDownloadTriggered(SkyvernException):
     def __init__(self, element_id: str) -> None:
         super().__init__(f"Clicking on element doesn't trigger the file download. element_id={element_id}")
@@ -2001,6 +2013,19 @@ class FailedToGetTOTPVerificationCode(SkyvernException):
         super().__init__(f"Failed to get TOTP verification code. reason: {reason}")
 
 
+GMAIL_NEEDS_RECONNECT_REASON = (
+    "This login gets its code from a Gmail account that Skyvern can't read any more. "
+    "Reconnect it in Integrations, then run the agent again."
+)
+
+
+class GmailNeedsReconnect(FailedToGetTOTPVerificationCode):
+    def __init__(self, *, other_inbox_connected: bool) -> None:
+        self.other_inbox_connected = other_inbox_connected
+        self.reason = GMAIL_NEEDS_RECONNECT_REASON
+        SkyvernException.__init__(self, self.reason)
+
+
 class SkyvernContextWindowExceededError(SkyvernException):
     def __init__(self, model: str | None = None, prompt_name: str | None = None) -> None:
         details = []
@@ -2438,6 +2463,16 @@ class CodeBlockRunnerSelectionError(SkyvernException):
     The block-execution call site catches this and fails the block closed instead of
     silently falling back to in-process execution.
     """
+
+
+class DownloadCopyError(SkyvernException):
+    """This process could not keep a stored download on its own disk. The stored file is not affected."""
+
+    def __init__(self, filename: str, error: OSError) -> None:
+        super().__init__(
+            f"The file {filename} was downloaded and stored, but the run could not write its own copy of it to disk: "
+            f"{error.strerror or type(error).__name__}."
+        )
 
 
 class DownloadSaveIncompleteError(SkyvernException):

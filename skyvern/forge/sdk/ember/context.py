@@ -1358,9 +1358,6 @@ class AgentResult:
     # Legacy marker for turns that wrote canonical before snapshot isolation.
     # Terminal handlers retain rollback support for those persisted turns.
     canonical_was_persisted_due_to_param_change: bool = False
-    # Exact model-owned contract deletion must survive to the auto-accept write; ordinary saves
-    # still preserve a stored contract when their rebuilt definition omits this Copilot field.
-    clear_persisted_completion_contract: bool = False
     # Criteria lifecycle decision + adjudication counters the route persists
     # after the turn; None when persisted criteria are disabled.
     completion_criteria_turn_state: CompletionCriteriaTurnState | None = None
@@ -1712,7 +1709,6 @@ class EmberContext(AgentContext):
     # Legacy marker for turns that wrote canonical before snapshot isolation.
     # Terminal handlers retain rollback support for those persisted turns.
     canonical_was_persisted_due_to_param_change: bool = False
-    clear_persisted_completion_contract: bool = False
     completion_criteria_turn_state: CompletionCriteriaTurnState | None = None
     prior_block_count: int | None = None
     narrative_block_attempts: dict[str, NarrativeBlockAttempt] = field(default_factory=dict)

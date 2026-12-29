@@ -20,6 +20,7 @@ from skyvern.config import settings
 from skyvern.core.script_generations.fuzzy_matcher import match_option as _match_option
 from skyvern.core.script_generations.skyvern_page_ai import SkyvernPageAi
 from skyvern.exceptions import (
+    GmailNeedsReconnect,
     NoTOTPSecretFound,
     ScriptTerminationException,
     SkyvernActionFailed,
@@ -1302,7 +1303,7 @@ class SkyvernPage(Page):
                     # and cause the locator to time out mid-input.
                     await locator.fill(value, timeout=timeout)
                     return original_value
-                except NoTOTPSecretFound:
+                except (NoTOTPSecretFound, GmailNeedsReconnect):
                     raise
                 except StaleFrameSelectionError:
                     raise
@@ -1737,6 +1738,9 @@ class SkyvernPage(Page):
         model: dict[str, Any] | str | None = None,
     ) -> bool:
         """Validate the current page state using AI.
+
+        Through the SDK, the call raises an error when the check can't run or doesn't finish. `False` means that
+        the check finished and the answer is no.
 
         Args:
             prompt: Validation criteria or condition to check

@@ -216,6 +216,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml as _emb
 from skyvern.forge.sdk.ember.workflow_yaml import _repair_next_block_label_chain as _repair_next_block_label_chain
 from skyvern.forge.sdk.ember.workflow_yaml import (
     dump_workflow_yaml,
+    effective_completion_contract,
     inherited_header_settings,
     merge_private_workflow_settings,
     omits_input_sensitivity,
@@ -227,6 +228,7 @@ from skyvern.forge.sdk.forge_log import _generated_log_value, exception_log_fiel
 from skyvern.forge.sdk.routes.agent_protocol import (
     _flatten_workflow_run_timeline,
     _read_workflow_and_run,
+    client_visible_workflow,
     create_workflow,
 )
 from skyvern.forge.sdk.routes.browser_profiles import (
@@ -1260,10 +1262,23 @@ def _client_visible_proposal(proposal: dict[str, Any], stored: Workflow | None) 
     for name in ("extra_http_headers", "cdp_connect_headers"):
         if name in submitted and submitted[name] is None:
             private_settings[name] = {}
-    return client_visible_proposed_workflow({**proposal, **private_settings})
+    visible = {**proposal, **private_settings}
+    workflow_yaml, definition = proposal.get(EMBER_PROPOSAL_YAML_KEY), proposal.get("workflow_definition")
+    if workflow_yaml and isinstance(definition, dict):
+        visible["workflow_definition"] = {
+            **definition,
+            "completion_contract": effective_completion_contract(workflow_yaml, stored),
+        }
+    return client_visible_proposed_workflow(visible)
 
 
-async def _client_visible_updated_workflow(updated_workflow: Workflow, agent_result: AgentResult) -> dict[str, Any]:
+async def _client_visible_updated_workflow(
+    updated_workflow: Workflow, agent_result: AgentResult, *, saved: Workflow | None
+) -> dict[str, Any]:
+    if saved is not None:
+        # A draft always says version 1, and the editor's next save names the version that it holds. The latest
+        # version can already be another person's, so this is the row that the turn's own save returned.
+        return (await client_visible_workflow(saved)).model_dump(mode="json")
     return await _client_visible_response_proposal(
         _build_proposed_workflow_data(updated_workflow, agent_result),
         workflow_permanent_id=updated_workflow.workflow_permanent_id,
@@ -2105,7 +2120,9 @@ async def _persist_cancel_turn(
         proposed_workflow_run = await _terminal_proposal_run_facts(chat, proposed_workflow_metadata, organization_id)
         visible_workflow: dict[str, Any] | None = None
         if updated_workflow is not None and agent_result is not None:
-            visible_workflow = await _client_visible_updated_workflow(updated_workflow, agent_result)
+            visible_workflow = await _client_visible_updated_workflow(
+                updated_workflow, agent_result, saved=_staged_commit()
+            )
         elif published_draft is not None:
             visible_workflow = await _client_visible_response_proposal(
                 published_draft, workflow_permanent_id=chat.workflow_permanent_id, organization_id=organization_id
@@ -2246,14 +2263,11 @@ async def _finalise_normal_turn(
                 if agent_result.staged_workflow is not None
                 else None,
                 metadata=ember_proposal_metadata(chat.proposed_workflow),
-                clear_persisted_completion_contract=bool(
-                    getattr(agent_result, "clear_persisted_completion_contract", False)
-                ),
             )
             staged_commit_landed = True
             marker = _STAGED_COMMIT_LANDED.get()
             if marker is not None:
-                marker[0] = True
+                marker[0] = applied_workflow
         except WorkflowPinnedByRunGroup:
             # Nothing landed, so there is nothing to roll back. The draft waits for a manual Accept, which
             # saves a new version and leaves the running group's version alone.
@@ -2348,7 +2362,9 @@ async def _finalise_normal_turn(
         "type": EmberStreamMessageType.RESPONSE,
         "workflow_copilot_chat_id": chat.workflow_copilot_chat_id,
         "message": user_response,
-        "updated_workflow": await _client_visible_updated_workflow(updated_workflow, agent_result)
+        "updated_workflow": await _client_visible_updated_workflow(
+            updated_workflow, agent_result, saved=applied_workflow if staged_commit_landed else _staged_commit()
+        )
         if updated_workflow
         else None,
         "response_time": assistant_message.created_at if assistant_message else datetime.now(UTC),
@@ -2416,7 +2432,6 @@ async def _commit_staged_workflow(
     staged_workflow: Workflow | None,
     proposal: dict[str, Any] | None = None,
     metadata: EmberProposalMetadata | None = None,
-    clear_persisted_completion_contract: bool = False,
 ) -> Workflow | None:
     """Overwrite the current workflow version in place (auto-accept path).
 
@@ -2445,6 +2460,10 @@ async def _commit_staged_workflow(
                 )
             }
         )
+        definition = staged_workflow.workflow_definition.model_copy(
+            update={"completion_contract": request.workflow_definition.completion_contract}
+        )
+        staged_workflow = staged_workflow.model_copy(update={"workflow_definition": definition})
     # The staged title was resolved when the turn parsed its YAML; a rename that landed after that
     # outranks it, under the same rule manual Accept applies. This read is not best-effort: writing
     # the staged title without it would silently revert that rename, and the caller rolls back.
@@ -2493,7 +2512,8 @@ async def _commit_staged_workflow(
         sequential_key=staged_workflow.sequential_key,
         edited_by=EMBER_RUN_CREATOR,
         build_source=WorkflowBuildSource.ember,
-        preserve_completion_contract=not clear_persisted_completion_contract,
+        # A resolved proposal already names the contract, also when it names none.
+        preserve_completion_contract=proposal is None,
         validate_code_block_templates=False,
         preserve_redacted_credential_references_from=canonical,
     )
@@ -2504,13 +2524,18 @@ _CANONICAL_ROLLED_BACK: contextvars.ContextVar[list[bool] | None] = contextvars.
     default=None,
 )
 
-# Whether this turn's staged commit actually reached canonical. ``asyncio.shield`` copies the
+# The row that this turn's staged commit wrote, once it reached canonical. ``asyncio.shield`` copies the
 # context, so a ``ContextVar.set`` inside the finalizer is invisible to the handler cleaning up
 # after it raises; mutating a list both contexts already hold is what survives that copy.
-_STAGED_COMMIT_LANDED: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+_STAGED_COMMIT_LANDED: contextvars.ContextVar[list[Workflow | None] | None] = contextvars.ContextVar(
     "copilot_staged_commit_landed",
     default=None,
 )
+
+
+def _staged_commit() -> Workflow | None:
+    marker = _STAGED_COMMIT_LANDED.get()
+    return marker[0] if marker else None
 
 
 def _staged_commit_landed() -> bool:
@@ -2918,7 +2943,7 @@ async def run_ember_turn(
     _CANONICAL_ROLLED_BACK.set(canonical_rolled_back)
     # Set by the finalizer once ``_commit_staged_workflow`` returns, so it means the commit
     # landed rather than that auto-accept was on when the turn started.
-    staged_commit_landed: list[bool] = [False]
+    staged_commit_landed: list[Workflow | None] = [None]
     _STAGED_COMMIT_LANDED.set(staged_commit_landed)
     cancel_watcher: asyncio.Task[None] | None = None
     current_code_available = False

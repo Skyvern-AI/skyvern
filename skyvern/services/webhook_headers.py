@@ -9,8 +9,6 @@ from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, TokenDecryptionError
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK, resolve_masked_headers
 
-WEBHOOK_HEADERS_MAX_COUNT = 10
-WEBHOOK_HEADER_ORIGINS_MAX_COUNT = 10
 # Both token columns are indexed: PostgreSQL refuses an index entry over about 2,700 bytes, and encryption adds a third.
 WEBHOOK_HEADERS_MAX_STORED_BYTES = 1800
 
@@ -64,8 +62,6 @@ def _origin(url: str) -> str:
 
 
 def _normalize_origins(origins: list[str]) -> list[str]:
-    if len(origins) > WEBHOOK_HEADER_ORIGINS_MAX_COUNT:
-        raise InvalidWebhookHeaders(f"At most {WEBHOOK_HEADER_ORIGINS_MAX_COUNT} webhook origins are allowed.")
     normalized = []
     for index, origin in enumerate(origins, 1):
         try:
@@ -81,8 +77,6 @@ def _normalize_origins(origins: list[str]) -> list[str]:
 
 
 def _validate_headers(headers: dict[str, str]) -> None:
-    if len(headers) > WEBHOOK_HEADERS_MAX_COUNT:
-        raise InvalidWebhookHeaders(f"At most {WEBHOOK_HEADERS_MAX_COUNT} webhook headers are allowed.")
     seen = set()
     for name, value in headers.items():
         if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):

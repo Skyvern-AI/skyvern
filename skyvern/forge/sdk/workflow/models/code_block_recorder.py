@@ -70,6 +70,10 @@ CODE_BLOCK_FILENAME = "<code_block>"
 # full_code = "\nasync def wrapper(...):\n<user code from line 3>"; user line = frame line - 2
 CODE_LINE_OFFSET = 2
 MAX_RECORDED_ACTION_VALIDATION_ERROR_FIELDS = 20
+# Parameter redaction withholds a whole recorded action once its text passes 64 Ki characters. A script is recorded twice, as
+# js_code and in the description, so two of these must fit with room for the rest.
+RECORDED_TEXT_MAX_CHARS = 24 * 1024
+RECORDED_DESCRIPTION_MAX_CHARS = 300
 PENDING_CALL_DELAY_SECONDS = 20.0
 # Shared by persistence and Copilot projection. The measured attribute-heavy click fixture's
 # first cause line ends at character 933, so 1000 retains it without forwarding the 8000-character
@@ -684,13 +688,18 @@ def user_code_line_from_exception(exc: BaseException) -> int | None:
         return None
 
 
+def _recorded_text(text: str) -> str:
+    """Longer text is left out whole: a cut could split a secret, and masking would then miss it."""
+    return text if len(text) <= RECORDED_TEXT_MAX_CHARS else f"({len(text)} characters, not recorded)"
+
+
 def _describe(name: str, target: str | None, args: tuple[Any, ...]) -> str:
     arg = next((str(a) for a in args if isinstance(a, (str, int, float))), None)
     parts = [name]
     if target:
         parts.append(target)
     if arg is not None and arg != target:
-        parts.append(arg[:200])
+        parts.append(_recorded_text(arg))
     return " ".join(parts)
 
 
@@ -790,7 +799,8 @@ def _recorded_action_fields(
         if schema is not None:
             fields["data_extraction_schema"] = schema
     elif action_type == ActionType.EXECUTE_JS:
-        fields["js_code"] = _string_value(kwargs.get("expression", _arg(args, 0)))
+        script = _string_value(kwargs.get("expression", _arg(args, 0)))
+        fields["js_code"] = None if script is None else _recorded_text(script)
     elif action_type == ActionType.KEYPRESS:
         keys = kwargs.get("keys", _arg(args, 0))
         fields["keys"] = (
@@ -2169,7 +2179,7 @@ class RecordingPage:
             if record_prompt:
                 prompt = kwargs.get("prompt", args[0] if args else None)
                 if isinstance(prompt, str) and prompt.strip():
-                    description = " ".join(prompt.split())[:200]
+                    description = _recorded_text(" ".join(prompt.split()))
 
             async def call() -> Any:
                 if self.__recorder.strategy_aware_typing and name in ("fill", "type"):

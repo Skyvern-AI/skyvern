@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Literal
 
 import structlog
@@ -8,6 +8,8 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from skyvern.forge import app
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.integrations.action_runners import (
     ACTION_RUNNERS,
     ActionRunContext,
@@ -22,12 +24,16 @@ from skyvern.forge.sdk.integrations.catalog import (
 )
 from skyvern.forge.sdk.integrations.connected_accounts import connected_account_fields
 from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
+from skyvern.forge.sdk.workflow.block_inputs import store_block_inputs
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
 from skyvern.schemas.workflows import BLOCK_TYPE_MAP, BlockResult, BlockStatus, BlockType
 
 LOG = structlog.get_logger()
+
+# The blocks that store what they were given themselves.
+_BLOCKS_THAT_STORE_INPUTS = frozenset({BlockType.SEND_EMAIL, BlockType.GOOGLE_SHEETS_WRITE})
 
 
 class IntegrationActionError(Exception):
@@ -46,15 +52,15 @@ def _accepts_text(schema: dict[str, Any]) -> bool:
     return schema.get("type") == "string" or any(_accepts_text(option) for option in schema.get("anyOf", []))
 
 
-def validate_action_inputs(action: IntegrationAction, inputs: dict[str, Any]) -> None:
+def validate_action_inputs(action: IntegrationAction, inputs: dict[str, Any], *, templates: bool = True) -> None:
     """Raise IntegrationActionError naming the first input that does not fit the action's schema. A templated
-    text value renders at run time, so only its presence is checked."""
+    text value renders at run time, so only its presence is checked, unless no value is a template."""
     properties = action.inputs.get("properties", {})
     if unknown := sorted(set(inputs) - set(properties)):
         raise IntegrationActionError(f"Unknown input {unknown[0]!r}; this action takes {sorted(properties)}.")
     templated = set()
     for name, value in inputs.items():
-        if _templated(value) and "const" not in properties[name]:
+        if templates and _templated(value) and "const" not in properties[name]:
             if not _accepts_text(properties[name]):
                 raise IntegrationActionError(f"Input {name!r} is not text, so it cannot use a template.")
             templated.add(name)
@@ -70,6 +76,19 @@ def validate_action_inputs(action: IntegrationAction, inputs: dict[str, Any]) ->
         expected = errors[0].validator_value if errors[0].validator in ("type", "enum", "const") else None
         detail = f"expected {expected}" if expected is not None else f"fails {errors[0].validator}"
         raise IntegrationActionError(f"Input {field!r} does not fit this action ({detail}).")
+
+
+def _runs_on_its_own() -> bool:
+    context = skyvern_context.current()
+    return context is not None and context.trigger_type == WorkflowRunTriggerType.integration_action
+
+
+def blank_required_input(action: IntegrationAction, inputs: Mapping[str, Any]) -> str | None:
+    for name in action.inputs.get("required", []):
+        value = inputs.get(name)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return name
+    return None
 
 
 def runnable_blocks(blocks: Sequence[Block]) -> list[Block]:
@@ -175,12 +194,9 @@ class IntegrationActionBlock(Block):
                     workflow_run_block_id,
                     organization_id,
                 )
-        for name in action.inputs.get("required", []):
-            value = inputs.get(name)
-            if value is None or (isinstance(value, str) and not value.strip()):
-                return await self._failure(
-                    f"{entry.name}: {name!r} is required.", workflow_run_block_id, organization_id
-                )
+        await store_block_inputs(workflow_run_block_id, organization_id, {"inputs": inputs}, workflow_run_context)
+        if name := blank_required_input(action, inputs):
+            return await self._failure(f"{entry.name}: {name!r} is required.", workflow_run_block_id, organization_id)
         try:
             run_context = ActionRunContext(workflow_run_id=workflow_run_id, workflow_run_block_id=workflow_run_block_id)
             output = await runner(organization_id, connection_id, action.id, inputs, run_context)
@@ -283,6 +299,9 @@ class IntegrationActionBlock(Block):
         effective_org_id = organization_id or workflow_run_context.organization_id
         if not effective_org_id:
             return await self._failure("Integration action has no organization to run in.", workflow_run_block_id, None)
+        if _runs_on_its_own():
+            # The caller sent finished values, so braces in them are text.
+            self.mark_fields_prerendered(["inputs"])
         rendered = self
         if self.connection_id:
             try:
@@ -325,7 +344,7 @@ class IntegrationActionBlock(Block):
             inner.mark_fields_prerendered(self.inputs)
         inner._agent_smtp_isolation = self._agent_smtp_isolation
         try:
-            return await inner.execute(
+            result = await inner.execute(
                 workflow_run_id,
                 workflow_run_block_id,
                 organization_id=effective_org_id,
@@ -335,10 +354,28 @@ class IntegrationActionBlock(Block):
         finally:
             # The outer block's wrapper clears a failed block's output unless this block recorded one.
             self._output_recorded_this_execution = inner._output_recorded_this_execution
+        if inner.block_type not in _BLOCKS_THAT_STORE_INPUTS:
+            # The block filled in its own fields as it ran. A template that is still there was never used.
+            await store_block_inputs(
+                workflow_run_block_id,
+                effective_org_id,
+                lambda: {
+                    "inputs": {
+                        name: getattr(inner, name)
+                        for name in rendered.action_inputs()
+                        if not _templated(getattr(inner, name))
+                    }
+                },
+                workflow_run_context,
+            )
+        return result
 
     async def _generate_workflow_run_block_description(
         self, workflow_run_block_id: str, organization_id: str | None = None
     ) -> None:
+        # The description goes to a model and a log, and here the inputs are a caller's own data. The title says enough.
+        if _runs_on_its_own():
+            return
         # Described as the block it runs, so that block's exclusions apply, such as keeping Gmail contents out.
         try:
             inner = self.inner_block()

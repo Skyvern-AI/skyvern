@@ -424,7 +424,7 @@ def _code_only_browser_schema_guidance(*, agent_blocks: bool = False, image_ocr:
         "Use one focused code block per durable browser goal, such as open, search, submit, expand, or extract.",
         "`code` is async Python with a Playwright `page` object and, as Python values named by key, each entry of its `parameter_keys`: workflow parameter keys and earlier block outputs as `<label>_output`. A dict key named like a dict method (`values`, `items`, `keys`, `get`) reads with brackets, `x['values']`, in code and in `{{ }}`, because `x.values` is the method. Helper namespaces are pre-injected: no `import` statements, no dunder (`__name__`) names or attributes. Normalize parameter values before page inputs. Pass the complete workflow to update tools as a `workflow` object; multiline `code` is a plain JSON string.",
         WRAPPER_SCOPE_RUNTIME_FACT,
-        f"A persisted code block must not use {' or '.join(f'page.{member}' for member in DENIED_PAGE_MEMBERS)}.",
+        f"A persisted code block must not use {' or '.join(DENIED_PAGE_MEMBERS)}.",
         "For an extraction-intent `code` block, derive a typed `extraction_schema` from the goal and the scouted page, carry it as `code_artifact_metadata.extraction_schema`, and conform the block's `return` to it.",
         availability,
         "Use concrete selectors and text anchors found during exploration.",

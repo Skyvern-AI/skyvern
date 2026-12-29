@@ -9,6 +9,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.services.request_principal import (
     get_request_principal,
     pending_route_action,
+    pending_route_handler,
     pending_stream_authorization,
 )
 from skyvern.forge.sdk.services.request_reads import RequestReads, request_reads
@@ -53,10 +54,12 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.agent_protocol.get_api_keys": "api_key.list",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifact": "artifact.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifact_content": "artifact.read",
+    "skyvern.forge.sdk.routes.agent_protocol.get_artifact_pages": "artifact.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifact_signed_url": "artifact.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifacts": "artifact.list",
     "skyvern.forge.sdk.routes.agent_protocol.get_browser_types": "browser_type.list",
     "skyvern.forge.sdk.routes.agent_protocol.get_current_organization": "organization.settings.read",
+    "skyvern.forge.sdk.routes.agent_protocol.get_file_pages": "workflow_run.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_file_signed_url": "workflow.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_folder": "workflow_folder.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_folders": "workflow_folder.list",
@@ -332,8 +335,14 @@ def register_route_actions(route_actions: Mapping[str, str]) -> None:
     _REGISTERED_ROUTE_ACTIONS.update(route_actions)
 
 
+def endpoint_handler(endpoint: Any) -> str:
+    # A functools.partial or a callable instance has no __name__: it gets no handler name, so no mapped action.
+    module, name = getattr(endpoint, "__module__", None), getattr(endpoint, "__name__", None)
+    return f"{module}.{name}" if module and name else ""
+
+
 def endpoint_action(endpoint: Any) -> str | None:
-    handler = f"{endpoint.__module__}.{endpoint.__name__}" if endpoint else ""
+    handler = endpoint_handler(endpoint)
     return _REGISTERED_ROUTE_ACTIONS.get(handler) or ROUTE_ACTIONS.get(handler)
 
 
@@ -401,6 +410,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         action = None
     token = pending_route_action.set(action)
     endpoint = getattr(connection.scope.get("route"), "endpoint", None)
+    handler_token = pending_route_handler.set(endpoint_handler(endpoint) or None)
     # Task screenshots keep the ordinary role check at connect.
     task_screenshot = (
         getattr(endpoint, "__module__", None) == "skyvern.forge.sdk.routes.streaming.screenshot"
@@ -420,6 +430,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
     finally:
         request_reads.reset(reads_token)
         pending_stream_authorization.reset(stream_token)
+        pending_route_handler.reset(handler_token)
         pending_route_action.reset(token)
         await _authorize_connection(connection)
         if handler_returned:

@@ -18,6 +18,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import Self, deprecated
 
+from skyvern.forge.failure_classifier import customer_failure_category
 from skyvern.forge.sdk.db.enums import (
     BrowserSeedSource,
     WorkflowBuildSource,
@@ -25,7 +26,6 @@ from skyvern.forge.sdk.db.enums import (
     WorkflowRunTriggerType,
 )
 from skyvern.forge.sdk.schemas.files import FileInfo
-from skyvern.forge.sdk.schemas.har_evidence import without_final_har_user_match
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2
 from skyvern.forge.sdk.workflow.exceptions import (
     InvalidFinallyBlockLabel,
@@ -548,11 +548,11 @@ class WorkflowRun(BaseModel):
             started_at=self.started_at,
         )
 
-    # Every JSON payload of a run (list and detail routes, webhooks) omits the final match's bookkeeping; in-process
-    # readers keep the raw carrier, which the errors[] projection reads.
+    # Every JSON payload of a run (list and detail routes, webhooks) omits bookkeeping and retracted guesses; in-process
+    # readers keep the raw list, which the errors[] projection reads.
     @field_serializer("failure_category", when_used="json")
     def _public_failure_category(self, categories: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
-        return without_final_har_user_match(categories)
+        return customer_failure_category(categories)
 
     queued_at: datetime | None = None
     started_at: datetime | None = None

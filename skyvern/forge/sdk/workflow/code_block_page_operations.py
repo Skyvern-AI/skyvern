@@ -105,8 +105,6 @@ _SERVED_OUTSIDE_THE_WEB = frozenset(
         "wait_for_url",
     }
 )
-# The request that a block may send from the server, and what reads or ends the request context.
-_REQUEST_MEMBERS = frozenset({"dispose", "get", "on", "once", "remove_listener", "storage_state"})
 # The driver opens localhost:3000 over http.
 _OTHER_ADDRESS = re.compile(
     r"(?!(?:view-source:)?(?:https?|data|blob|chrome-error):|localhost:|about:(?:blank|srcdoc)(?:[?#]|$))"
@@ -116,7 +114,6 @@ _OTHER_ADDRESS = re.compile(
 # What a suspended call waits for belongs to the event loop.
 _SUSPENDED_CALLS = (AsyncGeneratorType, CoroutineType, GeneratorType)
 _ATTACH_FILE = "use attach_authorized_file(page, file, selector) or an in-memory payload"
-_SEND_REQUEST = "use page.context.request.get(url), an HTTP Request block or fetch() in page.evaluate(...)"
 _REPLACEMENTS = {
     "browser": "use page or page.context",
     "new_cdp_session": "use page.evaluate(...)",
@@ -234,8 +231,6 @@ def read_page_member(target: Any, name: str) -> Any:
             raise AttributeError(f"'{kind}' object has no attribute '{name}'")
     if name in REFUSED_PAGE_OPERATIONS or name in DISK_WRITE_METHODS:
         raise _refusal(f"{kind}.{name}", _REPLACEMENTS.get(name))
-    if (kind == "APIRequestContext" and name not in _REQUEST_MEMBERS) or (kind == "Route" and name == "fetch"):
-        raise _refusal(f"{kind}.{name}", _SEND_REQUEST)
     if kind in ("Page", "Frame", "Worker") and name not in _SERVED_OUTSIDE_THE_WEB:
         # The first-navigation stand-in has no address yet.
         url = getattr(target, "url", None)

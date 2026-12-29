@@ -8,8 +8,8 @@ import json
 import keyword
 import re
 import textwrap
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Any, Literal, NamedTuple, Protocol, cast, runtime_checkable
@@ -108,12 +108,14 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     _process_workflow_yaml,
     _repair_next_block_label_chain,
     dump_workflow_yaml,
+    effective_completion_contract,
     inherited_header_settings,
     inherited_workflow_settings,
     merge_extra_http_headers,
     merge_private_workflow_settings,
     new_secret_field_locations,
     private_workflow_settings_from_yaml,
+    promises_by_file,
     reconcile_workflow_completion_contract,
     resolve_cdp_connect_headers,
     resolve_proxy_location,
@@ -121,6 +123,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     resolve_totp_verification_url,
     resolve_webhook_callback_url,
     runner_code_block_associations,
+    stated_promises,
     submitted_private_workflow_settings,
     with_workflow_yaml_title,
     workflow_setting_inherits,
@@ -158,6 +161,7 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     code_captures_download,
     code_uses_download_claim,
 )
+from skyvern.forge.sdk.workflow.runtime_completion import CompletionCriterion as ContractCriterion
 from skyvern.forge.sdk.workflow.runtime_completion import contract_from_code_artifact_metadata
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_definition_secrets
 from skyvern.schemas.proxy_location import ProxyLocationInput, runtime_proxy_location
@@ -183,6 +187,7 @@ from ._shared import (
 from .banned_blocks import (
     CREDENTIAL_CODE_ACCESSORS,
     _ember_authoring_capability,
+    _stated_value,
     reject_authoring_violations,
 )
 from .credentials import (
@@ -778,6 +783,45 @@ def _workflow_yaml_code_blocks_by_label(workflow_yaml: str | None) -> dict[str, 
             if isinstance(label, str) and label:
                 blocks[label] = block
     return blocks
+
+
+# Marks a declaration that a waiting draft brought along, apart from those that Ember makes in this turn.
+_EARLIER_TURN_KEY = "earlier_turn"
+
+
+def _promised_files(metadata: Mapping[str, Any]) -> dict[tuple[str, str], ContractCriterion]:
+    return promises_by_file(contract_from_code_artifact_metadata(metadata))
+
+
+def _earlier_promises(rows: Mapping[str, Any], stated: Collection[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+    """The rows as an earlier turn's declarations: only the file promises, and of these only the ``stated`` ones."""
+    return {
+        label: {
+            "block_label": label,
+            "completion_criteria": [{"id": file_id, "deliverable_kind": kind} for file_id, kind in files],
+            _EARLIER_TURN_KEY: True,
+        }
+        for label, row in rows.items()
+        if (files := [file for file in _promised_files({label: row}) if file in stated])
+    }
+
+
+def draft_declarations(metadata: object, workflow_yaml: str | None) -> dict[str, Any]:
+    """The declarations of the draft's code blocks. If the text has a contract entry of its own, such as null, an
+    earlier turn's declarations count only for the files that the entry names."""
+    if not isinstance(metadata, dict):
+        return {}
+    labels = _workflow_yaml_code_blocks_by_label(workflow_yaml)
+    stated = stated_promises(workflow_yaml)
+    declarations: dict[str, Any] = {}
+    for label, row in metadata.items():
+        if label not in labels:
+            continue
+        if stated is not None and _EARLIER_TURN_KEY in row:
+            declarations |= _earlier_promises({label: row}, stated)
+        else:
+            declarations[label] = row
+    return declarations
 
 
 def _workflow_yaml_block_types_by_label(workflow_yaml: str | None) -> dict[str, str]:
@@ -3613,6 +3657,10 @@ def carry_author_time_findings(update_result: dict[str, Any], result: dict[str, 
             "stored_goal_kept_message",
             "stored_goal_dropped",
             "stored_goal_dropped_message",
+            "completion_contract_kept",
+            "completion_contract_kept_message",
+            "completion_contract_dropped",
+            "completion_contract_dropped_message",
             "stored_notes_kept",
             "stored_notes_kept_message",
             "stored_notes_dropped",
@@ -4210,6 +4258,12 @@ def saved_workflow_canvas(ctx: EmberContext, saved: Workflow | None = None) -> s
     return workflow_to_authoring_yaml(saved)
 
 
+def _earlier_file_promises(stored: object, workflow_yaml: str | None) -> dict[str, dict[str, Any]]:
+    """The file promises of a waiting draft's steps. The other declarations stay behind, because they would grade the
+    test runs of a later turn, and so do promises that the draft's own contract lacks, as after a refused edit."""
+    return _earlier_promises(draft_declarations(stored, workflow_yaml), stated_promises(workflow_yaml) or ())
+
+
 async def restore_pending_workflow_proposal(
     ctx: EmberContext,
     *,
@@ -4275,6 +4329,9 @@ async def restore_pending_workflow_proposal(
     ctx.workflow_yaml = workflow_yaml
     ctx.last_workflow = workflow
     ctx.last_workflow_yaml = workflow_yaml
+    promises = _earlier_file_promises(proposal.get(EMBER_PROPOSAL_CODE_ARTIFACT_METADATA_KEY), workflow_yaml)
+    ctx.code_artifact_metadata = promises
+    ctx.draft_declared_contract = contract_from_code_artifact_metadata(promises)
     if metadata is not None:
         ctx.proposal_workflow_run_id = metadata.workflow_run_id
 
@@ -4350,8 +4407,6 @@ async def adopt_stored_workflow_candidate(ctx: EmberContext) -> ProposalAdoption
 
     ctx.proposal_adopted = True
     ctx.proposal_adoptions += 1
-    # The stored candidate does not record whether its author meant to delete the saved contract; keep it.
-    ctx.clear_persisted_completion_contract = False
     ctx.proposal_owner_turn_id = metadata.owner_turn_id if metadata is not None else None
     ctx.proposal_revision = metadata.revision if metadata is not None else None
     ctx.proposal_canonical_fingerprint = metadata.canonical_fingerprint if metadata is not None else None
@@ -4383,6 +4438,9 @@ async def adopt_stored_workflow_candidate(ctx: EmberContext) -> ProposalAdoption
     ctx.prior_ember_workflow_yaml = workflow_yaml if workflow is not None else None
     ctx.code_artifact_metadata = code_artifact_metadata
     ctx.workflow_verification_evidence.code_artifact_metadata = code_artifact_metadata
+    ctx.draft_declared_contract = contract_from_code_artifact_metadata(
+        _earlier_file_promises(code_artifact_metadata, workflow_yaml)
+    )
     ctx.runner_code_block_associations_by_label = associations
     ctx.last_full_workflow_test_ok = False
     # Credit and receipts were earned under the replaced candidate's settings, which block fingerprints omit.
@@ -4488,6 +4546,92 @@ def _candidate_proposal_data(workflow: Workflow, workflow_yaml: str, ctx: EmberC
     if ctx.code_artifact_metadata:
         proposal[EMBER_PROPOSAL_CODE_ARTIFACT_METADATA_KEY] = ctx.code_artifact_metadata
     return proposal
+
+
+def with_file_promises(
+    ctx: AgentContext,
+    workflow_yaml: str,
+    declarations: Mapping[str, Any],
+    *,
+    prior_yaml: str | None,
+    prior_declared_contract: dict[str, object] | None,
+) -> str:
+    """An edit's text with the contract that the edit leaves. Its declarations only add to a contract that the edit
+    writes itself. Otherwise they replace the promises of earlier declarations, or every promise if a step that the
+    turn began with declares a file that the draft before did not promise, or is gone when another step does: an
+    older promise can come from any of those steps."""
+    saved: Workflow | None = None
+    began_with: Mapping[str, Any] = {}
+    if isinstance(ctx, EmberContext):
+        saved = ctx.run_card_saved_workflow or ctx.saved_workflow
+        began_with = _workflow_yaml_code_blocks_by_label(ctx.prior_ember_workflow_yaml or ctx.turn_start_workflow_yaml)
+    before = effective_completion_contract(prior_yaml, saved)
+    of_unknown_steps = declarations
+    if began_with.keys() <= _workflow_yaml_code_blocks_by_label(workflow_yaml).keys():
+        of_unknown_steps = {label: row for label, row in declarations.items() if label in began_with}
+    stated = stated_promises(workflow_yaml)
+    outdated = prior_declared_contract
+    if stated is not None and stated != stated_promises(prior_yaml):
+        outdated = None
+    elif not _promised_files(of_unknown_steps).keys() <= promises_by_file(before).keys():
+        outdated = before
+    return reconcile_workflow_completion_contract(
+        workflow_yaml,
+        contract_from_code_artifact_metadata(declarations),
+        previous_contract=outdated,
+        prior_yaml=prior_yaml,
+        saved=saved,
+    )
+
+
+def _file_promise_disclosure(ctx: EmberContext, prior_yaml: str | None, workflow_yaml: str) -> dict[str, Any]:
+    """What an edit means for the agent's file promises: which ones are gone, and, if the promises or a code step
+    changed, which ones stay although this turn did not declare them."""
+    saved = ctx.run_card_saved_workflow or ctx.saved_workflow
+    before, after = (
+        promises_by_file(effective_completion_contract(text, saved)) for text in (prior_yaml, workflow_yaml)
+    )
+    blocks = _workflow_yaml_code_blocks_by_label(workflow_yaml)
+    edited = {
+        label
+        for label, block in _workflow_yaml_code_blocks_by_label(prior_yaml).items()
+        if _stated_value(block.get("code")) != _stated_value(blocks.get(label, {}).get("code"))
+    }
+    settled = _promised_files(
+        {
+            label: row
+            for label, row in (ctx.code_artifact_metadata or {}).items()
+            if label not in edited or _EARLIER_TURN_KEY not in row
+        }
+    )
+    disclosure: dict[str, Any] = {}
+    if (edited or before.keys() != after.keys()) and (
+        kept := [asdict(promise) for file, promise in after.items() if file not in settled]
+    ):
+        disclosure["completion_contract_kept"] = kept
+        disclosure["completion_contract_kept_message"] = (
+            "Once this draft is saved, the workflow still promises the files in completion_contract_kept: a run "
+            "that does not meet them ends as terminated. A test run checks them only if it runs the whole draft and "
+            "the draft's own completion_contract names them. A completion_contract entry in the workflow_definition "
+            "of a full workflow update replaces the earlier promises; null deletes them."
+        )
+    if dropped := [asdict(promise) for file, promise in before.items() if file not in after]:
+        disclosure["completion_contract_dropped"] = dropped
+        disclosure["completion_contract_dropped_message"] = (
+            "This edit took the promises in completion_contract_dropped out of the workflow, so a run of the saved "
+            "workflow no longer checks for them. A promise that is left can cover the same file under another id. If "
+            "none does, a code_artifact_metadata row for the step that produces the file promises it again."
+        )
+    return disclosure
+
+
+def client_visible_draft(workflow: Workflow, workflow_yaml: str, ctx: EmberContext) -> Workflow:
+    """The draft for the editor, whose next save writes back every setting that the draft carries."""
+    draft = Workflow.model_validate(_candidate_proposal_data(workflow, workflow_yaml, ctx))
+    draft.workflow_definition.completion_contract = effective_completion_contract(
+        workflow_yaml, ctx.run_card_saved_workflow or ctx.saved_workflow
+    )
+    return draft
 
 
 class EmberCanonicalWorkflowUnavailableError(Exception):
@@ -4679,8 +4823,6 @@ async def _update_workflow(
 
     prior_workflow_yaml = ctx.workflow_yaml
     existing_metadata = ctx.code_artifact_metadata
-    previous_metadata_contract = contract_from_code_artifact_metadata(existing_metadata)
-    clear_persisted_completion_contract: bool | None = None
     code_safety_errors = _code_block_safety_errors(workflow_yaml, prior_workflow_yaml)
     code_safety_rejection_facts: list[CodeSafetyRejectionFact] = []
     if code_safety_errors:
@@ -4715,14 +4857,7 @@ async def _update_workflow(
         ctx.workflow_verification_evidence.code_artifact_metadata = merged_metadata
         _apply_code_artifact_requested_output_evidence_sources(ctx, merged_metadata)
         params["code_artifact_metadata"] = merged_metadata
-    submitted_labels = set(_workflow_yaml_code_blocks_by_label(workflow_yaml))
-    active_metadata = ctx.code_artifact_metadata
-    accepted_metadata = (
-        {block: row for block, row in active_metadata.items() if block in submitted_labels}
-        if isinstance(active_metadata, dict)
-        else {}
-    )
-    accepted_metadata_contract = contract_from_code_artifact_metadata(accepted_metadata)
+    declarations = draft_declarations(ctx.code_artifact_metadata, workflow_yaml)
     human_facing_code_safety_errors = _human_facing_code_safety_errors(code_safety_errors)
     if human_facing_code_safety_errors:
         return _blocked(
@@ -4761,6 +4896,7 @@ async def _update_workflow(
         )
 
     prior_yaml = _latest_draft_yaml(ctx)
+    prior_declared_contract = ctx.draft_declared_contract
 
     # Runs on every emission path, not only when the LLM consults the schema, and validates only the
     # blocks this turn introduces or changes.
@@ -4807,13 +4943,14 @@ async def _update_workflow(
         # Here and not only in the conversion seam, so the row, the draft and apply_block_edit's anchor are one string;
         # binding only there left the saved block dying on the NameError the binder exists to prevent.
         workflow_yaml = bind_referenced_parameters_in_yaml(workflow_yaml)
-        if previous_metadata_contract is not None or accepted_metadata_contract is not None:
-            workflow_yaml, clear_persisted_completion_contract = reconcile_workflow_completion_contract(
-                workflow_yaml,
-                accepted_metadata_contract,
-                previous_contract=previous_metadata_contract,
-            )
-            params["workflow_yaml"] = workflow_yaml
+        workflow_yaml = with_file_promises(
+            ctx,
+            workflow_yaml,
+            declarations,
+            prior_yaml=prior_yaml,
+            prior_declared_contract=prior_declared_contract,
+        )
+        params["workflow_yaml"] = workflow_yaml
         submitted_definition = parse_workflow_yaml(workflow_yaml)
         prior_definition = parse_workflow_yaml(prior_yaml) if prior_yaml else None
         if isinstance(submitted_definition, dict) and isinstance(prior_definition, dict):
@@ -4907,9 +5044,6 @@ async def _update_workflow(
                 ctx.staged_workflow = workflow
                 ctx.has_staged_proposal = True
                 ctx.workflow_yaml = workflow_yaml
-                # A refused edit must not leave its contract deletion for a later accept of other content.
-                if clear_persisted_completion_contract is not None:
-                    ctx.clear_persisted_completion_contract = clear_persisted_completion_contract
                 # Published under the lock so a waiting sibling reads this draft as its baseline;
                 # the wrapper re-assigns the same pair after the tool returns.
                 ctx.last_workflow = workflow
@@ -4920,6 +5054,7 @@ async def _update_workflow(
             ctx.staged_workflow = workflow
             ctx.has_staged_proposal = True
             ctx.workflow_yaml = workflow_yaml
+        ctx.draft_declared_contract = contract_from_code_artifact_metadata(declarations)
         params["workflow_yaml"] = workflow_yaml
         if isinstance(ctx, EmberContext):
             # Recorded only once the draft is durably published, and before the next await, so a stop
@@ -4933,8 +5068,7 @@ async def _update_workflow(
         _clear_code_authoring_repair_context(ctx)
         accepted_metadata = ctx.code_artifact_metadata
         if isinstance(accepted_metadata, dict) and accepted_metadata:
-            accepted_labels = set(_workflow_yaml_code_blocks_by_label(workflow_yaml))
-            pruned_metadata = {block: row for block, row in accepted_metadata.items() if block in accepted_labels}
+            pruned_metadata = draft_declarations(accepted_metadata, workflow_yaml)
             if pruned_metadata != accepted_metadata:
                 ctx.code_artifact_metadata = pruned_metadata
                 ctx.workflow_verification_evidence.code_artifact_metadata = pruned_metadata
@@ -4944,6 +5078,9 @@ async def _update_workflow(
         # envelope-aware ``CopilotContext`` for mypy.
         changed_code_blocks = _changed_code_blocks(prior_workflow_yaml, workflow_yaml)
         dropped_prior_blocks, block_type_changes = _block_definition_changes(prior_yaml, workflow_yaml)
+        file_promises = (
+            _file_promise_disclosure(ctx, prior_yaml, workflow_yaml) if isinstance(ctx, EmberContext) else {}
+        )
         # ponytail: re-normalizes the accepted text, repeating the drop log; thread the links out of
         # _process_workflow_yaml if the second parse matters. Best-effort: the workflow is already persisted.
         try:
@@ -4978,7 +5115,7 @@ async def _update_workflow(
                 await emit_workflow_draft(
                     ctx.stream,
                     ctx,
-                    Workflow.model_validate(_candidate_proposal_data(workflow, workflow_yaml, ctx)),
+                    client_visible_draft(workflow, workflow_yaml, ctx),
                     code_diffs=written_diffs or None,
                     tool_call_id=originating_call_id,
                 )
@@ -5004,6 +5141,7 @@ async def _update_workflow(
         if dropped_next_block_links:
             data["dropped_next_block_links"] = dropped_next_block_links
         data.update(user_owned_goal_carry_disclosure(goal_carry))
+        data.update(file_promises)
         notes_visible = ember_sees_notes(ctx)
         if kept_note_labels and notes_visible:
             data["stored_notes_kept"] = list(kept_note_labels)

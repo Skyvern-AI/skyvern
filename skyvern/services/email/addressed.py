@@ -15,6 +15,8 @@ from skyvern.forge.sdk.api.email import (
     _LINE_BREAK_HTML_TAGS,
     _NON_TEXT_HTML_TAGS,
 )
+from skyvern.forge.sdk.integrations.google.client import is_rate_limit_reason
+from skyvern.forge.sdk.integrations.http import RETRYABLE_STATUSES, ProviderAPIError
 from skyvern.services.email.response_limits import EMAIL_MAX_RETAINED_BODY_BYTES
 from skyvern.utils.strings import escape_ampersands
 
@@ -44,14 +46,21 @@ class AddressedMail:
     messages: list[AddressedMessage] = field(default_factory=list)
     sender_check_failed: int = 0
     incomplete: bool = False
+    # The provider, not the mail, cut the search short, so a later search can succeed.
+    outage: bool = False
     _retained_bytes: int = field(default=0, init=False, repr=False)
 
     @contextmanager
     def capture_failure(self) -> Iterator[None]:
         try:
             yield
-        except Exception:  # noqa: BLE001 - provider and decoder exceptions can contain mail or request URLs.
+        except Exception as exc:  # noqa: BLE001 - provider and decoder exceptions can contain mail or request URLs.
             self.incomplete = True
+            if isinstance(exc, TimeoutError) or (
+                isinstance(exc, ProviderAPIError)
+                and (exc.status in RETRYABLE_STATUSES or is_rate_limit_reason(exc.code or ""))
+            ):
+                self.outage = True
 
     @property
     def over_budget(self) -> bool:

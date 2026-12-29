@@ -1833,10 +1833,10 @@ class Skyvern:
         Parameters
         ----------
         headers : typing.Dict[str, str]
-            Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+            The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
 
         origins : typing.Optional[typing.Sequence[str]]
-            One to ten HTTP or HTTPS origins when headers are set.
+            HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2697,7 +2697,7 @@ class Skyvern:
             The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for.
 
         workflow_id : typing.Optional[str]
-            The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.
+            The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
@@ -6747,10 +6747,10 @@ class AsyncSkyvern:
         Parameters
         ----------
         headers : typing.Dict[str, str]
-            Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+            The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
 
         origins : typing.Optional[typing.Sequence[str]]
-            One to ten HTTP or HTTPS origins when headers are set.
+            HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -7755,7 +7755,7 @@ class AsyncSkyvern:
             The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for.
 
         workflow_id : typing.Optional[str]
-            The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.
+            The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.

@@ -534,6 +534,8 @@ class AgentContext:
     # Block-label keyed metadata describing authored code artifacts. This layer
     # only normalizes and carries the metadata; sufficiency checks live elsewhere.
     code_artifact_metadata: dict[str, CodeArtifactMetadataPayload] = field(default_factory=dict)
+    # The part of the draft's contract that this metadata made. A refused edit changes the metadata, not the draft.
+    draft_declared_contract: dict[str, object] | None = None
     raw_code_artifact_metadata: object | None = None
     submitted_code_artifact_metadata_snapshot: Any = None
     # Hydrated at turn start from StructuredContext.observed_acted_pages; lets the

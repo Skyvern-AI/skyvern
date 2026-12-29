@@ -393,6 +393,7 @@ from .blockers import (
     _safe_read_workflow_run,
     _trusted_post_drain_status,
 )
+from .browser_code import restore_page_state_before_run
 from .completion import _artifact_health_blocker_from_result
 from .composition_capture import (
     _read_run_session_page_evidence,
@@ -5648,6 +5649,18 @@ async def _run_blocks_with_minted_browser_claim(
                         exc_info=True,
                     )
 
+        page_state_refusal = await restore_page_state_before_run(ctx, run_session_id)
+        if page_state_refusal is not None:
+            await app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled_if_not_final(
+                workflow_run_id=workflow_run.workflow_run_id, failure_reason=page_state_refusal
+            )
+            if dispatch_draft_workflow_id is not None:
+                await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
+                dispatch_draft_workflow_id = None
+            if ctx.verified_prefix_block_end_session_id == run_session_id:
+                _forget_browser_position(ctx)
+            return _refused_before_dispatch(ctx, page_state_refusal)
+
         if (
             ctx.workflow_copilot_chat_id
             and execution.proposal_owner_turn_id is not None
@@ -9213,6 +9226,9 @@ def build_test_evidence_packet(
             receiver_url=_packet_string(failure_page_state.get("receiver_url")),
             page_title=_packet_string(failure_page_state.get("page_title")),
             covering_element=_packet_string(failure_page_state.get("covering_element")),
+            navigation_observation=(
+                failed_output.get("navigation_observation") if isinstance(failed_output, Mapping) else None
+            ),
             workflow_run_block_id=(
                 _packet_string(failed_block.get("workflow_run_block_id")) if failed_block is not None else None
             ),

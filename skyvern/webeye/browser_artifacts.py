@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import aiofiles
 import structlog
@@ -14,6 +14,9 @@ from playwright.async_api import Page, StorageState
 from pydantic import BaseModel, PrivateAttr
 
 from skyvern.webeye.native_downloads import NativeDownloads
+
+if TYPE_CHECKING:
+    from skyvern.webeye.run_network_recording import RunNetworkRecording
 
 LOG = structlog.get_logger()
 
@@ -56,10 +59,6 @@ class ActionDownloadObservation(Protocol):
     Adapters that detect a payload/name mismatch may offer a staged copy to ``hold_mismatched``. Anchor discards it
     when no owner accepts it.
     """
-
-    @property
-    def promoted_paths(self) -> Sequence[Path]:
-        """The files this observation itself put in a destination, also when the poll that did so then raised."""
 
     async def poll_and_materialize(
         self,
@@ -136,6 +135,8 @@ class BrowserArtifacts(BaseModel):
     har_path: str | None = None
     # None means a run has taken the recording.
     _network_recording: bytes | None = PrivateAttr(default=b"")
+    # By run id, for runs whose browser stays open after them.
+    _run_network_recordings: dict[str, RunNetworkRecording] = PrivateAttr(default_factory=dict)
     traces_dir: str | None = None
     browser_session_dir: str | None = None
     _credential_profile_writer: Literal["chrome", "msedge", "stealth-chromium"] | None = PrivateAttr(default=None)

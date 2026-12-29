@@ -4056,6 +4056,8 @@ class LLMCaller:
         llm_key: str,
         screenshot_scaling_enabled: bool = False,
         base_parameters: dict[str, Any] | None = None,
+        *,
+        use_anthropic_client: bool = False,
     ):
         self.original_llm_key = llm_key
         self.llm_key = llm_key
@@ -4103,6 +4105,7 @@ class LLMCaller:
         if isinstance(self.llm_config, LLMRouterConfig):
             self._router = _get_or_build_cached_router(self.original_llm_key, self.llm_config)
             self._router_model_group = self.llm_config.main_model_group
+        self._uses_anthropic_client = use_anthropic_client and self._router is None and "ANTHROPIC" in self.llm_key
 
     def add_tool_result(self, tool_result: dict[str, Any]) -> None:
         self.current_tool_results.append(tool_result)
@@ -4168,7 +4171,7 @@ class LLMCaller:
                 )
             # Router configs reach the provider through litellm.Router and never these branches, so
             # this check has to sit below the router case exactly as it does in dispatch.
-            if any(marker in (self.llm_key or "") for marker in ("ANTHROPIC", "UI_TARS")):
+            if self._uses_anthropic_client or "UI_TARS" in (self.llm_key or ""):
                 return False
             return supports_tool_choice(model=self.llm_config.model_name)
         except Exception:
@@ -4343,9 +4346,9 @@ class LLMCaller:
             _set_llm_context_attrs(_llm_span, screenshots=screenshots, is_speculative_step=is_speculative_step)
 
             message_pattern = "openai"
-            # Only the raw Anthropic SDK branch of _dispatch takes Anthropic-native image blocks; router
-            # keys reach litellm, which rejects them, whatever the key's name.
-            if self._router is None and "ANTHROPIC" in self.llm_key:
+            # Only the native Anthropic client takes Anthropic image blocks. LiteLLM rejects them
+            # for both direct Claude keys and router keys.
+            if self._uses_anthropic_client:
                 message_pattern = "anthropic"
 
             if use_message_history:
@@ -4657,9 +4660,8 @@ class LLMCaller:
                 return response.model_dump(exclude_none=True)
 
             try:
-                parsed_response = parse_api_response(
-                    response, self.llm_config.add_assistant_prefix, force_dict, prompt_name
-                )
+                # LLMCaller never sends an assistant prefill, so there is no opening brace to restore.
+                parsed_response = parse_api_response(response, False, force_dict, prompt_name)
             except BaseLLMError as e:
                 _llm_span.set_attribute("status", "error")
                 e.llm_key = self.llm_key
@@ -4863,7 +4865,7 @@ class LLMCaller:
         timeout: float = settings.LLM_CONFIG_TIMEOUT,
         router_model_group: str | None = None,
         prompt_name: str | None = None,
-        **active_parameters: dict[str, Any],
+        **active_parameters: Any,
     ) -> ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse:
         await _validate_custom_llm_api_base(self.original_llm_key, self.llm_config)
         openai_client = self.openai_client
@@ -4895,7 +4897,7 @@ class LLMCaller:
                     extra_headers["Copilot-Vision-Request"] = "true"
 
             # Filter out parameters that OpenAI client doesn't support
-            openai_params = {}
+            openai_params: dict[str, Any] = {}
             if "max_completion_tokens" in active_parameters:
                 openai_params["max_completion_tokens"] = active_parameters["max_completion_tokens"]
             elif "max_tokens" in active_parameters:
@@ -4906,6 +4908,8 @@ class LLMCaller:
                 openai_params["service_tier"] = active_parameters["service_tier"]
             if active_parameters.get("reasoning_effort"):
                 openai_params["reasoning_effort"] = active_parameters["reasoning_effort"]
+            if tools:
+                openai_params["tools"] = tools
             extra_body = active_parameters.get("extra_body")
             if isinstance(extra_body, dict):
                 request_extra_body = dict(extra_body)
@@ -4990,13 +4994,16 @@ class LLMCaller:
                 **active_parameters,
             )
 
-        if self.llm_key and "ANTHROPIC" in self.llm_key:
+        if self._uses_anthropic_client:
             return await self._call_anthropic(messages, tools, timeout, prompt_name=prompt_name, **active_parameters)
 
         # Route UI-TARS models to custom handler instead of LiteLLM
         if self.llm_key and "UI_TARS" in self.llm_key:
             return await self._call_ui_tars(messages, tools, timeout, **active_parameters)
 
+        if "ANTHROPIC_API_KEY" in self.llm_config.required_env_vars:
+            # LiteLLM finds this key only in the process environment; settings also read it from a .env file.
+            active_parameters.setdefault("api_key", settings.ANTHROPIC_API_KEY)
         return await litellm.acompletion(
             model=self.llm_config.model_name,
             messages=messages,

@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Literal, TypeAlias
 from uuid import uuid4
@@ -40,6 +41,11 @@ from skyvern.forge.sdk.workflow.private_settings import (
     resolve_totp_identifier,
     resolve_totp_verification_url,
     resolve_webhook_callback_url,
+)
+from skyvern.forge.sdk.workflow.runtime_completion import (
+    CompletionCriterion,
+    carried_contract,
+    parse_completion_contract,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import (
     definition_has_inline_secret_fields,
@@ -206,39 +212,73 @@ def runner_code_block_associations(
     return associations
 
 
+def _parsed_workflow_definition(workflow_yaml: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The YAML document and its definition; both are empty when the text has no definition."""
+    try:
+        parsed = safe_load_no_dates(workflow_yaml or "")
+    except Exception:
+        return {}, {}
+    definition = parsed.get("workflow_definition") if isinstance(parsed, dict) else None
+    return (parsed, definition) if isinstance(definition, dict) else ({}, {})
+
+
+def promises_by_file(contract: object) -> dict[tuple[str, str], CompletionCriterion]:
+    """A contract's promises by id and kind. Another ``min_count`` is another demand for the same file."""
+    return {(item.id, item.kind): item for item in parse_completion_contract({"completion_contract": contract})}
+
+
 def reconcile_workflow_completion_contract(
     workflow_yaml: str,
     contract: dict[str, object] | None,
     *,
     previous_contract: dict[str, object] | None = None,
-) -> tuple[str, bool]:
-    """Reconcile an exact model-derived runtime contract and report an authoritative deletion.
+    prior_yaml: str | None = None,
+    saved: Workflow | None = None,
+) -> str:
+    """Write the promises of a model-derived runtime contract, or their authoritative deletion, into the draft.
 
     The contract comes from validated model-authored tool metadata. Parsing here interprets only
-    machine-generated YAML structure; it does not classify user prose or generated code. Removing
-    a declaration deletes only the exact prior model-derived contract, so an unrelated contract is
-    never mistaken for metadata this seam owns. The boolean is the persistence-layer clear signal.
+    machine-generated YAML structure; it does not classify user prose or generated code. The contract
+    replaces the promises of ``previous_contract``. Every other promise stays, so an unrelated contract is
+    never mistaken for metadata this seam owns. A deletion is an explicit null. A text without the key
+    takes over the entry of ``prior_yaml``, the draft before it, or, once there is a promise to write, the
+    contract of ``saved``; see ``effective_completion_contract`` for a draft that has none.
     """
-    if contract is None and previous_contract is None:
-        return workflow_yaml, False
-    try:
-        parsed = safe_load_no_dates(workflow_yaml)
-    except Exception:
-        return workflow_yaml, False
-    if not isinstance(parsed, dict):
-        return workflow_yaml, False
-    definition = parsed.get("workflow_definition")
-    if not isinstance(definition, dict):
-        return workflow_yaml, False
-    if contract is None:
-        if definition.get("completion_contract") != previous_contract:
-            return workflow_yaml, False
-        definition.pop("completion_contract", None)
-        return dump_workflow_yaml(parsed), True
-    if definition.get("completion_contract") == contract:
-        return workflow_yaml, False
-    definition["completion_contract"] = contract
-    return dump_workflow_yaml(parsed), False
+    parsed, definition = _parsed_workflow_definition(workflow_yaml)
+    if not definition:
+        return workflow_yaml
+    updated = dict(definition)
+    if "completion_contract" not in updated:
+        _, prior_definition = _parsed_workflow_definition(prior_yaml)
+        if "completion_contract" in prior_definition:
+            updated["completion_contract"] = prior_definition["completion_contract"]
+    if contract is not None or previous_contract is not None:
+        inherited = carried_contract(saved.workflow_definition) if saved is not None else None
+        stated = promises_by_file(updated.get("completion_contract", inherited))
+        declared, outdated = promises_by_file(contract), promises_by_file(previous_contract)
+        left = {file: item for file, item in stated.items() if file in declared or file not in outdated}
+        if left := declared | left:
+            updated["completion_contract"] = {"schema_version": 1, "criteria": [asdict(item) for item in left.values()]}
+        elif stated:
+            updated["completion_contract"] = None
+    if updated == definition:
+        return workflow_yaml
+    return dump_workflow_yaml({**parsed, "workflow_definition": updated})
+
+
+def stated_promises(workflow_yaml: str | None) -> dict[tuple[str, str], CompletionCriterion] | None:
+    """What the text's own contract entry promises, nothing for null; None when the text has no entry."""
+    _, definition = _parsed_workflow_definition(workflow_yaml)
+    return promises_by_file(definition["completion_contract"]) if "completion_contract" in definition else None
+
+
+def effective_completion_contract(workflow_yaml: str | None, saved: Workflow | None) -> dict[str, Any] | None:
+    """The contract that accepting a draft leaves on the agent: the draft's own entry, also when it is
+    null, or the saved agent's contract when the draft has no entry."""
+    _, definition = _parsed_workflow_definition(workflow_yaml)
+    if "completion_contract" in definition:
+        return definition["completion_contract"]
+    return carried_contract(saved.workflow_definition) if saved is not None else None
 
 
 def _proxy_location_alias_key(value: str) -> str:

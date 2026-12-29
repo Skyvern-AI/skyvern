@@ -368,6 +368,23 @@ DOWNLOAD_EXTENSION_BY_MIME_TYPE = {
     "application/pdf": ".pdf",
 }
 
+# Endings that count as a file type, in a configured name and in the site's. Any other text after the last dot belongs
+# to the name (a date, "No. 2", "N.A"), unless it is the file's real type.
+_KNOWN_FILE_TYPES = frozenset(
+    (
+        "pdf doc docx docm dotx odt rtf txt log epub xls xlsx xlsm xlsb xltx ods csv tsv ppt pptx pptm ppsx odp vsdx "
+        "json jsonl xml yaml yml parquet html htm mht mhtml url eml msg ics vcf p7m p7s kml kmz geojson dwg dxf "
+        "pages numbers key pbix twbx xps pkpass eps dot dotm xlt xltm xlam pot potx potm pps ppsm vsdm "
+        "ofx qfx qbo qif iif bai ach edi x12 era 835 837 dat "
+        "jpg jpeg jfif png gif tif tiff bmp webp svg heic heif avif mp3 m4a wav ogg mp4 m4v mov webm avi mkv "
+        "zip gz tgz bz2 xz tar 7z rar exe msi dmg pkg deb rpm apk jar iso bin"
+    ).split()
+)
+# Such content is always the type itself. Other content can be another program's own file: a .sketch is a zip.
+_TELLING_CONTENT_TYPES = frozenset((".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".jpg", ".png", ".gif"))
+# Endings of a website's own pages, which say nothing about the file that the page sends.
+_WEB_PAGE_TYPES = frozenset("asp aspx ashx asmx axd php jsp jspx jspa jsf faces do action cgi cfm pl svc nsf".split())
+
 _FILENAME_PATH_SEPARATOR_RE = re.compile(r"[\\/]+")
 _FILENAME_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -1086,6 +1103,28 @@ def _streamed_payload_contradicts_claimed_type(payload: IO[bytes], content_type:
     return _streamed_payload_contradiction_reason(payload, content_type, filename) is not None
 
 
+class PayloadRejection(NamedTuple):
+    reason: str
+    size: int
+    sniffed_type: str
+
+
+def claimed_type_rejection(path: Path, claimed_filename: str) -> PayloadRejection | None:
+    """Why a saved file's content contradicts the type its name claims. A large file is checked without loading it."""
+    with path.open("rb") as payload:
+        size = os.fstat(payload.fileno()).st_size
+        if size >= STREAM_TO_DISK_THRESHOLD_BYTES:
+            reason = _streamed_payload_contradiction_reason(payload, "", claimed_filename)
+        else:
+            reason = _payload_contradiction_reason(
+                payload.read(), "", claimed_filename, allow_typed_extensionless_html=True
+            )
+        if reason is None:
+            return None
+        payload.seek(0)
+        return PayloadRejection(reason, size, _sniff_payload_type(payload.read(_PAYLOAD_SNIFF_BYTES)))
+
+
 def normalize_download_filename(filename: str, content_type: str = "") -> str:
     """Sanitize a server-provided filename and add a trusted extension when missing."""
     filename = unquote(filename).strip()
@@ -1112,6 +1151,11 @@ def normalize_download_filename(filename: str, content_type: str = "") -> str:
     if extension:
         return f"{filename}{extension}"
     return filename
+
+
+def browser_saved_download_name(filename: str) -> str:
+    """The basename Chrome saves for ``filename``. Escape ``%`` so the sanitizer cannot URL-decode a literal ``%20``."""
+    return normalize_download_filename(filename.replace("%", "%25"))
 
 
 def monitor_saved_download_name(filename: str, content_type: str = "") -> str:
@@ -1156,34 +1200,59 @@ def _marked_download_suffix(download_suffix: str) -> str:
     return _ORIGINAL_FILENAME_JINJA_RE.sub(ORIGINAL_FILENAME_MARKER, download_suffix)
 
 
+def _may_be_file_type(extension: str) -> bool:
+    """Whether a filename's ending can name a file type: a number or a web page's own ending cannot."""
+    file_type = extension[1:].lower()
+    return file_type in _KNOWN_FILE_TYPES or (
+        file_type.isalnum() and not file_type.isdigit() and file_type not in _WEB_PAGE_TYPES
+    )
+
+
+def real_download_extension(original_filename: str, file_path: str | Path) -> str:
+    """The downloaded file's type: the ending of the site's name, unless the content shows that it is another one."""
+    site_extension = Path(original_filename).suffix
+    site_type = site_extension[1:].lower()
+    # An Illustrator file (.ai) holds a PDF.
+    if site_type in _KNOWN_FILE_TYPES or site_type == "ai":
+        return site_extension
+    content_extension = file_api.guess_extension_from_file(file_path)
+    if not content_extension or (_may_be_file_type(site_extension) and content_extension not in _TELLING_CONTENT_TYPES):
+        return site_extension
+    LOG.info(
+        "Recovered missing download file extension from file content",
+        filename_fp=diagnostic_fingerprint(Path(file_path).name),
+        extension=content_extension,
+    )
+    return content_extension
+
+
+def _split_file_type(name: str, source_extension: str) -> tuple[str, str]:
+    """``name`` without its file type, and that type; "" when the text after its last dot belongs to the name."""
+    extension = Path(name).suffix
+    is_file_type = ORIGINAL_FILENAME_MARKER not in extension and (
+        not _may_be_file_type(source_extension)
+        or extension.lower() == source_extension.lower()
+        or extension[1:].lower() in _KNOWN_FILE_TYPES
+    )
+    return (name[: -len(extension)], extension) if extension and is_file_type else (name, "")
+
+
 def _download_suffix_stem_and_extension(download_suffix: str, source_extension: str) -> tuple[str, str]:
     name = Path(_marked_download_suffix(download_suffix)).name  # defensive: never let a suffix escape the dir
-    if ORIGINAL_FILENAME_MARKER in name:
-        suffix_after_marker = name.rsplit(ORIGINAL_FILENAME_MARKER, 1)[1]
-        suffix_ext = Path(suffix_after_marker).suffix
-        if suffix_ext:
-            return name[: -len(suffix_ext)], suffix_ext
-        return name, source_extension or ""
-    suffix_ext = Path(name).suffix
-    if suffix_ext:
-        return name[: -len(suffix_ext)], suffix_ext
-    return name, source_extension or ""
+    stem, suffix_ext = _split_file_type(name, source_extension)
+    return stem, suffix_ext or source_extension or ""
 
 
-def _basename_stem(filename: str) -> str:
-    name = Path(filename).name
-    extension = Path(name).suffix
-    return name[: -len(extension)] if extension else name
-
-
-def original_filename_stem(original_filename: str | None) -> str:
+def original_filename_stem(original_filename: str | None, source_extension: str) -> str:
     """``original_filename`` reduced to a stem safe to substitute into a download name.
 
     The site chooses this name, so it goes through the same sanitization as a server-provided
     filename; its extension is dropped because the final name's extension is resolved separately.
     Truncated because a site-controlled basename can exceed the filesystem's 255-byte component limit.
     """
-    stem = _basename_stem(normalize_download_filename(Path(original_filename or "").name))
+    name = normalize_download_filename(Path(original_filename or "").name)
+    extension = Path(name).suffix
+    stem, _ = _split_file_type(name, extension if extension[1:].lower() in _WEB_PAGE_TYPES else source_extension)
     return _truncate_utf8_to_bytes(stem, _MAX_DOWNLOAD_FILENAME_BYTES).strip(" .")
 
 
@@ -1239,7 +1308,7 @@ def download_filename_from_suffix(
     """Filename for a download whose block configured ``download_suffix``"""
     stem, ext = _download_suffix_stem_and_extension(download_suffix, source_extension)
     if ORIGINAL_FILENAME_MARKER in stem:
-        stem = stem.replace(ORIGINAL_FILENAME_MARKER, original_filename_stem(original_filename))
+        stem = stem.replace(ORIGINAL_FILENAME_MARKER, original_filename_stem(original_filename, source_extension))
     return _unique_download_filename(stem, ext, existing_names)
 
 
@@ -2729,8 +2798,10 @@ class CDPDownloadInterceptor:
                         return
                     admission = await capture.admit(
                         event.get("frameId"),
-                        lambda: self._browser_response_scope_is_active(capture, artifact_scope_generation)
-                        and not capture.blocks_recovery(event),
+                        lambda: (
+                            self._browser_response_scope_is_active(capture, artifact_scope_generation)
+                            and not capture.blocks_recovery(event)
+                        ),
                     )
                     if admission is None or not admission.is_active() or capture.blocks_recovery(event):
                         return

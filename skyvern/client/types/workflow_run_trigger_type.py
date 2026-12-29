@@ -13,6 +13,7 @@ WorkflowRunTriggerType = typing.Union[
         "job_recipe_extract",
         "job_recipe_apply",
         "seo_recipe_submit",
+        "integration_action",
     ],
     typing.Any,
 ]

@@ -563,7 +563,7 @@ async def stream_to_sse(
                 else:
                     blocker_signals = _tool_blocker_signal_candidates(ctx)
                     summary = format_tool_result_for_user(tool_name, parsed, blocker_signal=blocker_signals)
-                    success = user_facing_success(parsed, blocker_signal=blocker_signals)
+                    success = user_facing_success(parsed, blocker_signal=blocker_signals, tool_name=tool_name)
                     detail = summarize_tool_result_detail(
                         parsed, tool_name=tool_name, blocker_signal=blocker_signals, success=success
                     )
@@ -891,7 +891,7 @@ async def _send_pending_tool_result(
         ctx.in_flight_stream_tool_call = None
     blocker_signals = _tool_blocker_signal_candidates(ctx)
     summary = format_tool_result_for_user(pending.tool_name, parsed, blocker_signal=blocker_signals)
-    success = user_facing_success(parsed, blocker_signal=blocker_signals)
+    success = user_facing_success(parsed, blocker_signal=blocker_signals, tool_name=pending.tool_name)
     display_label = pending.display_label or tool_activity_display_label(pending.tool_name)
     flush_ts = datetime.now(timezone.utc)
     code_diffs = _drain_code_write_diffs(ctx, pending.tool_name, pending.call_id)

@@ -11,6 +11,7 @@ import structlog
 
 from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS
 from skyvern.exceptions import (
+    GMAIL_NEEDS_RECONNECT_REASON,
     NO_ADDRESS_RECORD_NAV_ERROR_MARKER,
     UNREACHABLE_HOST_NAV_ERROR_MARKER,
     CaptchaSolveError,
@@ -20,6 +21,7 @@ from skyvern.exceptions import (
 from skyvern.forge.sdk.schemas.har_evidence import (
     FINAL_HAR_USER_MATCH_REASON_CODE,
     is_final_har_user_match_entry,
+    without_final_har_user_match,
 )
 
 LOG = structlog.get_logger(__name__)
@@ -700,7 +702,7 @@ def failure_category_for_exception_name(exception_name: str) -> list[dict]:
 
 # Bump when the taxonomy or the category->component mapping below changes, so a frozen
 # coverage baseline stays reproducible per classifier_version.
-CLASSIFIER_VERSION = 12
+CLASSIFIER_VERSION = 13
 FAILURE_ATTRIBUTION_SCHEMA_VERSION = 1
 
 # Bounded sentinels — neither is an infra component id.
@@ -714,7 +716,8 @@ _MIN_ATTRIBUTION_CONFIDENCE = 0.7
 _FAILURE_CATEGORY_LITERALS = frozenset(category.value for category in FailureCategory)
 # Labels only the model failure classifier writes (a real business reason in the target system or the run's inputs).
 # They stay out of FailureCategory, whose membership decides how model-written task categories are read (ADR 0028).
-MODEL_ONLY_FAILURE_CATEGORIES = frozenset({"BUSINESS_OUTCOME"})
+BUSINESS_OUTCOME_CATEGORY = "BUSINESS_OUTCOME"
+MODEL_ONLY_FAILURE_CATEGORIES = frozenset({BUSINESS_OUTCOME_CATEGORY})
 
 
 def partition_failure_categories(value: Any) -> tuple[list[dict], list[str]]:
@@ -768,6 +771,7 @@ UNSOLVED_CAPTCHA_BEFORE_BROWSER_LOSS_REASON_CODE = "unsolved_captcha_before_brow
 SITE_THROTTLE_REASON_CODE = "site_throttle"
 EXTERNAL_SERVICE_THROTTLE_REASON_CODE = "external_service_throttle"
 SIGN_IN_FORM_VISIBLE_REASON_CODE = "sign_in_form_visible"
+GMAIL_NEEDS_RECONNECT_REASON_CODE = "gmail_needs_reconnect"
 SAVED_PROFILE_SIGNED_OUT_REASON_CODE = "saved_profile_signed_out"
 # Marks a primary entry written by the model-based failure classifier, so a reader can tell it from a rule's.
 FAILURE_CLASSIFIER_V2_REASON_CODE = "failure_classifier_v2"
@@ -778,6 +782,10 @@ CLASSIFIER_LABEL_REASON_CODES = frozenset({FAILURE_CLASSIFIER_V2_REASON_CODE, FA
 TASK_V2_ROOT_USER_ERRORS_REASON_CODE = "task_v2_root_user_errors"
 _MAX_ROOT_USER_ERRORS = 10
 HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE = "har_anti_bot_diagnostic"
+# Diagnostics and bookkeeping that are never the run's category; the root user errors entry repeats another one's.
+_NEVER_PRIMARY_REASON_CODES = frozenset(
+    {HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE, FINAL_HAR_USER_MATCH_REASON_CODE, TASK_V2_ROOT_USER_ERRORS_REASON_CODE}
+)
 # Task, workflow run and task v2 statuses a final diagnostic may annotate; never completed or canceled.
 DIAGNOSABLE_FAILURE_STATUSES = frozenset({"failed", "terminated", "timed_out"})
 
@@ -791,6 +799,7 @@ OUTPUT_ONLY_ANTI_BOT_REASON_CODES = frozenset(
 OUTPUT_ONLY_LABEL_REASON_CODES = frozenset(
     {
         SIGN_IN_FORM_VISIBLE_REASON_CODE,
+        GMAIL_NEEDS_RECONNECT_REASON_CODE,
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         TASK_V2_ROOT_USER_ERRORS_REASON_CODE,
         FINAL_HAR_USER_MATCH_REASON_CODE,
@@ -825,8 +834,15 @@ V3_STOP_CATEGORIES: dict[str, FailureCategory] = {
 V3_STOP_REASON_CODES = frozenset(V3_STOP_CATEGORIES)
 
 
+def has_reason_code(category: object, codes: frozenset[str]) -> bool:
+    """Whether the entry carries one of ``codes``. A block output's author can store any JSON value as the reason code,
+    and an unhashable one would raise in a bare membership test."""
+    reason_code = category.get("reason_code") if isinstance(category, dict) else None
+    return isinstance(reason_code, str) and reason_code in codes
+
+
 def is_v3_stop_entry(category: object) -> bool:
-    return isinstance(category, dict) and category.get("reason_code") in V3_STOP_REASON_CODES
+    return has_reason_code(category, V3_STOP_REASON_CODES)
 
 
 def with_sign_in_form_visible(categories: list[dict] | None) -> list[dict]:
@@ -839,6 +855,19 @@ def with_sign_in_form_visible(categories: list[dict] | None) -> list[dict]:
         "reasoning": "A sign-in form was showing on the page when the block failed",
     }
     return [*(categories or []), sign_in]
+
+
+def with_gmail_needs_reconnect(categories: list[dict] | None) -> list[dict]:
+    # CREDENTIAL_ERROR would trigger credential fallback even as a secondary entry.
+    return with_diagnostic_entry(
+        categories,
+        {
+            "category": FailureCategory.WRONG_PAGE_STATE.value,
+            "confidence_float": 1.0,
+            "reason_code": GMAIL_NEEDS_RECONNECT_REASON_CODE,
+            "reasoning": GMAIL_NEEDS_RECONNECT_REASON,
+        },
+    )
 
 
 def with_saved_profile_signed_out(categories: list[dict] | None) -> list[dict] | None:
@@ -875,7 +904,7 @@ def with_diagnostic_entry(categories: list | None, entry: dict[str, Any]) -> lis
 def with_root_user_errors(categories: list[dict] | None, user_errors: list[dict[str, Any]]) -> list[dict] | None:
     """``categories`` with the root's matched user errors appended after every entry. The entry repeats the primary's
     category, skipping a model label entry, so readers of the category set (credential fallback) see the same run."""
-    primary = next((c for c in categories or [] if c.get("reason_code") not in CLASSIFIER_LABEL_REASON_CODES), None)
+    primary = next((c for c in categories or [] if not has_reason_code(c, CLASSIFIER_LABEL_REASON_CODES)), None)
     if not categories or primary is None or not user_errors:
         return categories
     entry = {
@@ -889,25 +918,81 @@ def with_root_user_errors(categories: list[dict] | None, user_errors: list[dict[
 
 
 def has_classifier_primary(categories: object) -> bool:
-    """Whether ``categories[0]`` is a classifier entry; an output-only label there is not a primary to follow, except
-    a classifier label, which is the run's primary label."""
+    """Whether ``categories[0]`` is a classifier entry; an output-only label there is not a primary to follow, unless
+    the list holds a classifier label."""
     return (
         isinstance(categories, list)
         and bool(categories)
         and isinstance(categories[0], dict)
         and (
-            not is_output_only_entry(categories[0]) or categories[0].get("reason_code") in CLASSIFIER_LABEL_REASON_CODES
+            not is_output_only_entry(categories[0])
+            or any(has_reason_code(c, CLASSIFIER_LABEL_REASON_CODES) for c in categories)
         )
     )
 
 
-def is_output_only_entry(category: object) -> bool:
+def is_early_guess(category: object) -> bool:
+    """Whether the entry was only read from one failure text. Keyword evidence with a reason code is a typed entry."""
     if not isinstance(category, dict):
         return False
     reason_code = category.get("reason_code")
-    return reason_code in OUTPUT_ONLY_LABEL_REASON_CODES or (
-        category.get("category") == FailureCategory.ANTI_BOT_DETECTION.value
-        and reason_code in OUTPUT_ONLY_ANTI_BOT_REASON_CODES
+    return reason_code == FAILURE_CLASSIFIER_TEXT_REASON_CODE or (
+        not reason_code and category.get("evidence_source") in ("keyword_only", "keyword_match")
+    )
+
+
+def is_internal_outcome(category: object) -> bool:
+    """Whether the entry is the model classifier's BUSINESS_OUTCOME answer, the only one stored without a category. A
+    reader that does not know the entry, such as an older API image, then shows no category instead of the label."""
+    return (
+        isinstance(category, dict)
+        and category.get("reason_code") == FAILURE_CLASSIFIER_V2_REASON_CODE
+        and category.get("category") is None
+    )
+
+
+def with_internal_outcome(categories: list[dict] | None, outcome: dict[str, Any]) -> list[dict] | None:
+    """``categories`` with ``outcome``, less its category, ahead of the early guesses, which credential fallback still
+    reads, and behind every entry that can still be the run's category; a list that has one is returned unchanged.
+    None when no early guess leads or runtime readers would see the remaining entries in another order."""
+    if not categories or any(is_internal_outcome(c) for c in categories):
+        return categories or None
+    if not is_early_guess(categories[0]):
+        return None
+    kept: list[dict] = []
+    behind: list[dict] = []
+    for entry in categories:
+        if isinstance(entry, dict) and entry.get("reason_code") == FAILURE_CLASSIFIER_TEXT_REASON_CODE:
+            continue
+        hidden = is_early_guess(entry) or has_reason_code(entry, _NEVER_PRIMARY_REASON_CODES)
+        (behind if hidden else kept).append(entry)
+    merged = [*kept, {**outcome, "category": None}, *behind]
+    if without_output_only_categories(merged) != without_output_only_categories(categories):
+        return None
+    return merged
+
+
+def customer_failure_category(categories: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    """``categories`` as API payloads show them: an internal outcome is left out, with the guesses it retracts."""
+    public = without_final_har_user_match(categories)
+    if not public or not any(is_internal_outcome(c) for c in public):
+        return public
+    return [
+        c
+        for c in public
+        if not (
+            is_internal_outcome(c)
+            or is_early_guess(c)
+            or (isinstance(c, dict) and c.get("reason_code") == TASK_V2_ROOT_USER_ERRORS_REASON_CODE)
+        )
+    ] or None
+
+
+def is_output_only_entry(category: object) -> bool:
+    return has_reason_code(category, OUTPUT_ONLY_LABEL_REASON_CODES) or (
+        isinstance(category, dict)
+        and category.get("category") == FailureCategory.ANTI_BOT_DETECTION.value
+        and has_reason_code(category, OUTPUT_ONLY_ANTI_BOT_REASON_CODES)
     )
 
 
@@ -1035,6 +1120,7 @@ _REASON_CODE_LITERALS = frozenset(
         UNSOLVED_CAPTCHA_BEFORE_BROWSER_LOSS_REASON_CODE,
         WORKER_CONTAINER_RESTARTED_REASON_CODE,
         SIGN_IN_FORM_VISIBLE_REASON_CODE,
+        GMAIL_NEEDS_RECONNECT_REASON_CODE,
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
         FAILURE_CLASSIFIER_V2_REASON_CODE,
@@ -1096,6 +1182,8 @@ def _bounded_category(primary: dict) -> str | None:
     A non-string value (list/dict is unhashable, or any other type) is dropped without a
     membership lookup, so this cannot raise ``TypeError`` and terminal derivation never fails.
     """
+    if is_internal_outcome(primary):
+        return BUSINESS_OUTCOME_CATEGORY
     category = primary.get("category")
     return (
         category

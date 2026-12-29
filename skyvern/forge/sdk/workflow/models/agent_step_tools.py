@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel
 
 from skyvern.cli.mcp_tools.blocks import BLOCK_SUMMARIES
+from skyvern.forge.sdk.agents.skills import LOAD_SKILL_DESCRIPTION
 from skyvern.forge.sdk.integrations.catalog import (
     SKYVERN_INTEGRATIONS,
     IntegrationAction,
@@ -339,10 +340,8 @@ RUN_TOOL_DESCRIPTIONS: dict[str, str] = {
     + _NO_SECOND_AGENT
     + _PAGE_EXTRACT_READS
     + " The result also carries the url of the page it read.",
-    "load_skill": "Return the instructions and other file paths of the skill named name. read_skill_resource(name, "
-    "path) returns one of those files. Offered only when this run has skills.",
+    "load_skill": f"{LOAD_SKILL_DESCRIPTION} Offered only when this run has skills.",
 }
-READ_SKILL_RESOURCE_DESCRIPTION = "Return the text of the file at path in the skill named name."
 FILES_DESCRIPTION = (
     "files: names of this run's files (see read_run_data) to hand to the browser agent; it receives their values and "
     "can upload them."

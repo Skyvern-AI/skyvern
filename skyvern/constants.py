@@ -96,6 +96,8 @@ BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX = "a_0"
 BROWSER_CELL_DOWNLOAD_CDP_PATH = "/devtools/browser/skyvern-cell-downloads"
 MAX_UPLOAD_FILE_COUNT = 300
 AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT = 300
+# Largest file a step may load into memory. Steps that stream a file have their own limits.
+MAX_IN_MEMORY_FILE_MB = 512
 CUSTOMER_STORAGE_UPLOAD_MAX_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB per file (FileUploadBlock)
 DEFAULT_MAX_SCREENSHOT_SCROLLS = 3
 # Sanity ceiling for a user-supplied scroll count. Bounds the value well below the

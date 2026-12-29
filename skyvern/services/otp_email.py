@@ -11,9 +11,11 @@ from google.oauth2.credentials import Credentials
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services import google_gmail_service, google_oauth_service, microsoft_oauth_service
 from skyvern.services.email import outlook
+from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
 if TYPE_CHECKING:
     from skyvern.forge.agent_functions import AgentFunction
+    from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
 
 MAX_SEEN_EMAIL_MESSAGE_IDS = 500
 MAX_HYDRATION_FAILURE_WITHHOLDS = 2
@@ -71,6 +73,7 @@ class EmailOTPSourceContext:
     messages_evicted: bool = False
     # Set by the same list call as credential_ids, so it can lag a reconnect by one refresh interval.
     needs_reconnect_count: int = 0
+    lost_addresses: set[str] = field(default_factory=set, repr=False)
     # Set by a source a deployment adds, naming it in wait diagnostics; the built-in sources are named there.
     label: str | None = None
     # Set by a source whose access changed after the run started, so only a new run can read that inbox.
@@ -145,6 +148,7 @@ class _GoogleCredentialGetter(Protocol):
         organization_id: str,
         credential_id: str,
         required_scopes: list[str] | None = None,
+        rejected_token: str | None = None,
     ) -> Credentials | None: ...
 
 
@@ -157,6 +161,40 @@ class _MicrosoftCredentialGetter(Protocol):
     ) -> str | None: ...
 
 
+def _gmail_mailbox(address: str) -> str:
+    local, _, domain = address.strip().casefold().partition("@")
+    return f"{local.partition('+')[0]}@{domain}"
+
+
+def gmail_address_matches(identifier: str, address: str | None) -> bool:
+    if not address or not SAFE_EMAIL_ADDRESS_PATTERN.fullmatch(identifier.strip()):
+        return False
+    return _gmail_mailbox(identifier) == _gmail_mailbox(address)
+
+
+async def gmail_otp_connections(organization_id: str) -> tuple[list[str], list[GoogleOAuthCredentialBase]]:
+    """Active inbox IDs and connections that need reconnecting, newest first."""
+    active_ids: list[str] = []
+    active_addresses: set[str] = set()
+    inactive: list[GoogleOAuthCredentialBase] = []
+    for credential in await google_oauth_service.get_visible_credentials_for_org(organization_id):
+        if not google_oauth_service.has_required_scopes(
+            credential.scopes_granted,
+            google_oauth_service.GOOGLE_GMAIL_SCOPES,
+        ):
+            continue
+        if credential.state == google_oauth_service.STATE_ACTIVE:
+            active_ids.append(credential.id)
+            if credential.email_address:
+                active_addresses.add(_gmail_mailbox(credential.email_address))
+        else:
+            inactive.append(credential)
+    lost = [
+        row for row in inactive if not row.email_address or _gmail_mailbox(row.email_address) not in active_addresses
+    ]
+    return active_ids, lost
+
+
 class GmailOTPSource:
     name = "gmail"
 
@@ -164,26 +202,9 @@ class GmailOTPSource:
         self._get_credentials = get_credentials
 
     async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]:
-        active_ids: list[str] = []
-        active_addresses: set[str] = set()
-        errored_addresses: list[str | None] = []
-        for credential in await google_oauth_service.get_visible_credentials_for_org(organization_id):
-            if not google_oauth_service.has_required_scopes(
-                credential.scopes_granted,
-                google_oauth_service.GOOGLE_GMAIL_SCOPES,
-            ):
-                continue
-            address = credential.email_address.lower() if credential.email_address else None
-            if credential.state == google_oauth_service.STATE_ACTIVE:
-                active_ids.append(credential.id)
-                if address:
-                    active_addresses.add(address)
-            else:
-                errored_addresses.append(address)
-        # An error row whose address also has an active row is not an inbox Skyvern cannot read.
-        context.needs_reconnect_count = sum(
-            1 for address in errored_addresses if address is None or address not in active_addresses
-        )
+        active_ids, lost = await gmail_otp_connections(organization_id)
+        context.needs_reconnect_count = len(lost)
+        context.lost_addresses = {row.email_address.lower() for row in lost if row.email_address}
         return active_ids
 
     async def search_recent_otp_messages(
@@ -198,33 +219,41 @@ class GmailOTPSource:
         client: httpx.AsyncClient,
     ) -> list[EmailOTPCandidate]:
         excluded_message_ids = context.seen_message_ids_for_credential(credential_id)
-        credentials = await self._get_credentials(
-            organization_id=organization_id,
-            credential_id=credential_id,
-            required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
-        )
-        if not credentials or not credentials.token:
-            raise EmailOTPSearchError("no usable Gmail credentials", source=self.name)
-        counts = google_gmail_service.GmailOTPSearchCounts()
-        try:
-            candidates = await google_gmail_service.search_recent_otp_messages(
-                access_token=credentials.token,
-                totp_identifier=totp_identifier,
-                created_after=created_after,
-                max_results=max_results,
-                client=client,
-                excluded_message_ids=excluded_message_ids,
-                spam_sender_site=context.spam_sender_site,
-                get_private_recipient=context.get_private_recipient,
-                counts=counts,
+        rejected_token: str | None = None
+        while True:
+            credentials = await self._get_credentials(
+                organization_id=organization_id,
+                credential_id=credential_id,
+                required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
+                rejected_token=rejected_token,
             )
-        except google_gmail_service.GmailAPIError as exc:
-            raise EmailOTPSearchError(
-                str(exc),
-                source=self.name,
-                status=exc.status,
-                code=exc.code,
-            ) from exc
+            if not credentials or not credentials.token:
+                # Google may have just ended this connection, so the next tick reads the list again.
+                context.credential_ids_loaded_at = None
+                raise EmailOTPSearchError("no usable Gmail credentials", source=self.name)
+            counts = google_gmail_service.GmailOTPSearchCounts()
+            try:
+                candidates = await google_gmail_service.search_recent_otp_messages(
+                    access_token=credentials.token,
+                    totp_identifier=totp_identifier,
+                    created_after=created_after,
+                    max_results=max_results,
+                    client=client,
+                    excluded_message_ids=excluded_message_ids,
+                    spam_sender_site=context.spam_sender_site,
+                    get_private_recipient=context.get_private_recipient,
+                    counts=counts,
+                )
+                break
+            except google_gmail_service.GmailAPIError as exc:
+                if exc.status != 401 or rejected_token:
+                    raise EmailOTPSearchError(
+                        str(exc),
+                        source=self.name,
+                        status=exc.status,
+                        code=exc.code,
+                    ) from exc
+                rejected_token = credentials.token
         context.spam_refused_by_credential[credential_id] = (
             counts.spam_listed - counts.sender_check_passed - counts.private_recipient_matched
         )

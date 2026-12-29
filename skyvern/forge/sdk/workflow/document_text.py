@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import re
 import tempfile
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -27,6 +28,7 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
 )
 from skyvern.forge.sdk.workflow.exceptions import FileParseTimeout
 from skyvern.webeye.browser_object_predicates import DownloadLike
+from skyvern.webeye.cdp_download_interceptor import normalize_download_filename
 
 if TYPE_CHECKING:
     from skyvern.forge.agent_functions import DownloadClaimOutcome
@@ -112,7 +114,7 @@ class DocumentTextReader:
         if self._calls >= READ_DOCUMENT_TEXT_MAX_CALLS:
             return {"error": f"read_document_text can be called at most {READ_DOCUMENT_TEXT_MAX_CALLS} times."}
         self._calls += 1
-        suffix = PurePath(filename).suffix.lower()
+        suffix = PurePath(re.sub(r" \(\d+\)$", "", normalize_download_filename(filename))).suffix.lower()
         if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
             return {"error": _UNSUPPORTED_TYPE_ERROR}
         remaining = READ_DOCUMENT_TEXT_MAX_BYTES - self._bytes

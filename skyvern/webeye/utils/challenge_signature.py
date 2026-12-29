@@ -6,8 +6,10 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from urllib.parse import urlsplit
 
 from playwright.async_api import Frame
 
@@ -18,6 +20,13 @@ CHALLENGE_VENDOR_SIGNATURE = (
     r"|verify you are human|security challenge"
 )
 CHALLENGE_VENDOR_FRAME_URL = re.compile(CHALLENGE_VENDOR_SIGNATURE, re.IGNORECASE)
+_HCAPTCHA_WIDGET_PATH = re.compile(r"/captcha/v1/[A-Za-z0-9]+/static/hcaptcha(?:-enclave)?\.html")
+_RECAPTCHA_WIDGET_PATHS = {
+    "/recaptcha/api2/anchor",
+    "/recaptcha/api2/bframe",
+    "/recaptcha/enterprise/anchor",
+    "/recaptcha/enterprise/bframe",
+}
 
 
 class ChallengeVendor(StrEnum):
@@ -123,17 +132,73 @@ async def _measure_challenge_frame_size(frame: Frame) -> tuple[float, float] | N
 
 
 @dataclass(frozen=True)
+class LandedPage:
+    """The page that is there after a look at a challenge, when nothing confirms that the challenge is passed.
+    ``address`` has no query, and each part of its path that is not made of plain words is hidden."""
+
+    address: str
+    http_status: int | None
+    after_click: bool = False
+    # Whether it is still the challenge's own page, only without its script. None when nothing was compared.
+    same_page: bool | None = None
+    # None when the frames on the page were not read.
+    captcha_frame: bool | None = None
+
+    def facts(self) -> str:
+        did = "clicked a checkbox" if self.after_click else "clicked nothing"
+        if self.same_page is None:
+            now = "the page is now"
+        elif self.same_page:
+            now = "the challenge's script is gone, but the page did not change: it is still"
+        else:
+            now = "the challenge is gone: the page is now"
+        status = "unknown" if self.http_status is None else self.http_status
+        frame = ""
+        if self.captcha_frame is not None:
+            frame = (
+                ", and a captcha frame is on it" if self.captcha_frame else ", and no captcha frame is visible on it"
+            )
+        return f"The solver {did}, and {now} {self.address}, HTTP status {status}{frame}."
+
+
+# A check that its caller stops counts as a failed try, so it ends this long before that.
+_SOLVER_CHECK_END_MARGIN_S = 1.0
+
+
+@dataclass(frozen=True)
+class SolverTimeLimit:
+    """When the caller of a solver check stops it, in event-loop time. A check that turns out to need longer can move
+    that moment, at most to ``latest``."""
+
+    timeout: asyncio.Timeout
+    latest: float
+
+    @property
+    def end_by(self) -> float:
+        return self._stops_at() - _SOLVER_CHECK_END_MARGIN_S
+
+    def extend_to(self, end_by: float) -> None:
+        self.timeout.reschedule(max(self._stops_at(), min(end_by + _SOLVER_CHECK_END_MARGIN_S, self.latest)))
+
+    def _stops_at(self) -> float:
+        when = self.timeout.when()
+        return self.latest if when is None else when
+
+
+@dataclass(frozen=True)
 class SolverExtensionCheck:
     """What a deployment's solver extension found on the page. ``label`` names what it found, or what it looked for
-    when it found nothing; ``unfinished`` means it found nothing but one of its looks did not finish.
-    ``target_on_screen`` is whether its detectors saw the challenge's widget or page on screen or found a point to
-    click on one; None when the deployment does not record it."""
+    when it found nothing; ``unfinished`` means one of its looks did not finish and no other found a challenge, and with
+    ``found`` that the challenge stayed without anything to act on. ``target_on_screen`` is whether its detectors saw
+    the challenge's widget or page on screen or found a point to click on one; None when the deployment does not record
+    it. ``landed_on`` is the page that is there now, when nothing confirms that a full-page challenge is passed."""
 
     found: bool
     solved: bool
     label: str | None = None
     unfinished: bool = False
     target_on_screen: bool | None = None
+    landed_on: LandedPage | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +209,7 @@ class ChallengeFrameReading:
     vendor: str | None
     rendered: tuple[str, ...]
     unmeasured: int
+    reporting_service: str | None = None
 
     def rendered_sentence(self) -> str:
         if self.rendered:
@@ -169,24 +235,49 @@ def is_passive_recaptcha_badge(url: str | None) -> bool:
     return anchor is not None and anchor[1] == "invisible"
 
 
-async def challenge_frame_reading(frames: list[Frame]) -> ChallengeFrameReading:
+def _widget_reporting_service(url: str, matches_custom_hcaptcha: Callable[[str], bool] | None) -> str | None:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return None
+    if parsed.scheme != "https":
+        return None
+    if (host == "hcaptcha.com" or host.endswith(".hcaptcha.com")) and _HCAPTCHA_WIDGET_PATH.fullmatch(parsed.path):
+        return "hcaptcha"
+    if host in ("www.google.com", "www.recaptcha.net") and parsed.path in _RECAPTCHA_WIDGET_PATHS:
+        return "recaptcha"
+    if matches_custom_hcaptcha is not None and matches_custom_hcaptcha(url):
+        return "hcaptcha"
+    return None
+
+
+async def challenge_frame_reading(
+    frames: list[Frame], *, matches_custom_hcaptcha: Callable[[str], bool] | None = None
+) -> ChallengeFrameReading:
     # A captured frame can navigate away before this runs, so each is matched on its current URL.
-    candidates = [
-        (frame, match)
-        for frame in frames
-        if (match := CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")) is not None
-        and not is_passive_recaptcha_badge(frame.url)
-    ]
-    sizes = await asyncio.gather(*(challenge_frame_rendered_size(frame) for frame, _match in candidates))
-    # The vendor is named by the signature literal that matched, never by the hostname, which can carry a tenant
-    # slug or a secret in a spelling no scrub can enumerate.
+    candidates = []
+    for frame in frames:
+        url = frame.url or ""
+        match = CHALLENGE_VENDOR_FRAME_URL.search(url)
+        if match is not None and not is_passive_recaptcha_badge(url):
+            candidates.append((frame, match.group(0).casefold(), url))
+    sizes = await asyncio.gather(*(challenge_frame_rendered_size(frame) for frame, _, _ in candidates))
     shown = [
-        (match.group(0).casefold(), size)
-        for (_frame, match), size in zip(candidates, sizes, strict=True)
+        (frame, literal, url, size)
+        for (frame, literal, url), size in zip(candidates, sizes, strict=True)
         if size is not None and size[0] * size[1] > CHALLENGE_FRAME_PLACEHOLDER_AREA
     ]
+    # URLs can contain tenant identifiers or secrets. Keep only fixed labels and verify the first measured frame
+    # still has the URL that identified it.
+    reporting_service = None
+    if shown:
+        frame, literal, url, _ = shown[0]
+        if literal == "captcha" and frame.url == url:
+            reporting_service = _widget_reporting_service(url, matches_custom_hcaptcha)
     return ChallengeFrameReading(
-        vendor=shown[0][0] if shown else None,
-        rendered=tuple(f"'{literal}' {round(width)}x{round(height)} px" for literal, (width, height) in shown),
+        vendor=shown[0][1] if shown else None,
+        rendered=tuple(f"'{literal}' {round(width)}x{round(height)} px" for _, literal, _, (width, height) in shown),
         unmeasured=sum(size is None for size in sizes),
+        reporting_service=reporting_service,
     )

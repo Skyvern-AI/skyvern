@@ -173,6 +173,9 @@ class PersistentSessionsManager(Protocol):
     ) -> BrowserState | None:
         """Get the browser state for a session to watch it, never to drive it.
 
+        None means that there is nothing to watch, for example because the session is still starting or has
+        ended. A browser that cannot be reached raises.
+
         A watcher must not arm request interception on a browser a run is driving, and must not
         publish what it connects into any cache a run could pick up. Pair every call with
         ``release_observer_browser_state`` — whether that releases anything is the implementation's

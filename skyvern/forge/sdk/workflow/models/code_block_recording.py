@@ -15,6 +15,7 @@ from skyvern.forge.sdk.executor.run_liveness import run_lease_final_write_blocke
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
+    RECORDED_DESCRIPTION_MAX_CHARS,
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     PendingAction,
     PlaywrightInputDefaults,
@@ -121,6 +122,9 @@ def redact_recorded_action_payload(
     ):
         return _withhold_values(payload)
     rebuilt = {**redacted[2], **dict(zip(trusted, redacted[1]))}
+    # Cut last: neither redactor recognizes a value that the cut has split.
+    if isinstance(description := rebuilt.get("description"), str):
+        rebuilt["description"] = description[:RECORDED_DESCRIPTION_MAX_CHARS]
     # A matching bool/number becomes a string placeholder, which typed Action fields reject.
     # Null it recursively so subclass defaults cannot silently restore user-controlled values.
     return _null_redacted_scalars(payload, rebuilt)

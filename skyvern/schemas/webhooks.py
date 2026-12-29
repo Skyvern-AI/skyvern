@@ -8,10 +8,13 @@ class WebhookHeadersResponse(BaseModel):
 
 class UpdateWebhookHeadersRequest(BaseModel):
     origins: list[str] = Field(
-        default_factory=list, description="One to ten HTTP or HTTPS origins when headers are set."
+        default_factory=list,
+        description="HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.",
     )
     headers: dict[str, str] = Field(
-        description="Up to ten headers. Use *** to keep a saved value with the same name. Send {} to clear all headers.",
+        description=(
+            "The headers to send. Use *** to keep a saved value with the same name. Send {} to clear all headers."
+        ),
         repr=False,
     )
 

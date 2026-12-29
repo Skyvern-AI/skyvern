@@ -38,6 +38,7 @@ from skyvern.cli.commands._output import (
     output,
     output_error,
 )
+from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
 from skyvern.cli.core.artifacts import save_artifact
 from skyvern.cli.core.browser_ops import (
@@ -1864,6 +1865,8 @@ def run_task(
             action="run_task",
             telemetry_tool_name="skyvern_run_task",
         )
+        if not json_output and (result.get("data") or {}).get("status") == "completed":
+            print_star_line_once()
     except typer.BadParameter:
         raise
     except Exception as e:

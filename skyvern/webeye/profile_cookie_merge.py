@@ -9,6 +9,8 @@ which sidesteps Chromium ``Cookies`` SQLite surgery (no encryption/schema/patchr
 import contextlib
 import json
 import os
+from collections.abc import Mapping, Sequence
+from typing import Any
 from urllib.parse import urlparse
 
 import structlog
@@ -95,18 +97,18 @@ def union_cookies_into_profile_dir(
             os.remove(path)
         return 0
 
-    _write_cookie_file(path, cookies)
+    write_private_json(path, cookies)
     return len(cookies)
 
 
-def _write_cookie_file(path: str, cookies: list[dict]) -> None:
-    # 0o600: the sidecar holds auth cookies. Write to a temp file and atomically replace so a
+def write_private_json(path: str, content: Sequence[Mapping[str, Any]]) -> None:
+    # 0o600: the sidecar holds a login. Write to a temp file and atomically replace so a
     # failed write can't leave a partial file or destroy the previous good sidecar.
     tmp = f"{path}.tmp"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump(cookies, f)
+            json.dump(content, f)
         os.replace(tmp, path)
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -122,7 +124,7 @@ def write_signin_cookies(profile_dir: str, cookies: list[dict]) -> int:
     sanitized = sanitize_cookies(cookies)
     if not sanitized:
         return 0
-    _write_cookie_file(os.path.join(profile_dir, SIGNIN_COOKIES_FILENAME), sanitized)
+    write_private_json(os.path.join(profile_dir, SIGNIN_COOKIES_FILENAME), sanitized)
     return len(sanitized)
 
 

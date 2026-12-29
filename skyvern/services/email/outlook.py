@@ -12,6 +12,12 @@ from urllib.parse import parse_qs, quote, urlparse
 import httpx
 import structlog
 
+from skyvern.forge.sdk.integrations.microsoft.client import (
+    GRAPH_API_BASE,
+    RETRYABLE_STATUSES,
+    GraphAPIError,
+    error_from_response,
+)
 from skyvern.schemas.emails import (
     GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
     OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS,
@@ -34,7 +40,6 @@ from skyvern.services.email.response_limits import (
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
-GRAPH_API_BASE = "https://graph.microsoft.com/v1.0"
 LOG = structlog.get_logger()
 _MAX_SUBJECT_FILTER_PAGES = 10
 _MAX_SUBJECT_FILTER_FETCHED = 250
@@ -44,13 +49,9 @@ _READS_AT_ONCE = 2
 _MAX_FOLDER_SEARCH_DEPTH = 5
 _MAX_FOLDER_SEARCH_FOLDERS = 500
 _PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND = "1900-01-01T00:00:00Z"
-_RECONNECT_ERROR_CODES = {
-    "invalidauthenticationtoken",
-    "accessdenied",
-    "erroraccessdenied",
-    "authorization_requestdenied",
-}
-_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+_RECONNECT_ERROR_CODES = frozenset(
+    {"invalidauthenticationtoken", "accessdenied", "erroraccessdenied", "authorization_requestdenied"}
+)
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 5.0
 # Microsoft Graph refuses an upload session under 3 MB and a request over 4 MB, and base64 grows a file by a third.
@@ -90,13 +91,8 @@ class OutlookMessageCandidate:
     received_datetime: datetime
 
 
-class OutlookAPIError(RuntimeError):
-    def __init__(self, *, status: int, code: str | None, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.message = message
-        self.organized_count = 0
+class OutlookAPIError(GraphAPIError):
+    organized_count = 0
 
 
 class OutlookDraftFailed(RuntimeError):
@@ -147,7 +143,7 @@ async def _write_before_send(
     client: httpx.AsyncClient, method: str, url: str, *, repeatable: bool = True, **request: Any
 ) -> httpx.Response:
     """One write that precedes the send request. A write that is not repeatable is retried only when Graph refused it."""
-    retryable = _RETRYABLE_STATUSES if repeatable else {429}
+    retryable = RETRYABLE_STATUSES if repeatable else {429}
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         retry_after = None
         try:
@@ -259,7 +255,7 @@ async def _attach_to_draft(client: httpx.AsyncClient, draft_url: str, auth: dict
         except OutlookDraftFailed as exc:
             failures += 1
             status = exc.result.provider_status
-            if failures == _MAX_ATTEMPTS or (status is not None and status not in _RETRYABLE_STATUSES - {429}):
+            if failures == _MAX_ATTEMPTS or (status is not None and status not in RETRYABLE_STATUSES - {429}):
                 raise
             await asyncio.sleep(_compute_backoff(failures, None))
             start = await _next_upload_start(client, upload_url, start, len(content))
@@ -389,7 +385,7 @@ async def _get_json(
                 ) from exc
             await asyncio.sleep(_compute_backoff(attempt, None))
             continue
-        if response.is_success or response.status_code not in _RETRYABLE_STATUSES or attempt == _MAX_ATTEMPTS:
+        if response.is_success or response.status_code not in RETRYABLE_STATUSES or attempt == _MAX_ATTEMPTS:
             break
         await asyncio.sleep(_compute_backoff(attempt, response.headers.get("Retry-After")))
 
@@ -397,21 +393,7 @@ async def _get_json(
         raise OutlookAPIError(status=503, code="upstream_unavailable", message="Microsoft Graph transport failure")
     if response.is_success:
         return response.json() or {}
-
-    code = None
-    message = response.text[:500] or "Microsoft Graph API error"
-    try:
-        err = (response.json() or {}).get("error")
-        if isinstance(err, dict):
-            code = err.get("code")
-            message = err.get("message") or message
-    except ValueError:
-        pass
-    if response.status_code == 401 or (
-        response.status_code == 403 and isinstance(code, str) and code.casefold() in _RECONNECT_ERROR_CODES
-    ):
-        code = "reconnect_required"
-    raise OutlookAPIError(status=response.status_code, code=code, message=message)
+    raise error_from_response(response, OutlookAPIError, _RECONNECT_ERROR_CODES)
 
 
 async def download_attachment(
@@ -434,7 +416,7 @@ async def download_attachment(
                     url,
                     headers={"Authorization": f"Bearer {access_token}", "Accept": "application/octet-stream"},
                 ) as response:
-                    if response.status_code in _RETRYABLE_STATUSES and attempt < _MAX_ATTEMPTS:
+                    if response.status_code in RETRYABLE_STATUSES and attempt < _MAX_ATTEMPTS:
                         retry_after = response.headers.get("Retry-After")
                     elif response.is_success:
                         body = bytearray()
@@ -453,20 +435,9 @@ async def download_attachment(
                         return bytes(body)
                     else:
                         await response.aread()
-                        try:
-                            error = response.json().get("error")
-                            code = error.get("code") if isinstance(error, dict) else None
-                        except (ValueError, AttributeError):
-                            code = None
-                        if response.status_code == 401 or (
-                            response.status_code == 403
-                            and isinstance(code, str)
-                            and code.casefold() in _RECONNECT_ERROR_CODES
-                        ):
-                            code = "reconnect_required"
                         raise OutlookAPIError(
                             status=response.status_code,
-                            code=code,
+                            code=error_from_response(response, OutlookAPIError, _RECONNECT_ERROR_CODES).code,
                             message=f"Microsoft Graph attachment fetch failed (HTTP {response.status_code})",
                         )
             except (httpx.TransportError, httpx.TimeoutException) as exc:
@@ -902,15 +873,15 @@ async def _load_well_known_folder_id(
             params={"$select": "id"},
         )
     except (OutlookAPIError, ValueError) as exc:
-        if isinstance(exc, OutlookAPIError) and exc.code == "reconnect_required":
+        # Only the OTP search goes on without the folder.
+        if not log_otp_failures or (isinstance(exc, OutlookAPIError) and exc.code == "reconnect_required"):
             raise
-        if log_otp_failures:
-            LOG.warning(
-                "Failed to resolve excluded Outlook folder for OTP search",
-                folder=folder,
-                status=exc.status if isinstance(exc, OutlookAPIError) else None,
-                code=exc.code if isinstance(exc, OutlookAPIError) else None,
-            )
+        LOG.warning(
+            "Failed to resolve excluded Outlook folder for OTP search",
+            folder=folder,
+            status=exc.status if isinstance(exc, OutlookAPIError) else None,
+            code=exc.code if isinstance(exc, OutlookAPIError) else None,
+        )
         return None, False
     folder_id = payload.get("id")
     resolved_folder_id = folder_id if isinstance(folder_id, str) and folder_id else None

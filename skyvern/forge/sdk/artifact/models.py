@@ -72,6 +72,7 @@ class ArtifactType(StrEnum):
     TASK_ARCHIVE = "task_archive"
 
     SEARCH_RESPONSE = "search_response"
+    BLOCK_INPUTS = "block_inputs"
 
     # Files downloaded by the browser during a run (stored in the uploads bucket, not the artifacts bucket).
     DOWNLOAD = "download"

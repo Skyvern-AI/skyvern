@@ -5,6 +5,7 @@ import tempfile
 
 from skyvern.webeye.profile_cookie_merge import BANKED_COOKIES_FILENAME, SIGNIN_COOKIES_FILENAME
 from skyvern.webeye.session_cookies import SESSION_COOKIES_FILENAME
+from skyvern.webeye.site_storage import SIGNIN_STORAGE_FILENAME
 
 DEFAULT_PROFILE_COPY_IGNORE = {
     "Snapshots",
@@ -34,6 +35,7 @@ FRESH_PROFILE_COPY_IGNORE = DEFAULT_PROFILE_COPY_IGNORE | {
     SESSION_COOKIES_FILENAME,
     BANKED_COOKIES_FILENAME,
     SIGNIN_COOKIES_FILENAME,
+    SIGNIN_STORAGE_FILENAME,
 }
 # A browser's root store and pin data: Edge and Chrome both load a profile's copy under this name with unrelated
 # version numbering, so a copy the other browser may launch must leave it out.
