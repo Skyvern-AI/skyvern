@@ -24,6 +24,9 @@ def _visible_credentials_follow_active_stub(monkeypatch: pytest.MonkeyPatch) -> 
         ]
 
     monkeypatch.setattr(google_oauth_service, "get_visible_credentials_for_org", list_visible)
+    monkeypatch.setattr(
+        otp_email.microsoft_oauth_service, "get_visible_credentials_for_org", AsyncMock(return_value=[])
+    )
 
 
 def test_email_otp_source_context_caps_seen_message_ids() -> None:

@@ -2013,16 +2013,32 @@ class FailedToGetTOTPVerificationCode(SkyvernException):
         super().__init__(f"Failed to get TOTP verification code. reason: {reason}")
 
 
-GMAIL_NEEDS_RECONNECT_REASON = (
-    "This login gets its code from a Gmail account that Skyvern can't read any more. "
-    "Reconnect it in Integrations, then run the agent again."
-)
+MailboxProvider = Literal["gmail", "outlook"]
+MAILBOX_NEEDS_RECONNECT_REASONS: dict[MailboxProvider, str] = {
+    "gmail": (
+        "This login gets its code from a Gmail account that Skyvern can't read any more. "
+        "Reconnect it in Integrations, then run the agent again."
+    ),
+    "outlook": (
+        "This login gets its code from an Outlook account that Skyvern can't read any more. "
+        "Reconnect it in Integrations, then run the agent again."
+    ),
+}
 
 
-class GmailNeedsReconnect(FailedToGetTOTPVerificationCode):
-    def __init__(self, *, other_inbox_connected: bool) -> None:
+def lost_mailbox_provider(reason: str | None) -> MailboxProvider | None:
+    if not reason:
+        return None
+    return next((provider for provider, text in MAILBOX_NEEDS_RECONNECT_REASONS.items() if text in reason), None)
+
+
+class MailboxNeedsReconnect(FailedToGetTOTPVerificationCode):
+    reason: str
+
+    def __init__(self, provider: MailboxProvider, *, other_inbox_connected: bool) -> None:
+        self.provider = provider
         self.other_inbox_connected = other_inbox_connected
-        self.reason = GMAIL_NEEDS_RECONNECT_REASON
+        self.reason = MAILBOX_NEEDS_RECONNECT_REASONS[provider]
         SkyvernException.__init__(self, self.reason)
 
 

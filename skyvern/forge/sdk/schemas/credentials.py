@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal, Self
 from fastapi import status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-from skyvern.exceptions import SkyvernHTTPException
+from skyvern.exceptions import MailboxProvider, SkyvernHTTPException
 from skyvern.forge.sdk.credential_site_policy import MAX_EXTRA_SITE_URLS, MAX_SITE_URL_LENGTH, LoginSite
 from skyvern.forge.sdk.schemas.organizations import OnePasswordTokenSource
 from skyvern.schemas.proxy_location import ProxyLocationInput
@@ -810,7 +810,7 @@ class TestLoginResponse(BaseModel):
 
 
 class AccountToReconnect(BaseModel):
-    provider: Literal["gmail"] = "gmail"
+    provider: MailboxProvider
     connection_id: str
     email_address: str
 

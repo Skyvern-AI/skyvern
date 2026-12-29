@@ -9,11 +9,12 @@ from opentelemetry import trace as otel_trace
 from pydantic import ValidationError
 
 from skyvern.constants import EXTRACT_ACTION_SCROLL_AMOUNT, SCROLL_AMOUNT_MULTIPLIER
-from skyvern.errors.errors import GetTOTPVerificationCodeError, GmailNeedsReconnectError, MissingTOTPSourceError
+from skyvern.errors.errors import GetTOTPVerificationCodeError, MailboxNeedsReconnectError, MissingTOTPSourceError
 from skyvern.exceptions import (
     FailedToGetTOTPVerificationCode,
-    GmailNeedsReconnect,
     InvalidUrl,
+    MailboxNeedsReconnect,
+    MailboxProvider,
     NoTOTPVerificationCodeFound,
     UnsupportedActionType,
 )
@@ -1020,8 +1021,8 @@ def validate_and_get_coordinates(
     return scale_coordinates((coordinate[0], coordinate[1]), current_dimension, target_dimension)
 
 
-def gmail_reconnect_action(task: Task, step: Step) -> TerminateAction:
-    error = GmailNeedsReconnectError()
+def mailbox_reconnect_action(task: Task, step: Step, provider: MailboxProvider) -> TerminateAction:
+    error = MailboxNeedsReconnectError(provider)
     return TerminateAction(
         organization_id=task.organization_id,
         workflow_run_id=task.workflow_run_id,
@@ -1125,8 +1126,8 @@ async def generate_cua_fallback_actions(
                     intention=reasoning,
                     is_magic_link=True,
                 )
-            except GmailNeedsReconnect:
-                return [gmail_reconnect_action(task, step)]
+            except MailboxNeedsReconnect as exc:
+                return [mailbox_reconnect_action(task, step, exc.provider)]
             except NoTOTPVerificationCodeFound as e:
                 reasoning_suffix = (
                     f"No magic link found.{describe_webhook_contract_failure(e.webhook_diagnostics)}"
@@ -1176,8 +1177,8 @@ async def generate_cua_fallback_actions(
                 page_url=page_url,
                 otp_caller="cua",
             )
-        except GmailNeedsReconnect:
-            return [gmail_reconnect_action(task, step)]
+        except MailboxNeedsReconnect as exc:
+            return [mailbox_reconnect_action(task, step, exc.provider)]
         except NoTOTPVerificationCodeFound as e:
             otp_value = None
             reasoning_suffix = (

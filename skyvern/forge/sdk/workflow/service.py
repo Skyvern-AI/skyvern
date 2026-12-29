@@ -62,7 +62,6 @@ from skyvern.constants import (
 from skyvern.errors.errors import drop_unsolicited_download_errors
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
-    GMAIL_NEEDS_RECONNECT_REASON,
     BlockedHost,
     BlockNotFound,
     BrowserActionPolicyNotEnforceable,
@@ -97,6 +96,7 @@ from skyvern.exceptions import (
     WorkflowRunNotFound,
     WorkflowRunParameterPersistenceError,
     get_user_facing_exception_message,
+    lost_mailbox_provider,
 )
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import (
@@ -109,7 +109,7 @@ from skyvern.forge.failure_classifier import (
     customer_failure_category,
     derive_failure_attribution,
     is_internal_outcome,
-    with_gmail_needs_reconnect,
+    with_mailbox_needs_reconnect,
     with_saved_profile_signed_out,
     with_sign_in_form_visible,
 )
@@ -4625,7 +4625,7 @@ class WorkflowService:
                     continue
                 url_map[artifact.artifact_id] = url
                 if artifact.artifact_id in download_id_set:
-                    filename = artifact_filename_from_uri(artifact.uri)
+                    filename = artifact.download_filename or artifact_filename_from_uri(artifact.uri)
                     fileinfo_map[artifact.artifact_id] = FileInfo(
                         url=url,
                         checksum=artifact.checksum,
@@ -13914,8 +13914,8 @@ class WorkflowService:
             failure_reason = f"{block.block_type} block timed out. Reason: {block_result.failure_reason}"
         else:
             return None, None, None
-        gmail_needs_reconnect = GMAIL_NEEDS_RECONNECT_REASON in (block_result.failure_reason or "")
-        if block_result.sign_in_form_visible or gmail_needs_reconnect:
+        lost_provider = lost_mailbox_provider(block_result.failure_reason)
+        if block_result.sign_in_form_visible or lost_provider:
             # Appended to the block's declared category, or else to the run's usual classification of this same
             # reason, so every existing entry, the primary and credential fallback's AUTH_FAILURE included, stays
             # exactly as it was (ADR 0028).
@@ -13923,8 +13923,8 @@ class WorkflowService:
                 failure_category = WorkflowService._classify_workflow_terminal_failure(target_status, failure_reason)
             if block_result.sign_in_form_visible:
                 failure_category = with_sign_in_form_visible(failure_category)
-            if gmail_needs_reconnect:
-                failure_category = with_gmail_needs_reconnect(failure_category)
+            if lost_provider:
+                failure_category = with_mailbox_needs_reconnect(failure_category, lost_provider)
         return target_status, failure_reason, failure_category
 
     @staticmethod

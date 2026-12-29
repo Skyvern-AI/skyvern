@@ -22,8 +22,9 @@ from skyvern.config import settings
 from skyvern.exceptions import (
     BlockedHost,
     FailedToGetTOTPVerificationCode,
-    GmailNeedsReconnect,
     InvalidUrl,
+    MailboxNeedsReconnect,
+    MailboxProvider,
     NoTOTPVerificationCodeFound,
     SkyvernHTTPException,
     UnresolvableHost,
@@ -48,7 +49,7 @@ from skyvern.services.otp_email import (
     EmailOTPVerificationContext,
     GmailOTPSource,
     OutlookOTPSource,
-    gmail_address_matches,
+    find_lost_mailbox,
 )
 from skyvern.services.otp_site_check import OTPCaller, record_code_site
 from skyvern.utils.contained_effects import contained_effect
@@ -1389,17 +1390,19 @@ def _other_inbox_connected(context: EmailOTPVerificationContext) -> bool:
     )
 
 
-async def _gmail_needs_reconnect(
+async def _mailbox_needing_reconnect(
     organization_id: str, totp_identifier: str, context: EmailOTPVerificationContext
-) -> bool:
-    """Whether this address is a Gmail that we can't read any more and its codes never came another way."""
-    gmail = context.per_source.get(GmailOTPSource.name)
-    return (
-        gmail is not None
-        and not gmail.credential_list_refresh_failed
-        and any(gmail_address_matches(totp_identifier, address) for address in gmail.lost_addresses)
-        and not await app.DATABASE.otp.has_other_otp_delivery(organization_id, totp_identifier)
-    )
+) -> MailboxProvider | None:
+    """The provider of this address's inbox if we can't read it any more and its codes never came another way."""
+    connections = [
+        source.mailboxes
+        for source in context.per_source.values()
+        if source.mailboxes is not None and not source.credential_list_refresh_failed
+    ]
+    lost = find_lost_mailbox(totp_identifier, connections)
+    if lost is None or await app.DATABASE.otp.has_other_otp_delivery(organization_id, totp_identifier):
+        return None
+    return lost[0]
 
 
 _ASK_PERSON_AFTER = timedelta(seconds=60)
@@ -1533,12 +1536,12 @@ async def poll_otp_value(
                     workflow_id=workflow_id or workflow_permanent_id,
                     reason=last_error_reason,
                 )
-            if (
-                totp_identifier
-                and not totp_verification_url
-                and await _gmail_needs_reconnect(organization_id, totp_identifier, email_otp_context)
-            ):
-                raise GmailNeedsReconnect(other_inbox_connected=True)
+            if totp_identifier and not totp_verification_url:
+                lost_provider = await _mailbox_needing_reconnect(organization_id, totp_identifier, email_otp_context)
+                if lost_provider:
+                    raise MailboxNeedsReconnect(
+                        lost_provider, other_inbox_connected=_other_inbox_connected(email_otp_context)
+                    )
             # An endpoint that answered every poll without ever speaking the documented
             # shape is a customer-side contract break. Without this the timeout reads as
             # "your endpoint had no code", which is indistinguishable from never having
@@ -1705,10 +1708,12 @@ async def poll_otp_value(
         if (
             totp_identifier
             and not totp_verification_url
+            and not email_otp_context.lost_mailbox_reported
             and not _other_inbox_connected(email_otp_context)
-            and await _gmail_needs_reconnect(organization_id, totp_identifier, email_otp_context)
         ):
-            raise GmailNeedsReconnect(other_inbox_connected=False)
+            lost_provider = await _mailbox_needing_reconnect(organization_id, totp_identifier, email_otp_context)
+            if lost_provider:
+                raise MailboxNeedsReconnect(lost_provider, other_inbox_connected=False)
 
 
 # The other-run lookup runs after the poll deadline, so it gets a short budget of its own.

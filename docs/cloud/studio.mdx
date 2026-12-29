@@ -35,7 +35,7 @@ Studio has four panes. Toggle each one from the top bar, next to the agent's tit
 | **Browser** | The browser the agent drives: **Live** while something runs, then **Recording** and **Screenshots**. For a block that doesn't use the browser, **Outputs** shows what it read or made. |
 | **Run** | One run, in four tabs: **Overview**, **Inputs**, **Outputs** and **API & webhooks**. With no run open, the control reads **Past Runs** and lists earlier runs. |
 
-With a run open, a line under the top bar reads **Viewing a past run.** or **Viewing a live run.**, and on an agent you can edit it adds **Edits apply to the next run.** Your edits never change a run that already started.
+With a run open and the Ember or Editor pane on screen, a line under the top bar reads **Viewing a past run.** or **Viewing a live run.**, and on an agent you can edit it adds **Edits don't change this run.** Your edits never change a run that already started. A single-block test run shows no line. Neither does a run Ember opens while it works on the agent, unless you already had a run open: Studio then switches to Ember's run and keeps the line.
 
 The right side of the top bar holds the agent's controls. **Schedule**, **More actions** and **Inputs** show while the Ember or Editor pane is open, and Save shows then or whenever you have unsaved changes. Under 720 pixels wide, **Schedule** and **Inputs** move into **More actions**.
 
@@ -124,6 +124,8 @@ The list ends with **Apps**, one row per app, the ones you have connected first.
 Click a block to open its settings in the block config sidebar. Every block has a **Label**. The label also names the block's output, which later blocks read as `{{ <label>_output }}`.
 
 Click **Start** at the top of the flow to open **Agent Settings**, the settings that apply to the whole agent. They include **Webhook Callback URL**, **Proxy Location**, **Prevent Overlapping Runs**, **Max Run Time (minutes)** and **Execute on Any Outcome**. The run form can override some of them per run.
+
+**Extra HTTP Headers** and **CDP Connect Headers** read a saved value back as `***`, except that **Extra HTTP Headers** shows a value that is only a parameter, such as `{{ token }}`, as you wrote it. Replace a hidden value whole: a save that still holds `***` inside a value, such as `Bearer ***`, is refused and the message names the header.
 
 **Execute on Any Outcome** picks one block that runs after the rest of the agent, whether the run succeeded, failed, terminated early or hit its **Max Run Time (minutes)** limit. It does not run when you cancel the run. After the time limit it gets 5 minutes, and a block still running then is cut off.
 
@@ -262,6 +264,7 @@ Click **+ Trigger** (or **Add trigger** on the Start node) to add one:
 |---|---|
 | **Schedule** | Runs the agent every hour, day or week, or at a custom time. See [Runs and schedules](/cloud/runs#schedule-an-agent). |
 | **Gmail: New email** | Starts a run for each new email in a connected Gmail account. Admins only. See [Gmail trigger](#gmail-trigger). |
+| **Outlook: New email** | Starts a run for each new email in a connected Outlook account. Admins only. See [Outlook trigger](#outlook-trigger). |
 | **Your own code (signed requests)** | Gives the agent a private URL. Your code signs each request with the trigger's secret. See [Event triggers](/developers/event-triggers). To start a run with a plain API key, use the [run API](/api-reference) instead. |
 | **Another agent finishes** | Starts a run each time a run of another agent ends with the outcome you choose. See [Start an agent when another agent finishes](/developers/event-triggers#start-an-agent-when-another-agent-finishes). |
 | **Stripe: Stripe event** | Starts a run for each Stripe event you choose. Listed when Stripe is on your **Integrations** page. Admins only. See [Triggers signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender). |
@@ -307,6 +310,31 @@ The trigger fills an input named `email` with the whole email. Blocks read its f
 - The trigger checks for new email every minute.
 - An email that a Skyvern **Send email** step sent from the watched mailbox is skipped, so an agent that emails its own inbox doesn't start itself again. To have one agent start another, use an **Agent Trigger** block.
 - Turning it off and on again skips the email that arrived while it was off.
+- The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
+- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
+
+### Outlook trigger
+
+Only organization admins can add an Outlook trigger.
+
+| Field | What it does |
+|---|---|
+| **Name** | Optional |
+| **Connected account** | The connected Outlook account to watch |
+| **Folder** | The Outlook folder to watch, by its name or its path, such as `Inbox/Invoices`. Left blank, it is the inbox. Drafts, Outbox, Sent Items, Deleted Items and Junk Email can't be watched. |
+| **From contains**, **Subject contains** | Only emails whose sender or subject contains this text, ignoring case. It is one piece of text, not a list: to watch several senders, add a trigger for each. |
+| **Only emails with attachments**, **Unread only** | Off by default |
+| **Skip category** | Emails that have this Outlook category start no run |
+| **Include email body** | Off by default |
+| **Extra AI check** | Optional. Describes the emails to act on. Skyvern adds three blocks to the start of the agent that end the run when an email doesn't match. |
+
+The trigger fills an input named `email` with the whole email. Blocks read its fields, such as `{{ email.subject }}`. The fields are the same as with a Gmail trigger, and `labelIds` holds the names of the email's Outlook categories.
+
+- The trigger checks for new email every minute.
+- Each email starts only one run, even if you read, categorize or move it later. Email that arrived before you turned the trigger on starts nothing.
+- An email that a Skyvern **Send email** step sent from the watched mailbox is skipped, so an agent that emails its own inbox doesn't start itself again. To have one agent start another, use an **Agent Trigger** block.
+- Turning it off and on again skips the email that arrived while it was off. After you reconnect an account that lost its access, the trigger goes on from where it stopped, so the email of that time still starts its runs.
+- If you delete the watched folder and make a new one with the same name, turn the trigger off and on again.
 - The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
 - With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
 

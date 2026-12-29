@@ -48,7 +48,7 @@ from skyvern.errors.errors import (
     TARGET_SITE_ERROR_NEXT_STEP,
     TARGET_SITE_ERROR_TITLE,
     GetTOTPVerificationCodeError,
-    GmailNeedsReconnectError,
+    MailboxNeedsReconnectError,
     MissingTOTPSourceError,
     OTPOutcomeUnconfirmedError,
     ReachMaxRetriesError,
@@ -64,7 +64,6 @@ from skyvern.errors.errors import (
 )
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
-    GMAIL_NEEDS_RECONNECT_REASON,
     RUN_FINALIZED_ELSEWHERE_REASON,
     BrowserSessionAlreadyOccupiedError,
     BrowserSessionClosed,
@@ -84,9 +83,9 @@ from skyvern.exceptions import (
     FailedToReloadPage,
     FailedToSendWebhook,
     FailedToTakeScreenshot,
-    GmailNeedsReconnect,
     InvalidTaskStatusTransition,
     InvalidWorkflowTaskURLState,
+    MailboxNeedsReconnect,
     MissingBrowserStatePage,
     MissingExtractActionsResponse,
     MultiFieldTotpGroupGone,
@@ -110,6 +109,7 @@ from skyvern.exceptions import (
     UnsupportedActionType,
     UnsupportedTaskType,
     get_user_facing_exception_message,
+    lost_mailbox_provider,
 )
 from skyvern.experimentation.wait_utils import get_or_create_wait_config, get_wait_time
 from skyvern.forge import app
@@ -138,6 +138,7 @@ from skyvern.forge.sdk.api.files import (
     parse_uri_to_path,
     rename_file,
     resolve_run_download_id,
+    sanitize_filename,
     wait_for_download_finished,
     wait_for_pending_renames,
 )
@@ -447,7 +448,7 @@ from skyvern.webeye.actions.multi_field_totp import (
     submit_multi_field_totp_retry,
 )
 from skyvern.webeye.actions.parse_actions import (
-    gmail_reconnect_action,
+    mailbox_reconnect_action,
     parse_actions,
     parse_anthropic_actions,
     parse_cua_actions,
@@ -2565,7 +2566,7 @@ def _v3_failure_reason(
         and outcome.guard in (None, COMPLETION_GATE_GUARD)
         and outcome.status in ("failed", "terminated")
     ):
-        if verification_status == GMAIL_NEEDS_RECONNECT_REASON:
+        if lost_mailbox_provider(verification_status):
             # The agent's own words may start with the same sentence, because its tool answered with it.
             own_reason = (outcome.reason or "").removeprefix(verification_status).strip()
             failure_reason = f"{verification_status} {own_reason}".rstrip()
@@ -3018,7 +3019,7 @@ class ForgeAgent:
 
             recorded_path = rename_file(
                 os.path.join(workflow_download_directory, local_file_name),
-                final_file_name + file_extension,
+                sanitize_filename(final_file_name + file_extension),
             )
             if recorded_into is not None:
                 recorded_into.append(recorded_path)
@@ -3546,8 +3547,8 @@ class ForgeAgent:
 
         `workflow_owned_recovery` marks a run a workflow drives on its own live browser without a
         block of its own (the code block AI fallback). It gets the block treatment — the v3 step
-        floor, the workflow-run ceiling, per-call page re-resolution and child-frame reach — but no
-        in-loop step extension.
+        floor and its in-loop extension, the workflow-run ceiling, per-call page re-resolution and
+        child-frame reach.
         """
         from skyvern.forge.sdk.api.files import get_download_dir, resolve_run_download_id
         from skyvern.forge.taskv3.auth_tools import VerificationState, build_auth_tools
@@ -4343,9 +4344,9 @@ class ForgeAgent:
                 step_cap = min(step_cap, remaining_workflow_steps)
                 workflow_step_ceiling = remaining_workflow_steps
         workflow_pool_ceiling = workflow_step_ceiling
-        if atomic_block_budget or workflow_owned_recovery:
-            # A block that owns a deliberately small budget (action/validation) keeps it, and a recovery
-            # stops at its floored cap: pinning the hard ceiling to the cap refuses the in-loop extension.
+        if atomic_block_budget:
+            # A block that owns a deliberately small budget (action/validation) keeps it: the
+            # in-loop extension is refused by pinning the hard ceiling to the cap itself.
             workflow_step_ceiling = step_cap if workflow_step_ceiling is None else min(workflow_step_ceiling, step_cap)
         max_turns, max_tool_calls, max_tokens = taskv3_runaway_backstops(step_cap)
         if max_tokens == MAX_TOKENS_CEILING:
@@ -5344,10 +5345,9 @@ class ForgeAgent:
         missing_totp_source = verification_state.last_status == NO_ONE_TIME_CODE_SOURCE and NO_ONE_TIME_CODE_SOURCE in (
             failure_reason or ""
         )
-        gmail_needs_reconnect = (
-            verification_state.last_status == GMAIL_NEEDS_RECONNECT_REASON
-            and GMAIL_NEEDS_RECONNECT_REASON in (failure_reason or "")
-        )
+        lost_provider = lost_mailbox_provider(verification_state.last_status)
+        if lost_provider and lost_mailbox_provider(failure_reason) != lost_provider:
+            lost_provider = None
         if outcome.limit_reached is not None:
             # The typed fact a budget cap tripped this run, independent of whether the model went on
             # to finish on the granted final turn (a completed/failed/terminated verdict) or the loop
@@ -5470,8 +5470,8 @@ class ForgeAgent:
                 task_status=task_status,
                 suppressed_by_block_code=block_code_persisted,
             )
-        if (missing_totp_source or gmail_needs_reconnect) and not block_code_persisted:
-            otp_error = GmailNeedsReconnectError() if gmail_needs_reconnect else MissingTOTPSourceError()
+        if (missing_totp_source or lost_provider) and not block_code_persisted:
+            otp_error = MailboxNeedsReconnectError(lost_provider) if lost_provider else MissingTOTPSourceError()
             with contained_effect("task_v3 verification error persist", task_id=task.task_id):
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
@@ -8220,8 +8220,8 @@ class ForgeAgent:
 
                     if context:
                         _release_planned_otp_code(context, task.task_id, actions)
-                except GmailNeedsReconnect:
-                    actions = [gmail_reconnect_action(task, step)]
+                except MailboxNeedsReconnect as exc:
+                    actions = [mailbox_reconnect_action(task, step, exc.provider)]
                 except NoTOTPVerificationCodeFound as e:
                     # Surface only the source poll_otp_value actually queried so
                     # the failure_reason tells the customer which delivery endpoint

@@ -2306,14 +2306,15 @@ class EmailInboxBlockYAML(BlockYAML):
     trigger_email: bool = Field(
         default=False,
         title="Use the email that started this agent",
-        description="Change only the email that started this run. Use it when the workflow's Gmail trigger uses the "
-        "same account, and leave the sender, the subject and the number of days empty.",
+        description="Change only the email that started this run. Use it when the workflow's Gmail or Outlook trigger "
+        "uses the same account, and leave the sender, the subject and the number of days empty.",
     )
     folder: str | None = Field(
         default=None,
         title="Label or folder",
         description="Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. "
-        "Empty means the inbox.",
+        "Empty means the inbox. For the email that started this agent, empty means the folder that its Outlook "
+        "trigger watches.",
     )
     prompt: str | None = Field(
         default=None,
@@ -2506,7 +2507,7 @@ class EmailInboxBlockYAML(BlockYAML):
             raise ValueError("Organizing Outlook email requires a native Outlook account")
         if self.message_id:
             raise ValueError(ORGANIZE_MESSAGE_ID_REASON)
-        if self.trigger_email and (self.email_client != "gmail" or self.credential_source != "native"):
+        if self.trigger_email and self.credential_source != "native":
             raise ValueError(TRIGGER_EMAIL_NATIVE_ONLY_REASON)
         if self.trigger_email and (self.sender or self.subject or self.newer_than_days is not None):
             raise ValueError(
@@ -2533,9 +2534,12 @@ class EmailInboxBlockYAML(BlockYAML):
             first_folder = next((part.strip() for part in (self.organize_label or "").split("/") if part.strip()), "")
             if first_folder.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS:
                 raise ValueError(OUTLOOK_ORGANIZE_FORBIDDEN_REASON)
+        # Only the run knows the folder that an Outlook trigger watches.
+        empty_folder = "" if self.email_client == "outlook" and self.trigger_email else "INBOX"
         if (
             self.organize_action == EmailOrganizeAction.MOVE
-            and (self.organize_label or "").strip().casefold() == ((self.folder or "").strip() or "INBOX").casefold()
+            and (self.organize_label or "").strip().casefold()
+            == ((self.folder or "").strip() or empty_folder).casefold()
         ):
             raise ValueError("move source and target must differ")
         return self

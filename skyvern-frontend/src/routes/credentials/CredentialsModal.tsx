@@ -18,11 +18,11 @@ import {
 import { SecretCredentialContent } from "./SecretCredentialContent";
 import { CredentialFolderSelector } from "./CredentialFolderSelector";
 import {
-  GmailReconnectButton,
-  GmailReconnectDescription,
-  GmailReconnectTitle,
-} from "./GmailReconnect";
-import { closeGmailReconnectToast } from "./showGmailReconnectToast";
+  MailboxReconnectButton,
+  MailboxReconnectDescription,
+  MailboxReconnectTitle,
+} from "./MailboxReconnect";
+import { closeMailboxReconnectToast } from "./showMailboxReconnectToast";
 import type { CredentialFolder } from "./types/credentialFolderTypes";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
@@ -1000,7 +1000,7 @@ function CredentialsModal({
   );
 
   const startTest = useCallback(async () => {
-    closeGmailReconnectToast();
+    closeMailboxReconnectToast();
     setAuthenticatorSaveError(null);
     try {
       const client = await getClient(credentialGetter, "sans-api-v1");
@@ -2022,12 +2022,12 @@ function CredentialsModal({
                 <div className="cw-step cw-error" role="alert">
                   <div className="flex items-center gap-2">
                     <CrossCircledIcon className="size-4 shrink-0" />
-                    <GmailReconnectTitle account={accountToReconnect} />
+                    <MailboxReconnectTitle account={accountToReconnect} />
                   </div>
                   <p>
-                    <GmailReconnectDescription account={accountToReconnect} />
+                    <MailboxReconnectDescription account={accountToReconnect} />
                   </p>
-                  <GmailReconnectButton
+                  <MailboxReconnectButton
                     account={accountToReconnect}
                     onConnected={() => handleTest()}
                   />

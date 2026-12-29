@@ -11,9 +11,9 @@ import type {
 import { getHostname } from "@/util/getHostname";
 import { useCredentialTestStore } from "@/store/useCredentialTestStore";
 import {
-  closeGmailReconnectToast,
-  showGmailReconnectToast,
-} from "./showGmailReconnectToast";
+  closeMailboxReconnectToast,
+  showMailboxReconnectToast,
+} from "./showMailboxReconnectToast";
 
 const MAX_POLL_DURATION_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_MS = 5000;
@@ -58,7 +58,7 @@ function useBackgroundCredentialTest() {
   // Full cleanup: stop polling AND clear the persisted store.
   // Used when a test reaches a terminal state (completed/failed/timeout).
   const cleanup = useCallback(() => {
-    closeGmailReconnectToast();
+    closeMailboxReconnectToast();
     const current = activeTestRef.current;
     if (current?.timeoutId) {
       clearTimeout(current.timeoutId);
@@ -72,7 +72,7 @@ function useBackgroundCredentialTest() {
   // link survives SPA navigation. Polling resumes via rehydration on remount.
   useEffect(() => {
     return () => {
-      closeGmailReconnectToast();
+      closeMailboxReconnectToast();
       if (activeTestRef.current?.timeoutId) {
         clearTimeout(activeTestRef.current.timeoutId);
       }
@@ -86,7 +86,7 @@ function useBackgroundCredentialTest() {
     if (!test) return;
 
     const askToReconnect = (account: AccountToReconnect) =>
-      showGmailReconnectToast(account, () =>
+      showMailboxReconnectToast(account, () =>
         startRef.current(test.credentialId, test.url, test.userContext),
       );
 
@@ -238,7 +238,7 @@ function useBackgroundCredentialTest() {
       return;
     }
 
-    closeGmailReconnectToast();
+    closeMailboxReconnectToast();
     if (current?.timeoutId) {
       clearTimeout(current.timeoutId);
     }

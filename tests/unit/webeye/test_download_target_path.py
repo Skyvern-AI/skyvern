@@ -36,10 +36,18 @@ _SITE_UUID = "0faafbe5-fc0e-4cb6-9947-332fe1405073.pdf"
         ("Statement 11.30.2026", ".15", "Statement 11.30.2026"),
         ("Statement 11.30.2026", ".835", "Statement 11.30.2026.835"),
         ("Statement", ".aspx", "Statement.aspx"),
+        ("November Warehouse", ".pdf", "November Warehouse.pdf"),
+        ("Überweisung Müller", ".pdf", "Überweisung Müller.pdf"),
+        ("Smith & Co (May)", ".pdf", "Smith & Co (May).pdf"),
+        ("2026/11 Bill", ".pdf", "2026_11 Bill.pdf"),
+        ("Invoice #12, 100%Acetate", ".pdf", "Invoice _12, 100_Acetate.pdf"),
+        ("../../etc/passwd", ".pdf", "_.._etc_passwd.pdf"),
+        ("..", ".pdf", "download.pdf"),
+        (" report.pdf\n", ".pdf", "report.pdf"),
     ],
 )
 def test_suffix_extension(download_suffix: str, source_extension: str, expected: str) -> None:
-    """Catches a PDF saved without ".pdf" when its name holds a dot, "report.pdf.pdf", and "schema.sql.aspx"."""
+    """Catches a lost ".pdf", "report.pdf.pdf", "%20" for a space, a name that leaves its folder, and a cut at "#"."""
     assert download_filename_from_suffix(download_suffix, source_extension, set()) == expected
 
 
@@ -47,6 +55,7 @@ def test_suffix_collisions_are_deduped() -> None:
     assert download_filename_from_suffix("REQ-1", ".pdf", {"REQ-1.pdf"}) == "REQ-1_1.pdf"
     assert download_filename_from_suffix("report.pdf", ".pdf", {"report.pdf"}) == "report_1.pdf"
     assert download_filename_from_suffix("No. 2", ".pdf", {"No. 2.pdf"}) == "No. 2_1.pdf"
+    assert download_filename_from_suffix("A & B", ".pdf", {"A & B.pdf"}) == "A & B_1.pdf"
 
 
 def test_suffix_dedup_normalizes_full_path_existing_names() -> None:

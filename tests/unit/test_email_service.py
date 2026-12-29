@@ -1442,7 +1442,7 @@ async def test_outlook_resolve_nested_folder_by_path(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(email.outlook, "_get_json", fake_get_json)
 
-    folder_id = await email.outlook._resolve_folder_id(httpx.AsyncClient(), "AT", "A/B")
+    folder_id = await email.outlook.resolve_folder_id(httpx.AsyncClient(), "AT", "A/B")
 
     assert folder_id == "folder_b"
     assert len(calls) == 2
@@ -1471,7 +1471,7 @@ async def test_outlook_resolve_nested_folder_by_bare_name_bfs(monkeypatch: pytes
 
     monkeypatch.setattr(email.outlook, "_get_json", fake_get_json)
 
-    folder_id = await email.outlook._resolve_folder_id(httpx.AsyncClient(), "AT", "B")
+    folder_id = await email.outlook.resolve_folder_id(httpx.AsyncClient(), "AT", "B")
 
     assert folder_id == "folder_b"
     assert [call[0] for call in calls] == [
@@ -1496,7 +1496,7 @@ async def test_outlook_resolve_missing_nested_folder_raises(monkeypatch: pytest.
     monkeypatch.setattr(email.outlook, "_get_json", fake_get_json)
 
     with pytest.raises(email.OutlookAPIError) as exc_info:
-        await email.outlook._resolve_folder_id(httpx.AsyncClient(), "AT", "A/B")
+        await email.outlook.resolve_folder_id(httpx.AsyncClient(), "AT", "A/B")
 
     assert exc_info.value.status == 404
     assert exc_info.value.code == "folder_not_found"

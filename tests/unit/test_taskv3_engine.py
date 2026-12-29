@@ -35,7 +35,12 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 )
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import EnrichTreeMode, SkyvernContext
-from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
+from skyvern.forge.sdk.workflow.context_manager import (
+    RANDOM_SECRET_ID_PREFIX,
+    WorkflowContextManager,
+    WorkflowRunContext,
+)
+from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.taskv3 import engine as engine_mod
 from skyvern.forge.taskv3 import loop as loop_mod
 from skyvern.forge.taskv3 import tools as tools_mod
@@ -78,6 +83,7 @@ from skyvern.schemas.llm import LLMConfig, LLMRouterConfig, LLMRouterModelConfig
 from skyvern.schemas.workflows import BlockType
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import count_tokens
+from skyvern.webeye.actions.handler import get_actual_value_of_parameter_if_secret
 from tests.unit.ember_test_helpers import available_skill
 from tests.unit.helpers import fallback_receipts
 from tests.unit.scoped_asyncio import ScopedAsyncio
@@ -1099,8 +1105,9 @@ async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.Monk
     # A presigned file URL reaches the model only as its opaque_url_ token in the payload or a loaded skill; the tools
     # resolve that token to the untouched bytes (navigate's goto, file_upload's download), and the
     # finish output is un-masked so the customer never sees the token. An address that a text of the task holds is
-    # filled in, also cut at a separator; one on another host, cut inside a name or the host, or with the token inside
-    # goes out as the model wrote it, and for the token the reply says so. A token at the start gets its link back.
+    # filled in, also with a single placeholder or cut at a separator; one on another host, cut inside a name or the
+    # host, or with the token inside goes out as the model wrote it, and the reply says so. A token at the start gets
+    # its link back. An address with placeholders of two credentials leaves the active one as it was.
     segment = ("0123456789abcdef" * 3)[:40]
     host_and_path = f"https://files.example.test/uploads/{segment}/resume.pdf"
     credential_value = "AKIAEXAMPLE0123456%2F20260824%2Fus-east-1%2Fs3%2Faws4_request"
@@ -1112,18 +1119,19 @@ async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.Monk
     plain_url = "https://portfolio.example.test/placeholder_ab12_x?y=placeholder_ab12_y"
     folder_url = f"https://files.example.test/uploads/{segment}/"
     long_url = "https://placeholder_ab12_u:placeholder_ab12_v@site.example.test:8443/placeholder_ab12_w_old?z=1"
+    single_url = "https://portfolio.example.test/?y=placeholder_ab12_y"
     parameters = {
         "first_name": "Jo",
         "resume_url": signed_url,
         "folder_url": folder_url,
-        "links": [plain_url, long_url],
+        "links": [plain_url, long_url, single_url],
     }
     token, folder_token = mask_opaque_urls(parameters).refs
     url_with_token = f"https://other.example.test/?file={token}"
     goal_url, prompt_url, error_url, own_url = (
         plain_url.replace("portfolio", place) for place in ("goal", "prompt", "error", "own")
     )
-    given = [plain_url, goal_url, prompt_url, error_url, own_url, long_url.partition("?")[0]]
+    given = [plain_url, goal_url, prompt_url, error_url, own_url, single_url, long_url.partition("?")[0]]
     not_given = [
         plain_url.replace("portfolio", "other"),
         long_url.replace("example.test", "example.test.evil.example"),
@@ -1173,7 +1181,15 @@ async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.Monk
         script.insert(0, [("load_skill", {"name": "resume"})])
     caller = _ScriptedCaller(script)
     page = _FakePage()
-    ctx = SkyvernContext(task_id="tsk_1")
+    run = WorkflowRunContext("t", "w_1", "wpid_1", "wr_1", None)
+    run.secrets.update({f"placeholder_ab12_{name}": name for name in "xyuvw"})
+    for key, names in {"portfolio": "xy", "site": "u", "gateway": "vw"}.items():
+        run.parameters[key] = CredentialParameter.model_construct(key=key)
+        run.values[key] = {name: f"placeholder_ab12_{name}" for name in names}
+    manager = WorkflowContextManager()
+    manager.workflow_run_contexts["wr_1"] = run
+    monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
+    ctx = SkyvernContext(workflow_run_id="wr_1", task_id="tsk_1")
     skyvern_context.set(ctx)
     try:
         outcome = await run_task_v3_agent_loop(
@@ -1185,9 +1201,10 @@ async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.Monk
             starting_url=own_url,
             parameters=parameters,
             skills=skills,
-            resolve_typed_text=lambda text: text.replace("placeholder_ab12_", ""),
+            resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret("wr_1", text),
         )
         assert ctx.runtime_secret_values == set()  # the customer's own URL is never enrolled in redaction
+        assert ctx.active_credential_parameter_key == "portfolio"
     finally:
         skyvern_context.reset()
 
@@ -1197,7 +1214,7 @@ async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.Monk
     assert opened == [*filled_in, *not_given, signed_url, f"{signed_url}&tab=2", f"{folder_url}orders/5"]
     replies = [m["content"] for m in outcome.messages if m.get("role") == "tool"]
     told = [arguments for [(_, arguments)], reply in zip(script, replies) if "was not filled in" in reply]
-    assert told == [{"url": url_with_token}, {"selector": "#cv", "file": url_with_token}]
+    assert told == [*({"url": url} for url in not_given), {"selector": "#cv", "file": url_with_token}]
 
     user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
     shown = next(m["content"] for m in outcome.messages if m.get("name") == "load_skill") if in_skill else user_prompt

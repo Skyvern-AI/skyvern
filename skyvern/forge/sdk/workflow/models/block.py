@@ -123,7 +123,6 @@ from skyvern.exceptions import (
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
     CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
-    GMAIL_NEEDS_RECONNECT_REASON,
     RUN_FINALIZED_ELSEWHERE_REASON,
     AzureConfigurationError,
     BlockedHost,
@@ -140,8 +139,8 @@ from skyvern.exceptions import (
     DownloadSaveIncompleteError,
     FailedToGetTOTPVerificationCode,
     FailedToNavigateToUrl,
-    GmailNeedsReconnect,
     InvalidUrl,
+    MailboxNeedsReconnect,
     MalformedBranchEvaluationError,
     MissingBrowserState,
     MissingBrowserStatePage,
@@ -179,6 +178,7 @@ from skyvern.forge.failure_classifier import (
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api import email
 from skyvern.forge.sdk.api.files import (
+    FILENAME_FORBIDDEN_CHARS,
     _sibling_filename,
     calculate_sha256_for_file,
     classify_download_visibility,
@@ -561,6 +561,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
     begin_replay_candidate_hold,
     claimed_type_rejection,
+    dedupe_download_filename,
     end_replay_candidate_holds,
     normalize_download_filename,
     replay_candidate_holds,
@@ -1124,7 +1125,7 @@ def extract_file_url_from_block_output(value: Any) -> str | None:
 
 
 def sanitize_filename(filename: str, default: str = "document") -> str:
-    sanitized = re.sub(r'[<>:"/\\|?*\x00-\x1f\ud800-\udfff]', "_", filename).strip(". ")
+    sanitized = re.sub(rf"[{FILENAME_FORBIDDEN_CHARS}\x00-\x1f]", "_", filename).strip(". ")
     return sanitized[:200] if sanitized else default
 
 
@@ -3165,8 +3166,6 @@ class BaseTaskBlock(Block):
                 workflow_run_context,
                 extra_template_data={ORIGINAL_FILENAME_TEMPLATE_VARIABLE: ORIGINAL_FILENAME_MARKER},
             )
-            # encode the suffix to prevent invalid path style
-            self.download_suffix = quote(string=self.download_suffix, safe="")
             LOG.info(
                 "download_suffix_rendered",
                 block_label=self.label,
@@ -7185,8 +7184,8 @@ async def _poll_code_block_otp(
             # The poll ends itself at the budget after a last read; this limit only stops a read that hangs.
             timeout=budget_seconds + _CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS,
         )
-    except GmailNeedsReconnect:
-        raise CodeBlockOTPError(GMAIL_NEEDS_RECONNECT_REASON) from None
+    except MailboxNeedsReconnect as exc:
+        raise CodeBlockOTPError(exc.reason) from None
     except (asyncio.TimeoutError, NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
         raise _otp_wait_failure(
             totp_identifier, expected_otp_type, email_context, raw_context, budget_seconds, webhook_context
@@ -14641,8 +14640,11 @@ class FileDestinationBlock(Block):
                 if verified is None:
                     raise ValueError("Could not read the registered browser cell download")
                 captured_name = Path(artifact.uri).name
-                name = artifact.download_filename or captured_name
-                filename = unique_download_filename(name, Path(name).suffix, names)
+                if run_name := artifact.download_filename:
+                    # The run named it already. Cleaned again, it would lose characters such as "&".
+                    filename = dedupe_download_filename(Path(run_name).stem, Path(run_name).suffix, names)
+                else:
+                    filename = unique_download_filename(captured_name, Path(captured_name).suffix, names)
                 if (
                     not verified.is_copy
                     and artifact.download_filename is None

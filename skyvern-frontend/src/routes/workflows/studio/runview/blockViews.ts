@@ -301,7 +301,7 @@ export function blockTag(block: WorkflowRunBlock): string | null {
     action: null,
     runFileUrls: [],
     parameters: [],
-    gmailNeedsReconnect: false,
+    mailboxNeedsReconnect: false,
   });
   return view?.tag ?? null;
 }

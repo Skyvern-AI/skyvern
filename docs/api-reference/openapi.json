@@ -15598,7 +15598,7 @@
           "trigger_email": {
             "type": "boolean",
             "title": "Use the email that started this agent",
-            "description": "Change only the email that started this run. Use it when the workflow's Gmail trigger uses the same account, and leave the sender, the subject and the number of days empty.",
+            "description": "Change only the email that started this run. Use it when the workflow's Gmail or Outlook trigger uses the same account, and leave the sender, the subject and the number of days empty.",
             "default": false
           },
           "folder": {
@@ -15611,7 +15611,7 @@
               }
             ],
             "title": "Label or folder",
-            "description": "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox."
+            "description": "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox. For the email that started this agent, empty means the folder that its Outlook trigger watches."
           },
           "prompt": {
             "anyOf": [

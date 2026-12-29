@@ -42,6 +42,7 @@ LOG = structlog.get_logger()
 
 MICROSOFT_AUTHORIZE_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
 MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+_RECONNECT_ERRORS = ("invalid_grant", "interaction_required", "consent_required")
 
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
@@ -570,7 +571,7 @@ async def _post_token_form(data: dict[str, str]) -> dict:
             error = payload.get("error")
         except ValueError:
             payload = {}
-        if response.status_code in (400, 401) and error == "invalid_grant":
+        if response.status_code in (400, 401) and error in _RECONNECT_ERRORS:
             raise MicrosoftOAuthError(
                 "Microsoft authorization expired or was revoked. Reconnect the Microsoft account.",
                 status_code=response.status_code,
@@ -761,7 +762,7 @@ async def refresh_and_rotate(
     try:
         token_data = await refresh_access_token(credential_secrets.refresh_token, credential_secrets.scopes)
     except MicrosoftOAuthError as exc:
-        if exc.error_code == "invalid_grant":
+        if exc.error_code in _RECONNECT_ERRORS:
             await _mark_credential_expired(organization_id, credential_id, credential_secrets.encrypted_refresh_token)
         raise
     access_token = token_data.get("access_token")

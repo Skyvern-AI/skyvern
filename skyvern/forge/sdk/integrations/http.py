@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 import httpx
 
@@ -20,6 +21,38 @@ class ProviderAPIError(RuntimeError):
         self.status = status
         self.code = code
         self.message = message
+
+
+class ResponseTooLargeError(Exception):
+    pass
+
+
+async def request_capped(
+    client: httpx.AsyncClient, method: str, url: str, *, max_bytes: int, **kwargs: Any
+) -> httpx.Response:
+    """Like ``client.request``, but stops reading and raises ResponseTooLargeError once the body passes ``max_bytes``."""
+    async with client.stream(method, url, **kwargs) as response:
+        content_length = response.headers.get("Content-Length", "")
+        if content_length.isdigit() and int(content_length) > max_bytes:
+            raise ResponseTooLargeError
+        body = bytearray()
+        # aiter_bytes yields decoded bytes, so a compressed response is held to its expanded size.
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > max_bytes:
+                raise ResponseTooLargeError
+    # The body is already decoded; keeping the encoding headers would make httpx decode it a second time.
+    kept_headers = [
+        (name, value)
+        for name, value in response.headers.multi_items()
+        if name.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+    ]
+    return httpx.Response(
+        response.status_code,
+        headers=kept_headers,
+        content=bytes(body),
+        request=response.request,
+    )
 
 
 def retry_after_seconds(retry_after: str | None) -> float | None:

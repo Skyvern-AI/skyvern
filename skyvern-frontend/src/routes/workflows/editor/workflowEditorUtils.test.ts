@@ -6,6 +6,7 @@ import { ProxyLocation, RunEngine } from "@/api/types";
 
 import { isWorkflowBlockNode, type AppNode } from "./nodes";
 import type { CodeBlockNodeData } from "./nodes/CodeBlockNode/types";
+import { outlookActionUpdate } from "./nodes/EmailInboxNode/types";
 import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import type {
   WorkflowApiResponse,
@@ -456,7 +457,7 @@ test("Gmail message ids survive load, save and export", () => {
   expect(getWorkflowBlocks(reloaded.nodes, reloaded.edges)).toEqual(saved);
 });
 
-test("Gmail message ids are written only when set on a native account", () => {
+test("Inbox steps keep message IDs and triggered actions only in compatible modes", () => {
   const send = {
     block_type: "send_email",
     label: "send",
@@ -505,9 +506,17 @@ test("Gmail message ids are written only when set on a native account", () => {
       connection_id: "conn_1",
       message_id: "{{ email.id }}",
     },
+    {
+      ...read,
+      label: "outlook_sort",
+      email_client: "outlook",
+      credential_id: "moac_1",
+      folder: null,
+      organize_action: "archive",
+      trigger_email: true,
+    },
   ] as unknown as Array<WorkflowBlock>;
   const { nodes, edges } = getElements(stored, SETTINGS, true);
-
   const shown = getElements(stored, SETTINGS, true, null, {
     emailProviderCatalog: EMAIL_CATALOG,
   });
@@ -527,7 +536,33 @@ test("Gmail message ids are written only when set on a native account", () => {
     expect(blocks.find((block) => block.label === "broker_read")).toMatchObject(
       { credential_source: "nango", connection_id: "conn_1" },
     );
+    // Its folder is the one that the trigger watches, so the editor must not name the inbox.
+    expect(
+      blocks.find((block) => block.label === "outlook_sort"),
+    ).toMatchObject({
+      organize_action: "archive",
+      trigger_email: true,
+      folder: "",
+    });
   }
+
+  const edited = nodes.map((node) =>
+    node.type === "emailInbox" && node.data.label === "outlook_sort"
+      ? {
+          ...node,
+          data: {
+            ...node.data,
+            ...outlookActionUpdate("read"),
+            ...outlookActionUpdate("archive"),
+          },
+        }
+      : node,
+  );
+  const saved = getWorkflowBlocks(edited, edges).find(
+    (block) => block.label === "outlook_sort",
+  );
+  expect(saved).toMatchObject({ organize_action: "archive" });
+  expect(saved).not.toHaveProperty("trigger_email");
 });
 
 // Bug: a first Goal on a block with working code could not be saved without rebuilding that code.

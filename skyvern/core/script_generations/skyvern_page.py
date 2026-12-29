@@ -20,7 +20,7 @@ from skyvern.config import settings
 from skyvern.core.script_generations.fuzzy_matcher import match_option as _match_option
 from skyvern.core.script_generations.skyvern_page_ai import SkyvernPageAi
 from skyvern.exceptions import (
-    GmailNeedsReconnect,
+    MailboxNeedsReconnect,
     NoTOTPSecretFound,
     ScriptTerminationException,
     SkyvernActionFailed,
@@ -1303,7 +1303,7 @@ class SkyvernPage(Page):
                     # and cause the locator to time out mid-input.
                     await locator.fill(value, timeout=timeout)
                     return original_value
-                except (NoTOTPSecretFound, GmailNeedsReconnect):
+                except (NoTOTPSecretFound, MailboxNeedsReconnect):
                     raise
                 except StaleFrameSelectionError:
                     raise

@@ -14,7 +14,7 @@ from skyvern.config import settings
 from skyvern.constants import SKYVERN_PAGE_MAX_SCRAPING_RETRIES, SPECIAL_FIELD_VERIFICATION_CODE
 from skyvern.core.script_generations.skyvern_page_ai import SYSTEM_PROMPT_UNSET, SkyvernPageAi
 from skyvern.exceptions import (
-    GmailNeedsReconnect,
+    MailboxNeedsReconnect,
     NoTOTPSecretFound,
     SkyvernActionFailed,
     WorkflowRunContextNotInitialized,
@@ -529,7 +529,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         actions = parse_actions(task, step.step_id, step.order, self.scraped_page, actions_json)
                         if actions and isinstance(actions[0], InputTextAction):
                             action = cast(InputTextAction, actions[0])
-            except GmailNeedsReconnect:
+            except MailboxNeedsReconnect:
                 raise
             except Exception:
                 LOG.exception("Failed to adapt value for input text action", selector=selector)

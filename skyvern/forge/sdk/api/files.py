@@ -1565,6 +1565,10 @@ def get_number_of_files_in_directory(directory: Path, recursive: bool = False) -
     return len(list_files_in_directory(directory, recursive))
 
 
+# Windows, macOS or Linux refuses these in a file name. Goes into a regex character class.
+FILENAME_FORBIDDEN_CHARS = r'<>:"/\\|?*\ud800-\udfff'
+
+
 def sanitize_filename(filename: str) -> str:
     return "".join(c for c in filename if c.isalnum() or c in ["-", "_", ".", "%", " "])
 
@@ -1580,8 +1584,7 @@ def guess_extension_from_file(file_path: str | Path | bytes) -> str:
 
 def rename_file(file_path: str, new_file_name: str) -> str:
     try:
-        new_file_name = sanitize_filename(new_file_name)
-        new_file_path = os.path.join(os.path.dirname(file_path), new_file_name)
+        new_file_path = os.path.join(os.path.dirname(file_path), os.path.basename(new_file_name))
         os.rename(file_path, new_file_path)
         return new_file_path
     except Exception:

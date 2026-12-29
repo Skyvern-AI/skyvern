@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 import weakref
+from functools import partial
 from typing import Any, TypeVar
 
 import httpx
@@ -11,6 +12,7 @@ from skyvern.forge.sdk.integrations.http import (
     RECONNECT_REQUIRED_CODE,
     RETRYABLE_STATUSES,
     ProviderAPIError,
+    request_capped,
     send_with_retry,
 )
 
@@ -84,15 +86,18 @@ async def request(
     headers: dict[str, str] | None = None,
     max_attempts: int = 3,
     max_wait_seconds: float | None = None,
+    max_bytes: int | None = None,
     error_class: type[GoogleAPIError] = GoogleAPIError,
 ) -> httpx.Response:
-    """Send with retries and return the response unraised; a transport failure raises ``error_class``."""
+    """Send with retries and return the response unraised; a transport failure raises ``error_class``. A body larger than
+    ``max_bytes`` is not read to its end and raises ``ResponseTooLargeError``."""
     client = _shared_client()
+    send = client.request if max_bytes is None else partial(request_capped, client, max_bytes=max_bytes)
     request_headers = {**(headers or {}), "Authorization": f"Bearer {access_token}"}
     try:
         # No timeout= here: httpx reads timeout=None as no timeout, not as the client's default.
         return await send_with_retry(
-            lambda: client.request(method, url, params=params, json=json, headers=request_headers),
+            lambda: send(method, url, params=params, json=json, headers=request_headers),
             max_attempts=max_attempts,
             is_retryable=is_retryable,
             base_seconds=1.0,

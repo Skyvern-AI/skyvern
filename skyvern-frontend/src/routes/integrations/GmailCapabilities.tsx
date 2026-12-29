@@ -41,7 +41,6 @@ const PILL_BUTTON =
 
 type PillsProps = {
   credential: GoogleOAuthCredential;
-  needsReconnect?: boolean;
   pendingAction?: GmailCapability | "reconnect" | null;
   disabled?: boolean;
   // Disabled because the user lacks the permission, which the pills then explain.
@@ -53,7 +52,6 @@ type PillsProps = {
 
 function GmailCapabilityPills({
   credential,
-  needsReconnect = false,
   pendingAction = null,
   disabled = false,
   adminOnly = false,
@@ -89,10 +87,6 @@ function GmailCapabilityPills({
       </button>
     </AdminOnlyTooltip>
   );
-
-  if (needsReconnect) {
-    return reconnectPill("Reconnect", `Reconnect ${name}`);
-  }
 
   const enabled = googleCredentialGmailCapabilities(credential);
   return (
