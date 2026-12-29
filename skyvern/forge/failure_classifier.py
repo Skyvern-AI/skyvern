@@ -24,6 +24,7 @@ from skyvern.forge.sdk.schemas.har_evidence import (
     is_final_har_user_match_entry,
     without_final_har_user_match,
 )
+from skyvern.schemas.workflows import CodeBlockFailureKind
 
 LOG = structlog.get_logger(__name__)
 
@@ -703,7 +704,7 @@ def failure_category_for_exception_name(exception_name: str) -> list[dict]:
 
 # Bump when the taxonomy or the category->component mapping below changes, so a frozen
 # coverage baseline stays reproducible per classifier_version.
-CLASSIFIER_VERSION = 14
+CLASSIFIER_VERSION = 15
 FAILURE_ATTRIBUTION_SCHEMA_VERSION = 1
 
 # Bounded sentinels — neither is an infra component id.
@@ -719,6 +720,8 @@ _FAILURE_CATEGORY_LITERALS = frozenset(category.value for category in FailureCat
 # They stay out of FailureCategory, whose membership decides how model-written task categories are read (ADR 0028).
 BUSINESS_OUTCOME_CATEGORY = "BUSINESS_OUTCOME"
 MODEL_ONLY_FAILURE_CATEGORIES = frozenset({BUSINESS_OUTCOME_CATEGORY})
+# Written only from a code block's recorded failure, and kept out of FailureCategory for the same reason.
+CODE_BLOCK_ERROR_CATEGORY = "CODE_BLOCK_ERROR"
 
 
 def partition_failure_categories(value: Any) -> tuple[list[dict], list[str]]:
@@ -782,6 +785,49 @@ FAILURE_CLASSIFIER_V2_REASON_CODE = "failure_classifier_v2"
 # Marks a classifier's label for one failure text; the run-level label replaces it, and run-level readers skip it.
 FAILURE_CLASSIFIER_TEXT_REASON_CODE = "failure_classifier_text"
 CLASSIFIER_LABEL_REASON_CODES = frozenset({FAILURE_CLASSIFIER_V2_REASON_CODE, FAILURE_CLASSIFIER_TEXT_REASON_CODE})
+CODE_BLOCK_EXCEPTION_REASON_CODE = "code_block_exception"
+CODE_BLOCK_RUNNER_ERROR_REASON_CODE = "secure_codeblock_runner_error"
+CODE_BLOCK_LOST_BROWSER_REASON_CODE = "code_block_lost_browser"
+CODE_BLOCK_RECORD_REASON_CODES = frozenset(
+    {CODE_BLOCK_EXCEPTION_REASON_CODE, CODE_BLOCK_RUNNER_ERROR_REASON_CODE, CODE_BLOCK_LOST_BROWSER_REASON_CODE}
+)
+_CODE_BLOCK_RECORDS: dict[CodeBlockFailureKind, dict[str, Any]] = {
+    CodeBlockFailureKind.user_exception: {
+        "category": CODE_BLOCK_ERROR_CATEGORY,
+        "confidence_float": 1.0,
+        "reason_code": CODE_BLOCK_EXCEPTION_REASON_CODE,
+        "evidence_source": "reason_code",
+        "reasoning": "The code block's own code failed",
+    },
+    CodeBlockFailureKind.runner_error: {
+        "category": FailureCategory.INFRASTRUCTURE_ERROR.value,
+        "confidence_float": 1.0,
+        "reason_code": CODE_BLOCK_RUNNER_ERROR_REASON_CODE,
+        "evidence_source": "reason_code",
+        "reasoning": "Skyvern's code runner stopped the code block",
+    },
+}
+_CODE_BLOCK_LOST_BROWSER_RECORD = {
+    "category": FailureCategory.BROWSER_ERROR.value,
+    "confidence_float": 1.0,
+    "reason_code": CODE_BLOCK_LOST_BROWSER_REASON_CODE,
+    "evidence_source": "reason_code",
+    "reasoning": "The browser was lost while the code block ran",
+}
+# Categories a recorded exception contradicts, so its record goes ahead of them.
+_OVERRULED_BY_CODE_BLOCK_EXCEPTION = (
+    FailureCategory.PARAMETER_BINDING_ERROR.value,
+    FailureCategory.UNKNOWN.value,
+    FailureCategory.INFRASTRUCTURE_ERROR.value,
+)
+# Categories that name the same cause as one of Skyvern's own records, or a closer one, so the record goes behind them.
+_KEPT_AHEAD_OF_CODE_BLOCK_RECORD: dict[str, tuple[str, ...]] = {
+    CODE_BLOCK_RUNNER_ERROR_REASON_CODE: (FailureCategory.INFRASTRUCTURE_ERROR.value,),
+    CODE_BLOCK_LOST_BROWSER_REASON_CODE: (
+        FailureCategory.BROWSER_ERROR.value,
+        FailureCategory.ANTI_BOT_DETECTION.value,
+    ),
+}
 # The user-defined errors a task v2 root's own failure summary matched, carried for the run's errors[] output.
 TASK_V2_ROOT_USER_ERRORS_REASON_CODE = "task_v2_root_user_errors"
 _MAX_ROOT_USER_ERRORS = 10
@@ -811,6 +857,7 @@ OUTPUT_ONLY_LABEL_REASON_CODES = frozenset(
         # classifier's entries (ADR 0028).
         FAILURE_CLASSIFIER_V2_REASON_CODE,
         FAILURE_CLASSIFIER_TEXT_REASON_CODE,
+        *CODE_BLOCK_RECORD_REASON_CODES,
     }
 )
 
@@ -921,13 +968,14 @@ def with_root_user_errors(categories: list[dict] | None, user_errors: list[dict[
 
 def has_classifier_primary(categories: object) -> bool:
     """Whether ``categories[0]`` is a classifier entry; an output-only label there is not a primary to follow, unless
-    the list holds a classifier label."""
+    it is a code block's record or the list holds a classifier label."""
     return (
         isinstance(categories, list)
         and bool(categories)
         and isinstance(categories[0], dict)
         and (
             not is_output_only_entry(categories[0])
+            or has_reason_code(categories[0], CODE_BLOCK_RECORD_REASON_CODES)
             or any(has_reason_code(c, CLASSIFIER_LABEL_REASON_CODES) for c in categories)
         )
     )
@@ -956,14 +1004,17 @@ def is_internal_outcome(category: object) -> bool:
 def with_internal_outcome(categories: list[dict] | None, outcome: dict[str, Any]) -> list[dict] | None:
     """``categories`` with ``outcome``, less its category, ahead of the early guesses, which credential fallback still
     reads, and behind every entry that can still be the run's category; a list that has one is returned unchanged.
-    None when no early guess leads or runtime readers would see the remaining entries in another order."""
+    None when no early guess leads or runtime readers would see the remaining entries in another order. A code block's
+    record is placed again once ``outcome`` is in."""
     if not categories or any(is_internal_outcome(c) for c in categories):
         return categories or None
-    if not is_early_guess(categories[0]):
+    records = [c for c in categories if has_reason_code(c, CODE_BLOCK_RECORD_REASON_CODES)]
+    entries = [c for c in categories if not has_reason_code(c, CODE_BLOCK_RECORD_REASON_CODES)]
+    if not entries or not is_early_guess(entries[0]):
         return None
     kept: list[dict] = []
     behind: list[dict] = []
-    for entry in categories:
+    for entry in entries:
         if isinstance(entry, dict) and entry.get("reason_code") == FAILURE_CLASSIFIER_TEXT_REASON_CODE:
             continue
         hidden = is_early_guess(entry) or has_reason_code(entry, _NEVER_PRIMARY_REASON_CODES)
@@ -971,7 +1022,45 @@ def with_internal_outcome(categories: list[dict] | None, outcome: dict[str, Any]
     merged = [*kept, {**outcome, "category": None}, *behind]
     if without_output_only_categories(merged) != without_output_only_categories(categories):
         return None
-    return merged
+    return place_code_block_record([*merged, *records])
+
+
+def with_code_block_failure(
+    categories: list[dict] | None, failure_kind: CodeBlockFailureKind | None, *, lost_browser: bool = False
+) -> list[dict] | None:
+    """``categories`` with the record of a failed code block's kind in its place; a kind without one changes nothing."""
+    record = _CODE_BLOCK_RECORDS.get(failure_kind) if failure_kind else None
+    if record is None:
+        return categories
+    return place_code_block_record(
+        [*(categories or []), {**(_CODE_BLOCK_LOST_BROWSER_RECORD if lost_browser else record)}]
+    )
+
+
+def place_code_block_record(categories: list[dict] | None) -> list[dict] | None:
+    """``categories`` with a code block's record first when it overrules the entry it would follow, else last. The
+    entries runtime readers see keep their order (ADR 0028), and a list placed once is returned as is."""
+    record = next((c for c in categories or [] if has_reason_code(c, CODE_BLOCK_RECORD_REASON_CODES)), None)
+    if not categories or record is None or categories[0] is record:
+        return categories
+    rest = [c for c in categories if c is not record]
+    rules = [c for c in rest if not has_reason_code(c, CLASSIFIER_LABEL_REASON_CODES)]
+    if isinstance(code := _first_category(rules), str) and code not in _FAILURE_CATEGORY_LITERALS:
+        # The workflow author's own error code, which customers match on exactly.
+        return rest
+    without_guess = [c for c in rest if not has_reason_code(c, frozenset({FAILURE_CLASSIFIER_TEXT_REASON_CODE}))]
+    if record["reason_code"] == CODE_BLOCK_EXCEPTION_REASON_CODE:
+        followed = _first_category(rest)
+        leads = followed is None or followed in _OVERRULED_BY_CODE_BLOCK_EXCEPTION
+    else:
+        # These two records name the cause themselves, so a guess read from the message adds nothing.
+        rest = without_guess
+        leads = _first_category(rest) not in _KEPT_AHEAD_OF_CODE_BLOCK_RECORD[record["reason_code"]]
+    return [record, *without_guess] if leads else [*rest, record]
+
+
+def _first_category(categories: list[dict]) -> object:
+    return categories[0].get("category") if categories and isinstance(categories[0], dict) else None
 
 
 def customer_failure_category(categories: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
@@ -1126,6 +1215,7 @@ _REASON_CODE_LITERALS = frozenset(
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
         FAILURE_CLASSIFIER_V2_REASON_CODE,
+        *CODE_BLOCK_RECORD_REASON_CODES,
     }
 )
 
@@ -1151,6 +1241,7 @@ _NON_INFRA_CATEGORIES = {
     "WRONG_PAGE_STATE",
     "BROWSER_SESSION_EXPIRED",
     "BUSINESS_OUTCOME",
+    "CODE_BLOCK_ERROR",
 }
 
 
@@ -1190,7 +1281,7 @@ def _bounded_category(primary: dict) -> str | None:
     return (
         category
         if isinstance(category, str)
-        and (category in _FAILURE_CATEGORY_LITERALS or category in MODEL_ONLY_FAILURE_CATEGORIES)
+        and category in _FAILURE_CATEGORY_LITERALS | MODEL_ONLY_FAILURE_CATEGORIES | {CODE_BLOCK_ERROR_CATEGORY}
         else None
     )
 

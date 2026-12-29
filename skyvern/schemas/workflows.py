@@ -652,12 +652,14 @@ class BlockStatus(StrEnum):
 
 
 class CodeBlockFailureKind(StrEnum):
-    """Whose failure a failed CodeBlock was: the block's own code, or the runner executing it."""
+    """Whose failure a failed CodeBlock was: the block's own code or the runner executing it. ``cause_unclear`` can also be
+    the page, a Skyvern service, the inputs' size or a saved login's settings."""
 
     user_exception = "user_exception"
     browser_operation_failed = "browser_operation_failed"
     runner_timeout = "runner_timeout"
     runner_error = "runner_error"
+    cause_unclear = "cause_unclear"
 
 
 @dataclass(frozen=True)
@@ -682,6 +684,8 @@ class BlockResult:
     failure_category: list[dict[str, Any]] | None = None
     # Set only by an executor that can classify a failed CodeBlock; None means unclassified, not "no failure".
     codeblock_failure_kind: CodeBlockFailureKind | None = None
+    # On a loop, whose own error codes do not repeat its last child's: that child lost its browser.
+    codeblock_lost_browser: bool = False
     # Downloads that finished but could not be saved. Running the block again would only download them again.
     unsaved_files: list[str] = field(default_factory=list)
 

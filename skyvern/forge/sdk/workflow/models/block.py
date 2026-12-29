@@ -4218,6 +4218,14 @@ class TaskBlock(BaseTaskBlock):
     block_type: Literal[BlockType.TASK] = BlockType.TASK  # type: ignore
 
 
+# The secure runner's own code for it, and the one every block gets once the run's browser is gone.
+_BROWSER_LOSS_ERROR_CODES = frozenset({"browser_disconnected", BROWSER_CONNECTION_LOST_ERROR_CODE})
+
+
+def codeblock_lost_browser(result: BlockResult) -> bool:
+    return result.codeblock_lost_browser or not _BROWSER_LOSS_ERROR_CODES.isdisjoint(result.error_codes)
+
+
 class LoopBlockExecutedResult(BaseModel):
     outputs_with_loop_values: list[list[dict[str, Any]]]
     block_outputs: list[BlockResult]
@@ -4239,6 +4247,12 @@ class LoopBlockExecutedResult(BaseModel):
 
     def last_block_failed_on_sign_in_form(self) -> bool:
         return bool(self.block_outputs) and self.block_outputs[-1].sign_in_form_visible
+
+    def last_block_codeblock_failure_kind(self) -> CodeBlockFailureKind | None:
+        return self.block_outputs[-1].codeblock_failure_kind if self.block_outputs else None
+
+    def last_block_codeblock_lost_browser(self) -> bool:
+        return bool(self.block_outputs) and codeblock_lost_browser(self.block_outputs[-1])
 
     def last_block_failure_category(self) -> list[dict[str, Any]] | None:
         if not self.block_outputs:
@@ -5535,6 +5549,8 @@ class ForLoopBlock(Block):
         return replace(
             loop_result,
             sign_in_form_visible=loop_executed_result.last_block_failed_on_sign_in_form(),
+            codeblock_failure_kind=loop_executed_result.last_block_codeblock_failure_kind(),
+            codeblock_lost_browser=loop_executed_result.last_block_codeblock_lost_browser(),
             failure_category=loop_executed_result.last_block_failure_category(),
         )
 
@@ -6233,6 +6249,8 @@ class WhileLoopBlock(Block):
         return replace(
             loop_result,
             sign_in_form_visible=loop_executed_result.last_block_failed_on_sign_in_form(),
+            codeblock_failure_kind=loop_executed_result.last_block_codeblock_failure_kind(),
+            codeblock_lost_browser=loop_executed_result.last_block_codeblock_lost_browser(),
             failure_category=loop_executed_result.last_block_failure_category(),
         )
 
