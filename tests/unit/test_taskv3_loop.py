@@ -9,7 +9,6 @@ and error handling — without any real LLM or browser.
 from __future__ import annotations
 
 import asyncio
-import copy
 import dataclasses
 import functools
 import hashlib
@@ -22,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Collection
+from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -59,9 +58,7 @@ from skyvern.forge.taskv3.loop import (
     ACTION_BUDGET_EXTENDED_EVENT,
     ACTION_BUDGET_EXTENSION_MAX_FACTOR,
     ACTION_BUDGET_EXTENSION_REFUSED_EVENT,
-    ACTION_LOOP_GUARD,
     ACTION_LOOP_NUDGE_AFTER,
-    ACTION_LOOP_TERMINATE_AFTER,
     ACTION_OUTCOME_DATA_KEY,
     ANSWER_BASIS_HOLD_BOUND_GUARD,
     BROWSER_LOST_EVENT,
@@ -80,17 +77,11 @@ from skyvern.forge.taskv3.loop import (
     FINAL_TURN_RELEASED_EVENT,
     NO_TOOL_CALL_NUDGE,
     PAGE_REFRESH_EXHAUSTED_GUARD,
-    PAGE_STATE_STALL_GUARD,
-    PAGE_STATE_STALL_SHADOW_EVENT,
     PAGE_UNAVAILABLE_ERROR,
     PERCEPTION_REVISIT_EVENT,
     PERCEPTION_REVISIT_LOG_AFTER,
     PERCEPTION_RING,
-    PERCEPTION_STALL_GUARD,
     PERCEPTION_STALL_NUDGE_AFTER,
-    PERCEPTION_STALL_SHADOW_EVENT,
-    PERCEPTION_STALL_SUPPRESSED_EVENT,
-    PERCEPTION_STALL_TERMINATE_AFTER,
     PICKED_OPTION_DATA_KEY,
     PROGRESS_LEDGER_SHADOW_EVENT,
     PROGRESS_LEDGER_WINDOW,
@@ -124,7 +115,6 @@ from skyvern.forge.taskv3.loop import (
     _canonical_perception_content,
     _cap_trip_relieved,
     _may_submit,
-    _PerceptionLedger,
     _ProgressEvidence,
     _ProgressLedger,
     _raised_error_class,
@@ -423,7 +413,7 @@ def test_error_code_guidance_is_the_replay_validated_text() -> None:
     assert hashlib.sha256(guidance.encode()).hexdigest() == _ERROR_CODE_FIELD_GUIDANCE_SHA256
     assert len(guidance) < 700
     spec = make_finish_tool(error_code_mapping={"invalid_credentials": "The site rejected the password."})
-    assert spec.parameters["properties"]["error_code"]["description"].startswith(guidance + "\n")
+    assert spec.parameters["properties"]["error_code"]["description"] == guidance
 
 
 def test_finish_offers_exactly_the_users_codes_plus_none_of_these() -> None:
@@ -431,7 +421,6 @@ def test_finish_offers_exactly_the_users_codes_plus_none_of_these() -> None:
     spec = make_finish_tool(error_code_mapping=mapping)
     error_code = spec.parameters["properties"]["error_code"]
     assert error_code["enum"] == ["account_locked", "invalid_credentials", loop_module.NO_MATCHING_ERROR_CODE]
-    assert "The site rejected the username or password." in error_code["description"]
     assert "error_code" not in spec.parameters["required"]
     assert spec.description == make_finish_tool().description
 
@@ -2675,41 +2664,27 @@ async def test_failure_skipped_finish_on_the_granted_turn_still_carries_its_extr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "expected_guard"), [("click", ACTION_LOOP_GUARD), ("observe", PERCEPTION_STALL_GUARD)]
-)
 @pytest.mark.parametrize("document_is_current", [True, False], ids=["current_document", "replaced_document"])
-async def test_guard_terminal_on_the_granted_turn_carries_the_cap_and_staged_extraction(
-    tool_name: str, expected_guard: str, document_is_current: bool
+async def test_spent_grant_exit_carries_the_cap_the_staged_extraction_and_the_site_error(
+    document_is_current: bool,
 ) -> None:
-    # The guard skips the finish batched behind the repeated call on the granted turn.
-    # The terminal outcome must still carry cap_trip and the staged extraction.
-    if tool_name == "click":
-        tool = _billable_tool(tool_name, [])
-        args = {"selector": "#submit"}
-    else:
-        tool = _perception_tool(tool_name, "url=x (0 elements)")
-        args = {}
+    # The failed click voids the finish batched behind it on the granted turn, so the run ends on its budget.
     script: list[list[tuple[str, dict[str, Any]]]] = [
-        [(tool_name, args)],
+        [("observe", {})],
         [
-            (tool_name, args),
+            ("click", {"selector": "#save"}),
             ("finish", {"status": "completed", "reason": "done", "extracted_output": {"rows": [3]}}),
         ],
     ]
     outcome, _ = await _run(
         script,
-        [tool, make_finish_tool()],
+        [_recording_tool("observe", []), _recording_tool("click", [], raises=True, billable=True), make_finish_tool()],
         max_turns=1,
-        action_nudge_after=None,
-        action_terminate_after=2,
-        stall_terminate_after=2,
         initial_navigation_status=504,
         initial_target_document_check=AsyncMock(return_value=document_is_current),
     )
 
-    assert outcome.status == "terminated"
-    assert outcome.guard == expected_guard
+    assert (outcome.status, outcome.guard) == ("budget_exhausted", None)
     assert outcome.cap_trip == "max_turns (1) reached"
     assert outcome.extracted_output == {"rows": [3]}
     assert outcome.target_site_failure_status == (504 if document_is_current else None)
@@ -4410,7 +4385,7 @@ async def test_a_refusal_that_touched_the_page_first_spends_the_atomic_blocks_on
 
 @pytest.mark.asyncio
 async def test_an_atomic_block_that_is_refused_forever_ends_after_the_grace_with_its_step_charged() -> None:
-    # Each refusal names a new address and reports a page change, so the repeat guard never binds;
+    # Each refusal names a new address and reports a page change, so the repeat count never builds;
     # the grace is the only thing that stops an uncharged refusal loop.
     clicks: list[tuple[str, dict[str, Any]]] = []
 
@@ -4655,36 +4630,6 @@ async def test_action_step_budget_extension_granted_on_progressing_non_form_work
 
 
 @pytest.mark.asyncio
-async def test_action_step_budget_extension_survives_stale_perception_stall_flag() -> None:
-    # perception_stall_imminent armed on the PREVIOUS document must not veto an extension after a
-    # real page change invalidated that streak — positive page-change evidence clears the flag, as
-    # the refresh path already does.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    click = _recording_tool("click", clicks, billable=True)
-
-    async def nav_handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("navigated", data={"page_state_changed": True})
-
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
-    activity = ActivityRecency(perception_stall_imminent=True)
-    script = [
-        [("click", {"selector": "#a"})],
-        [("click", {"selector": "#b"})],  # cap
-        [("navigate", {"url": "https://example.test/step-2"})],  # fresh page: evidence + flag clear
-        [("click", {"selector": "#c"})],  # beyond cap: granted
-        [("finish", {"status": "completed", "reason": "done"})],
-    ]
-    outcome, _ = await _run(
-        script, [click, navigate, make_finish_tool()], max_action_steps=2, max_turns=20, activity=activity
-    )
-    assert outcome.status == "completed"
-    assert outcome.action_steps == 3
-    assert activity.perception_stall_imminent is False
-
-
-@pytest.mark.asyncio
 async def test_action_step_budget_extension_dries_up_on_content_oscillation() -> None:
     # A page alternating between two known states (a panel toggling open and shut) is a cycle, not
     # progress: only genuinely NEW content stamps evidence, so the stamp from the first flip goes
@@ -4749,7 +4694,7 @@ def test_content_only_perception_ignores_the_url_value() -> None:
     # The URL is a hint, not content: the evidence lane's digest ignores a history.pushState URL
     # flip (which would otherwise read as a progressed snapshot on a frozen document), while the
     # full canonicalization keeps the URL so wizard pages that differ only by URL still clear the
-    # repeat guards.
+    # repeat counts.
     from skyvern.forge.taskv3.loop import _content_only_perception
 
     a = _content_only_perception("url=https://site.test/a title='T' (3 interactive elements)\nbutton#x")
@@ -4775,10 +4720,10 @@ def test_budget_extension_gate_deadline_scales_with_observed_pace() -> None:
 
 
 @pytest.mark.asyncio
-async def test_page_state_stall_nudges_then_terminates_a_frozen_page_cycle() -> None:
+async def test_page_state_stall_nudges_a_frozen_page_cycle_once() -> None:
     # SKY-15265: a tool cycle that leaves the page fingerprint byte-identical round after round is
-    # a stall no per-tool guard can see (varied selectors never streak; scroll/wait carry no
-    # digest). The detector re-plans the model once, then ends the run with a facetable verdict.
+    # a stall no per-tool count can see (varied selectors never streak; scroll/wait carry no
+    # digest). The detector re-plans the model once and leaves the run to it.
     clicks: list[tuple[str, dict[str, Any]]] = []
     click = _recording_tool("click", clicks, billable=True)
     observe = _perception_tool("observe", [f"panel variant {i}" for i in range(30)])
@@ -4789,22 +4734,19 @@ async def test_page_state_stall_nudges_then_terminates_a_frozen_page_cycle() -> 
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(14):
         script.append([("observe", {})])
-        script.append([("click", {"selector": f"#try-{i}"})])  # varied: the action-loop guard is blind
+        script.append([("click", {"selector": f"#try-{i}"})])  # varied: no repeat count builds
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script,
-            [observe, click, make_finish_tool()],
-            page_fingerprint=frozen_fingerprint,
-            max_action_steps=24,
-            max_turns=60,
-            max_tool_calls=200,
-        )
-    assert outcome.status == "completed"  # the verdict is SHADOW-only: measured, never enforced yet
+    outcome, _ = await _run(
+        script,
+        [observe, click, make_finish_tool()],
+        page_fingerprint=frozen_fingerprint,
+        max_action_steps=24,
+        max_turns=60,
+        max_tool_calls=200,
+    )
+    assert outcome.status == "completed"
     nudges = [m for m in outcome.messages if m.get("role") == "user" and "unchanged" in str(m.get("content"))]
     assert len(nudges) == 1  # exactly one re-plan nudge
-    shadow = [entry for entry in logs if entry["event"] == PAGE_STATE_STALL_SHADOW_EVENT]
-    assert len(shadow) == 1 and shadow[0]["rounds"] == 12
     assert len(clicks) == 14  # nothing was cut short
 
 
@@ -4832,34 +4774,33 @@ async def test_page_state_stall_never_fires_while_the_fingerprint_moves() -> Non
     )
     assert outcome.status == "completed"
     assert len(clicks) == 14
+    nudges = [m for m in outcome.messages if m.get("role") == "user" and "unchanged" in str(m.get("content"))]
+    assert nudges == []
 
 
 @pytest.mark.asyncio
 async def test_page_state_stall_counter_resets_when_the_cycle_breaks_after_the_nudge() -> None:
-    # The nudge is a real second chance: a run that changes the page after being warned survives.
+    # Movement after the nudge re-baselines the count, so a second freeze is counted from zero and nudged on its own.
     clicks: list[tuple[str, dict[str, Any]]] = []
     click = _recording_tool("click", clicks, billable=True)
-    fp_state = {"n": 0}
 
     async def thawing_fingerprint() -> str:
-        fp_state["n"] += 1
-        # Two samples per round: frozen through round 9's after-sample (18 calls), moving after.
-        return "FROZEN" if fp_state["n"] <= 18 else f"dom-{fp_state['n']}"
+        return "FROZEN" if len(clicks) < 10 else "FROZEN-AGAIN"
 
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("click", {"selector": f"#try-{i}"})] for i in range(12)]
+    script: list[list[tuple[str, dict[str, Any]]]] = [[("click", {"selector": f"#try-{i}"})] for i in range(20)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script,
-            [click, make_finish_tool()],
-            page_fingerprint=thawing_fingerprint,
-            max_action_steps=24,
-            max_turns=60,
-            max_tool_calls=200,
-        )
+    outcome, _ = await _run(
+        script,
+        [click, make_finish_tool()],
+        page_fingerprint=thawing_fingerprint,
+        max_action_steps=24,
+        max_turns=60,
+        max_tool_calls=200,
+    )
     assert outcome.status == "completed"
-    assert len(clicks) == 12
-    assert not [entry for entry in logs if entry["event"] == PAGE_STATE_STALL_SHADOW_EVENT]
+    nudges = [m for m in outcome.messages if m.get("role") == "user" and "unchanged" in str(m.get("content"))]
+    assert len(nudges) == 2
+    assert nudges[0]["content"] == nudges[1]["content"]
 
 
 @pytest.mark.asyncio
@@ -4878,20 +4819,18 @@ async def test_page_state_stall_sees_movement_landing_between_batches() -> None:
 
     script: list[list[tuple[str, dict[str, Any]]]] = [[("click", {"selector": f"#step-{i}"})] for i in range(10)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script,
-            [click, make_finish_tool()],
-            page_fingerprint=between_batch_fingerprint,
-            max_action_steps=24,
-            max_turns=60,
-            max_tool_calls=200,
-        )
+    outcome, _ = await _run(
+        script,
+        [click, make_finish_tool()],
+        page_fingerprint=between_batch_fingerprint,
+        max_action_steps=24,
+        max_turns=60,
+        max_tool_calls=200,
+    )
     assert outcome.status == "completed"
     assert len(clicks) == 10
     nudges = [m for m in outcome.messages if m.get("role") == "user" and "unchanged" in str(m.get("content"))]
     assert nudges == []
-    assert not [entry for entry in logs if entry["event"] == PAGE_STATE_STALL_SHADOW_EVENT]
 
 
 @pytest.mark.asyncio
@@ -4917,19 +4856,17 @@ async def test_page_state_stall_not_defeated_by_url_only_transitions() -> None:
 
     script: list[list[tuple[str, dict[str, Any]]]] = [[("click", {"selector": f"#tab-{i}"})] for i in range(13)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script,
-            [click, make_finish_tool()],
-            page_fingerprint=frozen_fingerprint,
-            max_action_steps=24,
-            max_turns=60,
-            max_tool_calls=200,
-        )
+    outcome, _ = await _run(
+        script,
+        [click, make_finish_tool()],
+        page_fingerprint=frozen_fingerprint,
+        max_action_steps=24,
+        max_turns=60,
+        max_tool_calls=200,
+    )
     assert outcome.status == "completed"
     nudges = [m for m in outcome.messages if m.get("role") == "user" and "unchanged" in str(m.get("content"))]
     assert len(nudges) == 1
-    assert [entry for entry in logs if entry["event"] == PAGE_STATE_STALL_SHADOW_EVENT]
 
 
 @pytest.mark.asyncio
@@ -4955,19 +4892,17 @@ async def test_page_state_stall_resets_when_new_downloads_land() -> None:
 
     script: list[list[tuple[str, dict[str, Any]]]] = [[("click", {"selector": f"#next-file-{i}"})] for i in range(10)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script,
-            [click, make_finish_tool()],
-            page_fingerprint=frozen_fingerprint,
-            max_action_steps=24,
-            max_turns=60,
-            max_tool_calls=200,
-        )
+    outcome, _ = await _run(
+        script,
+        [click, make_finish_tool()],
+        page_fingerprint=frozen_fingerprint,
+        max_action_steps=24,
+        max_turns=60,
+        max_tool_calls=200,
+    )
     assert outcome.status == "completed"
     nudges = [m for m in outcome.messages if m.get("role") == "user" and "unchanged" in str(m.get("content"))]
     assert nudges == []
-    assert not [entry for entry in logs if entry["event"] == PAGE_STATE_STALL_SHADOW_EVENT]
 
 
 def test_budget_extension_gate_vetoes_fire_independently() -> None:
@@ -5018,8 +4953,6 @@ def test_budget_extension_gate_vetoes_fire_independently() -> None:
         False,
         "insufficient_token_headroom",
     )
-    stalling = ActivityRecency(perception_stall_imminent=True)
-    assert _budget_extension_gate(10, 9, set(), False, stalling, None, 5) == (False, "perception_stall_imminent")
 
 
 @pytest.mark.asyncio
@@ -6481,15 +6414,12 @@ async def test_the_observe_screenshot_line_never_makes_an_unchanged_page_look_ch
     body = "url=x frozen behind a gate"
     script = [[("observe", {})] for _ in range(20)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    kwargs: dict[str, Any] = {"max_turns": 200, "max_tool_calls": 500, "stall_terminate_after": 3}
-    outcome, caller = await _run(
-        script, [_observe_with_alternating_screenshot_lines(body), make_finish_tool()], **kwargs
-    )
-    baseline, baseline_caller = await _run(script, [_perception_tool("observe", body), make_finish_tool()], **kwargs)
+    kwargs: dict[str, Any] = {"max_turns": 200, "max_tool_calls": 500}
+    outcome, _ = await _run(script, [_observe_with_alternating_screenshot_lines(body), make_finish_tool()], **kwargs)
+    baseline, _ = await _run(script, [_perception_tool("observe", body), make_finish_tool()], **kwargs)
 
-    assert baseline.guard == PERCEPTION_STALL_GUARD
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert caller.calls == baseline_caller.calls
+    assert len(_stall_warnings(baseline)) == 1
+    assert _stall_warnings(outcome) == _stall_warnings(baseline)
 
     # A re-read of the same page is marked unchanged, and the new screenshot line still reaches the model.
     long_body = "url=x " + "frozen behind a gate " * 40
@@ -6501,41 +6431,15 @@ async def test_the_observe_screenshot_line_never_makes_an_unchanged_page_look_ch
 
 
 @pytest.mark.asyncio
-async def test_perception_stall_terminates_with_bounded_verdict() -> None:
-    # The production failure signature: a page frozen behind a gate the agent cannot perceive
-    # produced ~90 byte-identical observes over ~30 minutes until the budget died, with no usable
-    # reason. N identical snapshots of an unchanging page must instead end the run with a bounded
-    # verdict carrying the real situation.
-    script = [[("observe", {})] for _ in range(90)]
-    tools = [_perception_tool("observe", "url=x (0 elements)"), make_finish_tool()]
-    outcome, caller = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert caller.calls <= 20  # bounded well below the 90-observe runaway
-
-
-@pytest.mark.asyncio
-async def test_perception_stall_nudges_before_terminating() -> None:
-    # Before the loop takes the verdict out of the model's hands it warns once, so a model that can
-    # act on the information (finish with the real reason, or change approach) gets the chance.
-    script = [[("observe", {})] for _ in range(90)]
-    tools = [_perception_tool("observe", "url=x (0 elements)"), make_finish_tool()]
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    nudges = [m for m in outcome.messages if m.get("role") == "user" and "not changing" in str(m.get("content"))]
-    assert len(nudges) == 1
-    terminate_idx = len(outcome.messages) - 1
-    assert outcome.messages.index(nudges[0]) < terminate_idx  # warned before the verdict
-
-
-@pytest.mark.asyncio
-async def test_perception_stall_resets_when_content_changes() -> None:
-    # A progressing run (each action changes the page, so each observe differs) must never trip the
-    # stall policy, however long it runs.
+async def test_a_page_that_changes_every_read_is_never_warned_about() -> None:
+    # A progressing run (each action changes the page, so each observe differs) must never be
+    # warned that its page is unchanged, however long it runs.
     contents = [f"url=x step={i}" for i in range(30)]
     script = [[("observe", {})] for _ in range(30)] + [[("finish", {"status": "completed", "reason": "done"})]]
     tools = [_perception_tool("observe", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
+    assert _stall_warnings(outcome) == []
 
 
 def _observe_with_delta(bodies: list[str], deltas: list[str]) -> ToolSpec:
@@ -6560,20 +6464,20 @@ def _observe_with_delta(bodies: list[str], deltas: list[str]) -> ToolSpec:
 
 
 @pytest.mark.asyncio
-async def test_a_text_delta_section_leaves_the_perception_stall_verdict_unchanged() -> None:
+async def test_a_text_delta_section_leaves_the_unchanged_page_warning_as_it_was() -> None:
     # The section reports what changed since the previous call, not the page's state: a ticking line in
     # it must not un-freeze a frozen page, and a constant one must not freeze a moving page.
-    script = [[("observe", {})] for _ in range(90)]
+    script = [[("observe", {})] for _ in range(20)]
     frozen = "url=x (0 elements)"
-    ticking = [f"Updated {i}s ago" for i in range(90)]
-    plain, plain_caller = await _run(
+    ticking = [f"Updated {i}s ago" for i in range(20)]
+    plain, _ = await _run(
         script, [_perception_tool("observe", frozen), make_finish_tool()], max_turns=200, max_tool_calls=500
     )
-    with_delta, delta_caller = await _run(
+    with_delta, _ = await _run(
         script, [_observe_with_delta([frozen], ticking), make_finish_tool()], max_turns=200, max_tool_calls=500
     )
-    assert plain.guard == with_delta.guard == PERCEPTION_STALL_GUARD
-    assert plain_caller.calls == delta_caller.calls
+    assert len(_stall_warnings(plain)) == 1
+    assert _stall_warnings(with_delta) == _stall_warnings(plain)
 
     moving = [f"url=x step={i}" for i in range(30)]
     script = [[("observe", {})] for _ in range(30)] + [[("finish", {"status": "completed", "reason": "done"})]]
@@ -6584,10 +6488,11 @@ async def test_a_text_delta_section_leaves_the_perception_stall_verdict_unchange
         max_tool_calls=500,
     )
     assert outcome.status == "completed"
+    assert _stall_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
-async def test_identical_results_from_non_perception_tools_never_trip_the_stall_policy() -> None:
+async def test_identical_results_from_non_perception_tools_draw_no_unchanged_page_warning() -> None:
     # wait/click legitimately return the same string every call ("waited", "clicked #x — now at
     # url"); only perception snapshots (compactable tools) can witness "the page is not changing".
     script = [[("wait", {})] for _ in range(40)] + [[("finish", {"status": "completed", "reason": "done"})]]
@@ -6596,6 +6501,7 @@ async def test_identical_results_from_non_perception_tools_never_trip_the_stall_
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
     assert len(waits) == 40
+    assert _stall_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
@@ -6631,27 +6537,15 @@ async def test_stall_nudge_omits_solve_captcha_when_not_offered() -> None:
 
 
 @pytest.mark.asyncio
-async def test_completed_static_page_with_confirmatory_reobserves_is_not_misclassified() -> None:
-    # After an async submit swaps the form for a static confirmation banner, a careful model may
-    # re-observe the unchanged page several times before finishing. That must stay a completed
-    # verdict — the stall policy exists for runs that never finish, not for double-checking.
-    script = [[("observe", {})] for _ in range(10)] + [
-        [("finish", {"status": "completed", "reason": "confirmation banner present"})]
-    ]
-    tools = [_perception_tool("observe", "url=x text: 'Success — application received'"), make_finish_tool()]
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "completed"
-
-
-@pytest.mark.asyncio
-async def test_perception_stall_counter_resets_and_reclimbs_without_tripping() -> None:
-    # Exercise the actual reset transition: 10 identical, a change, 10 identical again — neither
-    # streak reaches the threshold, so the run must complete normally.
+async def test_the_unchanged_page_count_resets_and_reclimbs() -> None:
+    # Exercise the actual reset transition: 10 identical, a change, 10 identical again — each
+    # streak is counted from zero and earns its own warning.
     contents = ["url=x page1"] * 10 + ["url=x page2"] * 10
     script = [[("observe", {})] for _ in range(20)] + [[("finish", {"status": "completed", "reason": "done"})]]
     tools = [_perception_tool("observe", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
+    assert len(_stall_warnings(outcome)) == 2
 
 
 def _billable_tool(
@@ -6679,58 +6573,10 @@ def _resubmit_script(submits: int) -> list[list[tuple[str, dict[str, Any]]]]:
 
 
 @pytest.mark.asyncio
-async def test_action_loop_terminates_with_bounded_verdict_on_resubmit_signature() -> None:
-    # The live failure shape: a rejection banner saying "please submit again" drove 12 re-clicks of
-    # the same submit button (132 tool calls) while every observe showed the same unchanged banner.
-    # The perception stream varied enough (interleaved actions) that the stall policy never fired.
-    # Repeating the same action against unchanged observed state must end with a bounded verdict.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
-    outcome, caller = await _run(_resubmit_script(12), tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == ACTION_LOOP_GUARD
-    # The selector belongs to the model's nudge (below), never to the customer-facing verdict.
-    assert "#submit" not in outcome.reason
-    assert len(clicks) < 12  # bounded well below the live 12-resubmit runaway
-    assert caller.calls <= 15
-
-
-@pytest.mark.parametrize(
-    ("fingerprint_mode", "says_unchanged"),
-    [("never_moves", True), ("moves", False), ("not_sampled", False)],
-)
-@pytest.mark.asyncio
-async def test_action_loop_verdict_says_the_page_did_not_change_only_when_its_fingerprint_never_moved(
-    fingerprint_mode: str, says_unchanged: bool
-) -> None:
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
-    samples = {"n": 0}
-
-    async def fingerprint() -> str:
-        samples["n"] += 1
-        return f"dom-{samples['n']}" if fingerprint_mode == "moves" else "rejected"
-
-    outcome, _ = await _run(
-        _resubmit_script(12),
-        tools,
-        max_turns=200,
-        max_tool_calls=500,
-        page_fingerprint=None if fingerprint_mode == "not_sampled" else fingerprint,
-    )
-
-    assert outcome.guard == ACTION_LOOP_GUARD
-    assert outcome.reason.startswith("The run repeated the same action")
-    assert ("did not change" in outcome.reason) is says_unchanged
-    assert ("without making progress" in outcome.reason) is not says_unchanged
-
-
-@pytest.mark.asyncio
-async def test_action_loop_warns_once_naming_action_count_and_unchanged_state() -> None:
+async def test_action_repeat_warning_names_action_count_and_unchanged_state_once() -> None:
     # Compaction elides superseded observes, so the model cannot see its own repetition in the
     # transcript. The warn is that lost memory: WHICH action, HOW MANY times, and that the observed
-    # state did not change — specific enough that the model can self-correct instead of dying at
-    # the terminate backstop.
+    # state did not change — specific enough that the model can self-correct.
     clicks: list[tuple[str, dict[str, Any]]] = []
     tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
 
@@ -6746,30 +6592,15 @@ async def test_action_loop_warns_once_naming_action_count_and_unchanged_state() 
     assert "click" in content and "3" in content
     assert "unchanged" in content
     assert "finish" in content
-    assert outcome.messages.index(warns[0]) < len(outcome.messages) - 1  # warned before the verdict
 
 
 @pytest.mark.asyncio
-async def test_action_loop_warn_recovery_keeps_verdict_with_the_model() -> None:
-    # The warn is the primary deliverable, the terminate only a backstop: a model that acts on the
-    # warning (finishes honestly with the real rejection) must keep its own verdict — the guard
-    # never takes over.
-    script = _resubmit_script(3) + [[("finish", {"status": "failed", "reason": "submission rejected by the site"})]]
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "failed"
-    assert outcome.reason == "submission rejected by the site"
-    assert len(clicks) == 3
-
-
-@pytest.mark.asyncio
-async def test_action_loop_catches_varied_probe_evasion() -> None:
+async def test_action_repeat_warning_catches_varied_probe_evasion() -> None:
     # The second live signature's SHAPE, extended past where the production run's token budget
-    # killed it (the real trace reached 4 identical tail clicks — warn territory): fresh-selector
+    # killed it (the real trace reached 4 identical tail clicks): fresh-selector
     # get_html probes each return different content, so every probe resets the per-content stall
     # streak, while the same click keeps repeating. A first-time probe is evidence of nothing (no
-    # baseline), so it must NOT reset the action counter, and the cap must land.
+    # baseline), so it must NOT reset the action counter, and the warning must land.
     probe_contents = [f"<div>fragment {i}</div>" for i in range(12)]
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(12):
@@ -6777,32 +6608,16 @@ async def test_action_loop_catches_varied_probe_evasion() -> None:
         script.append([("get_html", {"selector": f"#probe{i}"})])
     clicks: list[tuple[str, dict[str, Any]]] = []
     tools = [_billable_tool("click", clicks), _perception_tool("get_html", probe_contents), make_finish_tool()]
-    outcome, caller = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == ACTION_LOOP_GUARD
-    assert len(clicks) < 12
-    assert caller.calls <= 15
-
-
-def test_action_loop_terminate_threshold_is_pinned_to_its_measured_value() -> None:
-    # The other action-loop tests read this constant so they track policy instead of drifting, which
-    # leaves nothing asserting the VALUE — someone could set it to 50 and the suite would stay green.
-    # Pinning it makes any change deliberate and visible in a diff, and sends the reader to the
-    # do-not-lower note at the constant: the effective post-clearing counter was measured, showed no
-    # separation between completed and stuck runs, and its highest observed value fell in a completed
-    # run — so there is no positive evidence supporting a lower threshold.
-    assert ACTION_LOOP_TERMINATE_AFTER == 8
-    assert ACTION_LOOP_NUDGE_AFTER < ACTION_LOOP_TERMINATE_AFTER
+    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
+    assert len(clicks) == 12
+    assert len(_repeat_warnings(outcome)) == 1
 
 
 @pytest.mark.asyncio
-async def test_action_loop_survives_a_page_that_oscillates_between_two_known_states() -> None:
-    # The production shape the guard was structurally blind to (SKY-14998, tsk in wr_568475173904014164):
-    # one action key ran 11 times against a terminate threshold of 6, and the repeat nudge fired
-    # exactly ONCE at repeat_count=3 before the run died on the token cap. A page that CYCLES rather
-    # than freezes moves on every probe, so `snap.progressed` held every round and wiped the whole
-    # repeat ledger — the action driving the oscillation reset its own counter forever. Returning to
-    # a state this probe has already seen is not progress and must not clear the guard.
+async def test_a_page_oscillating_between_two_known_states_is_warned_about_its_repeated_action_once() -> None:
+    # A page that CYCLES rather than freezes moves on every probe, so if any change cleared the repeat count, the
+    # action driving the oscillation would reset it forever and never be warned. A return to a state this
+    # probe has already seen is not progress.
     panel = ["url=x text: 'filters panel open'", "url=x text: 'filters panel shut'"]
     contents = [panel[i % 2] for i in range(16)]
     script: list[list[tuple[str, dict[str, Any]]]] = []
@@ -6813,11 +6628,12 @@ async def test_action_loop_survives_a_page_that_oscillates_between_two_known_sta
     tools = [_billable_tool("click", clicks), _perception_tool("observe", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
 
-    assert outcome.status == "terminated"
-    assert outcome.guard == ACTION_LOOP_GUARD
-    assert "#apply" not in outcome.reason
-    # Bounded well below the 16 the script offers, and below the 11 the production run reached.
-    assert len(clicks) <= 10, len(clicks)
+    assert len(clicks) == 16
+    assert len(_repeat_warnings(outcome)) == 1
+
+
+def _repeat_warnings(outcome: LoopOutcome) -> list[dict[str, Any]]:
+    return [m for m in outcome.messages if m.get("role") == "user" and _REPEAT_NUDGE in str(m.get("content"))]
 
 
 _REPEAT_NUDGE = "repeating the same action"
@@ -6912,9 +6728,9 @@ async def test_action_repeat_nudge_claims_unchanged_only_when_the_fingerprint_ne
 
 
 @pytest.mark.asyncio
-async def test_pagination_with_changing_page_content_never_trips_action_loop() -> None:
+async def test_pagination_with_changing_page_content_draws_no_repeat_warning() -> None:
     # Healthy pagination clicks the same Next selector many times, but each page's observe differs —
-    # a repeated probe returning different content is evidence of progress and must clear the guard.
+    # a repeated probe returning different content is evidence of progress and must clear the count.
     contents = [f"url=x page{i} rows for page {i}" for i in range(10)]
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for _ in range(10):
@@ -6930,9 +6746,9 @@ async def test_pagination_with_changing_page_content_never_trips_action_loop() -
 
 
 @pytest.mark.asyncio
-async def test_retry_after_fixing_a_field_never_trips_action_loop() -> None:
+async def test_retry_after_fixing_a_field_draws_no_repeat_warning() -> None:
     # Legitimate multi-submit: each retry follows a fix that visibly changed the page (validation
-    # summary shrinks, field value appears), so the guard's state evidence resets between attempts.
+    # summary shrinks, field value appears), so the repeat count resets between attempts.
     contents = [
         "url=x text: 'Error: field A is required' [#a] input ''",
         "url=x text: 'Error: field A is required' [#a] input value='v1'",
@@ -6964,10 +6780,11 @@ async def test_retry_after_fixing_a_field_never_trips_action_loop() -> None:
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
     assert len(clicks) == 3
+    assert _repeat_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
-async def test_repeated_download_clicks_never_trip_action_loop() -> None:
+async def test_repeated_download_clicks_draw_no_repeat_warning() -> None:
     # A "download next file" flow legitimately clicks the same selector many times against a page
     # that never changes; each click's download notice is the progress evidence.
     script = [[("click", {"selector": "#download-next"})] for _ in range(10)] + [
@@ -6978,12 +6795,13 @@ async def test_repeated_download_clicks_never_trip_action_loop() -> None:
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
     assert len(clicks) == 10
+    assert _repeat_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
-async def test_double_submit_never_trips_or_warns() -> None:
+async def test_double_submit_never_warns() -> None:
     # One retry is within policy ("at most one retry, then finish honestly") — two identical
-    # submits against an unchanged banner must produce neither a warning nor a verdict.
+    # submits against an unchanged banner must produce no warning.
     script = _resubmit_script(2) + [[("finish", {"status": "failed", "reason": "rejected twice, reporting honestly"})]]
     clicks: list[tuple[str, dict[str, Any]]] = []
     tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
@@ -6994,27 +6812,21 @@ async def test_double_submit_never_trips_or_warns() -> None:
 
 
 @pytest.mark.asyncio
-async def test_action_loop_warn_and_terminate_emit_facetable_logs() -> None:
-    # "Warns followed by recovery" is the metric that proves the guard improves runs rather than
-    # capping them — both the warn and the verdict must be queryable events, like the stall policy's.
+async def test_action_repeat_warning_emits_a_facetable_log() -> None:
+    # "Warns followed by recovery" is the metric that proves the warning improves runs, so the warning
+    # must be a queryable event.
     clicks: list[tuple[str, dict[str, Any]]] = []
     tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
     with capture_logs() as logs:
-        outcome, _ = await _run(_resubmit_script(12), tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
+        await _run(_resubmit_script(12), tools, max_turns=200, max_tool_calls=500)
     warned = [entry for entry in logs if entry["event"] == "taskv3 loop action repeat nudged"]
-    terminated = [entry for entry in logs if entry["event"] == "taskv3 loop action repeated"]
     assert len(warned) == 1 and warned[0]["tool"] == "click" and warned[0]["repeat_count"] == 3
-    assert len(terminated) == 1 and terminated[0]["tool"] == "click"
-    assert terminated[0]["repeat_count"] == ACTION_LOOP_TERMINATE_AFTER
 
 
 @pytest.mark.asyncio
-async def test_interleaved_changing_probe_keeps_stall_policy_from_firing() -> None:
-    # Pins the stall policy's per-tool CONSECUTIVE comparison, which the nine #15621 tests cannot
-    # (they never vary a probe's args): re-reading a static region interleaved with a sibling probe
-    # that changes every read is a LIVE page, and the stall verdict must never fire on it —
-    # accounting keyed per (tool, args) would accumulate the static region to the threshold.
+async def test_interleaved_changing_probe_draws_no_unchanged_page_warning() -> None:
+    # Pins the per-tool CONSECUTIVE comparison: re-reading a static region interleaved with a sibling probe that changes
+    # every read is a LIVE page, and counting per (tool, args) would warn that it is unchanged.
     calls = {"n": 0}
 
     async def handler(args: dict[str, Any]) -> ToolResult:
@@ -7037,49 +6849,13 @@ async def test_interleaved_changing_probe_keeps_stall_policy_from_firing() -> No
     script.append([("finish", {"status": "completed", "reason": "job finished"})])
     outcome, _ = await _run(script, [probe, make_finish_tool()], max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
+    assert _stall_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
-async def test_interleaved_changing_probe_is_reported_as_a_would_fire_shadow() -> None:
-    # Same fixture as the spec above, which stays unmodified. A static region re-read alongside a
-    # ticking sibling is indistinguishable, byte for byte, from a frozen page whose sibling ticks
-    # (a clock, a log tail): a cross-probe clear that let the sibling's progress reset this streak
-    # kept a byte-frozen page alive to the budget cap where the per-tool counter had ended it at
-    # the threshold. So the per-probe streak is NOT cleared by the sibling; it trips here and is
-    # reported as a shadow false positive — the precision the rollout measures — never acted on.
-    calls = {"n": 0}
-
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        calls["n"] += 1
-        if args.get("selector") == "#status":
-            return ToolResult.ok("<div>processing</div>")
-        return ToolResult.ok(f"<div>log line {calls['n']}</div>")
-
-    probe = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {}},
-        handler=handler,
-        compactable=True,
-    )
-    script: list[list[tuple[str, dict[str, Any]]]] = []
-    for _ in range(20):
-        script.append([("get_html", {"selector": "#status"})])
-        script.append([("get_html", {"selector": "#log"})])
-    script.append([("finish", {"status": "completed", "reason": "job finished"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, [probe, make_finish_tool()], max_turns=200, max_tool_calls=500)
-    assert outcome.status == "completed"
-    assert [entry for entry in logs if entry.get("event") == PERCEPTION_STALL_SHADOW_EVENT]
-
-
-@pytest.mark.asyncio
-async def test_frozen_observe_with_a_ticking_sibling_probe_still_terminates_at_the_threshold() -> None:
+async def test_frozen_observe_with_a_ticking_sibling_probe_is_still_warned() -> None:
     # A page frozen behind a gate, read through an argument-free observe, while the run also reads
-    # a region that changes on every call. The nudge text itself asks for "one targeted get_html
-    # look", so this is the shape the guard's own advice produces. The per-tool counter ended it at
-    # the threshold; letting the sibling's progress clear the observe streak ran it to the budget
-    # cap with no nudge and no verdict.
+    # a region that changes on every call: the sibling's progress must not clear the observe streak.
     calls = {"n": 0}
 
     async def ticking(args: dict[str, Any]) -> ToolResult:
@@ -7099,135 +6875,14 @@ async def test_frozen_observe_with_a_ticking_sibling_probe_still_terminates_at_t
         script.append([("observe", {})])
         script.append([("get_html", {"selector": "#clock"})])
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, caller = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert caller.calls <= 2 * PERCEPTION_STALL_TERMINATE_AFTER
-
-
-def _main_would_fire(sequence: list[tuple[str, str, str]], threshold: int) -> bool:
-    """The argument-blind per-tool counter the guard shipped with: identical runs per tool name."""
-    counts: dict[str, tuple[str, int]] = {}
-    for tool, _args, content in sequence:
-        prev = counts.get(tool)
-        count = prev[1] + 1 if prev is not None and prev[0] == content else 1
-        counts[tool] = (content, count)
-        if count >= threshold:
-            return True
-    return False
-
-
-@pytest.mark.parametrize("seed", range(50))
-def test_live_stall_firing_is_a_subset_of_the_per_tool_counter(seed: int) -> None:
-    # The central claim of keying per probe: the loop never terminates a run the per-tool counter
-    # would have let live. Enumerated over random probe sequences, because seven hand-picked
-    # shapes cannot guard a future loosening of the conjunct.
-    rng = random.Random(seed)
-    threshold = 4
-    sequence = [
-        (rng.choice(["observe", "get_html"]), rng.choice(["a", "b", "c"]), rng.choice(["X", "Y"]))
-        for _ in range(rng.randint(1, 40))
-    ]
-    ledger = _PerceptionLedger()
-    for index, (tool, args, content) in enumerate(sequence):
-        if ledger.record((tool, args), content).live >= threshold:
-            assert _main_would_fire(sequence[: index + 1], threshold)
-            break
-
-
-@pytest.mark.parametrize("seed", range(50))
-def test_imminent_is_exactly_whether_one_more_read_of_some_probe_trips_live(seed: int) -> None:
-    # ``next_snapshot_can_trip`` is pinned by simulation, not by restating its formula: after every
-    # prefix, it must equal "re-reading SOME probe once, returning what it last returned, reaches
-    # the threshold live". A dormant probe whose tool has since moved on to other content must
-    # therefore read False, or the failure-evidence deferral is disarmed by a trip that cannot come.
-    rng = random.Random(seed)
-    threshold = rng.choice([2, 3, 4])
-    sequence = [
-        (rng.choice(["observe", "get_html"]), rng.choice(["a", "b", "c"]), rng.choice(["X", "Y"]))
-        for _ in range(rng.randint(1, 40))
-    ]
-    ledger = _PerceptionLedger()
-    for tool, args, content in sequence:
-        ledger.record((tool, args), content)
-        trips_on_one_more_read = False
-        for key, probe in ledger._probes.items():
-            trial = copy.deepcopy(ledger)
-            if trial.record(key, probe.history[-1]).live >= threshold:
-                trips_on_one_more_read = True
-                break
-        assert ledger.next_snapshot_can_trip(threshold) == trips_on_one_more_read
-
-
-@pytest.mark.asyncio
-async def test_dormant_probe_at_the_edge_does_not_disarm_the_deferral_once_its_tool_moved_on() -> None:
-    # One probe read three times at the edge of a 4-snapshot terminator, then never again; the tool
-    # then reads three DISTINCT dropdowns that all say "Select One". No probe can trip on its next
-    # read — the dormant one's content is no longer the tool's, the fresh ones have no streak — so
-    # the failure-evidence gate must still hold the verdict for its one evidence turn.
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("frozen region" if args.get("selector") == "#a" else "Select One")
-
-    probe = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {}},
-        handler=handler,
-        compactable=True,
-    )
-    activity = ActivityRecency()
-    fingerprint, fp_calls = _fingerprint_seq(["fp"])
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        probe,
-        _billable_tool("click", clicks),
-        make_finish_tool(page_fingerprint=fingerprint, activity=activity, settle_wait_seconds=0.0),
-    ]
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": "#a"})] for _ in range(3)]
-    script += [[("get_html", {"selector": f"#dd-{i}"})] for i in range(3)]
-    script += [
-        [("click", {"selector": "#submit"})],
-        [("finish", {"status": "failed", "reason": "could not submit"})],
-        [("finish", {"status": "failed", "reason": "still could not submit"})],
-    ]
-    outcome, _ = await _run(script, tools, activity=activity, stall_terminate_after=4, stall_nudge_after=2)
-    assert outcome.status == "failed"
-    assert outcome.reason == "still could not submit"
-    assert fp_calls["n"] == 1
-    assert not activity.perception_stall_imminent
-
-
-@pytest.mark.asyncio
-async def test_distinct_probes_returning_the_same_string_are_not_a_frozen_page() -> None:
-    # A run read 15 DISTINCT dropdowns, 14 of them different selectors, each returning the same
-    # 10-byte "Select One" — and was terminated at step 4 of 7 with a responsive dropdown on
-    # screen. Keying on tool name alone cannot tell "this probe saw the same thing again" from
-    # "a different probe happened to return the same string", so reading a form full of
-    # not-yet-chosen dropdowns is indistinguishable from a page that stopped responding.
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("Select One")
-
-    probe = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {}},
-        handler=handler,
-        compactable=True,
-    )
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": f"#dd-{i}"})] for i in range(20)]
-    script.append([("finish", {"status": "completed", "reason": "read every dropdown"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, [probe, make_finish_tool()], max_turns=200, max_tool_calls=500)
-    assert outcome.status == "completed"
-    # The per-tool counter did trip here; the event is how often this shape occurs in production.
-    suppressed = [entry for entry in logs if entry.get("event") == PERCEPTION_STALL_SUPPRESSED_EVENT]
-    assert [entry["tool"] for entry in suppressed] == ["get_html"]
+    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
+    assert len(_stall_warnings(outcome)) == 1
 
 
 @pytest.mark.asyncio
 async def test_double_reading_many_regions_is_neither_a_stall_nor_a_disarmed_deferral() -> None:
     # A careful run re-reads each of fourteen regions once to confirm it. No probe repeats more than
-    # twice and every region differs, so there is no streak to sum: the run must not terminate, and
+    # twice and every region differs, so there is no streak to sum: the run must not be warned, and
     # the failure-evidence gate must still hold the later verdict for its one evidence turn.
     async def handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok(f"region {args.get('selector')}")
@@ -7260,29 +6915,7 @@ async def test_double_reading_many_regions_is_neither_a_stall_nor_a_disarmed_def
     assert outcome.status == "failed"
     assert outcome.reason == "still could not submit"
     assert fp_calls["n"] == 1
-    assert not activity.perception_stall_imminent
-
-
-@pytest.mark.asyncio
-async def test_period_two_oscillation_is_a_stall_even_though_no_two_calls_match() -> None:
-    # A control toggled open and closed under the run's own clicks: observe alternated strictly
-    # between two states for 7 consecutive calls while the same click repeated 21 times. No two
-    # CONSECUTIVE results are identical, so a counter that resets on any difference never reaches
-    # 2 — let alone the threshold — and the run spends its whole budget going nowhere. Returning
-    # to a state already seen is not evidence of progress.
-    # Reported, not acted on: terminating here is NEW firing against a population nobody has
-    # measured, and the step engine's tripwires earn that right by publishing this event first.
-    contents = ["state-A", "state-B"] * 30
-    script = [[("observe", {})] for _ in range(60)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    tools = [_perception_tool("observe", contents), make_finish_tool()]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    would_fire = [entry for entry in logs if entry.get("event") == PERCEPTION_STALL_SHADOW_EVENT]
-    assert len(would_fire) == 1
-    assert would_fire[0]["snapshots"] >= PERCEPTION_STALL_TERMINATE_AFTER
-    assert outcome.status == "completed"
-    assert outcome.guard != PERCEPTION_STALL_GUARD
+    assert _stall_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
@@ -7319,34 +6952,9 @@ def _stall_warnings(outcome: LoopOutcome) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_stall_verdict_is_preceded_by_exactly_one_warning_even_when_live_skips_the_threshold() -> None:
-    # ``live`` is a min of two counters, not a by-one counter: a single region with content resets
-    # the tool counter while a frozen region's own streak keeps climbing, and re-reading other empty
-    # regions then lifts the tool counter back past the threshold — so ``live`` jumps 1 → 7 and an
-    # equality test never sees the threshold. The verdict must not arrive with zero warnings.
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("<div>Please wait</div>" if args.get("selector") == "#status" else "<div></div>")
-
-    probe = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {}},
-        handler=handler,
-        compactable=True,
-    )
-    selectors = ["#form"] * 5 + ["#status"] + ["#form"] + ["#other"] * 5 + ["#form"] * 10
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": s})] for s in selectors]
-    script.append([("finish", {"status": "failed", "reason": "blocked"})])
-    outcome, _ = await _run(script, [probe, make_finish_tool()], max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert len(_stall_warnings(outcome)) == 1
-
-
-@pytest.mark.asyncio
 async def test_one_warning_per_stall_not_one_per_probe() -> None:
     # Two selectors alternating over one frozen string each cross the threshold on their own
-    # streak; the page stalled once, so the model is told once, as the argument-blind counter did.
+    # streak; the page stalled once, so the model is told once.
     async def handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("frozen")
 
@@ -7362,45 +6970,27 @@ async def test_one_warning_per_stall_not_one_per_probe() -> None:
     ]
     script.append([("finish", {"status": "failed", "reason": "blocked"})])
     outcome, _ = await _run(script, [probe, make_finish_tool()], max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
     assert len(_stall_warnings(outcome)) == 1
 
 
 @pytest.mark.asyncio
 async def test_a_turn_that_batches_identical_probes_counts_every_one_of_them() -> None:
     # The threshold is denominated in snapshots and the system prompt commands batching. Counting a
-    # five-probe turn as one snapshot would let a batching run burn several times the budget the
-    # threshold exists to bound, while the verdict rate falls for reasons unrelated to any page.
+    # five-probe turn as one snapshot would warn a batching run only after five times the reads.
     tools = [_perception_tool("observe", "url=x frozen behind a gate"), make_finish_tool()]
-    script = [[("observe", {})] * 5 for _ in range(10)]
+    script = [[("observe", {})] * 5 for _ in range(4)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, caller = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert caller.calls <= 4
+    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
+    [warning] = _stall_warnings(outcome)
+    warned_at = outcome.messages.index(warning)
+    assert len([m for m in outcome.messages[:warned_at] if m.get("name") == "observe"]) == 10
 
 
 @pytest.mark.asyncio
-async def test_an_action_batched_with_the_stall_verdict_never_executes() -> None:
-    # The verdict means the run is over. A submit sitting after the observe in the same batch must
-    # not still reach the page — it would meter a step and mutate a site on a run already ended.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _perception_tool("observe", "url=x frozen behind a gate"),
-        _billable_tool("click", clicks),
-        make_finish_tool(),
-    ]
-    script = [[("observe", {}), ("click", {"selector": "#submit"})] for _ in range(10)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500, stall_terminate_after=3)
-    assert outcome.status == "terminated"
-    assert len(clicks) == 2
-
-
-@pytest.mark.asyncio
-async def test_batched_identical_clicks_with_in_batch_change_never_trip_or_warn() -> None:
+async def test_batched_identical_clicks_with_in_batch_change_never_warn() -> None:
     # The system prompt commands batching ("never spend a separate turn on each click"), so eight
-    # date-picker arrow clicks in ONE turn are healthy. The streak must not terminate within a
-    # single turn, and the batched observe that shows the change must also retract the queued warn.
+    # date-picker arrow clicks in ONE turn are healthy: the batched observe that shows the
+    # change must retract the queued warn.
     contents = ["url=x month=January", "url=x month=September"]
     script = [
         [("observe", {})],
@@ -7433,41 +7023,91 @@ async def test_single_batch_repeats_without_feedback_never_warn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_warn_always_precedes_terminate_even_after_single_batch_burst() -> None:
-    # A burst that crosses the terminate threshold before any warning could be delivered must not
-    # be terminated on the spot: the verdict waits until the model has seen the warning and
-    # repeated anyway.
-    script = [
-        # The burst must cross the terminate threshold inside ONE turn, or the property under test
-        # (no verdict before a delivered warning) is never exercised.
-        [("click", {"selector": "#submit"})] * ACTION_LOOP_TERMINATE_AFTER,
-        [("click", {"selector": "#submit"})],
-        [("click", {"selector": "#submit"})],
-    ]
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), make_finish_tool()]
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == ACTION_LOOP_GUARD
-    # burst + 1 post-warn-queue + 1 post-warn-delivery
-    assert len(clicks) == ACTION_LOOP_TERMINATE_AFTER + 2
-    warns = [m for m in outcome.messages if m.get("role") == "user" and "#submit" in str(m.get("content"))]
-    assert len(warns) == 1
-    assert outcome.messages.index(warns[0]) < len(outcome.messages) - 1
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [[("click", {"selector": f"#dropdown-{i}"}), ("click", {"selector": '[data-tv3-menu="2"]'})] for i in range(9)],
+        [[("press_key", {"key": "ArrowDown"})] for _ in range(9)],
+    ],
+    ids=["same_row_in_nine_dropdowns", "arrow_key_through_one_list"],
+)
+async def test_nine_identical_actions_that_each_do_their_job_can_complete(
+    turns: list[list[tuple[str, dict[str, Any]]]],
+) -> None:
+    """Catches a healthy run being ended as terminated because it needed the same call many times."""
+    ran: list[tuple[str, dict[str, Any]]] = []
+    tools = [_billable_tool("click", ran), _billable_tool("press_key", ran), make_finish_tool()]
+    outcome, _ = await _run([*turns, [("finish", {"status": "completed", "reason": "done"})]], tools, max_turns=30)
+    assert (outcome.status, outcome.guard) == ("completed", None)
+    assert ran == [call for turn in turns for call in turn]
 
 
 @pytest.mark.asyncio
-async def test_action_loop_counts_errored_attempts() -> None:
-    # A submit whose click errors on every attempt burns budget exactly like one that returns ok —
-    # and a dispatched error already consumes the action-step budget, so the guard counts it too.
+@pytest.mark.parametrize("raises", [False, True], ids=["press_succeeds", "press_fails"])
+async def test_a_dead_button_is_warned_once_and_every_press_is_recorded_up_to_the_step_limit(raises: bool) -> None:
+    """Catches a repeated press that ran on the page and was charged but never got its action row."""
+    cap = 12
+    presses: list[tuple[str, dict[str, Any]]] = []
+    recorded: list[RoundAction] = []
+
+    async def _on_round(actions: list[RoundAction], _turn_text: str | None, *, round_done: bool) -> None:
+        recorded.extend(actions)
+
+    button = _recording_tool("click", presses, raises=raises, billable=True)
+    script = [[("click", {"selector": "#dead"})] for _ in range(cap + 4)]
+    outcome, _ = await _run(
+        script,
+        [button, make_finish_tool()],
+        max_action_steps=cap,
+        max_turns=30,
+        on_action_round=_on_round,
+    )
+    assert (outcome.status, outcome.guard) == ("budget_exhausted", None)
+    assert outcome.limit_reached is not None and outcome.limit_reached.name == "max_steps"
+    assert len(_repeat_warnings(outcome)) == 1
+    assert [a.succeeded for a in recorded if a.billable] == [not raises] * cap
+    assert len(presses) == outcome.action_steps == len(recorded) == cap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finishes", [True, False], ids=["model_finishes", "turn_limit"])
+async def test_an_unchanged_page_read_many_times_ends_by_the_model_or_a_limit(finishes: bool) -> None:
+    """Catches a run being ended as terminated because its page reads kept returning the same content."""
+    reads = 22
+    script: list[list[tuple[str, dict[str, Any]]]] = [[("observe", {})] for _ in range(reads)]
+    if finishes:
+        script.append([("finish", {"status": "completed", "reason": "read it"})])
+    tools = [_perception_tool("observe", "url=x frozen"), make_finish_tool()]
+    outcome, _ = await _run(script, tools, max_turns=reads + 1 if finishes else reads - 1)
+    assert outcome.guard is None
+    if finishes:
+        assert outcome.status == "completed"
+    else:
+        assert outcome.status == "budget_exhausted"
+        assert outcome.limit_reached is not None and outcome.limit_reached.name == "max_turns"
+    assert len(_tool_contents(outcome, "observe")) == reads
+    [warning] = _stall_warnings(outcome)
+    warned_at = outcome.messages.index(warning)
+    assert len([m for m in outcome.messages[:warned_at] if m.get("name") == "observe"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_live_repeat_warning_refuses_the_automatic_step_extension() -> None:
+    """Catches a run that keeps repeating a warned action being given extra steps on an earlier page change."""
     clicks: list[tuple[str, dict[str, Any]]] = []
-    click = _recording_tool("click", clicks, raises=True)
-    click.billable = True
-    script = [[("click", {"selector": "#dead"})] for _ in range(ACTION_LOOP_TERMINATE_AFTER + 4)]
-    outcome, _ = await _run(script, [click, make_finish_tool()], max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == ACTION_LOOP_GUARD
-    assert len(clicks) == ACTION_LOOP_TERMINATE_AFTER
+    tools = [
+        _perception_tool("observe", ["url=x step=1", "url=x step=2"]),
+        _billable_tool("click", clicks),
+        make_finish_tool(),
+    ]
+    script: list[list[tuple[str, dict[str, Any]]]] = [[("observe", {})], [("observe", {})]]
+    script += [[("click", {"selector": "#dead"})] for _ in range(ACTION_LOOP_NUDGE_AFTER + 1)]
+    with capture_logs() as logs:
+        outcome, _ = await _run(script, tools, max_action_steps=ACTION_LOOP_NUDGE_AFTER)
+    assert outcome.status == "budget_exhausted"
+    assert len(clicks) == ACTION_LOOP_NUDGE_AFTER
+    refused = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT]
+    assert refused and refused[0]["gate_reason"] == "warned_action_retry_streak"
 
 
 @pytest.mark.asyncio
@@ -7595,20 +7235,16 @@ async def test_a_recorded_call_that_failed_carries_its_error_text_to_the_round()
 
 
 @pytest.mark.asyncio
-async def test_repeated_navigations_to_one_url_are_recorded_without_arming_the_action_loop_guard() -> None:
-    # CONTRACT (deliberate exclusion): the action-loop terminator keys on BILLABLE calls, and a
-    # navigation is recorded but not billable, so repeating one is not treated like repeating a click.
-    # The guard exists to stop a run burning its action-step budget on an action that cannot progress,
-    # and a navigation spends none of it; and a successful navigate is itself page-change evidence,
-    # which clears the streak ledger, so counting navigations could never reach the verdict anyway.
-    # Recording a row must not change what ends a run.
+async def test_repeated_navigations_to_one_url_are_recorded_without_a_repeat_warning() -> None:
+    # The repeat count keys on BILLABLE calls, and a navigation is recorded but not billable. A successful navigate is
+    # itself page-change evidence, which clears the counts.
     rounds: list[list[RoundAction]] = []
 
     async def _on_round(actions: list[RoundAction], _turn_text: str | None, *, round_done: bool) -> None:
         rounds.append(actions)
 
     navs: list[tuple[str, dict[str, Any]]] = []
-    repeats = ACTION_LOOP_TERMINATE_AFTER + 2
+    repeats = 10
     script = [[("navigate", {"url": _NAV_URL})] for _ in range(repeats)]
     script.append([("finish", {"status": "completed", "reason": "found the page in the end"})])
     outcome, _ = await _run(
@@ -7619,8 +7255,9 @@ async def test_repeated_navigations_to_one_url_are_recorded_without_arming_the_a
         max_tool_calls=500,
     )
     assert outcome.status == "completed"
-    assert len(navs) == repeats  # never cut short by the action-loop verdict
-    assert len(rounds) == repeats  # and every one of them persisted as its own round
+    assert len(navs) == repeats
+    assert _repeat_warnings(outcome) == []
+    assert len(rounds) == repeats  # every one of them persisted as its own round
 
 
 @pytest.mark.asyncio
@@ -8849,12 +8486,11 @@ async def test_a_held_terminated_that_continues_can_complete() -> None:
         ({"turns_remaining": FAILURE_EVIDENCE_MIN_TURNS - 1}, "no_headroom"),
         ({"tool_calls_remaining": FAILURE_EVIDENCE_MIN_TOOL_CALLS - 1}, "no_headroom"),
         ({"tokens_remaining": 10, "last_turn_tokens": 10}, "no_headroom"),
-        ({"perception_stall_imminent": True}, "no_headroom"),
         ({}, "no_headroom"),
         ({"action_steps_remaining": 1}, "no_action_step"),
         ({"action_steps_remaining": 2}, None),
     ],
-    ids=["final_turn", "turns", "tool_calls", "tokens", "stall", "deadline", "one_action_step", "two_action_steps"],
+    ids=["final_turn", "turns", "tool_calls", "tokens", "deadline", "one_action_step", "two_action_steps"],
 )
 async def test_justification_hold_stands_aside_without_room_to_continue(
     state: dict[str, Any], cause: str | None
@@ -9179,60 +8815,6 @@ async def test_failure_gate_skips_when_tool_call_budget_is_short() -> None:
     assert outcome.status == "failed"
     assert outcome.reason == "blocked with two calls left"
     assert fp_calls["n"] == 0
-
-
-@pytest.mark.asyncio
-async def test_failure_gate_never_trips_the_perception_stall_terminator() -> None:
-    # A deferral-forced observe must never be the identical snapshot that trips the stall
-    # terminator — that would replace the model's accurate failure reason with a generic stall
-    # termination. With the streak one short of the terminator the gate accepts the verdict.
-    activity = ActivityRecency()
-    fingerprint, fp_calls = _fingerprint_seq(["fp"])
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks),
-        _perception_tool("observe", "url=x frozen behind a gate"),
-        make_finish_tool(page_fingerprint=fingerprint, activity=activity, settle_wait_seconds=0.0),
-    ]
-    script = [
-        [("observe", {})],
-        [("observe", {})],
-        [("click", {"selector": "#submit"})],
-        [("finish", {"status": "failed", "reason": "page is frozen behind a gate"})],
-    ]
-    outcome, _ = await _run(script, tools, activity=activity, stall_terminate_after=3, stall_nudge_after=2)
-    assert outcome.status == "failed"
-    assert outcome.reason == "page is frozen behind a gate"
-    assert fp_calls["n"] == 0
-
-
-@pytest.mark.asyncio
-async def test_deferral_forced_single_reobserve_keeps_the_honest_verdict_at_the_streak_edge() -> None:
-    # Two short of the terminator the gate still defers, and the deferral asks for ONE re-observe.
-    # Counting per result means that one identical probe lands exactly one short, so the model's
-    # re-issued failure verdict is read instead of being replaced by a stall termination. (Answering
-    # the deferral with two identical probes in one batch does cross the threshold — that shape is
-    # off-instruction and behaves the same before this change.)
-    activity = ActivityRecency()
-    fingerprint, fp_calls = _fingerprint_seq(["fp"])
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks),
-        _perception_tool("observe", "url=x frozen behind a gate"),
-        make_finish_tool(page_fingerprint=fingerprint, activity=activity, settle_wait_seconds=0.0),
-    ]
-    script = [
-        [("observe", {})],
-        [("observe", {})],
-        [("click", {"selector": "#submit"})],
-        [("finish", {"status": "failed", "reason": "page is frozen behind a gate"})],
-        [("observe", {})],
-        [("finish", {"status": "failed", "reason": "still frozen"})],
-    ]
-    outcome, _ = await _run(script, tools, activity=activity, stall_terminate_after=4, stall_nudge_after=2)
-    assert outcome.status == "failed"
-    assert outcome.reason == "still frozen"
-    assert fp_calls["n"] == 1
 
 
 @pytest.mark.asyncio
@@ -10058,35 +9640,6 @@ async def test_a_pending_verdict_is_not_held_near_the_token_ceiling() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_pending_verdict_is_not_held_when_a_perception_stall_is_imminent() -> None:
-    # With the identical-snapshot streak one short of the stall terminator, the observe the hold asks
-    # for is the snapshot that trips it — replacing this gate's verdict with a generic stall
-    # termination. The verdict stands instead.
-    probe, asked = _pending_probe(_PENDING)
-    watch = SubmitWatch()
-    activity = ActivityRecency()
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks),
-        _perception_tool("observe", "url=x frozen behind a gate"),
-        make_finish_tool(pending_marker=probe, submit_watch=watch, activity=activity),
-    ]
-    script = [
-        [("observe", {})],
-        [("observe", {})],
-        [("click", {"selector": "#submit"})],
-        [("finish", {"status": "completed", "reason": "submitted"})],
-    ]
-    outcome, _ = await _run(
-        script, tools, activity=activity, submit_watch=watch, stall_terminate_after=3, stall_nudge_after=2
-    )
-    assert activity.perception_stall_imminent is True
-    assert outcome.status == "completed", outcome.status
-    assert outcome.reason == "submitted"
-    assert asked == []
-
-
-@pytest.mark.asyncio
 async def test_a_pending_verdict_is_not_held_without_the_deadline_headroom_to_resolve_it() -> None:
     # Thin deadline headroom: the verdict stands rather than becoming a deferral the run has no time
     # to answer.
@@ -10123,14 +9676,11 @@ async def test_a_failing_pending_probe_fails_open() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("seed", range(50))
-async def test_every_live_verdict_is_preceded_by_exactly_one_warning_on_its_tool_streak(seed: int) -> None:
-    # The warning reads the per-tool counter because that counter moves by exactly one per read:
-    # any live verdict needs tool_identical >= terminate > nudge on the same streak, so the streak
-    # passed the nudge threshold exactly once, and the loop must have delivered that warning.
-    # ``live`` is a min of two counters and jumps, so an equality on it warns zero or several
-    # times. Driven through the loop, one probe per turn, against an independent by-one count.
+async def test_every_tool_streak_is_warned_about_exactly_once(seed: int) -> None:
+    # One probe per turn, against an independent count of each streak's crossings: a streak is warned about once, when
+    # it reaches the threshold, whatever mix of regions produced it.
     rng = random.Random(seed)
-    nudge_after, terminate_after = 2, 4
+    nudge_after = 2
     sequence = [(rng.choice(["#a", "#b", "#c"]), rng.choice(["X", "Y"])) for _ in range(rng.randint(1, 40))]
     contents = iter(content for _, content in sequence)
 
@@ -10152,107 +9702,17 @@ async def test_every_live_verdict_is_preceded_by_exactly_one_warning_on_its_tool
         max_turns=200,
         max_tool_calls=500,
         stall_nudge_after=nudge_after,
-        stall_terminate_after=terminate_after,
     )
 
-    crossings_on_current_streak = 0
     crossings = 0
     previous: str | None = None
     count = 0
-    ledger = _PerceptionLedger()
-    for selector, content in sequence:
+    for _, content in sequence:
         count = count + 1 if content == previous else 1
         previous = content
-        if count == 1:
-            crossings_on_current_streak = 0
         if count == nudge_after:
             crossings += 1
-            crossings_on_current_streak += 1
-        if ledger.record(("get_html", selector), content).live >= terminate_after:
-            assert outcome.status == "terminated"
-            assert crossings_on_current_streak == 1
-            break
     assert len(_stall_warnings(outcome)) == crossings
-
-
-@pytest.mark.asyncio
-async def test_stall_verdict_on_a_live_jump_past_both_thresholds_still_carries_one_warning() -> None:
-    # A frozen region re-read between reads of a live sibling pins the tool counter at 1 while the
-    # region's own streak climbs; 14 reads of other regions returning the frozen bytes then lift the
-    # tool counter to 14, and the next read of the region takes ``live`` from 4 to 15 in ONE
-    # snapshot. A warning keyed on ``live`` never sees the nudge threshold; one keyed on the
-    # by-one tool counter was delivered eight snapshots earlier.
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok(
-            "<div>live sibling</div>" if args.get("selector") == "#sibling" else "<div>Please wait</div>"
-        )
-
-    probe = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {}},
-        handler=handler,
-        compactable=True,
-    )
-    selectors: list[str] = []
-    for _ in range(14):
-        selectors += ["#main", "#sibling"]
-    selectors += ["#a"] * 5 + ["#b"] * 5 + ["#c"] * 4 + ["#main"]
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": s})] for s in selectors]
-    script.append([("finish", {"status": "failed", "reason": "blocked"})])
-    outcome, _ = await _run(script, [probe, make_finish_tool()], max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert len(_stall_warnings(outcome)) == 1
-
-
-@pytest.mark.asyncio
-async def test_suppressed_main_fire_is_reported_once_per_run_like_the_shadow_event() -> None:
-    # The argument-blind counter would have ENDED the run at its first trip, so a second trip after
-    # the streak resets and re-climbs is not a second spared run. Both measurement streams count
-    # runs, or their rates cannot be compared.
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("changed" if args.get("selector") == "#break" else "Select One")
-
-    probe = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {}},
-        handler=handler,
-        compactable=True,
-    )
-    selectors = [f"#dd-{i}" for i in range(4)] + ["#break"] + [f"#dd-{i}" for i in range(4)]
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": s})] for s in selectors]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, [probe, make_finish_tool()], stall_terminate_after=4, stall_nudge_after=2)
-    assert outcome.status == "completed"
-    assert len([entry for entry in logs if entry.get("event") == PERCEPTION_STALL_SUPPRESSED_EVENT]) == 1
-
-
-@pytest.mark.asyncio
-async def test_shadow_event_fires_at_the_configured_threshold() -> None:
-    contents = ["state-A", "state-B"] * 10
-    script = [[("observe", {})] for _ in range(20)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    tools = [_perception_tool("observe", contents), make_finish_tool()]
-    with capture_logs() as logs:
-        await _run(script, tools, stall_terminate_after=4)
-    would_fire = [entry for entry in logs if entry.get("event") == PERCEPTION_STALL_SHADOW_EVENT]
-    assert [entry["turn"] for entry in would_fire] == [5]
-
-
-@pytest.mark.asyncio
-async def test_disabling_the_stall_guard_silences_its_measurement_streams_too() -> None:
-    contents = ["state-A", "state-B"] * 30
-    script = [[("observe", {})] for _ in range(60)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    tools = [_perception_tool("observe", contents), make_finish_tool()]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500, stall_terminate_after=None)
-    assert outcome.status == "completed"
-    events = {PERCEPTION_STALL_SHADOW_EVENT, PERCEPTION_STALL_SUPPRESSED_EVENT}
-    assert not [entry for entry in logs if entry.get("event") in events]
 
 
 @pytest.mark.asyncio
@@ -10598,7 +10058,7 @@ def _record_dump(logs: list[dict[str, Any]]) -> str:
 @pytest.mark.asyncio
 async def test_tool_call_record_carries_a_stable_action_key_hash_and_never_the_value() -> None:
     # Same (tool, canonical args) → same hash within a run; a changed arg → a different hash. This is
-    # what lets a Datadog query tell "the guard's key repeated N times" from "the text varied".
+    # what lets a Datadog query tell "the warning's key repeated N times" from "the text varied".
     calls: list[tuple[str, dict[str, Any]]] = []
     tools = [_recording_tool("type", calls), make_finish_tool()]
     script = [
@@ -10750,22 +10210,6 @@ async def test_observe_summary_cannot_shadow_the_attribution_fields() -> None:
 
 
 @pytest.mark.asyncio
-async def test_action_repeated_verdict_carries_the_key_hash_it_counted() -> None:
-    calls: list[tuple[str, dict[str, Any]]] = []
-    click = _recording_tool("click", calls)
-    click.billable = True
-    script = [[("click", {"selector": "#go"})] for _ in range(6)]
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script, [click, make_finish_tool()], action_nudge_after=2, action_terminate_after=3, telemetry_salt=_SALT
-        )
-    assert outcome.status == "terminated"
-    repeated = [e for e in logs if e["event"] == "taskv3 loop action repeated"][0]
-    finished = [e for e in logs if e["event"] == "taskv3 tool call finished"][0]
-    assert repeated["action_key_hash"] == finished["action_key_hash"]
-
-
-@pytest.mark.asyncio
 async def test_action_key_hash_differs_across_runs_without_an_injected_salt() -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
     script = [[("type", {"selector": "#city", "text": "x"})], [("finish", {"status": "completed", "reason": "ok"})]]
@@ -10804,53 +10248,6 @@ async def test_perception_records_carry_snapshot_digest_and_first_time_flag() ->
     assert _SECRET_TEXT not in dump and _SALT not in dump
 
 
-@pytest.mark.asyncio
-async def test_stall_firing_lines_carry_the_compared_digest_and_key_hash() -> None:
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("frozen " + _SECRET_TEXT)
-
-    probe = ToolSpec(name="get_html", description="g", parameters={}, handler=handler, compactable=True)
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": "#x"})] for _ in range(6)]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, [probe, make_finish_tool()], stall_terminate_after=4, telemetry_salt=_SALT)
-    assert outcome.status == "terminated"
-    stalled = [e for e in logs if e["event"] == "taskv3 loop perception stalled"][0]
-    finished = [e for e in logs if e["event"] == "taskv3 tool call finished"][0]
-    assert stalled["snapshot_digest"] == finished["snapshot_digest"]
-    assert stalled["action_key_hash"] == finished["action_key_hash"]
-    assert _SECRET_TEXT not in _record_dump(logs) and _SALT not in _record_dump(logs)
-
-
-@pytest.mark.asyncio
-async def test_shadow_and_suppressed_lines_carry_the_hash_fields() -> None:
-    async def handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("changed" if args.get("selector") == "#break" else "Select One")
-
-    probe = ToolSpec(name="get_html", description="g", parameters={}, handler=handler, compactable=True)
-    selectors = [f"#dd-{i}" for i in range(4)]
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("get_html", {"selector": s})] for s in selectors]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        await _run(
-            script, [probe, make_finish_tool()], stall_terminate_after=4, stall_nudge_after=2, telemetry_salt=_SALT
-        )
-    suppressed = [e for e in logs if e["event"] == PERCEPTION_STALL_SUPPRESSED_EVENT][0]
-    assert len(suppressed["snapshot_digest"]) == 16 and len(suppressed["action_key_hash"]) == 16
-
-    contents = ["state-A", "state-B"] * 10
-    script = [[("observe", {})] for _ in range(20)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        await _run(
-            script,
-            [_perception_tool("observe", contents), make_finish_tool()],
-            stall_terminate_after=4,
-            telemetry_salt=_SALT,
-        )
-    shadow = [e for e in logs if e["event"] == PERCEPTION_STALL_SHADOW_EVENT][0]
-    assert len(shadow["snapshot_digest"]) == 16 and len(shadow["action_key_hash"]) == 16
-
-
 def _replaced_node_observe(counter: int) -> str:
     # A node-replacing framework loses data-tv3 with each rebuilt node, so observe re-mints values
     # from the monotonic counter; every semantic byte below is frozen across calls.
@@ -10862,21 +10259,20 @@ def _replaced_node_observe(counter: int) -> str:
 
 
 @pytest.mark.asyncio
-async def test_marker_churn_on_a_frozen_page_still_trips_the_stall_guard_through_observe() -> None:
+async def test_marker_churn_on_a_frozen_page_is_still_warned_about_through_observe() -> None:
     # SKY-14658 Direction B mode 2: the re-minted marker values are the only bytes that change, so
     # byte-identity on the raw payload can never form a streak — the digest must be computed on
-    # marker-canonicalized content for the guard to do its primary job on a re-rendering page.
+    # marker-canonicalized content for the warning to reach a run on a re-rendering page.
     contents = [_replaced_node_observe(5 * i) for i in range(20)]
     script = [[("observe", {})] for _ in range(20)]
     script.append([("finish", {"status": "completed", "reason": "done"})])
     tools = [_perception_tool("observe", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
+    assert len(_stall_warnings(outcome)) == 1
 
 
 @pytest.mark.asyncio
-async def test_marker_churn_on_a_frozen_page_still_trips_the_stall_guard_through_get_html() -> None:
+async def test_marker_churn_on_a_frozen_page_is_still_warned_about_through_get_html() -> None:
     contents = [
         f'<form><input data-tv3="t{7 * i}" name="q"><button data-tv3="t{7 * i + 3}-2">Go</button></form>'
         for i in range(20)
@@ -10885,8 +10281,7 @@ async def test_marker_churn_on_a_frozen_page_still_trips_the_stall_guard_through
     script.append([("finish", {"status": "completed", "reason": "done"})])
     tools = [_perception_tool("get_html", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
+    assert len(_stall_warnings(outcome)) == 1
 
 
 @pytest.mark.asyncio
@@ -10899,14 +10294,14 @@ async def test_semantic_change_under_marker_churn_still_reads_as_progress() -> N
     tools = [_perception_tool("observe", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
-    assert outcome.guard != PERCEPTION_STALL_GUARD
+    assert _stall_warnings(outcome) == []
 
 
 def test_canonicalization_normalizes_the_ref_observe_addresses_by() -> None:
     # A framework that remounts its controls between readings gives each replacement a new ref, so a
-    # semantically frozen page renders a digest that differs only in those numbers. Hashed raw, the
-    # stall and revisit guards would read that as perpetual progress and let the run go to the token
-    # limit -- the same failure the minted-marker canonicalization below exists to prevent.
+    # semantically frozen page renders a digest that differs only in those numbers. Hashed raw, that
+    # reads as perpetual progress and the run is never warned that its page is unchanged -- the same
+    # failure the minted-marker canonicalization below exists to prevent.
     frozen_a = "url=x title='y' (2 interactive elements)\nref=1 input/text 'Email'\nref=2 button/submit 'Send'"
     frozen_b = "url=x title='y' (2 interactive elements)\nref=9 input/text 'Email'\nref=40 button/submit 'Send'"
     assert _canonical_perception_content(frozen_a, is_observe=True) == _canonical_perception_content(
@@ -10914,8 +10309,8 @@ def test_canonicalization_normalizes_the_ref_observe_addresses_by() -> None:
     )
     # A remount is not the only way the number moves: the carry map is rebuilt from the latest
     # reading, so an element that drops out of one reading and comes back in the next -- a panel
-    # toggled shut and open again, the shape this guard's oscillation arm exists for -- is issued a
-    # fresh ref although its node was never replaced. Same digest, so the same canonical form.
+    # toggled shut and open again -- is issued a fresh ref although its node was never replaced. Same
+    # digest, so the same canonical form.
     toggled = "url=x title='y' (2 interactive elements)\nref=118 input/text 'Email'\nref=4 button/submit 'Send'"
     assert _canonical_perception_content(frozen_a, is_observe=True) == _canonical_perception_content(
         toggled, is_observe=True
@@ -10927,7 +10322,7 @@ def test_canonicalization_normalizes_the_ref_observe_addresses_by() -> None:
     )
     # The measured case this scoping exists for: get_html returns page-authored bytes, and two bodies
     # differing only in a line the PAGE wrote as `ref=<digits>` must stay two states. Canonicalizing
-    # those together hands the stall and revisit guards one digest for two different pages.
+    # those together gives two different pages one digest.
     page_bytes = "<div>order</div>\nref=100234 pending\n<div>total</div>"
     other_bytes = "<div>order</div>\nref=778991 pending\n<div>total</div>"
     assert _canonical_perception_content(page_bytes) != _canonical_perception_content(other_bytes)
@@ -10966,8 +10361,7 @@ async def test_a_marker_cut_open_by_the_get_html_truncation_does_not_leak_churn(
     script.append([("finish", {"status": "completed", "reason": "done"})])
     tools = [_perception_tool("get_html", contents), make_finish_tool()]
     outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
+    assert len(_stall_warnings(outcome)) == 1
 
 
 def test_canonicalization_covers_a_marker_fragment_left_open_at_the_tail() -> None:
@@ -11457,7 +10851,7 @@ async def test_staged_download_stays_excluded_for_the_rest_of_the_run() -> None:
 
 def _cycling_observe(name: str, period: int) -> ToolSpec:
     """Observe fake whose content REPEATS with the given period: call i returns state (i % period).
-    A period longer than PERCEPTION_RING is invisible to the ring-bounded revisit guards, which is
+    A period longer than PERCEPTION_RING is invisible to the ring-bounded revisit check, which is
     the detection limit the run-scoped memory exists to lift."""
     calls = {"n": 0}
 
@@ -11473,7 +10867,7 @@ def _cycling_observe(name: str, period: int) -> ToolSpec:
 
 def _form_observe(name: str, invalid_seq: list[int]) -> ToolSpec:
     """Observe fake: call i returns UNIQUE content plus summary.invalid_fields=invalid_seq[i] (last
-    value repeats). Unique content each call keeps the perception-stall / oscillation guards from
+    value repeats). Unique content each call keeps the unchanged-page warning and the revisit check from
     firing, isolating the net-progress ledger as the only thing under test."""
     calls = {"n": 0}
 
@@ -11491,8 +10885,8 @@ def _form_observe(name: str, invalid_seq: list[int]) -> ToolSpec:
 @pytest.mark.asyncio
 async def test_progress_ledger_shadow_fires_on_varied_action_zero_net_progress() -> None:
     # SKY-14998 shape: varied actions (a fresh selector every turn) against a form whose invalid-field
-    # count never improves. Each observe differs and each click's args differ, so NONE of the three
-    # repetition guards trip — yet net progress is zero, so the ledger shadow-fires (and only shadows:
+    # count never improves. Each observe differs and each click's args differ, so no repeat
+    # or unchanged-page warning fires — yet net progress is zero, so the ledger shadow-fires (and only shadows:
     # the run is not terminated).
     rounds = 10
     clicks: list[tuple[str, dict[str, Any]]] = []
@@ -11507,8 +10901,7 @@ async def test_progress_ledger_shadow_fires_on_varied_action_zero_net_progress()
     assert fires[0]["actions"] >= PROGRESS_LEDGER_WINDOW
     assert fires[0]["invalid_fields"] == 3
     assert outcome.status == "completed"
-    assert outcome.guard != PERCEPTION_STALL_GUARD
-    assert outcome.guard != ACTION_LOOP_GUARD
+    assert outcome.guard is None
 
 
 @pytest.mark.asyncio
@@ -11568,7 +10961,7 @@ async def test_progress_ledger_silent_across_a_click_driven_multipage_form() -> 
 async def test_progress_ledger_silent_when_downloads_keep_landing() -> None:
     # A "download next file" flow on a formful page clicks the same control many times against a page
     # whose invalid_fields never moves, but each click lands a download — hard progress that resets
-    # the window, so the ledger stays silent (mirrors the action-loop guard's download exemption).
+    # the window, so the ledger stays silent (mirrors the repeat count's download exemption).
     rounds = 15
     dl: list[tuple[str, dict[str, Any]]] = []
     tools = [
@@ -11667,8 +11060,7 @@ async def test_progress_ledger_silent_on_url_stable_spa_advance() -> None:
         outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
     assert outcome.status == "completed"
     assert not [e for e in logs if e.get("event") == PROGRESS_LEDGER_SHADOW_EVENT]
-    assert outcome.guard != PERCEPTION_STALL_GUARD
-    assert outcome.guard != ACTION_LOOP_GUARD
+    assert outcome.guard is None
 
 
 @pytest.mark.asyncio
@@ -11717,7 +11109,7 @@ async def test_ledger_fields_ride_the_terminal_telemetry_for_a_form_run() -> Non
 async def test_revisit_memory_sees_a_cycle_longer_than_the_perception_ring() -> None:
     # The detection limit this exists to lift: PERCEPTION_RING is 8, and its own comment says that
     # length IS the longest oscillation period that can be recognised. A run cycling with period 12
-    # returns to states the ring has already evicted, so every ring-bounded guard is structurally
+    # returns to states the ring has already evicted, so every ring-bounded check is structurally
     # blind to it. The run-scoped memory is not.
     period = PERCEPTION_RING + 4
     rounds = period * PERCEPTION_REVISIT_LOG_AFTER + period
@@ -11926,115 +11318,6 @@ async def test_peak_page_state_stall_is_omitted_with_no_sampler_and_an_explicit_
     assert judged_samples, judged_samples
     watched = outcome.telemetry.log_fields()
     assert watched["peak_page_state_stall_rounds"] == 0, watched
-
-
-@pytest.mark.asyncio
-async def test_telemetry_carries_the_run_peak_probe_revisits_not_just_the_shadow_crossing() -> None:
-    # probe_revisits is computed every snapshot but only ever logged once a probe crosses
-    # stall_terminate_after, so production carries a firing indicator at that one threshold and no
-    # distribution below it. Nothing can pick a different threshold from that. The run peak is the
-    # instrument: it is defined for every run that took a snapshot, whatever the probe reached.
-    contents = ["state-A", "state-B"] * 10
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("observe", {})] for _ in range(20)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    with capture_logs() as logs:
-        outcome, _ = await _run(
-            script,
-            [_perception_tool("observe", contents), make_finish_tool()],
-            stall_terminate_after=4,
-            max_turns=200,
-            max_tool_calls=500,
-        )
-
-    fields = outcome.telemetry.log_fields()
-    shadow = [e for e in logs if e["event"] == PERCEPTION_STALL_SHADOW_EVENT]
-    assert shadow, "the toggling probe must cross the shadow threshold, or this pins nothing"
-    # The peak has to be at least what the shadow saw: the shadow reports its FIRST crossing and
-    # then latches, so a peak that trailed it would be reporting less than we already log today.
-    assert fields["peak_probe_revisits"] >= max(e["snapshots"] for e in shadow), (fields, shadow)
-
-
-@pytest.mark.asyncio
-async def test_peak_probe_revisits_is_omitted_with_no_snapshot_and_an_explicit_zero_with_one() -> None:
-    # Absent and 0 are different readings, and 0 is the answer a threshold sweep would most like to
-    # trust. A run that never took a perception snapshot never gave the probe a chance; a run that
-    # took snapshots and never revisited a state is a real measurement of no looping.
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("finish", {"status": "completed", "reason": "done"})]]
-    outcome, _ = await _run(script, [make_finish_tool()])
-    assert "peak_probe_revisits" not in outcome.telemetry.log_fields(), outcome.telemetry.log_fields()
-
-    # Positive control for the absence above: the same assertion on a run that DID re-read a probe
-    # finds the key, so its absence is a measured absence and not a field that never ships.
-    moving = [f"state-{i}" for i in range(6)]
-    script = [[("observe", {})] for _ in range(6)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, _ = await _run(
-        script, [_perception_tool("observe", moving), make_finish_tool()], max_turns=200, max_tool_calls=500
-    )
-    fields = outcome.telemetry.log_fields()
-    assert fields["peak_probe_revisits"] == 0, fields
-
-    # A first look at a probe key has nothing to return to, so a run of one-shot probes never gave
-    # the counter a chance and must read absent, not 0 — otherwise a "% of runs below any threshold"
-    # statistic silently counts runs the metric was never defined on.
-    script = [[("observe", {"q": i})] for i in range(5)]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, _ = await _run(
-        script,
-        [_perception_tool("observe", [f"one-shot-{i}" for i in range(5)]), make_finish_tool()],
-        max_turns=200,
-        max_tool_calls=500,
-    )
-    assert "peak_probe_revisits" not in outcome.telemetry.log_fields(), outcome.telemetry.log_fields()
-
-
-@pytest.mark.asyncio
-async def test_peak_probe_revisits_survives_the_ledger_reset_a_navigation_performs() -> None:
-    # reset() runs on every reload and revisit-navigation, and it clears the streaks by design. The
-    # run-level counters must NOT go with them: adding them to reset() is a tidy-up someone will
-    # reach for, and it would silently turn this into a peak-since-last-navigation.
-    async def nav_handler(args: dict[str, Any]) -> ToolResult:
-        return ToolResult.ok("navigated", data={"page_state_changed": True, "nav_revisit": True})
-
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
-    # Toggle to build a peak, hop back onto known territory (which resets the ledger), then look at
-    # a fresh page that never repeats. Only the pre-navigation peak can satisfy the assertion.
-    contents = ["state-A", "state-B"] * 6 + [f"after-nav-{i}" for i in range(4)]
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("observe", {})] for _ in range(12)]
-    script.append([("navigate", {"url": "https://example.test/apply"})])
-    script.extend([[("observe", {})] for _ in range(4)])
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, _ = await _run(
-        script,
-        [_perception_tool("observe", contents), navigate, make_finish_tool()],
-        max_turns=200,
-        max_tool_calls=500,
-    )
-
-    assert outcome.status == "completed"
-    fields = outcome.telemetry.log_fields()
-    assert fields["peak_probe_revisits"] >= 4, fields
-
-
-@pytest.mark.asyncio
-async def test_peak_probe_revisits_survives_a_probe_that_recovers_before_the_run_ends() -> None:
-    # The load-bearing case for any peak: revisits climb while a control toggles, then reset to 0 the
-    # moment the probe returns genuinely new content. A field that reported the LAST read would say
-    # this run never looped, and a threshold picked off that would be tuned on recovered runs.
-    contents = ["state-A", "state-B"] * 6 + [f"fresh-{i}" for i in range(8)]
-    script: list[list[tuple[str, dict[str, Any]]]] = [[("observe", {})] for _ in range(len(contents))]
-    script.append([("finish", {"status": "completed", "reason": "done"})])
-    outcome, _ = await _run(
-        script, [_perception_tool("observe", contents), make_finish_tool()], max_turns=200, max_tool_calls=500
-    )
-
-    assert outcome.status == "completed"
-    fields = outcome.telemetry.log_fields()
-    # The toggle phase alone reaches well past 4; the eight fresh states then drive the live counter
-    # back to 0, so anything reporting the end state reads 0 here.
-    assert fields["peak_probe_revisits"] >= 4, fields
 
 
 @pytest.mark.asyncio
@@ -12933,9 +12216,9 @@ async def test_refresh_reload_is_recorded_in_the_action_round() -> None:
 
 
 @pytest.mark.asyncio
-async def test_refresh_signal_outranks_the_action_loop_guard_on_the_same_call() -> None:
-    # The repeat that would end the run is the page-level handler's cue to reload; the reload
-    # re-baselines the repeat ledger, so the run continues instead of terminating.
+async def test_refresh_clears_the_repeat_count_on_the_call_that_made_the_warning_due() -> None:
+    # The repeat that makes the warning due is also the page-level handler's cue to reload; the reload
+    # re-baselines the repeat ledger, so the model is not warned about the page it replaced.
     reload_calls: list[None] = []
 
     async def reload_page() -> None:
@@ -12945,7 +12228,7 @@ async def test_refresh_signal_outranks_the_action_loop_guard_on_the_same_call() 
 
     async def click_handler(args: dict[str, Any]) -> ToolResult:
         click_calls.append(("click", args))
-        if len(click_calls) == 2:
+        if len(click_calls) == ACTION_LOOP_NUDGE_AFTER:
             skyvern_context.current().refresh_working_page = True
         return ToolResult.ok("clicked")
 
@@ -12953,8 +12236,7 @@ async def test_refresh_signal_outranks_the_action_loop_guard_on_the_same_call() 
         name="click", description="click", parameters={"type": "object"}, handler=click_handler, billable=True
     )
     script: list[list[tuple[str, dict[str, Any]]]] = [
-        [("click", {"selector": "#submit"})],
-        [("click", {"selector": "#submit"})],
+        *([("click", {"selector": "#submit"})] for _ in range(ACTION_LOOP_NUDGE_AFTER + 2)),
         [("finish", {"status": "completed", "reason": "done"})],
     ]
 
@@ -12965,21 +12247,20 @@ async def test_refresh_signal_outranks_the_action_loop_guard_on_the_same_call() 
             script,
             [click, make_finish_tool()],
             reload_page=reload_page,
-            action_terminate_after=2,
-            action_nudge_after=None,
         )
     finally:
         skyvern_context.reset()
 
     assert outcome.status == "completed"
     assert reload_calls == [None]
-    assert len(click_calls) == 2
+    assert len(click_calls) == ACTION_LOOP_NUDGE_AFTER + 2
+    assert _repeat_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
-async def test_refresh_resets_the_perception_stall_streak() -> None:
-    # Two identical observes before the reload and one after: the post-reload read is a new baseline,
-    # not the third of a streak that would end the run.
+async def test_refresh_resets_the_unchanged_page_streak() -> None:
+    # Each side of the reload stays one identical observe short of the warning: the post-reload read is a
+    # new baseline, not the continuation of the old streak.
     async def reload_page() -> None:
         return None
 
@@ -12991,10 +12272,9 @@ async def test_refresh_resets_the_perception_stall_streak() -> None:
     )
     click_calls: list[tuple[str, dict[str, Any]]] = []
     script: list[list[tuple[str, dict[str, Any]]]] = [
-        [("observe", {})],
-        [("observe", {})],
+        *([("observe", {})] for _ in range(PERCEPTION_STALL_NUDGE_AFTER - 1)),
         [("click", {"selector": "#retry"})],
-        [("observe", {})],
+        *([("observe", {})] for _ in range(PERCEPTION_STALL_NUDGE_AFTER - 1)),
         [("finish", {"status": "completed", "reason": "done"})],
     ]
 
@@ -13005,12 +12285,12 @@ async def test_refresh_resets_the_perception_stall_streak() -> None:
             script,
             [observe, _refresh_signaling_click(click_calls), make_finish_tool()],
             reload_page=reload_page,
-            stall_terminate_after=3,
         )
     finally:
         skyvern_context.reset()
 
     assert outcome.status == "completed"
+    assert _stall_warnings(outcome) == []
 
 
 @pytest.mark.asyncio
@@ -13134,61 +12414,6 @@ async def test_pending_refresh_is_consumed_before_the_pre_action_hook() -> None:
     assert hook_calls == [] and click_calls == []
 
 
-@pytest.mark.asyncio
-async def test_model_only_perception_stall_still_terminates_at_the_configured_threshold() -> None:
-    # A run stuck re-reading an identical digest must terminate once the streak crosses the
-    # configured threshold.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"page_transitioned": True}),
-        _perception_tool("observe", "url=x FROZEN (1 interactive elements)"),
-        make_finish_tool(),
-    ]
-    script = [[("click", {"selector": f"#btn{i}"}), ("observe", {})] for i in range(10)]
-    outcome, _ = await _run(script, tools, stall_terminate_after=4, max_turns=30)
-
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert len(clicks) < 10
-
-
-@pytest.mark.asyncio
-async def test_model_observe_perception_stall_still_terminates_the_same_digest_sequence() -> None:
-    # Same identical-digest shape as above, over a longer run: the streak must keep terminating
-    # rather than being diluted by the extra rounds.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"page_transitioned": True}),
-        _perception_tool("observe", "url=x FROZEN (1 interactive elements)"),
-        make_finish_tool(),
-    ]
-    script = [[("click", {"selector": f"#btn{i}"}), ("observe", {})] for i in range(20)]
-    outcome, caller = await _run(script, tools, max_turns=30, max_tool_calls=200)
-
-    assert outcome.status == "terminated"
-    assert outcome.guard == PERCEPTION_STALL_GUARD
-    assert len(clicks) < 20  # bounded well below the full script
-    assert caller.calls <= 20
-
-
-@pytest.mark.asyncio
-async def test_model_observe_repeated_identical_snapshots_arms_perception_stall_imminent() -> None:
-    # Approaching the stall threshold must arm perception_stall_imminent, which suppresses the
-    # failure-evidence retry gate for a later submit failure.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"page_transitioned": True}),
-        _perception_tool("observe", "url=x FROZEN (1 interactive elements)"),
-        make_finish_tool(),
-    ]
-    script = [[("click", {"selector": f"#btn{i}"}), ("observe", {})] for i in range(20)]
-    activity = ActivityRecency()
-    outcome, _ = await _run(script, tools, activity=activity, max_turns=30, max_tool_calls=200)
-
-    assert outcome.status == "terminated"
-    assert activity.perception_stall_imminent is True
-
-
 class _ParamRejectingCaller(_ScriptedCaller):
     """Rejects any call carrying `param`, as a provider that does not accept it would."""
 
@@ -13264,7 +12489,7 @@ def _error_billable_tool(name: str, sink: list[tuple[str, dict[str, Any]]]) -> T
 
 @pytest.mark.asyncio
 async def test_canonical_loop_event_fires_on_varying_args_same_target() -> None:
-    # The class the incumbent action-loop key (tool+args) provably missed in prod: one selector
+    # The class the repeat count's key (tool+args) provably missed in prod: one selector
     # touched repeatedly with DIFFERENT args/tools, every touch refused, page unchanged. The
     # canonical tracker keys on the target and must emit its log-only event; the incumbent must NOT
     # have terminated (its exact-args streak never forms), which is the superset demonstration.
@@ -13777,79 +13002,17 @@ async def test_the_finish_schema_offers_no_error_code() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_cycling_page_still_accumulates_the_action_repeat_count() -> None:
-    # SKY-14998, and the reason _perception_stall_check's two ring-membership reads are coupled.
-    # A page that CYCLES between two states moves on every probe, so `snap.progressed` holds every
-    # round; if a progressed snapshot cleared the action-repeat guard unconditionally, the action
-    # DRIVING the oscillation would reset its own counter forever and never trip the cap. What
-    # stops that is the ring: a return to content this probe has already seen is not new ground.
-    #
-    # This is the positive control for that coupling. Relaxing the ring test that gates the clear
-    # (making the clear unconditional) leaves this test's cycle looking like progress every round,
-    # the click count never reaches the threshold, and the run dies of budget instead -- so the two
-    # assertions below both flip.
-    rounds = 40
-    # Two states, alternating: every probe differs from the one before it, and every probe after the
-    # first two is a return to a state already in this probe's ring.
-    cycle = ["<div>panel open</div>", "<div>panel shut</div>"] * rounds
-    script: list[list[tuple[str, dict[str, Any]]]] = []
-    for _ in range(rounds):
-        script.append([("click", {"selector": "#toggle"})])
-        script.append([("get_html", {"selector": "#panel"})])
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), _perception_tool("get_html", cycle), make_finish_tool()]
-
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-
-    assert outcome.guard == ACTION_LOOP_GUARD
-    assert len(clicks) < rounds  # the cap landed rather than the run burning its whole budget
-
-
-@pytest.mark.asyncio
-async def test_one_batch_of_identical_clicks_is_never_an_action_loop() -> None:
-    # The action-loop verdict is guarded by TWO reads that have to hold together: the streak must
-    # span more than one turn, AND its warning must already have been delivered. This is the
-    # positive control for the first read. The system prompt commands batching identical clicks
-    # (steppers, arrows), so a single turn can legitimately emit the whole threshold in one batch --
-    # the model has had no feedback to act on yet, and cutting it off mid-batch would punish the
-    # batching the prompt asked for. With no nudge configured the second read is vacuously true, so
-    # only `first_turn < turns` stands between this run and a wrong verdict.
-    terminate_after, batched = 5, 8  # the batch deliberately overruns the threshold
-    script = [[("click", {"selector": "#next"})] * batched, [("finish", {"status": "completed"})]]
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), make_finish_tool()]
-
-    outcome, _ = await _run(
-        script, tools, max_turns=10, action_nudge_after=None, action_terminate_after=terminate_after
-    )
-
-    assert outcome.status == "completed"
-    # Both assertions have to move under the relaxation: a mid-batch verdict lands at the 5th click,
-    # so the count would read 5. A batch sized AT the threshold could not have shown that.
-    assert len(clicks) == batched
-
-
-@pytest.mark.asyncio
-async def test_the_action_loop_verdict_never_lands_before_its_warning_was_delivered() -> None:
-    # Positive control for the second of the two coupled reads. A nudge that is merely DUE is not a
-    # nudge the model has seen: it is delivered at the end of the turn, so a streak that crosses the
-    # nudge threshold and the terminate threshold inside the same batch has been warned zero times.
-    # Terminating there would deliver a verdict the model never had a chance to act on, which is the
-    # whole reason the verdict is gated on the delivered-warning set rather than on the counter.
-    nudge_after, terminate_after = 4, 6
+async def test_late_request_answers_reach_the_model_beside_a_repeat_warning() -> None:
+    # Request answers that arrive during the warned batch, then during a turn with no tool call, still reach the model
+    # before its finish.
     script = [
-        [("click", {"selector": "#next"})] * 3,  # turn 0: counter reaches 3, below the nudge
-        # turn 1 crosses BOTH thresholds inside one batch, and keeps going past the second, so a
-        # verdict landing at the 6th click is visible as a short count rather than hidden by a batch
-        # that happened to end there anyway.
+        [("click", {"selector": "#next"})] * 3,
         [("click", {"selector": "#next"})] * 5,
         [],
         [("finish", {"status": "completed"})],
     ]
     clicks: list[tuple[str, dict[str, Any]]] = []
     tools = [_billable_tool("click", clicks), make_finish_tool()]
-    # Request answers that arrive during the nudged batch, then during a turn with no tool call, still reach the model
-    # before its finish.
     late = {3: "POST answered 422 after 0.4 s", 4: "POST answered 409 after 2.1 s"}
     drains: list[int] = []
 
@@ -13862,13 +13025,13 @@ async def test_the_action_loop_verdict_never_lands_before_its_warning_was_delive
         script,
         tools,
         max_turns=10,
-        action_nudge_after=nudge_after,
-        action_terminate_after=terminate_after,
+        action_nudge_after=4,
         late_request_lines=late_request_lines,
     )
 
-    assert outcome.guard != ACTION_LOOP_GUARD
+    assert outcome.status == "completed"
     assert len(clicks) == 8
+    assert len(_repeat_warnings(outcome)) == 1
     history = caller.message_history
     # On messages of their own, which no read store entry can rebuild without them.
     for line in late.values():
@@ -14323,7 +13486,7 @@ async def test_the_answer_audit_ends_a_run_it_keeps_holding_with_a_verdict_namin
         make_finish_tool(),
     ]
     apply_answer_basis_audit(tools, _FlagsEverything())
-    # A different control each turn, so the repeated-action guard never fires first.
+    # A different control each turn, so no repeat count builds.
     submits = [[("click", {"selector": f"#next{i}"})] for i in range(ANSWER_BASIS_MAX_HOLDS + 1)]
     script = [
         [("type", {"selector": "#auth", "text": "Yes"})],
@@ -15089,7 +14252,7 @@ async def test_loop_marks_a_re_read_only_when_no_newer_read_with_its_label_is_sh
 async def test_loop_never_marks_a_re_read_whose_bytes_changed() -> None:
     # A marker is sound only on BYTE equality of what this call returned with a body still shown. Here
     # the page re-mints the engine's own marker attribute between reads: the canonical digest (which folds
-    # it for the stall guard) is unchanged, but the attribute is what the model addresses the element by,
+    # it for the unchanged-page warning) is unchanged, but the attribute is what the model addresses the element by,
     # so "same as before" would hand it a dead selector.
     state = {"mint": 1}
 
@@ -15334,11 +14497,9 @@ async def test_loop_retention_window_does_not_widen_observe() -> None:
 
 
 def test_canonicalization_drops_a_windowed_reads_own_cut_notice_and_head_fragment() -> None:
-    # SKY-16330. A windowed read's digest must depend on the WINDOW, not on the rest of the document.
-    # The cut notice carries the document's total size, which moves when bytes outside the window
-    # change; an offset window can also open on a marker fragment the tail patterns cannot see.
-    # Either one left in would make a frozen window read as fresh ground on every look, which is how
-    # a page that has stopped responding hides from the perception-stall guard.
+    # A windowed read's digest must depend on the WINDOW, but its cut notice carries the document's total size and an
+    # offset window can open on a marker fragment. Either one left in makes a frozen window read as fresh on every look,
+    # which hides it from the unchanged-page warning.
     from skyvern.forge.taskv3.loop import _canonical_perception_content
 
     frozen = "<div>frozen body</div>"
@@ -15418,14 +14579,10 @@ def test_declared_args_key_ignores_what_the_spec_does_not_declare() -> None:
 
 @pytest.mark.asyncio
 async def test_rendered_text_never_folds_a_head_however_far_into_the_page_it_starts() -> None:
-    # Rendered text carries no start tags of the page's own, so nothing in it is ever a marker of
-    # ours — at ANY offset. Folding its head can only fold REAL visible text, and this is what that
-    # costs: a page whose leading identifier is genuinely changing digests identically every read,
-    # the perception-stall guard sees a frozen page, and it TERMINATES a run still making progress.
-    #
-    # Asserted through the guard rather than by calling the canonicalizer, because the canonicalizer
-    # defaults to not folding — a direct call would pass whatever the loop decides and prove nothing.
-    reads = PERCEPTION_STALL_TERMINATE_AFTER + 3
+    # Rendered text carries no marker of ours at ANY offset, so folding its head hides real changing text and tells a
+    # progressing run its page is unchanged. Asserted through the warning, because the canonicalizer defaults to not
+    # folding and a direct call would pass whatever the loop decides.
+    reads = PERCEPTION_STALL_NUDGE_AFTER + 3
 
     async def handler(args: dict[str, Any]) -> ToolResult:
         handler.n += 1  # type: ignore[attr-defined]
@@ -15447,17 +14604,13 @@ async def test_rendered_text_never_folds_a_head_however_far_into_the_page_it_sta
     script.append([("finish", {"status": "completed", "reason": "ok"})])
     outcome, _ = await _run(script, [spec, make_finish_tool()], max_turns=reads + 5, max_tool_calls=reads + 5)
 
-    assert outcome.guard != PERCEPTION_STALL_GUARD, outcome.reason
+    assert _stall_warnings(outcome) == []
     assert outcome.status == "completed", (outcome.status, outcome.reason)
 
 
 def test_a_marker_head_is_folded_by_its_reported_length_not_by_its_shape() -> None:
-    # Every prefix of the marker attribute is also legal page text — `123"`, `t123"`, `="t123"` — so
-    # nothing about a fragment's SHAPE distinguishes a marker the cut opened from a page that merely
-    # starts that way. Folding page text that genuinely differs makes it read as frozen, and the
-    # perception-stall guard TERMINATES on that, ending a run that was progressing.
-    #
-    # The tool reports the exact length it cut open, so the fold needs no recognition at all.
+    # Every prefix of the marker attribute is also legal page text, so a fold by shape makes changing page text read as
+    # frozen. The tool reports the exact length it cut open, so the fold needs no recognition at all.
     from skyvern.forge.taskv3.loop import _canonical_perception_content as canon
 
     for a, b in (('123" items', '456" items'), ('t123" items', 't456" items'), ('="t1" x', '="t9" x')):
@@ -15473,16 +14626,11 @@ def test_a_marker_head_is_folded_by_its_reported_length_not_by_its_shape() -> No
 
 
 @pytest.mark.asyncio
-async def test_page_authored_notice_shaped_text_never_folds_into_a_frozen_verdict() -> None:
-    # The cut notice is folded out of the digest because it carries the document's TOTAL, which moves
-    # when bytes OUTSIDE the window change. Folded unconditionally that also reaches page-authored
-    # text that merely LOOKS like a notice — in `observe` and `look` as well as inside a `get_html`
-    # window — and a page whose notice-shaped numbers are genuinely changing then digests identically
-    # on every read. The stall guard reads that as frozen and TERMINATES a run still making progress.
-    #
-    # Asserted through the guard, not against the canonicalizer: a direct call passes whatever the
-    # loop decides to hand it and would go green under the broken version.
-    reads = PERCEPTION_STALL_TERMINATE_AFTER + 3
+async def test_page_authored_notice_shaped_text_never_reads_as_an_unchanged_page() -> None:
+    # The cut notice is folded out of the digest; folding page text that merely LOOKS like one tells a progressing run
+    # its page is unchanged. Asserted through the warning, because a direct canonicalizer call passes whatever the loop
+    # decides to hand it.
+    reads = PERCEPTION_STALL_NUDGE_AFTER + 3
 
     async def handler(_args: dict[str, Any]) -> ToolResult:
         handler.n += 1  # type: ignore[attr-defined]
@@ -15499,7 +14647,7 @@ async def test_page_authored_notice_shaped_text_never_folds_into_a_frozen_verdic
     script.append([("finish", {"status": "completed", "reason": "ok"})])
     outcome, _ = await _run(script, [spec, make_finish_tool()], max_turns=reads + 5, max_tool_calls=reads + 5)
 
-    assert outcome.guard != PERCEPTION_STALL_GUARD, outcome.reason
+    assert _stall_warnings(outcome) == []
     assert outcome.status == "completed", (outcome.status, outcome.reason)
 
 
@@ -16015,10 +15163,7 @@ async def test_a_login_identifier_is_bound_when_the_run_cannot_name_its_identifi
 # machine class it used to prefix onto that sentence carried on the outcome instead.
 
 _INTERNAL_VERDICT_TOKENS = (
-    PERCEPTION_STALL_GUARD,
-    ACTION_LOOP_GUARD,
     PAGE_REFRESH_EXHAUSTED_GUARD,
-    PAGE_STATE_STALL_GUARD,
     "data-tv3",
     "get_html",
     "select_option",
@@ -16029,92 +15174,19 @@ _INTERNAL_VERDICT_TOKENS = (
 )
 
 
-def _assert_customer_facing_verdict(
-    outcome: Any, *, guard: str, names: str | None = None, hides: tuple[str, ...] = ()
-) -> None:
+def _assert_customer_facing_verdict(outcome: LoopOutcome, *, guard: str, names: str) -> None:
     """The verdict contract: the class on the outcome, and a sentence carrying no facet prefix, no
     internal vocabulary, and nothing the customer cannot locate on their own page."""
     assert outcome.status == "terminated"
     assert outcome.guard == guard
     reason = outcome.reason
-    # A machine prefix is a first token ending in a colon ("perception_stall: ..."); a colon later in
+    # A machine prefix is a first token ending in a colon ("page_refresh_exhausted: ..."); a colon later in
     # the sentence is ordinary punctuation.
     assert not reason.split(" ", 1)[0].endswith(":"), reason
     assert reason[0].isupper() and reason.endswith("."), reason
-    for token in _INTERNAL_VERDICT_TOKENS + hides:
+    for token in _INTERNAL_VERDICT_TOKENS:
         assert token not in reason, (token, reason)
-    if names is not None:
-        assert names in reason, (names, reason)
-
-
-@pytest.mark.asyncio
-async def test_perception_stall_verdict_is_a_customer_sentence_about_the_page() -> None:
-    script = [[("observe", {})] for _ in range(20)]
-    tools = [_perception_tool("observe", "url=x frozen"), make_finish_tool()]
-    outcome, _ = await _run(script, tools, max_turns=200, max_tool_calls=500)
-
-    _assert_customer_facing_verdict(outcome, guard=PERCEPTION_STALL_GUARD, names="page", hides=("observe",))
-    # The streak length is the threshold by construction, so printing it publishes the threshold —
-    # the standard `_budget_exhausted_reason` already holds for the cap literal.
-    assert not any(ch.isdigit() for ch in outcome.reason), outcome.reason
-
-
-@pytest.mark.asyncio
-async def test_action_loop_verdict_names_a_control_the_customer_can_find() -> None:
-    # The audited leak: the verdict named `[data-tv3="t223"]` — v3 stamps that marker on the page
-    # itself, so it matches nothing in the customer's markup and points at an element they cannot
-    # locate. The control's own accessible name is what they can.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    data = {"target_label": "Continue", "target_kind": "button", "target_shown_text": "Next step"}
-    tools = [
-        _billable_tool("click", clicks, data=data),
-        _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(),
-    ]
-    skyvern_context.set(SkyvernContext(task_id="tsk_action_loop_target"))
-    outcome, _ = await _run(
-        _resubmit_script(12), tools, max_turns=200, max_tool_calls=500, label_secret_values=lambda: ()
-    )
-
-    _assert_customer_facing_verdict(
-        outcome,
-        guard=ACTION_LOOP_GUARD,
-        names='the "Next step" button (labeled "Continue")',
-        hides=("#submit", "[data-tv3"),
-    )
-
-
-@pytest.mark.asyncio
-async def test_action_loop_verdict_falls_to_the_kind_floor_with_no_run_context() -> None:
-    # The run's codes are minted into the context as the run goes, so half the set a page-supplied name
-    # is checked against lives there. No context is not "check the other half" -- it is the same
-    # unchecked state as a missing resolver, and it floors the verdict the same way.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"target_label": "Continue", "target_kind": "button"}),
-        _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(),
-    ]
-    outcome, _ = await _run(
-        _resubmit_script(12), tools, max_turns=200, max_tool_calls=500, label_secret_values=lambda: ()
-    )
-
-    _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, names="a button", hides=("Continue",))
-    assert not any(ch.isdigit() for ch in outcome.reason), outcome.reason
-    # Model-facing text is untouched: the nudge still names the selector the model addressed.
-    nudges = [m for m in outcome.messages if m.get("role") == "user" and "#submit" in str(m.get("content"))]
-    assert len(nudges) == 1
-
-
-@pytest.mark.asyncio
-async def test_action_loop_verdict_names_no_control_when_the_call_reported_none() -> None:
-    # A repeated call that reported no element name (a failed dispatch reports none) must still read as a
-    # sentence, and must not fall back to the selector it was given.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), _perception_tool("observe", _REJECTION_OBSERVE), make_finish_tool()]
-    outcome, _ = await _run(_resubmit_script(12), tools, max_turns=200, max_tool_calls=500)
-
-    _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, hides=("#submit",))
+    assert names in reason, (names, reason)
 
 
 @pytest.mark.asyncio
@@ -16137,77 +15209,6 @@ async def test_page_refresh_exhausted_verdict_is_a_customer_sentence_about_the_p
     _assert_customer_facing_verdict(outcome, guard=PAGE_REFRESH_EXHAUSTED_GUARD, names="page")
     # The reload count is the cap plus one by construction; it belongs on the guard's log line.
     assert not any(ch.isdigit() for ch in outcome.reason), outcome.reason
-
-
-@pytest.mark.asyncio
-async def test_action_loop_verdict_drops_a_control_name_that_touches_a_run_secret() -> None:
-    # A page-supplied accessible name can BE a registered run parameter ("Continue as <username>"), and
-    # the whole-value redaction downstream of this field cannot save it: the name has already been
-    # reshaped (whitespace collapsed, quotes swapped) by the time it is composed, which is exactly why a
-    # touched name is DROPPED rather than scrubbed. The registry lives with the caller, so the loop gets
-    # it as a resolver read at verdict time; the kind floor that remains carries no page text.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"target_label": "Continue as swordfish", "target_kind": "button"}),
-        _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(),
-    ]
-    outcome, _ = await _run(
-        _resubmit_script(12),
-        tools,
-        max_turns=200,
-        max_tool_calls=500,
-        label_secret_values=lambda: {"swordfish"},
-    )
-
-    _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, names="a button", hides=("swordfish", "Continue"))
-
-
-@pytest.mark.asyncio
-async def test_action_loop_verdict_drops_a_control_name_carrying_a_short_runtime_code() -> None:
-    # A code minted this turn reaches the verdict only through the live, UNFLOORED read of the run's
-    # runtime secrets: the resolver's own view drops a numeric value shorter than six characters, and the
-    # label's shape filter only rejects runs of four or more digits -- so a three-character code on the
-    # page ("Continue as K7x") is the case neither of those covers.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"target_label": "Continue as K7x", "target_kind": "button"}),
-        _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(),
-    ]
-    skyvern_context.set(SkyvernContext(task_id="tsk_short_code_verdict", runtime_secret_values={"K7x"}))
-    try:
-        outcome, _ = await _run(
-            _resubmit_script(12),
-            tools,
-            max_turns=200,
-            max_tool_calls=500,
-            label_secret_values=lambda: set(),
-        )
-    finally:
-        skyvern_context.reset()
-
-    _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, names="a button", hides=("K7x", "Continue"))
-
-
-@pytest.mark.asyncio
-async def test_action_loop_verdict_falls_back_to_the_kind_floor_when_the_secret_read_fails() -> None:
-    # An unusable registry costs the run a label rather than publishing an unchecked one: the name is
-    # only printable against a set that was actually read.
-    def _explode() -> Collection[str]:
-        raise RuntimeError("registry unavailable")
-
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [
-        _billable_tool("click", clicks, data={"target_label": "Continue as swordfish", "target_kind": "button"}),
-        _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(),
-    ]
-    outcome, _ = await _run(
-        _resubmit_script(12), tools, max_turns=200, max_tool_calls=500, label_secret_values=_explode
-    )
-
-    _assert_customer_facing_verdict(outcome, guard=ACTION_LOOP_GUARD, names="a button", hides=("swordfish",))
 
 
 def _click_tool_spec() -> ToolSpec:

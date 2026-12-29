@@ -42,6 +42,7 @@ _DIRECTIVE_VALUES: dict[str, tuple[Any, Any]] = {
     "complete_criterion": (None, "the confirmation page is showing"),
     "terminate_criterion": (None, "the form says the role is closed"),
     "criteria_precedence": (False, True),
+    "error_codes": (None, {"role_closed": "The role is closed: terminate.", "login_failed": "y" * 1001}),
     "framing": ("", "This is one block of a larger workflow."),
 }
 
@@ -51,7 +52,7 @@ _DIRECTIVE_VALUES: dict[str, tuple[Any, Any]] = {
 def test_compose_goal_is_byte_identical_to_the_inline_patching_it_replaced(
     navigation_goal: str, mask: tuple[int, ...]
 ) -> None:
-    # Every on/off combination of the six directives, against both an empty and a non-empty
+    # Every on/off combination of the seven directives, against both an empty and a non-empty
     # navigation goal. The empty one matters: the first directive's .strip() is what decides
     # whether the goal opens with a blank line, and that only shows up when the base is "".
     chosen = {name: options[bit] for (name, options), bit in zip(_DIRECTIVE_VALUES.items(), mask)}
@@ -68,6 +69,7 @@ def _goal_as_agent_py_built_it(
     complete_criterion: str | None,
     terminate_criterion: str | None,
     criteria_precedence: bool,
+    error_codes: dict[str, str] | None,
     framing: str,
 ) -> str:
     """The goal-patching expressions as `ForgeAgent._execute_task_v3` inlined them before `compose_goal`
@@ -106,6 +108,11 @@ def _goal_as_agent_py_built_it(
         goal = (
             f"{goal}\n\nIf the completion criterion and the termination criterion both hold at once, "
             "the completion criterion wins: finish with status=completed."
+        ).strip()
+    if error_codes:
+        goal = (
+            f"{goal}\n\nThe task's error codes:\n- login_failed: {'y' * 1000}\n"
+            "- role_closed: The role is closed: terminate."
         ).strip()
     if framing:
         goal = f"{goal}\n\n{framing}".strip()

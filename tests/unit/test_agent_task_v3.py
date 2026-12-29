@@ -110,9 +110,9 @@ from skyvern.forge.taskv3.goal_composition import (
 )
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
-    ACTION_LOOP_GUARD,
     DOWNLOAD_NO_FILE_FACT,
     LLM_CALL_FAILED_GUARD,
+    PAGE_REFRESH_EXHAUSTED_GUARD,
     LoopOutcome,
     RoundAction,
     ToolResult,
@@ -6482,7 +6482,7 @@ async def test_execute_task_v3_a_vetoed_completion_is_not_attributed_to_a_missin
     [
         LoopOutcome(status="loop_error", reason="llm_call_failed: TimeoutError: slow", billable_actions=[]),
         LoopOutcome(status="budget_exhausted", reason="the run reached its turn limit", billable_actions=[]),
-        LoopOutcome(status="terminated", reason="the page stopped responding", guard=ACTION_LOOP_GUARD),
+        LoopOutcome(status="terminated", reason="the page kept reloading", guard=PAGE_REFRESH_EXHAUSTED_GUARD),
     ],
     ids=["loop_error", "budget_exhausted", "loop_guard"],
 )
@@ -6544,7 +6544,7 @@ async def test_execute_task_v3_a_completion_gate_termination_keeps_the_gates_rea
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_not_the_goal(
+async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_and_the_goal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mapping = {"COVERAGE_NOT_ACTIVE": "The member has no active plan today."}
@@ -6558,9 +6558,12 @@ async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_not_the_goal(
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
-    assert loop_mock.await_args.kwargs["error_code_mapping"] == mapping
-    assert "COVERAGE_NOT_ACTIVE" not in loop_mock.await_args.kwargs["goal"]
-    assert "The member has no active plan today." not in loop_mock.await_args.kwargs["goal"]
+    sent = loop_mock.await_args.kwargs
+    assert sent["error_code_mapping"] == mapping
+    codes = "\n\nThe task's error codes:\n- COVERAGE_NOT_ACTIVE: The member has no active plan today.\n\n"
+    assert codes in sent["goal"]
+    # The answer audit takes its goal as the owner's instructions, and a description can hold page text.
+    assert sent["checks_goal"] == sent["goal"].replace(codes, "\n\n")
 
 
 @pytest.mark.asyncio
@@ -7385,8 +7388,6 @@ def _stop_entry(name: str, category: str, **extra: Any) -> list[dict[str, Any]]:
                 id=guard,
             )
             for guard, status, category in [
-                ("perception_stall", "terminated", "UNKNOWN"),
-                ("action_loop", "terminated", "UNKNOWN"),
                 ("page_refresh_exhausted", "terminated", "UNKNOWN"),
                 ("answer_basis_hold_bound", "terminated", "UNKNOWN"),
                 ("browser_lost", "failed", "BROWSER_ERROR"),
@@ -7651,12 +7652,12 @@ async def test_execute_task_v3_model_verdict_category_does_not_read_the_reason(
 async def test_execute_task_v3_cap_tripped_guard_termination_is_not_budget_categorized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A repeat-guard termination on the granted turn terminated for the guard's reason (which rides
+    # A guard's termination on the granted turn terminated for the guard's reason (which rides
     # `guard`, beside the customer-facing sentence in failure_reason), not the budget's.
     outcome = LoopOutcome(
         status="terminated",
-        reason='The run repeated the same action on the "Continue" button and the page did not change.',
-        guard=ACTION_LOOP_GUARD,
+        reason="The page kept asking to be reloaded.",
+        guard=PAGE_REFRESH_EXHAUSTED_GUARD,
         limit_reached=LimitReached(name="max_turns", value=40),
         billable_actions=["click"],
         extracted_output=None,
@@ -7666,7 +7667,7 @@ async def test_execute_task_v3_cap_tripped_guard_termination_is_not_budget_categ
     )
     assert task.status == TaskStatus.terminated
     stored = loop_mock.update_task_kwargs.get("failure_category")
-    assert stored == _stop_entry("action_loop", "UNKNOWN", cap_trip="max_turns (40) reached")
+    assert stored == _stop_entry("page_refresh_exhausted", "UNKNOWN", cap_trip="max_turns (40) reached")
     assert task_block_failure_category(stored, TaskStatus.terminated, outcome.reason) is None
 
 
@@ -8849,27 +8850,6 @@ async def test_execute_task_v3_persists_reload_row_with_its_own_reason(monkeypat
     assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 2
     persisted = agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[0].kwargs["action"]
     assert persisted.reasoning == "a page-level handler requested a refresh"
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_hands_the_loop_the_drop_check_secrets_the_timeline_label_uses(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A guard verdict names a page-supplied control by the page's own accessible name, so it has to be
-    # checked against the same registry the persisted label is -- unfloored and blind to the mask-secrets
-    # opt-in -- or a credential-shaped label is dropped from the timeline row and published verbatim on
-    # the webhook (SKY-16271). The loop cannot see that registry, so it arrives as a resolver.
-    manager = "skyvern.forge.agent.app.WORKFLOW_CONTEXT_MANAGER"
-    monkeypatch.setattr(f"{manager}.artifact_redaction_enabled", lambda *_a, **_k: False)
-    monkeypatch.setattr(f"{manager}.get_secret_values_for_run", lambda *_a, **_k: set())
-    monkeypatch.setattr(f"{manager}.runtime_secret_values_for_artifacts", lambda *_a, **_k: set())
-    monkeypatch.setattr(f"{manager}.secret_values_for_drop_check", lambda *_a, **_k: {"123"})
-
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(monkeypatch, outcome)
-
-    resolve = loop_mock.await_args.kwargs["label_secret_values"]
-    assert set(resolve()) == {"123"}
 
 
 _EXTRACTION_REQUESTED = {

@@ -1348,7 +1348,7 @@ async def test_open_verification_link_consumes_the_link_so_the_next_call_polls_f
         assert first.status == "error" and "rejected" in first.content and "expired" in first.content
     else:
         assert first.status == "ok"
-    # The navigation happened either way, so the loop's action-loop guard must be told the page moved.
+    # The navigation happened either way, so the loop's repeat count must be told the page moved.
     assert first.data == {"page_state_changed": True}
     assert second.status == first.status
     assert resolver.await_count == 2
