@@ -36,33 +36,44 @@ _DESCRIPTION = (
     "didn't have this tool. Where a sentence of the task says never to invent, guess, make up or choose a credential, "
     "it makes none, also if another sentence has you create the account: don't choose a password yourself then."
 )
-# Nothing reads `task_on_logins`: quoting the sentences first makes the model see a ban that it often denied before.
+# Quoting the sentences first makes the model see a ban that it often denied before.
 _PARAMETERS: dict[str, Any] = {
     "type": "object",
-    "required": ["account", "task_on_logins", "forbidden"],
+    "required": ["account", "task_on_accounts", "task_on_passwords", "task_says"],
     "properties": {
         "account": {
             "type": "string",
             "enum": ["new", "existing"],
             "description": (
                 "new: this run creates the account. existing: the account was there before, also if its password is "
-                "new, expired or reset."
+                "new, expired or reset, and whenever the page is a sign-in."
             ),
         },
-        "task_on_logins": {
+        "task_on_accounts": {
+            "type": "string",
+            "description": "Quote the sentence of the task that has you create the account or sign in. Empty if there is none.",
+        },
+        "task_on_passwords": {
             "type": "string",
             "description": (
-                "Quote every sentence of the task that speaks about a login, an account, a credential or a password, "
-                'each with the sentence after it (a ban may only say "Never invent it"). Empty if there is none.'
+                "Quote every other sentence of the task that names a login, a credential or a password: where it comes "
+                "from, what to do if it is missing, that it must not be made up (also as one item of a list), or that you "
+                "choose it. Also one that forbids making up anything at all. Leave out your own rule that begins with "
+                "\"Never invent government IDs\": it isn't the task's. Empty if there is none."
             ),
         },
-        "forbidden": {
-            "type": "boolean",
+        "task_says": {
+            "type": "string",
+            "enum": ["nothing", "never_invent", "only_given", "you_choose"],
             "description": (
-                "true if any sentence or rule of the task says never to invent, guess, make up or choose a credential, "
-                "login data or a password, of whatever kind. Look through the whole task for one, also where another "
-                "sentence has you create the account. Only a sentence that tells you to choose the password lifts such "
-                "a ban."
+                "What the task says about where this password comes from. nothing: no sentence settles it, also if the "
+                "task only forbids making up other things, such as facts, names, numbers or links. never_invent: a "
+                "sentence names credentials, login data or passwords among the things that you must never invent, guess, "
+                "make up or choose, or says never to make up anything at all. only_given: a sentence says that logins, "
+                "credentials or passwords come only from the customer or the data, or has you stop if one is missing. "
+                "you_choose: a sentence tells you to choose, make up or generate this password yourself. A ban counts "
+                "also where another sentence has you create the account. Only you_choose lifts it. Your own rule on "
+                "credentials isn't the customer's: it allows this tool."
             ),
         },
         "length": {
@@ -137,28 +148,40 @@ def hand_over_before_typing(
         tool_spec.handler = wrapped
 
 
-def build_new_account_password_tool(context: SkyvernContext) -> ToolSpec:
+def build_new_account_password_tool(context: SkyvernContext, workflow_rules: str) -> ToolSpec:
     def refuse(outcome: str, message: str) -> ToolResult:
         LOG.info("taskv3 new account password", outcome=outcome)
         return ToolResult.error(message)
 
     async def create(args: dict[str, Any]) -> ToolResult:
-        forbidden = args.get("forbidden")
+        nonlocal workflow_rules
+        says = args.get("task_says")
         if args.get("account") != "new":
             return refuse(
                 "existing_account",
                 "this tool is only for a new account, so it made no password. Go on as you would without it.",
             )
-        if not isinstance(forbidden, bool):
-            return ToolResult.error("no password was made: forbidden was not true or false.")
-        if forbidden:
+        if workflow_rules:
+            # They stand in the system prompt, where a model takes a ban of the customer's for a rule of ours.
+            rules, workflow_rules = workflow_rules, ""
+            return ToolResult.error(
+                "no password was made yet. The workflow's own rules belong to the task, and here they are: "
+                f'"{rules}" Call this tool again and answer its questions with these rules in mind.',
+                {"stop_batch": "queued before the workflow's own rules were shown; answer with them in mind"},
+            )
+        if says not in ("nothing", "never_invent", "only_given", "you_choose"):
+            return ToolResult.error("no password was made: task_says was none of its values.")
+        if says in ("never_invent", "only_given"):
             return refuse(
                 "forbidden_by_task",
                 "no password was made, because the task forbids making one up.",
             )
         length = args.get("length") or _DEFAULT_LENGTH
         if not isinstance(length, int) or not _MIN_LENGTH <= length <= _MAX_LENGTH:
-            return ToolResult.error(f"length must be a whole number from {_MIN_LENGTH} to {_MAX_LENGTH}")
+            return ToolResult.error(
+                f"length must be a whole number from {_MIN_LENGTH} to {_MAX_LENGTH}. This tool makes no PIN and no code: "
+                "if the field asks for one, decide as if you didn't have this tool."
+            )
         accepted = _DEFAULT_SYMBOLS if args.get("symbols") is None else str(args["symbols"])
         symbols = "".join(symbol for symbol in _POSSIBLE_SYMBOLS if symbol in accepted)
         if accepted and not symbols:
