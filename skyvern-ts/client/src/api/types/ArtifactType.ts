@@ -40,6 +40,7 @@ export const ArtifactType = {
     StepArchive: "step_archive",
     TaskArchive: "task_archive",
     SearchResponse: "search_response",
+    BlockInputs: "block_inputs",
     Download: "download",
     Unknown: "unknown",
 } as const;

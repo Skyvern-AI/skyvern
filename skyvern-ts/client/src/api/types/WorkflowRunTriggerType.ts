@@ -12,6 +12,7 @@
  * - job_recipe_extract: Launched by a job recipe extract request
  * - job_recipe_apply: Launched by a job recipe apply request
  * - seo_recipe_submit: Launched by an SEO recipe directory submission
+ * - integration_action: One integration action run on its own, with no saved workflow of the caller's
  */
 export const WorkflowRunTriggerType = {
     Manual: "manual",
@@ -23,5 +24,6 @@ export const WorkflowRunTriggerType = {
     JobRecipeExtract: "job_recipe_extract",
     JobRecipeApply: "job_recipe_apply",
     SeoRecipeSubmit: "seo_recipe_submit",
+    IntegrationAction: "integration_action",
 } as const;
 export type WorkflowRunTriggerType = (typeof WorkflowRunTriggerType)[keyof typeof WorkflowRunTriggerType];
