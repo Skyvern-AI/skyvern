@@ -62,7 +62,6 @@ from skyvern.forge.sdk.artifact.storage.base import (
 )
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import (
-    MODEL_HIDDEN_PLACEHOLDER,
     URL_IN_TEXT,
     canonical_url,
     mask_opaque_urls_in_text,
@@ -118,7 +117,9 @@ from skyvern.forge.taskv3.loop import (
     FILL_TOOLS,
     GUARD_END_DATA_KEY,
     IN_FLIGHT_REASON,
+    MORE_PAGE_TEXTS_LINE,
     OPENED_LIST_ERROR_CLASSES,
+    PAGE_TEXT_LINE,
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
     REF_SELECTOR_RE,
@@ -1720,14 +1721,9 @@ def _hidden_from_model(text: str) -> str:
     return ctx.hide_from_model(text) if ctx is not None else text
 
 
-def _hidden_lines(text: str) -> str:
-    """`text` masked with its lines kept, also where a page spaces the words of a hidden value in its own way."""
+def _parts_hidden_from_model(lines: Sequence[Sequence[str]], *around: Sequence[str]) -> list[str]:
     ctx = skyvern_context.current()
-    for value in sorted(ctx.model_hidden_values if ctx is not None else (), key=len, reverse=True):
-        words = value.split()
-        if words:
-            text = re.sub(r"\s+".join(map(re.escape, words)), MODEL_HIDDEN_PLACEHOLDER, text)
-    return _hidden_from_model(text)
+    return ctx.hide_parts_from_model(lines, *around) if ctx is not None else ["".join(line) for line in lines]
 
 
 def _model_text(text: object, cap: int) -> str:
@@ -7848,7 +7844,7 @@ def _target_data(raw: object) -> dict[str, Any]:
         data[TARGET_KIND_DATA_KEY] = kind
     question = raw.get("question")
     if isinstance(question, dict) and question.get("text"):
-        text, own, asked = (_hidden_lines(str(question.get(k) or "")) for k in ("text", "name", "asked"))
+        text, own, asked = (_hidden_from_model(str(question.get(k) or "")) for k in ("text", "name", "asked"))
         element = raw.get("element")
         data[TARGET_QUESTION_DATA_KEY] = TargetQuestion(
             text,
@@ -15518,6 +15514,158 @@ async (__tv3TextArgs) => {
       }
     }
   } catch (e) { texts.length = 0; textDropped = 0; }
+  // The page's other short texts that are on screen now, each as the page's own texts that it is made of: a confirmation
+  // in a plain element has nothing that the sources above could find it by. They get what those left of the 900, and at
+  // least 300.
+  const shortTexts = [];
+  // The page's texts that are on screen, and all that it draws, in its order: it can draw a hidden value over several.
+  let onScreenTexts = [], drawnTexts = [];
+  let shortTextFull = false;
+  try {
+    const styleOf = _memo((el) => window.getComputedStyle(el));
+    const overlap = (a, b) => ({
+      left: Math.max(a.left, b.left), right: Math.min(a.right, b.right),
+      top: Math.max(a.top, b.top), bottom: Math.min(a.bottom, b.bottom),
+    });
+    const drawn = (b) => b.right - b.left >= 2 && b.bottom - b.top >= 2;
+    const view = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
+    // The part of the viewport that the content of `el` can show in. A fixed box leaves the clips above it up to a box
+    // that contains fixed ones, an absolute box up to a positioned one.
+    const clipOf = _memo((el) => {
+      const cs = styleOf(el);
+      let up = _layoutParentOf(el);
+      while (up && (cs.position === 'fixed' || (cs.position === 'absolute' && styleOf(up).position === 'static'))
+        && !_fixedBlock(styleOf(up))) up = _layoutParentOf(up);
+      const box = { ...(up ? clipOf(up) : view) };
+      if (el === document.body || el === document.documentElement || cs.display === 'contents') return box;
+      const r = _bcr.call(el);
+      if (cs.overflowX !== 'visible') { box.left = Math.max(box.left, r.left); box.right = Math.min(box.right, r.right); }
+      if (cs.overflowY !== 'visible') { box.top = Math.max(box.top, r.top); box.bottom = Math.min(box.bottom, r.bottom); }
+      return box;
+    });
+    const placeOf = _memo((el) => {
+      const up = _layoutParentOf(el);
+      const at = up ? placeOf(up) : {};
+      const is = (sel) => _matches.call(el, sel);
+      return {
+        // Listed as a control, or a drawing's label: no line of its own, but part of the line around it.
+        partOnly: at.partOnly || is(q) || is('svg') || (is('label') && !!el.control),
+        row: is(_ROW) ? el : at.row,
+        landmark: at.landmark || is('nav,header,footer,aside,[role=navigation],[role=banner],[role=contentinfo],[role=complementary]'),
+        over: at.over || styleOf(el).position === 'fixed',
+      };
+    });
+    const blockOf = _memo((el) => {
+      const up = _layoutParentOf(el);
+      return up && /^(?:inline|contents|ruby)/.test(styleOf(el).display) ? blockOf(up) : el;
+    });
+    // `display: contents` has no box of its own, which checkVisibility reads as not rendered.
+    const rendered = _memo((el) => (styleOf(el).display === 'contents' ? rendered(_layoutParentOf(el))
+      : Element.prototype.checkVisibility.call(el, {
+        opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true,
+      })));
+    // A text drawn as dots is one that the page hides.
+    const readable = _memo((el) => rendered(el) && styleOf(el).webkitTextSecurity === 'none');
+    const pieces = [];
+    const range = document.createRange();
+    let nodesLeft = 20000;
+    for (const root of allRoots) {
+      const walker = document.createTreeWalker(root, 4);
+      let blank = false;
+      for (let n = walker.nextNode(); n && nodesLeft-- > 0; n = walker.nextNode()) {
+        const el = n.assignedSlot || _layoutParentOf(n);
+        if (n.data.length > 20000) { pieces.push({ n, el, long: true }); continue; }
+        if (!/\S/.test(n.data)) { blank = true; continue; }
+        range.selectNodeContents(n);
+        const box = range.getBoundingClientRect();
+        if (!drawn(box)) continue;
+        pieces.push({ n, el, box, blank, on: drawn(overlap(box, view)) && readable(el) && drawn(overlap(box, clipOf(el))) });
+        blank = false;
+      }
+    }
+    if (nodesLeft < 0) shortTextFull = true;
+    if (allRoots.length > 1) {
+      // As the page reads, not root by root: a slotted word stands inside its component's sentence.
+      const pathOf = _memo((n) => {
+        const up = (n.nodeType === 3 && n.assignedSlot) || _layoutParentOf(n);
+        return up ? [...pathOf(up), n] : [n];
+      });
+      pieces.sort((a, b) => {
+        const x = pathOf(a.n), y = pathOf(b.n);
+        const i = x.findIndex((node, k) => node !== y[k]);
+        return Node.prototype.compareDocumentPosition.call(x[i], y[i]) & 4 ? -1 : 1;
+      });
+    }
+    const shown = pieces.filter((p) => p.on);
+    if (__OBSERVE_HIDES_VALUES__) {
+      const first = (ps) => ps.slice(0, 2000).map((p) => p.n.data);
+      onScreenTexts = first(shown);
+      drawnTexts = first(pieces.filter((p) => !p.long && readable(p.el)));
+      if (shown.length > 2000) shortTextFull = true;
+    }
+    // A line above tells a text that stands in it word for word; a control only one that is all it says. What a link or
+    // button says itself tells nothing: "Sent" in a menu is not the page's "Sent".
+    const low = (t) => _normText((t || '').replace(/\0/g, ' ')).toLowerCase();
+    const lines = texts.map(low);
+    const said = new Set(lines);
+    for (const r of out) {
+      const el = elOfRec.get(r);
+      const command = _isCommandControl(el) || _matches.call(el, '[role=button],[role=tab],[role^=menuitem]');
+      if (!command || !placeOf(el).partOnly) for (const t of [(r.label || '').slice(0, 140), r.shows, r.drawn]) said.add(low(t));
+      for (const t of [r.group || '', ...(r.around || [])]) said.add(low(t.slice(0, 200)));
+      for (const n of r.near || []) said.add(low(n.text));
+    }
+    const isTold = (t) => {
+      const words = low(t);
+      return said.has(words) || (words.includes(' ') && lines.some((s) => ` ${s} `.includes(` ${words} `)));
+    };
+    const onScreen = new Set(shown.map((p) => blockOf(p.el)));
+    const runs = [];
+    for (const p of pieces) {
+      const block = blockOf(p.el);
+      if (!onScreen.has(block) || !readable(p.el)) continue;
+      // Not on screen, though its place in the block is: a box inside the sentence hides it.
+      if (!p.on && !p.long && drawn(overlap(p.box, clipOf(block)))) continue;
+      const last = runs[runs.length - 1];
+      if (last && last.block === block) last.parts.push(p); else runs.push({ block, parts: [p] });
+    }
+    // A line holds all that its block shows, whole as soon as a part of it is on screen, and one line all that a short
+    // table row or list item shows: with a word left out it could say the opposite. What lies over the page goes first;
+    // rows, site furniture and last long texts go after the page's own, so that they cannot use up a message's room.
+    const found = [];
+    for (const { block, parts } of runs) {
+      const long = parts.some((p) => p.long);
+      // As the page spells it, because Python masks it before it tidies the spaces. A gap or a new line that only the
+      // screen shows is a \0.
+      const made = long ? [] : parts.flatMap((p, k) => {
+        const last = k ? parts[k - 1].box : p.box;
+        const gap = p.box.top >= last.bottom - 1 || Math.max(p.box.left - last.right, last.left - p.box.right) > 1;
+        return [p.blank ? ' ' : gap ? '\0' : '', p.n.data];
+      });
+      const t = _normText(made.join('').replace(/\0?\s+\0?/g, ' '));
+      const news = t.length <= 900 && /[\p{L}\p{N}]/u.test(t) && !isTold(t)
+        && parts.some((p) => p.on && !placeOf(p.el).partOnly);
+      const { row, landmark, over } = placeOf(block);
+      const prev = found[found.length - 1];
+      if (row && !long && prev && prev.row === row && prev.over === over && prev.text.length + t.length < 300) {
+        prev.text += ' ' + t;
+        prev.made.push(' ', ...made);
+        prev.news = prev.news || news;
+      } else {
+        const rank = t.length > 300 ? 3 : landmark ? 2 : over ? 0 : row ? 2 : 1;
+        found.push({ text: t, made, news, over, rank, row: long ? null : row });
+      }
+    }
+    let room = Math.max(300, 900 - textTotal);
+    for (const { text, made } of found.filter((f) => f.news).sort((a, b) => a.rank - b.rank)) {
+      if (isTold(text)) continue;
+      const cost = Math.min(text.length, 300);
+      if (cost > room) { shortTextFull = true; continue; }
+      room -= cost;
+      shortTexts.push(made);
+      said.add(low(text));
+    }
+  } catch (e) { shortTexts.length = 0; }
   // Iframe PRESENCE, run in every realm observe reads: host, path, signature, origin and viewport-fill
   // per frame, plus the element itself so the frame can be given a ref. It reports attributes only,
   // never the frame's document; the census below reads same-origin frames only to count them.
@@ -15730,14 +15878,14 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
 )
 
 
-def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = True) -> str:
+def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = True, hides_values: bool = False) -> str:
     # Fresh per call and generated HERE, not in the page: the record property the element rides on
     # cannot be targeted by a page that poisoned Object.prototype before this script ran, because the
     # name did not exist then. Same principle as the act token.
@@ -15747,6 +15895,7 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
         _OBSERVE_JS_TEMPLATE.replace("__OBSERVE_RETAIN_WIDTH__", str(int(retain_width)), 1)
         .replace("__OBSERVE_WIDGET_ROLES__", json.dumps(roles), 1)
         .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
+        .replace("__OBSERVE_HIDES_VALUES__", json.dumps(hides_values), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
         .replace("__OBSERVE_CONTROL_SEL__", _control_selector(roles), 1)
         .replace("__OBSERVE_RETURN__", expression, 1)
@@ -15760,11 +15909,15 @@ def observe_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN) -> str:
     return _observe_js_returning("payload", retain_width)
 
 
-def observe_handles_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN, *, may_mark: bool = True) -> str:
+def observe_handles_js(
+    retain_width: int = OBSERVE_RETAIN_WIDTH_MIN, *, may_mark: bool = True, hides_values: bool = False
+) -> str:
     # One evaluate for the digest AND the live elements behind it, handed back on the returned object
     # rather than through a global: `els[N]` is the element `elements[N]` describes, it is read in the
     # same continuation that built it, and a page cannot define an accessor to intercept a local.
-    return _observe_js_returning("{ json: payload, els: outEls, frames: frameEls }", retain_width, may_mark)
+    return _observe_js_returning(
+        "{ json: payload, els: outEls, frames: frameEls }", retain_width, may_mark, hides_values
+    )
 
 
 def _menu_mark_parts(options: list[dict[str, Any]], cap: int, text_cap: int = _MENU_ROW_TEXT_MAX) -> list[str]:
@@ -16454,14 +16607,18 @@ def _text_delta_cut(
     after_pending: bool = False,
     header: str | None = None,
     keep_repeated: bool = False,
+    page_lines: Iterable[str] = (),
 ) -> tuple[str, list[int]]:
     """The section, and the indices of the risen lines it left out. `keep_repeated` puts the first line ranked past 1
-    ahead of all others: one only, or a site's menu would take the room of the new lines."""
+    ahead of all others: one only, or a site's menu would take the room of the new lines. `page_lines` are all lines that
+    the page has now: an earlier result can have shown one part of a hidden value, and a risen line shows the rest."""
     # `render` redacts before the cut, so a cut can split a placeholder but never a hidden value. Lines are
     # chosen for the cap by rank, so held lines go first; the chosen lines keep document order.
     # Each is quoted as a JSON string, so page text cannot close a quote or forge the separator.
+    # A tab stands between two cells of a table row.
     encoded = []
-    for line, _ in risen:
+    on_page = [cell for line in page_lines for cell in re.split("(\t)", line)]
+    for line in _parts_hidden_from_model([re.split("(\t)", line) for line, _ in risen], on_page):
         text = render(line)
         text = text if len(text) <= _TEXT_DELTA_LINE_MAX_CHARS else text[: _TEXT_DELTA_LINE_MAX_CHARS - 1] + "…"
         encoded.append(json.dumps(text, ensure_ascii=False).translate(_CURLY_QUOTE_ESCAPES))
@@ -17345,7 +17502,8 @@ def _realm_reading(raw: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise _RealmUnreadable(f"reading is a {type(data).__name__}")
     iframes = data.get("iframes")
-    lists = {key: data.get(key) for key in ("elements", "text", "textFull")}
+    keys = ("elements", "text", "textFull", "shortText", "onScreenTexts", "drawnTexts")
+    lists = {key: data.get(key) for key in keys}
     if isinstance(iframes, dict):
         lists["iframes.entries"] = iframes.get("entries")
     elif iframes is not None:
@@ -17356,7 +17514,10 @@ def _realm_reading(raw: Any) -> dict[str, Any]:
     for key in ("elements", "iframes.entries"):
         if not all(isinstance(e, dict) for e in lists.get(key) or []):
             raise _RealmUnreadable(f"{key} holds a non-record entry")
-    if not all(isinstance(t, str) for t in lists["text"] or []) or not all(
+    if not all(isinstance(made_of, list) for made_of in lists["shortText"] or []):
+        raise _RealmUnreadable("shortText holds an entry that is no list of texts")
+    made_ofs = [lists[key] or [] for key in ("text", "onScreenTexts", "drawnTexts")] + (lists["shortText"] or [])
+    if not all(isinstance(t, str) for texts in made_ofs for t in texts) or not all(
         t is None or isinstance(t, str) for t in lists["textFull"] or []
     ):
         raise _RealmUnreadable("text holds a non-string entry")
@@ -17432,12 +17593,18 @@ _OBSERVE_SUMMED_KEYS = (
 )
 # `textTruncated` joins these rather than the summed set: it is a boolean the payload emits to say the
 # text digest hit its budget, so a frame that hit ITS budget has to be able to raise the page's flag.
-_OBSERVE_ANY_KEYS = ("unreadableRoot", "pageMutated", "textTruncated")
+_OBSERVE_ANY_KEYS = ("unreadableRoot", "pageMutated", "textTruncated", "shortTextTruncated")
 _READY_STATE_CODES = {"loading": 1, "interactive": 2, "complete": 3}
 # Text lines the merged digest keeps. Each realm bounds its own list, so without a merged cap a page
 # of frames multiplies the text section by its frame count -- and the digest rides in the persistent
 # conversation prefix, where every line is paid for on every later turn.
 OBSERVE_MERGED_TEXT_MAX = 12
+# Characters of short texts the merged digest keeps: the main document's own, at most 900, and as many from its frames.
+OBSERVE_MERGED_SHORT_TEXT_MAX_CHARS = 1_800
+
+
+def _short_text_chars(texts: Iterable[str]) -> int:
+    return sum(min(len(" ".join(t.split())), OBSERVE_DISPLAY_WIDTHS["text"]) for t in texts)
 
 
 def _counts_against_element_budget(e: Mapping[str, Any]) -> bool:
@@ -17527,6 +17694,17 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
     texts.extend(other_texts[:room])
     fulls.extend(other_fulls[:room])
     dropped_by_cap = max(0, len(other_texts) - room)
+    for key in ("onScreenTexts", "drawnTexts"):
+        into.setdefault(key, []).extend(other.get(key) or [])
+    short = into.setdefault("shortText", [])
+    short_room = OBSERVE_MERGED_SHORT_TEXT_MAX_CHARS - _short_text_chars(map("".join, short))
+    for made_of in other.get("shortText") or []:
+        chars = _short_text_chars(["".join(made_of)])
+        if chars <= short_room:
+            short.append(made_of)
+            short_room -= chars
+        else:
+            into["shortTextTruncated"] = True
     for key in _OBSERVE_SUMMED_KEYS:
         into[key] = int(into.get(key) or 0) + int(other.get(key) or 0)
     into["textDropped"] = int(into.get("textDropped") or 0) + dropped_by_cap
@@ -17785,7 +17963,12 @@ def build_browser_tools(
         return observe_js(_observe_retain_width())
 
     def _observe_handles_js() -> str:
-        return observe_handles_js(_observe_retain_width(), may_mark=not _PASSIVE_READ.get())
+        ctx = skyvern_context.current()
+        return observe_handles_js(
+            _observe_retain_width(),
+            may_mark=not _PASSIVE_READ.get(),
+            hides_values=bool(ctx and ctx.model_hidden_values),
+        )
 
     def _reads_from_this_machine(source: str) -> bool:
         """Whether a file source reads from local disk rather than naming somewhere to send to.
@@ -19026,7 +19209,17 @@ def build_browser_tools(
         texts_full = data.get("textFull") or []
         for i, t in enumerate(texts):
             full = texts_full[i] if i < len(texts_full) else None
-            lines.append(f"text: {_field(full or t, OBSERVE_DISPLAY_WIDTHS['text'])}")
+            lines.append(f"{PAGE_TEXT_LINE}{_field(full or t, OBSERVE_DISPLAY_WIDTHS['text'])}")
+        page_texts = [data.get(key) or [] for key in ("onScreenTexts", "drawnTexts")]
+        short_texts = _parts_hidden_from_model(data.get("shortText") or [], *page_texts)
+        for t in short_texts:
+            # A NUL is a gap that only the screen shows: a signed address is looked for without it.
+            spelled = t.replace("\x00", "")
+            masked = _mask_refs(spelled)
+            printed = masked if masked != spelled else t.replace("\x00", " ")
+            lines.append(f"{PAGE_TEXT_LINE}{_field(' '.join(printed.split()), OBSERVE_DISPLAY_WIDTHS['text'])}")
+        if data.get("shortTextTruncated"):
+            lines.append(MORE_PAGE_TEXTS_LINE)
         text_dropped = data.get("textDropped") or 0
         if text_dropped:
             # A capped digest must say it was capped: silently showing the first N reads as "that is all".
@@ -19424,6 +19617,8 @@ def build_browser_tools(
         frame_census = data.get("frameCensus") or {}
         summary = {
             "text_dropped": text_dropped,
+            "short_texts_listed": len(short_texts),
+            "short_text_chars": _short_text_chars(short_texts),
             "hidden_listed": hidden_kept,
             "hidden_dropped": hidden_dropped,
             "hidden_dropped_off_canvas": int(data.get("hiddenDroppedOffCanvas") or 0),
@@ -19788,7 +19983,11 @@ def build_browser_tools(
         sections = [
             "\n"
             + _text_delta_cut(
-                [(line, 1) for line in lines.elements()], seq - since, _render_delta_line, before_this_call=True
+                [(line, 1) for line in lines.elements()],
+                seq - since,
+                _render_delta_line,
+                before_this_call=True,
+                page_lines=(t for tab in text_baselines.values() for t in (*tab.counts, *(tab.frame_counts or ()))),
             )[0]
             for lines, since in flushed
         ]
@@ -20226,7 +20425,11 @@ def build_browser_tools(
                 pending_held = 0
                 if pending is not None and before:
                     shown_before, cut_before = _text_delta_cut(
-                        before, pending.calls, _render_delta_line, before_this_call=True
+                        before,
+                        pending.calls,
+                        _render_delta_line,
+                        before_this_call=True,
+                        page_lines=pending.read.lines + (pending.read.frame_lines or []),
                     )
                     before_section = "\n" + shown_before
                     prior_pending = text_baselines.get(page)
@@ -20309,7 +20512,11 @@ def build_browser_tools(
                 if risen:
                     # A frame line the pending read could not reach may predate this call; it keeps its span.
                     shown, cut = _text_delta_cut(
-                        risen, calls, _render_delta_line, after_pending=bool(before) and since == seq
+                        risen,
+                        calls,
+                        _render_delta_line,
+                        after_pending=bool(before) and since == seq,
+                        page_lines=read.lines + (read.frame_lines or []),
                     )
                     section += "\n" + shown
                     if cut and since is not None and not landed:
@@ -20342,6 +20549,7 @@ def build_browser_tools(
         return []
 
     def _render_unreported(
+        read: _PageText,
         risen: list[tuple[str, int]],
         calls: int,
         *,
@@ -20355,7 +20563,12 @@ def build_browser_tools(
             risen if fresh_lines is None else [(line, 0 if line in fresh_lines else rank + 1) for line, rank in risen]
         )
         shown, cut = _text_delta_cut(
-            ranked, calls, _render_delta_line, before_this_call=before_this_call, keep_repeated=keep_repeated
+            ranked,
+            calls,
+            _render_delta_line,
+            before_this_call=before_this_call,
+            keep_repeated=keep_repeated,
+            page_lines=read.lines + (read.frame_lines or []),
         )
         if fresh_lines is not None:
             omitted = set(cut)
@@ -20397,6 +20610,7 @@ def build_browser_tools(
         else:
             risen += _first_unreported_frame_lines(same, read)
         shown, cut = _render_unreported(
+            read,
             risen,
             seq - since if since is not None else 0,
             before_this_call=before_this_call,
@@ -20454,7 +20668,7 @@ def build_browser_tools(
                 frame_news = _risen_lines(prior.frame_counts or Counter(), read.frame_lines or [], set())
                 risen, since = main_news + frame_news, seq - 1
             fresh_lines = {line for line, _ in main_news}
-        shown, cut = _render_unreported(risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
+        shown, cut = _render_unreported(read, risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
         if not shown:
             return None
 
