@@ -15243,8 +15243,8 @@ def _reachable_tool_specs() -> list[ToolSpec]:
 
     NOT the complete set. `build_captcha_tools` and `build_auth_tools` both require a real `Task`,
     so their specs are not enumerated here. That gap is covered in kind rather than in list:
-    `to_openai_tool` is the only serializer in the v3 loop (one call site, loop.py, building
-    `openai_tools`), so `test_to_openai_tool_states_strict_false_explicitly` already constrains every
+    `to_openai_tool` is the only serializer in the v3 loop (one call site, loop.py, for each model
+    call), so `test_to_openai_tool_states_strict_false_explicitly` already constrains every
     `ToolSpec` that exists, including those. This list adds the concrete check on top: it catches a
     spec whose schema drifts, not a spec that skips the serializer.
     """

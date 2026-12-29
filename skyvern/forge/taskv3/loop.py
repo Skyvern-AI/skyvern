@@ -4789,7 +4789,6 @@ async def run_agent_tool_loop(
     # fingerprinted across tenants from telemetry.
     if telemetry_salt is None:
         telemetry_salt = secrets.token_hex(16)
-    openai_tools = [tool.to_openai_tool() for tool in tools]
 
     def _queue_screenshots(tool_name: str, result: ToolResult) -> None:
         # Tool images ride the next call only, never the transcript. Each tool keeps only its latest images
@@ -5586,7 +5585,8 @@ async def run_agent_tool_loop(
                     prompt=None,
                     prompt_name=prompt_name,
                     organization_id=organization_id,
-                    tools=openai_tools,
+                    # Built for each call: a tool can give another one a new input.
+                    tools=[tool.to_openai_tool() for tool in tools],
                     use_message_history=True,
                     raw_response=True,
                     screenshots=screenshots_for_call,
