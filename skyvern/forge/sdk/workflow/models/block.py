@@ -504,7 +504,7 @@ from skyvern.schemas.workflows import (
     normalize_error_code_description,
 )
 from skyvern.services import otp_email, otp_service, planner_levers
-from skyvern.services.email.gmail import GMAIL_MAX_MESSAGE_BYTES, GmailSendResult, send_raw_message
+from skyvern.services.email.gmail import GMAIL_MAX_MESSAGE_BYTES, GmailSendResult, reply_subject, send_raw_message
 from skyvern.services.email.gmail_client import GMAIL_API_BASE, GMAIL_RATE_LIMIT_REASONS, GmailAPIError, get_json
 from skyvern.services.email.outlook import OutlookDraftFailed
 from skyvern.services.email.outlook import create_draft_with_attachments as create_outlook_draft
@@ -16427,7 +16427,7 @@ class SendEmailBlock(Block):
             if not in_reply_to or not isinstance(thread_id, str) or not thread_id:
                 raise _GmailSendRefused(GmailSendErrorCode.INVALID_HEADER)
             references = " ".join(filter(None, [headers.get("references", "").strip(), in_reply_to]))
-            self.subject = "Re: " + re.sub(r"^(?:re:\s*)+", "", headers.get("subject", "").strip(), flags=re.IGNORECASE)
+            self.subject = reply_subject(headers.get("subject", ""))
             if not to:
                 original_senders = getaddresses([headers.get("from", "")])
                 sent_by_account = any(

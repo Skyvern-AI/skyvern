@@ -278,14 +278,18 @@ def normalize_recipients(recipients: list[str]) -> list[str]:
     ]
 
 
+def validate_recipient(recipient: str, position: int, total: int) -> None:
+    try:
+        validate_email(recipient)
+    except EmailNotValidError as ex:
+        raise InvalidEmailRecipient(position, total, _rejection_reason(ex)) from None
+
+
 def validate_recipients(recipients: list[str]) -> None:
     if not recipients:
         raise ValueError("recipient list cannot be empty")
     for position, recipient in enumerate(recipients, start=1):
-        try:
-            validate_email(recipient)
-        except EmailNotValidError as ex:
-            raise InvalidEmailRecipient(position, len(recipients), _rejection_reason(ex)) from None
+        validate_recipient(recipient, position, len(recipients))
 
 
 async def build_message(
