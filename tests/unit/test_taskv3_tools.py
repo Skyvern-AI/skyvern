@@ -52393,6 +52393,7 @@ _FIELD_ENTRY_MATRIX_HTML = """
 <input id="number" type="number">
 <input id="email" type="email">
 <input id="phone" type="text" style="width:200px">
+<input id="zip" type="text" maxlength="10">
 <input id="capped" type="text" maxlength="3">
 <input id="cleared" type="email">
 <input id="rewritten" type="text">
@@ -52406,6 +52407,13 @@ _FIELD_ENTRY_MATRIX_HTML = """
   document.getElementById("phone").addEventListener("input", (e) => {
     const d = digits(e.target.value);
     if (d.length === 10) e.target.value = `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
+  });
+  document.getElementById("zip").addEventListener("input", (e) => {
+    const caret = e.target.selectionStart;
+    const d = digits(e.target.value);
+    e.target.value = d.length > 5 ? `${d.slice(0, 5)}-${d.slice(5)}` : d;
+    e.target.setSelectionRange(caret, caret);
+    e.target.readOnly = d.length === 9;
   });
   document.getElementById("cleared").addEventListener("input", (e) => { e.target.value = ""; });
   document.getElementById("rewritten").addEventListener("change", (e) => { e.target.value = "N/A"; });
@@ -52426,6 +52434,7 @@ _FIELD_ENTRY_MATRIX_HTML = """
         ("#number", "1500", "ok", None, None, "1500"),
         ("#email", "a@b.co", "ok", None, None, "a@b.co"),
         ("#phone", "5551234567", "ok", "held_as", None, "(555) 123-4567"),
+        ("#zip", "123456778", "ok", "held_as", None, "12345-6778"),
         ("#capped", "abcdef", "ok", "held_differs", None, "abc"),
         ("#cleared", "a@b.co", "error", None, "text_not_held", ""),
         ("#rewritten", "Paris", "ok", "held_differs", None, "N/A"),
@@ -52437,6 +52446,7 @@ _FIELD_ENTRY_MATRIX_HTML = """
         "number",
         "email",
         "mask_reformats",
+        "separator_puts_caret_back_then_field_locks",
         "capped",
         "page_clears",
         "page_rewrites",
