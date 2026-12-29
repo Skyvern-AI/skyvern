@@ -5,6 +5,7 @@ import type { Connect, Plugin } from "vite";
 import react from "@vitejs/plugin-react-swc";
 
 import {
+  createHostCheck,
   createRuntimeConfigHandler,
   createUiSessionHandler,
   createUiSessionNonceManager,
@@ -29,7 +30,7 @@ type UiSessionEnvironment = Record<string, string | undefined>;
 type UiSessionDevPluginOptions = {
   env: UiSessionEnvironment;
   fetchImpl?: typeof fetch;
-  logger?: Pick<Console, "error">;
+  logger?: Pick<Console, "error" | "warn">;
   requestTimeoutMs?: number;
 };
 
@@ -60,6 +61,10 @@ export function createUiSessionDevPlugin({
     nonceManager,
     requireSignIn: Boolean(oidcConfig.issuer_url),
   });
+  const acceptsHost = createHostCheck({
+    allowedHosts: resolveAllowedHosts(env),
+    logger,
+  });
   const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
   const servePostHogRuntimeConfig = createRuntimeConfigHandler(
     resolvePostHogRuntimeConfig(env),
@@ -86,7 +91,7 @@ export function createUiSessionDevPlugin({
     apply: "serve",
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
-        issueUiSessionNonceCookie(request, response, nonceManager);
+        issueUiSessionNonceCookie(request, response, nonceManager, acceptsHost);
         next();
       });
       server.middlewares.use("/ui-session", middleware);
