@@ -15218,6 +15218,20 @@ async (__tv3TextArgs) => {
     }
     if (place.length) rec.placement = place;
   }
+  try {
+    // Only numbers go through the page's own array methods: handed the records, it could swap the elements of two.
+    const els = [], roots = [], order = [], rootNumbers = new Map();
+    for (let k = 0; k < out.length; k++) {
+      els[k] = elOfRec.get(out[k]);
+      if (!els[k]) continue;
+      const root = Node.prototype.getRootNode.call(els[k]);
+      if (!rootNumbers.has(root)) rootNumbers.set(root, rootNumbers.size);
+      roots[k] = rootNumbers.get(root);
+      order[order.length] = k;
+    }
+    order.sort((a, b) => roots[a] - roots[b] || (_cmpPos.call(els[a], els[b]) & _POS_PRECEDING ? 1 : -1));
+    for (let at = 0; at < order.length; at++) out[order[at]].pos = [roots[order[at]], at];
+  } catch (e) { /* fail open: a click's reply names no field */ }
   // Page-text digest: outcome states (submission confirmations, rejection banners, validation
   // summaries) live in non-interactive nodes the element list can never carry. Three sources in
   // priority order — ARIA status channels (uncapped within the 900 total), class/id-named message
@@ -16287,6 +16301,9 @@ class _TextBaseline(NamedTuple):
     seen_chars: int
     # Lines the last report left out and kept out of `counts`, so the next reporting read shows them.
     deferred: Counter[str]
+    # On how many documents in a row, up to the one before this, the tab already showed a line. A site's menu is on
+    # all of them, an error that came back on fewer.
+    carried: Counter[str]
 
 
 def _tell_wait(wait: PageDuringWait, before: _TextBaseline, read: _PageText) -> None:
@@ -16338,8 +16355,10 @@ def _text_delta_cut(
     before_this_call: bool = False,
     after_pending: bool = False,
     header: str | None = None,
+    keep_repeated: bool = False,
 ) -> tuple[str, list[int]]:
-    """The section, and the indices of the risen lines it left out."""
+    """The section, and the indices of the risen lines it left out. `keep_repeated` puts the first line ranked past 1
+    ahead of all others: one only, or a site's menu would take the room of the new lines."""
     # `render` redacts before the cut, so a cut can split a placeholder but never a hidden value. Lines are
     # chosen for the cap by rank, so held lines go first; the chosen lines keep document order.
     # Each is quoted as a JSON string, so page text cannot close a quote or forge the separator.
@@ -16352,7 +16371,9 @@ def _text_delta_cut(
     separator = " | "
     chosen: set[int] = set()
     used = 0
-    for index in sorted(range(len(risen)), key=lambda i: risen[i][1]):
+    ranked = sorted(range(len(risen)), key=lambda i: risen[i][1])
+    kept = next((i for i in ranked if risen[i][1] > 1), None) if keep_repeated else None
+    for index in sorted(ranked, key=lambda i: i != kept):
         cost = len(encoded[index]) + (len(separator) if chosen else 0)
         # A line that does not fit is skipped, not a stop: a short line after it ("Saved") still fits.
         if used + cost > _TEXT_DELTA_MAX_CHARS:
@@ -17204,8 +17225,9 @@ class _ChoicePick:
 # Set by the click echo for one call when observe grouped choices; the click path records the grouped choice control
 # its target acts on, read before the click.
 _CLICK_CHOICE_PICK: ContextVar[list[_ChoicePick | None] | None] = ContextVar("taskv3_click_choice_pick", default=None)
-# Set by the click echo for one call: the clicked control as the latest observe named it, with the ref used.
-_CLICK_TARGET_NAME: ContextVar[str] = ContextVar("taskv3_click_target_name", default="")
+# Set by the click echo for one call: names the clicked control as the latest observe did, with the ref used. Called
+# once the ref is resolved, since a control found again on a rebuilt page may sit in another row.
+_CLICK_TARGET_NAME: ContextVar[Callable[[], str] | None] = ContextVar("taskv3_click_target_name", default=None)
 
 
 class _RealmChangedDuringRead(Exception):
@@ -18817,6 +18839,9 @@ def build_browser_tools(
                 "question": _mask_refs(str(e.get("question") or "")),
                 "option": _mask_refs(str(e.get("label") or "")),
                 "kind": _observe_kind(e),
+                "field": _holds_a_value(e),
+                # Which document or component it is in, and its place there. The list itself is not in page order.
+                "pos": e.get("pos"),
                 "choice": next((c for c in (e.get("role"), e.get("type")) if c in ("radio", "checkbox")), "")
                 or ("toggle" if e.get("toggle_choice") else ""),
                 # Observe's own grouping of the choice, numbered per realm, for a click's group readback.
@@ -19225,6 +19250,12 @@ def build_browser_tools(
             added = bodies[index][len(unqualified[index]) :]
             if _OBSERVE_NTH_RE.fullmatch(place) and f" nth={place}" not in added:
                 bodies[index] += f" nth={place}"
+        for e, body, bare in zip(elements, bodies, unqualified, strict=True):
+            held = f" value={_field(e['value'], OBSERVE_DISPLAY_WIDTHS['value'])}" if e.get("value") else ""
+            _observe_manifest[e["ref"]] |= {
+                "told_apart": _observe_render_clips(body[len(bare) :]),
+                "value": _observe_render_clips(held),
+            }
         still_identical = sum(
             n
             for n in Counter(
@@ -19595,8 +19626,11 @@ def build_browser_tools(
         if seen_chars > _TEXT_DELTA_TEXT_MAX_CHARS:
             seen = set(lines)
             seen_chars = sum(len(line) for line in seen)
+        carried = same.carried if same is not None else Counter[str]()
+        if prior is not None and same is None:
+            carried.update({line: prior.carried[line] + 1 for line in {*prior.counts, *(prior.frame_counts or ())}})
         text_baselines[page] = _TextBaseline(
-            read.nonce, counts, frame_counts, frame_failures, dated, frame_seq, seen, seen_chars, Counter()
+            read.nonce, counts, frame_counts, frame_failures, dated, frame_seq, seen, seen_chars, Counter(), carried
         )
         return risen, since
 
@@ -20168,14 +20202,21 @@ def build_browser_tools(
         return []
 
     def _render_unreported(
-        risen: list[tuple[str, int]], calls: int, *, before_this_call: bool, fresh_lines: set[str] | None = None
+        risen: list[tuple[str, int]],
+        calls: int,
+        *,
+        before_this_call: bool,
+        fresh_lines: set[str] | None = None,
+        keep_repeated: bool = False,
     ) -> tuple[str, list[tuple[str, int]]]:
         if not risen:
             return "", []
         ranked = (
             risen if fresh_lines is None else [(line, 0 if line in fresh_lines else rank + 1) for line, rank in risen]
         )
-        shown, cut = _text_delta_cut(ranked, calls, _render_delta_line, before_this_call=before_this_call)
+        shown, cut = _text_delta_cut(
+            ranked, calls, _render_delta_line, before_this_call=before_this_call, keep_repeated=keep_repeated
+        )
         if fresh_lines is not None:
             omitted = set(cut)
             if not any(line in fresh_lines and i not in omitted for i, (line, _) in enumerate(risen)):
@@ -20202,16 +20243,24 @@ def build_browser_tools(
         page: Any, read: _PageText, seq: int, *, shown_whole: bool = False, before_this_call: bool = True
     ) -> str:
         """The section for `read`'s lines no report carried, which then count as reported. A document no observe or
-        whole-page text read showed the model counts every line, since seeding its baseline showed none of them."""
+        whole-page text read showed the model counts every line, since seeding its baseline showed none of them. The
+        longer the tab's documents have carried a line, the sooner it is cut, but one such line is kept."""
         prior = text_baselines.get(page)
         same = prior if prior is not None and prior.nonce == read.nonce else None
         risen, since = _remember(page, read, seq)
+        keep_repeated = False
         if same is None or hash(read.nonce) not in perceived:
-            risen, since, same = _risen_lines(Counter(), read.lines + (read.frame_lines or []), set()), seq - 1, None
+            keep_repeated = True
+            carried = text_baselines[page].carried
+            risen = [(line, 1 + carried[line]) for line in read.lines + (read.frame_lines or [])]
+            since, same = seq - 1, None
         else:
             risen += _first_unreported_frame_lines(same, read)
         shown, cut = _render_unreported(
-            risen, seq - since if since is not None else 0, before_this_call=before_this_call
+            risen,
+            seq - since if since is not None else 0,
+            before_this_call=before_this_call,
+            keep_repeated=keep_repeated,
         )
         _commit_unreported(page, read, cut, None if shown_whole else same, since)
         return shown
@@ -21563,7 +21612,8 @@ def build_browser_tools(
         selector = args.get("selector")
         if not selector:
             return ToolResult.error("click needs a selector, or mark=N from the last look().")
-        clicked_name = _CLICK_TARGET_NAME.get() or selector
+        name_target = _CLICK_TARGET_NAME.get()
+        clicked_name = name_target() if name_target is not None else selector
         if (picks := _CLICK_CHOICE_PICK.get()) is not None and not picks:
             picks.append(await _choice_pick(page, selector))
         if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()) and await _rows_unlisted(page, selector):
@@ -30163,6 +30213,28 @@ def build_browser_tools(
             line += f"; {group['checked']} options in this group are checked"
         return line
 
+    def _listed_name(entry: dict[str, Any]) -> str:
+        label = _observe_quoted_field(str(entry.get("option") or ""), OBSERVE_DISPLAY_WIDTHS["label"], cut_before=False)
+        return f"{entry.get('kind') or ''} {_observe_render_clips(label)}"
+
+    def _listed_as(entry: dict[str, Any]) -> str:
+        """Where a control sat when observe last read the page: what told it from a line that reads the same, and the
+        field before it when the page has its name more than once, such as one of several 'Select' buttons."""
+        if entry.get("reresolved"):
+            return ""
+        listed = [e for e in _observe_manifest.values() if e.get("owner") is entry.get("owner")]
+        alike = [e for e in listed if (e.get("kind"), e.get("option")) == (entry.get("kind"), entry.get("option"))]
+        after = ""
+        if len(alike) > 1 and (pos := entry.get("pos")):
+            before = [e for e in listed if (at := e.get("pos")) and at[0] == pos[0] and at[1] < pos[1]]
+            # The nearest one decides: past another control of this name, a field would be that control's.
+            near = max((e for e in before if e.get("field") or e in alike), key=lambda e: e["pos"][1], default=None)
+            if near is not None and near not in alike and near.get("option"):
+                after = f"after {_listed_name(near)}{near.get('told_apart') or ''}{near.get('value') or ''}"
+        facts = ", ".join(filter(None, ((entry.get("told_apart") or "").strip(), after)))
+        # Dated, since the agent may have typed into that field after the observe.
+        return f"; at the last observe: {facts}" if facts else ""
+
     def _with_pick_echo(handler: ToolHandler) -> ToolHandler:
         # Names the question observe bound the clicked option to, so a wrong pairing is visible in the result.
         @functools.wraps(handler)
@@ -30176,15 +30248,9 @@ def build_browser_tools(
                 [] if any(isinstance(e.get("choice_group"), int) for e in _observe_manifest.values()) else None
             )
             pick_token = _CLICK_CHOICE_PICK.set(picks)
-            label = _observe_quoted_field(
-                str(entry.get("option") or ""), OBSERVE_DISPLAY_WIDTHS["label"], cut_before=False
+            name_token = _CLICK_TARGET_NAME.set(
+                (lambda: f"{_listed_name(entry)} (ref={ref.group(1)}{_listed_as(entry)})") if ref and entry else None
             )
-            named = (
-                f"{entry.get('kind') or ''} {_observe_render_clips(label)} (ref={ref.group(1)})"
-                if ref and entry
-                else ""
-            )
-            name_token = _CLICK_TARGET_NAME.set(named)
             try:
                 result = await handler(args)
             finally:
@@ -30671,6 +30737,12 @@ def _look_text(text: str, width: int) -> str:
     """A `look` legend field, after its signed URLs are masked: hidden values are masked BEFORE the cut too, since the
     loop masks whole matches only and a cut that split one would leak its start into the transcript."""
     return _digest_token(_hidden_from_model(text), width)
+
+
+def _holds_a_value(e: dict[str, Any]) -> bool:
+    if e.get("role") in ("textbox", "combobox", "searchbox", "spinbutton") or e["tag"] in ("select", "textarea"):
+        return True
+    return e["tag"] == "input" and e.get("type") not in ("button", "submit", "reset", "image", "checkbox", "radio")
 
 
 def _observe_kind(e: dict[str, Any]) -> str:
