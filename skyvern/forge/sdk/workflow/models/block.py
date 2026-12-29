@@ -8447,6 +8447,8 @@ class CodeBlock(Block):
     user_owned_goal: bool | None = None
     goal_needs_regeneration: bool | None = None
     code_edited_by_hand: bool | None = None
+    # Left out while unset, so the checksum of an agent that nobody changed stays the same.
+    waits_for_page: bool | None = Field(default=None, exclude_if=lambda waits: waits is None)
     totp_verification_url: str | None = None
 
     BLOCKED_ATTRS: ClassVar[frozenset[str]] = CODE_BLOCK_BLOCKED_ATTRS

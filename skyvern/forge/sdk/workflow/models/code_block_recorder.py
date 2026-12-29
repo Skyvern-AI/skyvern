@@ -23,6 +23,7 @@ from skyvern.forge.sdk.core.skyvern_context import canonical_url
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.id import generate_action_id
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.schemas.steps import PageStillLoading
 from skyvern.utils.url_validators import redacted_url_origin
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ACTION_TYPE_TO_CLASS, Action, ActionStatus, SelectOption
@@ -75,6 +76,7 @@ MAX_RECORDED_ACTION_VALIDATION_ERROR_FIELDS = 20
 RECORDED_TEXT_MAX_CHARS = 24 * 1024
 RECORDED_DESCRIPTION_MAX_CHARS = 300
 PENDING_CALL_DELAY_SECONDS = 20.0
+MAX_STILL_LOADING_REQUESTS = 5
 # Shared by persistence and Copilot projection. The measured attribute-heavy click fixture's
 # first cause line ends at character 933, so 1000 retains it without forwarding the 8000-character
 # capture budget into storage, the run UI, or model context.
@@ -910,6 +912,7 @@ class _Recorder:
         self.open_calls = 0
         # After the screenshot of the call, so only the block's own time counts from here.
         self.last_call_returned_at = 0.0
+        self.page_still_loading: PageStillLoading | None = None
         self._next_action_order = 0
         self._on_action = on_action
         self._on_pending_action = on_pending_action
@@ -2021,6 +2024,16 @@ class RecordingPage:
 
     def _main_frame_commits(self) -> int | None:
         return self.__recorder.main_frame_commits.get(id(self.__page))
+
+    def _note_still_loading(self, seconds: float, requests: list[str]) -> None:
+        earlier = self.__recorder.page_still_loading or PageStillLoading(seconds=0)
+        self.__recorder.page_still_loading = PageStillLoading(
+            seconds=max(seconds, earlier.seconds),
+            requests=list(dict.fromkeys([*earlier.requests, *requests]))[:MAX_STILL_LOADING_REQUESTS],
+        )
+
+    def _still_loading(self) -> PageStillLoading | None:
+        return self.__recorder.page_still_loading
 
     def _detach_document_observers(self) -> None:
         self.__recorder.detach_document_observers()

@@ -4028,6 +4028,7 @@ async def run_code(
         parameters=block_validation_output.input_parameters,
         output_parameter=block_validation_output.output_parameter,
         totp_verification_url=definition.totp_verification_url if isinstance(definition, CodeBlock) else None,
+        waits_for_page=definition.waits_for_page if isinstance(definition, CodeBlock) else None,
     )
     block_result = await code_block.execute_safe(
         workflow_run_id=block_validation_output.workflow_run_id,

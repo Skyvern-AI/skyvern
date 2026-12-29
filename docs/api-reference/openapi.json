@@ -12291,6 +12291,17 @@
             ],
             "title": "Code Edited By Hand"
           },
+          "waits_for_page": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waits For Page"
+          },
           "totp_verification_url": {
             "anyOf": [
               {
@@ -12565,6 +12576,18 @@
             ],
             "title": "Code Edited By Hand",
             "description": "True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one"
+          },
+          "waits_for_page": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waits For Page",
+            "description": "True when this block's code waits until the page has loaded before it reads the page or acts on it: up to 5 seconds after the page last changed, at most 30 seconds in one call. Set by Ember on code that it writes; a value Ember submits is ignored"
           },
           "totp_verification_url": {
             "anyOf": [

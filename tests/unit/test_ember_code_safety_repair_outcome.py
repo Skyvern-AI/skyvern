@@ -33,6 +33,7 @@ def _yaml(code: str, *, label: str = "download_result") -> str:
         "  blocks:\n"
         "  - block_type: code\n"
         f"    label: {json.dumps(label)}\n"
+        "    waits_for_page: true\n"
         "    code: |\n"
         f"{indented}\n"
     )

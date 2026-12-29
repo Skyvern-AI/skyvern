@@ -110,6 +110,7 @@ class WorkflowDefinitionYamlBlocksItem_Code(UniversalBaseModel):
     user_owned_goal: typing.Optional[bool] = None
     goal_needs_regeneration: typing.Optional[bool] = None
     code_edited_by_hand: typing.Optional[bool] = None
+    waits_for_page: typing.Optional[bool] = None
     totp_verification_url: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:

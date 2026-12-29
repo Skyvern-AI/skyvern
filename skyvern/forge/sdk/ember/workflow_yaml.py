@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -1452,6 +1453,39 @@ def preserve_untouched_block_configuration(
             fields["export_data_schema"] = None
         if fields:
             workflow_yaml = _replace_block_fields_source(workflow_yaml, label, fields)
+    return workflow_yaml
+
+
+def _code_blocks(workflow_yaml: str | None) -> list[dict[str, Any]]:
+    try:
+        locations = workflow_block_locations(safe_load_no_dates(workflow_yaml or ""))
+    except yaml.YAMLError:
+        return []
+    blocks = [location.block for location in locations]
+    return [
+        block for block in blocks if is_code_block_type(block.get("block_type")) and isinstance(block.get("code"), str)
+    ]
+
+
+def mark_page_waits_in_yaml(workflow_yaml: str, *earlier_yamls: str | None) -> str:
+    """Code that Ember writes or changes waits for its page; a step whose code it leaves alone keeps its value."""
+    blocks = _code_blocks(workflow_yaml)
+    labels = [block.get("label") for block in blocks]
+    earlier = [block for earlier_yaml in earlier_yamls for block in _code_blocks(earlier_yaml)]
+    for block in blocks:
+        same_code = [step for step in earlier if step["code"].strip() == block["code"].strip()]
+        label = block.get("label")
+        if label not in [step.get("label") for step in same_code]:
+            # A step with this code that is gone has a new name now. Only one block can be that step.
+            label = next((step.get("label") for step in same_code if step.get("label") not in labels), None)
+            labels.append(label)
+        values = [step.get("waits_for_page") for step in same_code if step.get("label") == label]
+        waits = True if not values or True in values else values[0]
+        if block.get("waits_for_page") is not waits:
+            # Two blocks with one label can't be told apart here; the save refuses them later.
+            with suppress(BlockEditError):
+                fields = {"waits_for_page": waits}
+                workflow_yaml = _replace_block_fields_source(workflow_yaml, str(block.get("label")), fields)
     return workflow_yaml
 
 

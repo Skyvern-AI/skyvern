@@ -1061,6 +1061,30 @@ async def _attach_ai_fallback_facts(
         ).model_dump(mode="json", exclude_none=True)
 
 
+async def _attach_page_loading_facts(
+    blocks: list[WorkflowRunBlock], results: list[dict[str, Any]], organization_id: str, *, withhold_urls: bool
+) -> None:
+    """Say on a code block's row that its code went on while the page was still loading: the block completes, and an
+    answer like "nothing found" would look final."""
+    task_ids = [block.task_id for block in blocks if block.task_id and block.block_type == BlockType.CODE]
+    if not task_ids:
+        return
+    try:
+        steps = await app.DATABASE.tasks.get_steps_by_task_ids(task_ids, organization_id)
+    except Exception:
+        LOG.warning("Failed to read page loading facts for run results", organization_id=organization_id, exc_info=True)
+        return
+    facts_by_task = {
+        step.task_id: step.output.page_still_loading for step in steps if step.output and step.output.page_still_loading
+    }
+    for block, result in zip(blocks, results):
+        if fact := facts_by_task.get(block.task_id or ""):
+            requests = [] if withhold_urls else fact.requests
+            asked = ", ".join(url for request in requests if (url := screened_recorded_url(request)[0]))
+            reason = f"no answer yet from {asked}" if asked else "one of its requests had no answer yet"
+            result["page_still_loading"] = f"The page was still loading after {fact.seconds:g} seconds: {reason}."
+
+
 def _recorded_run_block_result(block: WorkflowRunBlock) -> dict[str, Any]:
     """Project one persisted run-block row without dropping its machine identity."""
     result: dict[str, Any] = {
@@ -6193,6 +6217,9 @@ async def _run_blocks_with_minted_browser_claim(
                 # This exit is not terminal, so a run still owed its handoff has one-time codes or
                 # worker-resolved secrets the scrubber cannot catch yet: live page facts stay out.
                 secrets_unregistered = _origin_run_secrets_unregistered(origin_registry, workflow_run.workflow_run_id)
+                await _attach_page_loading_facts(
+                    watchdog_block_rows, watchdog_blocks, ctx.organization_id, withhold_urls=secrets_unregistered
+                )
                 # Dispatched runs: the worker owns the run session, so do not attach to it over CDP.
                 current_url, page_title = (
                     ("", "")
@@ -6392,6 +6419,7 @@ async def _run_blocks_with_minted_browser_claim(
         run_carried_secrets = _origin_registry_contains_sensitive_values(origin_registry, workflow_run.workflow_run_id)
         # A final status does not mean the handoff arrived: the worker's publish can fail or land late.
         secrets_unregistered = _origin_run_secrets_unregistered(origin_registry, workflow_run.workflow_run_id)
+        await _attach_page_loading_facts(blocks, results, ctx.organization_id, withhold_urls=secrets_unregistered)
         await _attach_failed_block_screenshots(blocks, results, ctx.organization_id)
 
         # final_status is guaranteed set here: every non-success exit returns
@@ -6922,6 +6950,7 @@ async def _get_run_results(
     await _attach_ai_fallback_facts(
         blocks, results, actions_by_task, workflow_run_id=workflow_run_id, organization_id=ctx.organization_id
     )
+    await _attach_page_loading_facts(blocks, results, ctx.organization_id, withhold_urls=secrets_unscrubbable)
     await _attach_failed_block_screenshots(blocks, results, ctx.organization_id)
 
     newest_failed = newest_failed_block(results)
@@ -7211,7 +7240,7 @@ def _run_results_row_fields(row_key: str, row: Mapping[str, Any], facts: RunBloc
             entry["current_value_preview"] = _serialized_run_value(facts["current_value"])[
                 :_RUN_RESULTS_ROW_PREVIEW_CHARS
             ]
-    for key in ("ai_fallback", "parent_block_label"):
+    for key in ("ai_fallback", "parent_block_label", "page_still_loading"):
         if row.get(key):
             entry[key] = row[key]
     for key in ("failure_reason", "error_codes", "final_url", "at_failure_evidence"):

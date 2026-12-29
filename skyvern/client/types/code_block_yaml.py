@@ -56,6 +56,11 @@ class CodeBlockYaml(UniversalBaseModel):
     True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one
     """
 
+    waits_for_page: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    True when this block's code waits until the page has loaded before it reads the page or acts on it: up to 5 seconds after the page last changed, at most 30 seconds in one call. Set by Ember on code that it writes; a value Ember submits is ignored
+    """
+
     totp_verification_url: typing.Optional[str] = pydantic.Field(default=None)
     """
     2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument
