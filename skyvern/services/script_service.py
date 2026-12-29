@@ -4622,7 +4622,7 @@ async def loop(
 
     loop_is_page_derived = loop_source_is_page_derived(
         loop_values,
-        loop_variable_reference,
+        loop_block.loop_variable_reference,
         workflow_run_context,
         block_validation_output.label,
         jinja_sandbox_env,
