@@ -11,9 +11,11 @@ import type {
 import { getHostname } from "@/util/getHostname";
 import { useCredentialTestStore } from "@/store/useCredentialTestStore";
 import {
+  closeLoginTestToast,
   closeMailboxReconnectToast,
+  showLoginTestFailedToast,
   showMailboxReconnectToast,
-} from "./showMailboxReconnectToast";
+} from "./loginTestToast";
 
 const MAX_POLL_DURATION_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_MS = 5000;
@@ -58,7 +60,7 @@ function useBackgroundCredentialTest() {
   // Full cleanup: stop polling AND clear the persisted store.
   // Used when a test reaches a terminal state (completed/failed/timeout).
   const cleanup = useCallback(() => {
-    closeMailboxReconnectToast();
+    closeLoginTestToast();
     const current = activeTestRef.current;
     if (current?.timeoutId) {
       clearTimeout(current.timeoutId);
@@ -180,14 +182,14 @@ function useBackgroundCredentialTest() {
           return;
         }
         const host = test.url ? getHostname(test.url) : null;
-        toast({
+        showLoginTestFailedToast({
           title: host
             ? `Unable to save browser session for ${host}`
             : "Unable to save browser session",
-          description:
+          reason:
             data.failure_reason ??
             "The login test did not succeed. Your credential is saved but without a browser profile.",
-          variant: "destructive",
+          workflowRunId: test.workflowRunId,
         });
         return;
       }
@@ -238,7 +240,7 @@ function useBackgroundCredentialTest() {
       return;
     }
 
-    closeMailboxReconnectToast();
+    closeLoginTestToast();
     if (current?.timeoutId) {
       clearTimeout(current.timeoutId);
     }

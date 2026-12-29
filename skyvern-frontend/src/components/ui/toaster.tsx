@@ -23,7 +23,11 @@ export function Toaster() {
               )}
             </div>
             {action}
-            <ToastClose />
+            <ToastClose
+              className={
+                props.duration === Infinity ? "opacity-100" : undefined
+              }
+            />
           </Toast>
         );
       })}

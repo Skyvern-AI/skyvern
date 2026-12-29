@@ -6,18 +6,27 @@ export type FormattedFailureReason = {
   detail: string | null;
 };
 
+const BLOCK_WRAPPER =
+  /^.{0,120}?\bblock (?:failed|terminated|timed out)[.:]\s*(?:failure )?reason:\s*/i;
+
+function unescaped(raw: string): string {
+  return raw.replace(/\\n/g, "\n").replace(/\\t/g, "  ").trim();
+}
+
 // Block failures arrive wrapped — "login block failed. failure reason: …" or
 // "navigation block terminated|timed out. Reason: …" — with literal escape
-// sequences. The wrapper only repeats the block the line already names, so the
-// headline leads with the inner cause; the line truncates, so detail keeps all of it.
-export function formatFailureReason(raw: string): FormattedFailureReason {
-  const text = raw.replace(/\\n/g, "\n").replace(/\\t/g, "  ").trim();
+// sequences.
+export function failureCause(raw: string): string {
+  const text = unescaped(raw);
+  return text.replace(BLOCK_WRAPPER, "").trim() || text;
+}
 
-  const blockWrapper = text.match(
-    /^.{0,120}?\bblock (?:failed|terminated|timed out)[.:]\s*(?:failure )?reason:\s*/i,
-  );
-  const cause = blockWrapper ? text.slice(blockWrapper[0].length).trim() : "";
-  if (cause) {
+// The wrapper only repeats the block the line already names, so the headline
+// leads with the inner cause; the line truncates, so detail keeps all of it.
+export function formatFailureReason(raw: string): FormattedFailureReason {
+  const text = unescaped(raw);
+  const cause = failureCause(text);
+  if (cause !== text) {
     return { headline: formatFailureReason(cause).headline, detail: cause };
   }
 
