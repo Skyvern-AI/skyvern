@@ -92,14 +92,14 @@ export function failureOf(source: BlockSource): BlockFailure {
   const reason =
     textOf(block.failure_reason) ?? textOf(recordOf(block.output).reason);
   const inCode = describeCodeBlockFailure(block);
-  if (inCode && !source.gmailNeedsReconnect) {
+  if (inCode && !source.mailboxNeedsReconnect) {
     return {
       sentence: inCode.title,
       detail: [reason, inCode.guidance].filter(Boolean).join("\n"),
     };
   }
   if (!reason) return { sentence: withoutReason(block.status), detail: null };
-  // A lost Gmail is not the code's fault, so the heading is the error's own sentence, not the classifier's title.
+  // A lost inbox is not the code's fault, so the heading is the error's own sentence, not the classifier's title.
   if (inCode?.message) {
     return {
       sentence: formatFailureReason(inCode.message).headline,

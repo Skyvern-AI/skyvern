@@ -216,7 +216,12 @@ export function triggerEmailInputs(
   action: IntegrationActionSpec,
 ): Record<string, unknown> {
   const properties = action.inputs.properties ?? {};
-  if ("trigger_email" in properties) return { trigger_email: true };
+  if ("trigger_email" in properties)
+    return {
+      trigger_email: true,
+      // Empty means the folder that the trigger watches. The usual default is the inbox, where its email may not be.
+      ...(properties.email_client?.const === "outlook" && { folder: "" }),
+    };
   if ("message_id" in properties) return { message_id: TRIGGER_EMAIL_ID };
   return {};
 }

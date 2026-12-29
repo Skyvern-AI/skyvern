@@ -1629,7 +1629,11 @@ function convertToNode(
           credentialId: block.credential_id ?? "",
           credentialSource: block.credential_source ?? "native",
           connectionId: block.connection_id ?? "",
-          folder: block.folder ?? "INBOX",
+          folder:
+            block.folder ??
+            (block.email_client === "outlook" && block.trigger_email
+              ? ""
+              : "INBOX"),
           prompt: block.prompt ?? "",
           sender: block.sender ?? "",
           subject: block.subject ?? "",
@@ -4521,7 +4525,6 @@ function getWorkflowBlock(
           }),
         ...(node.data.triggerEmail &&
           node.data.organizeAction != null &&
-          node.data.emailClient === "gmail" &&
           node.data.credentialSource !== "nango" && { trigger_email: true }),
         ...(keepOrganize &&
           node.data.organizeLabel !== undefined && {

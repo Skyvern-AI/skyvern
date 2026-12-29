@@ -1,4 +1,4 @@
-import type { FailureCategory } from "@/api/types";
+import type { FailureCategory, MailboxProvider } from "@/api/types";
 
 // Mirrors FailureCategory in skyvern/forge/failure_classifier.py. Workflow authors can also raise
 // their own free-form error codes as the category; those are shown verbatim because customers match
@@ -144,10 +144,15 @@ function getFailureCategoryDisplay({
 
 const HAR_ANTI_BOT_DIAGNOSTIC = "har_anti_bot_diagnostic";
 const MODEL_VERDICT = "model_verdict";
-const GMAIL_NEEDS_RECONNECT = "gmail_needs_reconnect";
+
+function lostMailboxProvider(reasonCode: unknown): MailboxProvider | null {
+  if (reasonCode === "gmail_needs_reconnect") return "gmail";
+  if (reasonCode === "outlook_needs_reconnect") return "outlook";
+  return null;
+}
 
 // failure_category is untyped JSON on the backend and can carry model output, so guard at runtime.
-// A HAR diagnostic, a Task V3 model verdict or a lost Gmail in first place is not a category of its own.
+// A HAR diagnostic, a Task V3 model verdict or a lost inbox in first place is not a category of its own.
 function getPrimaryFailureCategory(
   entries: ReadonlyArray<FailureCategory> | null | undefined,
 ): FailureCategory | null {
@@ -156,7 +161,7 @@ function getPrimaryFailureCategory(
     !first ||
     first.reason_code === HAR_ANTI_BOT_DIAGNOSTIC ||
     first.reason_code === MODEL_VERDICT ||
-    first.reason_code === GMAIL_NEEDS_RECONNECT ||
+    lostMailboxProvider(first.reason_code) ||
     typeof first.category !== "string" ||
     !first.category.trim()
   ) {
@@ -165,19 +170,21 @@ function getPrimaryFailureCategory(
   return first;
 }
 
-/** Whether the run failed because Skyvern can't read the Gmail that its login code goes to. */
-function needsGmailReconnect(
+/** The mail service of the lost inbox that a failed login's code goes to, null without one. */
+function lostMailbox(
   entries: ReadonlyArray<FailureCategory> | null | undefined,
-): boolean {
-  return (
-    Array.isArray(entries) &&
-    entries.some((entry) => entry?.reason_code === GMAIL_NEEDS_RECONNECT)
-  );
+): MailboxProvider | null {
+  if (!Array.isArray(entries)) return null;
+  for (const entry of entries) {
+    const provider = lostMailboxProvider(entry?.reason_code);
+    if (provider) return provider;
+  }
+  return null;
 }
 
 export {
   getFailureCategoryDisplay,
   getPrimaryFailureCategory,
   HAR_ANTI_BOT_DIAGNOSTIC,
-  needsGmailReconnect,
+  lostMailbox,
 };

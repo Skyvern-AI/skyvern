@@ -13,7 +13,7 @@ import { integrationCatalogQueryOptions } from "@/hooks/useIntegrationCatalogQue
 import { statusIsFinalized } from "@/routes/tasks/types";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { apiPathPrefix } from "@/util/env";
-import { needsGmailReconnect } from "@/util/failureCategoryDisplay";
+import { lostMailbox } from "@/util/failureCategoryDisplay";
 import { isRecord } from "@/util/utils";
 
 import {
@@ -174,7 +174,7 @@ export function useBlockView(
       action,
       runFileUrls: runFilesFor(item, run),
       parameters: run?.workflow.workflow_definition.parameters ?? [],
-      gmailNeedsReconnect: needsGmailReconnect(run?.failure_category),
+      mailboxNeedsReconnect: lostMailbox(run?.failure_category) !== null,
     });
   }, [action, block, definition, inputs, run, timeline]);
 }

@@ -130,7 +130,7 @@ export const helpTooltips = {
     emailClient: "Choose Gmail or Outlook as the inbox provider.",
     credentialId: "The connected email account used to read inbox messages.",
     folder:
-      "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox.",
+      "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox. For the email that started this agent, empty means the folder that its Outlook trigger watches.",
     prompt:
       "An AI model reads each email the filters find and keeps it if it fits. It adds time and cost and can be wrong; an email it cannot check is left out. Empty keeps all.",
     sender:

@@ -9,30 +9,38 @@ import { Link } from "react-router-dom";
 import { cn } from "@/util/utils";
 import { MagicWandIcon, ReloadIcon } from "@radix-ui/react-icons";
 
-import { type WorkflowRunStatusApiResponseWithWorkflow } from "@/api/types";
+import type {
+  MailboxProvider,
+  WorkflowRunStatusApiResponseWithWorkflow,
+} from "@/api/types";
 import { runIsRetryWaiting } from "@/routes/workflows/workflowRun/runRetryState";
 import { Button } from "@/components/ui/button";
 
 import { type RunErrorCode } from "../runProjections";
 // Reconnect or Fix leads when it is offered; Retry is the primary only when it stands alone.
 export function FailureRecoveryActions({
-  reconnectGmail = false,
+  reconnectProvider,
   onFix,
   onRetry,
 }: {
-  reconnectGmail?: boolean;
+  reconnectProvider: MailboxProvider | null;
   onFix?: () => void;
   onRetry?: () => void;
 }) {
-  if (!reconnectGmail && !onFix && !onRetry) {
+  if (!reconnectProvider && !onFix && !onRetry) {
     return null;
   }
   return (
     <>
-      {reconnectGmail ? (
+      {reconnectProvider ? (
         <Button size="sm" asChild>
-          <Link to="/integrations" state={{ connectedIntegrationId: "gmail" }}>
-            Reconnect Gmail
+          <Link
+            to="/integrations"
+            state={{ connectedIntegrationId: reconnectProvider }}
+          >
+            {reconnectProvider === "gmail"
+              ? "Reconnect Gmail"
+              : "Reconnect Outlook"}
           </Link>
         </Button>
       ) : null}
@@ -45,7 +53,7 @@ export function FailureRecoveryActions({
       {onRetry ? (
         <Button
           size="sm"
-          variant={reconnectGmail || onFix ? "secondary" : "default"}
+          variant={reconnectProvider || onFix ? "secondary" : "default"}
           onClick={onRetry}
         >
           <ReloadIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />

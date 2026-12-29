@@ -38,6 +38,7 @@ import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import {
   emailInboxCredentialUpdate,
   clearedInboxFilters,
+  outlookActionUpdate,
   TRIGGER_EMAIL_ID,
   type EmailClient,
   type EmailInboxNode,
@@ -102,12 +103,10 @@ type EmailInboxFieldsProps = {
 };
 
 function usesTriggerEmail(data: EmailInboxNodeData) {
-  if (data.emailClient !== "gmail" || data.credentialSource === "nango") {
-    return false;
-  }
+  if (data.credentialSource === "nango") return false;
   return data.organizeAction
     ? data.triggerEmail
-    : data.messageId === TRIGGER_EMAIL_ID;
+    : data.emailClient === "gmail" && data.messageId === TRIGGER_EMAIL_ID;
 }
 
 function EmailInboxDataFields({
@@ -125,7 +124,9 @@ function EmailInboxDataFields({
   const folderLabel = data.emailClient === "outlook" ? "Folder" : "Label";
   return (
     <div className="space-y-3">
-      {showTriggerEmail && data.emailClient === "gmail" && !isNango ? (
+      {showTriggerEmail &&
+      !isNango &&
+      (data.emailClient === "gmail" || data.organizeAction) ? (
         <div className="flex items-center justify-between gap-2">
           <Label
             htmlFor={`${blockId}-trigger-email`}
@@ -150,10 +151,12 @@ function EmailInboxDataFields({
                       ...clearedInboxFilters(data),
                     }
                   : {}),
-                // The folder field hides, and a hidden template there would still fail the save.
+                // Where the folder field hides, a hidden template there would still fail the save. For Outlook, empty
+                // means the folder that the trigger watches.
                 ...(checked &&
                   data.organizeAction &&
-                  data.organizeAction !== "move" && { folder: "" }),
+                  (data.organizeAction !== "move" ||
+                    data.emailClient === "outlook") && { folder: "" }),
               })
             }
           />
@@ -201,7 +204,7 @@ function EmailInboxDataFields({
               nodeId={blockId}
               onChange={(next) => update({ folder: next })}
               value={data.folder}
-              placeholder="Inbox"
+              placeholder={triggerEmail ? "The trigger's folder" : "Inbox"}
               className="nopan text-xs"
             />
           ) : (
@@ -503,7 +506,7 @@ function EmailInboxEditorBody({
     data.messageId && data.messageId !== TRIGGER_EMAIL_ID
       ? { messageId: "" }
       : {};
-  const leaveNativeGmail = {
+  const clearMessageSelection = {
     ...(data.triggerEmail ? { triggerEmail: false } : {}),
     ...(data.messageId ? { messageId: "" } : {}),
   };
@@ -520,7 +523,7 @@ function EmailInboxEditorBody({
         skipKnownSenders: false,
         checkedLabel: null,
       }),
-      ...leaveNativeGmail,
+      ...clearMessageSelection,
       loadedSettings: undefined,
     });
   };
@@ -599,15 +602,7 @@ function EmailInboxEditorBody({
               <Select
                 value={data.organizeAction ?? "read"}
                 disabled={!editable || readOnly}
-                onValueChange={(value) =>
-                  update({
-                    organizeAction:
-                      value === "read"
-                        ? null
-                        : (value as EmailInboxNodeData["organizeAction"]),
-                    organizeLabel: null,
-                  })
-                }
+                onValueChange={(value) => update(outlookActionUpdate(value))}
               >
                 <SelectTrigger className="nopan text-xs" aria-label="Action">
                   <SelectValue />

@@ -1486,8 +1486,10 @@ export type TestLoginResponse = {
   status: string;
 };
 
+export type MailboxProvider = "gmail" | "outlook";
+
 export type AccountToReconnect = {
-  provider: "gmail";
+  provider: MailboxProvider;
   connection_id: string;
   email_address: string;
 };

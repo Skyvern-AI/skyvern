@@ -112,8 +112,8 @@ export type BlockSource = {
   // The run's own download addresses, which are signed anew on every load.
   runFileUrls: ReadonlyArray<string>;
   parameters: ReadonlyArray<{ key: string }>;
-  // The run lost the Gmail that its login code goes to, so no advice on the code can help.
-  gmailNeedsReconnect: boolean;
+  // The run lost the inbox that its login code goes to, so no advice on the code can help.
+  mailboxNeedsReconnect: boolean;
 };
 
 export type BlockReading = Partial<BlockView>;

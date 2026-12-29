@@ -34,14 +34,14 @@ import {
 } from "@/store/PageSlots";
 import {
   HAR_ANTI_BOT_DIAGNOSTIC,
-  needsGmailReconnect,
+  lostMailbox,
 } from "@/util/failureCategoryDisplay";
 import { cn, isRecord } from "@/util/utils";
 import {
   FirstRunRecoveryGuidance,
   shouldShowRecoveryGuidance,
 } from "@/components/onboarding/FirstRunRecoveryGuidance";
-import { useCanReconnectGmail } from "@/hooks/useCanReconnectGmail";
+import { useCanReconnectMailbox } from "@/hooks/useCanReconnectMailbox";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import {
@@ -578,13 +578,13 @@ export function RunView({
     () => resolveLandingSelectionId(frames, currentTimeline, finalized),
     [frames, currentTimeline, finalized],
   );
-  const gmailNeedsReconnect = needsGmailReconnect(
-    workflowRun?.failure_category,
+  const lostProvider = lostMailbox(workflowRun?.failure_category);
+  const canReconnect = useCanReconnectMailbox(
+    failed && !embedded ? lostProvider : null,
   );
-  const canReconnectGmail = useCanReconnectGmail(failed && gmailNeedsReconnect);
   const codeFailure = useMemo(
     () =>
-      gmailNeedsReconnect
+      lostProvider
         ? null
         : findRunCodeBlockFailure(
             workflowRun?.failure_reason,
@@ -592,7 +592,7 @@ export function RunView({
             finallyBlockLabel,
           ),
     [
-      gmailNeedsReconnect,
+      lostProvider,
       workflowRun?.failure_reason,
       currentTimeline,
       finallyBlockLabel,
@@ -1104,18 +1104,17 @@ export function RunView({
     ...(codeFailure && !adviceInPane ? [codeFailure.guidance] : []),
     ...matchFailureTips(workflowRun.failure_reason ?? null),
   ];
-  // Editing code cannot reach a sandbox that was never available, or a Gmail that
+  // Editing code cannot reach a sandbox that was never available, or an inbox that
   // Skyvern can't read, so a fault the block did not cause offers no Ember session
   // that would rewrite working code.
   const showFix =
-    !gmailNeedsReconnect &&
-    (codeFailure === null || codeFailure.recovery !== "retry");
+    !lostProvider && (codeFailure === null || codeFailure.recovery !== "retry");
   const hasFixAction = Boolean(onFix && showFix);
   const recovery =
     failed && !embedded ? (
       <>
         <FailureRecoveryActions
-          reconnectGmail={canReconnectGmail}
+          reconnectProvider={canReconnect ? lostProvider : null}
           onFix={
             onFix && hasFixAction
               ? () => onFix(failedBlock?.label ?? null)
