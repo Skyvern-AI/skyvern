@@ -309,8 +309,8 @@ CoveredBranch = Literal[
     "unnamed",
     # The layer intercepts the pointer but paints nothing, so it is absent from the screenshot.
     "invisible",
-    # The layer is the field's own container and a non-interactive element in it takes the pointer;
-    # the message names that stamped element to click, so no controls are listed.
+    # The layer is the field's own container. A non-interactive element in it that takes the pointer is stamped and
+    # named to click, with no controls listed; an interactive one is only named, next to the container's controls.
     "own_container",
 ]
 

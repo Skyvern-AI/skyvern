@@ -8946,18 +8946,12 @@ _TYPE_TARGET_PROBE_JS = (
       return null;
     };
     const listed = new Set();
-    const bothEnds = (list) => (list.length > 8 ? list.slice(0, 5).concat(list.slice(-3)) : list);
-    const described = ({ c, label }) => {
+    for (const { c, label } of truncated ? picked.slice(0, 5).concat(picked.slice(-3)) : picked) {
       const csel = idSelector(c) || markerSelector(c) || ctlAddress(c);
-      if (!label && !csel) return null;
+      if (!label && !csel) continue;
       const shows = boundedClean(_shownText(c, label), 60);
-      return shows ? { selector: csel, label, shows } : { selector: csel, label };
-    };
-    for (const p of bothEnds(picked)) {
-      const control = described(p);
-      if (!control) continue;
-      allControls.push(control);
-      listed.add(p.c);
+      allControls.push(shows ? { selector: csel, label, shows } : { selector: csel, label });
+      listed.add(c);
     }
     // An icon-only close is often a bare <div onclick>, which no tag or role above names. Only a leaf
     // handler counts (a row, card or body handler wraps other controls), and at most two are added
@@ -8983,33 +8977,6 @@ _TYPE_TARGET_PROBE_JS = (
     const controls = allControls.concat(onclickControls);
     try { layer.setAttribute('data-tv3-cover', '1'); } catch (e) { /* best-effort */ }
     out.occluder = { selector: layerSelector, name: layerName, controls, truncated };
-    // The walk can stop on a container that holds the target too, with its form's other fields. What covers the target
-    // is then the largest part that lies over the click point and does not hold the target, such as a menu with no role.
-    let onTop = layer;
-    if (related(layer, el)) {
-      const up = (n) => n.assignedSlot || n.parentNode || n.host || null;
-      const [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
-      // Not every ancestor: a menu can hang out of a neighbouring field's section.
-      const liesOver = (n) => {
-        const b = n.nodeType === 1 && n.getBoundingClientRect();
-        return b && b.left <= x && x <= b.right && b.top <= y && y <= b.bottom;
-      };
-      onTop = hitResult.top;
-      for (let n = up(onTop); n && !related(n, el); n = up(n)) if (liesOver(n)) onTop = n;
-      const above = related(onTop, el) ? [] : picked.concat(leaves).filter(({ c }, i, all) =>
-        (related(onTop, c) || related(c, hitResult.top)) && all.findIndex((p) => p.c === c) === i);
-      out.occluder.onTop = { controls: bothEnds(above).map(described).filter(Boolean), truncated: above.length > 8 };
-    }
-    const fileInputFor = """
-    + _FILE_INPUT_FOR_JS
-    + r""";
-    try {
-      const fileInput = [hitResult.top, onTop].filter((n) => !related(n, el)).map(fileInputFor).find(Boolean);
-      if (fileInput) {
-        out.occluder.fileInput = idSelector(fileInput) || markerSelector(fileInput) || ctlAddress(fileInput);
-        out.occluder.fileInputHit = fileInput === hitResult.top;
-      }
-    } catch (e) { /* best-effort */ }
     // The scan above reads only this document, so a frame's own controls are never listed.
     if (/^i?frame$/i.test(String(layer.tagName || ''))) out.occluder.frame = true;
     if (layerText.join('').trim()) { out.occluder.text = layerText; out.occluder.textCut = layerTextCut; }
@@ -9063,12 +9030,20 @@ _TYPE_TARGET_PROBE_JS = (
     }
     // The walk can stop on a pinned ancestor of the field itself: a sticky header whose collapsed
     // search form lays a transparent click-catcher over its own inputs. There is nothing to dismiss.
-    // An interactive hit (the form's own submit button) is not a catcher: clicking it could submit.
+    // An interactive hit (the form's own submit button) is not a catcher: clicking it could submit, so it is only named.
     const activates = """
     + json.dumps(_INTERACTIVE_HIT_SEL)
     + r""";
-    if (related(layer, el) && ![hit, hitResult.top].some((n) => n && n.closest && n.closest(activates))) {
-      try { if (!COVER_ONLY) hit.setAttribute('data-tv3-catcher', '1'); out.occluder.ownContainer = true; } catch (e) { /* best-effort */ }
+    if (related(layer, el)) {
+      out.occluder.ownContainer = true;
+      const control = [hitResult.top, hit].map((n) => n && n.closest && n.closest(activates)).find(Boolean);
+      if (control) {
+        const t = related(control, el) ? hitResult.top : control;
+        const kind = String(t.tagName || '').toLowerCase() + (t.tagName === 'INPUT' ? ' type=' + t.type : '');
+        out.occluder.taker = t === layer ? {} : { selector: idSelector(t) || markerSelector(t) || ctlAddress(t), kind };
+      } else {
+        try { if (!COVER_ONLY) hit.setAttribute('data-tv3-catcher', '1'); } catch (e) { /* best-effort */ }
+      }
     }
     // Whether a PERSON would see this layer at all. A leftover consent backdrop still intercepts the
     // pointer (elementFromPoint returned it) but can paint nothing -- fully transparent, no visible
@@ -20572,7 +20547,9 @@ def build_browser_tools(
         *,
         verb: str = "typed into",
         offer_without_click: bool = False,
+        facts_only: bool = False,
     ) -> ToolResult:
+        # facts_only leaves out how to get past a layer: the one over an upload control can be the upload dialog itself.
         offered = offer_without_click and _covered_only_at_its_point(occluder)
         also = "" if verb == "clicked" or offered else " — a person could not click it either"
         name = str((occluder or {}).get("name") or "").strip()
@@ -20584,7 +20561,10 @@ def build_browser_tools(
         parts = _named_controls(occluder)
         branch = _covered_branch(occluder)
         said = _layer_text_clause(occluder, layer_selector) if branch == "named" else ""
-        _record_covered(occluder, "quoted" if said else branch, controls=[] if branch == "own_container" else parts)
+        # Set when the container holding the target is all that qualified and a control in it takes the click.
+        taker = (occluder or {}).get("taker") if branch == "own_container" else None
+        lists_none = branch == "own_container" and taker is None
+        _record_covered(occluder, "quoted" if said else branch, controls=[] if lists_none else parts)
         blocker = _blocking_layer(occluder, branch) if verb == "typed into" else None
         another_way = f"Re-observe and reach {selector} another way or act on a different control."
         if offered:
@@ -20592,6 +20572,8 @@ def build_browser_tools(
                 f"A click would press that element, so nothing was clicked or typed. {another_way} Or call type with "
                 f"without_click=true, which puts the caret in {selector} without a click, then types."
             )
+        if facts_only:
+            another_way = ""
         if branch == "clipped":
             # A dismissal is the one instruction that cannot be carried out here: the dialog, overlay
             # and banner it would name are what this branch is entered BECAUSE the probe ruled out.
@@ -20602,11 +20584,16 @@ def build_browser_tools(
             # container the control cannot be scrolled out of -- a section collapsed to no height, a
             # closed panel -- which is why the remedy is to reveal it, not to scroll it.
             lead = f"{layer_selector} clips" if layer_selector else "a container it sits inside clips"
-            opens = layer_selector or "that container"
-            return ToolResult.error(
+            clipped = (
                 f"{selector} cannot be {verb}: {lead} the point a click would land on, so the pointer "
                 f"reaches the container instead of the control{also}. Nothing over it qualified as a dialog, "
-                "an overlay or a banner, so there is nothing to dismiss — this is a collapsed section "
+                "an overlay or a banner"
+            )
+            if facts_only:
+                return ToolResult.error(f"{clipped}.", error_class="covered")
+            opens = layer_selector or "that container"
+            return ToolResult.error(
+                f"{clipped}, so there is nothing to dismiss — this is a collapsed section "
                 f"or a closed panel. Act on whatever opens {opens} (its header, its toggle, its "
                 "trigger) and re-observe, or act on a different control; repeating this will fail the "
                 "same way.",
@@ -20631,7 +20618,9 @@ def build_browser_tools(
                 f"nothing on screen, so you will not see it in a screenshot{also}."
             )
             if (occluder or {}).get("layerKind") == "hit_fallback":
-                return ToolResult.error(f"{invisible} {_UNQUALIFIED_HIT} {another_way}", error_class="covered")
+                return ToolResult.error(f"{invisible} {_UNQUALIFIED_HIT} {another_way}".rstrip(), error_class="covered")
+            if facts_only:
+                return ToolResult.error(invisible, error_class="covered")
             return ToolResult.error(
                 f"{invisible} It is most likely a leftover backdrop from a dialog or cookie banner that was "
                 "already dismissed. Do not keep trying to dismiss a visible overlay; press Escape, re-observe, "
@@ -20651,12 +20640,25 @@ def build_browser_tools(
                 f"({challenge_frame}), so it cannot be {verb}{also}. Its controls: {controls_desc}.",
                 error_class="covered",
             )
+        if taker is not None:
+            kind = taker.get("kind")
+            who = f"{taker.get('selector') or 'an element'} ({kind})" if kind else "a part of its own container"
+            listed = f" Its controls: {controls_desc}." if parts else ""
+            return ToolResult.error(
+                f"{selector} cannot be {verb}: {who} takes the pointer at its position{also}. {layer_desc} holds "
+                f"both.{listed} {another_way}".rstrip(),
+                error_class="covered",
+            )
         if branch == "own_container":
+            catcher = (
+                'That element is [data-tv3-catcher="1"].'
+                if facts_only
+                else 'Do not try to dismiss it; it holds the field. Click [data-tv3-catcher="1"] to activate the '
+                f"field, then retry {selector}."
+            )
             return ToolResult.error(
                 f"{selector} cannot be {verb}: an element inside {layer_desc}, the container this field "
-                "itself sits in, takes the pointer at the field's position. Do not try to dismiss it; it "
-                'holds the field. Click [data-tv3-catcher="1"] to activate the field, then retry '
-                f"{selector}.",
+                f"itself sits in, takes the pointer at the field's position. {catcher}",
                 error_class="covered",
             )
         if (occluder or {}).get("layerKind") == "hit_fallback":
@@ -20669,18 +20671,18 @@ def build_browser_tools(
             )
             return ToolResult.error(
                 f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}. {_UNQUALIFIED_HIT} "
-                f"{found} {another_way}",
+                f"{found} {another_way}".rstrip(),
                 error_class="covered",
             )
         # A layer that is quoted is reported, not prescribed for: its text may be the page answering the last action,
         # which closing it and retrying the same field does not address.
-        if said and not parts:
+        if (said or facts_only) and not parts:
             return ToolResult.error(
                 f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} {none_found}.",
                 data=blocker,
                 error_class="covered",
             )
-        if said:
+        if said or facts_only:
             return ToolResult.error(
                 f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} Its controls: "
                 f"{controls_desc}.",
@@ -20712,60 +20714,6 @@ def build_browser_tools(
             data=blocker,
             error_class="covered",
         )
-
-    def _covered_upload_report(selector: str, occluder: dict[str, Any]) -> str:
-        """What took the click on an upload control and what is on it, with no remedy: the cover may be an upload
-        dialog the task needs."""
-        if occluder.get("name") and not occluder.get("selector"):
-            occluder = {**occluder, "selector": '[data-tv3-cover="1"]'}
-        branch = _covered_branch(occluder)
-        # Set when the layer holds the target too: its other controls can be other fields' upload buttons.
-        holds_target = "onTop" in occluder
-        if holds_target:
-            occluder = {**occluder, **occluder["onTop"]}
-        parts = _named_controls(occluder)
-        said = _layer_text_clause(occluder, occluder.get("selector")) if branch == "named" and not holds_target else ""
-        _record_covered(occluder, "quoted" if said else branch, controls=parts)
-        layer, controls, none_found = _named_layer_text(occluder, parts)
-        if branch == "clipped":
-            clipper = occluder.get("selector") or "a container it sits inside"
-            return f"{selector} cannot be clicked: {clipper} clips the point a click would land on."
-        if holds_target:
-            taker = '[data-tv3-catcher="1"], an element' if branch == "own_container" else "another element"
-            facts = [
-                f"{selector} cannot be clicked: {taker} inside {layer} takes the click at its position. That container "
-                f"also holds {selector}."
-            ]
-        else:
-            facts = [f"{selector} is covered by {layer}, so it cannot be clicked.{said}"]
-            if occluder.get("invisible"):
-                facts.append("That layer paints nothing on screen.")
-        if branch == "challenge":
-            facts.append(f"It contains a challenge frame ({str(occluder['challengeFrame']).strip()}).")
-        if occluder.get("layerKind") == "hit_fallback":
-            facts.append(_UNQUALIFIED_HIT)
-        file_input = occluder.get("fileInput")
-        if parts:
-            where = (
-                f"Controls found on the part of {layer} that lies over {selector}" if holds_target else "Its controls"
-            )
-            facts.append(f"{where}: {controls}.")
-        elif not holds_target and not file_input:
-            facts.append(f"{none_found}.")
-        if file_input:
-            facts.append(
-                f"The element that took the click is a file input: {file_input}."
-                if occluder.get("fileInputHit")
-                else f"A file input is also there, but it is not what took the click: {file_input}."
-            )
-        if parts:
-            # Not "one of those controls": another field's upload button can be among them.
-            facts.append(
-                "If one of them is for this file, file_upload can be given that control with this same file: it clicks "
-                "the control and sets the file in the picker that opens, if one does. It does not click one that submits "
-                "a form."
-            )
-        return " ".join(facts)
 
     def _blocking_layer(occluder: dict[str, Any] | None, branch: CoveredBranch) -> dict[str, Any] | None:
         # Only a layer the walk qualified and the probe identified: a hit element, a clip, a ghost backdrop, a
@@ -22468,8 +22416,13 @@ def build_browser_tools(
     async def _caret_held_past_invisible_layer(page: Any, selector: str, occluder: dict[str, Any] | None) -> bool:
         # Typing needs the caret, not the pointer. A layer that paints nothing and holds no control (the probe's
         # invisible reading) stops only clicks, so a person whose caret is already in the field types straight on;
-        # a visible layer, a challenge frame or the field's own container is something they would deal with first.
-        if _covered_branch(occluder) != "invisible":
+        # a visible layer, a challenge frame or a catcher in the field's own container is something they would deal with
+        # first.
+        branch = _covered_branch(occluder)
+        unpainted_control = (
+            branch == "own_container" and "taker" in (occluder or {}) and (occluder or {}).get("invisible")
+        )
+        if branch != "invisible" and not unpainted_control:
             return False
         try:
             return await page.evaluate(_ACTIVE_IS_JS, await _probe_arg(page, selector)) is True
@@ -28858,13 +28811,16 @@ def build_browser_tools(
                         reach, covered = await _reach_after_failed_click(page, selector)
                         occluder = (reach or {}).get("occluder")
                         if covered and occluder:
-                            return ToolResult(
-                                "error",
-                                f"{selector} is not a file input and holds no single file input. "
-                                f"{_covered_upload_report(selector, occluder)}",
-                                staged,
-                                error_class="covered",
-                            )
+                            refusal = _covered_error(selector, occluder, verb="clicked", facts_only=True).content
+                            # A clipped control has nothing over it.
+                            if _covered_branch(occluder) != "clipped":
+                                refusal += (
+                                    " If what covers it is or has a file input or an upload button for this file, "
+                                    "file_upload can be given that instead, with this same file: it clicks an upload "
+                                    "button and sets the file in the picker that opens, if one does. It does not click "
+                                    "one that submits a form."
+                                )
+                            return ToolResult("error", refusal, staged, error_class="covered")
                         # With no element found on top, the driver's own reason says more than "something is on top".
                         return ToolResult(
                             "error",

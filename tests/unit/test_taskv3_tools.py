@@ -31122,8 +31122,8 @@ class _CoveredProbeFakePage(_TypeaheadFakePage):
         return await super().evaluate(js, arg)
 
 
-# The probe sets `ownContainer` when the named layer is an ancestor of the field and the element taking
-# the pointer is not itself interactive: a sticky header holding the input, with a transparent
+# The probe sets `ownContainer` when the named layer is an ancestor of the field, and no `taker` when the element
+# taking the pointer is not itself interactive: a sticky header holding the input, with a transparent
 # click-catcher span over it that the probe stamps `data-tv3-catcher`.
 _OWN_CONTAINER_OCCLUDER = {
     "selector": "#header",
@@ -31212,9 +31212,10 @@ async def test_the_real_probe_names_a_non_interactive_catcher_but_not_a_submit_b
             assert r.error_class == "covered", r.content
             assert "data-tv3-catcher" not in r.content and "Its controls:" in r.content, r.content
             assert await page.locator("[data-tv3-catcher]").count() == 0
-            # A layer of nothing but its own button has nothing to quote, so it keeps the dismissal message.
+            # Closing the header would take the field with it.
             if markup != _SIBLING_BANNER_HTML:
-                assert "Pick whichever one actually closes or dismisses the layer" in r.content, r.content
+                assert "#go (button) takes the pointer" in r.content, r.content
+                assert "closes or dismisses" not in r.content, r.content
 
 
 # A cover that qualifies as NOTHING: not pinned, no layer role, no aria-modal, not view-sized, and
@@ -31884,9 +31885,7 @@ async def test_a_hidden_value_the_page_spreads_over_a_line_break_is_masked_once_
 @pytest.mark.asyncio
 async def test_the_covered_record_names_a_quoted_layer_apart_from_a_named_one() -> None:
     quoted_html = _text_named_layer_html("<p>Members only past this point, and this sentence runs past the name.</p>")
-    controls_only = _STICKY_FORM_HTML.format(
-        over='<button id="go" type="submit" style="position:absolute;left:0;top:0;width:220px;height:40px">Go</button>'
-    )
+    controls_only = _SIBLING_BANNER_HTML.replace("Accept cookies ", "")
     for markup, selector, branch in ((quoted_html, "#email", "quoted"), (controls_only, "#name", "named")):
         async with _content_page(markup) as page:
             taskv3_loop._COVERED_LAYER.set(None)
@@ -33608,6 +33607,7 @@ async def test_file_upload_on_an_upload_control_that_is_not_the_input_lands_the_
         ("#send", "submits_form", ""),
         # The popup's own upload button is the way on, so the reply has to name it.
         ("#covered", "covered", "#device"),
+        # A file input over the control can be another field's, so it must not get the file by itself.
         ("#veiled", "covered", "#veil-input"),
         # A see-through layer may be holding the page while an upload dialog loads, and Escape would close that dialog.
         ("#busy", "covered", "#busy-layer"),

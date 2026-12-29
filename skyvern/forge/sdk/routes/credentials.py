@@ -58,7 +58,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from skyvern.config import settings
 from skyvern.exceptions import (
     BITWARDEN_VERIFICATION_REQUIRED_MESSAGE,
-    MAILBOX_NEEDS_RECONNECT_REASONS,
     BitwardenCredentialsRejectedError,
     BitwardenUnlockError,
     BitwardenVerificationRequiredError,
@@ -1629,57 +1628,14 @@ async def test_credential(
     )
 
 
-def _humanize_test_failure(raw_reason: str | None) -> str:
-    """Convert raw workflow failure output into a user-friendly message.
-
-    The raw failure_reason from the workflow engine contains LLM output with
-    element IDs, action types, and technical details that are meaningless to
-    end users. This function extracts the key insight and returns a concise,
-    actionable message.
-    """
-    if not raw_reason:
-        return "The login test failed. The credentials may be incorrect or the login page may have changed."
-
-    if provider := lost_mailbox_provider(raw_reason):
-        return MAILBOX_NEEDS_RECONNECT_REASONS[provider]
-
-    reason_lower = raw_reason.lower()
-
-    # Log the raw reason for debugging, return friendly message
-    LOG.debug("Raw test failure reason", raw_reason=raw_reason)
-
-    if "reached the maximum steps" in reason_lower:
-        if "password" in reason_lower:
-            return (
-                "Login could not be completed — the password may be incorrect "
-                "or the login page requires additional steps that couldn't be automated."
-            )
-        if "2fa" in reason_lower or "totp" in reason_lower or "verification" in reason_lower:
-            return (
-                "Login could not be completed — the two-factor authentication step "
-                "could not be automated. Please check your 2FA settings."
-            )
-        return (
-            "Login could not be completed within the allowed steps. "
-            "The login page may require additional steps or the credentials may be incorrect."
-        )
-
-    if "timed out" in reason_lower or "timeout" in reason_lower:
-        return "The login page took too long to respond. Please check the URL and try again."
-
-    if "navigation" in reason_lower and ("failed" in reason_lower or "error" in reason_lower):
-        return "Could not navigate to the login page. Please check the URL and try again."
-
-    if "password" in reason_lower and (
-        "incorrect" in reason_lower or "invalid" in reason_lower or "wrong" in reason_lower
-    ):
-        return "The login failed — the password appears to be incorrect."
-
-    if "username" in reason_lower and ("not found" in reason_lower or "invalid" in reason_lower):
-        return "The login failed — the username was not recognized."
-
-    # Generic fallback — strip technical details
-    return "The login test was unsuccessful. Please verify your credentials and the login URL, then try again."
+_TEST_ENDED_WITHOUT_REASON = {
+    WorkflowRunStatus.failed: (
+        "The login test failed. The credentials may be incorrect or the login page may have changed."
+    ),
+    WorkflowRunStatus.terminated: "The login test was terminated before it could complete.",
+    WorkflowRunStatus.timed_out: "The login page took too long to respond. Please check the URL and try again.",
+    WorkflowRunStatus.canceled: "The login test was canceled.",
+}
 
 
 async def _account_to_reconnect(
@@ -1773,38 +1729,12 @@ async def get_test_credential_status(
     tested_url = credential.tested_url if credential else None
     browser_profile_failure_reason: str | None = None
 
-    _FAILURE_STATUSES = {
-        WorkflowRunStatus.failed,
-        WorkflowRunStatus.terminated,
-        WorkflowRunStatus.timed_out,
-        WorkflowRunStatus.canceled,
-    }
-
-    # If the credential was deleted (temp credential cleaned up after failure),
-    # derive the status from the workflow run alone.
-    if not credential and status in _FAILURE_STATUSES:
-        return TestCredentialStatusResponse(
-            credential_id=credential_id,
-            workflow_run_id=workflow_run_id,
-            status=status_str,
-            failure_reason=_humanize_test_failure(workflow_run.failure_reason),
-            account_to_reconnect=await _account_to_reconnect(organization_id, credential_id, workflow_run),
-            browser_profile_id=None,
-            tested_url=None,
-            browser_profile_failure_reason=None,
-        )
+    failure_reason: str | None = None
+    # A login that was never saved is deleted after its test; the run of a failed test still has the reason.
+    if status in _TEST_ENDED_WITHOUT_REASON:
+        failure_reason = workflow_run.failure_reason or _TEST_ENDED_WITHOUT_REASON[status]
     elif not credential:
         raise HTTPException(status_code=404, detail=f"Credential {credential_id} not found")
-
-    failure_reason: str | None = None
-    if status == WorkflowRunStatus.failed or lost_mailbox_provider(workflow_run.failure_reason):
-        failure_reason = _humanize_test_failure(workflow_run.failure_reason)
-    elif status == WorkflowRunStatus.timed_out:
-        failure_reason = "The login page took too long to respond. Please check the URL and try again."
-    elif status == WorkflowRunStatus.terminated:
-        failure_reason = "The login test was terminated before it could complete."
-    elif status == WorkflowRunStatus.canceled:
-        failure_reason = "The login test was canceled."
 
     # The saver runs after the run reaches `completed`, and on a re-save it overwrites an
     # already-linked profile in place — so a present id is not by itself proof this run's
