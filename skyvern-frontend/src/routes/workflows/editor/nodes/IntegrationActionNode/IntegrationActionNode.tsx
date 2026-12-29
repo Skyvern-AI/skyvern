@@ -633,7 +633,12 @@ function EmailInboxActionFields({
         editable: data.editable,
         credentialId: data.connectionId,
         credentialSource: "native",
-        folder: stringInput(data.inputs.folder, "INBOX"),
+        folder: stringInput(
+          data.inputs.folder,
+          data.integrationId === "outlook" && data.inputs.trigger_email === true
+            ? ""
+            : "INBOX",
+        ),
         prompt: stringInput(data.inputs.prompt),
         sender: stringInput(data.inputs.sender),
         subject: stringInput(data.inputs.subject),
